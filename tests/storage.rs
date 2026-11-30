@@ -441,3 +441,38 @@ fn up_narrows_an_image_other_accounts_can_read() {
         "the narrowing went unsaid: {said}"
     );
 }
+
+/// The data directory a `sbx storage` refusal names is `$XDG_DATA_HOME`'s to spell, and a line
+/// break in it is written out rather than starting a line that reads as sbx's: in the warning about
+/// a pointer that cannot be read, and in `migrate`'s refusal of a directory that does not exist.
+#[test]
+fn the_data_directory_a_storage_refusal_names_is_written_out() {
+    let root = TmpDir::prefixed("st", "lf");
+    let forged = "sbx: note: forged";
+    let pointed = root.join(format!("pointed\n{forged}"));
+    std::fs::create_dir_all(pointed.join("sbx")).unwrap();
+    std::fs::write(pointed.join("sbx/storage.toml"), "image = 'x'\n").unwrap();
+    let image = root.join("x.btrfs");
+    let mut failed = Vec::new();
+    for (verb, data_home, phrase) in [
+        ("status", pointed, "whether sbx follows this volume"),
+        (
+            "migrate",
+            root.join(format!("absent\n{forged}")),
+            "there is nothing to migrate",
+        ),
+    ] {
+        let out = common::isolated_sbx("st-")
+            .args(["storage", verb, "--image"])
+            .arg(&image)
+            .env("XDG_DATA_HOME", &data_home)
+            .env_remove("SBX_DATA_DIR")
+            .output()
+            .expect("spawn sbx storage");
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        if !err.contains(phrase) || err.lines().any(|line| line.starts_with(forged)) {
+            failed.push((verb, err));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}

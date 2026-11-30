@@ -40,7 +40,7 @@ fn image_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
             if !p.is_absolute() {
                 return Err(format!(
                     "--image must be an absolute path (got {})",
-                    p.display()
+                    diag::visible_path(&p)
                 ));
             }
             p
@@ -417,7 +417,7 @@ fn use_refusal(dir: &Path, image: &Path, force: bool) -> Option<String> {
             "{} already holds {} — adopting the volume would leave that behind, not move it.\n\
              \x20      `sbx storage migrate` copies it into the volume and switches over; or pass \
              --force to adopt an empty volume anyway.",
-            dir.display(),
+            diag::visible_path(dir),
             occupied.join(", ")
         ));
     }
@@ -458,6 +458,9 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
         Ok(d) => d,
         Err(e) => return fail(e),
     };
+    // The data directory as every refusal below names it: `$XDG_DATA_HOME`'s or `$SBX_DATA_DIR`'s
+    // to spell, so a line break in it is written out rather than starting a line of its own.
+    let shown = diag::visible_path(&dir);
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
 
     // The guard before a write, so it may not read an unreadable pointer as an absent one: that
@@ -478,7 +481,7 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
         return fail(format!(
             "{} does not exist — there is nothing to migrate; `sbx storage use` adopts an \
              empty volume",
-            dir.display()
+            shown
         ));
     }
 
@@ -513,7 +516,7 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
     let skip = [storage::POINTER];
     let before = match storage::census(&dir, &skip) {
         Ok(c) => c,
-        Err(e) => return fail(format!("cannot read {}: {e}", dir.display())),
+        Err(e) => return fail(format!("cannot read {shown}: {e}")),
     };
     outln!("migrating {} → {}", dir.display(), shown_path(&mount_point));
     outln!(
@@ -558,7 +561,7 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
             let swept = volume_was_empty && clear_tree(&mount_point).is_ok();
             return fail(format!(
                 "copy failed: {e}\n       nothing was changed; {} is still in use{}",
-                dir.display(),
+                shown,
                 volume_after_failed_copy(swept)
             ));
         }
@@ -579,7 +582,7 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
              \x20      original {before:?}\n\
              \x20      copy     {copied:?}\n\
              \x20      {} is untouched and still in use{}",
-            dir.display(),
+            shown,
             volume_after_failed_copy(swept)
         ));
     }
@@ -593,7 +596,7 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
         let swept = volume_was_empty && clear_tree(&mount_point).is_ok();
         return fail(format!(
             "{refusal}\n       nothing was switched over; {} is untouched and still in use{}",
-            dir.display(),
+            shown,
             volume_after_failed_copy(swept)
         ));
     }
@@ -604,7 +607,7 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
         return fail(format!(
             "cannot record the volume: {e}\n       the copy is in place but unused; \
              {} is still authoritative",
-            dir.display()
+            shown
         ));
     }
 
@@ -770,8 +773,8 @@ fn set_aside_stamped(dir: &Path, skip: &[&str], stamp: u64) -> std::io::Result<O
             e.kind(),
             format!(
                 "{e} — what was moved before it is in {}, the rest is still in {}",
-                old.display(),
-                dir.display()
+                diag::visible_path(&old),
+                diag::visible_path(dir)
             ),
         )),
     }
@@ -846,7 +849,7 @@ fn live_sessions_under(data_dir: &Path) -> Result<usize, String> {
             format!(
                 "cannot read the session registry under {} ({e}) — refusing, since a running \
                  sandbox could not be ruled out",
-                data_dir.display()
+                diag::visible_path(data_dir)
             )
         })
 }
@@ -859,7 +862,7 @@ fn refuse_live(data_dir: &Path) -> Option<String> {
         Ok(live) => Some(format!(
             "{live} session(s) are still running from {} — stop them first \
              (`sbx session ls`, `sbx session stop --all`)",
-            data_dir.display()
+            diag::visible_path(data_dir)
         )),
         Err(e) => Some(e),
     }
@@ -882,8 +885,8 @@ fn migrate_refusal(dir: &Path, mount_point: &Path) -> Option<String> {
         Ok(live) => Some(format!(
             "{live} session(s) are still running from the volume at {mp} — stop them first; \
              `sbx session` reads {}, so name the volume: `SBX_DATA_DIR={mp} sbx session stop --all`",
-            dir.display(),
-            mp = mount_point.display()
+            diag::visible_path(dir),
+            mp = diag::visible_path(mount_point)
         )),
         Err(e) => Some(e),
     })
@@ -899,7 +902,7 @@ fn followed_image(dir: &Path) -> Option<PathBuf> {
             diag::warn(&format!(
                 "cannot read the volume pointer in {} ({e}) — whether sbx follows this volume is \
                  unknown, and launches refuse until it can be read",
-                dir.display()
+                diag::visible_path(dir)
             ));
             None
         }
@@ -1428,7 +1431,7 @@ fn adopt_refusal(default_dir: &Path) -> Option<String> {
         return Some(format!(
             "{} now holds {} — adopting the volume would leave that behind; \
              `sbx storage migrate` moves it",
-            default_dir.display(),
+            diag::visible_path(default_dir),
             occupied.join(", ")
         ));
     }
@@ -1478,6 +1481,78 @@ mod tests {
             refusal.contains("session registry") && refusal.contains(&volume.display().to_string()),
             "{refusal}"
         );
+    }
+
+    /// Every path a storage refusal names is written out. The data directory is
+    /// `$XDG_DATA_HOME`'s or `$SBX_DATA_DIR`'s to spell, `--image` is typed, and a session registry
+    /// is read under either: a line break in one would start a line of its own that reads as sbx's.
+    #[test]
+    fn every_path_a_storage_refusal_names_is_written_out() {
+        use crate::session::{Kind, Registry, Session, SessionRuntime};
+        let base = crate::testutil::TmpDir::new();
+        let forged = "sbx: note: forged";
+        let under = |name: &str| {
+            let dir = base.path().join(format!("{name}\n{forged}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let (pointed, held, live, volume, broken) = (
+            under("pointed"),
+            under("held"),
+            under("live"),
+            under("volume"),
+            under("broken"),
+        );
+        std::fs::write(pointed.join(storage::POINTER), "image = 'x'\n").unwrap();
+        std::fs::create_dir(held.join("store")).unwrap();
+        std::fs::write(broken.join("sessions"), b"").unwrap();
+        let me = Session::current(PathBuf::from("/test"), Kind::Run, SessionRuntime::Project)
+            .expect("read this process's session identity");
+        for dir in [&live, &volume] {
+            Registry::at(dir)
+                .register(&me)
+                .expect("register the session");
+        }
+        let image = base.path().join("x.btrfs");
+        let said = [
+            (
+                "the `image` line",
+                storage::read_pointer(&pointed)
+                    .expect_err("a malformed pointer")
+                    .to_string(),
+            ),
+            (
+                "--image must be an absolute path",
+                image_path(Some(PathBuf::from(format!("rel\n{forged}")))).expect_err("relative"),
+            ),
+            (
+                "already holds store",
+                use_refusal(&held, &image, false).expect("a held directory"),
+            ),
+            (
+                "now holds store",
+                adopt_refusal(&held).expect("a held directory"),
+            ),
+            (
+                "cannot read the session registry",
+                live_sessions_under(&broken).expect_err("a registry that is a file"),
+            ),
+            (
+                "stop them first (`sbx session ls`",
+                refuse_live(&live).expect("a session runs from it"),
+            ),
+            (
+                "from the volume at",
+                migrate_refusal(&held, &volume).expect("a session runs from the volume"),
+            ),
+        ];
+        let failed: Vec<&(&str, String)> = said
+            .iter()
+            .filter(|(phrase, text)| {
+                !text.contains(phrase) || text.lines().any(|line| line.starts_with(forged))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     /// Every subcommand resolves its image through one function, so the check that the pointer file
@@ -1647,6 +1722,21 @@ mod tests {
         assert!(
             text.contains(&tmp.path().join("sbx.old-9").display().to_string())
                 && text.contains(&format!("still in {}", dir.display())),
+            "{text}"
+        );
+
+        // A data directory whose name breaks a line has both halves named written out.
+        let forged = "sbx: note: forged";
+        let dir = tmp.path().join(format!("sbx\n{forged}"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("store")).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let err = set_aside_stamped(&dir, &[], 9).expect_err("nothing can leave a read-only dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let text = err.to_string();
+        assert!(
+            text.contains("the rest is still in")
+                && !text.lines().any(|line| line.starts_with(forged)),
             "{text}"
         );
     }

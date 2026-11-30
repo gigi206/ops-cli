@@ -149,7 +149,7 @@ fn pointer_value(file: &Path, value: &str) -> io::Result<Option<PathBuf>> {
             format!(
                 "{}: the `image` line {why} — write it as `image = \"/path/to/image\"`, or run \
                  `sbx storage unuse` to stop following a volume",
-                file.display()
+                crate::diag::visible_path(file)
             ),
         ))
     };
