@@ -203,7 +203,7 @@ fn resolve_source(
                         "session {} [{}] {}",
                         live.pid,
                         live.label(),
-                        diag::visible(&live.project.display().to_string())
+                        diag::visible_path(&live.project)
                     ),
                 });
             }
@@ -239,7 +239,7 @@ fn resolve_source(
                 "session {} [{}] {}",
                 one.pid,
                 one.label(),
-                diag::visible(&one.project.display().to_string())
+                diag::visible_path(&one.project)
             ),
         }),
         [] => Err(list_records(verb, dirs, project)),
@@ -253,7 +253,7 @@ fn resolve_source(
                     "       {}  [{}]  {}",
                     s.pid,
                     s.label(),
-                    diag::visible(&s.project.display().to_string())
+                    diag::visible_path(&s.project)
                 );
             }
             Err(ExitCode::from(2))

@@ -41,6 +41,12 @@ pub(crate) fn visible(text: &str) -> String {
     out
 }
 
+/// [`visible`] for a path cited in a diagnostic: a path's components are whatever whoever named
+/// them chose, a line break or an escape sequence included.
+pub(crate) fn visible_path(path: &std::path::Path) -> String {
+    visible(&path.display().to_string())
+}
+
 /// A message as a terminal is to show it: each line written the way [`visible`] writes it, the
 /// line breaks kept. Text whose only control characters are line breaks and tabs, and that holds no
 /// character that reorders a line or separates lines, comes back byte for byte, and escaping twice

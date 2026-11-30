@@ -138,7 +138,7 @@ fn list_sessions(json: bool) -> ExitCode {
                 pid: s.pid.to_string(),
                 age,
                 // As text: a directory name is any bytes, and the table is read on a terminal.
-                project: diag::visible(&s.project.display().to_string()),
+                project: diag::visible_path(&s.project),
             }
         })
         .collect();

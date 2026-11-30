@@ -2677,10 +2677,7 @@ fn print_about(
     );
     // The manifest names the program by a relative path held to no charset, so it is written as
     // text: below the integrity and origin lines, an escape in it could otherwise rewrite them.
-    out!(
-        "  exec:        {}",
-        diag::visible(&about.exec.display().to_string())
-    );
+    out!("  exec:        {}", diag::visible_path(about.exec));
     match runnable {
         Ok(()) => outln!(),
         Err(why) => outln!("  {err}[not runnable: {}]{r}", diag::visible(&why)),
@@ -2846,7 +2843,7 @@ fn print_grant_masks(paths: &[PathBuf]) {
 fn visible_paths(paths: &[PathBuf]) -> String {
     paths
         .iter()
-        .map(|p| diag::visible(&p.display().to_string()))
+        .map(|p| diag::visible_path(p))
         .collect::<Vec<_>>()
         .join(", ")
 }

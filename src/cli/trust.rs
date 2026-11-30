@@ -12,7 +12,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::process::ExitCode;
 
-use crate::diag::visible;
+use crate::diag::{visible, visible_path};
 use crate::{config, diag, help, style, trust};
 
 /// The config path an `sbx trust`/`untrust` invocation targets: the given path,
@@ -281,7 +281,7 @@ fn render_trust_review(
     pal: &style::Palette,
 ) -> String {
     let (n, dim, r) = (pal.name, pal.dim, pal.reset);
-    let shown_path = visible(&path.display().to_string());
+    let shown_path = visible_path(path);
     let mut out = match approved {
         Some(_) => {
             format!("sbx: {n}{shown_path}{r} changed since it was trusted; trusting it grants:\n")
@@ -456,7 +456,7 @@ fn diff_ops(a: &[&str], b: &[&str]) -> Vec<Op> {
 /// matching how `sbx trust --show` renders that state. A pure presenter (its colored layout is
 /// asserted in a test); every span is empty under a non-terminal.
 fn render_trust_recorded(path: &Path, pal: &style::Palette) -> String {
-    let shown_path = visible(&path.display().to_string());
+    let shown_path = visible_path(path);
     format!("sbx: {}trusted{} {shown_path}", pal.ok, pal.reset)
 }
 
@@ -501,7 +501,7 @@ fn render_trust_verdict(path: &Path, state: trust::TrustState, pal: &style::Pale
             format!("{err}changed{r} since it was trusted — re-run `sbx trust` to re-approve")
         }
     };
-    format!("sbx: {} is {verdict}", visible(&path.display().to_string()))
+    format!("sbx: {} is {verdict}", visible_path(path))
 }
 
 /// `sbx untrust [path]`: revoke a project config's trust, so its security-relevant
@@ -558,7 +558,7 @@ pub(crate) fn untrust_cmd(args: Vec<OsString>) -> ExitCode {
 /// the untrusted default, so `revoked` takes the caution hue that `--show` gives that state; when
 /// none existed it is a benign no-op, with the note dimmed. A pure presenter, asserted in a test.
 fn render_untrust_result(path: &Path, existed: bool, pal: &style::Palette) -> String {
-    let shown_path = visible(&path.display().to_string());
+    let shown_path = visible_path(path);
     if existed {
         format!(
             "sbx: {}revoked{} trust for {shown_path}",

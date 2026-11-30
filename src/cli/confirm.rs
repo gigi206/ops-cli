@@ -29,7 +29,7 @@ fn identifier(value: &str, pal: &style::Palette) -> String {
 /// `path` as a confirmation shows it ([`diag::visible`]): a directory's name is whatever its
 /// creator chose, and it must not start a line of its own or drive the terminal.
 fn shown(path: &Path) -> String {
-    diag::visible(&path.display().to_string())
+    diag::visible_path(path)
 }
 
 /// `value` as one word of a command a confirmation suggests, the way a shell reads it back:

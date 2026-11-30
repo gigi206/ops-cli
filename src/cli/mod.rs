@@ -837,12 +837,7 @@ pub(crate) fn import_remedy(verb: &str, missing: &[MissingRef]) -> String {
     missing
         .iter()
         .filter_map(|m| m.file.as_ref())
-        .map(|p| {
-            format!(
-                "`sbx {verb} {}`",
-                crate::diag::visible(&p.display().to_string())
-            )
-        })
+        .map(|p| format!("`sbx {verb} {}`", crate::diag::visible_path(p)))
         .collect::<Vec<_>>()
         .join(", ")
 }

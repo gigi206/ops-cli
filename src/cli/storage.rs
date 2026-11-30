@@ -1079,7 +1079,7 @@ enum StatusHint {
 /// `--image`, udisks names the mount point after the filesystem's label, which whoever made the
 /// image chose, and a path is held to no charset on its way here.
 fn shown_path(path: &Path) -> String {
-    diag::visible(&path.display().to_string())
+    diag::visible_path(path)
 }
 
 fn status_next_step(mounted: bool, adopted: bool) -> StatusHint {

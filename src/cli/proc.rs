@@ -712,7 +712,7 @@ fn proc_ls(args: &[OsString]) -> ExitCode {
         "{h}process tree — session {} [{}] {}{r}",
         target.pid,
         target.label(),
-        diag::visible(&target.project.display().to_string())
+        diag::visible_path(&target.project)
     );
     crate::cli::print_document(&observe::render_human(&tree));
     ExitCode::SUCCESS
@@ -798,7 +798,7 @@ fn proc_live(args: &[OsString]) -> ExitCode {
     let session = target.clone();
     let (pid, label, project) = (target.pid, target.label(), target.project.clone());
     // The frame's project line, as text, as `proc ls` writes it; the JSON keeps the path itself.
-    let shown = diag::visible(&project.display().to_string());
+    let shown = diag::visible_path(&project);
     let pal = style::Palette::for_stream(is_tty);
     let (dim, r) = (pal.dim, pal.reset);
     let secs = parsed.interval.as_secs();
