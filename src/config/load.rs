@@ -728,7 +728,8 @@ pub(crate) fn unknown_bundle_key(name: &str, key: &str) -> String {
 /// bundle.
 pub(crate) fn read_bundle_fragment(path: &Path) -> Result<BTreeMap<String, RawBundle>, String> {
     let (name, bytes) = read_named_config(path, &BUNDLE_FILES)?;
-    let bundle = validate_bundle(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bundle =
+        validate_bundle(&bytes).map_err(|e| format!("{}: {e}", crate::diag::visible_path(path)))?;
     Ok(BTreeMap::from([(name, bundle)]))
 }
 
@@ -758,7 +759,8 @@ pub(crate) fn read_net_groups_fragment(
     path: &Path,
 ) -> Result<BTreeMap<String, Vec<String>>, String> {
     let (name, bytes) = read_named_config(path, &GROUP_FILES)?;
-    let entries = validate_group_file(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let entries = validate_group_file(&bytes)
+        .map_err(|e| format!("{}: {e}", crate::diag::visible_path(path)))?;
     Ok(BTreeMap::from([(name, entries)]))
 }
 
@@ -784,11 +786,18 @@ fn read_named_config(path: &Path, kind: &FileKind) -> Result<(String, Vec<u8>), 
         .file_stem()
         .and_then(|s| s.to_str())
         .map(str::to_string)
-        .ok_or_else(|| format!("cannot derive a {} from {}", kind.name_kind, path.display()))?;
+        .ok_or_else(|| {
+            format!(
+                "cannot derive a {} from {}",
+                kind.name_kind,
+                crate::diag::visible_path(path)
+            )
+        })?;
     if !(kind.name_ok)(&name) {
         return Err(format!(
-            "{}: `{name}` is not a usable {} ({NAME_RULE})",
-            path.display(),
+            "{}: `{}` is not a usable {} ({NAME_RULE})",
+            crate::diag::visible_path(path),
+            crate::diag::visible(&name),
             kind.name_kind
         ));
     }
@@ -2460,6 +2469,57 @@ pub(crate) fn nothing_to_export(name: &str) -> String {
 mod tests {
     use super::*;
     use crate::testutil::TmpDir;
+
+    /// What a bundle or group file is refused for names the file, and the name its stem gives,
+    /// written out: either is whoever unpacked or named the file's to spell, a line break included,
+    /// and the refusal is printed under the verb that imported it.
+    #[test]
+    fn a_refused_fragment_names_its_file_written_out() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let tmp = TmpDir::new();
+        let unpacked = tmp.path().join("unpacked\nsbx: note: forged");
+        std::fs::create_dir(&unpacked).unwrap();
+        let profile = unpacked.join("tool.toml");
+        std::fs::write(&profile, "cmd = \"demo\"\n").unwrap();
+        let group = unpacked.join("lane.toml");
+        std::fs::write(&group, "allow = [\"api.example.com\"]\n").unwrap();
+        let stem = tmp.path().join("x\nsbx: note: forged.toml");
+        std::fs::write(&stem, "allow = []\n").unwrap();
+        let mut wrong = Vec::new();
+        for (case, said, quoted) in [
+            (
+                "a profile handed in as a bundle",
+                read_bundle_fragment(&profile).map(|_| ()),
+                "unpacked\\x0asbx: note: forged/tool.toml: `cmd` is not a field of a bundle",
+            ),
+            (
+                "a group file with a key it does not have",
+                read_net_groups_fragment(&group).map(|_| ()),
+                "unpacked\\x0asbx: note: forged/lane.toml: `allow` is not a field of a group",
+            ),
+            (
+                "a stem that is not UTF-8",
+                read_bundle_fragment(&unpacked.join(std::ffi::OsStr::from_bytes(b"\xff.toml")))
+                    .map(|_| ()),
+                "cannot derive a bundle name from ",
+            ),
+            (
+                "a stem that is no usable name",
+                read_bundle_fragment(&stem).map(|_| ()),
+                "`x\\x0asbx: note: forged` is not a usable",
+            ),
+        ] {
+            match said {
+                Ok(()) => wrong.push(format!("{case}: accepted")),
+                Err(e) if e.contains('\n') || !e.contains(quoted) || !e.contains("\\x0asbx") => {
+                    wrong.push(format!("{case}: {e:?}"));
+                }
+                Err(_) => {}
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 
     /// A global config that exists and cannot be read is a refusal, not an empty layer.
     ///
