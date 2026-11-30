@@ -468,10 +468,13 @@ mod tests {
             node.children[0].args
         );
 
-        // Clean up.
-        unsafe {
-            libc::kill(root_pid as libc::pid_t, libc::SIGKILL);
+        // The `sleep` first: killed after the shell, it would be left to a subreaper for its 30 s.
+        // Neither pid can have been reused when it is killed: the `sleep` is alive within those
+        // 30 s, and the shell is this test's child, unreaped until the `wait` below.
+        for pid in [node.children[0].pid, root_pid] {
+            // SAFETY: `kill` takes two integers and no pointer.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
         }
-        let _ = child.wait();
+        child.wait().expect("reap the test shell");
     }
 }
