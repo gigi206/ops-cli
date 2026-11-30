@@ -129,9 +129,14 @@ pub(crate) fn read_safe_bytes_as(path: &Path, what: &str) -> io::Result<Vec<u8>>
 }
 
 /// Prefix an error with the file path, so a failure that aborts a command names
-/// which file failed rather than emitting a bare, unactionable I/O error.
+/// which file failed rather than emitting a bare, unactionable I/O error. The path is written out
+/// ([`crate::diag::visible_path`]): a caller prints the error under an action, and a directory a
+/// project, an archive or a cage named can carry a line break.
 fn with_path(e: &io::Error, path: &Path) -> io::Error {
-    io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+    io::Error::new(
+        e.kind(),
+        format!("{}: {e}", crate::diag::visible_path(path)),
+    )
 }
 
 #[cfg(test)]
@@ -180,6 +185,20 @@ mod tests {
         for err in [failed.unwrap_err(), refused.unwrap_err()] {
             assert_eq!(err.to_string().matches("/x/.sbx.toml").count(), 1, "{err}");
         }
+    }
+
+    /// The file an error names is written out: callers print the error under an action, and a
+    /// directory a project, an archive or a cage named can carry a line break that would otherwise
+    /// start a line of its own.
+    #[test]
+    fn the_file_an_error_names_is_written_out() {
+        let dir = TmpDir::new();
+        let unpacked = dir.join("unpacked\nsbx: note: forged");
+        std::fs::create_dir(&unpacked).unwrap();
+        let err = read_safe_bytes(&unpacked.join(".sbx.toml")).unwrap_err();
+        let said = err.to_string();
+        assert!(!said.contains('\n'), "{said:?}");
+        assert!(said.contains("unpacked\\x0asbx: note: forged"), "{said:?}");
     }
 
     #[test]
