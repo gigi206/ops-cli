@@ -936,9 +936,23 @@ fn plane_with_launcher(body: &str) -> Option<(TmpDir, TaskPlane, PathBuf)> {
     let data = TmpDir::new();
 
     let launcher = data.path().join("slow-launcher");
-    std::fs::write(&launcher, format!("#!{}\n{body}", bash.display())).expect("write the launcher");
+    // `--etxtbsy-probe` ends the stand-in at once, so it can be run before the plane runs it: a
+    // neighbouring test's fork may still hold the descriptor the write used, and the plane would
+    // take the exec the kernel refuses for a launch that failed. One run that starts means no copy
+    // is left, and none can be made after.
+    std::fs::write(
+        &launcher,
+        format!(
+            "#!{}\n[ \"$1\" = --etxtbsy-probe ] && exit 0\n{body}",
+            bash.display()
+        ),
+    )
+    .expect("write the launcher");
     std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
         .expect("make the launcher executable");
+    crate::testutil::output_past_etxtbsy(
+        std::process::Command::new(&launcher).arg("--etxtbsy-probe"),
+    );
 
     let engine =
         super::super::task::TaskEngine::inventory_only(vec![probe_task()]).with_launcher(launcher);
