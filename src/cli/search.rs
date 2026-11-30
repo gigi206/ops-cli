@@ -33,7 +33,10 @@ fn parse_search_args(args: &[OsString]) -> Result<&str, Vec<String>> {
             Some(word) if query.is_none() && !word.trim().is_empty() => query = Some(word),
             Some(_) => {}
             None => {
-                return Err(vec!["sbx: search: argument is not valid UTF-8".to_string()]);
+                return Err(vec![
+                    format!("sbx: search: argument {arg:?} is not valid UTF-8"),
+                    usage(),
+                ]);
             }
         }
     }
@@ -83,6 +86,19 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
 mod tests {
     use super::parse_search_args;
     use std::ffi::OsString;
+
+    /// An argument that is not UTF-8 is refused by name, with the usage line the other refusals of
+    /// this verb give.
+    #[test]
+    fn an_argument_that_is_not_utf8_is_named_with_the_usage() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let err = parse_search_args(&[OsString::from_vec(b"\xff".to_vec())])
+            .expect_err("no query nixhub answers to");
+        assert_eq!(err.len(), 2, "{err:?}");
+        assert!(err[0].contains(r#""\xFF""#), "{err:?}");
+        assert!(err[1].contains("sbx search"), "{err:?}");
+    }
 
     /// A flag this verb does not take is refused, not dropped. `search` declares no options, so
     /// every flag reaching it is a typo — and a dropped one answers a different question than the
