@@ -948,7 +948,7 @@ fn read_layer(path: &Path, warnings: &mut Vec<String>) -> Result<Option<RawConfi
             }
             parsed
                 .map(Some)
-                .map_err(|e| format!("{}: {e}", path.display()))
+                .map_err(|e| format!("{}: {e}", crate::diag::visible_path(path)))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
@@ -2585,6 +2585,32 @@ mod tests {
         let (cfg, refused) = read_global(&mut warnings);
         assert!(refused.is_none(), "{warnings:?}");
         assert!(cfg.proc.is_some(), "the posture the file names is read");
+    }
+
+    /// A global config that cannot be parsed is refused by its path, and a launch prints that
+    /// refusal as an error of its own: the path is `$XDG_CONFIG_HOME`'s to spell, so a line break
+    /// in it is written out rather than starting a line that reads as sbx's. The parser's drawing
+    /// below it keeps its lines.
+    #[test]
+    fn the_global_config_a_refusal_names_is_written_out() {
+        let home = TmpDir::new();
+        let forged = "sbx: note: forged global";
+        let base = home.path().join(format!("cfg\n{forged}"));
+        let dir = base.join("sbx");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(GLOBAL_CONFIG), b"[proc\nmode = \"enforce\"\n").unwrap();
+
+        let _lock = crate::testutil::env_lock();
+        let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", &base);
+        let mut warnings = Vec::new();
+        let why = read_global(&mut warnings)
+            .1
+            .expect("an unparseable global layer is refused");
+        assert!(
+            !why.lines().any(|line| line.starts_with(forged))
+                && why.contains("cfg\\x0asbx: note: forged global"),
+            "{why}"
+        );
     }
 
     /// A bundle carrying one package, one env var and one allow entry, keyed by a marker so an
