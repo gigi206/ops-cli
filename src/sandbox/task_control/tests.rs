@@ -1421,6 +1421,85 @@ fn an_answer_given_before_the_request_was_read_is_the_one_returned() {
     assert_eq!(plane.join().expect("the plane"), "DETACH probe\n");
 }
 
+/// Hold a plane's end of `stream` until the whole of a one-parameter `run` request sits in it,
+/// unread, so the close that follows always finds it there and the client's read always ends on
+/// `ECONNRESET`. On a real plane the scheduler decides whether the last write lands before that
+/// close or after it.
+fn await_unread_request(stream: &UnixStream) {
+    use std::os::fd::AsRawFd as _;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut queued = [0u8; 256];
+    loop {
+        // SAFETY: `recv` writes at most `queued.len()` bytes into `queued`, which this frame owns,
+        // from the socket the caller holds; `MSG_PEEK` leaves them unread.
+        let n = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                queued.as_mut_ptr().cast(),
+                queued.len(),
+                libc::MSG_PEEK,
+            )
+        };
+        if usize::try_from(n).is_ok_and(|n| queued[..n].ends_with(b"\nrun\n")) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the request never arrived whole"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A plane that answers without reading the request, once the whole of it was written, closes
+/// with it unread, and the client's read ends on a reset after the answer: the answer is what the
+/// client returns, not the reset, which a caller would read as a plane it could not reach.
+#[test]
+fn an_answer_the_close_resets_after_is_the_one_returned() {
+    let dir = TmpDir::new();
+    let socket = dir.path().join("refusing.sock");
+    let listener = UnixListener::bind(&socket).expect("bind");
+    let plane = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        await_unread_request(&stream);
+        writeln!(stream, "err unknown command").expect("the answer");
+    });
+
+    let refused = client::run_detached(
+        &socket,
+        "probe",
+        &BTreeMap::from([("sql".to_string(), "x".to_string())]),
+        &BTreeMap::new(),
+    )
+    .expect("the plane's answer, not the reset");
+    assert_eq!(refused.error.as_deref(), Some("unknown command"));
+    plane.join().expect("the plane");
+}
+
+/// A plane that closes without a word, the request unread, leaves the client a reset with nothing
+/// before it, and that reset is the error returned: there is no answer for it to have ended.
+#[test]
+fn a_reset_with_no_answer_before_it_is_the_error_returned() {
+    let dir = TmpDir::new();
+    let socket = dir.path().join("silent.sock");
+    let listener = UnixListener::bind(&socket).expect("bind");
+    let plane = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept");
+        await_unread_request(&stream);
+    });
+
+    let err = client::run_detached(
+        &socket,
+        "probe",
+        &BTreeMap::from([("sql".to_string(), "x".to_string())]),
+        &BTreeMap::new(),
+    )
+    .expect_err("a plane that said nothing has given no answer");
+    assert_eq!(err.kind(), io::ErrorKind::ConnectionReset, "{err}");
+    plane.join().expect("the plane");
+}
+
 /// Past the concurrency cap, a further detached invocation is refused rather than queued.
 ///
 /// The session's call quota does not cover this: it bounds how many invocations are ever started,

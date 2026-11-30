@@ -1952,13 +1952,14 @@ pub(crate) mod client {
     /// Send one invocation request and parse the answer. `RUN` and `DETACH` differ in the verb, in
     /// the socket they are sent to, and in how much of the answer is filled in — not in their framing.
     ///
-    /// A plane that refuses a request on its first line (a verb that socket does not serve) answers
-    /// and closes without reading the rest, so the rest of the request can meet a closed socket. Its
-    /// answer is waiting to be read by then, and it is the reason the caller needs, where the broken
-    /// pipe alone names none: the answer is read, and the write's error stands only when there is
-    /// none. The read can then end on a reset rather than an end of stream (`ECONNRESET`, which the
-    /// kernel reports when a peer closed with part of the request unread), after the answer, which
-    /// stays read.
+    /// A plane that refuses a request before reading all of it (a verb that socket does not serve, a
+    /// request over its ceiling) answers and closes with the rest unread. Its answer is waiting to be
+    /// read by then, and it is the reason the caller needs. The rest of the request can meet the
+    /// closed socket, and the broken pipe alone names no reason: the answer is read, and the write's
+    /// error stands only when there is none. Whether or not the write failed, the read then ends on a
+    /// reset rather than an end of stream (`ECONNRESET`, which the kernel reports when a peer closed
+    /// with part of the request unread), after the answer, which stays read. A reset is read as that
+    /// end: an answer it cut short is still refused by [`parse_run`], which wants its `err` or `ok`.
     fn invoke(
         socket: &Path,
         verb: &str,
@@ -1967,21 +1968,22 @@ pub(crate) mod client {
         env: &BTreeMap<String, String>,
     ) -> io::Result<RunResult> {
         let mut stream = UnixStream::connect(socket)?;
-        let sent = send_invocation(&mut stream, verb, name, params, env);
-        let mut raw = Vec::new();
-        match sent {
-            Ok(()) => {
-                BufReader::new(stream).read_to_end(&mut raw)?;
-            }
-            Err(unsent) if unsent.kind() == io::ErrorKind::BrokenPipe => {
-                let _reset = BufReader::new(stream).read_to_end(&mut raw);
-                if raw.is_empty() {
-                    return Err(unsent);
-                }
-            }
+        let unsent = match send_invocation(&mut stream, verb, name, params, env) {
+            Ok(()) => None,
+            Err(unsent) if unsent.kind() == io::ErrorKind::BrokenPipe => Some(unsent),
             Err(unsent) => return Err(unsent),
+        };
+        let mut raw = Vec::new();
+        let read = BufReader::new(stream).read_to_end(&mut raw);
+        match (read, unsent) {
+            (_, Some(unsent)) if raw.is_empty() => Err(unsent),
+            (Err(failed), _)
+                if failed.kind() != io::ErrorKind::ConnectionReset || raw.is_empty() =>
+            {
+                Err(failed)
+            }
+            _ => parse_run(&raw),
         }
-        parse_run(&raw)
     }
 
     /// Write [`invoke`]'s request: the verb line, each length-prefixed `param` and `env` payload,
