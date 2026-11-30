@@ -90,8 +90,8 @@ const ACCEPT_POLL_MS: libc::c_int = 20;
 /// A running forward session's host-side resources: the per-launch directory (whose socket files
 /// the in-cage forwarder creates) and the accept-loop threads. Dropping the guard signals the loops
 /// to stop, joins them (so their listeners close and the host ports are freed), then removes the
-/// directory — a socket file the cage left behind goes with it (a dead inode under the `0700` data
-/// dir, no security concern).
+/// directory with whatever the cage left in it, a directory it made read-only included, the way
+/// [`fresh_dir`] empties one.
 pub(crate) struct Forwarder {
     dir: PathBuf,
     shutdown: Arc<AtomicBool>,
@@ -105,12 +105,13 @@ impl Drop for Forwarder {
     fn drop(&mut self) {
         // Signal every accept loop to stop, then join them: each notices the flag within one poll
         // interval, returns, and drops its listener — so the host ports are provably free once this
-        // returns (a sequential re-launch can rebind them). Only then remove the per-launch dir.
+        // returns (a sequential re-launch can rebind them). Only then remove the per-launch dir, by
+        // the forced removal: the cage may have left a read-only directory inside it.
         self.shutdown.store(true, Ordering::Relaxed);
         for h in self.accepts.drain(..) {
             let _ = h.join();
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = super::gc::force_remove_dir_all(&self.dir);
     }
 }
 
@@ -1259,6 +1260,37 @@ mod tests {
             "a failed `start` must not leave its socket directory behind"
         );
         drop(held);
+    }
+
+    /// The guard removes what the cage left in its directory, a directory it made read-only
+    /// included, rather than leaving the whole directory behind for `sbx gc`: the directory is the
+    /// cage's to write, and a plain `remove_dir_all` cannot empty a read-only one that holds an
+    /// entry.
+    #[test]
+    fn a_dropped_guard_removes_a_directory_the_cage_made_read_only_inside_it() {
+        // SAFETY: `geteuid` reads this process's credentials and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            skip_incapable!("running as root, which empties a directory whatever its mode");
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let data = TmpDir::new();
+        let layout = Layout::under(data.path());
+        let (guard, _) = start(&layout, Vec::new()).expect("a forward with no port");
+        let dir = guard.dir.clone();
+        let locked = dir.join("p-9119.sock");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("held"), b"").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        drop(guard);
+        let left = dir.exists();
+        // Widened again whatever happened, so the fixture can be removed after a red run.
+        if left {
+            let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700));
+        }
+        assert!(!left, "the forward directory outlived its guard");
     }
 
     /// A second launch of this process is refused its forward directory while the first holds it,
