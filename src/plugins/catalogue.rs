@@ -522,7 +522,17 @@ pub(crate) fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
         match b {
             b'0'..=b'9' => Ok(b - b'0'),
             b'a'..=b'f' => Ok(b - b'a' + 10),
-            _ => Err(format!("hex input has a non-hex character `{}`", b as char)),
+            // Written out unless printable ASCII: the input is a store's file, and a line break
+            // or the first byte of a UTF-8 sequence, cited as itself, would break the line or
+            // misname the byte.
+            _ => Err(format!(
+                "hex input has a non-hex character `{}`",
+                if b.is_ascii_graphic() {
+                    char::from(b).to_string()
+                } else {
+                    format!("\\x{b:02x}")
+                }
+            )),
         }
     };
     let bytes = s.as_bytes();
@@ -916,6 +926,25 @@ mod tests {
         assert!(decode_hex("abc").is_err());
         assert!(decode_hex("zz").is_err());
         assert!(decode_hex("00FF").is_err());
+    }
+
+    /// The byte a refusal names is written out unless it is a printable ASCII one: a signature or a
+    /// key file is a store's to write, and a line break cited as itself would end the line, the
+    /// first byte of a UTF-8 sequence would show as a letter nobody wrote.
+    #[test]
+    fn a_non_hex_byte_is_named_written_out() {
+        assert_eq!(
+            decode_hex("ab\nc").unwrap_err(),
+            "hex input has a non-hex character `\\x0a`"
+        );
+        assert_eq!(
+            decode_hex("abé").unwrap_err(),
+            "hex input has a non-hex character `\\xc3`"
+        );
+        assert_eq!(
+            decode_hex("zz").unwrap_err(),
+            "hex input has a non-hex character `z`"
+        );
     }
 
     #[test]
