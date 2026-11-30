@@ -456,7 +456,8 @@ fn diff_ops(a: &[&str], b: &[&str]) -> Vec<Op> {
 /// matching how `sbx trust --show` renders that state. A pure presenter (its colored layout is
 /// asserted in a test); every span is empty under a non-terminal.
 fn render_trust_recorded(path: &Path, pal: &style::Palette) -> String {
-    format!("sbx: {}trusted{} {}", pal.ok, pal.reset, path.display())
+    let shown_path = visible(&path.display().to_string());
+    format!("sbx: {}trusted{} {shown_path}", pal.ok, pal.reset)
 }
 
 /// Report a config's current trust state and, when it is not trusted, what approving it would
@@ -500,7 +501,7 @@ fn render_trust_verdict(path: &Path, state: trust::TrustState, pal: &style::Pale
             format!("{err}changed{r} since it was trusted — re-run `sbx trust` to re-approve")
         }
     };
-    format!("sbx: {} is {verdict}", path.display())
+    format!("sbx: {} is {verdict}", visible(&path.display().to_string()))
 }
 
 /// `sbx untrust [path]`: revoke a project config's trust, so its security-relevant
@@ -557,19 +558,16 @@ pub(crate) fn untrust_cmd(args: Vec<OsString>) -> ExitCode {
 /// the untrusted default, so `revoked` takes the caution hue that `--show` gives that state; when
 /// none existed it is a benign no-op, with the note dimmed. A pure presenter, asserted in a test.
 fn render_untrust_result(path: &Path, existed: bool, pal: &style::Palette) -> String {
+    let shown_path = visible(&path.display().to_string());
     if existed {
         format!(
-            "sbx: {}revoked{} trust for {}",
-            pal.warn,
-            pal.reset,
-            path.display()
+            "sbx: {}revoked{} trust for {shown_path}",
+            pal.warn, pal.reset
         )
     } else {
         format!(
-            "sbx: {} was not trusted; {}nothing to revoke{}",
-            path.display(),
-            pal.dim,
-            pal.reset
+            "sbx: {shown_path} was not trusted; {}nothing to revoke{}",
+            pal.dim, pal.reset
         )
     }
 }
@@ -644,6 +642,40 @@ mod tests {
         // A path that is not UTF-8 is still the path.
         let parsed = parse_trust_args(vec![bytes(b"\xff.toml")]).unwrap();
         assert_eq!(parsed.path, Some(bytes(b"\xff.toml")));
+    }
+
+    /// The lines `trust`, `trust --show` and `untrust` print on stdout name the path written out,
+    /// as the review on stderr does: a glob or a completion can hand sbx a name a cage or an archive
+    /// chose, and its escape sequences would otherwise reach the terminal. A printable name is shown
+    /// as it is.
+    #[test]
+    fn every_line_naming_the_path_writes_its_control_characters_out() {
+        let p = style::Palette::plain();
+        let path = Path::new("a\u{1b}[2Jb\r/.sbx.toml");
+        let lines = [
+            ("recorded", render_trust_recorded(path, &p)),
+            (
+                "verdict",
+                render_trust_verdict(path, trust::TrustState::Untrusted, &p),
+            ),
+            ("revoked", render_untrust_result(path, true, &p)),
+            ("nothing to revoke", render_untrust_result(path, false, &p)),
+        ];
+        for (render, line) in &lines {
+            assert!(!line.chars().any(char::is_control), "{render}: {line:?}");
+            assert!(
+                line.contains("a\\x1b[2Jb\\x0d/.sbx.toml"),
+                "{render}: {line:?}"
+            );
+        }
+        assert_eq!(
+            render_trust_verdict(
+                Path::new("/p/été/.sbx.toml"),
+                trust::TrustState::Trusted,
+                &p
+            ),
+            "sbx: /p/été/.sbx.toml is trusted"
+        );
     }
 
     fn shown(set: &[(&str, &str)]) -> Vec<Shown> {
