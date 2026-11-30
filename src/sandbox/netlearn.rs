@@ -192,7 +192,7 @@ pub(crate) fn synthesize(
     }
 
     dedup_stable(&mut notes);
-    Synthesis { rules: out, notes }
+    Synthesis::new(out, notes)
 }
 
 /// One whole-host rule per host: `{*} https://host` (`{WS} https://host` for a WebSocket). The verb
@@ -1610,6 +1610,36 @@ mod tests {
             );
             let shown = (&out.rules, &out.notes);
             assert_eq!(out.rules.len(), 1, "{proto:?}: {shown:?}");
+        }
+    }
+
+    /// A host a refusal names is written out in the note that skips it: each note is printed as one
+    /// warning, and a line break in the host would start a line of its own on the terminal.
+    #[test]
+    fn a_skipped_host_is_written_out_in_its_note() {
+        let refused = ev(
+            "evil.test\nsbx: note: forged",
+            443,
+            Some("GET"),
+            Some("/x"),
+            "denied-default",
+        );
+        let asking = EgressPolicy::new(vec![classify("api.internal").unwrap()], vec![])
+            .with_default(DefaultAction::Ask);
+        for (posture, policy) in [("ask", asking), ("deny", empty_policy())] {
+            let out = synthesize(std::slice::from_ref(&refused), &policy, Granularity::Domain);
+            assert!(
+                out.notes
+                    .iter()
+                    .any(|n| n.contains("evil.test\\x0asbx: note: forged")),
+                "{posture}: {:?}",
+                out.notes
+            );
+            assert!(
+                out.notes.iter().all(|n| !n.contains('\n')),
+                "{posture}: {:?}",
+                out.notes
+            );
         }
     }
 

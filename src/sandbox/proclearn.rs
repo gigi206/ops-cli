@@ -143,10 +143,7 @@ pub(crate) fn synthesize(record: &Record, policy: &ProcPolicy, gran: Granularity
         }
         rules.insert(rule.to_string());
     }
-    Synthesis {
-        rules: rules.into_iter().collect(),
-        notes,
-    }
+    Synthesis::new(rules.into_iter().collect(), notes)
 }
 
 /// Refuse a candidate rule that, written to a config file, would not name exactly the target it
@@ -291,6 +288,30 @@ mod tests {
     fn policy(allow: &[&str], deny: &[&str]) -> ProcPolicy {
         let own = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
         ProcPolicy::new(ProcMode::Enforce, &own(allow), &own(deny))
+    }
+
+    /// A program path a note quotes is written out: the path is the cage's to choose, a line break
+    /// included, and each note is printed as one warning line.
+    #[test]
+    fn a_program_path_a_note_quotes_is_written_out() {
+        let synth = synthesize(
+            &record(&["/tmp/x\nsbx: note: forged"]),
+            &policy(&[], &[]),
+            Granularity::Name,
+        );
+        assert!(
+            synth
+                .notes
+                .iter()
+                .any(|n| n.contains("/tmp/x\\x0asbx: note: forged")),
+            "{:?}",
+            synth.notes
+        );
+        assert!(
+            synth.notes.iter().all(|n| !n.contains('\n')),
+            "{:?}",
+            synth.notes
+        );
     }
 
     #[test]

@@ -17,3 +17,16 @@ pub(crate) struct Synthesis {
     pub(crate) rules: Vec<String>,
     pub(crate) notes: Vec<String>,
 }
+
+impl Synthesis {
+    /// A learning run's rules and notes, each note written out ([`crate::diag::visible`]): a note
+    /// quotes what the cage did, a host or a program path where a line break or an escape sequence
+    /// can sit, and each is printed as one warning line.
+    pub(crate) fn new(rules: Vec<String>, notes: Vec<String>) -> Self {
+        let notes = notes
+            .iter()
+            .map(|note| crate::diag::visible(note))
+            .collect();
+        Synthesis { rules, notes }
+    }
+}
