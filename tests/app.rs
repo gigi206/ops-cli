@@ -1864,8 +1864,8 @@ fn a_missing_reference_is_named_on_the_line_it_belongs_to() {
 /// What an import refuses or suggests quotes names and paths that the imported files, and the place
 /// they were unpacked to, chose; the refusal and the warning keep line breaks. Each is written as an
 /// escape on its line, so none starts a line that reads as sbx's own: the directory a catalogue was
-/// unpacked into, in the path the remedy suggests; a bundle or a group name `--with-deps` refuses;
-/// and an `--as` name each import refuses.
+/// unpacked into, in the path the remedy suggests and in the profile path a refusal quotes; a
+/// bundle or a group name `--with-deps` refuses; and an `--as` name each import refuses.
 #[test]
 fn what_an_import_quotes_stays_on_its_line() {
     let fx = Project::new("app");
@@ -1881,6 +1881,12 @@ fn what_an_import_quotes_stays_on_its_line() {
     .unwrap();
     let laned = unpacked.join("app/laned.toml");
     std::fs::write(&laned, "cmd = \"demo\"\n[network]\nallow = [\"@lane\"]\n").unwrap();
+    // A profile that is no profile, and one naming a bundle no file beside it declares: each refusal
+    // quotes the profile's path, under the unpacked directory.
+    let invalid = unpacked.join("app/invalid.toml");
+    std::fs::write(&invalid, "use = [\"demo-tool\"]\n").unwrap();
+    let nobody = unpacked.join("app/nobody.toml");
+    std::fs::write(&nobody, "cmd = \"demo\"\nuse = [\"nobody\"]\n").unwrap();
     let ghost = fx.catalogue(
         "app",
         "ghost-app",
@@ -1910,6 +1916,18 @@ fn what_an_import_quotes_stays_on_its_line() {
             &ghost,
             &["--with-deps"][..],
             "ghost\\x0asbx: note",
+        ),
+        (
+            &["app", "import"][..],
+            &invalid,
+            &[][..],
+            "unpacked\\x0asbx: note",
+        ),
+        (
+            &["app", "import"][..],
+            &nobody,
+            &["--with-deps"][..],
+            "unpacked\\x0asbx: note",
         ),
         (
             &["app", "import"][..],

@@ -555,7 +555,7 @@ fn app_import(args: &[OsString]) -> ExitCode {
         Err(e) => {
             diag::error(&format!(
                 "sbx: {} is not a valid app profile: {e}",
-                src_path.display()
+                diag::visible_path(src_path)
             ));
             return ExitCode::FAILURE;
         }
@@ -751,7 +751,7 @@ fn unresolvable(kind: &str, name: &str, src: &Path) -> String {
         "no file beside {} declares the {kind} `{name}` this profile names — import it by hand \
          first (`sbx {} <file>`), or drop --with-deps to import the profile alone; nothing was \
          written",
-        src.display(),
+        diag::visible_path(src),
         if kind == "bundle" {
             "bundle import"
         } else {
