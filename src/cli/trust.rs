@@ -8,6 +8,7 @@
 
 use std::ffi::OsString;
 use std::io::IsTerminal;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -117,6 +118,10 @@ fn parse_trust_args(args: Vec<OsString>) -> Result<TrustArgs, String> {
             Some("--show") => parsed.show = true,
             Some("--yes") => parsed.yes = true,
             Some(tok) if tok.starts_with('-') => return Err(format!("unknown flag {tok}")),
+            // Not UTF-8 and flag-shaped: still a flag, named by its debug form since it has no text.
+            None if arg.as_bytes().starts_with(b"-") => {
+                return Err(format!("unknown flag {arg:?}"));
+            }
             _ => {
                 if parsed.path.is_some() {
                     return Err("trust takes a single path".to_string());
@@ -508,10 +513,11 @@ pub(crate) fn untrust_cmd(args: Vec<OsString>) -> ExitCode {
         .first()
         .filter(|a| a.to_string_lossy().starts_with('-'))
     {
-        diag::error(&format!(
-            "sbx: untrust takes no option '{}'",
-            bad.to_string_lossy()
-        ));
+        // A token with no text is named by its debug form, as `trust` names it.
+        let named = bad
+            .to_str()
+            .map_or_else(|| format!("{bad:?}"), |text| format!("'{text}'"));
+        diag::error(&format!("sbx: untrust takes no option {named}"));
         errln!("sbx: usage: {}", help::synopsis_of(&["untrust"]));
         return ExitCode::from(2);
     }
@@ -626,6 +632,18 @@ mod tests {
         assert!(parse_trust_args(vec![os("--shwo")]).is_err());
         assert!(parse_trust_args(vec![os("--y")]).is_err());
         assert!(parse_trust_args(vec![os("a.toml"), os("b.toml")]).is_err());
+    }
+
+    #[test]
+    fn a_token_that_is_not_utf8_is_a_flag_when_it_starts_with_a_dash() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let bytes = |b: &[u8]| OsString::from_vec(b.to_vec());
+        let err = parse_trust_args(vec![OsString::from("--show"), bytes(b"-\xff")]).unwrap_err();
+        assert_eq!(err, r#"unknown flag "-\xFF""#);
+        // A path that is not UTF-8 is still the path.
+        let parsed = parse_trust_args(vec![bytes(b"\xff.toml")]).unwrap();
+        assert_eq!(parsed.path, Some(bytes(b"\xff.toml")));
     }
 
     fn shown(set: &[(&str, &str)]) -> Vec<Shown> {

@@ -25,7 +25,7 @@ use std::time::Duration;
 const PROBE_LIMIT: Duration = Duration::from_secs(60);
 
 /// Run `sbx <args>` against a throwaway home and return its exit code with both streams.
-fn run(args: &[&str], home: &Path) -> (i32, String) {
+fn run<S: AsRef<std::ffi::OsStr> + std::fmt::Debug>(args: &[S], home: &Path) -> (i32, String) {
     let out = common::procs::output_within(
         Command::new(env!("CARGO_BIN_EXE_sbx"))
             .args(args)
@@ -36,12 +36,7 @@ fn run(args: &[&str], home: &Path) -> (i32, String) {
             .env("XDG_CONFIG_HOME", home),
         PROBE_LIMIT,
     )
-    .unwrap_or_else(|| {
-        panic!(
-            "`sbx {}` was still running after {PROBE_LIMIT:?}",
-            args.join(" ")
-        )
-    });
+    .unwrap_or_else(|| panic!("`sbx {args:?}` was still running after {PROBE_LIMIT:?}"));
     let mut streams = String::from_utf8_lossy(&out.stdout).into_owned();
     streams.push_str(&String::from_utf8_lossy(&out.stderr));
     (out.status.code().unwrap_or(-1), streams)
@@ -165,6 +160,30 @@ fn a_verb_taking_a_path_still_refuses_an_unknown_flag() {
             refused(code, &out),
             "`sbx {} --zzz-not-a-flag` treated a flag as a path (exit {code}):\n{out}",
             verb.join(" ")
+        );
+    }
+}
+
+/// A flag-shaped token that is not UTF-8 is refused, and named by its debug form since it has no
+/// text. Read as a path, `trust --show` would report on a file nobody named, `trust --yes` would
+/// try to record one, and both would answer as if the token were a request.
+#[test]
+fn a_flag_that_is_not_utf8_is_refused_by_name() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let home = TmpDir::new("argv");
+    let flag = std::ffi::OsStr::from_bytes(b"-\xff");
+    for verb in [&["trust", "--show"][..], &["trust", "--yes"], &["untrust"]] {
+        let mut args: Vec<&std::ffi::OsStr> = verb.iter().map(std::ffi::OsStr::new).collect();
+        args.push(flag);
+        let (code, out) = run(&args, home.path());
+        assert!(
+            refused(code, &out),
+            "`sbx {args:?}` was not refused (exit {code}):\n{out}"
+        );
+        assert!(
+            out.contains(r#""-\xFF""#),
+            "`sbx {args:?}` does not name the token by its debug form:\n{out}"
         );
     }
 }
