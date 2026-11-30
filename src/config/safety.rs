@@ -62,13 +62,21 @@ fn refuse(what: &str, why: &str) -> io::Error {
 /// safety decision covers the same inode whose bytes a caller reads through that
 /// descriptor. `path` and `what` are used only to name the file, and its kind, in an error.
 fn check_safe_file(f: &std::fs::File, path: &Path, what: &str) -> io::Result<()> {
-    let m = f.metadata()?;
+    gate(f.metadata().map(|m| (m.uid(), m.mode())), path, what)
+}
+
+/// [`check_safe_file`]'s decision over the descriptor's owner and mode, or over the error its
+/// `fstat` gave: either way an error names the file once, as [`read_safe_bytes`] promises its
+/// callers. Split from the `fstat` so the failing arm, which no file can be made to produce on
+/// demand, is tested.
+fn gate(owner_and_mode: io::Result<(u32, u32)>, path: &Path, what: &str) -> io::Result<()> {
+    let (uid, mode) = owner_and_mode.map_err(|e| with_path(&e, path))?;
     // The owner check uses the EFFECTIVE uid (`geteuid`), the identity whose
     // files we are willing to act on; a pure syscall, musl-safe.
     // SAFETY: `geteuid` takes no argument and only reads this process's own effective uid — the
     // identity the verdict below weighs the file's owner against.
     let euid = unsafe { libc::geteuid() };
-    verdict(m.uid(), m.mode(), euid, what).map_err(|e| with_path(&e, path))
+    verdict(uid, mode, euid, what).map_err(|e| with_path(&e, path))
 }
 
 /// Open `path`, gate the OPEN descriptor with [`check_safe_file`], and read its
@@ -157,6 +165,21 @@ mod tests {
         let err = read_safe_bytes(&p).expect_err("a FIFO must be refused, not read");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(err.to_string().contains("not a regular file"));
+    }
+
+    /// The descriptor's `fstat` failing, as on a FUSE mount whose daemon died, is named under the
+    /// file like a refused verdict, and once: the callers render the error under an action and add
+    /// no path of their own.
+    #[test]
+    fn a_failed_fstat_names_the_file_once_as_a_refused_verdict_does() {
+        let path = Path::new("/x/.sbx.toml");
+        let failed = gate(Err(io::Error::from_raw_os_error(libc::EIO)), path, "config");
+        // SAFETY: `geteuid` takes no argument and only reads this process's effective uid.
+        let euid = unsafe { libc::geteuid() };
+        let refused = gate(Ok((euid, reg(0o666))), path, "config");
+        for err in [failed.unwrap_err(), refused.unwrap_err()] {
+            assert_eq!(err.to_string().matches("/x/.sbx.toml").count(), 1, "{err}");
+        }
     }
 
     #[test]
