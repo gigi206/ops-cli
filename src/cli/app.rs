@@ -1001,8 +1001,9 @@ fn app_export(args: &[OsString]) -> ExitCode {
             // owner-only rule holds for what sbx writes *unasked* into its own directories, which
             // is the snapshot `keep_replaced_file` keeps, not for an artifact handed on.
             let text = String::from_utf8_lossy(&bytes);
+            // The error names the path it failed on, written out, so it is printed alone.
             if let Err(e) = config::manage::write_text(path, &text, None) {
-                diag::error(&format!("sbx: cannot write {}: {e}", path.display()));
+                diag::error(&format!("sbx: {e}"));
                 return ExitCode::FAILURE;
             }
             // The confirmation goes to stderr (stdout is reserved for the profile bytes), so its

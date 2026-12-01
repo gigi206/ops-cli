@@ -761,11 +761,9 @@ fn bundle_export(args: &[OsString]) -> ExitCode {
         (Some(dir), _) => {
             for (name, text) in &rendered {
                 let path = dir.join(format!("{name}.toml"));
+                // The error names the path it failed on, written out, so it is printed alone.
                 if let Err(e) = config::manage::write_text(&path, text, None) {
-                    diag::error(&format!(
-                        "sbx: bundle export: cannot write {}: {e}",
-                        path.display()
-                    ));
+                    diag::error(&format!("sbx: bundle export: {e}"));
                     return ExitCode::FAILURE;
                 }
             }
@@ -775,10 +773,7 @@ fn bundle_export(args: &[OsString]) -> ExitCode {
             // No mode of sbx's own: `sbx bundle export demo > demo.toml` and `--out <file>` are
             // the same command spelled two ways, and a bundle file is an artifact to hand on.
             if let Err(e) = config::manage::write_text(&path, &rendered[0].1, None) {
-                diag::error(&format!(
-                    "sbx: bundle export: cannot write {}: {e}",
-                    path.display()
-                ));
+                diag::error(&format!("sbx: bundle export: {e}"));
                 return ExitCode::FAILURE;
             }
             outln!("exported bundle `{}` to {}", rendered[0].0, path.display());

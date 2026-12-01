@@ -2707,6 +2707,38 @@ fn app_export_does_not_write_through_a_symlink_at_its_destination() {
     assert!(written.contains("cmd = \"demo\""), "{written}");
 }
 
+/// The destination an export is given is typed, so a line break in it started a line of its own
+/// when the write was refused, and the refusal named it twice: once as typed, once inside the
+/// writer's own error. That error names it written out, and `sbx net groups export` prints it
+/// alone; the other two exporters do the same.
+#[test]
+fn the_destination_an_export_cannot_write_is_written_out() {
+    let fx = Project::new("app");
+    fx.write_profile("demo-app", &demo_profile());
+    fx.write_bundle("demo", "packages = { demo = \"mise:aqua:example/demo\" }\n");
+    let forged = "sbx: note: forged";
+    // A file where the destination's directory should be: the writer is refused before it writes.
+    let odd = fx.proj.path().join(format!("odd\n{forged}"));
+    std::fs::write(&odd, b"").unwrap();
+    let inside = odd.join("x.toml");
+    let rows: [(&[&str], &Path); 3] = [
+        (&["app", "export", "demo-app", "--out"], &inside),
+        (&["bundle", "export", "demo", "--out"], &inside),
+        (&["bundle", "export", "demo", "--out-dir"], &odd),
+    ];
+    for (args, dest) in rows {
+        let out = fx.run_with_path(args, dest, &[]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.code() == Some(1)
+                && err.matches("cannot write").count() == 1
+                && !err.lines().any(|l| l.starts_with(forged)),
+            "{args:?}: {}",
+            text(&out)
+        );
+    }
+}
+
 /// `cmd` run while a launch holds `lock` shared: what it wrote to stderr, the lock let go once it
 /// says it waits for it, or after a minute with nothing said.
 fn behind_a_held_lock(mut cmd: std::process::Command, lock: &Path) -> String {
