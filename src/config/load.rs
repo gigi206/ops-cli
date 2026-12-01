@@ -1042,12 +1042,12 @@ fn unloaded_profile(dir: &Path, name: &str) -> Option<String> {
     match std::fs::symlink_metadata(&path) {
         Ok(_) => Some(format!(
             "has a profile, {}, that is there and could not be loaded",
-            path.display()
+            crate::diag::visible_path(&path)
         )),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => Some(format!(
             "may have a profile that could not be loaded: cannot read {}: {e}",
-            path.display()
+            crate::diag::visible_path(&path)
         )),
     }
 }
@@ -2634,6 +2634,38 @@ mod tests {
                 validate_group_file(body.as_bytes())
                     .map(|_| ())
                     .expect_err("a group refuses the key"),
+            ),
+        ];
+        let failed: Vec<&(&str, String)> = said
+            .iter()
+            .filter(|(phrase, text)| {
+                !text.contains(phrase) || text.lines().any(|line| line.starts_with(forged))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// A profile that could not be loaded is named by its path, which sits under the config
+    /// directory `$XDG_CONFIG_HOME` or `$HOME` spells: a launch prints the app's refusal as an
+    /// error, and a line break in the path is written out rather than starting a line that reads as
+    /// sbx's.
+    #[test]
+    fn a_profile_that_could_not_be_loaded_is_named_written_out() {
+        let tmp = TmpDir::new();
+        let forged = "sbx: note: forged";
+        let there = tmp.path().join(format!("apps\n{forged}"));
+        std::fs::create_dir_all(&there).unwrap();
+        std::fs::write(there.join("demo.toml"), b"not = = toml").unwrap();
+        let unreadable = tmp.path().join(format!("file\n{forged}"));
+        std::fs::write(&unreadable, b"").unwrap();
+        let said = [
+            (
+                "that is there and could not be loaded",
+                unloaded_profile(&there, "demo").expect("a profile is there"),
+            ),
+            (
+                "may have a profile that could not be loaded",
+                unloaded_profile(&unreadable, "demo").expect("the directory is a file"),
             ),
         ];
         let failed: Vec<&(&str, String)> = said
