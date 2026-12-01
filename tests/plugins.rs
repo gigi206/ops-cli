@@ -1221,6 +1221,44 @@ fn an_escape_in_a_refusal_or_an_environment_value_is_written_as_text() {
     }
 }
 
+/// What a publish refuses names the tree and the key file the operator gave it written out: a
+/// line break in either would end the refusal partway and start a line of its own that reads as
+/// sbx's.
+#[test]
+fn the_tree_and_the_key_file_a_publish_refuses_are_written_out() {
+    let home = TmpDir::new("plugins");
+    let forged = "sbx: note: forged";
+    let odd = home.path().join(format!("odd\n{forged}"));
+    let tree = odd.join("store");
+    local_plugin(&tree.join("plugins"), "pass", "secret-store");
+    std::fs::create_dir(tree.join("catalogue.toml")).unwrap();
+    let plain = home.path().join("plain");
+    local_plugin(&plain.join("plugins"), "pass", "secret-store");
+    let cases = [
+        (
+            &tree,
+            home.path().join("store.key"),
+            "it is not a regular file",
+        ),
+        (
+            &plain,
+            odd.join("absent").join("store.key"),
+            "cannot write the signing key",
+        ),
+    ];
+    let failed: Vec<String> = cases
+        .iter()
+        .filter_map(|(dir, key, phrase)| {
+            let mut cmd = sbx(&["plugins", "store", "publish"], home.path());
+            cmd.arg(dir).arg("--key").arg(key);
+            let (code, _out, err) = both(&mut cmd);
+            (code != 1 || !err.contains(phrase) || err.lines().any(|l| l.starts_with(forged)))
+                .then(|| format!("{phrase}: exit {code}\n{err}"))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// A configured store whose configuration cannot be read is said by the JSON listing as by the
 /// human one, rather than left out of the document without a word.
 #[test]

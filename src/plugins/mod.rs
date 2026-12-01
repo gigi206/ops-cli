@@ -2549,14 +2549,17 @@ pub(super) fn ensure_owner_only(dir: &Path) -> Result<(), String> {
 pub(super) fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt;
+    // A path a user named, the signing key a publish writes among them: a line break in it is
+    // written out.
+    let shown = crate::diag::visible_path(path);
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)
-        .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+        .map_err(|e| format!("cannot create {shown}: {e}"))?;
     f.write_all(bytes)
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+        .map_err(|e| format!("cannot write {shown}: {e}"))
 }
 
 /// A per-call-unique suffix for a staging directory or a temp file, so two operations in one

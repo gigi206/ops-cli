@@ -330,6 +330,9 @@ pub(crate) fn publish(dir: &Path, key_path: &Path, rev: Option<u64>) -> Result<P
     let mut warnings = Vec::new();
     let registry = crate::plugins::PluginRegistry::load(&plugins_dir, &mut warnings);
     if !warnings.is_empty() {
+        // One line each: a warning names the tree's directories, which a line break in one would
+        // end partway, and a TOML error spans lines of its own.
+        let warnings: Vec<String> = warnings.iter().map(|w| crate::diag::visible(w)).collect();
         return Err(format!(
             "refusing to publish — the plugins tree has problems:\n  {}",
             warnings.join("\n  ")
@@ -342,7 +345,11 @@ pub(crate) fn publish(dir: &Path, key_path: &Path, rev: Option<u64>) -> Result<P
         return Err(format!(
             "refusing to publish — these directories under `plugins/` have no `plugin.toml`: {} \
              (remove them or add a manifest)",
-            skipped.join(", ")
+            skipped
+                .iter()
+                .map(|name| crate::diag::visible(name))
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     // Every kind is published from one tree and one key. The store is not the boundary any of them
@@ -404,12 +411,12 @@ pub(crate) fn publish(dir: &Path, key_path: &Path, rev: Option<u64>) -> Result<P
         // single-component rule — named at its source rather than surfaced only as a downstream
         // parse failure of the catalogue we are about to write.
         crate::plugins::validate_install_name(p.name)
-            .map_err(|e| format!("plugin in `{}`: {e}", p.dir.display()))?;
+            .map_err(|e| format!("plugin in `{}`: {e}", crate::diag::visible_path(p.dir)))?;
         if !p.exec.is_file() {
             return Err(format!(
                 "plugin `{}` names an executable that is not a regular file: {}",
                 p.name,
-                p.exec.display()
+                crate::diag::visible_path(p.exec)
             ));
         }
         let rel = p
@@ -622,6 +629,9 @@ fn write_private_key(path: &Path, bytes: &[u8]) -> Result<(), String> {
 fn overwrite(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
+    // The tree is the one the operator named: a line break in its path is written out.
+    let unwritable =
+        |e: std::io::Error| format!("cannot write {}: {e}", crate::diag::visible_path(path));
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -629,17 +639,15 @@ fn overwrite(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .open(path)
         .map_err(|e| match e.raw_os_error() {
             Some(libc::ELOOP) => a_link_is_not_written(path),
-            _ => format!("cannot write {}: {e}", path.display()),
+            _ => unwritable(e),
         })?;
-    let meta = f
-        .metadata()
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    let meta = f.metadata().map_err(unwritable)?;
     if !meta.file_type().is_file() {
         return Err(only_a_file_is_written(path));
     }
     f.set_len(0)
         .and_then(|()| f.write_all(bytes))
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+        .map_err(unwritable)
 }
 
 /// Refuse, before a publish touches anything, a root file [`overwrite`] would refuse at its open:
@@ -661,7 +669,7 @@ fn a_link_is_not_written(path: &Path) -> String {
     format!(
         "refusing to write {}: it is a symlink, and a publish writes the store's own files, never \
          where a link in the tree points",
-        path.display()
+        crate::diag::visible_path(path)
     )
 }
 
@@ -669,7 +677,7 @@ fn a_link_is_not_written(path: &Path) -> String {
 fn only_a_file_is_written(path: &Path) -> String {
     format!(
         "refusing to write {}: it is not a regular file",
-        path.display()
+        crate::diag::visible_path(path)
     )
 }
 
@@ -2413,6 +2421,42 @@ mod tests {
         .unwrap();
         let file = odd.join("file");
         std::fs::write(&file, b"").unwrap();
+        // A plugin tree under the odd directory for each refusal past the first checks, and a key
+        // outside it, so a row names no path but the one its refusal is about.
+        let key = tmp.path().join("store.key");
+        let plugin_at = |tree: &Path, dir: &str, manifest: &str| {
+            let plugin = tree.join("plugins").join(dir);
+            std::fs::create_dir_all(&plugin).unwrap();
+            std::fs::write(plugin.join("plugin.toml"), manifest).unwrap();
+            let exec = plugin.join("resolve");
+            std::fs::write(&exec, "#!/bin/sh\necho secret\n").unwrap();
+            std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let tree = |name: &str| {
+            let tree = odd.join(name);
+            write_source_plugin(&tree, "pass", "secret-store");
+            tree
+        };
+        let warned = tree("warned");
+        plugin_at(&warned, &format!("x\n{forged}"), "not a manifest");
+        let bare = tree("bare");
+        std::fs::create_dir_all(bare.join("plugins").join(format!("x\n{forged}"))).unwrap();
+        let named = odd.join("named");
+        plugin_at(
+            &named,
+            "p",
+            "name = \"bad name\"\ntype = \"resolver\"\nscheme = \"secret-store\"\n\
+             exec = \"resolve\"\n",
+        );
+        let exec_dir = tree("exec-dir");
+        let exec = exec_dir.join("plugins/pass/resolve");
+        std::fs::remove_file(&exec).unwrap();
+        std::fs::create_dir(&exec).unwrap();
+        let linked = tree("linked");
+        std::os::unix::fs::symlink(&file, linked.join(CATALOGUE)).unwrap();
+        let dir_root = tree("dir-root");
+        std::fs::create_dir(dir_root.join(CATALOGUE)).unwrap();
+        let keyed = tree("keyed");
         let said = [
             (
                 "cannot read the public key file",
@@ -2451,6 +2495,43 @@ mod tests {
                     "a key under a file",
                 ),
             ),
+            (
+                "the plugins tree has problems",
+                refusal(publish(&warned, &key, None), "a tree with a warning"),
+            ),
+            (
+                "have no `plugin.toml`",
+                refusal(publish(&bare, &key, None), "a tree with a bare directory"),
+            ),
+            (
+                "plugin in",
+                refusal(publish(&named, &key, None), "a plugin with an unsafe name"),
+            ),
+            (
+                "names an executable that is not a regular file",
+                refusal(
+                    publish(&exec_dir, &key, None),
+                    "an executable that is a directory",
+                ),
+            ),
+            (
+                "it is a symlink",
+                refusal(publish(&linked, &key, None), "a root file that is a link"),
+            ),
+            (
+                "it is not a regular file",
+                refusal(
+                    publish(&dir_root, &key, None),
+                    "a root file that is a directory",
+                ),
+            ),
+            (
+                "cannot write the signing key",
+                refusal(
+                    publish(&keyed, &odd.join("absent").join("store.key"), None),
+                    "a key under a directory that is not there",
+                ),
+            ),
         ];
         let failed: Vec<&(&str, String)> = said
             .iter()
@@ -2459,6 +2540,40 @@ mod tests {
             })
             .collect();
         assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// The root file a publish cannot write is named written out: the tree is the one the operator
+    /// named, and a line break in its path would start a line of its own that reads as sbx's.
+    #[test]
+    fn a_root_file_a_publish_cannot_write_is_named_written_out() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let forged = "sbx: note: forged";
+        let tmp = crate::testutil::TmpDir::new();
+        let tree = tmp.path().join(format!("odd\n{forged}"));
+        write_source_plugin(&tree, "pass", "secret-store");
+        std::fs::set_permissions(&tree, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // The failure provoked is a directory this process may not write, which a process allowed
+        // past the mode never meets: the probe asks this process rather than its uid. The mode is
+        // restored before anything is asserted.
+        let meets_it = std::fs::File::create(tree.join("probe"))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+        let published = meets_it.then(|| publish(&tree, &tmp.path().join("store.key"), Some(1)));
+        std::fs::set_permissions(&tree, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let Some(published) = published else {
+            skip_incapable!(
+                "skipping the unwritable-tree test: this process writes a directory without a \
+                 write bit"
+            );
+            return;
+        };
+        let refused = match published {
+            Ok(_) => panic!("a publish wrote into a tree it may not write"),
+            Err(why) => why,
+        };
+        assert!(
+            refused.contains("cannot write") && !refused.lines().any(|l| l.starts_with(forged)),
+            "{refused}"
+        );
     }
 
     /// A stores directory that cannot be read is an error, not an empty listing: "none is
