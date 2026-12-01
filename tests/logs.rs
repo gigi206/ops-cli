@@ -1429,6 +1429,41 @@ fn the_merged_view_narrows_by_feed_and_refuses_a_name_no_feed_answers_to() {
     );
 }
 
+/// The name `--feed` refuses is typed, so the refusal writes it out: a line break in it would
+/// otherwise start a line of its own on the terminal, one that could pass for sbx's.
+#[test]
+fn a_feed_name_no_feed_answers_to_is_written_out() {
+    let dir = TmpDir::new("l");
+    let data = dir.path();
+    let standin = Standin::new();
+    let pid = standin.pid();
+    common::write_session_record(data, pid, "project", Path::new("/tmp/demo-app"));
+    serve_lens(
+        data,
+        "fs",
+        pid,
+        &["event seq=1 at=1700000000400 kind=write path=./kept.rs"],
+    );
+    let forged = "sbx: note: forged";
+    let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+        .args([
+            "logs",
+            &pid.to_string(),
+            "--feed",
+            &format!("odd\n{forged}"),
+        ])
+        .env("XDG_DATA_HOME", data)
+        .output()
+        .expect("run the merged view");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("no feed named"), "{err}");
+    assert!(
+        !err.lines().any(|l| l.starts_with(forged)),
+        "the typed name started a line of its own: {err}"
+    );
+}
+
 /// A session recording nothing at all is said so, not shown as an empty view — which would read as
 /// an agent that did nothing rather than one nobody was watching.
 #[test]

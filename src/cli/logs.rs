@@ -1059,10 +1059,14 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
     let mut feeds = feeds_for(data_dir, pid);
     if let Some(names) = &only {
         // A name nobody answers to is a typo, and silently showing fewer feeds than asked for is the
-        // one failure this view cannot afford — the reader would read absence as quiet.
+        // one failure this view cannot afford — the reader would read absence as quiet. The name is
+        // typed, so the refusal writes it out.
         let known: Vec<&str> = feeds.iter().map(|f| f.name).collect();
         if let Some(bad) = names.iter().find(|n| !known.contains(&n.as_str())) {
-            diag::error(&format!("sbx: logs: no feed named `{bad}`"));
+            diag::error(&format!(
+                "sbx: logs: no feed named `{}`",
+                diag::visible(bad)
+            ));
             diag::hint(&format!("       the feeds are: {}.", known.join(", ")));
             return ExitCode::from(2);
         }
