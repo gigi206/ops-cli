@@ -355,7 +355,7 @@ impl EngineMiss {
                 sibling: None,
             } => format!(
                 "{what} refused: {env} names {}, which sbx will not run",
-                path.display()
+                crate::diag::visible_path(path)
             ),
             EngineMiss::Refused {
                 env,
@@ -363,8 +363,8 @@ impl EngineMiss {
                 sibling: Some(sibling),
             } => format!(
                 "{what} refused: {} sits beside the {} that {env} names, and sbx will not run it",
-                sibling.display(),
-                path.display()
+                crate::diag::visible_path(sibling),
+                crate::diag::visible_path(path)
             ),
         }
     }
@@ -816,6 +816,43 @@ pub(crate) fn resolve_git() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refused engine override is named by the path its variable gives, and the variable is the
+    /// invoker's to set: a line break in the path, or in the refused sibling's, is written out
+    /// rather than starting a line that reads as sbx's.
+    #[test]
+    fn a_refused_engine_override_is_named_written_out() {
+        let forged = "sbx: note: forged";
+        let path = PathBuf::from(format!("/opt/nix\n{forged}/bin/nix"));
+        let said = [
+            EngineMiss::Refused {
+                env: ENGINE_OVERRIDE_ENV,
+                path: path.clone(),
+                sibling: None,
+            }
+            .clause("nix"),
+            EngineMiss::Refused {
+                env: ENGINE_OVERRIDE_ENV,
+                path: PathBuf::from("/opt/nix/bin/nix"),
+                sibling: Some(PathBuf::from(format!("/opt/nix/bin\n{forged}/nix-store"))),
+            }
+            .clause("nix"),
+            EngineMiss::Refused {
+                env: ENGINE_OVERRIDE_ENV,
+                path,
+                sibling: Some(PathBuf::from("/opt/nix/bin/nix-store")),
+            }
+            .clause("nix"),
+        ];
+        let failed: Vec<&String> = said
+            .iter()
+            .filter(|text| {
+                !text.starts_with("nix refused")
+                    || text.lines().any(|line| line.starts_with(forged))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
     use crate::testutil::TmpDir;
 
     /// The exec shim keeps its own exit code when stderr cannot take its message. The code is what
