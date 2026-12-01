@@ -753,12 +753,18 @@ pub(crate) fn verdict_for_hash(
         Err(_) if std::fs::symlink_metadata(&marker).is_ok() => return TrustState::Changed,
         Err(_) => return TrustState::Untrusted,
     };
-    // Marker layout: line 1 = canonical path, line 2 = stored content hash. A
-    // marker that exists but is malformed (the hash line missing — a truncated
-    // write or manual edit) still proves a trust WAS recorded, so it is reported
-    // `Changed` (re-approval needed), never `Untrusted` (never approved).
-    let stored_hash = match contents.lines().nth(1) {
-        Some(h) => h.trim(),
+    // Marker layout: the canonical path, then the stored content hash, each ending in a line
+    // break. The hash is read from the end: the path is the project's to spell and may hold line
+    // breaks of its own, so a line counted from the start could be one the path put there, and a
+    // directory name carrying a hash would then approve whatever bytes hash to it. A marker that
+    // exists but is malformed (the hash line missing — a truncated write or manual edit) still
+    // proves a trust WAS recorded, so it is reported `Changed` (re-approval needed), never
+    // `Untrusted` (never approved).
+    let stored_hash = match contents
+        .strip_suffix('\n')
+        .and_then(|c| c.rsplit_once('\n'))
+    {
+        Some((_, h)) => h.trim(),
         None => return TrustState::Changed,
     };
     if stored_hash == current_hash {
@@ -1899,6 +1905,32 @@ mod tests {
         let marker = marker_path(store.path(), &cfg).expect("a UTF-8 fixture path");
         std::fs::write(marker, b"/some/path\n").unwrap();
         assert_eq!(state(store.path(), &cfg), TrustState::Changed);
+    }
+
+    /// The path a marker records is the project's to spell, line breaks included, and the hash
+    /// after it is the one that was approved. A directory name carrying the hash of other bytes,
+    /// between two line breaks, must not stand in for it: those bytes were never shown to anyone.
+    #[test]
+    fn a_line_break_in_the_path_does_not_stand_in_for_the_approved_hash() {
+        let store = TmpDir::new();
+        let proj = TmpDir::new();
+        let unseen = b"[network]\nmode = \"allow\"\n";
+        let dir = proj.join(&format!("p\n{}\nq", content_hash(unseen, &[])));
+        std::fs::create_dir(&dir).unwrap();
+        let cfg = dir.join(".sbx.toml");
+        std::fs::write(&cfg, b"[env]\nX = \"1\"\n").unwrap();
+        trust(store.path(), &cfg).unwrap();
+        assert_eq!(
+            state(store.path(), &cfg),
+            TrustState::Trusted,
+            "the approved bytes"
+        );
+        std::fs::write(&cfg, unseen).unwrap();
+        assert_eq!(
+            state(store.path(), &cfg),
+            TrustState::Changed,
+            "bytes never approved"
+        );
     }
 
     /// A marker that is there and cannot be read is a recorded trust like a malformed one, so it
