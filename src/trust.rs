@@ -305,8 +305,8 @@ pub(crate) fn sops_inputs_for(config_path: &Path, sbx_bytes: &[u8]) -> io::Resul
             Ok(bytes) => {
                 total += bytes.len();
                 if total > MAX_SOPS_BYTES {
-                    // Opens with a file, as the gate's refusals do, since `sbx trust` prefixes an
-                    // action alone (`cannot trust {e}`).
+                    // Opens with a file, written out as the gate's refusals write it, since `sbx
+                    // trust` prefixes an action alone (`cannot trust {e}`).
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         format!(
@@ -314,7 +314,7 @@ pub(crate) fn sops_inputs_for(config_path: &Path, sbx_bytes: &[u8]) -> io::Resul
                              the project come to more than {MAX_SOPS_BYTES} bytes, a file counted \
                              once for each way it is spelled; name fewer, or keep some outside \
                              the project and name them by their absolute path",
-                            path.display(),
+                            crate::diag::visible_path(&path),
                             crate::config::PROJECT_CONFIG
                         ),
                     ));
@@ -919,14 +919,16 @@ fn trust_inner(
     // carries. The two reads get that from the safety gate, which is also the only layer that knows
     // *which* of the two files failed (the config, or the sibling mise file its hash covers); the
     // store-side failures are given it here, plus the store path, because "the marker could not be
-    // written" is a different fact from "this file cannot be read" and the reader needs both.
+    // written" is a different fact from "this file cannot be read" and the reader needs both. Each
+    // path is written out ([`crate::diag::visible_path`]), as the gate writes it: the project's
+    // directory and the state directory the store sits under can carry a line break.
     let store_err = |e: io::Error| {
         io::Error::new(
             e.kind(),
             format!(
                 "{}: cannot write its trust marker under {}: {e}",
-                config_path.display(),
-                store_dir.display()
+                crate::diag::visible_path(config_path),
+                crate::diag::visible_path(store_dir)
             ),
         )
     };
@@ -952,7 +954,7 @@ fn trust_inner(
             format!(
                 "{}: a mise or sops file its trust covers is not the one sbx read before writing, \
                  so the trust marker would cover content that was never reviewed",
-                config_path.display()
+                crate::diag::visible_path(config_path)
             ),
         ));
     }
@@ -984,7 +986,7 @@ fn trust_inner(
             io::ErrorKind::InvalidInput,
             format!(
                 "{}: cannot record trust for a path that is not valid UTF-8",
-                config_path.display()
+                crate::diag::visible_path(config_path)
             ),
         ));
     };
@@ -1208,6 +1210,35 @@ mod tests {
             TrustState::Trusted,
             "the bootstrap save blessed a file the user never reviewed"
         );
+    }
+
+    /// A covered file the gate did not read is refused with the config written out. `config set
+    /// --trust` composes a config that can name a sops file the gate never hashed, and a line break
+    /// in the project's directory would start a line that reads as sbx's own.
+    #[test]
+    fn a_covered_file_the_gate_did_not_read_is_refused_with_the_config_written_out() {
+        let forged = "sbx: note: forged";
+        let dir = crate::testutil::TmpDir::new();
+        let proj = dir.path().join(format!("o\n{forged}"));
+        std::fs::create_dir(&proj).expect("a project directory with a line break");
+        let config = proj.join(crate::config::PROJECT_CONFIG);
+        std::fs::write(proj.join("s.enc.yaml"), b"sops: {}\n").expect("the sops file it names");
+        let composed = "[env]\nX = \"sops://s.enc.yaml#k\"\n";
+        std::fs::write(&config, composed).expect("write the composed config");
+
+        let err = trust_written(
+            &dir.path().join("store"),
+            &config,
+            composed.as_bytes(),
+            &MiseInputs::new(),
+        )
+        .expect_err("a sops file the gate did not read is refused")
+        .to_string();
+        assert!(
+            err.contains("is not the one sbx read before writing"),
+            "{err}"
+        );
+        assert!(!err.lines().any(|l| l.starts_with(forged)), "{err}");
     }
 
     /// Trust attests to the bytes the caller wrote, not to whatever is on disk afterwards.

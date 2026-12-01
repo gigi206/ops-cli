@@ -360,6 +360,71 @@ fn trust_refuses_a_world_writable_mise_file() {
     assert_eq!(marker_count(state.path()), 0, "nothing trusted");
 }
 
+/// A path a trust cannot be recorded for is written out: a line break in the project's directory,
+/// or in the state directory the store sits under, would start a line that reads as sbx's own. Each
+/// refusal `sbx trust` prints for it is a row: the sops files the config names coming to more than
+/// their ceiling, a store that cannot be created, and a path that is not valid UTF-8.
+#[test]
+fn a_path_a_trust_cannot_be_recorded_for_is_written_out() {
+    use std::os::unix::ffi::OsStrExt;
+    let forged = "sbx: note: forged";
+    let state = TmpDir::new("trust");
+    let proj = TmpDir::new("trust");
+    let project = |name: &[u8]| {
+        let dir = proj.path().join(std::ffi::OsStr::from_bytes(name));
+        std::fs::create_dir(&dir).expect("a project directory with a line break");
+        dir
+    };
+    // Eight spellings of one 512 KiB file come to the 4 MiB the sops files a config names may
+    // total together, and the byte of `tail.enc` goes past it.
+    let sops = project(format!("s\n{forged}").as_bytes());
+    std::fs::write(sops.join("secret.enc"), vec![b'x'; 512 * 1024]).unwrap();
+    std::fs::write(sops.join("tail.enc"), b"x").unwrap();
+    let mut refs = String::from("x = [\n");
+    for i in 0..8 {
+        std::fs::create_dir(sops.join(format!("d{i}"))).unwrap();
+        refs.push_str(&format!("  \"sops://d{i}/../secret.enc#k\",\n"));
+    }
+    std::fs::write(
+        sops.join(".sbx.toml"),
+        format!("{refs}  \"sops://tail.enc#k\",\n]\n"),
+    )
+    .unwrap();
+    // The store's parent is a regular file, so its `mkdir` is refused whatever the uid.
+    let store = project(format!("m\n{forged}").as_bytes());
+    let blocked = state.path().join(format!("b\n{forged}"));
+    std::fs::create_dir(&blocked).unwrap();
+    std::fs::write(blocked.join("sbx"), b"not a directory\n").unwrap();
+    let mut invalid = format!("u\n{forged}").into_bytes();
+    invalid.push(0xff);
+    let invalid = project(&invalid);
+    for dir in [&store, &invalid] {
+        std::fs::write(dir.join(".sbx.toml"), b"x = 1\n").unwrap();
+    }
+
+    let failed: Vec<String> = [
+        (&sops, state.path().to_path_buf(), "come to more than"),
+        (&store, blocked, "cannot write its trust marker under"),
+        (&invalid, state.path().to_path_buf(), "not valid UTF-8"),
+    ]
+    .into_iter()
+    .filter_map(|(dir, state_home, phrase)| {
+        let out = sbx()
+            .arg("trust")
+            .arg("--yes")
+            .arg(dir.join(".sbx.toml"))
+            .env("XDG_STATE_HOME", &state_home)
+            .output()
+            .expect("spawn sbx trust");
+        let err = String::from_utf8_lossy(&out.stderr);
+        (!err.contains(phrase) || err.lines().any(|l| l.starts_with(forged)))
+            .then(|| format!("{phrase}: exit {:?}\n{err}", out.status.code()))
+    })
+    .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert_eq!(marker_count(state.path()), 0, "nothing trusted");
+}
+
 /// A refusal quotes the path a project's `.sbx.toml` names, and the project chose every byte of
 /// it. `sbx trust` prints that refusal before any review, so a name carrying an escape sequence or
 /// a right-to-left override must reach the terminal written out rather than obeyed.
