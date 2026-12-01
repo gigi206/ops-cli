@@ -2706,3 +2706,120 @@ fn app_export_does_not_write_through_a_symlink_at_its_destination() {
     let written = std::fs::read_to_string(&out_path).unwrap();
     assert!(written.contains("cmd = \"demo\""), "{written}");
 }
+
+/// `app prune --all --yes` run while a launch holds `lock` shared: what it wrote to stderr, the
+/// lock let go once it says it waits for it, or after a minute with nothing said.
+fn prune_behind_a_held_lock(mut cmd: std::process::Command, lock: &Path) -> String {
+    use std::io::BufRead as _;
+    let held = std::fs::File::create(lock).unwrap();
+    held.lock_shared().unwrap();
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn sbx app prune");
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut lines = Vec::new();
+    while let Ok(line) = rx.recv_timeout(std::time::Duration::from_secs(60)) {
+        let waiting = line.contains("store lock");
+        lines.push(line);
+        if waiting {
+            break;
+        }
+    }
+    drop(held);
+    lines.extend(rx.iter());
+    child.wait().expect("wait for sbx app prune");
+    lines.join("\n")
+}
+
+/// What `app prune --all` names on stderr is written out. Every app it sweeps is a directory under
+/// the data directory and every project a tree id there, so either can hold a line break when made
+/// by hand, as can the data directory itself; each would otherwise start a line that reads as sbx's
+/// own.
+#[test]
+fn what_a_prune_of_every_app_names_is_written_out() {
+    let forged = "sbx: note: forged";
+    let odd = format!("x\n{forged}");
+    let data = |fx: &Project| fx.data_home.path().join("sbx");
+    let stderr = |out: std::process::Output| String::from_utf8_lossy(&out.stderr).into_owned();
+    let mut rows = Vec::new();
+
+    // A project config that cannot be read holds back every app's undeclared tools, by name.
+    let fx = Project::new("app");
+    std::fs::create_dir_all(data(&fx).join("apps").join(&odd).join("home")).unwrap();
+    fx.write_project("x = \n");
+    rows.push((
+        "cannot be read whole",
+        stderr(fx.run(&["app", "prune", "--all"])),
+    ));
+
+    // An activation record that cannot be read leaves a home's stale versions alone, by app and by
+    // project.
+    for home in [
+        format!("apps/{odd}/home"),
+        format!("projects/{odd}/apps/demo/home"),
+    ] {
+        let fx = Project::new("app");
+        std::fs::create_dir_all(data(&fx).join(home).join(".config/mise/config.toml")).unwrap();
+        let out = fx.run(&["app", "prune", "--all", "--stale"]);
+        rows.push(("Its stale versions are left alone", stderr(out)));
+    }
+
+    // So does one that governs a project's pool, which is named by the project.
+    let fx = Project::new("app");
+    let tree = data(&fx).join("projects").join(&odd);
+    std::fs::create_dir_all(tree.join("apps/demo/mise")).unwrap();
+    std::fs::write(tree.join("project"), fx.proj.path().as_os_str().as_bytes()).unwrap();
+    std::fs::create_dir_all(data(&fx).join("apps/demo/home/.config/mise/config.toml")).unwrap();
+    let out = fx.run(&["app", "prune", "--all", "--stale"]);
+    rows.push(("mise pool: ", stderr(out)));
+
+    // A project store that cannot be locked is named by the app that has a tree in it.
+    let fx = Project::new("app");
+    let tree = data(&fx).join("projects/p1");
+    std::fs::create_dir_all(tree.join("apps").join(&odd).join("home")).unwrap();
+    std::fs::create_dir(tree.join("store.lock")).unwrap();
+    let out = fx.run(&["app", "prune", "--all", "--yes"]);
+    rows.push(("cannot lock a project store", stderr(out)));
+
+    // A launch holding that lock is waited for, by the app's name and the lock's path.
+    let fx = Project::new("app");
+    let tree = data(&fx).join("projects/p1");
+    std::fs::create_dir_all(tree.join("apps").join(&odd).join("home")).unwrap();
+    let cmd = fx.cmd(&["app", "prune", "--all", "--yes"]);
+    rows.push((
+        "waiting for the project's store lock",
+        prune_behind_a_held_lock(cmd, &tree.join("store.lock")),
+    ));
+    let fx = Project::new("app");
+    let home = fx.scratch().join(&odd);
+    let tree = home.join("sbx/projects/p1");
+    std::fs::create_dir_all(tree.join("apps/demo/home")).unwrap();
+    let mut cmd = fx.cmd(&["app", "prune", "--all", "--yes"]);
+    cmd.env("XDG_DATA_HOME", &home);
+    rows.push((
+        "waiting for the project's store lock",
+        prune_behind_a_held_lock(cmd, &tree.join("store.lock")),
+    ));
+
+    let failed: Vec<_> = rows
+        .into_iter()
+        .filter(|(phrase, err)| {
+            !err.contains(phrase) || err.lines().any(|line| line.starts_with(forged))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}

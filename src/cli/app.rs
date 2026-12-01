@@ -2566,11 +2566,14 @@ fn app_prune(args: &[OsString]) -> ExitCode {
     };
 
     for app_name in &targets {
+        // The name as each diagnostic below gives it: under `--all` it is a directory's under the
+        // data directory, so a line break in it is written out.
+        let shown = diag::visible(app_name);
         let homes = match sandbox::inspect::app_home_dirs(layout.data_dir(), app_name) {
             Ok(homes) => homes,
             Err(e) => {
                 diag::error(&format!(
-                    "sbx: app prune: {e}, so the homes of '{app_name}' there cannot be found"
+                    "sbx: app prune: {e}, so the homes of '{shown}' there cannot be found"
                 ));
                 had_error = true;
                 continue;
@@ -2595,15 +2598,15 @@ fn app_prune(args: &[OsString]) -> ExitCode {
         let _locks = if apply {
             match sandbox::lock_app_projects(&layout, app_name, &|lock| {
                 diag::note(&format!(
-                    "waiting for the project's store lock `{}`, which a launch of '{app_name}' \
+                    "waiting for the project's store lock `{}`, which a launch of '{shown}' \
                      holds until its session is recorded",
-                    lock.display()
+                    diag::visible_path(lock)
                 ))
             }) {
                 Ok(held) => held,
                 Err(e) => {
                     diag::error(&format!(
-                        "sbx: app prune: cannot lock a project store '{app_name}' has a tree in \
+                        "sbx: app prune: cannot lock a project store '{shown}' has a tree in \
                          ({e}); not pruning it."
                     ));
                     if all {
@@ -2623,7 +2626,7 @@ fn app_prune(args: &[OsString]) -> ExitCode {
                     let rest = if all { " or the apps after it" } else { "" };
                     diag::error(&format!(
                         "sbx app prune: cannot read the session registry ({e}) — not pruning \
-                         '{app_name}'{rest}, because a live session cannot be ruled out."
+                         '{shown}'{rest}, because a live session cannot be ruled out."
                     ));
                     // Under `--all` the apps already pruned are reported with the rest of the
                     // sweep; none after this one can be proven idle any more.
@@ -2712,7 +2715,7 @@ fn app_prune(args: &[OsString]) -> ExitCode {
                 if taken.is_empty() {
                     continue;
                 }
-                let location = format!("project {} mise pool", pool.project_id);
+                let location = pool_location(&pool.project_id);
                 if all {
                     outln!("{n}{app_name}{r} {dim}{location}:{r}");
                 } else {
@@ -2739,7 +2742,7 @@ fn app_prune(args: &[OsString]) -> ExitCode {
             let specs = match sandbox::mise_tool_specs(&home.dir.join(".config/mise/config.toml")) {
                 Ok(specs) => specs,
                 Err(e) => {
-                    unread.push(format!("{app_name} {}: {e}", home_location(home)));
+                    unread.push(format!("{shown} {}: {e}", home_location(home)));
                     continue;
                 }
             };
@@ -2812,16 +2815,13 @@ fn app_prune(args: &[OsString]) -> ExitCode {
             let specs = match wanted() {
                 Ok(specs) => specs,
                 Err(e) => {
-                    unread.push(format!(
-                        "{app_name} project {} mise pool: {e}",
-                        pool.project_id
-                    ));
+                    unread.push(format!("{shown} {}: {e}", pool_location(&pool.project_id)));
                     continue;
                 }
             };
             let stale_versions =
                 sandbox::prune_stale_versions(&pool.dir, Path::new("installs"), &specs, apply);
-            let where_ = format!("project {} mise pool", pool.project_id);
+            let where_ = pool_location(&pool.project_id);
             report_stale(&stale_versions, app_name, &where_, all, &pal, &mut totals);
         }
     }
@@ -2858,10 +2858,11 @@ fn app_prune(args: &[OsString]) -> ExitCode {
                 }
             }
         }
+        let names: Vec<String> = held.iter().map(|name| diag::visible(name)).collect();
         diag::note(&format!(
             "sbx: app prune: the undeclared mise tools of {} are left alone, since the \
              configuration that declares them cannot be read whole as it stands",
-            held.join(", ")
+            names.join(", ")
         ));
         had_error = true;
     }
@@ -2974,13 +2975,23 @@ fn live_app(
 }
 
 /// Which of an app's homes a report line is about: its one global home, or the home it has in one
-/// project, named by the project's tree id.
+/// project, named by the project's tree id. The id is a directory's name under the data directory,
+/// so a line break in it is written out.
 fn home_location(home: &sandbox::inspect::AppHome) -> String {
     if home.global {
         "global home".to_string()
     } else {
-        format!("project {} home", home.project_id.as_deref().unwrap_or("?"))
+        format!(
+            "project {} home",
+            diag::visible(home.project_id.as_deref().unwrap_or("?"))
+        )
     }
+}
+
+/// The per-project mise pool a report line is about, named by the project's tree id as
+/// [`home_location`] names a home.
+fn pool_location(project_id: &str) -> String {
+    format!("project {} mise pool", diag::visible(project_id))
 }
 
 /// Print one pool's stale versions and fold them into the run's totals. Written once because the
