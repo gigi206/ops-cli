@@ -7629,5 +7629,33 @@ fn what_a_config_verb_names_is_written_out() {
             failed.push((phrase, err));
         }
     }
+    // A write to a file that was trusted re-arms its gate, and the hint after the warning names the
+    // file on a line of its own.
+    let rearm = fx.stage_editor("#!/bin/sh\nprintf '# edited\\n' >> \"$1\"\n");
+    for (file, mut cmd) in [
+        (
+            "t1.toml",
+            config(&[set, c, lf.join("t1.toml").as_os_str(), o("env.Y"), o("2")]),
+        ),
+        (
+            "t2.toml",
+            editing(rearm, &[edit, c, lf.join("t2.toml").as_os_str()]),
+        ),
+    ] {
+        let first = config(&[set, c, lf.join(file).as_os_str(), trust, o("env.X"), o("1")])
+            .output()
+            .expect("spawn sbx config");
+        assert!(
+            first.status.success(),
+            "{}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        let out = cmd.output().expect("spawn sbx config");
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        let hint = |line: &str| line.contains("a launch stops") && line.contains("what changed");
+        if !err.lines().any(hint) {
+            failed.push(("a launch stops", err));
+        }
+    }
     assert!(failed.is_empty(), "{failed:#?}");
 }

@@ -1020,8 +1020,7 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
                 path.display()
             ));
             diag::hint(&format!(
-                "       a launch stops until you run `sbx trust {}`, which shows what changed",
-                path.display()
+                "       a launch stops until you run `sbx trust {shown}`, which shows what changed"
             ));
         }
     } else if holds_security_fields(&path) {
@@ -1096,8 +1095,7 @@ fn report_write_trust(
             path.display()
         ));
         diag::hint(&format!(
-            "       a launch stops until you run `sbx trust {}`, which shows what changed",
-            path.display()
+            "       a launch stops until you run `sbx trust {shown}`, which shows what changed"
         ));
     } else if is_security_key(key) {
         diag::note(&format!(
