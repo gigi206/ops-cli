@@ -644,7 +644,10 @@ fn path_cmd(args: &[OsString]) -> ExitCode {
         match a.to_str() {
             Some("--json") => json = true,
             Some(other) => {
-                diag::error(&format!("sbx: path: unknown argument `{other}`"));
+                diag::error(&format!(
+                    "sbx: path: unknown argument `{}`",
+                    diag::visible(other)
+                ));
                 diag::hint("       run `sbx help path` for usage.");
                 return ExitCode::from(2);
             }

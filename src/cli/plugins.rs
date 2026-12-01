@@ -1022,7 +1022,7 @@ fn plugins_store_add(args: &[OsString]) -> ExitCode {
             other => {
                 diag::error(&format!(
                     "sbx: unexpected argument '{}'",
-                    other.unwrap_or("(non-UTF-8)")
+                    diag::visible(other.unwrap_or("(non-UTF-8)"))
                 ));
                 errln!("{usage}");
                 return ExitCode::from(2);
@@ -1279,7 +1279,10 @@ fn plugins_store_publish(args: &[OsString]) -> ExitCode {
                 }
             }
             Some(flag) if flag.starts_with('-') => {
-                diag::error(&format!("sbx: unexpected argument '{flag}'"));
+                diag::error(&format!(
+                    "sbx: unexpected argument '{}'",
+                    diag::visible(flag)
+                ));
                 errln!("{usage}");
                 return ExitCode::from(2);
             }
@@ -1354,7 +1357,10 @@ fn plugins_store_update(args: &[OsString]) -> ExitCode {
     let only = match parse_store_update_args(args) {
         Ok(only) => only,
         Err(bad) => {
-            diag::error(&format!("sbx: unexpected argument '{bad}'"));
+            diag::error(&format!(
+                "sbx: unexpected argument '{}'",
+                diag::visible(&bad)
+            ));
             errln!(
                 "sbx: usage: {}",
                 help::synopsis_of(&["plugins", "store", "update"])
@@ -1473,7 +1479,10 @@ fn plugins_store_install(args: &[OsString]) -> ExitCode {
     let operands = match parse_store_install_args(args) {
         Ok(operands) => operands,
         Err(bad) => {
-            diag::error(&format!("sbx: unexpected argument '{bad}'"));
+            diag::error(&format!(
+                "sbx: unexpected argument '{}'",
+                diag::visible(&bad)
+            ));
             errln!(
                 "sbx: usage: {}",
                 help::synopsis_of(&["plugins", "store", "install"])
@@ -1605,7 +1614,7 @@ fn plugins_store_verify(args: &[OsString]) -> ExitCode {
             other => {
                 diag::error(&format!(
                     "sbx: unexpected argument '{}'",
-                    other.unwrap_or("(non-UTF-8)")
+                    diag::visible(other.unwrap_or("(non-UTF-8)"))
                 ));
                 errln!("{usage}");
                 return ExitCode::from(2);
@@ -1675,7 +1684,7 @@ fn plugins_store_rekey(args: &[OsString]) -> ExitCode {
             other => {
                 diag::error(&format!(
                     "sbx: unexpected argument '{}'",
-                    other.unwrap_or("(non-UTF-8)")
+                    diag::visible(other.unwrap_or("(non-UTF-8)"))
                 ));
                 errln!("{usage}");
                 return ExitCode::from(2);
@@ -1803,7 +1812,10 @@ fn plugins_store_list_cmd(args: &[OsString]) -> ExitCode {
     let (only_installed, only_store) = match parse_store_list_args(args) {
         Ok(parsed) => parsed,
         Err(bad) => {
-            diag::error(&format!("sbx: unexpected argument '{bad}'"));
+            diag::error(&format!(
+                "sbx: unexpected argument '{}'",
+                diag::visible(&bad)
+            ));
             errln!(
                 "sbx: usage: {}",
                 help::synopsis_of(&["plugins", "store", "list"])
@@ -2118,7 +2130,10 @@ fn plugins_remove(args: &[OsString]) -> ExitCode {
     for arg in args {
         match arg.to_str() {
             Some(tok) if tok.starts_with('-') => {
-                diag::error(&format!("sbx: plugins rm: unknown option `{tok}`"));
+                diag::error(&format!(
+                    "sbx: plugins rm: unknown option `{}`",
+                    diag::visible(tok)
+                ));
                 diag::error(&format!(
                     "sbx: usage: {}",
                     help::synopsis_of(&["plugins", "rm"])

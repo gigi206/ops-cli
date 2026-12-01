@@ -537,6 +537,40 @@ fn a_token_a_parser_refuses_is_written_out() {
         (&["test", "proc", flag], "test proc: unknown option"),
         (&["test", "fs", flag], "test fs: unknown option"),
         (&["search", flag], "search: unknown flag"),
+        (&["bundle", "rm", flag], "bundle rm: unknown option"),
+        (&["bundle", flag], "bundle: unknown flag"),
+        (&["bundle", "export", flag], "bundle export: unknown flag"),
+        (&["net", "groups", flag], "net groups: unknown flag"),
+        (
+            &["net", "groups", "export", flag],
+            "net groups export: unknown flag",
+        ),
+        (&["projects", "ls", flag], "projects: unknown argument"),
+        (&["projects", "rm", flag], "projects rm: unknown flag"),
+        (&["store", flag], "store: unknown argument"),
+        (&["session", "stop", flag], "unknown option"),
+        (&["help", flag], "help: unknown option"),
+        (&["path", flag], "path: unknown argument"),
+        (&["proc", "rules", word], "proc rules: unexpected argument"),
+        (
+            &["proc", "pending", "allow", "999999.1", word],
+            "takes a single id",
+        ),
+        (&["untrust", flag], "untrust takes no option"),
+        (&["plugins", "store", "add", flag], "unexpected argument"),
+        (
+            &["plugins", "store", "publish", flag],
+            "unexpected argument",
+        ),
+        (&["plugins", "store", "update", flag], "unexpected argument"),
+        (
+            &["plugins", "store", "install", flag],
+            "unexpected argument",
+        ),
+        (&["plugins", "store", "verify", flag], "unexpected argument"),
+        (&["plugins", "store", "rekey", flag], "unexpected argument"),
+        (&["plugins", "store", "list", flag], "unexpected argument"),
+        (&["plugins", "rm", flag], "plugins rm: unknown option"),
     ];
     let mut wrong = Vec::new();
     for (args, refusal) in cases {

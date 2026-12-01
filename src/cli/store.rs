@@ -142,7 +142,10 @@ pub(crate) fn store_cmd(args: &[OsString]) -> ExitCode {
             Some("--json") => json = true,
             Some("--shared") => shared = true,
             Some(other) => {
-                diag::error(&format!("sbx: store: unknown argument `{other}`"));
+                diag::error(&format!(
+                    "sbx: store: unknown argument `{}`",
+                    diag::visible(other)
+                ));
                 diag::hint("       run `sbx help store` for usage.");
                 return ExitCode::from(2);
             }

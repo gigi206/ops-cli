@@ -23,7 +23,10 @@ pub(super) fn net_groups_list(args: &[OsString]) -> ExitCode {
         match arg.to_str() {
             Some("--json") => json = true,
             Some(s) if s.starts_with('-') => {
-                diag::error(&format!("sbx: net groups: unknown flag `{s}`"));
+                diag::error(&format!(
+                    "sbx: net groups: unknown flag `{}`",
+                    diag::visible(s)
+                ));
                 diag::error(&format!(
                     "sbx: usage: {}",
                     help::synopsis_of(&["net", "groups"])
@@ -126,7 +129,10 @@ pub(super) fn net_groups_export(args: &[OsString]) -> ExitCode {
                 out_dir = Some(PathBuf::from(v));
             }
             Some(s) if s.starts_with('-') => {
-                diag::error(&format!("sbx: net groups export: unknown flag `{s}`"));
+                diag::error(&format!(
+                    "sbx: net groups export: unknown flag `{}`",
+                    diag::visible(s)
+                ));
                 diag::error(&format!(
                     "sbx: usage: {}",
                     help::synopsis_of(&["net", "groups", "export"])

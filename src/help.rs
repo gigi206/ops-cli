@@ -282,8 +282,9 @@ pub fn dispatch(args: &[OsString]) -> ExitCode {
             "--help" | "-h" if options => {}
             flag if options && flag.starts_with('-') => {
                 crate::diag::error(&format!(
-                    "sbx: help: unknown option `{flag}`; run `sbx --help` for the list of \
-                     commands."
+                    "sbx: help: unknown option `{}`; run `sbx --help` for the list of \
+                     commands.",
+                    crate::diag::visible(flag)
                 ));
                 return ExitCode::from(2);
             }

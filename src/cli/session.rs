@@ -295,8 +295,9 @@ fn parse_stop_args(args: Vec<OsString>) -> Result<StopArgs, ExitCode> {
             // job is to kill things must not read a flag it does not know as a target.
             Some(flag) if !only_ids && flag.starts_with('-') => {
                 diag::error(&format!(
-                    "sbx: unknown option '{flag}' for `session stop` (ids are the PIDs shown by \
-                     `sbx session ls`; `--all` stops every session)."
+                    "sbx: unknown option '{}' for `session stop` (ids are the PIDs shown by \
+                     `sbx session ls`; `--all` stops every session).",
+                    diag::visible(flag)
                 ));
                 return Err(ExitCode::from(2));
             }

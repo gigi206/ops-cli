@@ -308,7 +308,7 @@ fn proc_rules(args: &[OsString]) -> ExitCode {
     if !parsed.positionals.is_empty() {
         diag::error(&format!(
             "sbx: proc rules: unexpected argument `{}`",
-            parsed.positionals[0]
+            diag::visible(&parsed.positionals[0])
         ));
         return ExitCode::from(2);
     }
@@ -540,7 +540,7 @@ fn proc_pending_answer(args: &[OsString], allow: bool) -> ExitCode {
             "sbx: proc pending {}: takes a single id, so {} is not honoured",
             if allow { "allow" } else { "deny" },
             match extra.to_str() {
-                Some(tok) => format!("`{tok}`"),
+                Some(tok) => format!("`{}`", diag::visible(tok)),
                 None => format!("{extra:?}"),
             }
         ));

@@ -41,7 +41,10 @@ fn projects_list_cmd(args: &[OsString]) -> ExitCode {
             Some("--json") => json = true,
             Some("--help") | Some("-h") => return help::show(&["projects"]),
             Some(other) => {
-                diag::error(&format!("sbx: projects: unknown argument `{other}`"));
+                diag::error(&format!(
+                    "sbx: projects: unknown argument `{}`",
+                    diag::visible(other)
+                ));
                 diag::hint("       run `sbx help projects` for usage.");
                 return ExitCode::from(2);
             }
@@ -81,7 +84,10 @@ fn projects_rm_cmd(args: &[OsString]) -> ExitCode {
             Some("-f") | Some("--force") => force = true,
             Some("--help") | Some("-h") => return help::show(&["projects"]),
             Some(flag) if flag.starts_with('-') => {
-                diag::error(&format!("sbx: projects rm: unknown flag `{flag}`"));
+                diag::error(&format!(
+                    "sbx: projects rm: unknown flag `{}`",
+                    diag::visible(flag)
+                ));
                 diag::hint("       run `sbx help projects` for usage.");
                 return ExitCode::from(2);
             }

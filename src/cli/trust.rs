@@ -519,7 +519,7 @@ pub(crate) fn untrust_cmd(args: Vec<OsString>) -> ExitCode {
         // A token with no text is named by its debug form, as `trust` names it.
         let named = bad
             .to_str()
-            .map_or_else(|| format!("{bad:?}"), |text| format!("'{text}'"));
+            .map_or_else(|| format!("{bad:?}"), |text| format!("'{}'", visible(text)));
         diag::error(&format!("sbx: untrust takes no option {named}"));
         errln!("sbx: usage: {}", help::synopsis_of(&["untrust"]));
         return ExitCode::from(2);

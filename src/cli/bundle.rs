@@ -49,7 +49,10 @@ fn bundle_rm(args: &[OsString]) -> ExitCode {
     for arg in args {
         match arg.to_str() {
             Some(s) if s.starts_with('-') => {
-                diag::error(&format!("sbx: bundle rm: unknown option `{s}`"));
+                diag::error(&format!(
+                    "sbx: bundle rm: unknown option `{}`",
+                    diag::visible(s)
+                ));
                 diag::error(&format!(
                     "sbx: usage: {}",
                     help::synopsis_of(&["bundle", "rm"])
@@ -151,7 +154,7 @@ fn bundle_list(args: &[OsString]) -> ExitCode {
         match arg.to_str() {
             Some("--json") => json = true,
             Some(s) if s.starts_with('-') => {
-                diag::error(&format!("sbx: bundle: unknown flag `{s}`"));
+                diag::error(&format!("sbx: bundle: unknown flag `{}`", diag::visible(s)));
                 diag::error(&format!("sbx: usage: {}", help::synopsis_of(&["bundle"])));
                 return ExitCode::from(2);
             }
@@ -682,7 +685,10 @@ fn bundle_export(args: &[OsString]) -> ExitCode {
                 }
             },
             Some(s) if s.starts_with('-') => {
-                diag::error(&format!("sbx: bundle export: unknown flag `{s}`"));
+                diag::error(&format!(
+                    "sbx: bundle export: unknown flag `{}`",
+                    diag::visible(s)
+                ));
                 diag::error(&format!(
                     "sbx: usage: {}",
                     help::synopsis_of(&["bundle", "export"])
