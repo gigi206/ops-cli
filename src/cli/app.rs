@@ -413,7 +413,8 @@ fn parse_app_launch(args: &[OsString]) -> Result<AppLaunch, ExitCode> {
                 None => {
                     if flag.starts_with('-') {
                         diag::error(&format!(
-                            "sbx: unknown flag {flag} — usage: {}",
+                            "sbx: unknown flag {} — usage: {}",
+                            diag::visible(&flag),
                             help::synopsis_of(&["app", "run"])
                         ));
                         return Err(ExitCode::from(2));
@@ -932,7 +933,8 @@ fn app_export(args: &[OsString]) -> ExitCode {
             },
             Some(flag) if flag.starts_with("--") => {
                 diag::error(&format!(
-                    "sbx: unknown flag '{flag}' (usage: {})",
+                    "sbx: unknown flag '{}' (usage: {})",
+                    diag::visible(flag),
                     help::synopsis_of(&["app", "export"])
                 ));
                 return ExitCode::from(2);
@@ -1038,7 +1040,10 @@ fn app_rm(args: &[OsString]) -> ExitCode {
             return ExitCode::from(2);
         }
         AppRmArgs::UnknownOption(tok) => {
-            diag::error(&format!("sbx: app rm: unknown option `{tok}`"));
+            diag::error(&format!(
+                "sbx: app rm: unknown option `{}`",
+                diag::visible(tok)
+            ));
             diag::error(&format!(
                 "sbx: usage: {}",
                 help::synopsis_of(&["app", "rm"])
@@ -2327,7 +2332,8 @@ fn parse_prune_args(args: &[OsString]) -> Result<PruneArgs, ExitCode> {
             // An entry really starting with `-` is unreachable this way, and reachable as `./-x`.
             if entry.starts_with('-') {
                 diag::error(&format!(
-                    "sbx: app prune: --drop takes an entry to remove, got the flag `{entry}`"
+                    "sbx: app prune: --drop takes an entry to remove, got the flag `{}`",
+                    diag::visible(entry)
                 ));
                 diag::hint("       name it as `sbx app show` lists it, e.g. `--drop .rustup`.");
                 return Err(ExitCode::from(2));
@@ -2344,15 +2350,19 @@ fn parse_prune_args(args: &[OsString]) -> Result<PruneArgs, ExitCode> {
             Some("-y") | Some("--yes") => apply = true,
             Some("--help") | Some("-h") => return Err(help::show(&["app", "prune"])),
             Some(flag) if flag.starts_with('-') => {
-                diag::error(&format!("sbx: app prune: unknown flag `{flag}`"));
+                diag::error(&format!(
+                    "sbx: app prune: unknown flag `{}`",
+                    diag::visible(flag)
+                ));
                 diag::hint("       run `sbx help app prune` for usage.");
                 return Err(ExitCode::from(2));
             }
             Some(n) if name.is_none() => name = Some(n.to_string()),
             Some(n) => {
                 diag::error(&format!(
-                    "sbx: app prune: name one app, not two (`{}` and `{n}`) — or use --all.",
-                    name.unwrap_or_default()
+                    "sbx: app prune: name one app, not two (`{}` and `{}`) — or use --all.",
+                    diag::visible(&name.unwrap_or_default()),
+                    diag::visible(n)
                 ));
                 return Err(ExitCode::from(2));
             }

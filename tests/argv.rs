@@ -496,3 +496,38 @@ fn a_name_only_verb_refuses_an_option_in_the_name_slot() {
         assert!(out.contains("--json"), "{out}");
     }
 }
+
+/// A refusal quotes the token it refuses, and the token is whatever was typed: one carrying a line
+/// break, printed as it came, ended the refusal partway and opened a line of its own, in sbx's
+/// voice, that sbx never wrote. A refused token is written out, so the refusal stays one line.
+///
+/// Each row hands its parser the token in the shape that parser refuses: flag-shaped for an unknown
+/// flag, bare where a second name is the mistake.
+#[test]
+fn a_token_a_parser_refuses_is_written_out() {
+    let home = TmpDir::new("argv");
+    let forged = "sbx: note: forged";
+    let (flag, dash, word) = (
+        format!("--x\n{forged}"),
+        format!("-x\n{forged}"),
+        format!("x\n{forged}"),
+    );
+    let (flag, dash, word) = (flag.as_str(), dash.as_str(), word.as_str());
+    let cases: &[(&[&str], &str)] = &[
+        (&["app", "run", flag], "sbx: unknown flag"),
+        (&["app", "export", flag], "sbx: unknown flag"),
+        (&["app", "rm", flag], "app rm: unknown option"),
+        (&["app", "prune", "--drop", dash], "got the flag"),
+        (&["app", "prune", flag], "app prune: unknown flag"),
+        (&["app", "prune", "demo", word], "name one app, not two"),
+        (&["app", "prune", word, "demo"], "name one app, not two"),
+    ];
+    let mut wrong = Vec::new();
+    for (args, refusal) in cases {
+        let (code, out) = run(args, home.path());
+        if code != 2 || !out.contains(refusal) || out.lines().any(|l| l.starts_with(forged)) {
+            wrong.push(format!("`sbx {args:?}` (exit {code}):\n{out}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
