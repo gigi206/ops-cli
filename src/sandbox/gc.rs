@@ -266,14 +266,17 @@ pub(crate) fn project_keep_roots(
             Err(e) => {
                 return Err(io::Error::new(
                     e.kind(),
-                    format!("cannot read {}: {e}", dir.display()),
+                    format!("cannot read {}: {e}", crate::diag::visible_path(&dir)),
                 ));
             }
         };
         // Every entry is read too: a directory that lists and does not let its entries be read
         // gives the same short set as one that does not list.
         let named = |path: &Path, e: io::Error| {
-            io::Error::new(e.kind(), format!("cannot read {}: {e}", path.display()))
+            io::Error::new(
+                e.kind(),
+                format!("cannot read {}: {e}", crate::diag::visible_path(path)),
+            )
         };
         for entry in entries {
             let entry = entry.map_err(|e| named(&dir, e))?;
@@ -891,7 +894,10 @@ pub(crate) fn app_trees(data_dir: &Path, name: &str) -> io::Result<Vec<PathBuf>>
 /// for a caller that acts on what it found and reports the rest.
 fn app_trees_found(data_dir: &Path, name: &str) -> (Vec<PathBuf>, Vec<io::Error>) {
     let named = |path: &Path, e: io::Error| {
-        io::Error::new(e.kind(), format!("cannot read {}: {e}", path.display()))
+        io::Error::new(
+            e.kind(),
+            format!("cannot read {}: {e}", crate::diag::visible_path(path)),
+        )
     };
     let mut trees = Vec::new();
     let mut unlisted = Vec::new();
@@ -1081,7 +1087,7 @@ pub(crate) fn installed_app_homes(data_dir: &Path) -> io::Result<Vec<InstalledAp
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io::Error::new(
             e.kind(),
-            format!("cannot read {}: {e}", dir.display()),
+            format!("cannot read {}: {e}", crate::diag::visible_path(&dir)),
         )),
     };
 
@@ -1412,7 +1418,10 @@ fn tool_specs_of(
     let unparsable = || {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("`{}` does not parse as a mise config", path.display()),
+            format!(
+                "`{}` does not parse as a mise config",
+                crate::diag::visible_path(path)
+            ),
         )
     };
     let text = std::str::from_utf8(body).map_err(|_| unparsable())?;
@@ -2578,15 +2587,19 @@ fn locked_distro_digests(data_dir: &Path) -> io::Result<BTreeSet<String>> {
                 io::ErrorKind::InvalidData,
                 format!(
                     "{} records no image, so which tree it keeps is unknown",
-                    path.display()
+                    crate::diag::visible_path(&path)
                 ),
             )),
         }
     };
     take(data_dir.join(DISTRO_LOCK))?;
     let projects = data_dir.join("projects");
-    let unlisted =
-        |e: io::Error| io::Error::new(e.kind(), format!("cannot read {}: {e}", projects.display()));
+    let unlisted = |e: io::Error| {
+        io::Error::new(
+            e.kind(),
+            format!("cannot read {}: {e}", crate::diag::visible_path(&projects)),
+        )
+    };
     match std::fs::read_dir(&projects) {
         Ok(entries) => {
             for project in entries {
@@ -5844,6 +5857,66 @@ done"#,
                     || !text.contains("boom")
                     || text.lines().any(|line| line.starts_with(forged))
             })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// What a collection or an app listing cannot read is named written out: every path sits under
+    /// the data directory `$XDG_DATA_HOME` or `$SBX_DATA_DIR` spells, and a project's gc roots and
+    /// mise config are its cage's to write, so a line break in one would start a line of its own
+    /// that reads as sbx's.
+    #[test]
+    fn a_path_a_collection_cannot_read_is_named_written_out() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let forged = "sbx: note: forged";
+        let tmp = TmpDir::new();
+        let data = |n: &str| {
+            let d = tmp.path().join(format!("{n}\n{forged}"));
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        };
+        let none = BTreeSet::new();
+        let roots = data("roots");
+        std::fs::create_dir_all(roots.join("projects")).unwrap();
+        std::fs::write(roots.join("projects/id1"), b"").unwrap();
+        let apps = data("apps");
+        std::fs::write(apps.join("apps"), b"").unwrap();
+        let locks = data("locks");
+        std::fs::write(
+            locks.join(crate::sandbox::distro::store::DISTRO_LOCK),
+            [0xff],
+        )
+        .unwrap();
+        let listed = data("listed");
+        std::fs::write(listed.join("projects"), b"").unwrap();
+        let err = |r: io::Result<()>| r.err().map(|e| e.to_string()).unwrap_or_default();
+        let mut said = vec![
+            err(project_keep_roots(&roots, "id1", &none, &none).map(|_| ())),
+            app_trees_found(&apps, "demo")
+                .1
+                .first()
+                .map(|e| e.to_string())
+                .unwrap_or_default(),
+            err(installed_app_homes(&apps).map(|_| ())),
+            err(tool_specs_of(&roots.join("mise.toml"), &[0xff]).map(|_| ())),
+            err(locked_distro_digests(&locks).map(|_| ())),
+            err(locked_distro_digests(&listed).map(|_| ())),
+        ];
+        // An entry a listed directory does not let be read: refused for every uid but root's.
+        if unsafe { libc::geteuid() } != 0 {
+            let shut = data("shut");
+            let tree = shut.join("projects/id2");
+            std::fs::create_dir_all(&tree).unwrap();
+            std::os::unix::fs::symlink("/nix/store/x", tree.join("root")).unwrap();
+            std::fs::set_permissions(&tree, std::fs::Permissions::from_mode(0o444)).unwrap();
+            said.push(err(
+                project_keep_roots(&shut, "id2", &none, &none).map(|_| ())
+            ));
+            std::fs::set_permissions(&tree, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let failed: Vec<&String> = said
+            .iter()
+            .filter(|text| text.is_empty() || text.lines().any(|line| line.starts_with(forged)))
             .collect();
         assert!(failed.is_empty(), "{failed:#?}");
     }
