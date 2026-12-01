@@ -502,7 +502,8 @@ fn a_name_only_verb_refuses_an_option_in_the_name_slot() {
 /// voice, that sbx never wrote. A refused token is written out, so the refusal stays one line.
 ///
 /// Each row hands its parser the token in the shape that parser refuses: flag-shaped for an unknown
-/// flag, bare where a second name is the mistake.
+/// flag, bare where the mistake is a word: a second name, an argument the verb does not take, a
+/// subcommand that does not exist.
 #[test]
 fn a_token_a_parser_refuses_is_written_out() {
     let home = TmpDir::new("argv");
@@ -521,6 +522,21 @@ fn a_token_a_parser_refuses_is_written_out() {
         (&["app", "prune", flag], "app prune: unknown flag"),
         (&["app", "prune", "demo", word], "name one app, not two"),
         (&["app", "prune", word, "demo"], "name one app, not two"),
+        (&["version", flag], "version takes no option"),
+        (&["version", word], "version takes no argument"),
+        (&["session", word], "session: unknown subcommand"),
+        (&["app", "show", flag], "app show: unknown flag"),
+        (&["app", "show", "demo", word], "unexpected extra argument"),
+        (&["app", "import", flag], "app import: unknown flag"),
+        (&["trust", flag], "sbx: unknown flag"),
+        (&["test", "net", flag], "test net: unknown flag"),
+        (
+            &["test", "net", "x.invalid", word],
+            "test net: unexpected argument",
+        ),
+        (&["test", "proc", flag], "test proc: unknown option"),
+        (&["test", "fs", flag], "test fs: unknown option"),
+        (&["search", flag], "search: unknown flag"),
     ];
     let mut wrong = Vec::new();
     for (args, refusal) in cases {

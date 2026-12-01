@@ -28,7 +28,10 @@ fn parse_search_args(args: &[OsString]) -> Result<&str, Vec<String>> {
     for arg in args {
         match arg.to_str() {
             Some(flag) if flag.starts_with('-') => {
-                return Err(vec![format!("sbx: search: unknown flag `{flag}`"), usage()]);
+                return Err(vec![
+                    format!("sbx: search: unknown flag `{}`", diag::visible(flag)),
+                    usage(),
+                ]);
             }
             Some(word) if query.is_none() && !word.trim().is_empty() => query = Some(word),
             Some(_) => {}

@@ -157,13 +157,16 @@ fn parse_net_test_args(args: &[OsString]) -> Result<NetTestArgs<'_>, Vec<String>
             }
             Some(flag) if flag.starts_with('-') => {
                 return Err(vec![
-                    format!("sbx: test net: unknown flag `{flag}`"),
+                    format!("sbx: test net: unknown flag `{}`", diag::visible(flag)),
                     usage(),
                 ]);
             }
             Some(s) if target.is_none() => target = Some(s),
             Some(s) => {
-                return Err(vec![format!("sbx: test net: unexpected argument `{s}`")]);
+                return Err(vec![format!(
+                    "sbx: test net: unexpected argument `{}`",
+                    diag::visible(s)
+                )]);
             }
             None => {
                 return Err(vec![
@@ -815,7 +818,7 @@ fn parse_proc_test_args(args: &[OsString]) -> Result<ProcTestArgs<'_>, Vec<Strin
             // must not silently become the thing under test.
             Some(flag) if flag.starts_with('-') => {
                 return Err(vec![
-                    format!("sbx: test proc: unknown option `{flag}`"),
+                    format!("sbx: test proc: unknown option `{}`", diag::visible(flag)),
                     format!("sbx: usage: {}", help::synopsis_of(&["test", "proc"])),
                 ]);
             }
@@ -973,7 +976,7 @@ fn parse_fs_test_args(args: &[OsString]) -> Result<FsTestArgs<'_>, Vec<String>> 
             // silently become the thing under test.
             Some(flag) if flag.starts_with('-') => {
                 return Err(vec![
-                    format!("sbx: test fs: unknown option `{flag}`"),
+                    format!("sbx: test fs: unknown option `{}`", diag::visible(flag)),
                     usage(),
                 ]);
             }

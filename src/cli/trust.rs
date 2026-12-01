@@ -117,7 +117,9 @@ fn parse_trust_args(args: Vec<OsString>) -> Result<TrustArgs, String> {
         match arg.to_str() {
             Some("--show") => parsed.show = true,
             Some("--yes") => parsed.yes = true,
-            Some(tok) if tok.starts_with('-') => return Err(format!("unknown flag {tok}")),
+            Some(tok) if tok.starts_with('-') => {
+                return Err(format!("unknown flag {}", visible(tok)));
+            }
             // Not UTF-8 and flag-shaped: still a flag, named by its debug form since it has no text.
             None if arg.as_bytes().starts_with(b"-") => {
                 return Err(format!("unknown flag {arg:?}"));

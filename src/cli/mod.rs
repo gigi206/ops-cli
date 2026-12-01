@@ -182,9 +182,10 @@ pub(crate) fn unknown_subcommand(path: &[&str], args: &[OsString]) -> ExitCode {
     match args.first() {
         None => err!("{}", crate::help::page_usage(path).unwrap_or_default()),
         Some(tok) => {
-            let named = tok
-                .to_str()
-                .map_or_else(|| format!("{tok:?}"), |word| format!("`{word}`"));
+            let named = tok.to_str().map_or_else(
+                || format!("{tok:?}"),
+                |word| format!("`{}`", diag::visible(word)),
+            );
             diag::error(&format!("sbx: {verb}: unknown subcommand {named}"));
             diag::hint(&format!("       run `sbx help {verb}` for usage."));
         }
@@ -205,8 +206,8 @@ pub(crate) fn reject_extra(path: &[&str], extra: &[OsString]) -> Result<(), Exit
         "sbx: {} takes no {}",
         path.join(" "),
         match tok.to_str() {
-            Some(t) if t.starts_with('-') => format!("option '{t}'"),
-            Some(t) => format!("argument '{t}'"),
+            Some(t) if t.starts_with('-') => format!("option '{}'", diag::visible(t)),
+            Some(t) => format!("argument '{}'", diag::visible(t)),
             None => "such argument".to_string(),
         }
     ));
@@ -341,14 +342,17 @@ pub(crate) fn parse_one_name<'a>(
             Some("--help") | Some("-h") => return OneName::Help,
             Some(flag) if flag.starts_with('-') => {
                 return OneName::Error {
-                    message: format!("sbx: {verb}: unknown flag `{flag}`"),
+                    message: format!("sbx: {verb}: unknown flag `{}`", diag::visible(flag)),
                     hint: Some(format!("       run `sbx help {verb}` for usage.")),
                 };
             }
             Some(other) if name.is_none() => name = Some(other),
             Some(extra) => {
                 return OneName::Error {
-                    message: format!("sbx: {verb}: unexpected extra argument `{extra}`"),
+                    message: format!(
+                        "sbx: {verb}: unexpected extra argument `{}`",
+                        diag::visible(extra)
+                    ),
                     hint: None,
                 };
             }
@@ -457,7 +461,10 @@ pub(crate) fn import_args(
                 }
             }
             Some(flag) if flag.starts_with('-') => {
-                diag::error(&format!("sbx: {verb}: unknown flag `{flag}`"));
+                diag::error(&format!(
+                    "sbx: {verb}: unknown flag `{}`",
+                    diag::visible(flag)
+                ));
                 diag::error(&format!("sbx: usage: {}", crate::help::synopsis_of(path)));
                 return Err(ExitCode::from(2));
             }
