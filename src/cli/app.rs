@@ -813,7 +813,7 @@ fn write_deps(plan: &DepPlan) -> Result<(), ExitCode> {
             diag::error(&format!(
                 "sbx: app import --with-deps: the {noun} '{name}' already exists at {} — nothing was \
                  written",
-                dest.display()
+                diag::visible_path(&dest)
             ));
             return Err(ExitCode::from(1));
         }
@@ -889,7 +889,7 @@ fn drop_replaced_copy(name: &str) {
 /// gaining side is the one that widens a posture, and a profile that dropped nothing but added a
 /// setting is not one that "differed only in comments or layout".
 fn render_replaced_profile(dropped: &[String], added: &[String], kept: &Path) -> String {
-    let kept = kept.display();
+    let kept = diag::visible_path(kept);
     let back = format!(
         "the previous file is kept at {kept}, so a per-machine setting can be read back and \
          re-applied"
@@ -1144,7 +1144,10 @@ fn app_rm_profiles(names: &[&str]) -> ExitCode {
                 absent = true;
             }
             Err(e) => {
-                diag::error(&format!("sbx: cannot remove {}: {e}", path.display()));
+                diag::error(&format!(
+                    "sbx: cannot remove {}: {e}",
+                    diag::visible_path(&path)
+                ));
                 had_error = true;
             }
         }
@@ -1380,7 +1383,10 @@ fn app_rm_purge_one(
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => {
-                diag::error(&format!("sbx: cannot remove {}: {e}", path.display()));
+                diag::error(&format!(
+                    "sbx: cannot remove {}: {e}",
+                    diag::visible_path(&path)
+                ));
                 profile_failed = true;
                 false
             }
@@ -1406,7 +1412,7 @@ fn app_rm_purge_one(
     for (path, e) in &report.failed {
         diag::error_in(
             diag::Hue::Warn,
-            &format!("sbx: could not remove {}: {e}", path.display()),
+            &format!("sbx: could not remove {}: {e}", diag::visible_path(path)),
         );
     }
     // A place a home of the app could be that cannot be read hides it, so it was neither found
@@ -1513,7 +1519,10 @@ fn app_list(json: bool, shared: bool) -> ExitCode {
         match listed {
             Ok(stems) => profiles = stems,
             Err(e) => {
-                diag::error(&format!("sbx: cannot read {}: {e}", dir.display()));
+                diag::error(&format!(
+                    "sbx: cannot read {}: {e}",
+                    diag::visible_path(dir)
+                ));
                 return ExitCode::FAILURE;
             }
         }

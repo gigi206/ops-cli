@@ -587,7 +587,7 @@ pub(crate) fn install_named_file(
     if dest.exists() && !force {
         diag::error(&format!(
             "sbx: the {noun} '{name}' already exists at {} (use --force to overwrite)",
-            dest.display()
+            diag::visible_path(&dest)
         ));
         return Err(ExitCode::FAILURE);
     }
@@ -600,7 +600,7 @@ pub(crate) fn install_named_file(
                     diag::error(&format!(
                         "sbx: cannot keep the {noun} being replaced at {}: {e} — nothing was \
                          overwritten",
-                        kept.display()
+                        diag::visible_path(&kept)
                     ));
                     return Err(ExitCode::FAILURE);
                 }
@@ -613,13 +613,16 @@ pub(crate) fn install_named_file(
         Err(e) => {
             diag::error(&format!(
                 "sbx: cannot read the {noun} being replaced at {}: {e} — nothing was overwritten",
-                dest.display()
+                diag::visible_path(&dest)
             ));
             return Err(ExitCode::FAILURE);
         }
     };
     if let Err(e) = crate::sandbox::atomicfile::write_atomic_mode(&dest, bytes, Some(0o600)) {
-        diag::error(&format!("sbx: cannot write {}: {e}", dest.display()));
+        diag::error(&format!(
+            "sbx: cannot write {}: {e}",
+            diag::visible_path(&dest)
+        ));
         return Err(ExitCode::FAILURE);
     }
     Ok(Installed { dest, replaced })
@@ -666,7 +669,7 @@ pub(crate) fn render_replaced_fragment(
     added: &[String],
     kept: &Path,
 ) -> String {
-    let kept = kept.display();
+    let kept = diag::visible_path(kept);
     let back = format!(
         "the previous fragment is kept at {kept}, so a per-machine entry can be read back and \
          re-imported"

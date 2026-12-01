@@ -2739,6 +2739,169 @@ fn the_destination_an_export_cannot_write_is_written_out() {
     }
 }
 
+/// The config directory is `XDG_CONFIG_HOME`'s to name, so a line break in it would start a line of
+/// its own wherever a message names a file under it: an import refused, or one that overwrites a
+/// file and says where the previous one is kept, a removal refused, a listing that cannot read the
+/// profiles. Each names the file written out; a row per message, each run against a fresh fixture.
+#[test]
+fn a_config_directory_a_message_names_is_written_out() {
+    let forged = "sbx: note: forged";
+    let mut failed = Vec::new();
+    for row in 0..9 {
+        let fx = Project::new("app");
+        let config = fx.config_home.path().join(format!("o\n{forged}"));
+        let apps = config.join("sbx/apps");
+        let bundles = config.join("sbx/bundles");
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::create_dir_all(&bundles).unwrap();
+        let src = fx.scratch().join("demo.toml");
+        std::fs::write(&src, "cmd = \"demo\"\n").unwrap();
+        let cmd = |args: &[&str]| {
+            let mut cmd = fx.cmd(args);
+            cmd.env("XDG_CONFIG_HOME", &config);
+            cmd
+        };
+        let (mut cmd, phrase) = match row {
+            0 => {
+                std::fs::write(apps.join("demo.toml"), "cmd = \"demo\"\n").unwrap();
+                (cmd(&["app", "import"]), "(use --force to overwrite)")
+            }
+            1 => {
+                std::fs::write(apps.join("demo.toml"), "cmd = \"other\"\n").unwrap();
+                std::fs::create_dir(apps.join("demo.toml.replaced")).unwrap();
+                (
+                    cmd(&["app", "import", "--force"]),
+                    "cannot keep the profile being replaced",
+                )
+            }
+            2 => {
+                std::fs::create_dir(apps.join("demo.toml")).unwrap();
+                (
+                    cmd(&["app", "import", "--force"]),
+                    "cannot read the profile being replaced",
+                )
+            }
+            3 => {
+                std::fs::write(apps.join("demo.toml"), "cmd = \"other\"\n").unwrap();
+                (
+                    cmd(&["app", "import", "--force"]),
+                    "the previous file is kept at",
+                )
+            }
+            4 => {
+                let body = "packages = { demo = \"mise:aqua:example/demo\" }\n";
+                std::fs::write(bundles.join("demo.toml"), body).unwrap();
+                std::fs::write(&src, body.replace("demo =", "other =")).unwrap();
+                (
+                    cmd(&["bundle", "import", "--force"]),
+                    "the previous fragment is kept at",
+                )
+            }
+            5 => {
+                // A bundle file the load drops declares nothing, yet its name is taken: the one
+                // `--with-deps` would write collides with it.
+                std::fs::write(bundles.join("bb.toml"), "not toml =\n").unwrap();
+                let catalogue = fx.scratch().join("catalogue");
+                for kind in ["app", "bundle"] {
+                    std::fs::create_dir_all(catalogue.join(kind)).unwrap();
+                }
+                std::fs::write(catalogue.join("bundle/bb.toml"), "[env]\nA = \"1\"\n").unwrap();
+                let profile = catalogue.join("app/demo.toml");
+                std::fs::write(&profile, "use = [\"bb\"]\ncmd = \"demo\"\n").unwrap();
+                let mut with_deps = cmd(&["app", "import", "--with-deps"]);
+                with_deps.arg(&profile);
+                failed.extend(forged_or_missing(
+                    &mut with_deps,
+                    "--with-deps: the bundle",
+                    forged,
+                ));
+                continue;
+            }
+            6 => {
+                std::fs::create_dir(apps.join("demo.toml")).unwrap();
+                (cmd(&["app", "rm", "demo"]), "cannot remove")
+            }
+            7 => {
+                std::fs::create_dir(apps.join("demo.toml")).unwrap();
+                (cmd(&["app", "rm", "demo", "--purge"]), "cannot remove")
+            }
+            _ => {
+                std::fs::remove_dir(&apps).unwrap();
+                std::fs::write(&apps, b"").unwrap();
+                (cmd(&["app", "list"]), "cannot read")
+            }
+        };
+        if row < 6 {
+            cmd.arg(&src);
+        }
+        failed.extend(forged_or_missing(&mut cmd, phrase, forged));
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Run `cmd`, whose refusal is to print `phrase`: what failed, naming the command, when the phrase
+/// is missing or a line starts with `forged`, and nothing otherwise.
+fn forged_or_missing(
+    cmd: &mut std::process::Command,
+    phrase: &str,
+    forged: &str,
+) -> Option<String> {
+    let out = cmd.output().expect("spawn sbx");
+    let err = String::from_utf8_lossy(&out.stderr);
+    (!err.contains(phrase) || err.lines().any(|l| l.starts_with(forged))).then(|| {
+        format!(
+            "{:?} `{phrase}`: {}",
+            cmd.get_args().collect::<Vec<_>>(),
+            text(&out)
+        )
+    })
+}
+
+/// The writes a directory's mode refuses name what they could not write, written out: an import
+/// into a profiles directory under `XDG_CONFIG_HOME`, and a purge of a home whose directory sits
+/// under a data directory from `XDG_DATA_HOME`.
+#[test]
+fn a_directory_a_refused_write_names_is_written_out() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let forged = "sbx: note: forged";
+    let fx = Project::new("app");
+    let config = fx.config_home.path().join(format!("o\n{forged}"));
+    let apps = config.join("sbx/apps");
+    std::fs::create_dir_all(&apps).unwrap();
+    // Short, so the data directory stays inside what a socket path leaves it.
+    let data = fx.data_home.path().join(format!("o\n{forged}"));
+    let homes = data.join("sbx/apps");
+    std::fs::create_dir_all(homes.join("demo/home")).unwrap();
+    let src = fx.scratch().join("demo.toml");
+    std::fs::write(&src, "cmd = \"demo\"\n").unwrap();
+    let mode = |m| {
+        for dir in [&apps, &homes] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(m)).unwrap();
+        }
+    };
+    mode(0o500);
+    if std::fs::File::create(apps.join("probe")).is_ok() {
+        mode(0o700);
+        skip_incapable!("running as root, which writes into a directory its mode refuses");
+        return;
+    }
+    let mut import = fx.cmd(&["app", "import"]);
+    import.arg(&src).env("XDG_CONFIG_HOME", &config);
+    let mut purge = fx.cmd(&["app", "rm", "demo", "--purge"]);
+    purge
+        .env("XDG_CONFIG_HOME", &config)
+        .env("XDG_DATA_HOME", &data);
+    let failed: Vec<String> = [
+        (&mut import, "cannot write"),
+        (&mut purge, "could not remove"),
+    ]
+    .into_iter()
+    .filter_map(|(cmd, phrase)| forged_or_missing(cmd, phrase, forged))
+    .collect();
+    mode(0o700);
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// `cmd` run while a launch holds `lock` shared: what it wrote to stderr, the lock let go once it
 /// says it waits for it, or after a minute with nothing said.
 fn behind_a_held_lock(mut cmd: std::process::Command, lock: &Path) -> String {
