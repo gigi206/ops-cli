@@ -35,6 +35,36 @@ fn upgrade_rejects_an_unknown_target() {
     );
 }
 
+/// A `--project` that names no directory is refused by its path, and the path is the one typed: a
+/// line break in it is written out rather than starting a line that reads as sbx's.
+#[test]
+fn a_refused_project_path_is_named_written_out() {
+    let tmp = TmpDir::prefixed("upgrade", "lfproj");
+    let forged = "sbx: note: forged";
+    let file = tmp.join(format!("file\n{forged}"));
+    std::fs::write(&file, b"").unwrap();
+    let mut failed = Vec::new();
+    for (path, phrase) in [
+        (file, "--project is not a directory"),
+        (tmp.join(format!("absent\n{forged}")), "--project"),
+    ] {
+        let out = sbx()
+            .arg("upgrade")
+            .arg("--project")
+            .arg(&path)
+            .output()
+            .expect("spawn sbx upgrade");
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        if out.status.code() != Some(2)
+            || !err.contains(phrase)
+            || err.lines().any(|line| line.starts_with(forged))
+        {
+            failed.push(err);
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// `upgrade self` on a build from source is refused before anything is read or fetched, and a
 /// selector beside `self` is a usage error, judged earlier still. Neither needs nix, a data
 /// directory or the network: the data directory given here does not exist, and stays so.

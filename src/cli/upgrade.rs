@@ -277,14 +277,14 @@ fn run_upgrade(
             Ok(canon) => {
                 diag::error(&format!(
                     "sbx: upgrade: --project is not a directory: {}",
-                    canon.display()
+                    diag::visible_path(&canon)
                 ));
                 return ExitCode::from(2);
             }
             Err(e) => {
                 diag::error(&format!(
                     "sbx: upgrade: --project {}: {e}",
-                    Path::new(path).display()
+                    diag::visible_path(Path::new(path))
                 ));
                 return ExitCode::from(2);
             }
