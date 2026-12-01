@@ -1013,6 +1013,9 @@ fn parse_fs_test_args(args: &[OsString]) -> Result<FsTestArgs<'_>, Vec<String>> 
 /// out of the project is the one guess that must not be made quietly. It is recognised by looking
 /// at the component, not at the popped name, because [`Path::file_name`] answers `None` for `..` —
 /// so a check on the name alone would never fire and would read like a guard while being none.
+///
+/// The path a refusal quotes is written out: it is typed, and a line break in it would otherwise
+/// start a line of its own on the terminal.
 fn resolve_under_project(project: &Path, target: &OsStr) -> Result<PathBuf, String> {
     let raw = Path::new(target);
     let joined = if raw.is_absolute() {
@@ -1021,6 +1024,7 @@ fn resolve_under_project(project: &Path, target: &OsStr) -> Result<PathBuf, Stri
         project.join(raw)
     };
 
+    let shown = crate::diag::visible_path(&joined);
     let mut tail: Vec<&OsStr> = Vec::new();
     let mut head = joined.as_path();
     let resolved = loop {
@@ -1029,21 +1033,23 @@ fn resolve_under_project(project: &Path, target: &OsStr) -> Result<PathBuf, Stri
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if head.components().next_back() == Some(Component::ParentDir) {
                     return Err(format!(
-                        "`{}` climbs with `..` through a path that does not exist — say the path \
-                         it means",
-                        joined.display()
+                        "`{shown}` climbs with `..` through a path that does not exist — say the \
+                         path it means"
                     ));
                 }
                 let Some(name) = head.file_name() else {
-                    return Err(format!("cannot resolve `{}`", joined.display()));
+                    return Err(format!("cannot resolve `{shown}`"));
                 };
                 tail.push(name);
                 let Some(parent) = head.parent() else {
-                    return Err(format!("cannot resolve `{}`", joined.display()));
+                    return Err(format!("cannot resolve `{shown}`"));
                 };
                 head = parent;
             }
-            Err(e) => return Err(format!("cannot resolve `{}` ({e})", head.display())),
+            Err(e) => {
+                let head = crate::diag::visible_path(head);
+                return Err(format!("cannot resolve `{head}` ({e})"));
+            }
         }
     };
 
@@ -1273,6 +1279,28 @@ mod tests {
         // climbs out of the project is the one that must not be made quietly.
         let climb = resolve_under_project(&root, OsStr::new("nope/../../elsewhere")).unwrap_err();
         assert!(climb.contains("climbs with `..`"), "{climb}");
+    }
+
+    /// The path `test fs` is given is written out where it cannot be resolved: it is typed, so a
+    /// line break in it would otherwise start a line of its own, one that can pass for sbx's.
+    #[test]
+    fn a_path_the_fs_test_cannot_resolve_is_written_out() {
+        let tmp = crate::testutil::TmpDir::new();
+        let root = tmp.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("f"), b"").unwrap();
+        let forged = "sbx: note: forged";
+        let rows = [
+            ("climbs with `..`", format!("odd\n{forged}/..")),
+            ("cannot resolve", format!("f/odd\n{forged}")),
+        ];
+        for (phrase, target) in rows {
+            let text = resolve_under_project(&root, OsStr::new(&target)).unwrap_err();
+            assert!(
+                text.contains(phrase) && !text.lines().any(|l| l.starts_with(forged)),
+                "{phrase}: {text}"
+            );
+        }
     }
 
     #[test]
