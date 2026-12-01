@@ -318,11 +318,13 @@ impl PluginKind {
 }
 
 /// Render names as `` `a`, `b`, `c` `` — the one shape every conflict message uses, so a listing
-/// and a refusal never disagree about how they spell the plugins to remove.
+/// and a refusal never disagree about how they spell the plugins to remove. Each name is written
+/// out: a directory placed by hand may be named anything, and a line break in one would start a
+/// line of its own.
 pub(crate) fn quoted_list(names: &[String]) -> String {
     names
         .iter()
-        .map(|n| format!("`{n}`"))
+        .map(|n| format!("`{}`", crate::diag::visible(n)))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -726,7 +728,7 @@ impl PluginRegistry {
             Err(e) => {
                 warnings.push(format!(
                     "plugins: cannot read {} ({e}) — no plugin is loaded from it",
-                    plugins_dir.display()
+                    crate::diag::visible_path(plugins_dir)
                 ));
                 return Self::default();
             }
@@ -768,7 +770,10 @@ impl PluginRegistry {
         let mut conflicts: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut name_conflicts: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (dir, link) in dirs {
-            let shown = dir.file_name().unwrap_or_default().to_string_lossy();
+            // A directory placed by hand may be named anything: a line break in its name is
+            // written out wherever a warning quotes it.
+            let shown =
+                crate::diag::visible(&dir.file_name().unwrap_or_default().to_string_lossy());
             if link {
                 warnings.push(format!(
                     "plugins: ignoring `{shown}` — it is a symbolic link, and a plugin is read \
@@ -4407,6 +4412,58 @@ mod tests {
             (
                 "may not ship symlinks or special files",
                 refusal(install(&clean, &holds_link), "a source holding a link"),
+            ),
+        ];
+        let failed: Vec<&(&str, String)> = said
+            .iter()
+            .filter(|(phrase, text)| {
+                !text.contains(phrase) || text.lines().any(|line| line.starts_with(forged))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// Every name a plugin warning quotes is written out: a directory placed by hand under the
+    /// plugins directory may be named anything, and so may the tree a publish reads, and a line
+    /// break in one would start a line of its own that reads as sbx's.
+    #[test]
+    fn every_name_a_plugin_warning_quotes_is_written_out() {
+        let forged = "sbx: note: forged";
+        let tmp = crate::testutil::TmpDir::new();
+        let not_a_dir = tmp.path().join(format!("odd\n{forged}"));
+        fs::write(&not_a_dir, b"").unwrap();
+        let root = tmp.path().join("plugins");
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join(format!("link\n{forged}"))).unwrap();
+        let broken = root.join(format!("broken\n{forged}"));
+        fs::create_dir_all(&broken).unwrap();
+        fs::write(broken.join("plugin.toml"), "not a manifest").unwrap();
+        let resolver = |name: &str| {
+            format!("name=\"{name}\"\ntype=\"resolver\"\nscheme=\"same\"\nexec=\"resolve\"\n")
+        };
+        source_plugin(&root, &format!("one\n{forged}"), &resolver("one"), 0o755);
+        source_plugin(&root, "two", &resolver("two"), 0o755);
+        let mut from_a_file = Vec::new();
+        PluginRegistry::load(&not_a_dir, &mut from_a_file);
+        let mut from_the_root = Vec::new();
+        PluginRegistry::load(&root, &mut from_the_root);
+        let warned = |phrase: &str| {
+            from_a_file
+                .iter()
+                .chain(&from_the_root)
+                .find(|w| w.contains(phrase))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let said = [
+            ("cannot read", warned("cannot read")),
+            ("it is a symbolic link", warned("it is a symbolic link")),
+            ("invalid plugin.toml", warned("invalid plugin.toml")),
+            (
+                "is claimed by more than one plugin",
+                warned("is claimed by more than one plugin"),
             ),
         ];
         let failed: Vec<&(&str, String)> = said

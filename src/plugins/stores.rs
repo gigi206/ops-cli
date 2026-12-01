@@ -329,10 +329,9 @@ pub(crate) fn publish(dir: &Path, key_path: &Path, rev: Option<u64>) -> Result<P
     // silent omission.
     let mut warnings = Vec::new();
     let registry = crate::plugins::PluginRegistry::load(&plugins_dir, &mut warnings);
+    // Each warning writes out the names it quotes, and a manifest's TOML error keeps the lines that
+    // draw the fault, so the list is joined as it stands.
     if !warnings.is_empty() {
-        // One line each: a warning names the tree's directories, which a line break in one would
-        // end partway, and a TOML error spans lines of its own.
-        let warnings: Vec<String> = warnings.iter().map(|w| crate::diag::visible(w)).collect();
         return Err(format!(
             "refusing to publish — the plugins tree has problems:\n  {}",
             warnings.join("\n  ")
@@ -2540,6 +2539,27 @@ mod tests {
             })
             .collect();
         assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// A manifest's TOML error that a publish lists keeps the lines that draw the fault: only the
+    /// names a warning quotes are written out, never the line breaks the parser lays out.
+    #[test]
+    fn a_manifest_error_a_publish_lists_keeps_its_lines() {
+        let repo = crate::testutil::TmpDir::new();
+        write_source_plugin(repo.path(), "pass", "secret-store");
+        let broken = repo.path().join("plugins/broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("plugin.toml"), "not a manifest").unwrap();
+        let refused = match publish(repo.path(), &repo.path().join("store.key"), Some(1)) {
+            Ok(_) => panic!("a tree with a broken manifest was published"),
+            Err(why) => why,
+        };
+        assert!(
+            refused
+                .lines()
+                .any(|line| line.trim_start() == "1 | not a manifest"),
+            "{refused}"
+        );
     }
 
     /// The root file a publish cannot write is named written out: the tree is the one the operator
