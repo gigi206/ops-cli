@@ -220,13 +220,10 @@ pub(crate) const CAGE_MISE_CONFIG_CAP: u64 = 1024 * 1024;
 pub(crate) fn read_cage_file(path: &Path, cap: u64) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::{Error, ErrorKind, Read as _};
     use std::os::unix::fs::OpenOptionsExt as _;
-    let refused = |why: &str| {
-        Error::new(
-            ErrorKind::InvalidData,
-            format!("`{}` {why}", path.display()),
-        )
-    };
-    let named = |e: Error| Error::new(e.kind(), format!("`{}`: {e}", path.display()));
+    // The path sits under a home a cage wrote: a line break in it is written out in each refusal.
+    let shown = crate::diag::visible_path(path);
+    let refused = |why: &str| Error::new(ErrorKind::InvalidData, format!("`{shown}` {why}"));
+    let named = |e: Error| Error::new(e.kind(), format!("`{shown}`: {e}"));
     let file = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -288,7 +285,7 @@ pub(crate) fn app_home_dirs(data_dir: &Path, name: &str) -> io::Result<Vec<AppHo
         Err(e) => {
             return Err(io::Error::new(
                 e.kind(),
-                format!("cannot read {}: {e}", global.display()),
+                format!("cannot read {}: {e}", crate::diag::visible_path(&global)),
             ));
         }
     }
@@ -313,8 +310,12 @@ pub(crate) fn app_home_dirs(data_dir: &Path, name: &str) -> io::Result<Vec<AppHo
 /// looks for an app's state in those trees and a short list would say the app has none there.
 fn project_trees(data_dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
     let projects = data_dir.join("projects");
-    let unread =
-        |e: io::Error| io::Error::new(e.kind(), format!("cannot read {}: {e}", projects.display()));
+    let unread = |e: io::Error| {
+        io::Error::new(
+            e.kind(),
+            format!("cannot read {}: {e}", crate::diag::visible_path(&projects)),
+        )
+    };
     let entries = match std::fs::read_dir(&projects) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -424,8 +425,12 @@ pub(crate) fn project_apps(
     except: &str,
 ) -> io::Result<Vec<String>> {
     let apps = data_dir.join("projects").join(project_id).join("apps");
-    let unread =
-        |e: io::Error| io::Error::new(e.kind(), format!("cannot read {}: {e}", apps.display()));
+    let unread = |e: io::Error| {
+        io::Error::new(
+            e.kind(),
+            format!("cannot read {}: {e}", crate::diag::visible_path(&apps)),
+        )
+    };
     let entries = match std::fs::read_dir(&apps) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -686,8 +691,12 @@ pub(crate) fn store_built_here_against(
 /// naming it: a short list would report built packages as not built.
 pub(crate) fn gcroot_names(data_dir: &Path, tree_id: &str) -> io::Result<Vec<String>> {
     let dir = data_dir.join("gcroots").join("projects").join(tree_id);
-    let unread =
-        |e: io::Error| io::Error::new(e.kind(), format!("cannot read {}: {e}", dir.display()));
+    let unread = |e: io::Error| {
+        io::Error::new(
+            e.kind(),
+            format!("cannot read {}: {e}", crate::diag::visible_path(&dir)),
+        )
+    };
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -730,7 +739,10 @@ pub(crate) fn nix_built_trees(data_dir: &Path, name: &str) -> io::Result<Vec<Str
     }
     let projects = data_dir.join("gcroots").join("projects");
     let unread = |dir: &Path, e: io::Error| {
-        io::Error::new(e.kind(), format!("cannot read {}: {e}", dir.display()))
+        io::Error::new(
+            e.kind(),
+            format!("cannot read {}: {e}", crate::diag::visible_path(dir)),
+        )
     };
     let trees = match std::fs::read_dir(&projects) {
         Ok(trees) => trees,
@@ -796,6 +808,53 @@ pub(crate) fn nixpkgs_pin(tree_dir: &Path, data_dir: &Path) -> Option<(String, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What an app's on-disk state cannot be read from is named written out: the data directory is
+    /// `$XDG_DATA_HOME`'s or `$SBX_DATA_DIR`'s to spell and a home's files are a cage's, so a line
+    /// break in a path would start a line of its own that reads as sbx's.
+    #[test]
+    fn a_path_an_inspection_cannot_read_is_named_written_out() {
+        let forged = "sbx: note: forged";
+        let tmp = crate::testutil::TmpDir::new();
+        let data = |n: &str| {
+            let d = tmp.path().join(format!("{n}\n{forged}"));
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        };
+        let (homes, trees, apps, roots, built, cage) = (
+            data("homes"),
+            data("trees"),
+            data("apps"),
+            data("roots"),
+            data("built"),
+            data("cage"),
+        );
+        std::fs::write(homes.join("apps"), b"").unwrap();
+        std::fs::write(trees.join("projects"), b"").unwrap();
+        std::fs::create_dir_all(apps.join("projects/p1")).unwrap();
+        std::fs::write(apps.join("projects/p1/apps"), b"").unwrap();
+        std::fs::create_dir_all(roots.join("gcroots/projects")).unwrap();
+        std::fs::write(roots.join("gcroots/projects/t1"), b"").unwrap();
+        std::fs::create_dir_all(built.join("gcroots")).unwrap();
+        std::fs::write(built.join("gcroots/projects"), b"").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", cage.join("link")).unwrap();
+        std::fs::write(cage.join("file"), b"").unwrap();
+        let err = |r: io::Result<()>| r.err().map(|e| e.to_string()).unwrap_or_default();
+        let said = [
+            err(app_home_dirs(&homes, "demo").map(|_| ())),
+            err(project_trees(&trees).map(|_| ())),
+            err(project_apps(&apps, "p1", "x").map(|_| ())),
+            err(gcroot_names(&roots, "t1").map(|_| ())),
+            err(nix_built_trees(&built, "pkg").map(|_| ())),
+            err(read_cage_file(&cage.join("link"), 64).map(|_| ())),
+            err(read_cage_file(&cage.join("file/x"), 64).map(|_| ())),
+        ];
+        let failed: Vec<&String> = said
+            .iter()
+            .filter(|text| text.is_empty() || text.lines().any(|line| line.starts_with(forged)))
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
 
     /// Write `bytes` bytes at `rel` under `root`, creating the parents.
     fn file_of(root: &Path, rel: &str, bytes: usize) {
