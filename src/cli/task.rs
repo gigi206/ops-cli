@@ -99,10 +99,17 @@ impl Plane {
     /// that tells one session from another. The same shape [`resolve_task_session`] lists.
     fn describe(&self) -> String {
         match &self.session {
-            Some((pid, project)) => format!("{pid}  {}", project.display()),
+            Some((pid, project)) => session_line(*pid, project),
             None => NONE.to_string(),
         }
     }
+}
+
+/// A session as a refusal lists it: the id to hand `--session`, and its project, written out. The
+/// project is the directory the session was launched from, whoever made it spelled it, and a line
+/// break in it would start a line of its own that reads as sbx's.
+fn session_line(pid: u32, project: &std::path::Path) -> String {
+    format!("{pid}  {}", diag::visible_path(project))
 }
 
 /// Which of a session's two sockets a verb speaks to.
@@ -290,8 +297,8 @@ fn resolve_task_session(
             ));
             for pid in many {
                 diag::hint(&format!(
-                    "       {pid}  {}",
-                    session_project(data_dir, *pid).display()
+                    "       {}",
+                    session_line(*pid, &session_project(data_dir, *pid))
                 ));
             }
             Err(ExitCode::from(2))
@@ -1852,6 +1859,24 @@ fn unreachable_plane(e: &std::io::Error) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session a refusal lists is named with its project written out: the project is whoever
+    /// made the directory's to spell, and a line break in it would start a line of its own.
+    #[test]
+    fn a_session_a_refusal_lists_names_its_project_written_out() {
+        let forged = "sbx: note: forged";
+        let plane = Plane {
+            socket: PathBuf::from("/s"),
+            inventory: PathBuf::from("/s"),
+            host: None,
+            session: Some((42, PathBuf::from(format!("/work/api\n{forged}")))),
+        };
+        let said = plane.describe();
+        assert!(
+            said.starts_with("42  /work/api") && !said.lines().any(|line| line.starts_with(forged)),
+            "{said}"
+        );
+    }
 
     /// A plane that could not list what it declares keeps a name the others lack from being refused
     /// as one nothing declares, and the answer is a failure; a name a plane that answered declares
