@@ -416,7 +416,7 @@ fn kept_revision(lock_path: &Path) -> io::Result<Option<String>> {
             io::ErrorKind::InvalidData,
             format!(
                 "{} does not name a revision, so which one it keeps is unknown",
-                lock_path.display()
+                crate::diag::visible_path(lock_path)
             ),
         )),
     }
@@ -424,7 +424,10 @@ fn kept_revision(lock_path: &Path) -> io::Result<Option<String>> {
 
 /// A lock, or the directory holding locks, that could not be read, named.
 fn lock_error(path: &Path, e: io::Error) -> io::Error {
-    io::Error::new(e.kind(), format!("cannot read {}: {e}", path.display()))
+    io::Error::new(
+        e.kind(),
+        format!("cannot read {}: {e}", crate::diag::visible_path(path)),
+    )
 }
 
 /// [`read_lock`] for a display: what a lock records, or `None` when it records nothing usable or
@@ -728,12 +731,16 @@ pub(crate) fn hold_lock_for_write(
 /// What a writer of the lock `lock` names (`the image lock`, `the tools lock`) says when its guard is
 /// busy: another sbx writing that lock, or a cage that sees sbx's data directory and holds the guard.
 pub(crate) fn waiting_for_writer(lock: &'static str) -> impl Fn(&Path) {
-    move |guard: &Path| {
-        crate::diag::note(&format!(
-            "waiting for `{}`, which another sbx holds while it writes {lock}",
-            guard.display()
-        ));
-    }
+    move |guard: &Path| crate::diag::note(&writer_wait_note(guard, lock))
+}
+
+/// [`waiting_for_writer`]'s note: the guard sits beside a lock under the data directory, whose path
+/// `$XDG_DATA_HOME` or `$SBX_DATA_DIR` spells, so a line break in it is written out.
+fn writer_wait_note(guard: &Path, lock: &str) -> String {
+    format!(
+        "waiting for `{}`, which another sbx holds while it writes {lock}",
+        crate::diag::visible_path(guard)
+    )
 }
 
 /// What [`hold_lock_for_write`] hands back: the lock's writers take turns while it lives.
@@ -1236,6 +1243,36 @@ mod tests {
             live_mise_revisions(&layout).unwrap(),
             BTreeSet::from([ENGINE_REV.to_string()])
         );
+    }
+
+    /// What a lock read or a lock writer's wait names is written out: every lock sits under the
+    /// data directory `$XDG_DATA_HOME` or `$SBX_DATA_DIR` spells, so a line break in it would start
+    /// a line of its own that reads as sbx's.
+    #[test]
+    fn a_lock_a_refusal_or_a_wait_names_is_written_out() {
+        let forged = "sbx: note: forged";
+        let base = TmpDir::new();
+        let layout = Layout::under(&base.path().join(format!("sbx\n{forged}")));
+        let projects = layout.data_dir().join("projects");
+        let lock = projects.join("pinned").join(NIXPKGS_LOCK);
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, b"nixos-23.11\nnot-a-revision\n").unwrap();
+        let err =
+            |r: io::Result<BTreeSet<String>>| r.err().map(|e| e.to_string()).unwrap_or_default();
+        let unnamed = err(live_base_revisions(&layout));
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        let unread = err(live_base_revisions(&layout));
+        let said = [
+            unnamed,
+            unread,
+            writer_wait_note(&lock.with_extension("write-lock"), "the image lock"),
+        ];
+        let failed: Vec<&String> = said
+            .iter()
+            .filter(|text| text.is_empty() || text.lines().any(|line| line.starts_with(forged)))
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     /// A keep-set the collector acts on is whole or it is an error: a lock that cannot be read, or
