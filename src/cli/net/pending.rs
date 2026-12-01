@@ -655,8 +655,9 @@ pub(super) fn net_pending_answer(
     };
     let Some((pid, seq, incarnation)) = sandbox::control::parse_id(id) else {
         diag::error(&format!(
-            "sbx: invalid pending id '{id}' (expected <pid>.<seq> or <pid>.<seq>@<ticks>, \
-             e.g. 12345.1)"
+            "sbx: invalid pending id '{}' (expected <pid>.<seq> or <pid>.<seq>@<ticks>, \
+             e.g. 12345.1)",
+            diag::visible(id)
         ));
         return ExitCode::from(2);
     };

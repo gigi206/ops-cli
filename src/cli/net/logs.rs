@@ -109,7 +109,7 @@ fn parse_log_args(args: &[OsString]) -> Result<LogView, String> {
                     .ok_or_else(|| {
                         format!(
                             "invalid verdict `{}` — expected {}",
-                            val.to_string_lossy(),
+                            crate::diag::visible(&val.to_string_lossy()),
                             verdict_choices()
                         )
                     })?;
@@ -120,7 +120,7 @@ fn parse_log_args(args: &[OsString]) -> Result<LogView, String> {
                 let n: usize = val.to_str().and_then(|s| s.parse().ok()).ok_or_else(|| {
                     format!(
                         "invalid count `{}` — expected a whole number",
-                        val.to_string_lossy()
+                        crate::diag::visible(&val.to_string_lossy())
                     )
                 })?;
                 v.limit = Some(n);

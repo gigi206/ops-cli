@@ -8,9 +8,10 @@
 //!
 //! No probe has an effect: nothing here launches a cage, fetches, installs, or writes outside its
 //! throwaway data directory. A verb that writes or launches is probed only with a flag it must
-//! refuse before acting (see [`VERBS_THAT_TAKE_NO_TRUST`]) or with a name the empty home does not
-//! hold, which it refuses before acting too. Verbs that legitimately take a positional (say
-//! `test net <target>`) are swept with a *second* one, since the first is a valid argument.
+//! refuse before acting (see [`VERBS_THAT_TAKE_NO_TRUST`]), or with a value it refuses before
+//! acting too: a name the empty home does not hold, or a value of a form the verb cannot read.
+//! Verbs that legitimately take a positional (say `test net <target>`) are swept with a *second*
+//! one, since the first is a valid argument.
 
 #[macro_use]
 mod common;
@@ -636,6 +637,66 @@ fn a_value_that_names_nothing_is_written_out() {
             "session attach: no live session",
         ),
         (&["session", "stop", word], "session stop: no live session"),
+    ];
+    let wrong = refusals_that_forge(cases, home.path());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A refusal quotes the value it could not read, and the value is whatever was typed: one carrying
+/// a line break, printed as it came, ended the refusal partway and opened a line of its own, in
+/// sbx's voice, that sbx never wrote. A value refused for its form is written out, so the refusal
+/// stays one line.
+///
+/// Each row hands its parser the value in the shape that reaches the refusal: whole where the whole
+/// value is read, beside a `.` where the parser splits the value there first, and before a `/`
+/// where what is refused is a path.
+#[test]
+fn a_value_refused_for_its_form_is_written_out() {
+    let home = TmpDir::new("argv");
+    let word = format!("x\n{FORGED}");
+    let (session_pid, notif_id, path, tcp) = (
+        format!("{word}.1"),
+        format!("1.{word}"),
+        format!("{word}/"),
+        format!("tcp://{word}:22"),
+    );
+    let (word, session_pid, notif_id, path, tcp) = (
+        word.as_str(),
+        session_pid.as_str(),
+        notif_id.as_str(),
+        path.as_str(),
+        tcp.as_str(),
+    );
+    let cases: &[(&[&str], &str)] = &[
+        (&["bundle", "rm", word], "is not a valid bundle name"),
+        (
+            &["session", "stop", "--delay", word, "1"],
+            "--delay must be a whole number",
+        ),
+        (
+            &["session", "logs", "-n", word, "1"],
+            "session logs: invalid count",
+        ),
+        (&["session", "logs", word], "invalid session id"),
+        (&["net", "logs", "--verdict", word], "invalid verdict"),
+        (&["net", "logs", "-n", word], "net logs: invalid count"),
+        (&["net", "pending", "allow", word], "invalid pending id"),
+        (&["plugins", "store", "update", word], "cannot update store"),
+        (&["test", "net", word], "URL `"),
+        (&["test", "net", tcp], "tcp:// target"),
+        (
+            &["proc", "pending", "allow", session_pid],
+            "is not a session pid",
+        ),
+        (
+            &["proc", "pending", "allow", notif_id],
+            "is not a notification id",
+        ),
+        (
+            &["projects", "show", path],
+            "projects show: invalid project id",
+        ),
+        (&["projects", "rm", path], "projects rm: invalid project id"),
     ];
     let wrong = refusals_that_forge(cases, home.path());
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

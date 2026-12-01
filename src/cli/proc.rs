@@ -558,7 +558,8 @@ fn proc_pending_answer(args: &[OsString], allow: bool) -> ExitCode {
     };
     let Ok(pid) = pid_s.parse::<u32>() else {
         diag::error(&format!(
-            "sbx: proc pending: `{pid_s}` is not a session pid"
+            "sbx: proc pending: `{}` is not a session pid",
+            diag::visible(pid_s)
         ));
         return ExitCode::from(2);
     };
@@ -590,7 +591,8 @@ fn proc_pending_answer(args: &[OsString], allow: bool) -> ExitCode {
     } else {
         let Ok(notif_id) = notif_s.parse::<u64>() else {
             diag::error(&format!(
-                "sbx: proc pending: `{notif_s}` is not a notification id"
+                "sbx: proc pending: `{}` is not a notification id",
+                diag::visible(notif_s)
             ));
             return ExitCode::from(2);
         };

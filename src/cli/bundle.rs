@@ -75,7 +75,10 @@ fn bundle_rm(args: &[OsString]) -> ExitCode {
     }
     for name in &names {
         if !config::is_valid_bundle_name(name) {
-            diag::error(&format!("sbx: '{name}' is not a valid bundle name"));
+            diag::error(&format!(
+                "sbx: '{}' is not a valid bundle name",
+                diag::visible(name)
+            ));
             return ExitCode::from(2);
         }
     }

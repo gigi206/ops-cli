@@ -415,8 +415,9 @@ pub(crate) fn projects_show(id: &str, json: bool, pal: &crate::style::Palette) -
     // argument and should not disagree about what it may be.
     if !super::gc::is_safe_tree_id(id) {
         crate::diag::error(&format!(
-            "sbx projects show: invalid project id `{id}` — expected a single tree name \
-             (an id `sbx projects` lists), not a path."
+            "sbx projects show: invalid project id `{}` — expected a single tree name \
+             (an id `sbx projects` lists), not a path.",
+            crate::diag::visible(id)
         ));
         return ExitCode::from(2);
     }
@@ -886,8 +887,9 @@ pub(crate) fn projects_rm(
     if !misnamed.is_empty() {
         for id in misnamed {
             crate::diag::error(&format!(
-                "sbx projects rm: invalid project id `{id}` — expected a single tree name \
-                 (an id `sbx projects` lists), not a path."
+                "sbx projects rm: invalid project id `{}` — expected a single tree name \
+                 (an id `sbx projects` lists), not a path.",
+                crate::diag::visible(id)
             ));
         }
         return ExitCode::from(2);

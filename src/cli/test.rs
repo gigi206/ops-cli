@@ -267,7 +267,7 @@ fn net_test(args: &[OsString]) -> ExitCode {
                 let (host, port) = match allowlist::parse_tcp_target(target) {
                     Ok(t) => t,
                     Err(e) => {
-                        diag::error(&format!("sbx: {e}"));
+                        diag::error(&format!("sbx: {}", diag::visible(&e)));
                         return ExitCode::from(2);
                     }
                 };
@@ -303,7 +303,7 @@ fn net_test(args: &[OsString]) -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    diag::error(&format!("sbx: {e}"));
+                    diag::error(&format!("sbx: {}", diag::visible(&e)));
                     ExitCode::from(2)
                 }
             }

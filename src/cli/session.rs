@@ -278,7 +278,7 @@ fn parse_stop_args(args: Vec<OsString>) -> Result<StopArgs, ExitCode> {
                     None => {
                         diag::error(&format!(
                             "sbx: --delay must be a whole number of seconds, not '{}'.",
-                            value.to_string_lossy()
+                            diag::visible(&value.to_string_lossy())
                         ));
                         return Err(ExitCode::from(2));
                     }
@@ -357,7 +357,7 @@ fn parse_logs_args(args: &[OsString]) -> Result<LogsArgs, String> {
                 let n: usize = val.to_str().and_then(|s| s.parse().ok()).ok_or_else(|| {
                     format!(
                         "invalid count `{}` — expected a whole number",
-                        val.to_string_lossy()
+                        diag::visible(&val.to_string_lossy())
                     )
                 })?;
                 limit = Some(n);
@@ -370,7 +370,8 @@ fn parse_logs_args(args: &[OsString]) -> Result<LogsArgs, String> {
                 }
                 id = Some(other.parse::<u32>().map_err(|_| {
                     format!(
-                        "invalid session id `{other}` — expected a PID, as `sbx session ls` shows"
+                        "invalid session id `{}` — expected a PID, as `sbx session ls` shows",
+                        diag::visible(other)
                     )
                 })?);
             }

@@ -1418,7 +1418,10 @@ fn plugins_store_update(args: &[OsString]) -> ExitCode {
                 );
             }
             Err(why) => {
-                diag::error(&format!("sbx: cannot update store '{name}': {why}"));
+                diag::error(&format!(
+                    "sbx: cannot update store '{}': {why}",
+                    diag::visible(name)
+                ));
                 if stores::is_configured(&layout, name) {
                     failed = true;
                 } else {
