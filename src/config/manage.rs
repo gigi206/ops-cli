@@ -968,7 +968,12 @@ fn validate_layer(before: &str, doc: &DocumentMut, profile: bool) -> Result<(), 
     }
     admit_entries(&raw).map_err(|e| crate::diag::visible(&e))?;
     if profile {
-        admit_profile(doc).map_err(|e| crate::diag::visible_lines(&e))?;
+        let app = super::schema::parse_app(doc.to_string().as_bytes()).map_err(|e| {
+            crate::diag::visible_lines(&format!(
+                "the profile would no longer read as an app, and the loader would drop it: {e}"
+            ))
+        })?;
+        admit_profile(&app).map_err(|e| crate::diag::visible(&e))?;
     }
     Ok(())
 }
@@ -977,11 +982,9 @@ fn validate_layer(before: &str, doc: &DocumentMut, profile: bool) -> Result<(), 
 /// all ([`super::schema::parse_app`]), where the rest of this check reads a config layer. A field
 /// only an app has (`cmd`, `contract`, `use`) means nothing to that reading, so a value of the
 /// wrong shape in one would be written and the loader would then drop the whole profile, the app
-/// with it; and `home_scope`, the one such field read out of a fixed set, is held to it here.
-fn admit_profile(doc: &DocumentMut) -> Result<(), String> {
-    let app = super::schema::parse_app(doc.to_string().as_bytes()).map_err(|e| {
-        format!("the profile would no longer read as an app, and the loader would drop it: {e}")
-    })?;
+/// with it, so [`validate_layer`] reads the profile as `app` first. `home_scope`, the one such
+/// field read out of a fixed set, is held to it here.
+fn admit_profile(app: &super::schema::RawApp) -> Result<(), String> {
     let mut dropped = Vec::new();
     if let Some(scope) = app.home_scope.as_deref() {
         let _ = super::validate::validate_home_scope(&mut dropped, "", scope);
@@ -3645,6 +3648,20 @@ mod tests {
             // lost its `\` and carried the source's indentation into the message.
             assert!(lines || !err.contains("   "), "{layer:?}: {err:?}");
         }
+    }
+
+    /// A profile's refusal of a `home_scope` it cannot read quotes the value, and a profile may be
+    /// one someone else wrote. The value is written out whole, so a line break in it cannot start a
+    /// line of its own that reads as sbx's.
+    #[test]
+    fn a_value_a_profile_refuses_is_written_out() {
+        let forged = "sbx: note: forged";
+        let doc: DocumentMut = format!("home_scope = \"x\\n{forged}\"\n").parse().unwrap();
+        let err = validate_layer("", &doc, true).expect_err("an unknown home_scope is refused");
+        assert!(
+            err.contains("unknown home_scope") && !err.lines().any(|line| line.starts_with(forged)),
+            "{err:?}"
+        );
     }
 
     /// The refusal quotes the entry it refuses, and the entry may be one the cage wrote into the
