@@ -199,7 +199,10 @@ fn one_plane(layout: &store::Layout, pid: u32, side: Side) -> Plane {
 /// "no such session" is not something it has said.
 fn resolve_named(data_dir: &std::path::Path, id: &str, verb: &str) -> Result<u32, ExitCode> {
     let pid = id.parse::<u32>().map_err(|_| {
-        diag::error(&format!("sbx: task {verb}: `{id}` is not a session id"));
+        diag::error(&format!(
+            "sbx: task {verb}: `{}` is not a session id",
+            diag::visible(id)
+        ));
         diag::hint("       `sbx session ls` lists them; the id is the session's PID.");
         ExitCode::from(2)
     })?;
@@ -888,7 +891,8 @@ fn task_result(args: &[OsString]) -> ExitCode {
     // useful there; a result belongs to one run, and an operation name would name several.
     let Ok(id) = target.parse::<u64>() else {
         diag::error(&format!(
-            "sbx: task result: `{target}` is not an invocation id"
+            "sbx: task result: `{}` is not an invocation id",
+            diag::visible(&target)
         ));
         diag::hint("       it is the number `sbx task run --detach` returned.");
         return ExitCode::from(2);
@@ -1318,7 +1322,8 @@ fn task_show(args: &[OsString]) -> ExitCode {
     }
     let Some((plane, fields)) = answers.first() else {
         diag::error(&format!(
-            "sbx: task show: nothing here is called `{target}`"
+            "sbx: task show: nothing here is called `{}`",
+            diag::visible(&target)
         ));
         diag::hint(
             "       `sbx task status` lists what is running, `sbx task ls` what is declared.",
@@ -1384,7 +1389,8 @@ fn task_show(args: &[OsString]) -> ExitCode {
     }
     if !also.is_empty() {
         diag::note(&format!(
-            "`{target}` is also declared in session(s) {} — name one with `--session`",
+            "`{}` is also declared in session(s) {} — name one with `--session`",
+            diag::visible(&target),
             also.join(", ")
         ));
     }
@@ -1442,7 +1448,10 @@ fn task_stop(args: &[OsString]) -> ExitCode {
                     {
                         return code;
                     }
-                    diag::error(&format!("sbx: task stop: `{target}` is not running"));
+                    diag::error(&format!(
+                        "sbx: task stop: `{}` is not running",
+                        diag::visible(&target)
+                    ));
                     diag::hint("       `sbx task status` lists what is.");
                     return ExitCode::FAILURE;
                 }
@@ -1697,7 +1706,8 @@ fn listing_args(args: &[OsString], verb: &str) -> Result<Listing, ExitCode> {
 /// declares is a typo or a wrong session, never a run that failed.
 fn no_match(verb: &str, operation: &str, known: &[String]) -> ExitCode {
     diag::error(&format!(
-        "sbx: task {verb}: no operation `{operation}` here"
+        "sbx: task {verb}: no operation `{}` here",
+        diag::visible(operation)
     ));
     if !known.is_empty() {
         diag::hint(&format!("       this session offers: {}", known.join(", ")));
@@ -1822,7 +1832,8 @@ fn refuse_undeclared(planes: &[Plane], verb: &str, operation: &str) -> Option<Ex
             };
             diag::warn(&format!(
                 "task {verb}: {which} could not list what it declares ({e}), so whether it \
-                 declares `{operation}` is not known"
+                 declares `{}` is not known",
+                diag::visible(operation)
             ));
         }
         return Some(ExitCode::FAILURE);
@@ -1842,7 +1853,10 @@ fn pair(arg: Option<&OsString>, flag: &str) -> Result<(String, String), ExitCode
     match raw.split_once('=') {
         Some((k, v)) if !k.is_empty() => Ok((k.to_string(), v.to_string())),
         _ => {
-            diag::error(&format!("sbx: task run: `{flag} {raw}` is not KEY=VALUE"));
+            diag::error(&format!(
+                "sbx: task run: `{flag} {}` is not KEY=VALUE",
+                diag::visible(raw)
+            ));
             Err(ExitCode::from(2))
         }
     }

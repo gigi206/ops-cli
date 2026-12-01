@@ -1566,3 +1566,106 @@ fn with_no_id_a_neighbouring_projects_live_session_does_not_hide_this_projects_r
         "the neighbouring project's live session is not this reader's answer: {err}"
     );
 }
+
+/// Bind `<data>/sbx/tasks/<pid>/<socket>` and answer each command it is sent with what `answer`
+/// gives for it: one of a task plane's two sockets, served by hand.
+fn serve_task_socket(data: &Path, pid: u32, socket: &str, answer: fn(&str) -> String) {
+    let dir = data.join("sbx").join("tasks").join(pid.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    let listener = UnixListener::bind(dir.join(socket)).expect("bind a task plane socket");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            let _ = (&stream).write_all(answer(line.trim_end()).as_bytes());
+            let _ = (&stream).flush();
+            // What was sent after the first line is read to its end before the socket closes: a
+            // command written in more than one piece would otherwise meet a closed socket partway.
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = std::io::copy(&mut reader, &mut std::io::sink());
+        }
+    });
+}
+
+/// What a task verb names on stderr is written out. An operation, an invocation id, a session id
+/// and a `KEY=VALUE` are what the caller typed, and a line break in one would start a line of its
+/// own that reads as sbx's.
+#[test]
+fn what_a_task_verb_names_is_written_out() {
+    let dir = TmpDir::new("l");
+    let data = dir.path();
+    let forged = "sbx: note: forged";
+    let typed = format!("x\n{forged}");
+    // Five sessions running nothing. The first three know no invocation or operation by any name
+    // and declare `build`, nothing, and an inventory they cannot list; the last two know any name.
+    let knows_nothing: fn(&str) -> String = |command| match command.starts_with("INFO ") {
+        true => "err no such invocation or operation\n".into(),
+        false => "ok\n".into(),
+    };
+    let knows_any: fn(&str) -> String = |command| match command.starts_with("INFO ") {
+        true => "field command\tmake\nok\n".into(),
+        false => "ok\n".into(),
+    };
+    let declares_build: fn(&str) -> String = |_| "task build\tcompile it\nok\n".into();
+    let declares_none: fn(&str) -> String = |_| "ok\n".into();
+    let cannot_list: fn(&str) -> String = |_| "err the inventory is not available\n".into();
+    let standins: Vec<Standin> = (0..5).map(|_| Standin::new()).collect();
+    let pids: Vec<String> = standins.iter().map(|s| s.pid().to_string()).collect();
+    for (standin, host, inventory) in [
+        (&standins[0], knows_nothing, declares_build),
+        (&standins[1], knows_nothing, declares_none),
+        (&standins[2], knows_nothing, cannot_list),
+        (&standins[3], knows_any, declares_build),
+        (&standins[4], knows_any, declares_build),
+    ] {
+        serve_task_socket(data, standin.pid(), "log.sock", host);
+        serve_task_socket(data, standin.pid(), "control.sock", inventory);
+    }
+
+    let rows: [(&str, Vec<&str>); 8] = [
+        (
+            "is not a session id",
+            vec!["task", "ls", "--session", &typed],
+        ),
+        ("is not an invocation id", vec!["task", "result", &typed]),
+        ("is not KEY=VALUE", vec!["task", "run", "--param", &typed]),
+        (
+            "no operation `",
+            vec!["task", "status", &typed, "--session", &pids[0]],
+        ),
+        (
+            "nothing here is called",
+            vec!["task", "show", &typed, "--session", &pids[0]],
+        ),
+        (
+            "is not running",
+            vec!["task", "stop", &typed, "--session", &pids[1]],
+        ),
+        (
+            "could not list what it declares",
+            vec!["task", "status", &typed, "--session", &pids[2]],
+        ),
+        (
+            "is also declared in session(s)",
+            vec!["task", "show", &typed],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (phrase, args) in &rows {
+        let out = run_view(
+            Command::new(env!("CARGO_BIN_EXE_sbx"))
+                .args(args)
+                .env("XDG_DATA_HOME", data)
+                .env_remove("SBX_TASK_SOCKET"),
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        if !err.contains(phrase) || err.lines().any(|line| line.starts_with(forged)) {
+            failures.push(format!("{phrase}: {err}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
