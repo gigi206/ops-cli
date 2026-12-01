@@ -506,6 +506,8 @@ fn drain_sessions(
 /// doubt too, and `Ok(Some(why))` hands the caller the reason to warn with — except under `--save`,
 /// where the name decides which config the rule is written to: there the check that could not be
 /// made refuses (exit 1) before anything is answered.
+///
+/// `name` is typed, so the refusals write it out.
 fn app_assertion(
     recorded: Result<Option<String>, String>,
     id: &str,
@@ -515,14 +517,18 @@ fn app_assertion(
     match recorded {
         Ok(Some(actual)) if actual != name => Err((
             2,
-            format!("sbx: {id} is a session of app `{actual}`, not `{name}`"),
+            format!(
+                "sbx: {id} is a session of app `{actual}`, not `{}`",
+                diag::visible(name)
+            ),
         )),
         Ok(_) => Ok(None),
         Err(why) if save => Err((
             1,
             format!(
-                "sbx: {why} — whether {id} is a session of app `{name}` is not known, so nothing \
-                 was answered or saved"
+                "sbx: {why} — whether {id} is a session of app `{}` is not known, so nothing \
+                 was answered or saved",
+                diag::visible(name)
             ),
         )),
         Err(why) => Ok(Some(why)),
@@ -1323,6 +1329,34 @@ mod tests {
             app_assertion(unread(), "1.1", "demo", true),
             Err((1, m)) if m.contains("session registry") && m.contains("nothing was answered")
         ));
+    }
+
+    /// The app name `--app` is given is typed, so both refusals that quote it write it out: a line
+    /// break in it would otherwise start a line of its own on the terminal.
+    #[test]
+    fn the_app_name_an_answer_check_refuses_is_written_out() {
+        let forged = "sbx: note: forged";
+        let name = format!("odd\n{forged}");
+        let unread = || Err("cannot read the session registry: Not a directory".to_string());
+        let rows = [
+            (
+                "is a session of app",
+                app_assertion(Ok(Some("demo".into())), "1.1", &name, false),
+            ),
+            (
+                "nothing was answered",
+                app_assertion(unread(), "1.1", &name, true),
+            ),
+        ];
+        for (phrase, outcome) in rows {
+            let Err((_, text)) = outcome else {
+                panic!("{phrase}: {outcome:?}");
+            };
+            assert!(
+                text.contains(phrase) && !text.lines().any(|l| l.starts_with(forged)),
+                "{phrase}: {text}"
+            );
+        }
     }
 
     /// A `--local` save of an answer lands in the project the answered session runs in, and in the
