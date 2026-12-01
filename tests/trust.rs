@@ -20,21 +20,21 @@ fn sbx() -> Command {
     cmd
 }
 
-/// Count the marker files under a redirected trust store: the entries named as a marker is, by the
-/// 64 hex digits of a hash. Not the `.approved` record of what each approved, which sits beside it
-/// and goes with it, nor a temporary an atomic write stages beside it, which would stand in for a
+/// The marker files under a redirected trust store: the entries named as a marker is, by the 64 hex
+/// digits of a hash. Not the `.approved` record of what each approved, which sits beside it and
+/// goes with it, nor a temporary an atomic write stages beside it, which would stand in for a
 /// marker that was never written.
 ///
 /// A store that does not exist holds none. One that cannot be read fails the test instead: read
 /// as empty, it would pass every assertion that nothing was trusted.
-fn marker_count(state_home: &Path) -> usize {
+fn markers(state_home: &Path) -> Vec<std::path::PathBuf> {
     let trusted = state_home.join("sbx/trusted");
     let unreadable = |e: std::io::Error| -> ! {
         panic!("cannot read the trust store {}: {e}", trusted.display())
     };
     let entries = match std::fs::read_dir(&trusted) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(e) => unreadable(e),
     };
     entries
@@ -44,7 +44,13 @@ fn marker_count(state_home: &Path) -> usize {
             let name = name.to_string_lossy();
             name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
         })
-        .count()
+        .map(|e| e.path())
+        .collect()
+}
+
+/// How many markers a redirected trust store holds ([`markers`]).
+fn marker_count(state_home: &Path) -> usize {
+    markers(state_home).len()
 }
 
 /// Without a terminal and without `--yes`, `sbx trust` shows what it would grant and records
@@ -423,6 +429,68 @@ fn a_path_a_trust_cannot_be_recorded_for_is_written_out() {
     .collect();
     assert!(failed.is_empty(), "{}", failed.join("\n"));
     assert_eq!(marker_count(state.path()), 0, "nothing trusted");
+}
+
+/// A path `sbx trust` or `sbx untrust` reports on is written out: a line break in the directory a
+/// config sits in, a project's or the config directory, would start a line that reads as sbx's own.
+/// Each report is a row: a trust nobody approved, a file trusted by location under either verb, and
+/// a marker that cannot be removed.
+#[test]
+fn a_path_trust_or_untrust_reports_on_is_written_out() {
+    let forged = "sbx: note: forged";
+    let state = TmpDir::new("trust");
+    let proj = TmpDir::new("trust");
+    let config_home = TmpDir::new("trust");
+    let project = |name: &str| {
+        let dir = proj.path().join(format!("{name}\n{forged}"));
+        std::fs::create_dir(&dir).expect("a project directory with a line break");
+        let config = dir.join(".sbx.toml");
+        std::fs::write(&config, b"x = 1\n").unwrap();
+        config
+    };
+    let declined = project("d");
+    let config_dir = config_home.path().join(format!("c\n{forged}"));
+    std::fs::create_dir_all(config_dir.join("sbx")).unwrap();
+    let global = config_dir.join("sbx/sbx.toml");
+    // A directory where the marker was: no `unlink` removes it, whatever the uid.
+    let stuck = project("r");
+    let out = sbx()
+        .arg("trust")
+        .arg("--yes")
+        .arg(&stuck)
+        .env("XDG_STATE_HOME", state.path())
+        .output()
+        .expect("spawn sbx trust");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let [marker] = markers(state.path()).try_into().expect("one marker");
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::create_dir(&marker).unwrap();
+
+    let failed: Vec<String> = [
+        ("trust", &declined, "not trusting"),
+        ("trust", &global, "`sbx trust` is not needed"),
+        ("untrust", &global, "there is no marker to revoke"),
+        ("untrust", &stuck, "cannot revoke trust for"),
+    ]
+    .into_iter()
+    .filter_map(|(verb, path, phrase)| {
+        let out = sbx()
+            .arg(verb)
+            .arg(path)
+            .env("XDG_CONFIG_HOME", &config_dir)
+            .env("XDG_STATE_HOME", state.path())
+            .output()
+            .expect("spawn sbx");
+        let err = String::from_utf8_lossy(&out.stderr);
+        (!err.contains(phrase) || err.lines().any(|l| l.starts_with(forged)))
+            .then(|| format!("{verb} {phrase}: exit {:?}\n{err}", out.status.code()))
+    })
+    .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
 /// A refusal quotes the path a project's `.sbx.toml` names, and the project chose every byte of

@@ -58,7 +58,7 @@ pub(crate) fn trust_cmd(args: Vec<OsString>) -> ExitCode {
     if trusted_by_location(&path) {
         diag::note(&format!(
             "{} is trusted by location; `sbx trust` is not needed",
-            path.display()
+            visible_path(&path)
         ));
         return ExitCode::SUCCESS;
     }
@@ -149,7 +149,7 @@ fn record_trust(path: &Path, yes: bool) -> ExitCode {
             ExitCode::SUCCESS
         }
         TrustOutcome::Declined => {
-            diag::error(&format!("sbx: not trusting {}", path.display()));
+            diag::error(&format!("sbx: not trusting {}", visible_path(path)));
             ExitCode::FAILURE
         }
         TrustOutcome::Failed(e) => {
@@ -533,7 +533,7 @@ pub(crate) fn untrust_cmd(args: Vec<OsString>) -> ExitCode {
     if trusted_by_location(&path) {
         diag::note(&format!(
             "{} is trusted by location; there is no marker to revoke",
-            path.display()
+            visible_path(&path)
         ));
         return ExitCode::SUCCESS;
     }
@@ -546,7 +546,7 @@ pub(crate) fn untrust_cmd(args: Vec<OsString>) -> ExitCode {
         Err(e) => {
             crate::diag::error(&format!(
                 "sbx: cannot revoke trust for {}: {e}",
-                path.display()
+                visible_path(&path)
             ));
             return ExitCode::FAILURE;
         }
