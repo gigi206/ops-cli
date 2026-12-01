@@ -389,7 +389,7 @@ pub(crate) fn optimise(store: &StoreAt<'_>) -> io::Result<OptimiseReport> {
     if !out.status.success() {
         return Err(io::Error::other(format!(
             "nix-store --optimise failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            super::resolver::one_line(&out.stderr)
         )));
     }
     let after = tree_usage(store_dir);
@@ -428,7 +428,7 @@ fn print_dead(store: &StoreAt<'_>) -> io::Result<Vec<String>> {
     if !out.status.success() {
         return Err(io::Error::other(format!(
             "nix-store --gc --print-dead failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            super::resolver::one_line(&out.stderr)
         )));
     }
     Ok(String::from_utf8_lossy(&out.stdout)
@@ -483,7 +483,7 @@ fn total_size(store: &StoreAt<'_>, paths: &[String]) -> io::Result<u64> {
         } else {
             return Err(io::Error::other(format!(
                 "nix-store --query --size failed: {}",
-                stderr.trim()
+                crate::diag::one_line(&stderr)
             )));
         }
     }
@@ -5793,5 +5793,58 @@ done"#,
             removed.is_empty() && gcroots.join("projects/newproj/tool").is_dir(),
             "the marker is what keeps a first launch's roots: {removed:?}"
         );
+    }
+
+    /// What nix-store says when it fails is relayed on one line, as `flake::metadata_failed` relays
+    /// nix's: a project's store database is written by its cage, and nix quotes what it holds, so a
+    /// line break there would start a line of its own that reads as sbx's.
+    #[test]
+    fn a_failed_nix_store_is_relayed_on_one_line() {
+        use crate::testutil::{result_past_etxtbsy, write_script};
+        let tmp = TmpDir::new();
+        let forged = "sbx: note: forged";
+        let fake = tmp.path().join("nix-store");
+        write_script(
+            &fake,
+            &format!("printf 'error: boom\\n{forged}\\n' >&2\nexit 1"),
+        );
+        let store_dir = tmp.path().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let store = StoreAt::Host {
+            nix_store: &fake,
+            store_dir: &store_dir,
+        };
+        let said = [
+            (
+                "nix-store --gc --print-dead failed",
+                result_past_etxtbsy("the stand-in nix-store", || print_dead(&store))
+                    .expect_err("a failed listing")
+                    .to_string(),
+            ),
+            (
+                "nix-store --optimise failed",
+                result_past_etxtbsy("the stand-in nix-store", || optimise(&store))
+                    .map(|_| ())
+                    .expect_err("a failed optimise")
+                    .to_string(),
+            ),
+            (
+                "nix-store --query --size failed",
+                result_past_etxtbsy("the stand-in nix-store", || {
+                    total_size(&store, &["/nix/store/x".to_string()])
+                })
+                .expect_err("a failed sizing")
+                .to_string(),
+            ),
+        ];
+        let failed: Vec<&(&str, String)> = said
+            .iter()
+            .filter(|(phrase, text)| {
+                !text.contains(phrase)
+                    || !text.contains("boom")
+                    || text.lines().any(|line| line.starts_with(forged))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 }
