@@ -2280,18 +2280,15 @@ fn hold_for_write(path: &Path) -> Result<WriteGuard, ManageError> {
     if let Some(file) = HELD.with_borrow(|held| held.get(&guard).and_then(std::rc::Weak::upgrade)) {
         return Ok(WriteGuard(Some(file)));
     }
-    let waiting = |held: &Path| {
-        crate::diag::note(&format!(
-            "waiting for another sbx writing `{}` (it holds `{}`)",
-            path.display(),
-            held.display()
-        ));
-    };
+    let waiting = |held: &Path| crate::diag::note(&wait_note(path, held));
     let file = std::rc::Rc::new(
         crate::sandbox::flock_at(&guard, true, Some(&waiting)).map_err(|e| {
             ManageError::Write(
                 path.to_path_buf(),
-                format!("cannot take its writer guard {}: {e}", guard.display()),
+                format!(
+                    "cannot take its writer guard {}: {e}",
+                    crate::diag::visible_path(&guard)
+                ),
             )
         })?,
     );
@@ -2300,6 +2297,17 @@ fn hold_for_write(path: &Path) -> Result<WriteGuard, ManageError> {
         held.insert(guard, std::rc::Rc::downgrade(&file));
     });
     Ok(WriteGuard(Some(file)))
+}
+
+/// The note [`hold_for_write`] gives while another sbx holds the writer guard `held` of the config
+/// file at `path`. Both are written out: the file is the one a `-c` names, and a line break in
+/// either would start a line of its own.
+fn wait_note(path: &Path, held: &Path) -> String {
+    format!(
+        "waiting for another sbx writing `{}` (it holds `{}`)",
+        crate::diag::visible_path(path),
+        crate::diag::visible_path(held)
+    )
 }
 
 /// Parse the file into an editable document, treating an absent file as an empty one (so a `set`
@@ -5061,6 +5069,43 @@ mod tests {
         );
         std::fs::create_dir(dir(0xff)).unwrap();
         two_writers_lose_nothing(&doc_at(&dir(0xff), ""));
+    }
+
+    /// The paths a writer guard's note and refusal name are written out: the config file, which a
+    /// `-c` names, the guard waited on, and the guard that could not be taken, which sits under the
+    /// file's directory here. A line break in one would start a line of its own that reads as
+    /// sbx's.
+    #[test]
+    fn the_paths_a_writer_guard_names_are_written_out() {
+        let tmp = crate::testutil::TmpDir::new();
+        let forged = "sbx: note: forged";
+        let odd = tmp.path().join(format!("odd\n{forged}"));
+        std::fs::create_dir(&odd).unwrap();
+        let file = odd.join(".sbx.toml");
+        // A file where the guards' directory goes, so no guard can be taken.
+        std::fs::write(odd.join("write-locks"), "").unwrap();
+        let refused = match hold_for_write(&file) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("a guard was taken under a file"),
+        };
+        let said = [
+            (
+                "waiting for another sbx writing",
+                wait_note(&file, Path::new("/held")),
+            ),
+            (
+                "waiting for another sbx writing",
+                wait_note(Path::new("/x/.sbx.toml"), &odd.join("held")),
+            ),
+            ("cannot take its writer guard", refused),
+        ];
+        let failed: Vec<&(&str, String)> = said
+            .iter()
+            .filter(|(phrase, text)| {
+                !text.contains(phrase) || text.lines().any(|line| line.starts_with(forged))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     /// Two threads each add 25 entries to the file at `p`; every one of the 50 must be there after.
