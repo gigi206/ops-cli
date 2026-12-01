@@ -2902,6 +2902,29 @@ fn a_directory_a_refused_write_names_is_written_out() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// A file an import cannot take a name from is named written out: a path that ends in `..` has no
+/// file name, and a line break in it would start a line that reads as sbx's own. The three import
+/// verbs share the refusal, so each is a row.
+#[test]
+fn a_file_an_import_cannot_name_is_written_out() {
+    let forged = "sbx: note: forged";
+    let fx = Project::new("app");
+    let file = format!("o\n{forged}/..");
+    let failed: Vec<String> = [
+        &["app", "import"][..],
+        &["bundle", "import"],
+        &["net", "groups", "import"],
+    ]
+    .into_iter()
+    .filter_map(|verb| {
+        let mut cmd = fx.cmd(verb);
+        cmd.arg(&file);
+        forged_or_missing(&mut cmd, "cannot derive a name from", forged)
+    })
+    .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// `cmd` run while a launch holds `lock` shared: what it wrote to stderr, the lock let go once it
 /// says it waits for it, or after a minute with nothing said.
 fn behind_a_held_lock(mut cmd: std::process::Command, lock: &Path) -> String {

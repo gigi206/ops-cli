@@ -501,7 +501,7 @@ pub(crate) fn imported_name(args: &ImportArgs, path: &[&str]) -> Result<String, 
             diag::error(&format!(
                 "sbx: {}: cannot derive a name from {} — pass --as <name>",
                 path.join(" "),
-                args.file.display()
+                diag::visible_path(&args.file)
             ));
             Err(ExitCode::from(2))
         }
