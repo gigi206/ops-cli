@@ -1015,10 +1015,7 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
         // Only warn if the edit actually changed the file (the verdict is now Changed).
         let now = store_dir.as_deref().map(|d| trust::state(d, &path));
         if now == Some(trust::TrustState::Changed) {
-            diag::warn(&format!(
-                "your edit re-armed the trust gate for {}",
-                path.display()
-            ));
+            diag::warn(&format!("your edit re-armed the trust gate for {shown}"));
             diag::hint(&format!(
                 "       a launch stops until you run `sbx trust {shown}`, which shows what changed"
             ));
@@ -1090,10 +1087,7 @@ fn report_write_trust(
         };
     }
     if was_trusted {
-        diag::warn(&format!(
-            "this edit re-armed the trust gate for {}",
-            path.display()
-        ));
+        diag::warn(&format!("this edit re-armed the trust gate for {shown}"));
         diag::hint(&format!(
             "       a launch stops until you run `sbx trust {shown}`, which shows what changed"
         ));

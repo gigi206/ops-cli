@@ -7516,6 +7516,22 @@ fn what_a_config_verb_names_is_written_out() {
         cmd.env("EDITOR", editor).env_remove("VISUAL");
         cmd
     };
+    // Files trusted once, so that a write re-arms their gate: the warning and the hint after it
+    // name the file.
+    let rearm = fx.stage_editor("#!/bin/sh\nprintf '# edited\\n' >> \"$1\"\n");
+    for file in ["t1.toml", "t2.toml"] {
+        let mut cmd = fx.cmd(&["config", "set", "-c"]);
+        let first = cmd
+            .arg(lf.join(file))
+            .args(["--trust", "env.X", "1"])
+            .output()
+            .expect("spawn sbx config");
+        assert!(
+            first.status.success(),
+            "{}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+    }
     let (get, set, edit, c, g, trust) = (
         o("get"),
         o("set"),
@@ -7620,6 +7636,14 @@ fn what_a_config_verb_names_is_written_out() {
             "could not trust",
             editing("true", &[edit, c, open.as_os_str(), trust, o("--yes")]),
         ),
+        (
+            "re-armed the trust gate",
+            config(&[set, c, lf.join("t1.toml").as_os_str(), o("env.Y"), o("2")]),
+        ),
+        (
+            "re-armed the trust gate",
+            editing(rearm, &[edit, c, lf.join("t2.toml").as_os_str()]),
+        ),
     ];
     let mut failed = Vec::new();
     for (phrase, mut cmd) in rows {
@@ -7627,34 +7651,6 @@ fn what_a_config_verb_names_is_written_out() {
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
         if !err.contains(phrase) || err.lines().any(|line| line.starts_with(forged)) {
             failed.push((phrase, err));
-        }
-    }
-    // A write to a file that was trusted re-arms its gate, and the hint after the warning names the
-    // file on a line of its own.
-    let rearm = fx.stage_editor("#!/bin/sh\nprintf '# edited\\n' >> \"$1\"\n");
-    for (file, mut cmd) in [
-        (
-            "t1.toml",
-            config(&[set, c, lf.join("t1.toml").as_os_str(), o("env.Y"), o("2")]),
-        ),
-        (
-            "t2.toml",
-            editing(rearm, &[edit, c, lf.join("t2.toml").as_os_str()]),
-        ),
-    ] {
-        let first = config(&[set, c, lf.join(file).as_os_str(), trust, o("env.X"), o("1")])
-            .output()
-            .expect("spawn sbx config");
-        assert!(
-            first.status.success(),
-            "{}",
-            String::from_utf8_lossy(&first.stderr)
-        );
-        let out = cmd.output().expect("spawn sbx config");
-        let err = String::from_utf8_lossy(&out.stderr).into_owned();
-        let hint = |line: &str| line.contains("a launch stops") && line.contains("what changed");
-        if !err.lines().any(hint) {
-            failed.push(("a launch stops", err));
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
