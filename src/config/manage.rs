@@ -252,44 +252,54 @@ impl std::fmt::Display for ManageError {
             ManageError::Read(e) => write!(f, "cannot read {e}"),
             ManageError::ChangedSinceChecked(p) => write!(
                 f,
-                "{} changed between sbx's check of it and the write, so nothing was written or \
-                 trusted — review it, and run `sbx trust {}` if it is yours",
-                p.display(),
-                p.display()
+                "{p} changed between sbx's check of it and the write, so nothing was written or \
+                 trusted — review it, and run `sbx trust {p}` if it is yours",
+                p = crate::diag::visible_path(p)
             ),
-            ManageError::Write(p, e) => write!(f, "cannot write {}: {e}", p.display()),
-            ManageError::Parse(p, e) => write!(f, "{} is not valid TOML: {e}", p.display()),
+            ManageError::Write(p, e) => {
+                write!(f, "cannot write {}: {e}", crate::diag::visible_path(p))
+            }
+            ManageError::Parse(p, e) => {
+                write!(f, "{} is not valid TOML: {e}", crate::diag::visible_path(p))
+            }
             ManageError::BadKey(k) => write!(f, "invalid key {k:?}"),
             ManageError::NotScalar(k) => write!(
                 f,
-                "{k} is not a single value (it is an array or table) — edit it with `sbx config edit`"
+                "{k} is not a single value (it is an array or table) — edit it with `sbx config edit`",
+                k = crate::diag::visible(k)
             ),
             ManageError::ListNeedsArray(k) => write!(
                 f,
                 "{k} is a list — pass a TOML array (e.g. `'[\"a\", \"b\"]'`), add one entry with \
-                 `sbx config add {k} <entry>`, or edit it with `sbx config edit`"
+                 `sbx config add {k} <entry>`, or edit it with `sbx config edit`",
+                k = crate::diag::visible(k)
             ),
             ManageError::NotAList(k) => write!(
                 f,
-                "{k} is a single value, not a list — set it with `sbx config set {k} <value>`"
+                "{k} is a single value, not a list — set it with `sbx config set {k} <value>`",
+                k = crate::diag::visible(k)
             ),
             ManageError::ParentNotTable(parent, k) => write!(
                 f,
                 "{parent} holds a single value, so {k} cannot be reached — give {parent} its table \
                  form first (`sbx config edit`), or use the verb that promotes it (`sbx net allow` \
-                 for an egress rule)"
+                 for an egress rule)",
+                parent = crate::diag::visible(parent),
+                k = crate::diag::visible(k)
             ),
             ManageError::UseRuleVerb(k, verb) => write!(
                 f,
                 "{k} is a rule list — add to it with `sbx {verb} <rule>`, which also sets the \
                  posture the rule needs (a rule written without one decides nothing). \
-                 `sbx config rm {k} <rule>` still removes one."
+                 `sbx config rm {k} <rule>` still removes one.",
+                k = crate::diag::visible(k)
             ),
             ManageError::InvalidValue(k, detail) => write!(
                 f,
                 "the value for {k} is not valid there ({detail}) — nothing was written; \
                  check the expected type with `sbx config edit`, or add one entry to a list with \
-                 `sbx config add`"
+                 `sbx config add`",
+                k = crate::diag::visible(k)
             ),
             ManageError::DenyNeedsPosture => write!(
                 f,
@@ -312,17 +322,20 @@ impl std::fmt::Display for ManageError {
                 "this layer declares no network posture of its own, and a `[network]` table written \
                  here would REPLACE the one app `{app}` inherits — its allow rules with it. Write it \
                  where that posture lives instead: the same command with `--global` amends the app's \
-                 own profile. The refusal it suppresses stays refused either way"
+                 own profile. The refusal it suppresses stays refused either way",
+                app = crate::diag::visible(app)
             ),
             ManageError::NonFilteringPosture(p) => write!(
                 f,
                 "the network is explicitly `{p}`; change the posture first \
-                 (`sbx config set network deny|allow`) before adding rules"
+                 (`sbx config set network deny|allow`) before adding rules",
+                p = crate::diag::visible(p)
             ),
             ManageError::MalformedNetwork(s) => {
                 write!(
                     f,
-                    "the `network` field is malformed ({s}) — edit it with `sbx config edit`"
+                    "the `network` field is malformed ({s}) — edit it with `sbx config edit`",
+                    s = crate::diag::visible(s)
                 )
             }
             ManageError::ProcAllowNeedsPosture => write!(
@@ -334,7 +347,8 @@ impl std::fmt::Display for ManageError {
             ManageError::ProcNonEnforcingPosture(m) => write!(
                 f,
                 "the `[proc]` mode is `{m}`, which ignores allow/deny rules — set `mode = \"enforce\"` \
-                 (or `\"ask\"`) first with `sbx config edit`"
+                 (or `\"ask\"`) first with `sbx config edit`",
+                m = crate::diag::visible(m)
             ),
             ManageError::ProcNeedsMode => write!(
                 f,
@@ -344,13 +358,15 @@ impl std::fmt::Display for ManageError {
             ManageError::MalformedProc(s) => {
                 write!(
                     f,
-                    "the `proc` field is malformed ({s}) — edit it with `sbx config edit`"
+                    "the `proc` field is malformed ({s}) — edit it with `sbx config edit`",
+                    s = crate::diag::visible(s)
                 )
             }
             ManageError::MalformedFs(s) => {
                 write!(
                     f,
-                    "the `fs` field is malformed ({s}) — edit it with `sbx config edit`"
+                    "the `fs` field is malformed ({s}) — edit it with `sbx config edit`",
+                    s = crate::diag::visible(s)
                 )
             }
         }
@@ -5068,5 +5084,41 @@ mod tests {
             .filter(|e| !body.contains(&format!("\"{e}\"")))
             .collect();
         assert!(lost.is_empty(), "lost {lost:?}");
+    }
+
+    /// Every value a config edit refusal quotes is written out: the file is the one a scope or
+    /// `-c` names, the key is typed, and a malformed table is described from the file, so a line
+    /// break in any of them would start a line of its own that reads as sbx's. The detail of a
+    /// value refused is not among them: it may be the parser's drawing, which spans lines on
+    /// purpose and is escaped line by line where it is built.
+    #[test]
+    fn every_value_a_config_edit_refusal_quotes_is_written_out() {
+        let forged = "sbx: note: forged";
+        let odd = || format!("x\n{forged}");
+        let path = || PathBuf::from(odd());
+        let said = [
+            ManageError::ChangedSinceChecked(path()),
+            ManageError::Write(path(), "denied".into()),
+            ManageError::Parse(path(), "bad".into()),
+            ManageError::NotScalar(odd()),
+            ManageError::ListNeedsArray(odd()),
+            ManageError::NotAList(odd()),
+            ManageError::ParentNotTable(odd(), "k".into()),
+            ManageError::ParentNotTable("p".into(), odd()),
+            ManageError::UseRuleVerb(odd(), "net allow".into()),
+            ManageError::InvalidValue(odd(), "d".into()),
+            ManageError::MuteNeedsPosture(Some(odd())),
+            ManageError::NonFilteringPosture(odd()),
+            ManageError::MalformedNetwork(odd()),
+            ManageError::ProcNonEnforcingPosture(odd()),
+            ManageError::MalformedProc(odd()),
+            ManageError::MalformedFs(odd()),
+        ]
+        .map(|e| e.to_string());
+        let failed: Vec<&String> = said
+            .iter()
+            .filter(|text| text.lines().any(|line| line.starts_with(forged)))
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 }
