@@ -581,7 +581,7 @@ fn load_or_generate_key(path: &Path) -> Result<Ed25519KeyPair, String> {
             format!(
                 "the signing key `{}` is not a valid Ed25519 PKCS#8 key — refusing to overwrite \
                  it (move it aside to start a new key)",
-                path.display()
+                crate::diag::visible_path(path)
             )
         }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -594,7 +594,7 @@ fn load_or_generate_key(path: &Path) -> Result<Ed25519KeyPair, String> {
         }
         Err(e) => Err(format!(
             "cannot read the signing key `{}`: {e}",
-            path.display()
+            crate::diag::visible_path(path)
         )),
     }
 }
@@ -2436,6 +2436,20 @@ mod tests {
             (
                 "is refused",
                 refusal(read_configured(&layout, "demo"), "an empty url"),
+            ),
+            (
+                "is not a valid Ed25519 PKCS#8 key",
+                refusal(
+                    load_or_generate_key(&big).map(|_| ()),
+                    "a key that is no key",
+                ),
+            ),
+            (
+                "cannot read the signing key",
+                refusal(
+                    load_or_generate_key(&file.join("key")).map(|_| ()),
+                    "a key under a file",
+                ),
             ),
         ];
         let failed: Vec<&(&str, String)> = said
