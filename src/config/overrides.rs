@@ -1367,9 +1367,10 @@ fn split_hosts(hosts: &str, label: &str, kind: &str) -> Result<Vec<String>, Stri
     {
         return Err(format!(
             "{label}: a `re:` pattern containing a comma cannot go through `{kind}=` — the value is \
-             split on commas, which cut `{hosts}` into fragments that are no longer a valid \
+             split on commas, which cut `{}` into fragments that are no longer a valid \
              pattern. Pass it as config instead: `--config 'network.{kind} = [\"re:…\"]'` (a \
-             comma-free regex is fine here, e.g. `{kind}=re:.*`)"
+             comma-free regex is fine here, e.g. `{kind}=re:.*`)",
+            crate::diag::visible(hosts)
         ));
     }
     let list: Vec<String> = hosts

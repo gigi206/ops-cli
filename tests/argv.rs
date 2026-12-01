@@ -732,6 +732,11 @@ fn a_value_read_before_a_launch_is_written_out() {
         ("SBX_FS", word.clone(), "expected `deny=<path>`"),
         ("SBX_GPU", word.clone(), "expected `true` or `false`"),
         ("SBX_NOTIFY", word.clone(), "unknown notify mode"),
+        (
+            "SBX_NET",
+            format!("allow=re:a{{1,2\n{mark}"),
+            "cannot go through",
+        ),
     ];
     let (limit, learn) = (format!("{word}=1"), format!("--net-learn={word}"));
     let on_argv: &[(&[&str], &str)] = &[
