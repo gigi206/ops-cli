@@ -1732,6 +1732,35 @@ fn net_pending_all_save_local_refuses_an_untrusted_project_before_draining() {
     );
 }
 
+/// A project config a `--local` save refuses as untrusted is named written out: a line break in the
+/// project's path would start a line that reads as sbx's own. The single-rule write and the bulk
+/// save's pre-flight share the refusal, so each is a row.
+#[test]
+fn an_untrusted_project_config_a_local_save_refuses_is_written_out() {
+    let forged = "sbx: note: forged";
+    let fx = Project::new("net");
+    let dir = fx.proj.path().join(format!("o\n{forged}"));
+    std::fs::create_dir(&dir).expect("a project directory with a line break");
+    std::fs::write(
+        dir.join(".sbx.toml"),
+        "[network]\nmode = \"deny\"\nallow = [\"a.com\"]\n",
+    )
+    .unwrap();
+    let failed: Vec<String> = [
+        &["net", "allow", "b.com", "--local"][..],
+        &["net", "pending", "allow", "--all", "--save", "--local"],
+    ]
+    .into_iter()
+    .filter_map(|args| {
+        let out = fx.run_in(&dir, args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        (!err.contains("is not trusted") || err.lines().any(|l| l.starts_with(forged)))
+            .then(|| format!("{args:?}: exit {:?}\n{err}", out.status.code()))
+    })
+    .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// A `--local` bulk save drains only this project's sessions, and which sessions run in it is read
 /// from the session registry. A registry that cannot be read refuses the drain, which cannot be
 /// taken back, rather than draining no session and reporting that this project had nothing parked.

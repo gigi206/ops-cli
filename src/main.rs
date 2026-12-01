@@ -1187,7 +1187,7 @@ fn local_save_refusal(path: &Path, exists: bool) -> String {
     }
     format!(
         "{} is not trusted — review it and run `sbx trust {}`, then retry",
-        path.display(),
+        diag::visible_path(path),
         config::PROJECT_CONFIG
     )
 }
