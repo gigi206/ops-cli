@@ -741,8 +741,9 @@ pub(crate) fn validate_bundle(bytes: &[u8]) -> Result<RawBundle, String> {
     let bundle = schema::parse_bundle(bytes)?;
     if let Some(key) = bundle.rest.keys().next() {
         return Err(format!(
-            "`{key}` is not a field of a bundle (a bundle carries no `cmd` and no posture; is this \
-             an app profile, imported with `sbx app import`?)"
+            "`{}` is not a field of a bundle (a bundle carries no `cmd` and no posture; is this \
+             an app profile, imported with `sbx app import`?)",
+            crate::diag::visible(key)
         ));
     }
     Ok(bundle)
@@ -771,8 +772,9 @@ pub(crate) fn validate_group_file(bytes: &[u8]) -> Result<Vec<String>, String> {
     let group = schema::parse_group(bytes)?;
     if let Some(key) = group.rest.keys().next() {
         return Err(format!(
-            "`{key}` is not a field of a group file (its entries go under `entries`, and its name \
-             is the file name)"
+            "`{}` is not a field of a group file (its entries go under `entries`, and its name \
+             is the file name)",
+            crate::diag::visible(key)
         ));
     }
     Ok(group.entries)
@@ -2611,6 +2613,36 @@ mod tests {
                 && why.contains("cfg\\x0asbx: note: forged global"),
             "{why}"
         );
+    }
+
+    /// A key a bundle or group file does not have is quoted by name, and the name is the file's to
+    /// spell: a quoted key can carry a line break, which is written out rather than starting a line
+    /// that reads as sbx's.
+    #[test]
+    fn a_key_a_fragment_does_not_have_is_named_written_out() {
+        let forged = "sbx: note: forged";
+        let body = format!("\"k\\n{forged}\" = 1\n");
+        let said = [
+            (
+                "is not a field of a bundle",
+                validate_bundle(body.as_bytes())
+                    .map(|_| ())
+                    .expect_err("a bundle refuses the key"),
+            ),
+            (
+                "is not a field of a group file",
+                validate_group_file(body.as_bytes())
+                    .map(|_| ())
+                    .expect_err("a group refuses the key"),
+            ),
+        ];
+        let failed: Vec<&(&str, String)> = said
+            .iter()
+            .filter(|(phrase, text)| {
+                !text.contains(phrase) || text.lines().any(|line| line.starts_with(forged))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     /// A bundle carrying one package, one env var and one allow entry, keyed by a marker so an
