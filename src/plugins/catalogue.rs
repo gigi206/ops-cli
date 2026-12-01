@@ -21,6 +21,8 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path};
 
+use crate::diag::visible_path;
+
 /// One plugin as listed in a store's signed catalogue.
 ///
 /// The fields are the store's *pre-fetch claims*: `scheme`/`version`/`description`
@@ -208,14 +210,14 @@ pub(crate) fn dir_digest(root: &Path) -> Result<[u8; 32], String> {
     // a plugin's whole directory outside the verified checkout; refuse it fail-closed at the source,
     // so `verify_entry` and every other caller inherit the guarantee.
     let root_meta =
-        std::fs::symlink_metadata(root).map_err(|e| format!("stat {}: {e}", root.display()))?;
+        std::fs::symlink_metadata(root).map_err(|e| format!("stat {}: {e}", visible_path(root)))?;
     if root_meta.file_type().is_symlink() {
-        return Err(format!("plugin root is a symlink: {}", root.display()));
+        return Err(format!("plugin root is a symlink: {}", visible_path(root)));
     }
     if !root_meta.is_dir() {
         return Err(format!(
             "plugin root is not a directory: {}",
-            root.display()
+            visible_path(root)
         ));
     }
 
@@ -267,7 +269,7 @@ fn collect_dir(
     out: &mut Vec<(String, bool, [u8; 32])>,
     pending: &mut Vec<std::path::PathBuf>,
 ) -> Result<(), String> {
-    let rd = std::fs::read_dir(dir).map_err(|e| format!("reading {}: {e}", dir.display()))?;
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("reading {}: {e}", visible_path(dir)))?;
     for entry in rd {
         let entry = entry.map_err(|e| format!("reading {}: {e}", dir.display()))?;
         let path = entry.path();
@@ -277,7 +279,7 @@ fn collect_dir(
         if ft.is_symlink() {
             return Err(format!(
                 "plugin tree contains a symlink: {}",
-                path.display()
+                visible_path(&path)
             ));
         } else if ft.is_dir() {
             pending.push(path);
@@ -288,13 +290,13 @@ fn collect_dir(
             let rel = repo_rel(rel)?;
             let file_hash = std::fs::File::open(&path)
                 .and_then(stream_digest)
-                .map_err(|e| format!("read {}: {e}", path.display()))?;
+                .map_err(|e| format!("read {}: {e}", visible_path(&path)))?;
             let exec = (meta.permissions().mode() & 0o100) != 0;
             out.push((rel, exec, file_hash));
         } else {
             return Err(format!(
                 "plugin tree contains a non-regular file: {}",
-                path.display()
+                visible_path(&path)
             ));
         }
     }
@@ -329,7 +331,7 @@ fn repo_rel(rel: &Path) -> Result<String, String> {
         match comp {
             Component::Normal(s) => {
                 let s = s.to_str().ok_or_else(|| {
-                    format!("plugin tree has a non-UTF-8 path: {}", rel.display())
+                    format!("plugin tree has a non-UTF-8 path: {}", visible_path(rel))
                 })?;
                 parts.push(s);
             }
@@ -926,6 +928,107 @@ mod tests {
         assert!(decode_hex("abc").is_err());
         assert!(decode_hex("zz").is_err());
         assert!(decode_hex("00FF").is_err());
+    }
+
+    /// Every path a digest refusal names is written out: the tree is the one a publish was pointed
+    /// at, or a store's checkout, and a line break in a path, or in a name the tree holds, would
+    /// start a line of its own that reads as sbx's.
+    #[test]
+    fn every_path_a_digest_refusal_names_is_written_out() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let forged = "sbx: note: forged";
+        let tmp = crate::testutil::TmpDir::new();
+        let odd = tmp.path().join(format!("odd\n{forged}"));
+        let tree = |name: &str| {
+            let root = odd.join(name);
+            write(&root.join("plugin.toml"), b"x", false);
+            root
+        };
+        let file = odd.join("file");
+        write(&file, b"", false);
+        let link = odd.join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let linked = tree("linked");
+        std::os::unix::fs::symlink(&file, linked.join("out")).unwrap();
+        let fifo = tree("fifo");
+        crate::testutil::make_fifo(&fifo.join("pipe"));
+        let named = tree("named");
+        let mut name = b"x\xff\n".to_vec();
+        name.extend_from_slice(forged.as_bytes());
+        write(&named.join(std::ffi::OsStr::from_bytes(&name)), b"", false);
+        let said = [
+            ("stat", dir_digest(&odd.join("absent")).unwrap_err()),
+            ("plugin root is a symlink", dir_digest(&link).unwrap_err()),
+            (
+                "plugin root is not a directory",
+                dir_digest(&file).unwrap_err(),
+            ),
+            (
+                "plugin tree contains a symlink",
+                dir_digest(&linked).unwrap_err(),
+            ),
+            (
+                "contains a non-regular file",
+                dir_digest(&fifo).unwrap_err(),
+            ),
+            ("non-UTF-8 path", dir_digest(&named).unwrap_err()),
+        ];
+        let failed: Vec<&(&str, String)> = said
+            .iter()
+            .filter(|(phrase, text)| {
+                !text.contains(phrase) || text.lines().any(|line| line.starts_with(forged))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// A directory or a file of the tree that cannot be read is named written out, as every other
+    /// path a digest refusal names is.
+    #[test]
+    fn an_unreadable_part_of_a_digested_tree_is_named_written_out() {
+        let forged = "sbx: note: forged";
+        let tmp = crate::testutil::TmpDir::new();
+        let odd = tmp.path().join(format!("odd\n{forged}"));
+        let closed = odd.join("closed");
+        write(&closed.join("sub/run"), b"x", false);
+        let sealed = odd.join("sealed");
+        write(&sealed.join("run"), b"x", false);
+        let set = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set(&closed.join("sub"), 0o000);
+        set(&sealed.join("run"), 0o000);
+        // The failures provoked are a directory and a file this process may not read, which a
+        // process allowed past the mode never meets: the probe asks this process rather than its
+        // uid. The modes are restored before anything is asserted.
+        let meets_it = std::fs::read_dir(closed.join("sub"))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+        let said = meets_it.then(|| {
+            [
+                ("reading", dir_digest(&closed)),
+                ("read", dir_digest(&sealed)),
+            ]
+        });
+        set(&closed.join("sub"), 0o700);
+        set(&sealed.join("run"), 0o600);
+        let Some(said) = said else {
+            skip_incapable!(
+                "skipping the unreadable-tree test: this process reads a directory without a \
+                 read bit"
+            );
+            return;
+        };
+        let failed: Vec<String> = said
+            .iter()
+            .filter_map(|(phrase, digest)| match digest {
+                Ok(_) => Some(format!("{phrase}: digested")),
+                Err(why) if !why.contains(phrase) || why.lines().any(|l| l.starts_with(forged)) => {
+                    Some(format!("{phrase}: {why}"))
+                }
+                Err(_) => None,
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     /// The byte a refusal names is written out unless it is a printable ASCII one: a signature or a

@@ -1234,11 +1234,19 @@ fn the_tree_and_the_key_file_a_publish_refuses_are_written_out() {
     std::fs::create_dir(tree.join("catalogue.toml")).unwrap();
     let plain = home.path().join("plain");
     local_plugin(&plain.join("plugins"), "pass", "secret-store");
+    let linked = odd.join("linked");
+    let plugin = local_plugin(&linked.join("plugins"), "pass", "secret-store");
+    std::os::unix::fs::symlink(&plain, plugin.join("out")).unwrap();
     let cases = [
         (
             &tree,
             home.path().join("store.key"),
             "it is not a regular file",
+        ),
+        (
+            &linked,
+            home.path().join("store.key"),
+            "plugin tree contains a symlink",
         ),
         (
             &plain,
