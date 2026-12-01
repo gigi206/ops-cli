@@ -362,6 +362,8 @@ pub(crate) fn is_valid_label(label: &str) -> bool {
 /// that is what every filesystem tool reports back. A bare number is bytes.
 pub(crate) fn parse_size(s: &str) -> Result<u64, String> {
     let s = s.trim();
+    // As typed, for the refusals below: a line break in it is written out.
+    let shown = crate::diag::visible(s);
     let (digits, mult) = match s.as_bytes().last() {
         Some(b'G' | b'g') => (&s[..s.len() - 1], 1024 * 1024 * 1024),
         Some(b'T' | b't') => (&s[..s.len() - 1], 1024_u64.pow(4)),
@@ -371,13 +373,13 @@ pub(crate) fn parse_size(s: &str) -> Result<u64, String> {
     let n: u64 = digits
         .trim()
         .parse()
-        .map_err(|_| format!("not a size: {s} (try 200G)"))?;
+        .map_err(|_| format!("not a size: {shown} (try 200G)"))?;
     let bytes = n
         .checked_mul(mult)
-        .ok_or_else(|| format!("size too large: {s}"))?;
+        .ok_or_else(|| format!("size too large: {shown}"))?;
     if bytes < MIN_SIZE_BYTES {
         return Err(format!(
-            "size too small: {s} (at least {}G)",
+            "size too small: {shown} (at least {}G)",
             MIN_SIZE_BYTES / (1024 * 1024 * 1024)
         ));
     }
@@ -1572,12 +1574,13 @@ fn run(cmd: &mut Command) -> Result<String, String> {
         .output()
         .map_err(|e| format!("cannot run {:?}: {e}", cmd.get_program()))?;
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let err = err.trim();
+        // On one line: the program's output is its own, and a line break in it would start a line
+        // that reads as sbx's.
+        let err = crate::diag::one_line(&String::from_utf8_lossy(&out.stderr));
         let err = if err.is_empty() {
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
+            crate::diag::one_line(&String::from_utf8_lossy(&out.stdout))
         } else {
-            err.to_string()
+            err
         };
         return Err(format!("{:?} failed: {err}", cmd.get_program()));
     }
@@ -1756,8 +1759,12 @@ pub(crate) fn up(image: &Path) -> Result<PathBuf, String> {
         State::Attached { loop_dev } => (loop_dev, false),
         State::Detached => {
             let out = run(Command::new(&udisks).arg("loop-setup").arg("-f").arg(image))?;
-            let loop_dev = parse_loop_setup(&out)
-                .ok_or_else(|| format!("cannot read the loop device from: {}", out.trim()))?;
+            let loop_dev = parse_loop_setup(&out).ok_or_else(|| {
+                format!(
+                    "cannot read the loop device from: {}",
+                    crate::diag::one_line(&out)
+                )
+            })?;
             (loop_dev, true)
         }
     };
@@ -1789,7 +1796,10 @@ pub(crate) fn up(image: &Path) -> Result<PathBuf, String> {
         })?;
     let Some(reported) = parse_mount(&out) else {
         unmount_and_release();
-        return Err(format!("cannot read the mount point from: {}", out.trim()));
+        return Err(format!(
+            "cannot read the mount point from: {}",
+            crate::diag::one_line(&out)
+        ));
     };
 
     // A volume mounted `noexec` would host a store whose binaries cannot run — a failure that
@@ -4251,6 +4261,44 @@ this line has no separator at all
             .filter(|(phrase, text)| {
                 !text.contains(phrase) || text.lines().any(|line| line.starts_with(forged))
             })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// A size `--size` was given is named as typed, and a host program that failed is relayed on
+    /// one line: the size is the user's to type and the output is the program's own, so a line
+    /// break in either is written out rather than starting a line that reads as sbx's.
+    #[test]
+    fn a_refused_size_and_a_failed_program_stay_on_their_line() {
+        let forged = "sbx: note: forged";
+        let program = |script: String| {
+            run(Command::new("sh").arg("-c").arg(script)).expect_err("the program fails")
+        };
+        let said = [
+            (
+                "not a size",
+                parse_size(&format!("x\n{forged}")).expect_err("not a size"),
+            ),
+            (
+                "size too small",
+                parse_size("1\n M").expect_err("too small"),
+            ),
+            (
+                "size too large",
+                parse_size("99999999999999\n T").expect_err("too large"),
+            ),
+            (
+                "failed: boom",
+                program(format!("printf 'boom\\n{forged}' >&2; exit 1")),
+            ),
+            (
+                "failed: out",
+                program(format!("printf 'out\\n{forged}'; exit 1")),
+            ),
+        ];
+        let failed: Vec<&(&str, String)> = said
+            .iter()
+            .filter(|(phrase, text)| !text.contains(phrase) || text.contains('\n'))
             .collect();
         assert!(failed.is_empty(), "{failed:#?}");
     }

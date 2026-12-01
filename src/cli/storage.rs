@@ -163,7 +163,12 @@ fn parse_opts(args: Vec<OsString>) -> Result<Opts, String> {
             }
             Some("--size") => o.size = Some(text(it.next(), "--size (e.g. 200G)")?),
             Some("--label") => o.label = Some(text(it.next(), "--label")?),
-            _ => return Err(format!("unknown option `{}`", a.to_string_lossy())),
+            _ => {
+                return Err(format!(
+                    "unknown option `{}`",
+                    diag::visible(&a.to_string_lossy())
+                ));
+            }
         }
     }
     Ok(o)
@@ -1790,6 +1795,14 @@ mod tests {
         // An option that swallows the next argument must not silently take nothing.
         assert!(parse_opts(vec!["--image".into()]).is_err());
         assert!(parse_opts(vec!["--size".into()]).is_err());
+
+        // The option refused is named as typed, a line break in it written out.
+        let forged = "sbx: note: forged";
+        let refused = parse_opts(vec![format!("--x\n{forged}").into()]).expect_err("unknown");
+        assert!(
+            refused.contains("unknown option") && !refused.lines().any(|l| l.starts_with(forged)),
+            "{refused}"
+        );
     }
 
     /// The options are shared by one parser, so every verb accepted every one of them: `sbx

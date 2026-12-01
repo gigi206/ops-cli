@@ -476,3 +476,51 @@ fn the_data_directory_a_storage_refusal_names_is_written_out() {
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// What udisks printed is relayed on one line when sbx cannot read the loop device or the mount
+/// point from it: the output is the daemon's, and a line break in it would start a line of its own
+/// that reads as sbx's.
+#[test]
+fn an_unreadable_udisks_report_is_relayed_on_one_line() {
+    let root = TmpDir::prefixed("st", "udout");
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let image = root.join("vol.btrfs");
+    std::fs::write(&image, b"").unwrap();
+    let forged = "sbx: note: forged";
+    let garbled = format!("printf 'garbled\\n{forged}\\n'");
+    let mut failed = Vec::new();
+    for (phrase, script) in [
+        (
+            "cannot read the loop device from",
+            format!("#!/bin/sh\n{garbled}\n"),
+        ),
+        (
+            "cannot read the mount point from",
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n\
+                 loop-setup) printf 'Mapped file %s as /dev/loop99.\\n' \"$3\" ;;\n\
+                 mount) {garbled} ;;\nesac\n"
+            ),
+        ),
+    ] {
+        install_script(&bin.join("udisksctl"), &script);
+        let out = common::isolated_sbx("st-")
+            .args(["storage", "up", "--image"])
+            .arg(&image)
+            .env("PATH", &bin)
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env_remove("SBX_DATA_DIR")
+            .output()
+            .expect("spawn sbx storage up");
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        if said.contains("this host cannot mount") {
+            skip_incapable!("skipping: this host cannot mount a volume ({said})");
+            return;
+        }
+        if !said.contains(phrase) || said.lines().any(|line| line.starts_with(forged)) {
+            failed.push(said);
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
