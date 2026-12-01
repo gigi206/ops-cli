@@ -1038,6 +1038,50 @@ fn rm_an_unknown_id_writes_out_the_data_directory_it_names() {
     assert!(!err.lines().any(|l| l.starts_with(forged)), "{err}");
 }
 
+/// A refusal of `sbx projects rm` that cannot rule out the current project writes out both what it
+/// names: the id as typed, and the working directory that could not be resolved. A directory whose
+/// parent may no longer be searched stays the process's working directory, and a line break in
+/// either would start a line that reads as sbx's own.
+#[test]
+fn a_working_directory_projects_rm_cannot_resolve_is_written_out() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::process::CommandExt as _;
+    let forged = "sbx: note: forged";
+    let fx = Project::new("projects");
+    let parent = fx.proj.path().join(format!("o\n{forged}"));
+    let cwd = parent.join("in");
+    std::fs::create_dir_all(&cwd).expect("a working directory under a line break");
+    let search = |mode| {
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    // Root searches a directory whatever its mode, and then the working directory resolves.
+    search(0o000);
+    let blocked = std::fs::canonicalize(&cwd).is_err();
+    search(0o700);
+    if !blocked {
+        skip_incapable!("skipping: this process searches a directory whose mode refuses it");
+        return;
+    }
+    let id = format!("x\n{forged}");
+    let mut cmd = fx.cmd_in(&cwd, &["projects", "rm", &id, "--dry-run"]);
+    // The child enters `cwd` before this runs, and then loses the search of its parent, as it would
+    // to a `chmod` from another shell.
+    let lock = std::ffi::CString::new(parent.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `chmod` is async-signal-safe, and `lock` is owned by the closure.
+    unsafe {
+        cmd.pre_exec(move || match libc::chmod(lock.as_ptr(), 0o000) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        });
+    }
+    let out = cmd.output();
+    search(0o700);
+    let out = out.expect("spawn sbx");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("cannot be resolved"), "{err}");
+    assert!(!err.lines().any(|l| l.starts_with(forged)), "{err}");
+}
+
 /// A path-shaped id is refused before any join reaches a recursive delete, and before any tree of
 /// the batch goes: it is a usage error, as `show` reads the same ids, and a removal is destructive,
 /// so a typo at the end must not cost the ids named ahead of it. It was a failed removal (exit 1),

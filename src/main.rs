@@ -573,7 +573,7 @@ fn current_project_identity() -> Result<String, String> {
         .map_err(|e| format!("the working directory cannot be read: {e}"))?;
     let canonical = cwd
         .canonicalize()
-        .map_err(|e| format!("`{}` cannot be resolved: {e}", cwd.display()))?;
+        .map_err(|e| format!("`{}` cannot be resolved: {e}", diag::visible_path(&cwd)))?;
     Ok(sandbox::project_id(&canonical))
 }
 

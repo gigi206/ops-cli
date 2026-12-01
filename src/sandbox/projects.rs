@@ -852,8 +852,9 @@ fn rm_refuses_current(id: &str, current: &Result<String, String>, force: bool) -
         )),
         Ok(_) => None,
         Err(why) => Some(format!(
-            "sbx projects rm: cannot tell whether `{id}` is the current project ({why}) — \
-             refusing without `--force`."
+            "sbx projects rm: cannot tell whether `{}` is the current project ({why}) — \
+             refusing without `--force`.",
+            crate::diag::visible(id)
         )),
     }
 }
