@@ -1749,8 +1749,18 @@ fn install_inner(
     // Validate the source up front (fail fast, before copying): a real plugin with a sound manifest
     // and a runnable executable. This also yields the name and scheme the install keys on.
     let probe = load_one(source, &exp)
-        .map_err(|e| format!("{} is not a usable plugin: {e}", source.display()))?
-        .ok_or_else(|| format!("{} is not a plugin (no plugin.toml)", source.display()))?;
+        .map_err(|e| {
+            format!(
+                "{} is not a usable plugin: {e}",
+                crate::diag::visible_path(source)
+            )
+        })?
+        .ok_or_else(|| {
+            format!(
+                "{} is not a plugin (no plugin.toml)",
+                crate::diag::visible_path(source)
+            )
+        })?;
 
     // Reconcile a store catalogue's advertised identity against the authoritative manifest before
     // anything else: a divergence means the listing does not describe what would be installed, so
@@ -1835,7 +1845,7 @@ fn install_inner(
         return Err(format!(
             "{} is {what}, not a plugin directory, and sbx neither follows nor removes it — \
              remove it by hand, then install again",
-            dest.display()
+            crate::diag::visible_path(&dest)
         ));
     }
     if dest.exists() && placement == Placement::Fresh {
@@ -2272,14 +2282,18 @@ pub(crate) fn validate_install_name(name: &str) -> Result<(), String> {
         return Err("the plugin name is empty".to_string());
     }
     if name.starts_with('.') {
-        return Err(format!("plugin name `{name}` must not start with a dot"));
+        return Err(format!(
+            "plugin name `{}` must not start with a dot",
+            crate::diag::visible(name)
+        ));
     }
     if !name
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     {
         return Err(format!(
-            "plugin name `{name}` may only contain letters, digits, `.`, `_`, `-`"
+            "plugin name `{}` may only contain letters, digits, `.`, `_`, `-`",
+            crate::diag::visible(name)
         ));
     }
     Ok(())
@@ -2508,13 +2522,15 @@ fn copy_file(
 pub(super) fn ensure_owner_only(dir: &Path) -> Result<(), String> {
     use std::fs::DirBuilder;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    // The data directory's to spell: a line break in it is written out in both refusals.
+    let shown = crate::diag::visible_path(dir);
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)
-        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        .map_err(|e| format!("cannot create {shown}: {e}"))?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-        .map_err(|e| format!("cannot secure {}: {e}", dir.display()))?;
+        .map_err(|e| format!("cannot secure {shown}: {e}"))?;
     Ok(())
 }
 
@@ -4280,6 +4296,72 @@ mod tests {
             p.check_exec().is_ok(),
             "the placed executable stays runnable"
         );
+    }
+
+    /// What a plugin refusal names is written out: a name that failed the charset, the source a
+    /// user named and the data directory sbx installs under are each someone else's to spell, and a
+    /// line break in one would start a line of its own that reads as sbx's.
+    #[test]
+    fn what_a_plugin_refusal_names_is_written_out() {
+        // The refusal a call answered with; a call that succeeded fails the test by name.
+        fn refusal<T>(answer: Result<T, String>, what: &str) -> String {
+            match answer {
+                Ok(_) => panic!("{what} was accepted"),
+                Err(why) => why,
+            }
+        }
+        let forged = "sbx: note: forged";
+        let data = crate::testutil::TmpDir::new();
+        let src_root = crate::testutil::TmpDir::new();
+        let layout = crate::store::Layout::under(&data.path().join(format!("data\n{forged}")));
+        let empty = src_root.path().join(format!("empty\n{forged}"));
+        fs::create_dir_all(&empty).unwrap();
+        let broken = src_root.path().join(format!("broken\n{forged}"));
+        fs::create_dir_all(&broken).unwrap();
+        fs::write(broken.join("plugin.toml"), "not = = toml").unwrap();
+        let source = source_plugin(
+            src_root.path(),
+            "ok",
+            "name=\"pass\"\ntype=\"resolver\"\nscheme=\"pass\"\nexec=\"resolve\"\nversion=\"0.1.0\"\n",
+            0o755,
+        );
+        fs::create_dir_all(layout.plugins_dir()).unwrap();
+        fs::write(layout.plugins_dir().join("pass"), b"").unwrap();
+        let file = src_root.path().join(format!("file\n{forged}"));
+        fs::write(&file, b"").unwrap();
+        let said = [
+            (
+                "must not start with a dot",
+                validate_install_name(&format!(".\n{forged}")).unwrap_err(),
+            ),
+            (
+                "may only contain",
+                validate_install_name(&format!("a\n{forged}")).unwrap_err(),
+            ),
+            (
+                "is not a plugin (no plugin.toml)",
+                refusal(install(&layout, &empty), "an empty source"),
+            ),
+            (
+                "is not a usable plugin",
+                refusal(install(&layout, &broken), "a broken manifest"),
+            ),
+            (
+                "not a plugin directory",
+                refusal(install(&layout, &source), "a file at the name"),
+            ),
+            (
+                "cannot create",
+                ensure_owner_only(&file.join("x")).unwrap_err(),
+            ),
+        ];
+        let failed: Vec<&(&str, String)> = said
+            .iter()
+            .filter(|(phrase, text)| {
+                !text.contains(phrase) || text.lines().any(|line| line.starts_with(forged))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     #[test]

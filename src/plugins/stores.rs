@@ -313,13 +313,13 @@ pub(crate) struct Published {
 pub(crate) fn publish(dir: &Path, key_path: &Path, rev: Option<u64>) -> Result<Published, String> {
     let dir = dir
         .canonicalize()
-        .map_err(|e| format!("cannot access `{}`: {e}", dir.display()))?;
+        .map_err(|e| format!("cannot access `{}`: {e}", crate::diag::visible_path(dir)))?;
     let plugins_dir = dir.join("plugins");
     if !plugins_dir.is_dir() {
         return Err(format!(
             "`{}` has no `plugins/` directory — a store repository holds its plugins under \
              `plugins/`",
-            dir.display()
+            crate::diag::visible_path(&dir)
         ));
     }
 
@@ -736,7 +736,7 @@ pub(crate) fn read_configured(
         format!(
             "the configuration of store `{name}` is refused: {e} — correct its `url` in {}, or \
              remove the store with `sbx plugins store rm {name}`",
-            dir.join(STORE_TOML).display()
+            crate::diag::visible_path(&dir.join(STORE_TOML))
         )
     })?;
 
@@ -769,7 +769,8 @@ pub(crate) fn read_configured(
 /// rendered lossily: `validate_install_name` holds a store's name to ASCII, so it names no store.
 pub(crate) fn list(layout: &crate::store::Layout) -> Result<Vec<String>, String> {
     let dir = layout.stores_dir();
-    let unreadable = |e: std::io::Error| format!("cannot read {}: {e}", dir.display());
+    let unreadable =
+        |e: std::io::Error| format!("cannot read {}: {e}", crate::diag::visible_path(&dir));
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1392,8 +1393,9 @@ const KEY_FILE_MAX: u64 = 4096;
 /// until memory runs out.
 fn read_key_file(path: &Path) -> Result<String, String> {
     use std::io::Read as _;
-    let unreadable =
-        |e: std::io::Error| format!("cannot read the public key file `{}`: {e}", path.display());
+    // The user's own argument: a line break in it is written out in each refusal.
+    let shown = crate::diag::visible_path(path);
+    let unreadable = |e: std::io::Error| format!("cannot read the public key file `{shown}`: {e}");
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .map_err(unreadable)?
@@ -1402,17 +1404,12 @@ fn read_key_file(path: &Path) -> Result<String, String> {
         .map_err(unreadable)?;
     if bytes.len() as u64 > KEY_FILE_MAX {
         return Err(format!(
-            "the public key file `{}` is longer than {KEY_FILE_MAX} bytes, far past a \
-             64-character key",
-            path.display()
+            "the public key file `{shown}` is longer than {KEY_FILE_MAX} bytes, far past a \
+             64-character key"
         ));
     }
-    String::from_utf8(bytes).map_err(|_| {
-        format!(
-            "the public key file `{}` is not valid UTF-8",
-            path.display()
-        )
-    })
+    String::from_utf8(bytes)
+        .map_err(|_| format!("the public key file `{shown}` is not valid UTF-8"))
 }
 
 /// Decode a hex string into a 32-byte Ed25519 public key, fail-closed on bad hex or the wrong
@@ -1581,7 +1578,7 @@ fn fresh_stage(path: PathBuf) -> Result<Stage, String> {
         Err(e) => {
             return Err(format!(
                 "cannot clear the staging tree {}: {e}",
-                stage.0.display()
+                crate::diag::visible_path(&stage.0)
             ));
         }
     }
@@ -2381,6 +2378,73 @@ mod tests {
             list(&layout),
             Ok(vec!["alpha".to_string(), "beta".to_string()])
         );
+    }
+
+    /// What a store refusal names is written out: the key file a user named, the data directory
+    /// sbx keeps its stores under and the repository a publish was pointed at are each someone
+    /// else's to spell, and a line break in one would start a line of its own that reads as sbx's.
+    #[test]
+    fn what_a_store_refusal_names_is_written_out() {
+        // The refusal a call answered with; a call that succeeded fails the test by name.
+        fn refusal<T>(answer: Result<T, String>, what: &str) -> String {
+            match answer {
+                Ok(_) => panic!("{what} was accepted"),
+                Err(why) => why,
+            }
+        }
+        let forged = "sbx: note: forged";
+        let tmp = crate::testutil::TmpDir::new();
+        let odd = tmp.path().join(format!("odd\n{forged}"));
+        std::fs::create_dir_all(&odd).unwrap();
+        let big = odd.join("big.key");
+        std::fs::write(&big, vec![b'a'; KEY_FILE_MAX as usize + 1]).unwrap();
+        let bad = odd.join("bad.key");
+        std::fs::write(&bad, [0xff, 0xfe]).unwrap();
+        let unlisted = crate::store::Layout::under(&odd.join("unlisted"));
+        std::fs::create_dir_all(unlisted.stores_dir().parent().unwrap()).unwrap();
+        std::fs::write(unlisted.stores_dir(), b"").unwrap();
+        let layout = crate::store::Layout::under(&odd.join("data"));
+        let store = layout.store_path("demo");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(
+            store.join(STORE_TOML),
+            format!("url = \"\"\npubkey = \"{}\"\n", "ab".repeat(32)),
+        )
+        .unwrap();
+        let file = odd.join("file");
+        std::fs::write(&file, b"").unwrap();
+        let said = [
+            (
+                "cannot read the public key file",
+                read_key_file(&odd.join("absent.key")).unwrap_err(),
+            ),
+            ("is longer than", read_key_file(&big).unwrap_err()),
+            ("is not valid UTF-8", read_key_file(&bad).unwrap_err()),
+            ("cannot read", list(&unlisted).unwrap_err()),
+            (
+                "cannot access",
+                refusal(publish(&odd.join("absent"), &big, None), "no tree"),
+            ),
+            (
+                "has no `plugins/` directory",
+                refusal(publish(&odd, &big, None), "no plugins"),
+            ),
+            (
+                "cannot clear the staging tree",
+                refusal(fresh_stage(file.join("stage")), "a stage under a file"),
+            ),
+            (
+                "is refused",
+                refusal(read_configured(&layout, "demo"), "an empty url"),
+            ),
+        ];
+        let failed: Vec<&(&str, String)> = said
+            .iter()
+            .filter(|(phrase, text)| {
+                !text.contains(phrase) || text.lines().any(|line| line.starts_with(forged))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     /// A stores directory that cannot be read is an error, not an empty listing: "none is
