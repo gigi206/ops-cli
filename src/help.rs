@@ -211,7 +211,7 @@ pub fn show(path: &[&str]) -> ExitCode {
         None => {
             crate::diag::error(&format!(
                 "sbx: no help for `sbx {}` — run `sbx --help` for the list of commands.",
-                path.join(" ")
+                crate::diag::visible(&path.join(" "))
             ));
             ExitCode::from(2)
         }

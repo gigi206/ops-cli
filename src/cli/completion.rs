@@ -65,7 +65,7 @@ pub(crate) fn completion_cmd(args: &[OsString]) -> ExitCode {
     let Some((_, script)) = found else {
         diag::error(&format!(
             "sbx: completion: unsupported shell '{}'",
-            shell.to_string_lossy()
+            diag::visible(&shell.to_string_lossy())
         ));
         diag::hint(&format!(
             "       supported shells: {}.",

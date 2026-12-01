@@ -176,7 +176,7 @@ fn parse_upgrade_args(args: &[OsString]) -> ParsedArgs {
                 return ParsedArgs::Error(format!(
                     "sbx: unknown upgrade target '{}' (known: {}) — to advance one app, \
                      `sbx upgrade --app {0}`.",
-                    arg.to_string_lossy(),
+                    crate::diag::visible(&arg.to_string_lossy()),
                     TARGETS.join(", ")
                 ));
             }

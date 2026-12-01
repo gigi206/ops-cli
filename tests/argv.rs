@@ -503,7 +503,7 @@ fn a_name_only_verb_refuses_an_option_in_the_name_slot() {
 ///
 /// Each row hands its parser the token in the shape that parser refuses: flag-shaped for an unknown
 /// flag, bare where the mistake is a word: a second name, an argument the verb does not take, a
-/// subcommand that does not exist.
+/// subcommand, a shell, an upgrade target or a help page that does not exist.
 #[test]
 fn a_token_a_parser_refuses_is_written_out() {
     let home = TmpDir::new("argv");
@@ -571,6 +571,9 @@ fn a_token_a_parser_refuses_is_written_out() {
         (&["plugins", "store", "rekey", flag], "unexpected argument"),
         (&["plugins", "store", "list", flag], "unexpected argument"),
         (&["plugins", "rm", flag], "plugins rm: unknown option"),
+        (&["completion", word], "unsupported shell"),
+        (&["upgrade", word], "unknown upgrade target"),
+        (&["help", word], "no help for"),
     ];
     let mut wrong = Vec::new();
     for (args, refusal) in cases {
