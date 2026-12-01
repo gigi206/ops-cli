@@ -193,15 +193,22 @@ pub(crate) fn resolve_env(
     .into_command();
     let (status, stdout, stderr) = output_capped(&mut cmd)?;
     if !status.success() {
-        return Err(io::Error::other(format!(
-            "mise env failed: {}",
-            String::from_utf8_lossy(&stderr).trim()
-        )));
+        return Err(env_failed(&stderr));
     }
     let value: serde_json::Value = serde_json::from_slice(&stdout)
         .map_err(|e| io::Error::other(format!("parsing mise env output: {e}")))?;
     let authorized: Vec<&Path> = binds.iter().map(|b| b.dest.as_path()).collect();
     Ok(project_env_from_json(&value, &authorized))
+}
+
+/// The error for a `mise env` that exited non-zero. mise's message spreads over several lines and
+/// quotes the project's files, so it goes through [`super::resolver::one_line`], as
+/// [`super::flake::metadata_failed`] relays nix's: whole, on the one line it is shown on.
+fn env_failed(stderr: &[u8]) -> io::Error {
+    io::Error::other(format!(
+        "mise env failed: {}",
+        super::resolver::one_line(stderr)
+    ))
 }
 
 /// The most of `mise env`'s standard output sbx holds: far past what any project's `[env]` comes to
@@ -525,6 +532,18 @@ fn join_paths<'a>(paths: impl Iterator<Item = &'a Path>) -> io::Result<String> {
 mod tests {
     use super::*;
     use crate::testutil::TmpDir;
+
+    /// A `mise env` that failed is relayed on one line: mise quotes the project's files, and a line
+    /// break in what it says would start a line of its own that reads as sbx's.
+    #[test]
+    fn a_failed_mise_env_is_relayed_on_one_line() {
+        let forged = "sbx: note: forged";
+        let said = env_failed(format!("mise ERROR boom\n{forged}").as_bytes()).to_string();
+        assert!(
+            said.contains("mise env failed: mise ERROR boom") && !said.contains('\n'),
+            "{said}"
+        );
+    }
 
     /// Positions of `needle` in the argv, for ordering and adjacency asserts.
     fn index_of(argv: &[OsString], needle: &str) -> Option<usize> {

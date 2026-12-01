@@ -828,10 +828,7 @@ fn fetch_url_bytes(nix: &Path, layout: &Layout, url: &str, fresh: bool) -> io::R
         )));
     };
     if !status.success() {
-        return Err(io::Error::other(format!(
-            "fetching {url} failed: {}",
-            String::from_utf8_lossy(&stderr).trim()
-        )));
+        return Err(fetch_failed(url, &stderr));
     }
     if body.len() > MAX_METADATA_BYTES {
         return Err(io::Error::other(format!(
@@ -840,6 +837,17 @@ fn fetch_url_bytes(nix: &Path, layout: &Layout, url: &str, fresh: bool) -> io::R
         )));
     }
     Ok(body)
+}
+
+/// The error for a fetch nix answered with a failure. nix spreads its message over several lines
+/// and quotes what the far end answered, so the message goes through
+/// [`super::resolver::one_line`], as [`super::flake::metadata_failed`] relays nix's: whole, on the
+/// one line it is shown on.
+fn fetch_failed(url: &str, stderr: &[u8]) -> io::Error {
+    io::Error::other(format!(
+        "fetching {url} failed: {}",
+        super::resolver::one_line(stderr)
+    ))
 }
 
 /// How long one metadata fetch may take before it is abandoned. A size bound stops an endpoint that
@@ -1078,6 +1086,23 @@ fn is_commit(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fetch nix failed is relayed on one line: nix quotes what the far end answered, and a line
+    /// break in it would start a line of its own that reads as sbx's.
+    #[test]
+    fn a_failed_fetch_is_relayed_on_one_line() {
+        let forged = "sbx: note: forged";
+        let said = fetch_failed(
+            "https://example.com/x",
+            format!("error: boom\n{forged}").as_bytes(),
+        )
+        .to_string();
+        assert!(
+            said.contains("fetching https://example.com/x failed: error: boom")
+                && !said.contains('\n'),
+            "{said}"
+        );
+    }
 
     /// A tool dropped from the mise file left its gcroot out-link behind, and nothing on the gc
     /// side reclaims it: `project_keep_roots` names `nix-tools/` as a keep-set, and
