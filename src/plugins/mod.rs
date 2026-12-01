@@ -430,7 +430,7 @@ fn exec_metadata(dir: &Path, exec: &Path) -> Result<std::fs::Metadata, String> {
                 let link = at.strip_prefix(dir).unwrap_or(&at);
                 format!(
                     "reached through the symbolic link `{}`, which is never followed",
-                    link.display()
+                    crate::diag::visible_path(link)
                 )
             });
         }
@@ -464,33 +464,28 @@ pub(crate) fn check_exec_at(dir: &Path, exec: &Path) -> Result<(), String> {
 /// `0755` under an owner-only tree.
 fn verdict_source(dir: &Path, exec: &Path) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
-    let meta = exec_metadata(dir, exec).map_err(|why| {
-        format!(
-            "cannot use the plugin's executable {}: {why}",
-            exec.display()
-        )
-    })?;
+    // A path under the source the user named: a line break in it is written out.
+    let shown = crate::diag::visible_path(exec);
+    let meta = exec_metadata(dir, exec)
+        .map_err(|why| format!("cannot use the plugin's executable {shown}: {why}"))?;
     // SAFETY: no argument, nothing mutated — `geteuid` reads this process's own effective uid, the
     // one the source executable's ownership is checked against below.
     let euid = unsafe { libc::geteuid() };
     if meta.mode() & libc::S_IFMT != libc::S_IFREG {
         return Err(format!(
-            "the plugin's executable {} is not a regular file",
-            exec.display()
+            "the plugin's executable {shown} is not a regular file"
         ));
     }
     if meta.uid() != euid {
         return Err(format!(
-            "the plugin's executable {} is owned by uid {}, expected {euid}",
-            exec.display(),
+            "the plugin's executable {shown} is owned by uid {}, expected {euid}",
             meta.uid()
         ));
     }
     if meta.mode() & 0o002 != 0 {
         return Err(format!(
-            "the plugin's executable {} is writable by anyone — `chmod o-w {}` before installing",
-            exec.display(),
-            exec.display()
+            "the plugin's executable {shown} is writable by anyone — `chmod o-w {shown}` before \
+             installing"
         ));
     }
     Ok(())
@@ -2381,7 +2376,7 @@ fn copy_into(src: &Path, dst: &Path) -> Result<(), String> {
         if std::fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_symlink()) {
             format!(
                 "{} is a symlink (a plugin source must be a real directory)",
-                src.display()
+                crate::diag::visible_path(src)
             )
         } else {
             format!("cannot open {}: {e}", src.display())
@@ -2432,7 +2427,7 @@ fn copy_from(root: std::os::fd::OwnedFd, shown: &Path, dst: &Path) -> Result<(),
         format!(
             "{} is not a regular file or directory (a plugin may not ship symlinks or special \
              files)",
-            from.display()
+            crate::diag::visible_path(from)
         )
     };
 
@@ -2454,7 +2449,7 @@ fn copy_from(root: std::os::fd::OwnedFd, shown: &Path, dst: &Path) -> Result<(),
             crate::sandbox::gc::open_entry_nofollow(&level.handle, &c).map_err(|e| {
                 match e.raw_os_error() {
                     Some(libc::ELOOP) | Some(libc::ENXIO) => refused(&from),
-                    _ => format!("cannot open {}: {e}", from.display()),
+                    _ => format!("cannot open {}: {e}", crate::diag::visible_path(&from)),
                 }
             })?;
         let file = std::fs::File::from(entry);
@@ -4302,8 +4297,9 @@ mod tests {
     }
 
     /// What a plugin refusal names is written out: a name that failed the charset, the source a
-    /// user named and the data directory sbx installs under are each someone else's to spell, and a
-    /// line break in one would start a line of its own that reads as sbx's.
+    /// user named with the paths and the links under it, and the data directory sbx installs under
+    /// are each someone else's to spell, and a line break in one would start a line of its own that
+    /// reads as sbx's.
     #[test]
     fn what_a_plugin_refusal_names_is_written_out() {
         // The refusal a call answered with; a call that succeeded fails the test by name.
@@ -4332,6 +4328,31 @@ mod tests {
         fs::write(layout.plugins_dir().join("pass"), b"").unwrap();
         let file = src_root.path().join(format!("file\n{forged}"));
         fs::write(&file, b"").unwrap();
+        // A source under a directory whose name breaks the line, for the refusals past the
+        // manifest, installed into a data directory that names nothing odd.
+        let clean = crate::store::Layout::under(&data.path().join("clean"));
+        let odd = src_root.path().join(format!("odd\n{forged}"));
+        let manifest = |exec: &str| {
+            format!("name=\"pass\"\ntype=\"resolver\"\nscheme=\"pass\"\nexec={exec:?}\n")
+        };
+        let writable = source_plugin(&odd, "writable", &manifest("resolve"), 0o757);
+        let exec_dir = source_plugin(&odd, "exec-dir", &manifest("resolve"), 0o755);
+        fs::remove_file(exec_dir.join("resolve")).unwrap();
+        fs::create_dir(exec_dir.join("resolve")).unwrap();
+        let exec_absent = source_plugin(&odd, "exec-absent", &manifest("absent"), 0o755);
+        // The link is named by its path inside the plugin, so it is the link's own name that
+        // breaks the line here, under a source that names nothing odd.
+        let exec_linked = source_plugin(
+            src_root.path(),
+            "exec-linked",
+            &manifest(&format!("x\n{forged}/resolve")),
+            0o755,
+        );
+        std::os::unix::fs::symlink(&exec_linked, exec_linked.join(format!("x\n{forged}"))).unwrap();
+        let linked_source = odd.join("linked-source");
+        std::os::unix::fs::symlink(&source, &linked_source).unwrap();
+        let holds_link = source_plugin(&odd, "holds-link", &manifest("resolve"), 0o755);
+        std::os::unix::fs::symlink(&file, holds_link.join("out")).unwrap();
         let said = [
             (
                 "must not start with a dot",
@@ -4357,6 +4378,36 @@ mod tests {
                 "cannot create",
                 ensure_owner_only(&file.join("x")).unwrap_err(),
             ),
+            (
+                "is writable by anyone",
+                refusal(install(&clean, &writable), "an executable anyone may write"),
+            ),
+            (
+                "is not a regular file",
+                refusal(
+                    install(&clean, &exec_dir),
+                    "an executable that is a directory",
+                ),
+            ),
+            (
+                "cannot use the plugin's executable",
+                refusal(
+                    install(&clean, &exec_absent),
+                    "an executable that is not there",
+                ),
+            ),
+            (
+                "reached through the symbolic link",
+                refusal(install(&clean, &exec_linked), "an executable behind a link"),
+            ),
+            (
+                "a plugin source must be a real directory",
+                refusal(install(&clean, &linked_source), "a source that is a link"),
+            ),
+            (
+                "may not ship symlinks or special files",
+                refusal(install(&clean, &holds_link), "a source holding a link"),
+            ),
         ];
         let failed: Vec<&(&str, String)> = said
             .iter()
@@ -4365,6 +4416,47 @@ mod tests {
             })
             .collect();
         assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// A file of the source the copy cannot open is named written out, as every other path an
+    /// install refusal names is.
+    #[test]
+    fn a_source_file_the_copy_cannot_open_is_named_written_out() {
+        use std::os::unix::fs::PermissionsExt;
+        let forged = "sbx: note: forged";
+        let data = crate::testutil::TmpDir::new();
+        let src_root = crate::testutil::TmpDir::new();
+        let layout = crate::store::Layout::under(data.path());
+        let sealed = source_plugin(
+            &src_root.path().join(format!("odd\n{forged}")),
+            "sealed",
+            "name=\"pass\"\ntype=\"resolver\"\nscheme=\"pass\"\nexec=\"resolve\"\n",
+            0o755,
+        );
+        let data_file = sealed.join("data");
+        fs::write(&data_file, b"x").unwrap();
+        fs::set_permissions(&data_file, fs::Permissions::from_mode(0o000)).unwrap();
+        // The failure provoked is a file this process may not read, which a process allowed past
+        // the mode never meets: the probe asks this process rather than its uid. The mode is
+        // restored before anything is asserted.
+        let meets_it = fs::File::open(&data_file)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+        let installed = meets_it.then(|| install(&layout, &sealed));
+        fs::set_permissions(&data_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let Some(installed) = installed else {
+            skip_incapable!(
+                "skipping the unreadable-source test: this process reads a file without a read bit"
+            );
+            return;
+        };
+        let refused = match installed {
+            Ok(_) => panic!("a source with a file the copy cannot open was installed"),
+            Err(why) => why,
+        };
+        assert!(
+            refused.contains("cannot open") && !refused.lines().any(|l| l.starts_with(forged)),
+            "{refused}"
+        );
     }
 
     #[test]

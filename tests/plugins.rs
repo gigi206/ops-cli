@@ -1267,6 +1267,30 @@ fn the_tree_and_the_key_file_a_publish_refuses_are_written_out() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// What an install refuses past the manifest names the source the user gave it written out: a
+/// line break in its path would end the refusal partway and start a line of its own that reads as
+/// sbx's.
+#[test]
+fn the_source_an_install_refuses_is_written_out() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = TmpDir::new("plugins");
+    let forged = "sbx: note: forged";
+    let odd = home.path().join(format!("odd\n{forged}"));
+    let source = local_plugin(&odd, "pass", "secret-store");
+    std::fs::set_permissions(
+        source.join("resolve"),
+        std::fs::Permissions::from_mode(0o757),
+    )
+    .unwrap();
+    let (code, _out, err) = install_both(&source, home.path());
+    assert!(
+        code == 1
+            && err.contains("is writable by anyone")
+            && !err.lines().any(|l| l.starts_with(forged)),
+        "exit {code}\n{err}"
+    );
+}
+
 /// A configured store whose configuration cannot be read is said by the JSON listing as by the
 /// human one, rather than left out of the document without a word.
 #[test]
