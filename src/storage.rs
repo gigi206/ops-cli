@@ -474,7 +474,7 @@ fn refuse_noexec(mount_point: PathBuf, options: &str) -> Result<PathBuf, String>
         return Err(format!(
             "{} is mounted noexec, so a store there cannot run anything \
              (check the udisks mount options configured on this host)",
-            mount_point.display()
+            crate::diag::visible_path(&mount_point)
         ));
     }
     Ok(mount_point)
@@ -1143,7 +1143,7 @@ fn refuse_link_at(path: &Path) -> io::Result<()> {
             io::ErrorKind::AlreadyExists,
             format!(
                 "{} is a symbolic link in the destination — refusing to copy through it",
-                path.display()
+                crate::diag::visible_path(path)
             ),
         )),
         _ => Ok(()),
@@ -1284,7 +1284,7 @@ fn lock_beside(path: &Path, why: &str) -> io::Result<ImageLock> {
 fn wait_note(path: &Path, why: &str) -> String {
     format!(
         "another sbx is working on {} — waiting for it to finish ({why})",
-        path.display()
+        crate::diag::visible_path(path)
     )
 }
 
@@ -1726,7 +1726,7 @@ fn mounted_here(
             "udisks reports {loop_dev} mounted at {}, but this process's mount table does not \
              show it, so sbx would write beside the volume rather than into it — run sbx in the \
              mount namespace udisks mounts in",
-            reported.display()
+            crate::diag::visible_path(reported)
         )
     })
 }
@@ -4214,5 +4214,44 @@ this line has no separator at all
         let neither = preflight(true, false, false, Some(FsKind::Ext), false);
         let msg = neither.mount_blocker().unwrap();
         assert!(msg.contains("loop") && msg.contains("udisks"), "{msg}");
+    }
+
+    /// A path a volume refusal names is written out. A mount point is named after the label whoever
+    /// made the image chose, the tool store sits in the data directory, and a link the copy refuses
+    /// is named by what a cage wrote: a line break in one would start a line of its own that reads
+    /// as sbx's.
+    #[test]
+    fn every_path_a_volume_refusal_names_is_written_out() {
+        let base = crate::testutil::TmpDir::new();
+        let forged = "sbx: note: forged";
+        let odd = base.path().join(format!("odd\n{forged}"));
+        std::fs::create_dir_all(&odd).unwrap();
+        let link = odd.join(format!("link\n{forged}"));
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        let said = [
+            (
+                "is mounted noexec",
+                refuse_noexec(odd.clone(), "rw,noexec").expect_err("a noexec mount"),
+            ),
+            (
+                "is a symbolic link in the destination",
+                refuse_link_at(&link).expect_err("a link").to_string(),
+            ),
+            (
+                "another sbx is working on",
+                wait_note(&odd, TOOL_STORE_WAIT),
+            ),
+            (
+                "this process's mount table does not show it",
+                mounted_here("loop9", b"", &odd).expect_err("a mount the table does not show"),
+            ),
+        ];
+        let failed: Vec<&(&str, String)> = said
+            .iter()
+            .filter(|(phrase, text)| {
+                !text.contains(phrase) || text.lines().any(|line| line.starts_with(forged))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 }

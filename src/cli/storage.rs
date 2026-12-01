@@ -886,7 +886,7 @@ fn migrate_refusal(dir: &Path, mount_point: &Path) -> Option<String> {
             "{live} session(s) are still running from the volume at {mp} — stop them first; \
              `sbx session` reads {}, so name the volume: `SBX_DATA_DIR={mp} sbx session stop --all`",
             diag::visible_path(dir),
-            mp = diag::visible_path(mount_point)
+            mp = shown_path(mount_point)
         )),
         Err(e) => Some(e),
     })
