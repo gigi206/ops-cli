@@ -28,6 +28,15 @@ const PROBE_LIMIT: Duration = Duration::from_secs(60);
 
 /// Run `sbx <args>` against a throwaway home and return its exit code with both streams.
 fn run<S: AsRef<std::ffi::OsStr> + std::fmt::Debug>(args: &[S], home: &Path) -> (i32, String) {
+    run_env(args, home, &[])
+}
+
+/// [`run`] with `env` added to the environment `sbx` starts with.
+fn run_env<S: AsRef<std::ffi::OsStr> + std::fmt::Debug>(
+    args: &[S],
+    home: &Path,
+    env: &[(&str, &str)],
+) -> (i32, String) {
     let out = common::procs::output_within(
         Command::new(env!("CARGO_BIN_EXE_sbx"))
             .args(args)
@@ -35,7 +44,8 @@ fn run<S: AsRef<std::ffi::OsStr> + std::fmt::Debug>(args: &[S], home: &Path) -> 
             .env("HOME", home)
             .env("XDG_DATA_HOME", home)
             .env("XDG_STATE_HOME", home)
-            .env("XDG_CONFIG_HOME", home),
+            .env("XDG_CONFIG_HOME", home)
+            .envs(env.iter().copied()),
         PROBE_LIMIT,
     )
     .unwrap_or_else(|| panic!("`sbx {args:?}` was still running after {PROBE_LIMIT:?}"));
@@ -699,5 +709,57 @@ fn a_value_refused_for_its_form_is_written_out() {
         (&["projects", "rm", path], "projects rm: invalid project id"),
     ];
     let wrong = refusals_that_forge(cases, home.path());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A value read before a launch is refused when it cannot be read, and the refusal quotes it: one
+/// carrying a line break, printed as it came, ended the refusal partway and opened a line of its
+/// own. The value is written out, so the refusal stays one line.
+///
+/// The values are a one-shot override, from the `SBX_*` variables `sbx test net` folds in or from a
+/// flag of `sbx app run`, and the granularity of `--net-learn`. `app run` names an app the empty
+/// home does not hold, and every row is refused before anything launches. The forward grammar reads
+/// every `:`, so the line a value opens carries none.
+#[test]
+fn a_value_read_before_a_launch_is_written_out() {
+    let home = TmpDir::new("argv");
+    let mark = "sbx forged";
+    let word = format!("x\n{mark}");
+    let in_env: &[(&str, String, &str)] = &[
+        ("SBX_FORWARD", format!("9\n{mark}"), "is not a valid port"),
+        ("SBX_FORWARD", format!("1\n{mark}:2"), "the host side"),
+        ("SBX_FORWARD", format!("1:2:\n{mark}"), "more than one `:`"),
+        ("SBX_FS", word.clone(), "expected `deny=<path>`"),
+        ("SBX_GPU", word.clone(), "expected `true` or `false`"),
+        ("SBX_NOTIFY", word.clone(), "unknown notify mode"),
+    ];
+    let (limit, learn) = (format!("{word}=1"), format!("--net-learn={word}"));
+    let on_argv: &[(&[&str], &str)] = &[
+        (&["--limit", &limit], "unknown limit"),
+        (&["--env", &word], "expected KEY=VALUE"),
+        (&["--nixpkgs", &word], "malformed nixpkgs source"),
+        (&[&learn], "unknown --net-learn granularity"),
+    ];
+    let mut wrong = Vec::new();
+    let mut check = |args: &[&str], env: &[(&str, &str)], refusal: &str| {
+        let (code, out) = run_env(args, home.path(), env);
+        if code != 2 || !out.contains(refusal) || out.lines().any(|l| l.starts_with(mark)) {
+            wrong.push(format!("`sbx {args:?}` with {env:?} (exit {code}):\n{out}"));
+        }
+    };
+    for (var, value, refusal) in in_env {
+        check(
+            &["test", "net", "example.com"],
+            &[(var, value.as_str())],
+            refusal,
+        );
+    }
+    for (flags, refusal) in on_argv {
+        let args: Vec<&str> = ["app", "run", "nope"]
+            .into_iter()
+            .chain(flags.iter().copied())
+            .collect();
+        check(&args, &[], refusal);
+    }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

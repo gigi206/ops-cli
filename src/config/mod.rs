@@ -1029,9 +1029,11 @@ impl Resolved {
                 self.nixpkgs_project = Some(valid);
                 Ok(())
             }
+            // The note quotes the value as given and is printed as an error, not through the
+            // warning sink that keeps a config's notes on one line.
             None => Err(notes
-                .into_iter()
-                .next()
+                .first()
+                .map(|note| crate::diag::visible(note))
                 .unwrap_or_else(|| format!("{OVERRIDE_SOURCE}: invalid `nixpkgs` value"))),
         }
     }
@@ -1773,7 +1775,9 @@ fn build_override_scalars(
 
 /// Assemble the hard-error message list for a one-shot override with invalid scalar values: a
 /// summary naming the offending fields, then the specific validator notes (so the exact reason
-/// survives the aborted launch, which discards `self.warnings`).
+/// survives the aborted launch, which discards `self.warnings`). A note quotes the value as it was
+/// given and is printed here as an error, not through the warning sink that keeps a config's notes
+/// on one line, so each is written out by [`crate::diag::visible`].
 fn override_fatal_error(fatal: &[String], notes: Vec<String>) -> Vec<String> {
     let fields = fatal
         .iter()
@@ -1784,7 +1788,7 @@ fn override_fatal_error(fatal: &[String], notes: Vec<String>) -> Vec<String> {
         "{OVERRIDE_SOURCE}: invalid value for {fields} — refusing to launch (a one-shot override \
          must be exact; it does not fall back to the baseline for a security field)"
     )];
-    errs.extend(notes);
+    errs.extend(notes.iter().map(|note| crate::diag::visible(note)));
     errs
 }
 

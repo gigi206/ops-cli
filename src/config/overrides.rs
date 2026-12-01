@@ -1134,18 +1134,26 @@ fn parse_forward_token(token: &str, label: &str) -> Result<schema::RawForward, S
     let Some((host, cage)) = token.split_once(':') else {
         return port(token)
             .map(|p| schema::RawForward::Port(p.into()))
-            .ok_or_else(|| format!("{label}: `{token}` is not a valid port (expected 1-65535)"));
+            .ok_or_else(|| {
+                format!(
+                    "{label}: `{}` is not a valid port (expected 1-65535)",
+                    crate::diag::visible(token)
+                )
+            });
     };
     let bad = |side: &str, which: &str| {
         format!(
-            "{label}: `{token}` is not a valid forward — the {which} side `{side}` is not a port in \
-             1-65535 (expected `<host>:<cage>`, e.g. `9200:9119`)"
+            "{label}: `{}` is not a valid forward — the {which} side `{}` is not a port in \
+             1-65535 (expected `<host>:<cage>`, e.g. `9200:9119`)",
+            crate::diag::visible(token),
+            crate::diag::visible(side)
         )
     };
     if cage.contains(':') {
         return Err(format!(
-            "{label}: `{token}` is not a valid forward — more than one `:` (expected \
-             `<host>:<cage>`, e.g. `9200:9119`)"
+            "{label}: `{}` is not a valid forward — more than one `:` (expected \
+             `<host>:<cage>`, e.g. `9200:9119`)",
+            crate::diag::visible(token)
         ));
     }
     port(host).ok_or_else(|| bad(host, "host"))?;
@@ -1285,8 +1293,9 @@ fn build_typed_fragment(
                 }
                 _ => {
                     return Err(format!(
-                        "{}: expected `deny=<path>` or `readonly=<path>`, got `{spec}`",
-                        lbl.fs
+                        "{}: expected `deny=<path>` or `readonly=<path>`, got `{}`",
+                        lbl.fs,
+                        crate::diag::visible(spec)
                     ));
                 }
             }
@@ -1303,7 +1312,8 @@ fn parse_bool(value: &str, label: &str) -> Result<bool, String> {
         "true" => Ok(true),
         "false" => Ok(false),
         other => Err(format!(
-            "{label}: expected `true` or `false`, got `{other}`"
+            "{label}: expected `true` or `false`, got `{}`",
+            crate::diag::visible(other)
         )),
     }
 }
@@ -1466,7 +1476,8 @@ fn set_limit(
     let Some((_, set)) = LIMITS.iter().find(|(name, _)| *name == key) else {
         let known: Vec<&str> = LIMITS.iter().map(|(name, _)| *name).collect();
         return Err(format!(
-            "{label}: unknown limit `{key}` ({})",
+            "{label}: unknown limit `{}` ({})",
+            crate::diag::visible(key),
             known.join(" | ")
         ));
     };
@@ -1519,7 +1530,7 @@ fn split_kv(items: &[String], label: &str) -> Result<Vec<(String, String)>, Stri
         .map(|e| {
             e.split_once('=')
                 .map(|(k, v)| (k.to_string(), v.to_string()))
-                .ok_or_else(|| format!("{label} `{e}`: expected KEY=VALUE"))
+                .ok_or_else(|| format!("{label} `{}`: expected KEY=VALUE", crate::diag::visible(e)))
         })
         .collect()
 }

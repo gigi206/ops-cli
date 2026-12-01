@@ -86,7 +86,8 @@ impl Granularity {
             "path" => Ok(Self::Path),
             "exact" => Ok(Self::Exact),
             other => Err(format!(
-                "unknown --net-learn granularity `{other}` (expected `domain`, `path`, or `exact`)"
+                "unknown --net-learn granularity `{}` (expected `domain`, `path`, or `exact`)",
+                crate::diag::visible(other)
             )),
         }
     }
