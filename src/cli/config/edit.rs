@@ -33,7 +33,8 @@ use super::config_usage;
 fn app_prefixed_key(name: &str, key: &str) -> Result<String, String> {
     if !config::is_valid_app_name(name) {
         return Err(format!(
-            "invalid app name `{name}`: 1–64 of [A-Za-z0-9._-], not beginning with `-`"
+            "invalid app name `{}`: 1–64 of [A-Za-z0-9._-], not beginning with `-`",
+            diag::visible(name)
         ));
     }
     if name.contains('.') {
@@ -98,8 +99,8 @@ pub(super) fn config_get(args: &[OsString]) -> ExitCode {
         Ok(None) => {
             diag::error(&format!(
                 "sbx: config: `{}` is not set in {}",
-                key,
-                path.display()
+                diag::visible(&key),
+                diag::visible_path(&path)
             ));
             ExitCode::from(1)
         }
@@ -216,6 +217,8 @@ fn admit_config_write(
     let (state, mise, read) = trust::admission(dir, path);
     let has_mise = !trust::mise_files_for(path).is_empty();
     if trust_flag && !crate::local_save_permitted(read.exists(), state, has_mise) {
+        // The config's path as each refusal names it: a line break in it is written out.
+        let shown = diag::visible_path(path);
         // A project with no config yet and a mise file beside it is a third case, and it names a
         // different file: `--trust` there would bless the mise file along with the one line sbx is
         // about to write. Saying the missing config "is not trusted" would point at the wrong file
@@ -232,10 +235,8 @@ fn admit_config_write(
                  creates — content sbx did not write and you have not reviewed"
             ));
             diag::hint(&format!(
-                "       create the config (`touch {}` is enough), review {names}, run \
-                 `sbx trust {}`, then retry",
-                path.display(),
-                path.display()
+                "       create the config (`touch {shown}` is enough), review {names}, run \
+                 `sbx trust {shown}`, then retry"
             ));
             return Err(ExitCode::from(2));
         }
@@ -248,14 +249,12 @@ fn admit_config_write(
             "is not trusted"
         };
         diag::error(&format!(
-            "sbx: config {verb}: {} {why} — `--trust` blesses the whole file, \
-             including what you have not read",
-            path.display()
+            "sbx: config {verb}: {shown} {why} — `--trust` blesses the whole file, \
+             including what you have not read"
         ));
         diag::hint(&format!(
-            "       review it and run `sbx trust {}`, then retry — or use `sbx config edit --trust`, \
-             which shows what trusting it grants before it trusts it",
-            path.display()
+            "       review it and run `sbx trust {shown}`, then retry — or use \
+             `sbx config edit --trust`, which shows what trusting it grants before it trusts it"
         ));
         return Err(ExitCode::from(2));
     }
@@ -298,7 +297,10 @@ fn resolve_key_target(
             // A global app is its own profile file with top-level keys. The name keys that
             // filename, so validate it (anti-traversal) the way `sbx net … -a <name> -g` does.
             if !config::is_valid_app_name(name) {
-                diag::error(&format!("sbx: config {verb}: invalid app name `{name}`"));
+                diag::error(&format!(
+                    "sbx: config {verb}: invalid app name `{}`",
+                    diag::visible(name)
+                ));
                 return Err(config_usage(verb));
             }
             let path = manage::scope_app_path(scope, cwd, name).map_err(|e| {
@@ -858,6 +860,8 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // The file as each diagnostic below names it: a line break in it is written out.
+    let shown = diag::visible_path(&path);
     // Make sure the parent directory exists so the editor can save a new file (the global config
     // directory may not exist yet).
     //
@@ -874,7 +878,7 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
     {
         diag::error(&format!(
             "sbx: config: cannot create {}: {e}",
-            parent.display()
+            diag::visible_path(parent)
         ));
         return ExitCode::FAILURE;
     }
@@ -897,6 +901,8 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
 
     let editor_os = editor_from(|key| std::env::var_os(key));
     let editor = editor_os.to_string_lossy();
+    // `$VISUAL`/`$EDITOR` as each refusal below names it: a line break in it is written out.
+    let shown_editor = diag::visible(&editor);
     // `$EDITOR` is a command line, not always a program name: `code -w`, `emacsclient -nw` and
     // `vim -u NONE` are all ordinary values, and they need the shell that has always run them. A
     // bare program name needs nothing of the sort, and running it through `sh -c` means a second
@@ -919,7 +925,7 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
             Some(program) => std::process::Command::new(program).arg(&path).status(),
             None => {
                 diag::error(&format!(
-                    "sbx: config: could not launch the editor `{editor}`: not found on PATH"
+                    "sbx: config: could not launch the editor `{shown_editor}`: not found on PATH"
                 ));
                 return ExitCode::FAILURE;
             }
@@ -937,7 +943,7 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
             // file — a repair path — on it.
             let Some(shell) = crate::pathfind::find_on_path("sh") else {
                 diag::error(&format!(
-                    "sbx: config: could not launch the editor `{editor}`: no `sh` on PATH"
+                    "sbx: config: could not launch the editor `{shown_editor}`: no `sh` on PATH"
                 ));
                 return ExitCode::FAILURE;
             };
@@ -954,7 +960,7 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
         Ok(code) => code,
         Err(e) => {
             diag::error(&format!(
-                "sbx: config: could not launch the editor `{editor}`: {e}"
+                "sbx: config: could not launch the editor `{shown_editor}`: {e}"
             ));
             return ExitCode::FAILURE;
         }
@@ -973,9 +979,8 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
     // code can mean anything, since it returned SUCCESS whatever the editor did.
     if !code.success() {
         diag::error(&format!(
-            "sbx: config: the editor `{editor}` exited {code} — {} was not edited, and nothing was \
-             trusted",
-            path.display()
+            "sbx: config: the editor `{shown_editor}` exited {code} — {shown} was not edited, and \
+             nothing was trusted"
         ));
         return ExitCode::FAILURE;
     }
@@ -986,8 +991,7 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
         // key-writing verbs use, since it is the same fact.
         if trust_flag {
             diag::note(&format!(
-                "{} is trusted by location; `--trust` is not needed",
-                path.display()
+                "{shown} is trusted by location; `--trust` is not needed"
             ));
         }
     } else if trust_flag {
@@ -1024,8 +1028,7 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
         // The note `set` gives a security field it writes to an untrusted file, for the state the
         // editor leaves: fields that apply only once the file is trusted.
         diag::note(&format!(
-            "{} holds security fields; they apply only once it is trusted (`sbx trust`)",
-            path.display()
+            "{shown} holds security fields; they apply only once it is trusted (`sbx trust`)"
         ));
     }
     ExitCode::SUCCESS
@@ -1055,6 +1058,8 @@ fn report_write_trust(
     gated: bool,
     attested: &Attested<'_>,
 ) -> ExitCode {
+    // The file as each note below names it: a line break in it is written out.
+    let shown = diag::visible_path(path);
     // The global config and the app profiles under `apps/` are trusted **by location** — they carry
     // no per-file trust marker, so a write never re-arms a gate and needs no `sbx trust`. Reporting
     // one would be a false positive (the field applies as soon as the file is read), so say nothing —
@@ -1062,8 +1067,7 @@ fn report_write_trust(
     if !gated {
         if trust_flag {
             diag::note(&format!(
-                "{} is trusted by location; `--trust` is not needed",
-                path.display()
+                "{shown} is trusted by location; `--trust` is not needed"
             ));
         }
         return ExitCode::SUCCESS;
@@ -1097,8 +1101,8 @@ fn report_write_trust(
         ));
     } else if is_security_key(key) {
         diag::note(&format!(
-            "`{key}` is a security field; it applies only once {} is trusted (`sbx trust`)",
-            path.display()
+            "`{}` is a security field; it applies only once {shown} is trusted (`sbx trust`)",
+            diag::visible(key)
         ));
     }
     ExitCode::SUCCESS
@@ -1131,6 +1135,8 @@ fn record_trust(
     saved: &str,
     attest: impl FnOnce(&Path) -> TrustOutcome,
 ) -> Result<(), ExitCode> {
+    // The file as each refusal below names it: a line break in it is written out.
+    let shown = diag::visible_path(path);
     match store_dir {
         Some(dir) => match attest(dir) {
             TrustOutcome::Recorded => {
@@ -1139,18 +1145,16 @@ fn record_trust(
                 Ok(())
             }
             TrustOutcome::Declined => {
-                diag::error(&format!("sbx: not trusting {}", path.display()));
+                diag::error(&format!("sbx: not trusting {shown}"));
                 diag::hint(&format!(
-                    "       {saved} but does not apply; run `sbx trust {}`",
-                    path.display()
+                    "       {saved} but does not apply; run `sbx trust {shown}`"
                 ));
                 Err(ExitCode::FAILURE)
             }
             TrustOutcome::Failed(e) => {
                 diag::error(&format!("sbx: could not trust {e}"));
                 diag::hint(&format!(
-                    "       {saved} but does not apply; run `sbx trust {}`",
-                    path.display()
+                    "       {saved} but does not apply; run `sbx trust {shown}`"
                 ));
                 Err(ExitCode::FAILURE)
             }

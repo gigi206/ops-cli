@@ -7469,3 +7469,165 @@ fn concurrent_config_edits_of_one_file_keep_every_entry_and_lock_outside_the_pro
         "nothing beside the config: {in_project:?}"
     );
 }
+
+/// What a config verb names on stderr is written out: the file it reads or writes, the key, the
+/// app name and the editor it runs. Each comes from a path, an argument or the environment, and a
+/// line break in any of them would otherwise start a line that reads as sbx's own.
+#[test]
+fn what_a_config_verb_names_is_written_out() {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Project::new("cfg");
+    let forged = "sbx: note: forged";
+    let root = fx.scratch();
+    let lf = root.join(format!("p\n{forged}"));
+    for dir in ["m", "cfg"] {
+        std::fs::create_dir_all(lf.join(dir)).unwrap();
+    }
+    let plain = root.join("plain.toml");
+    let present = lf.join("c.toml");
+    for file in [&plain, &present, &lf.join("m/mise.toml"), &lf.join("f")] {
+        std::fs::write(file, b"").unwrap();
+    }
+    std::fs::write(lf.join("sec.toml"), "[network]\nmode = \"deny\"\n").unwrap();
+    let open = lf.join("ww.toml");
+    std::fs::write(&open, "x = 1\n").unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o666)).unwrap();
+    // A `sh` outside the project that cannot start: the interpreter it names does not exist.
+    let bin = root.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(bin.join("sh"), "#!/nonexistent/interpreter\n").unwrap();
+    std::fs::set_permissions(bin.join("sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let empty = root.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+
+    let key = format!("network.k\n{forged}");
+    let name = format!("x\n{forged}");
+    let script = format!("false\n{forged}");
+    let command = format!("x y\n{forged}");
+    let o = OsStr::new;
+    let config = |args: &[&OsStr]| {
+        let mut cmd = fx.cmd(&["config"]);
+        cmd.args(args).stdin(std::process::Stdio::null());
+        cmd
+    };
+    let editing = |editor: &str, args: &[&OsStr]| {
+        let mut cmd = config(args);
+        cmd.env("EDITOR", editor).env_remove("VISUAL");
+        cmd
+    };
+    let (get, set, edit, c, g, trust) = (
+        o("get"),
+        o("set"),
+        o("edit"),
+        o("-c"),
+        o("-g"),
+        o("--trust"),
+    );
+    let rows = [
+        (
+            "is not set in",
+            config(&[get, c, present.as_os_str(), o("env.X")]),
+        ),
+        (
+            "is not set in",
+            config(&[get, c, plain.as_os_str(), o(&key)]),
+        ),
+        (
+            "create the config",
+            config(&[
+                set,
+                c,
+                lf.join("m/c.toml").as_os_str(),
+                trust,
+                o("env.X"),
+                o("1"),
+            ]),
+        ),
+        (
+            "blesses the whole file",
+            config(&[set, c, present.as_os_str(), trust, o("env.X"), o("1")]),
+        ),
+        (
+            "invalid app name",
+            config(&[get, g, o("--app"), o(&name), o("k")]),
+        ),
+        (
+            "not beginning with",
+            config(&[get, c, plain.as_os_str(), o("--app"), o(&name), o("k")]),
+        ),
+        (
+            "cannot create",
+            editing("true", &[edit, c, lf.join("f/sub/c.toml").as_os_str()]),
+        ),
+        ("no `sh` on PATH", {
+            let mut cmd = editing(&command, &[edit, c, plain.as_os_str()]);
+            cmd.env("PATH", &empty);
+            cmd
+        }),
+        ("(os error", {
+            let mut cmd = editing(&command, &[edit, c, plain.as_os_str()]);
+            cmd.env("PATH", &bin);
+            cmd
+        }),
+        (
+            "was not edited",
+            editing(&script, &[edit, c, plain.as_os_str()]),
+        ),
+        (
+            "was not edited",
+            editing("false", &[edit, c, present.as_os_str()]),
+        ),
+        ("trusted by location", {
+            let mut cmd = editing("true", &[edit, g, trust]);
+            cmd.env("XDG_CONFIG_HOME", lf.join("cfg"));
+            cmd
+        }),
+        (
+            "holds security fields",
+            editing("true", &[edit, c, lf.join("sec.toml").as_os_str()]),
+        ),
+        ("trusted by location", {
+            let mut cmd = config(&[set, g, trust, o("env.X"), o("1")]);
+            cmd.env("XDG_CONFIG_HOME", lf.join("cfg"));
+            cmd
+        }),
+        (
+            "is a security field",
+            config(&[
+                set,
+                c,
+                lf.join("s2.toml").as_os_str(),
+                o("network.mode"),
+                o("deny"),
+            ]),
+        ),
+        (
+            "is a security field",
+            config(&[
+                set,
+                c,
+                root.join("plain2.toml").as_os_str(),
+                o(&key),
+                o("1"),
+            ]),
+        ),
+        (
+            "not trusting",
+            editing("true", &[edit, c, present.as_os_str(), trust]),
+        ),
+        (
+            "could not trust",
+            editing("true", &[edit, c, open.as_os_str(), trust, o("--yes")]),
+        ),
+    ];
+    let mut failed = Vec::new();
+    for (phrase, mut cmd) in rows {
+        let out = cmd.output().expect("spawn sbx config");
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        if !err.contains(phrase) || err.lines().any(|line| line.starts_with(forged)) {
+            failed.push((phrase, err));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
