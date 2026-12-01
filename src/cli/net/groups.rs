@@ -56,7 +56,11 @@ pub(super) fn net_groups_list(args: &[OsString]) -> ExitCode {
         if !missing.is_empty() {
             diag::error(&format!(
                 "sbx: net groups: no such group: {}",
-                missing.join(", ")
+                missing
+                    .iter()
+                    .map(|n| diag::visible(n))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
             if groups.is_empty() {
                 diag::error(
@@ -170,7 +174,11 @@ pub(super) fn net_groups_export(args: &[OsString]) -> ExitCode {
         if !missing.is_empty() {
             diag::error(&format!(
                 "sbx: net groups export: no such group: {}",
-                missing.join(", ")
+                missing
+                    .iter()
+                    .map(|n| diag::visible(n))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
             return ExitCode::from(2);
         }

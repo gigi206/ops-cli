@@ -7,9 +7,10 @@
 //! [`refused`]): the usage exit, in the words a parser refuses an argument with.
 //!
 //! No probe has an effect: nothing here launches a cage, fetches, installs, or writes outside its
-//! throwaway data directory, and a verb that writes is probed only with a flag it must refuse
-//! before writing (see [`VERBS_THAT_TAKE_NO_TRUST`]). Verbs that legitimately take a positional
-//! (say `test net <target>`) are swept with a *second* one, since the first is a valid argument.
+//! throwaway data directory. A verb that writes or launches is probed only with a flag it must
+//! refuse before acting (see [`VERBS_THAT_TAKE_NO_TRUST`]) or with a name the empty home does not
+//! hold, which it refuses before acting too. Verbs that legitimately take a positional (say
+//! `test net <target>`) are swept with a *second* one, since the first is a valid argument.
 
 #[macro_use]
 mod common;
@@ -497,6 +498,23 @@ fn a_name_only_verb_refuses_an_option_in_the_name_slot() {
     }
 }
 
+/// The line a value carrying a line break forges when a refusal prints it as it came: it starts
+/// where sbx's own lines start.
+const FORGED: &str = "sbx: note: forged";
+
+/// The rows of `cases` that were not refused at the usage exit in the words given, or whose refusal
+/// let a line start with [`FORGED`], each named with its exit and its output.
+fn refusals_that_forge(cases: &[(&[&str], &str)], home: &Path) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (args, refusal) in cases {
+        let (code, out) = run(args, home);
+        if code != 2 || !out.contains(refusal) || out.lines().any(|l| l.starts_with(FORGED)) {
+            wrong.push(format!("`sbx {args:?}` (exit {code}):\n{out}"));
+        }
+    }
+    wrong
+}
+
 /// A refusal quotes the token it refuses, and the token is whatever was typed: one carrying a line
 /// break, printed as it came, ended the refusal partway and opened a line of its own, in sbx's
 /// voice, that sbx never wrote. A refused token is written out, so the refusal stays one line.
@@ -507,11 +525,10 @@ fn a_name_only_verb_refuses_an_option_in_the_name_slot() {
 #[test]
 fn a_token_a_parser_refuses_is_written_out() {
     let home = TmpDir::new("argv");
-    let forged = "sbx: note: forged";
     let (flag, dash, word) = (
-        format!("--x\n{forged}"),
-        format!("-x\n{forged}"),
-        format!("x\n{forged}"),
+        format!("--x\n{FORGED}"),
+        format!("-x\n{FORGED}"),
+        format!("x\n{FORGED}"),
     );
     let (flag, dash, word) = (flag.as_str(), dash.as_str(), word.as_str());
     let cases: &[(&[&str], &str)] = &[
@@ -575,12 +592,51 @@ fn a_token_a_parser_refuses_is_written_out() {
         (&["upgrade", word], "unknown upgrade target"),
         (&["help", word], "no help for"),
     ];
-    let mut wrong = Vec::new();
-    for (args, refusal) in cases {
-        let (code, out) = run(args, home.path());
-        if code != 2 || !out.contains(refusal) || out.lines().any(|l| l.starts_with(forged)) {
-            wrong.push(format!("`sbx {args:?}` (exit {code}):\n{out}"));
-        }
-    }
+    let wrong = refusals_that_forge(cases, home.path());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A refusal quotes the value it looked up and found nothing under, and the value is whatever was
+/// typed: one carrying a line break, printed as it came, ended the refusal partway and opened a
+/// line of its own, in sbx's voice, that sbx never wrote. A value that names nothing is written
+/// out, so the refusal stays one line.
+///
+/// The throwaway home holds nothing, so each row's word names nothing: a bundle, a group, an app,
+/// an installed plugin, a plugin store, a runtime tree, a project tree or a live session.
+#[test]
+fn a_value_that_names_nothing_is_written_out() {
+    let home = TmpDir::new("argv");
+    let word = format!("x\n{FORGED}");
+    let word = word.as_str();
+    let cases: &[(&[&str], &str)] = &[
+        (&["bundle", word], "bundle: no such bundle"),
+        (&["net", "groups", word], "net groups: no such group"),
+        (
+            &["net", "groups", "export", word],
+            "net groups export: no such group",
+        ),
+        (&["app", "upgrade", word], "app upgrade: no app named"),
+        (&["app", "run", word], "sbx: no app named `"),
+        (&["plugins", "info", word], "nothing installed answers"),
+        (&["plugins", "upgrade", word], "no installed plugin named"),
+        (&["plugins", "verify", word], "no installed plugin named"),
+        (
+            &["plugins", "store", "list", word],
+            "no configured plugin store named",
+        ),
+        (
+            &["projects", "show", word],
+            "projects show: no runtime tree",
+        ),
+        (&["projects", "rm", word], "projects rm: no project tree"),
+        (&["proc", "ls", word], "proc: no live session"),
+        (&["logs", word], "logs: no live session"),
+        (
+            &["session", "attach", word],
+            "session attach: no live session",
+        ),
+        (&["session", "stop", word], "session stop: no live session"),
+    ];
+    let wrong = refusals_that_forge(cases, home.path());
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

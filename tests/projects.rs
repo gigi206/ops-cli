@@ -1016,6 +1016,28 @@ fn rm_an_unknown_id_fails_without_touching_other_trees() {
     );
 }
 
+/// The data directory the refusal names is `$XDG_DATA_HOME`'s to spell, and one carrying a line
+/// break, printed as it came, ended the refusal partway and opened a line of its own, in sbx's
+/// voice, that sbx never wrote. It is written out, so the refusal stays one line.
+#[test]
+fn rm_an_unknown_id_writes_out_the_data_directory_it_names() {
+    let fx = Project::new("projects");
+    // Short, since the data directory and the `sbx` under it must stay inside the 74 bytes the
+    // socket paths leave: a line break and the start of a line in sbx's voice are enough.
+    let forged = "sbx:";
+    let data = fx.data_home.path().join(format!("\n{forged}"));
+    std::fs::create_dir_all(&data).expect("a data directory with a line break");
+    let out = fx
+        .cmd(&["projects", "rm", "0000000000000000"])
+        .env("XDG_DATA_HOME", &data)
+        .output()
+        .expect("spawn sbx");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("no project tree for id"), "{err}");
+    assert!(!err.lines().any(|l| l.starts_with(forged)), "{err}");
+}
+
 /// A path-shaped id is refused before any join reaches a recursive delete, and before any tree of
 /// the batch goes: it is a usage error, as `show` reads the same ids, and a removal is destructive,
 /// so a typo at the end must not cost the ids named ahead of it. It was a failed removal (exit 1),

@@ -98,7 +98,8 @@ pub(crate) fn attach(id: &str, cmd: &[OsString]) -> ExitCode {
         Ok(one) => one.clone(),
         Err(many) if many.is_empty() => {
             crate::diag::error(&format!(
-                "sbx session attach: no live session '{id}' — run `sbx session ls` to list them."
+                "sbx session attach: no live session '{}' — run `sbx session ls` to list them.",
+                crate::diag::visible(id)
             ));
             return ExitCode::from(2);
         }
@@ -433,7 +434,8 @@ pub(crate) fn stop(ids: &[&str], grace: Duration, all: bool) -> ExitCode {
             Ok(None) => continue,
             Err(many) if many.is_empty() => {
                 crate::diag::error(&format!(
-                    "sbx session stop: no live session '{id}' — run `sbx session ls` to list them."
+                    "sbx session stop: no live session '{}' — run `sbx session ls` to list them.",
+                    crate::diag::visible(id)
                 ));
                 any_missing = true;
                 continue;

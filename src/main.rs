@@ -287,7 +287,8 @@ fn resolve_session_target<'a>(
         Some(id) => session::answering(sessions, id).map_err(|many| {
             if many.is_empty() {
                 diag::error(&format!(
-                    "sbx: {verb}: no live session '{id}' — run `sbx session ls` to list them."
+                    "sbx: {verb}: no live session '{}' — run `sbx session ls` to list them.",
+                    diag::visible(id)
                 ));
             } else {
                 session::report_ambiguous_id(verb, id, &many);

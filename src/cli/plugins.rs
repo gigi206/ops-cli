@@ -1985,7 +1985,10 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
     // store" and "this store lists nothing" are different answers, and only one of them is a typo.
     if let Some(want) = only_store {
         if !names.iter().any(|n| n == want) {
-            diag::error(&format!("sbx: no configured plugin store named '{want}'"));
+            diag::error(&format!(
+                "sbx: no configured plugin store named '{}'",
+                diag::visible(want)
+            ));
             if !names.is_empty() {
                 errln!("sbx: configured stores: {}", names.join(", "));
             }
@@ -2299,7 +2302,10 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
     let targets: Vec<String> = match name {
         Some(one) => {
             if !index.by_name.contains_key(one) {
-                diag::error(&format!("sbx: no installed plugin named `{one}`"));
+                diag::error(&format!(
+                    "sbx: no installed plugin named `{}`",
+                    diag::visible(one)
+                ));
                 return ExitCode::from(2);
             }
             vec![one.to_string()]
@@ -2417,7 +2423,10 @@ fn plugins_verify(name: Option<&str>) -> ExitCode {
                 // A usage exit, not a verification failure: this command promises that non-zero
                 // *one* means "a tree changed", so a name that names nothing must not be able to
                 // impersonate that answer for a script branching on the status.
-                diag::error(&format!("sbx: no installed plugin named `{one}`"));
+                diag::error(&format!(
+                    "sbx: no installed plugin named `{}`",
+                    diag::visible(one)
+                ));
                 return ExitCode::from(2);
             }
             vec![one.to_string()]
@@ -2483,8 +2492,9 @@ fn plugins_verify(name: Option<&str>) -> ExitCode {
 /// then reads as "your signer is not installed as a resolver", which is not a thing.
 fn nothing_answers(key: &str) -> String {
     format!(
-        "sbx: nothing installed answers '{key}' — no installed resolver plugin claims it as a \
-         scheme, and no broker or signer is installed under that name"
+        "sbx: nothing installed answers '{}' — no installed resolver plugin claims it as a \
+         scheme, and no broker or signer is installed under that name",
+        diag::visible(key)
     )
 }
 

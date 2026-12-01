@@ -424,7 +424,8 @@ pub(crate) fn projects_show(id: &str, json: bool, pal: &crate::style::Palette) -
     let dir = data.join("projects").join(id);
     if !is_runtime_tree(&dir) {
         crate::diag::error(&format!(
-            "sbx projects show: no runtime tree `{id}` — run `sbx projects list` to see them."
+            "sbx projects show: no runtime tree `{}` — run `sbx projects list` to see them.",
+            crate::diag::visible(id)
         ));
         // A name that names nothing is a usage error, the exit every verb gives it.
         return ExitCode::from(2);
@@ -979,8 +980,9 @@ pub(crate) fn projects_rm(
         match super::gc::reap_one(&projects_dir, id, live, apply, &|dir| reclaim.bytes(dir)) {
             super::gc::ReapOneOutcome::NotFound => {
                 crate::diag::error(&format!(
-                    "sbx projects rm: no project tree for id `{id}` under {}.",
-                    projects_dir.display()
+                    "sbx projects rm: no project tree for id `{}` under {}.",
+                    crate::diag::visible(id),
+                    crate::diag::visible_path(&projects_dir)
                 ));
                 absent = true;
             }

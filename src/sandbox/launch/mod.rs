@@ -618,7 +618,8 @@ pub(crate) fn app(
     let Some(app) = pc.cfg.apps.remove(name) else {
         warn_before_refusal(&pc.cfg.warnings);
         crate::diag::error(&format!(
-            "sbx: no app named `{name}`.{}",
+            "sbx: no app named `{}`.{}",
+            crate::diag::visible(name),
             available_apps(&pc.cfg)
         ));
         return AppOutcome::plain(ExitCode::from(2));

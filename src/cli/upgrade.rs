@@ -550,7 +550,8 @@ fn launchable_app<'a>(
 ) -> Result<&'a config::ResolvedApp, String> {
     let Some(app) = cfg.apps.get(name) else {
         return Err(format!(
-            "sbx: {verb}: no app named `{name}` — `sbx app ls` lists the ones this project has."
+            "sbx: {verb}: no app named `{}` — `sbx app ls` lists the ones this project has.",
+            crate::diag::visible(name)
         ));
     };
     // An app with no command never launches, so it equips nothing and installs nothing: rolling it

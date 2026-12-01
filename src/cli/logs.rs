@@ -227,8 +227,9 @@ fn resolve_source(
             });
         }
         diag::error(&format!(
-            "sbx: {verb}: no live session '{id}' and no record of one — run `sbx session ls` for \
-             the live ones, or `sbx {verb}` for this project's records."
+            "sbx: {verb}: no live session '{}' and no record of one — run `sbx session ls` for \
+             the live ones, or `sbx {verb}` for this project's records.",
+            diag::visible(id)
         ));
         return Err(ExitCode::from(2));
     }

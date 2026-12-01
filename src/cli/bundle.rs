@@ -278,7 +278,11 @@ fn report_missing(
     }
     diag::error(&format!(
         "sbx: bundle: no such bundle: {}",
-        missing.join(", ")
+        missing
+            .iter()
+            .map(|n| diag::visible(n))
+            .collect::<Vec<_>>()
+            .join(", ")
     ));
     if bundles.is_empty() {
         diag::error(
