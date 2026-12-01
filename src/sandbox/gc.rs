@@ -1363,7 +1363,7 @@ pub(crate) fn prune_app_tools(home: &Path, declared: &[&str], apply: bool) -> Ve
     {
         crate::diag::warn(&format!(
             "the pruned tools are still listed in `{}`, so the next launch installs them again: {e}",
-            home.join(".config/mise/config.toml").display()
+            crate::diag::visible_path(&home.join(".config/mise/config.toml"))
         ));
     }
     pruned

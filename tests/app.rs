@@ -2787,6 +2787,17 @@ fn what_a_prune_of_every_app_names_is_written_out() {
     let out = fx.run(&["app", "prune", "--all", "--stale"]);
     rows.push(("mise pool: ", stderr(out)));
 
+    // A home whose mise config cannot be rewritten after a prune is named by its path.
+    let fx = Project::new("app");
+    fx.install_mise_tool(&odd, "jq", "1.7");
+    let config = data(&fx)
+        .join("apps")
+        .join(&odd)
+        .join("home/.config/mise/config.toml");
+    std::fs::create_dir_all(config).unwrap();
+    let out = fx.run(&["app", "prune", "--all", "--yes"]);
+    rows.push(("the pruned tools are still listed", stderr(out)));
+
     // A project store that cannot be locked is named by the app that has a tree in it.
     let fx = Project::new("app");
     let tree = data(&fx).join("projects/p1");
