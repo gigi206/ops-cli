@@ -1887,6 +1887,13 @@ fn what_an_import_quotes_stays_on_its_line() {
     std::fs::write(&invalid, "use = [\"demo-tool\"]\n").unwrap();
     let nobody = unpacked.join("app/nobody.toml");
     std::fs::write(&nobody, "cmd = \"demo\"\nuse = [\"nobody\"]\n").unwrap();
+    // A bundle and a group file holding a key their shape does not have: each verb's refusal quotes
+    // the file's path, under the unpacked directory.
+    std::fs::create_dir_all(unpacked.join("bundle")).unwrap();
+    let stray_bundle = unpacked.join("bundle/stray.toml");
+    std::fs::write(&stray_bundle, "stray = 1\n").unwrap();
+    let stray_group = unpacked.join("net-groups/stray.toml");
+    std::fs::write(&stray_group, "stray = 1\n").unwrap();
     let ghost = fx.catalogue(
         "app",
         "ghost-app",
@@ -1940,6 +1947,18 @@ fn what_an_import_quotes_stays_on_its_line() {
             &bundle,
             &["--as", renamed.as_str()][..],
             "x\\x0asbx: note",
+        ),
+        (
+            &["bundle", "import"][..],
+            &stray_bundle,
+            &[][..],
+            "unpacked\\x0asbx: note",
+        ),
+        (
+            &["net", "groups", "import"][..],
+            &stray_group,
+            &[][..],
+            "unpacked\\x0asbx: note",
         ),
         (
             &["net", "groups", "import"][..],

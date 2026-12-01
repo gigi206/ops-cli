@@ -294,7 +294,7 @@ pub(super) fn net_groups_import(args: &[OsString]) -> ExitCode {
         Err(e) => {
             diag::error(&format!(
                 "sbx: net groups import: {} is not a valid group file: {e}",
-                parsed.file.display()
+                diag::visible_path(&parsed.file)
             ));
             return ExitCode::from(2);
         }

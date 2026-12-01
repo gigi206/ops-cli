@@ -822,7 +822,7 @@ fn bundle_import(args: &[OsString]) -> ExitCode {
         Err(e) => {
             diag::error(&format!(
                 "sbx: bundle import: {} is not a valid bundle: {e}",
-                parsed.file.display()
+                diag::visible_path(&parsed.file)
             ));
             return ExitCode::from(2);
         }
