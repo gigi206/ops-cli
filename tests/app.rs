@@ -2854,3 +2854,29 @@ fn a_purge_names_the_lock_it_waits_for_written_out() {
         "{err}"
     );
 }
+
+/// An app name a verb refuses as invalid is written out on the refusal's line: it failed the
+/// charset, so it may hold anything, and a line break in it would start a line that reads as sbx's
+/// own.
+#[test]
+fn an_app_name_a_verb_refuses_is_written_out() {
+    let forged = "sbx: note: forged";
+    let odd = format!("x\n{forged}");
+    let fx = Project::new("app");
+    let mut failures = Vec::new();
+    for (phrase, args) in [
+        ("is not a valid app name", vec!["app", "export", &odd]),
+        ("is not a valid app name", vec!["app", "rm", &odd]),
+        ("app show: ", vec!["app", "show", &odd]),
+        (
+            "invalid app name",
+            vec!["net", "allow", "-a", &odd, "example.com"],
+        ),
+    ] {
+        let err = String::from_utf8_lossy(&fx.run(&args).stderr).into_owned();
+        if !err.contains(phrase) || err.lines().any(|line| line.starts_with(forged)) {
+            failures.push(format!("{args:?}: {err}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}

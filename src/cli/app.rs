@@ -957,7 +957,10 @@ fn app_export(args: &[OsString]) -> ExitCode {
     };
     // The name reaches a filesystem lookup, so validate it (charset/length, no traversal).
     if !config::is_valid_app_name(name) {
-        diag::error(&format!("sbx: '{name}' is not a valid app name"));
+        diag::error(&format!(
+            "sbx: '{}' is not a valid app name",
+            diag::visible(name)
+        ));
         return ExitCode::from(2);
     }
     let cwd = match config_cwd() {
@@ -1049,7 +1052,10 @@ fn app_rm(args: &[OsString]) -> ExitCode {
     };
     for name in &names {
         if !config::is_valid_app_name(name) {
-            diag::error(&format!("sbx: '{name}' is not a valid app name"));
+            diag::error(&format!(
+                "sbx: '{}' is not a valid app name",
+                diag::visible(name)
+            ));
             return ExitCode::from(2);
         }
     }
@@ -1722,7 +1728,10 @@ fn open_app(verb: &str, name: &str) -> Result<AppTarget, ExitCode> {
     // caller such as `app prune --reset` then deletes from, so only a validated name is ever joined
     // to a path (anti-traversal), exactly as `app rm` requires.
     if !config::is_valid_app_name(name) {
-        diag::error(&format!("sbx: {verb}: '{name}' is not a valid app name"));
+        diag::error(&format!(
+            "sbx: {verb}: '{}' is not a valid app name",
+            diag::visible(name)
+        ));
         return Err(ExitCode::from(2));
     }
     let cwd = config_cwd()?;

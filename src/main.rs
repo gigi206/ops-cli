@@ -514,7 +514,7 @@ fn split_one_rule(
     if let Some(name) = &parsed.app
         && !config::is_valid_app_name(name)
     {
-        diag::error(&format!("sbx: invalid app name '{name}'"));
+        diag::error(&format!("sbx: invalid app name '{}'", diag::visible(name)));
         return Err(ExitCode::from(2));
     }
     Ok((parsed, rule))
@@ -1384,7 +1384,10 @@ fn open_rule_write<'a>(
     if let Some(name) = app
         && !config::is_valid_app_name(name)
     {
-        return Err((2, format!("`{name}` is not a valid app name")));
+        return Err((
+            2,
+            format!("`{}` is not a valid app name", diag::visible(name)),
+        ));
     }
     // The file, the in-file table shape, and the human target are resolved together — and shared
     // with the drain path — so the write and the message it prints can never disagree about where
@@ -2871,5 +2874,32 @@ mod tests {
         );
         assert_eq!(previous_posture(Some("enforce")), "`enforce`");
         assert_eq!(previous_posture(None), "no declared posture");
+    }
+
+    /// An app name a rule write refuses is written out in the refusal: `net pending <id> --save -a`
+    /// hands it on unchecked for a session that runs no app, and a line break in it would start a
+    /// line that reads as sbx's.
+    #[test]
+    fn an_app_name_a_rule_write_refuses_is_written_out() {
+        use config::manage::Scope;
+        let forged = "sbx: note: forged";
+        let name = format!("x\n{forged}");
+        let base = crate::testutil::TmpDir::new();
+        let Err((code, message)) = open_rule_write(
+            "net",
+            "allow",
+            "no store",
+            &Scope::Global,
+            Some(&name),
+            base.path(),
+        ) else {
+            panic!("an invalid app name is refused");
+        };
+        assert_eq!(code, 2);
+        assert!(
+            message.contains("is not a valid app name")
+                && !message.lines().any(|line| line.starts_with(forged)),
+            "{message}"
+        );
     }
 }
