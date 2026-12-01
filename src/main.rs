@@ -377,7 +377,7 @@ fn split_scope(args: &[OsString]) -> Result<ScopeArgs, String> {
             }
             "--trust" => trust = true,
             flag if flag.starts_with('-') && flag != "-" => {
-                return Err(format!("unknown flag `{flag}`"));
+                return Err(format!("unknown flag `{}`", diag::visible(flag)));
             }
             _ => positionals.push(text.to_string()),
         }
@@ -1009,7 +1009,12 @@ fn session_pids_for_app(
 ) -> Result<std::collections::HashSet<u32>, String> {
     asked_sessions(data_dir)
         .map(|live| pids_of_app(&live, name))
-        .map_err(|why| format!("sbx: {why} — which sessions run app `{name}` is not known"))
+        .map_err(|why| {
+            format!(
+                "sbx: {why} — which sessions run app `{}` is not known",
+                diag::visible(name)
+            )
+        })
 }
 
 /// The app a session pid runs as (`sbx app <name>`), from the registry — `Ok(None)` if the session
@@ -2045,6 +2050,37 @@ fn read_sysctl(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A flag `split_scope` does not know, and an app name a registry that cannot be read leaves
+    /// unanswered, are named as typed: a line break in either is written out rather than starting a
+    /// line that reads as sbx's.
+    #[test]
+    fn a_typed_token_a_refusal_names_is_written_out() {
+        let forged = "sbx: note: forged";
+        let tmp = crate::testutil::TmpDir::new();
+        std::fs::write(tmp.path().join("sessions"), b"").unwrap();
+        let said = [
+            (
+                "unknown flag",
+                split_scope(&[OsString::from(format!("--x\n{forged}"))])
+                    .err()
+                    .unwrap_or_default(),
+            ),
+            (
+                "is not known",
+                session_pids_for_app(tmp.path(), &format!("a\n{forged}"))
+                    .err()
+                    .unwrap_or_default(),
+            ),
+        ];
+        let failed: Vec<&(&str, String)> = said
+            .iter()
+            .filter(|(phrase, text)| {
+                !text.contains(phrase) || text.lines().any(|line| line.starts_with(forged))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
     use crate::testutil::TmpDir;
 
     /// The completion and the parser must answer one question the same way: does this flag

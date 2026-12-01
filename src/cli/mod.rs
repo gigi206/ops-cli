@@ -288,7 +288,7 @@ pub(crate) fn option_os<'a>(
     if value.as_encoded_bytes().starts_with(b"-") {
         return Err(format!(
             "`{flag}` needs {what}, and `{}` is an option",
-            value.to_string_lossy()
+            crate::diag::visible(&value.to_string_lossy())
         ));
     }
     Ok(value)
@@ -1068,6 +1068,19 @@ mod tests {
     };
     use std::ffi::OsString;
     use std::path::PathBuf;
+
+    /// A value an option refuses as another option is named as typed, a line break in it written
+    /// out rather than starting a line that reads as sbx's.
+    #[test]
+    fn a_value_refused_as_an_option_is_named_written_out() {
+        let forged = "sbx: note: forged";
+        let value = OsString::from(format!("-x\n{forged}"));
+        let said = super::option_os(Some(&value), "--app", "an app name").unwrap_err();
+        assert!(
+            said.contains("is an option") && !said.lines().any(|line| line.starts_with(forged)),
+            "{said}"
+        );
+    }
 
     /// Two snapshots taken at once are two files, and each holds its own bytes.
     ///
