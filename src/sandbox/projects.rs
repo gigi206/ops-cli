@@ -69,7 +69,7 @@ fn reap_dead_trees(
         Err(e) => {
             crate::diag::error(&format!(
                 "sbx projects rm: cannot read {} ({e}), so the trees in it cannot be swept.",
-                projects_dir.display()
+                crate::diag::visible_path(&projects_dir)
             ));
             return false;
         }
@@ -185,17 +185,17 @@ fn reap_dead_trees(
         crate::diag::error(&format!(
             "sbx projects rm: could not remove {}: {error}. What is left is neither the whole \
              tree nor nothing — inspect it before retrying.",
-            dir.display()
+            crate::diag::visible_path(dir)
         ));
     }
     // Which project such a tree belongs to, and so whether it is gone, is unknown: every sweep
     // leaves it alone, and the line names the removal that needs no marker.
     for (dir, error) in &report.unreadable {
-        let id = dir.file_name().unwrap_or_default().to_string_lossy();
+        let id = crate::diag::visible(&dir.file_name().unwrap_or_default().to_string_lossy());
         crate::diag::error(&format!(
             "sbx projects rm: cannot read the marker of {} ({error}), so which project it belongs \
              to is unknown and no sweep removes it — `sbx projects rm {id}` removes it by name.",
-            dir.display()
+            crate::diag::visible_path(dir)
         ));
     }
     report.failed.is_empty() && report.unreadable.is_empty()
@@ -472,7 +472,8 @@ pub(crate) fn projects_show(id: &str, json: bool, pal: &crate::style::Palette) -
         // read as not built.
         Err(e) => {
             crate::diag::error(&format!(
-                "sbx projects show: {e}, so what tree `{id}` has built cannot be shown"
+                "sbx projects show: {e}, so what tree `{}` has built cannot be shown",
+                crate::diag::visible(id)
             ));
             return ExitCode::FAILURE;
         }
@@ -757,7 +758,7 @@ pub(crate) fn projects_list(json: bool, pal: &crate::style::Palette) -> ExitCode
         Err(e) => {
             crate::diag::error(&format!(
                 "sbx projects: cannot read {} ({e}), so the trees in it cannot be listed.",
-                layout.data_dir().join("projects").display()
+                crate::diag::visible_path(&layout.data_dir().join("projects"))
             ));
             return ExitCode::FAILURE;
         }
@@ -957,7 +958,7 @@ pub(crate) fn projects_rm(
                 crate::diag::note(&format!(
                     "waiting for the project's store lock `{}`, which a launch of the project \
                      holds until its session is recorded",
-                    lock.display()
+                    crate::diag::visible_path(lock)
                 ))
             });
             match locked
@@ -970,7 +971,8 @@ pub(crate) fn projects_rm(
                 Ok(both) => held = Some(both),
                 Err(e) => {
                     crate::diag::error(&format!(
-                        "sbx projects rm: project tree `{id}`: {e} — refusing to remove it."
+                        "sbx projects rm: project tree `{}`: {e} — refusing to remove it.",
+                        crate::diag::visible(id)
                     ));
                     had_error = true;
                     continue;
@@ -1037,7 +1039,7 @@ pub(crate) fn projects_rm(
                     "sbx projects rm: could not remove `{}`: {error}. \
                      What is left is neither the whole tree nor nothing — inspect it before \
                      retrying.",
-                    dir.display()
+                    crate::diag::visible_path(&dir)
                 ));
                 had_error = true;
             }

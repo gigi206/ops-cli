@@ -14,6 +14,10 @@
 //! needs `nix-store` to run at all. It skips where the tool is absent rather than reading the
 //! collection's own "skipping" line as a missing report.
 //!
+//! Some tests take a permission away — the mode of a file or a directory, or the search of the
+//! working directory's parent — and skip where this process keeps it anyway, as root does: the
+//! refusal they read cannot be provoked there.
+//!
 //! The same host-side-only harness also covers `sbx gc`'s sweep of the per-launch **runtime files**
 //! (fabricated under a redirected data dir and keyed by a reaped pid), including the dry run's
 //! must-touch-nothing contract.
@@ -1080,6 +1084,115 @@ fn a_working_directory_projects_rm_cannot_resolve_is_written_out() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("cannot be resolved"), "{err}");
     assert!(!err.lines().any(|l| l.starts_with(forged)), "{err}");
+}
+
+/// What `sbx projects` names on stderr is written out. A tree is a directory under the data
+/// directory, so its name can hold a line break when made by hand, as can an id as typed and the
+/// data directory itself; each would otherwise start a line that reads as sbx's own.
+#[test]
+fn what_sbx_projects_names_on_stderr_is_written_out() {
+    let forged = "sbx: note: forged";
+    let odd = format!("x\n{forged}");
+    let stderr = |out: std::process::Output| String::from_utf8_lossy(&out.stderr).into_owned();
+    let mut rows = Vec::new();
+
+    // A `projects` that is not a directory fails the listing and the sweep, which name the
+    // directory they could not read. The data directory is short, so it stays inside what a socket
+    // path leaves it, and the line it would start reads `sbx:/…`.
+    for (verb, phrase) in [
+        (&["projects", "list"][..], "cannot be listed"),
+        (&["projects", "rm", "--dead"], "cannot be swept"),
+    ] {
+        let fx = Project::new("projects");
+        let data = fx.data_home.path().join("\nsbx:");
+        std::fs::create_dir_all(data.join("sbx")).unwrap();
+        std::fs::write(data.join("sbx/projects"), b"").unwrap();
+        let mut cmd = fx.cmd(verb);
+        cmd.env("XDG_DATA_HOME", &data);
+        rows.push((phrase, "sbx:", stderr(cmd.output().expect("spawn sbx"))));
+    }
+
+    // A marker that is there and names nothing leaves its tree to a removal by name, which the line
+    // spells with the tree's directory and its id.
+    let fx = Project::new("projects");
+    let tree = fx.make_tree(&odd, None);
+    std::fs::write(tree.join("project"), b"").unwrap();
+    let out = fx.run(&["projects", "rm", "--dead"]);
+    rows.push(("cannot read the marker of", forged, stderr(out)));
+
+    // Store roots that cannot be listed are named by the id as typed.
+    let fx = Project::new("projects");
+    fx.make_tree(&odd, None);
+    let roots = fx.data_home.path().join("sbx/gcroots/projects");
+    std::fs::create_dir_all(&roots).unwrap();
+    std::fs::write(roots.join(&odd), b"").unwrap();
+    let out = fx.run(&["projects", "show", &odd]);
+    rows.push(("has built cannot be shown", forged, stderr(out)));
+
+    // So is a store lock that cannot be taken.
+    let fx = Project::new("projects");
+    let tree = fx.make_tree(&odd, None);
+    std::fs::create_dir(tree.join("store.lock")).unwrap();
+    let out = fx.run(&["projects", "rm", &odd]);
+    rows.push(("cannot lock its store", forged, stderr(out)));
+
+    // A launch holding that lock is waited for, by the lock's path.
+    let fx = Project::new("projects");
+    let tree = fx.make_tree(&odd, None);
+    let cmd = fx.cmd(&["projects", "rm", &odd]);
+    let err = common::behind_a_held_lock(cmd, &tree.join("store.lock"));
+    rows.push(("waiting for the project's store lock", forged, err));
+
+    let failed: Vec<_> = rows
+        .into_iter()
+        .filter(|(phrase, marker, err)| {
+            !err.contains(phrase) || err.lines().any(|line| line.starts_with(marker))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A tree `sbx projects rm` cannot remove is named written out, whether a sweep found it or its id
+/// was named: a directory under the data directory, whose name can hold a line break when made by
+/// hand. A `projects` directory that refuses writes keeps each tree in it.
+#[test]
+fn a_tree_sbx_projects_rm_cannot_remove_is_written_out() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let forged = "sbx: note: forged";
+    let odd = format!("x\n{forged}");
+    let swept = Project::new("projects");
+    swept.make_tree(&odd, Some(&swept.proj.path().join("gone")));
+    let named = Project::new("projects");
+    named.make_tree(&odd, None);
+    let mode = |m| {
+        for fx in [&swept, &named] {
+            let dir = fx.projects_dir();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(m)).unwrap();
+        }
+    };
+    mode(0o500);
+    if std::fs::File::create(swept.projects_dir().join("probe")).is_ok() {
+        mode(0o700);
+        skip_incapable!("running as root, which removes from a directory its mode refuses");
+        return;
+    }
+    let rows = [
+        (
+            swept.run(&["projects", "rm", "--dead", "--yes"]),
+            "could not remove ",
+        ),
+        (named.run(&["projects", "rm", &odd]), "could not remove `"),
+    ];
+    mode(0o700);
+    let failed: Vec<String> = rows
+        .iter()
+        .filter(|(out, phrase)| {
+            let err = String::from_utf8_lossy(&out.stderr);
+            !err.contains(phrase) || err.lines().any(|line| line.starts_with(forged))
+        })
+        .map(|(out, phrase)| format!("`{phrase}`: {}", text(out)))
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
 /// A path-shaped id is refused before any join reaches a recursive delete, and before any tree of

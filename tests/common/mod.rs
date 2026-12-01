@@ -726,6 +726,44 @@ pub fn write_session_record(
     }
 }
 
+/// `cmd` run while a launch holds `lock` shared: what it wrote to stderr, the lock let go once it
+/// says it waits for it, or after a minute with nothing said.
+pub fn behind_a_held_lock(mut cmd: Command, lock: &std::path::Path) -> String {
+    use std::io::BufRead as _;
+    let held = std::fs::File::create(lock).unwrap();
+    held.lock_shared().unwrap();
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn sbx");
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut lines = Vec::new();
+    while let Ok(line) = rx.recv_timeout(std::time::Duration::from_secs(60)) {
+        let waiting = line.contains("store lock");
+        lines.push(line);
+        if waiting {
+            break;
+        }
+    }
+    drop(held);
+    lines.extend(rx.iter());
+    child.wait().expect("wait for sbx");
+    lines.join("\n")
+}
+
 /// The candidate names the completion oracle offers after `path`, for the given cursor word.
 ///
 /// The oracle exits 0 whatever it is asked, its one refusal being a missing `--`, which this always
