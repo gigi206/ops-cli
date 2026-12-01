@@ -822,19 +822,21 @@ fn fetch_url_bytes(nix: &Path, layout: &Layout, url: &str, fresh: bool) -> io::R
         stderr,
     }) = read_bounded(child, MAX_METADATA_BYTES, FETCH_DEADLINE)?
     else {
-        return Err(io::Error::other(format!(
-            "fetching {url} failed: no answer within {} seconds",
-            FETCH_DEADLINE.as_secs()
-        )));
+        return Err(fetch_refused(
+            url,
+            &format!("no answer within {} seconds", FETCH_DEADLINE.as_secs()),
+        ));
     };
     if !status.success() {
         return Err(fetch_failed(url, &stderr));
     }
     if body.len() > MAX_METADATA_BYTES {
-        return Err(io::Error::other(format!(
-            "fetching {url} failed: the answer is larger than the {MAX_METADATA_BYTES} bytes sbx \
-             reads for metadata"
-        )));
+        return Err(fetch_refused(
+            url,
+            &format!(
+                "the answer is larger than the {MAX_METADATA_BYTES} bytes sbx reads for metadata"
+            ),
+        ));
     }
     Ok(body)
 }
@@ -844,9 +846,16 @@ fn fetch_url_bytes(nix: &Path, layout: &Layout, url: &str, fresh: bool) -> io::R
 /// [`super::resolver::one_line`], as [`super::flake::metadata_failed`] relays nix's: whole, on the
 /// one line it is shown on.
 fn fetch_failed(url: &str, stderr: &[u8]) -> io::Error {
+    fetch_refused(url, &super::resolver::one_line(stderr))
+}
+
+/// A fetch of `url` that failed for `why`, the URL written out: the callers build it from a
+/// configured locator or from what an earlier answer named, so a line break in it would start a
+/// line of its own that reads as sbx's.
+fn fetch_refused(url: &str, why: &str) -> io::Error {
     io::Error::other(format!(
-        "fetching {url} failed: {}",
-        super::resolver::one_line(stderr)
+        "fetching {} failed: {why}",
+        crate::diag::visible(url)
     ))
 }
 
@@ -1086,6 +1095,18 @@ fn is_commit(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The URL a failed fetch names is written out: a caller builds it from a configured locator
+    /// or from what an earlier answer named, and a line break in it would start a line of its own.
+    #[test]
+    fn the_url_a_failed_fetch_names_is_written_out() {
+        let forged = "sbx: note: forged";
+        let said = fetch_failed(&format!("https://example.com/x\n{forged}"), b"boom").to_string();
+        assert!(
+            said.contains("fetching https://example.com/x") && !said.contains('\n'),
+            "{said}"
+        );
+    }
 
     /// A fetch nix failed is relayed on one line: nix quotes what the far end answered, and a line
     /// break in it would start a line of its own that reads as sbx's.
