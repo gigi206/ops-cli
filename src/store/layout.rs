@@ -439,7 +439,7 @@ fn check_data_dir_override(value: &OsStr) -> Result<PathBuf, String> {
     if !path.is_absolute() {
         return Err(format!(
             "SBX_DATA_DIR must be an absolute path (got {})",
-            path.display()
+            crate::diag::visible_path(&path)
         ));
     }
     // sbx tightens its data directory to owner-only, so the filesystem root is no directory to
@@ -452,7 +452,7 @@ fn check_data_dir_override(value: &OsStr) -> Result<PathBuf, String> {
     if depth == 0 {
         return Err(format!(
             "SBX_DATA_DIR must name a directory below `/` (got {})",
-            path.display()
+            crate::diag::visible_path(&path)
         ));
     }
     let len = value.as_encoded_bytes().len();
@@ -461,7 +461,7 @@ fn check_data_dir_override(value: &OsStr) -> Result<PathBuf, String> {
             "SBX_DATA_DIR is {len} bytes; at most {DATA_DIR_MAX} fit, because sbx binds \
              sockets under it and a Unix socket path cannot exceed {SUN_PATH_MAX} bytes \
              (got {})",
-            path.display()
+            crate::diag::visible_path(&path)
         ));
     }
     Ok(path)
@@ -484,7 +484,7 @@ fn check_resolved_data_dir(dir: &Path) -> Result<(), String> {
             "sbx's data directory is {len} bytes ({}); at most {DATA_DIR_MAX} fit, because sbx \
              binds sockets under it and a Unix socket path cannot exceed {SUN_PATH_MAX} bytes. \
              Set SBX_DATA_DIR to a shorter path, or adopt a storage volume — its mount point is short.",
-            dir.display()
+            crate::diag::visible_path(dir)
         ));
     }
     Ok(())
@@ -959,5 +959,41 @@ mod tests {
             assert_eq!(got, PathBuf::from(want), "{logical}");
             assert!(got.starts_with(&root), "{logical} left the store: {got:?}");
         }
+    }
+
+    /// The data directory a refusal names is `$SBX_DATA_DIR`'s, `$XDG_DATA_HOME`'s or `$HOME`'s to
+    /// spell, and a launch prints the refusal as an error: a line break in it is written out rather
+    /// than starting a line that reads as sbx's.
+    #[test]
+    fn the_data_directory_a_refusal_names_is_written_out() {
+        let forged = "sbx: note: forged";
+        let long = format!("/{}\n{forged}", "a".repeat(DATA_DIR_MAX));
+        let said = [
+            (
+                "must be an absolute path",
+                check_data_dir_override(OsStr::new(&format!("rel\n{forged}")))
+                    .expect_err("relative"),
+            ),
+            (
+                "must name a directory below",
+                check_data_dir_override(OsStr::new(&format!("/x\n{forged}/..")))
+                    .expect_err("the root"),
+            ),
+            (
+                "SBX_DATA_DIR is",
+                check_data_dir_override(OsStr::new(&long)).expect_err("too long"),
+            ),
+            (
+                "sbx's data directory is",
+                check_resolved_data_dir(Path::new(&long)).expect_err("too long"),
+            ),
+        ];
+        let failed: Vec<&(&str, String)> = said
+            .iter()
+            .filter(|(phrase, text)| {
+                !text.contains(phrase) || text.lines().any(|line| line.starts_with(forged))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 }
