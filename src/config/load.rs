@@ -1087,7 +1087,7 @@ pub(crate) fn undeclarable_apps(cfg: &super::Resolved) -> Vec<String> {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return why,
         Err(e) => {
-            why.push(format!("cannot read {}: {e}", dir.display()));
+            why.push(unlisted_profiles(&dir, &e));
             return why;
         }
     };
@@ -1095,7 +1095,7 @@ pub(crate) fn undeclarable_apps(cfg: &super::Resolved) -> Vec<String> {
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
-                why.push(format!("cannot read {}: {e}", dir.display()));
+                why.push(unlisted_profiles(&dir, &e));
                 continue;
             }
         };
@@ -1115,6 +1115,12 @@ pub(crate) fn undeclarable_apps(cfg: &super::Resolved) -> Vec<String> {
         }
     }
     why
+}
+
+/// What [`undeclarable_apps`] says of the profiles directory when it cannot be listed. The
+/// directory is written out: it sits under the config base, whose path the environment chose.
+fn unlisted_profiles(dir: &Path, e: &io::Error) -> String {
+    format!("cannot read {}: {e}", crate::diag::visible_path(dir))
 }
 
 /// The imported-bundles directory (`…/sbx/bundles/`), a sibling of the global config. `None` when
@@ -3452,6 +3458,29 @@ mod tests {
                 app.refusals
             );
         }
+    }
+
+    /// What `sbx gc` warns of when the profiles directory cannot be listed names that directory
+    /// written out: it sits under the config base, whose path is the environment's to spell, a line
+    /// break included, and the warning keeps the line breaks of its message.
+    #[test]
+    fn a_profiles_directory_that_cannot_be_listed_is_written_out() {
+        let home = TmpDir::new();
+        let base = home.path().join("o\nsbx: note: forged");
+        std::fs::create_dir_all(base.join("sbx")).unwrap();
+        // A file where the directory is looked for: listing it fails with no mode taken away.
+        std::fs::write(base.join("sbx").join(PROFILES_DIR), b"").unwrap();
+        let _lock = crate::testutil::env_lock();
+        let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", &base);
+
+        let why = undeclarable_apps(&crate::testutil::resolved(Vec::new(), Vec::new()));
+        assert!(
+            why.len() == 1
+                && why[0].starts_with("cannot read ")
+                && why[0].contains("o\\x0asbx: note: forged/sbx/apps: ")
+                && !why[0].contains('\n'),
+            "{why:?}"
+        );
     }
 
     /// The inline block of an app whose profile is there and could not be loaded is told to fix
