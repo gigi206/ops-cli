@@ -2707,9 +2707,9 @@ fn app_export_does_not_write_through_a_symlink_at_its_destination() {
     assert!(written.contains("cmd = \"demo\""), "{written}");
 }
 
-/// `app prune --all --yes` run while a launch holds `lock` shared: what it wrote to stderr, the
-/// lock let go once it says it waits for it, or after a minute with nothing said.
-fn prune_behind_a_held_lock(mut cmd: std::process::Command, lock: &Path) -> String {
+/// `cmd` run while a launch holds `lock` shared: what it wrote to stderr, the lock let go once it
+/// says it waits for it, or after a minute with nothing said.
+fn behind_a_held_lock(mut cmd: std::process::Command, lock: &Path) -> String {
     use std::io::BufRead as _;
     let held = std::fs::File::create(lock).unwrap();
     held.lock_shared().unwrap();
@@ -2718,7 +2718,7 @@ fn prune_behind_a_held_lock(mut cmd: std::process::Command, lock: &Path) -> Stri
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .expect("spawn sbx app prune");
+        .expect("spawn sbx");
     let stderr = child.stderr.take().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -2741,7 +2741,7 @@ fn prune_behind_a_held_lock(mut cmd: std::process::Command, lock: &Path) -> Stri
     }
     drop(held);
     lines.extend(rx.iter());
-    child.wait().expect("wait for sbx app prune");
+    child.wait().expect("wait for sbx");
     lines.join("\n")
 }
 
@@ -2802,17 +2802,17 @@ fn what_a_prune_of_every_app_names_is_written_out() {
     let cmd = fx.cmd(&["app", "prune", "--all", "--yes"]);
     rows.push((
         "waiting for the project's store lock",
-        prune_behind_a_held_lock(cmd, &tree.join("store.lock")),
+        behind_a_held_lock(cmd, &tree.join("store.lock")),
     ));
     let fx = Project::new("app");
-    let home = fx.scratch().join(&odd);
-    let tree = home.join("sbx/projects/p1");
+    let dir = fx.scratch().join(&odd);
+    let tree = dir.join("projects/p1");
     std::fs::create_dir_all(tree.join("apps/demo/home")).unwrap();
     let mut cmd = fx.cmd(&["app", "prune", "--all", "--yes"]);
-    cmd.env("XDG_DATA_HOME", &home);
+    cmd.env("SBX_DATA_DIR", &dir);
     rows.push((
         "waiting for the project's store lock",
-        prune_behind_a_held_lock(cmd, &tree.join("store.lock")),
+        behind_a_held_lock(cmd, &tree.join("store.lock")),
     ));
 
     let failed: Vec<_> = rows
@@ -2822,4 +2822,24 @@ fn what_a_prune_of_every_app_names_is_written_out() {
         })
         .collect();
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A purge waits for a launch of the app that holds a project's store lock, and names the lock: a
+/// path under the data directory, which can hold a line break that would otherwise start a line
+/// that reads as sbx's own.
+#[test]
+fn a_purge_names_the_lock_it_waits_for_written_out() {
+    let forged = "sbx: note: forged";
+    let fx = Project::new("app");
+    let dir = fx.scratch().join(format!("x\n{forged}"));
+    let tree = dir.join("projects/p1");
+    std::fs::create_dir_all(tree.join("apps/demo/home")).unwrap();
+    let mut cmd = fx.cmd(&["app", "rm", "demo", "--purge"]);
+    cmd.env("SBX_DATA_DIR", &dir);
+    let err = behind_a_held_lock(cmd, &tree.join("store.lock"));
+    assert!(
+        err.contains("waiting for the project's store lock")
+            && !err.lines().any(|line| line.starts_with(forged)),
+        "{err}"
+    );
 }

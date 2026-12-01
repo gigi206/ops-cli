@@ -1291,6 +1291,18 @@ fn refuse_live_app(name: &str, sessions: &[session::Session]) -> bool {
     true
 }
 
+/// Say that a verb waits for the project store lock `lock`, which a launch of app `name` holds
+/// until its session is recorded. The lock is a path under the data directory and the name may be a
+/// directory's there, so a line break in either is written out.
+fn note_app_launch_lock(lock: &Path, name: &str) {
+    diag::note(&format!(
+        "waiting for the project's store lock `{}`, which a launch of '{}' holds until its \
+         session is recorded",
+        diag::visible_path(lock),
+        diag::visible(name)
+    ));
+}
+
 /// Purge one app: its profile (if any) and its isolated home(s). `sessions` is the batch's single
 /// read of the registry, so the live-app guard costs one listing no matter how many names are given.
 ///
@@ -1318,21 +1330,16 @@ fn app_rm_purge_one(
     // lock until it is: the purge holds those locks, and reads the registry again once it does.
     // They are released when this returns, before the batch's `--gc` sweep takes the current
     // project's again.
-    let _held = match sandbox::lock_app_projects(layout, name, &|lock| {
-        diag::note(&format!(
-            "waiting for the project's store lock `{}`, which a launch of '{name}' holds until its \
-             session is recorded",
-            lock.display()
-        ))
-    }) {
-        Ok(held) => held,
-        Err(e) => {
-            diag::error(&format!(
-                "sbx: cannot lock a project store '{name}' has a tree in ({e}); not purging it."
-            ));
-            return refused;
-        }
-    };
+    let _held =
+        match sandbox::lock_app_projects(layout, name, &|lock| note_app_launch_lock(lock, name)) {
+            Ok(held) => held,
+            Err(e) => {
+                diag::error(&format!(
+                    "sbx: cannot lock a project store '{name}' has a tree in ({e}); not purging it."
+                ));
+                return refused;
+            }
+        };
     match session::Registry::at(layout.data_dir()).live() {
         Ok(now) if refuse_live_app(name, &now) => return refused,
         Ok(_) => {}
@@ -2597,11 +2604,7 @@ fn app_prune(args: &[OsString]) -> ExitCode {
         // before the next app's are taken.
         let _locks = if apply {
             match sandbox::lock_app_projects(&layout, app_name, &|lock| {
-                diag::note(&format!(
-                    "waiting for the project's store lock `{}`, which a launch of '{shown}' \
-                     holds until its session is recorded",
-                    diag::visible_path(lock)
-                ))
+                note_app_launch_lock(lock, app_name)
             }) {
                 Ok(held) => held,
                 Err(e) => {
