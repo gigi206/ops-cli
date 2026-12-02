@@ -501,10 +501,7 @@ fn closure_of(
         .args(roots)
         .output()?;
     if !out.status.success() {
-        return Err(io::Error::other(format!(
-            "nix-store --query --requisites failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
+        return Err(requisites_failure(&out.stderr));
     }
     use std::os::unix::ffi::OsStrExt;
     out.stdout
@@ -516,6 +513,17 @@ fn closure_of(
             store_path_name(path).map(|_| path.to_path_buf())
         })
         .collect()
+}
+
+/// The failure of the closure's query, with nix's reason from its `stderr` written on one line
+/// the way [`super::resolver::one_line`] writes it: nix quotes the paths it fails on, the shared
+/// store's under sbx's data directory among them, and a line break in one must not start a line
+/// that reads as sbx's own.
+fn requisites_failure(stderr: &[u8]) -> io::Error {
+    io::Error::other(format!(
+        "nix-store --query --requisites failed: {}",
+        super::resolver::one_line(stderr)
+    ))
 }
 
 /// The name of the store path `path`, `/nix/store/<name>`, which is what the seed copies, roots and
@@ -990,21 +998,27 @@ fn load_db_once(
     // not fail, which for a truncated/failed dump is effectively never; retrying it (the message
     // still names `--load-db`) is bounded and harmless.
     if !load.status.success() {
-        let reason = String::from_utf8_lossy(&load.stderr);
-        let reason = reason.trim();
-        return Err(io::Error::other(if reason.is_empty() {
-            "nix-store --load-db failed".to_string()
-        } else {
-            format!(
-                "nix-store --load-db failed (it sees the project's store at `{LOAD_ROOT}`): \
-                 {reason}"
-            )
-        }));
+        return Err(load_db_failure(&load.stderr));
     }
     if !dump_status.success() {
         return Err(io::Error::other("nix-store --dump-db failed"));
     }
     Ok(())
+}
+
+/// The failure of the registration's `--load-db`, with nix's reason from its `stderr` when it gives
+/// one, written on one line the way [`super::resolver::one_line`] writes it: nix quotes the paths
+/// it fails on, and a line break in one must not start a line that reads as sbx's own. Of kind
+/// `Other` and naming `--load-db`, which is what [`retry_load`] retries.
+fn load_db_failure(stderr: &[u8]) -> io::Error {
+    let reason = super::resolver::one_line(stderr);
+    io::Error::other(if reason.is_empty() {
+        "nix-store --load-db failed".to_string()
+    } else {
+        format!(
+            "nix-store --load-db failed (it sees the project's store at `{LOAD_ROOT}`): {reason}"
+        )
+    })
 }
 
 /// Run `load` reading what `dump` writes, its stderr captured, and return how `dump` exited and what
@@ -3447,6 +3461,48 @@ mod tests {
             .map(|(label, message, _)| (label, message))
             .collect();
         assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// A `nix-store` the seed runs that fails is reported with nix's reason, which quotes the paths
+    /// it failed on, the shared store's under sbx's data directory among them: a line break in one
+    /// must not start a line that reads as sbx's own. One row per failure, each with a phrase only
+    /// that failure prints. The registration's keeps what its retry looks for.
+    #[test]
+    fn what_nix_store_says_of_a_failed_seed_is_written_out() {
+        const FORGED: &str = "sbx: note: forged";
+        let says = format!(
+            "error: opening lock file '/home/u/.local/share/sbx\n{FORGED}/store/nix/var/nix/db/\
+             big-lock': Permission denied\n"
+        );
+        let rows = [
+            (
+                "the closure's query",
+                requisites_failure(says.as_bytes()).to_string(),
+                "nix-store --query --requisites failed: error: opening lock file",
+            ),
+            (
+                "the registration",
+                load_db_failure(says.as_bytes()).to_string(),
+                "(it sees the project's store at `/project`): error: opening lock file",
+            ),
+        ];
+        let failed: Vec<_> = rows
+            .iter()
+            .filter(|(_, message, phrase)| {
+                !message.contains(phrase) || message.lines().any(|line| line.starts_with(FORGED))
+            })
+            .map(|(label, message, _)| (label, message))
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+
+        let failure = load_db_failure(says.as_bytes());
+        assert_eq!(failure.kind(), io::ErrorKind::Other, "{failure}");
+        assert!(failure.to_string().contains("--load-db"), "{failure}");
+        assert_eq!(
+            load_db_failure(b" \n").to_string(),
+            "nix-store --load-db failed",
+            "a failure nix gives no reason for"
+        );
     }
 }
 
