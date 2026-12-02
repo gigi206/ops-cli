@@ -26,6 +26,11 @@
 //! What is **not** here is the mount point itself. A bind's target is the one component the cage
 //! cannot exchange (from inside, it *is* the mount), so it is the anchor every walk starts from and
 //! the caller's job to name correctly.
+//!
+//! Every path a refusal here names is written the way [`crate::diag::visible_path`] writes it. The
+//! names below an anchor are the cage's to choose, and an anchor can sit under sbx's data directory
+//! or at a path a config names, so a line break in any of them must not start a line that reads as
+//! sbx's own.
 
 use std::ffi::OsStr;
 use std::fs::DirBuilder;
@@ -154,7 +159,7 @@ pub(crate) fn hold_entry_beneath(root: &Path, rel: &Path) -> io::Result<OwnedFd>
     if unsafe { st.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFLNK {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("`{}` is a symlink", leaf.display()),
+            format!("`{}` is a symlink", crate::diag::visible_path(&leaf)),
         ));
     }
     Ok(held)
@@ -189,7 +194,7 @@ fn one_name(name: &OsStr) -> io::Result<()> {
             io::ErrorKind::InvalidInput,
             format!(
                 "`{}` is not a single name inside a directory",
-                Path::new(name).display()
+                crate::diag::visible_path(Path::new(name))
             ),
         )),
     }
@@ -210,7 +215,7 @@ pub(crate) fn open_entry_dir(dir: &OwnedFd, name: &OsStr) -> io::Result<OwnedFd>
         if e.kind() == io::ErrorKind::NotFound {
             return io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("`{}` does not exist", at.display()),
+                format!("`{}` does not exist", crate::diag::visible_path(&at)),
             );
         }
         describe(&at, dir.as_raw_fd(), &cname, e)
@@ -261,8 +266,8 @@ fn walk(
                     io::ErrorKind::InvalidInput,
                     format!(
                         "`{}` does not stay below `{}`",
-                        rel.display(),
-                        root.display()
+                        crate::diag::visible_path(rel),
+                        crate::diag::visible_path(root)
                     ),
                 ));
             }
@@ -389,7 +394,7 @@ impl NotADirectory {
         } else {
             "not a directory"
         };
-        format!("`{}` is {kind}", self.at.display())
+        format!("`{}` is {kind}", crate::diag::visible_path(&self.at))
     }
 }
 
@@ -664,5 +669,73 @@ mod tests {
             "the error does not name `{}`: {err}",
             path.display()
         );
+    }
+
+    /// Every path a refusal here names is written out: the names below an anchor are the cage's to
+    /// choose, and an anchor can sit under sbx's data directory or at a path a config names, so a
+    /// line break in any of them must not start a line that reads as sbx's own. One row per path a
+    /// refusal interpolates, each reached through the function that builds it; the refusal of a
+    /// component that is not a directory has a row for each of its two forms.
+    #[test]
+    fn the_paths_a_refusal_names_are_written_out() {
+        const FORGED: &str = "sbx: note: forged";
+        let base = TmpDir::new();
+        let plain = base.join("plain");
+        let forged = base.join(&format!("o\n{FORGED}"));
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(&forged).unwrap();
+        std::fs::write(plain.join(format!("file\n{FORGED}")), b"").unwrap();
+        std::os::unix::fs::symlink(&plain, forged.join("link")).unwrap();
+        let held = hold_under(&plain, "", 0o700).unwrap();
+
+        let rows = [
+            (
+                "a link held as a bind's source",
+                hold_entry_beneath(base.path(), Path::new(&format!("o\n{FORGED}/link"))).map(drop),
+                "is a symlink",
+            ),
+            (
+                "a name that is more than one component",
+                entry(&held, OsStr::new(&format!("a/\n{FORGED}"))).map(drop),
+                "is not a single name inside a directory",
+            ),
+            (
+                "an entry that is not there",
+                open_entry_dir(&held, OsStr::new(&format!("gone\n{FORGED}"))).map(drop),
+                "does not exist",
+            ),
+            (
+                "a relative path that climbs out",
+                open_beneath(&plain, Path::new(&format!("../o\n{FORGED}"))).map(drop),
+                "does not stay below",
+            ),
+            (
+                "an anchor a relative path climbs out of",
+                open_beneath(&forged, Path::new("..")).map(drop),
+                "does not stay below",
+            ),
+            (
+                "an entry that is not a directory",
+                open_entry_dir(&held, OsStr::new(&format!("file\n{FORGED}"))).map(drop),
+                "is not a directory — this tree is writable by the cage",
+            ),
+            (
+                "a bind source below a file",
+                hold_entry_beneath(&plain, Path::new(&format!("file\n{FORGED}/x"))).map(drop),
+                "is not a directory",
+            ),
+        ];
+        let failed: Vec<_> = rows
+            .iter()
+            .filter_map(|(label, result, phrase)| {
+                let message = match result {
+                    Ok(()) => "no refusal".to_string(),
+                    Err(e) => e.to_string(),
+                };
+                (!message.contains(phrase) || message.lines().any(|line| line.starts_with(FORGED)))
+                    .then_some((label, message))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 }
