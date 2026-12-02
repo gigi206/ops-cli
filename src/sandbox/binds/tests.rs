@@ -3914,3 +3914,139 @@ fn a_project_id_is_the_one_its_trees_are_keyed_by() {
         );
     }
 }
+
+/// What a refusal of a mount, or the warning on a project mounted read-only, names is written out:
+/// a line break in a path does not start a line that reads as sbx's own. One row per path a
+/// message interpolates, each reached through the function that builds it; the refusal that names a
+/// destination and the directory above it has a row for each, as has the warning that names the
+/// project and the control-plane root.
+#[test]
+fn the_paths_a_refusal_of_a_mount_names_are_written_out() {
+    use std::os::unix::ffi::OsStringExt as _;
+    const FORGED: &str = "sbx: note: forged";
+    let tmp = TmpDir::new();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let forged = base.join(format!("o\n{FORGED}"));
+    // An image whose `/etc` holds a file, and which carries a populated directory named with a
+    // line break.
+    let rootfs = image_like(&base);
+    std::fs::create_dir_all(rootfs.join(format!("o\n{FORGED}/inner"))).unwrap();
+    let refused = |dest: PathBuf| {
+        let bind = ExtraBind {
+            src: PathBuf::from("/host/data"),
+            dest,
+            writable: false,
+        };
+        distro_writable(&rootfs, Path::new("/home/u/proj"), &[bind])
+            .map(drop)
+            .map_err(|e| e.to_string())
+    };
+    // A path below `prefix` whose first name is not UTF-8 and holds a line break.
+    let not_utf8 = |prefix: &str| {
+        let mut bytes = prefix.as_bytes().to_vec();
+        bytes.extend_from_slice(b"\xff\n");
+        bytes.extend_from_slice(FORGED.as_bytes());
+        bytes.extend_from_slice(b"/x");
+        PathBuf::from(OsString::from_vec(bytes))
+    };
+    // A home with no `.local`, under a data directory named with a line break, and the plans
+    // that mount the project's pool and a pin over that home.
+    let home = forged.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let project = TmpDir::new();
+    let mut pool = assembled();
+    pool.mounts.push(Mount::RoBindTry {
+        src: base.join("pool"),
+        dest: project_pool_dest(),
+    });
+    let mut pins = assembled();
+    pins.mounts = vec![
+        Mount::Bind {
+            src: home.clone(),
+            dest: PathBuf::from(SANDBOX_HOME),
+        },
+        Mount::Bind {
+            src: home.join(".local"),
+            dest: Path::new(SANDBOX_HOME).join(".local"),
+        },
+    ];
+    let bind = crate::config::Bind {
+        path: forged.join("gone"),
+        writable: false,
+    };
+
+    let rows: [(&str, Result<(), String>, &str); 11] = [
+        (
+            "a destination that is not an absolute path",
+            refused(PathBuf::from(format!("o\n{FORGED}"))),
+            "is not a path a mount can be given inside the cage",
+        ),
+        (
+            "a directory to create below a populated one",
+            refused(not_utf8("/etc/")),
+            "is not a path sbx can create in the image",
+        ),
+        (
+            "a destination below a directory of the distribution",
+            refused(PathBuf::from(format!("/etc/o\n{FORGED}"))),
+            "and sbx will not cover `/etc`",
+        ),
+        (
+            "a directory of the distribution",
+            refused(PathBuf::from(format!("/o\n{FORGED}/x"))),
+            "and sbx will not cover",
+        ),
+        (
+            "a top-level directory to create",
+            refused(not_utf8("/")),
+            "is not a path sbx can create in the image",
+        ),
+        (
+            "the project's mise pool",
+            hold_project_pool(&forged, project.path(), &pool).map(drop),
+            "cannot hold the project's mise pool",
+        ),
+        (
+            "a pin over the home",
+            hold_home_pins(&pins).map(drop),
+            "which the launch mounts over the cage's home",
+        ),
+        (
+            "a config bind's source",
+            hold_bind_sources(&[bind]).map(drop),
+            "cannot hold the bind source",
+        ),
+        (
+            "a held source whose identity cannot be read",
+            Err(super::held::unreadable_held_source(
+                &forged,
+                &std::io::Error::from_raw_os_error(libc::EBADF),
+            )),
+            "cannot read the bind source",
+        ),
+        (
+            "a project at a control-plane root",
+            Err(control_plane_project_warning(&forged, Path::new("/data"))),
+            "is sbx's own control plane `/data`",
+        ),
+        (
+            "a control-plane root a project is at",
+            Err(control_plane_project_warning(Path::new("/data"), &forged)),
+            "the project root `/data` is sbx's own control plane",
+        ),
+    ];
+    let failures: Vec<String> = rows
+        .into_iter()
+        .filter_map(|(what, result, phrase)| match result {
+            Ok(()) => Some(format!("{what}: no refusal")),
+            Err(message)
+                if message.contains(phrase)
+                    && !message.lines().any(|line| line.starts_with(FORGED)) =>
+            {
+                None
+            }
+            Err(message) => Some(format!("{what}: {message:?}")),
+        })
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}

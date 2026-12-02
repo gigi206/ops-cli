@@ -436,10 +436,7 @@ pub(super) fn distro_writable(
                 .components()
                 .any(|c| matches!(c, std::path::Component::ParentDir))
         {
-            return Err(io::Error::other(format!(
-                "`{}` is not a path a mount can be given inside the cage",
-                dest.display()
-            )));
+            return Err(not_a_mount_destination(dest));
         }
         if out.iter().any(|t| dest.starts_with(t)) || in_image(rootfs, dest) {
             continue;
@@ -511,6 +508,26 @@ fn image_dir_is_empty(root: &std::os::fd::OwnedFd, dest: &Path) -> io::Result<bo
     )
 }
 
+/// The refusal of a mount destination the rules that place a mount cannot read: one that is not an
+/// absolute path, one that climbs with `..`, or the root itself. The destination is written the way
+/// [`crate::diag::visible_path`] writes it, as is every path the refusals of a mount name: a config
+/// or the launch chose it, and a line break in it must not start a line that reads as sbx's own.
+fn not_a_mount_destination(dest: &Path) -> io::Error {
+    io::Error::other(format!(
+        "`{}` is not a path a mount can be given inside the cage",
+        crate::diag::visible_path(dest)
+    ))
+}
+
+/// The refusal of a directory sbx would create in the image, whose name it cannot spell without
+/// replacing a byte. The path is written the way [`crate::diag::visible_path`] writes it.
+fn not_creatable_in_the_image(path: &Path) -> io::Error {
+    io::Error::other(format!(
+        "`{}` is not a path sbx can create in the image",
+        crate::diag::visible_path(path)
+    ))
+}
+
 /// The directory to cover with a tmpfs so `dest` can be created under it. See [`distro_writable`]
 /// for the rule; this is where it is applied to one destination.
 fn writable_anchor(rootfs: &Path, dest: &Path) -> io::Result<PathBuf> {
@@ -538,10 +555,7 @@ fn writable_anchor(rootfs: &Path, dest: &Path) -> io::Result<PathBuf> {
         {
             // Refused rather than converted lossily: a replaced byte would name another directory.
             let Some(rel) = missing.strip_prefix("/").unwrap_or(missing).to_str() else {
-                return Err(io::Error::other(format!(
-                    "`{}` is not a path sbx can create in the image",
-                    missing.display()
-                )));
+                return Err(not_creatable_in_the_image(missing));
             };
             crate::sandbox::cagedir::ensure_under(rootfs, rel, 0o755)?;
             return Ok(missing.to_path_buf());
@@ -549,26 +563,20 @@ fn writable_anchor(rootfs: &Path, dest: &Path) -> io::Result<PathBuf> {
         return Err(io::Error::other(format!(
             "the image carries no `{}`, and sbx will not cover `{}` to make room \
              for it: that directory is the distribution's own",
-            dest.display(),
-            ancestor.display()
+            crate::diag::visible_path(dest),
+            crate::diag::visible_path(ancestor)
         )));
     }
     // Nothing above it exists at all. Create the single top-level directory, and cover that.
     let Some(first) = dest.components().nth(1) else {
-        return Err(io::Error::other(format!(
-            "`{}` is not a path a mount can be given inside the cage",
-            dest.display()
-        )));
+        return Err(not_a_mount_destination(dest));
     };
     let top = Path::new("/").join(first);
     // Through the same walk as the populated case above, so the one directory created in the tree
     // is made with its mode and never through a link, and refused as that case refuses a name sbx
     // cannot spell.
     let Some(name) = first.as_os_str().to_str() else {
-        return Err(io::Error::other(format!(
-            "`{}` is not a path sbx can create in the image",
-            top.display()
-        )));
+        return Err(not_creatable_in_the_image(&top));
     };
     crate::sandbox::cagedir::ensure_under(rootfs, name, 0o755)?;
     Ok(top)
@@ -1665,7 +1673,7 @@ pub(crate) fn hold_project_pool(
             format!(
                 "cannot hold the project's mise pool {}: {e}. It was found when the launch was \
                  planned, so a component of its path has been replaced or removed since",
-                base.join(&rel).display()
+                crate::diag::visible_path(&base.join(&rel))
             )
         })
 }
@@ -1723,7 +1731,7 @@ pub(crate) fn hold_home_pins(
                         "cannot hold {}, which the launch mounts over the cage's home: {e}. It was \
                          made when the launch was planned, so a component of its path has been \
                          replaced since",
-                        src.display()
+                        crate::diag::visible_path(src)
                     )
                 })
         })
@@ -2021,6 +2029,20 @@ fn join_paths(dirs: &[PathBuf]) -> String {
         .join(":")
 }
 
+/// The warning [`build_spec`] gives when the project root `project` is at or under `root`, one of
+/// sbx's own control-plane roots, and the project is therefore mounted read-only. Both paths are
+/// written the way [`crate::diag::visible_path`] writes them: the project is wherever the launch
+/// stands, and the root is a directory the environment places.
+fn control_plane_project_warning(project: &Path, root: &Path) -> String {
+    format!(
+        "the project root `{}` is sbx's own control plane `{}` — mounting it read-only (a \
+         writable mount there could alter what sbx runs or trusts on the host); run from \
+         somewhere else to write in it",
+        crate::diag::visible_path(project),
+        crate::diag::visible_path(root)
+    )
+}
+
 /// Build a launch-ready [`SandboxSpec`] for `cwd` under sbx's `data_dir`. This is
 /// the I/O orchestration around the pure [`assemble`]: it canonicalises the
 /// project root (pinning the bind source — see the module integrity note),
@@ -2081,13 +2103,7 @@ pub(crate) fn build_spec(
     // there is no path between them to make a mountpoint of.
     let project_writable = match crate::config::control_plane_root_of(&project) {
         Some(root) => {
-            crate::diag::warn(&format!(
-                "the project root `{}` is sbx's own control plane `{}` — mounting it read-only \
-                 (a writable mount there could alter what sbx runs or trusts on the host); run \
-                 from somewhere else to write in it",
-                project.display(),
-                root.display()
-            ));
+            crate::diag::warn(&control_plane_project_warning(&project, &root));
             false
         }
         None => true,

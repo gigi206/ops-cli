@@ -32,7 +32,7 @@ pub(crate) fn hold_bind_sources(binds: &[crate::config::Bind]) -> Result<Vec<Hel
                     format!(
                         "cannot hold the bind source {}: {e}. It was resolved when the config was \
                          read, so a component of its path has been replaced or removed since",
-                        b.path.display()
+                        crate::diag::visible_path(&b.path)
                     )
                 })
         })
@@ -97,14 +97,21 @@ pub(crate) fn held_source_check(
         OsString::from(seen.len().to_string()),
     ];
     for held in &seen {
-        let identity = held.identity().map_err(|e| {
-            format!(
-                "cannot read the bind source {} it holds: {e}",
-                held.path().display()
-            )
-        })?;
+        let identity = held
+            .identity()
+            .map_err(|e| unreadable_held_source(held.path(), &e))?;
         argv.push(held.dest().as_os_str().to_owned());
         argv.push(OsString::from(identity));
     }
     Ok(argv)
+}
+
+/// The refusal [`held_source_check`] gives when it cannot read the identity of a source it holds.
+/// The path is written the way [`crate::diag::visible_path`] writes it, as in every refusal here:
+/// it is a config's, or lies under sbx's data directory.
+pub(super) fn unreadable_held_source(path: &Path, e: &std::io::Error) -> String {
+    format!(
+        "cannot read the bind source {} it holds: {e}",
+        crate::diag::visible_path(path)
+    )
 }
