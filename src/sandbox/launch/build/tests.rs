@@ -1819,3 +1819,43 @@ fn the_project_lane_installs_what_is_missing_and_the_app_lane_pins() {
         ]
     );
 }
+
+/// The note a standing broker earns is written out: the socket is the global config's own text,
+/// and `diag::note`, which prints it, keeps line breaks. A `tcp://` target, whose host the
+/// allowlist grammar has already canonicalized, comes back as it is.
+#[test]
+fn the_socket_a_standing_broker_note_names_is_written_out() {
+    let binding = |socket, allow: &[&str]| crate::config::BrokerBinding {
+        name: "pg".to_string(),
+        socket,
+        allow: allow.iter().map(|a| a.to_string()).collect(),
+        secret: Vec::new(),
+        host: crate::plugins::HostConfig::default(),
+        origin: crate::config::Provenance::Global,
+    };
+    let forged = std::path::PathBuf::from("/run/agent\nsbx: note: forged");
+    let rows = [
+        (
+            binding(crate::config::BrokerTarget::Unix(forged), &["a"]),
+            "broker: `pg` stands in front of /run/agent\\x0asbx: note: forged (1 allow entry)",
+        ),
+        (
+            binding(
+                crate::config::BrokerTarget::Tcp {
+                    host: "::1".to_string(),
+                    port: 5432,
+                },
+                &[],
+            ),
+            "broker: `pg` stands in front of tcp://[::1]:5432",
+        ),
+    ];
+    let mut failed = Vec::new();
+    for (binding, want) in rows {
+        let note = standing_broker_note(&binding);
+        if note != want {
+            failed.push(format!("{:?}: {note:?}", binding.socket));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}

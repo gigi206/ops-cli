@@ -1689,15 +1689,7 @@ fn broker_plugins(
                     // it fifty times. What the note reports is unchanged either way — the broker
                     // is standing before this line is reached, not because of it.
                     if !prep.in_batch {
-                        crate::diag::note(&format!(
-                            "broker: `{name}` stands in front of {}{}",
-                            binding.socket.describe(),
-                            match binding.allow.len() {
-                                0 => String::new(),
-                                n =>
-                                    format!(" ({n} allow entr{})", if n == 1 { "y" } else { "ies" }),
-                            }
-                        ));
+                        crate::diag::note(&standing_broker_note(binding));
                     }
                     // Two brokers claiming one variable would silently last-wins, leaving a client
                     // pointed at whichever was stood up second and a broker serving nobody. Named
@@ -1736,6 +1728,26 @@ fn broker_plugins(
         reachable: brokers,
         guards: broker_guards,
     })
+}
+
+/// The note a launch prints once a broker stands: the plugin, the host resource it is in front of,
+/// and how many policy entries it is handed.
+///
+/// The socket is the global config's own text and `diag::note` keeps line breaks, so the target is
+/// written the way [`crate::diag::visible`] writes it. Escaped here rather than in
+/// [`crate::config::BrokerTarget::describe`], whose text `sbx config show --json` keeps as it is.
+/// The plugin's name needs nothing: a manifest whose name carries a control character is refused
+/// when the registry loads it.
+fn standing_broker_note(binding: &crate::config::BrokerBinding) -> String {
+    format!(
+        "broker: `{}` stands in front of {}{}",
+        binding.name,
+        crate::diag::visible(&binding.socket.describe()),
+        match binding.allow.len() {
+            0 => String::new(),
+            n => format!(" ({n} allow entr{})", if n == 1 { "y" } else { "ies" }),
+        }
+    )
 }
 
 /// Where each `tcp://` destination lives inside the cage, and the rules that reach nothing.
