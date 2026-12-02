@@ -1859,3 +1859,85 @@ fn the_socket_a_standing_broker_note_names_is_written_out() {
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// The paths a launch's own diagnostics name are written out: each is an environment value
+/// (`SSH_AUTH_SOCK`, `WAYLAND_DISPLAY` under `XDG_RUNTIME_DIR`, `SBX_BWRAP_BIN`) or one of sbx's
+/// own directories, which the environment places, and every printer here keeps line breaks.
+#[test]
+fn the_paths_a_launch_names_in_its_diagnostics_are_written_out() {
+    const FORGED: &str = "sbx: note: forged";
+    let forged = |at: &Path| PathBuf::from(format!("{}\n{FORGED}", at.display()));
+    let tmp = TmpDir::new();
+    let blocker = tmp.path().join("blocker");
+    std::fs::write(&blocker, b"a file, not a directory").unwrap();
+    let decoy = tmp.path().join("decoy");
+    let pin_failure = |path: PathBuf, decoy: Option<&Path>| {
+        let pins = [crate::config::Bind {
+            path,
+            writable: false,
+        }];
+        match establish_control_plane_pins(&pins, &[], decoy) {
+            Ok(_) => "established".to_string(),
+            Err(e) => e.to_string(),
+        }
+    };
+    let data = forged(Path::new("/home/u/.local/share/sbx"));
+    let unlaid = [binds::ExtraBind {
+        src: decoy.clone(),
+        dest: data.join("projects"),
+        writable: false,
+    }];
+    let by_path = mounted_by_path_warnings(&forged(Path::new("/opt/bwrap")), true, true);
+    let rows = [
+        (
+            "a pin that cannot be created",
+            pin_failure(forged(&blocker.join("root")), Some(&decoy)),
+            "root\\x0asbx: note: forged: ",
+        ),
+        (
+            "a pin with no decoy to bind from",
+            pin_failure(forged(&tmp.path().join("leaf")), None),
+            "no empty directory to bind it from",
+        ),
+        (
+            "the host ssh-agent",
+            unreachable_agent_warning(
+                &forged(Path::new("/run/user/1000/agent")),
+                &std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
+            ),
+            "cannot reach the host ssh-agent",
+        ),
+        (
+            "the compositor socket",
+            missing_compositor_warning(&forged(Path::new("/run/user/1000/wayland-0"))),
+            "the compositor socket",
+        ),
+        (
+            "the project's store lock",
+            store_lock_wait_note(&data.join("projects/p1/store.lock")),
+            "waiting for the project's store lock",
+        ),
+        (
+            "a pin with no mount to land on",
+            unlaid_pins_error(&unlaid),
+            "nothing mounted to pin",
+        ),
+        (
+            "bubblewrap, under [bind]",
+            by_path.first().cloned().unwrap_or_default(),
+            "the `[bind]` sources are mounted by path",
+        ),
+        (
+            "bubblewrap, under [open]",
+            by_path.get(1).cloned().unwrap_or_default(),
+            "pins over the cage's home",
+        ),
+    ];
+    let failed: Vec<_> = rows
+        .into_iter()
+        .filter(|(_, message, phrase)| {
+            !message.contains(phrase) || message.lines().any(|line| line.starts_with(FORGED))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}

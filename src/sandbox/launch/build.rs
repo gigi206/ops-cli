@@ -155,7 +155,10 @@ fn pins_clear_of_masks(
 /// directory first made by a launch lists the names of an operator's apps and bundles to every
 /// other uid. An existing directory is left as it is. On the first
 /// path that cannot be created, return the error so the caller can fail the launch closed: a pin
-/// that cannot be established would leave the containing read-write bind unprotected.
+/// that cannot be established would leave the containing read-write bind unprotected. The error
+/// names the pin's path the way [`crate::diag::visible_path`] writes it: a pin is one of sbx's own
+/// directories, which the environment places, and the launch prints the error through
+/// `diag::error`, which keeps line breaks.
 ///
 /// A read-write intermediate is bound from its own path, since the rest of the tree it holds stays
 /// the cage's. A read-only root is bound from `decoy`, an empty directory: a read-only bind of the
@@ -184,7 +187,12 @@ fn establish_control_plane_pins(
             .recursive(true)
             .mode(0o700)
             .create(&pin.path)
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", pin.path.display())))?;
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("{}: {e}", crate::diag::visible_path(&pin.path)),
+                )
+            })?;
         let src = if pin_shows_itself(pin, sources) {
             pin.path.clone()
         } else {
@@ -193,7 +201,7 @@ fn establish_control_plane_pins(
                 .ok_or_else(|| {
                     io::Error::other(format!(
                         "{}: no empty directory to bind it from",
-                        pin.path.display()
+                        crate::diag::visible_path(&pin.path)
                     ))
                 })?
                 .to_path_buf()
@@ -1856,10 +1864,7 @@ fn ssh_agent_broker(
             Some(host_sock) => {
                 let filter = sshagent::Filter::new(&prep.cfg.ssh_agent);
                 match sshagent::admission(&host_sock, &filter) {
-                    Err(e) => crate::diag::warn(&format!(
-                        "cannot reach the host ssh-agent at {} ({e}) — the cage gets no agent",
-                        host_sock.display()
-                    )),
+                    Err(e) => crate::diag::warn(&unreachable_agent_warning(&host_sock, &e)),
                     Ok(a) if a.admitted.is_empty() => crate::diag::warn_config(&format!(
                         "no key the host agent holds matches `[ssh_agent] allow` ({grant}) — the \
                          cage gets no agent. `ssh-add -l` prints the fingerprint and comment an \
@@ -1942,6 +1947,17 @@ struct GuiWiring {
     env: Vec<(String, String)>,
 }
 
+/// The warning a launch prints when the host's ssh-agent cannot be reached. The socket is
+/// `$SSH_AUTH_SOCK` as the environment gives it, and `diag::warn` keeps line breaks, so the path is
+/// written the way [`crate::diag::visible_path`] writes it. The error comes from the connection to
+/// that socket and from the agent's framing, and names no path.
+fn unreachable_agent_warning(host_sock: &Path, e: &io::Error) -> String {
+    format!(
+        "cannot reach the host ssh-agent at {} ({e}) — the cage gets no agent",
+        crate::diag::visible_path(host_sock)
+    )
+}
+
 /// The display hole: the fontconfig configuration, the compositor socket, the GUI data set and the
 /// in-cage portal's runtime directory.
 ///
@@ -2019,11 +2035,7 @@ fn display_binds(
                 });
                 env.extend(socket_env);
             }
-            Ok((socket, _)) => crate::diag::warn(&format!(
-                "`gui = \"wayland\"` but the compositor socket `{}` does not exist or is not a \
-                 socket — running without a display",
-                socket.display()
-            )),
+            Ok((socket, _)) => crate::diag::warn(&missing_compositor_warning(&socket)),
             Err(reason) => crate::diag::warn(&format!(
                 "`gui = \"wayland\"` but {reason} — running without a display"
             )),
@@ -2060,6 +2072,18 @@ fn display_binds(
     }
 
     GuiWiring { binds: mounts, env }
+}
+
+/// The warning a launch prints when the compositor socket [`resolve_wayland_hole`] names is not a
+/// socket. The path is built from `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR` as the environment gives
+/// them, and `diag::warn` keeps line breaks, so it is written the way
+/// [`crate::diag::visible_path`] writes it.
+fn missing_compositor_warning(socket: &Path) -> String {
+    format!(
+        "`gui = \"wayland\"` but the compositor socket `{}` does not exist or is not a socket — \
+         running without a display",
+        crate::diag::visible_path(socket)
+    )
 }
 
 /// The GPU hole: mesa's driver paths, the minimal `/sys` DRM subtree, and this host's proprietary
@@ -2481,11 +2505,7 @@ pub(super) fn build(
     let store_lock = match &identity {
         Ok((id, _)) => {
             match crate::sandbox::projectstore::hold_project_store(&prep.layout, id, &|lock| {
-                crate::diag::note(&format!(
-                    "waiting for the project's store lock `{}`, which `sbx gc`, `sbx projects rm` \
-                     and `sbx app rm --purge` take while they remove what a launch provisions",
-                    lock.display()
-                ))
+                crate::diag::note(&store_lock_wait_note(lock))
             }) {
                 Ok(lock) => Some(lock),
                 Err(e) => {
@@ -3214,15 +3234,7 @@ pub(super) fn build(
     .map_err(|unlaid| {
         // Fail closed, as when a pin cannot be established: a pin with no host mount to land on
         // leaves its root open in the cage.
-        let paths: Vec<String> = unlaid
-            .iter()
-            .map(|p| p.dest.display().to_string())
-            .collect();
-        crate::diag::error(&format!(
-            "sbx: cannot protect sbx's control plane (nothing mounted to pin {} on) — a bind or \
-             the project contains it",
-            paths.join(", ")
-        ));
+        crate::diag::error(&unlaid_pins_error(&unlaid));
         ExitCode::FAILURE
     })?;
     // The bind sources a cage could repoint, held open now that the plan is final, so bwrap mounts
@@ -3243,20 +3255,8 @@ pub(super) fn build(
     let pins_home = binds::pins_the_home(&spec);
     if (!config_binds.is_empty() || pins_home) && !super::cage::bwrap_binds_descriptors(&prep.bwrap)
     {
-        if !config_binds.is_empty() {
-            crate::diag::warn(&format!(
-                "{} has no `--bind-fd`, so the `[bind]` sources are mounted by path: a cage that \
-                 can write a parent of one could replace that parent with a link before the mount",
-                prep.bwrap.display()
-            ));
-        }
-        if pins_home {
-            crate::diag::warn(&format!(
-                "{} has no `--bind-fd`, so the directories `[open]` pins over the cage's home are \
-                 mounted by path: a cage sharing this home that is still running could replace one \
-                 with a link before the mount",
-                prep.bwrap.display()
-            ));
+        for warning in mounted_by_path_warnings(&prep.bwrap, !config_binds.is_empty(), pins_home) {
+            crate::diag::warn(&warning);
         }
     }
     let spec = spec.with_held_sources(held);
@@ -3395,6 +3395,57 @@ pub(super) fn build(
     #[cfg(debug_assertions)]
     debug_dump_spec(&spec, guard.as_ref());
     Ok((spec, guard, record, store_lock))
+}
+
+/// The note a launch prints while it waits for the project's store lock, which `sbx gc`,
+/// `sbx projects rm` and `sbx app rm --purge` take while they remove what a launch provisions. The
+/// lock is a path under the data directory, which the environment places, and `diag::note` keeps
+/// line breaks, so it is written the way [`crate::diag::visible_path`] writes it.
+fn store_lock_wait_note(lock: &Path) -> String {
+    format!(
+        "waiting for the project's store lock `{}`, which `sbx gc`, `sbx projects rm` \
+         and `sbx app rm --purge` take while they remove what a launch provisions",
+        crate::diag::visible_path(lock)
+    )
+}
+
+/// The refusal a launch prints when control-plane pins have no host mount to land on. Each pin is
+/// one of sbx's own directories, which the environment places, and `diag::error` keeps line
+/// breaks, so each is written the way [`crate::diag::visible_path`] writes it.
+fn unlaid_pins_error(unlaid: &[binds::ExtraBind]) -> String {
+    let paths: Vec<String> = unlaid
+        .iter()
+        .map(|p| crate::diag::visible_path(&p.dest))
+        .collect();
+    format!(
+        "sbx: cannot protect sbx's control plane (nothing mounted to pin {} on) — a bind or \
+         the project contains it",
+        paths.join(", ")
+    )
+}
+
+/// The warnings a launch prints when its bubblewrap has no `--bind-fd`: one when `[bind]` sources
+/// are mounted by path (`binds_by_path`), one when `[open]` pins directories over the cage's home
+/// (`pins_home`). The bubblewrap is `SBX_BWRAP_BIN`, the copy under the data directory or the one
+/// on `PATH`, all placed by the environment, and `diag::warn` keeps line breaks, so its path is
+/// written the way [`crate::diag::visible_path`] writes it.
+fn mounted_by_path_warnings(bwrap: &Path, binds_by_path: bool, pins_home: bool) -> Vec<String> {
+    let bwrap = crate::diag::visible_path(bwrap);
+    let mut warnings = Vec::new();
+    if binds_by_path {
+        warnings.push(format!(
+            "{bwrap} has no `--bind-fd`, so the `[bind]` sources are mounted by path: a cage that \
+             can write a parent of one could replace that parent with a link before the mount"
+        ));
+    }
+    if pins_home {
+        warnings.push(format!(
+            "{bwrap} has no `--bind-fd`, so the directories `[open]` pins over the cage's home are \
+             mounted by path: a cage sharing this home that is still running could replace one \
+             with a link before the mount"
+        ));
+    }
+    warnings
 }
 
 /// Whether this launch runs behind the netns holder, and with what.
