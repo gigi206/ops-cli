@@ -1251,7 +1251,7 @@ impl Resolved {
         let over_fs =
             fs.map(|raw| apply_fs(&mut fs_notes, &mut unapplied, OVERRIDE_SOURCE, Some(raw)));
         if !unapplied.is_empty() {
-            unapplied.extend(notes);
+            unapplied.extend(refused_override_notes(notes));
             return Err(unapplied);
         }
         let OverrideScalars {
@@ -1777,7 +1777,7 @@ fn build_override_scalars(
 /// summary naming the offending fields, then the specific validator notes (so the exact reason
 /// survives the aborted launch, which discards `self.warnings`). A note quotes the value as it was
 /// given and is printed here as an error, not through the warning sink that keeps a config's notes
-/// on one line, so each is written out by [`crate::diag::visible`].
+/// on one line, so each is written out by [`refused_override_notes`].
 fn override_fatal_error(fatal: &[String], notes: Vec<String>) -> Vec<String> {
     let fields = fatal
         .iter()
@@ -1788,8 +1788,15 @@ fn override_fatal_error(fatal: &[String], notes: Vec<String>) -> Vec<String> {
         "{OVERRIDE_SOURCE}: invalid value for {fields} — refusing to launch (a one-shot override \
          must be exact; it does not fall back to the baseline for a security field)"
     )];
-    errs.extend(notes.iter().map(|note| crate::diag::visible(note)));
+    errs.extend(refused_override_notes(notes));
     errs
+}
+
+/// The validators' notes as an override refused whole carries them, after its own refusals. They
+/// are printed through `diag::error`, which keeps line breaks, and a note may quote a key or value
+/// the invoker typed, so each is written the way [`crate::diag::visible`] writes it.
+fn refused_override_notes(notes: Vec<String>) -> impl Iterator<Item = String> {
+    notes.into_iter().map(|note| crate::diag::visible(&note))
 }
 
 /// Answer the baseline credentials, split from [`apply_plugin_host_config`] so it can run **before**

@@ -8819,6 +8819,30 @@ fn a_one_shot_override_with_a_restriction_that_cannot_be_applied_is_fatal() {
     }
 }
 
+/// The notes beside an override refused whole are written out on both paths that refuse it, a bad
+/// scalar and an `[fs]` entry that cannot be applied: the launch prints each through
+/// `diag::error`, which keeps line breaks, and a note may quote a key the invoker typed.
+#[test]
+fn the_notes_of_a_refused_override_are_written_out() {
+    let forged = "[network]\n\"no\\nsbx: note: forged\" = 1\n";
+    let mut failed = Vec::new();
+    for (head, named) in [
+        ("gui = \"nnone\"\n", "`gui`"),
+        ("[fs]\ndenny = [\"x.key\"]\n", "`denny`"),
+    ] {
+        let blob = format!("{head}{forged}");
+        let mut r = resolve_no_plugins(RawConfig::default(), None);
+        let over = Override::for_test(schema::parse(blob.as_bytes()).expect("the blob parses"));
+        let errs = r.apply_override(over, None).expect_err(&blob);
+        let refused = errs.iter().any(|e| e.contains(named));
+        let written = errs.iter().any(|e| e.contains("no\\x0asbx: note: forged"));
+        if !(refused && written && !errs.iter().any(|e| e.contains('\n'))) {
+            failed.push(format!("{blob}: {errs:?}"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 #[test]
 fn an_apps_fs_masks_union_onto_the_baseline() {
     // An app closes more of the project for its own cage, and can never reopen what the baseline
