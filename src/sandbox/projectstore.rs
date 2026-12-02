@@ -1456,13 +1456,18 @@ fn lexical(path: &Path) -> PathBuf {
 }
 
 /// The refusal a root the collection's cage cannot stand in for earns, `why` naming it.
+///
+/// `why` names the root by paths read in the store's tree, which a cage of the project writes, and
+/// below sbx's data directory, which the environment places, so it is written the way
+/// [`crate::diag::visible`] writes it.
 fn roots_refusal(why: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         format!(
-            "{why}: the collection runs in a cage of its own and cannot answer for it as the host \
+            "{}: the collection runs in a cage of its own and cannot answer for it as the host \
              would, so nothing is collected rather than a build still in use. This tree is \
-             writable by a cage of this project: remove that root by hand, then run again"
+             writable by a cage of this project: remove that root by hand, then run again",
+            crate::diag::visible(why)
         ),
     )
 }
@@ -3329,6 +3334,109 @@ mod tests {
                 "a root with no name",
                 nameless.to_string(),
                 "names no store path to root",
+            ),
+        ];
+        let failed: Vec<_> = rows
+            .iter()
+            .filter(|(_, message, phrase)| {
+                !message.contains(phrase) || message.lines().any(|line| line.starts_with(FORGED))
+            })
+            .map(|(label, message, _)| (label, message))
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// A root the collection's cage cannot stand in for is refused by the names its link and its
+    /// target hold, which a cage of the project writes, and by the store's own path, under sbx's
+    /// data directory: a line break in any of them must not start a line that reads as sbx's own.
+    /// One row per refusal, each with a phrase only that refusal prints.
+    #[test]
+    fn the_roots_the_collection_refuses_are_written_out() {
+        const FORGED: &str = "sbx: note: forged";
+        let base = TmpDir::new();
+        let forged = format!("o\n{FORGED}");
+        let refused = |store_dir: &Path| match collection_standins(store_dir) {
+            Ok(_) => String::from("no refusal"),
+            Err(e) => e.to_string(),
+        };
+        // The store's own path holds the line break only where the refusal names nothing else.
+        let store = |name: &str, in_data: bool| {
+            let data = base.join(name);
+            let store_dir = if in_data { data.join(&forged) } else { data }.join("store");
+            ensure_nix_state(&store_dir).unwrap();
+            let auto = gcroots_dir(&store_dir).join("auto");
+            std::fs::create_dir_all(&auto).unwrap();
+            (store_dir, auto)
+        };
+
+        let (own, auto) = store("own", false);
+        symlink(format!("/proc/{forged}"), auto.join("own")).unwrap();
+
+        let (deep, _) = store("deep", false);
+        let mut below = gcroots_dir(&deep);
+        for depth in 0..=ROOTS_DEPTH_MAX {
+            below.push(if depth == 1 { forged.as_str() } else { "d" });
+        }
+        std::fs::create_dir_all(&below).unwrap();
+
+        let (unlooked, auto) = store("unlooked", false);
+        symlink(format!("/{}", "a".repeat(256)), auto.join(&forged)).unwrap();
+
+        let (linked, auto) = store("linked", false);
+        let proj = base.join("proj");
+        std::fs::create_dir_all(proj.join("real")).unwrap();
+        symlink(proj.join("real"), proj.join(&forged)).unwrap();
+        symlink(
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x",
+            proj.join("real/result"),
+        )
+        .unwrap();
+        symlink(proj.join(&forged), auto.join("outer")).unwrap();
+        symlink(proj.join(&forged).join("result"), auto.join("inner")).unwrap();
+
+        let (many, auto) = store("many", true);
+        let targets = base.join("targets");
+        std::fs::create_dir_all(&targets).unwrap();
+        for i in 0..=STANDINS_MAX {
+            std::fs::write(targets.join(i.to_string()), b"").unwrap();
+            symlink(targets.join(i.to_string()), auto.join(format!("r{i}"))).unwrap();
+        }
+
+        let file = base.join(&forged).join("file");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"").unwrap();
+        let tree = file.join("nix");
+        let on_the_way = match standin_for(&tree, &tree.join("var/nix/gcroots/x"), &file) {
+            Ok(_) => String::from("no refusal"),
+            Err(e) => e.to_string(),
+        };
+
+        let rows = [
+            (
+                "a target under what the cage keeps",
+                refused(&own),
+                "which the collection's cage keeps for itself",
+            ),
+            ("an entry too deep", refused(&deep), "directories deep"),
+            (
+                "a target that cannot be looked at",
+                refused(&unlooked),
+                "which cannot be looked at",
+            ),
+            (
+                "a target the host holds as a link",
+                refused(&linked),
+                "is a link on the host, and another root's target lies below it",
+            ),
+            (
+                "more stand-ins than the cage takes",
+                refused(&many),
+                "places outside it",
+            ),
+            (
+                "a target on the way to a mount",
+                on_the_way,
+                "on the way to what the collection's cage mounts",
             ),
         ];
         let failed: Vec<_> = rows
