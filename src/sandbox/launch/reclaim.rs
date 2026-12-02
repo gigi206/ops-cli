@@ -199,11 +199,7 @@ pub(in crate::sandbox) fn shared_store_gc(
     // Exclusive across the whole prune + `nix-store --gc`: it waits for in-flight seeds to release
     // their shared hold, and blocks new seeds until the collection finishes.
     let _lock = match crate::sandbox::projectstore::lock_exclusive(layout, &|lock| {
-        crate::diag::note(&format!(
-            "waiting for the shared store's lock `{}`, which a launch holds while it copies from \
-             the shared store into its project's",
-            lock.display()
-        ))
+        crate::diag::note(&shared_store_lock_wait_note(lock))
     }) {
         Ok(guard) => guard,
         Err(e) => {
@@ -281,6 +277,17 @@ pub(in crate::sandbox) fn shared_store_gc(
     if optimise {
         report_optimise(&shared, "shared store", pal);
     }
+}
+
+/// The note a shared-store collection gives before it waits for the shared store's lock. The lock
+/// file lies under sbx's data directory, which the environment places, so it is named the way
+/// [`crate::diag::visible_path`] writes it.
+fn shared_store_lock_wait_note(lock: &Path) -> String {
+    format!(
+        "waiting for the shared store's lock `{}`, which a launch holds while it copies from \
+         the shared store into its project's",
+        crate::diag::visible_path(lock)
+    )
 }
 
 /// Deduplicate one store and report the gain, naming which store it was. Best-effort: a failure is
@@ -486,13 +493,7 @@ fn sweep_current(prune: bool, optimise: bool, pal: &crate::style::Palette) -> Re
     let _store_lock = match crate::sandbox::projectstore::lock_existing_project_store(
         &prep.layout,
         &id,
-        &|lock| {
-            crate::diag::note(&format!(
-                "waiting for the project's store lock `{}`, which a launch of the project holds \
-                 until its session is recorded, and an `sbx upgrade` step until it ends",
-                lock.display()
-            ))
-        },
+        &|lock| crate::diag::note(&project_store_lock_wait_note(lock)),
     ) {
         Ok(Some(lock)) => lock,
         // Removed while this waited for the lock (`sbx projects rm`, which holds it too): nothing
@@ -681,6 +682,17 @@ fn sweep_current(prune: bool, optimise: bool, pal: &crate::style::Palette) -> Re
         report_optimise(&caged, "this project's store", pal);
     }
     Ok(())
+}
+
+/// The note `sbx gc` gives before it waits for the current project's store lock. The lock file
+/// lies under sbx's data directory, which the environment places, so it is named the way
+/// [`crate::diag::visible_path`] writes it.
+fn project_store_lock_wait_note(lock: &Path) -> String {
+    format!(
+        "waiting for the project's store lock `{}`, which a launch of the project holds \
+         until its session is recorded, and an `sbx upgrade` step until it ends",
+        crate::diag::visible_path(lock)
+    )
 }
 
 /// After an `sbx upgrade` roll, surface — cheaply and best-effort — how many superseded builds the

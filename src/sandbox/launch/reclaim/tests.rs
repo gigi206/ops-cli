@@ -226,3 +226,33 @@ fn a_profile_that_cannot_be_loaded_drops_no_package_root() {
     assert_eq!(sweep(), Ok(1));
     assert!(out_link.symlink_metadata().is_err());
 }
+
+/// The lock files `sbx gc` waits for lie under sbx's data directory, which the environment
+/// places, and each wait is announced on a line of its own: a line break in that directory must
+/// not start a line that reads as sbx's own. One row per note, each with a phrase only that note
+/// prints.
+#[test]
+fn the_lock_files_sbx_gc_waits_for_are_written_out() {
+    const FORGED: &str = "sbx: note: forged";
+    let data = PathBuf::from(format!("/home/u/.local/share/sbx\n{FORGED}"));
+    let rows = [
+        (
+            "the shared store's lock",
+            shared_store_lock_wait_note(&data.join("store-gc.lock")),
+            "which a launch holds while it copies from",
+        ),
+        (
+            "the project's store lock",
+            project_store_lock_wait_note(&data.join("projects/p1/store.lock")),
+            "and an `sbx upgrade` step until it ends",
+        ),
+    ];
+    let failed: Vec<_> = rows
+        .iter()
+        .filter(|(_, message, phrase)| {
+            !message.contains(phrase) || message.lines().any(|line| line.starts_with(FORGED))
+        })
+        .map(|(label, message, _)| (label, message))
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
