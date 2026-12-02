@@ -431,11 +431,7 @@ pub(crate) fn prepare(
     // concurrent same-project (and cross-project) seeds never block each other; only the exclusive
     // collector does. Released when `_shared` drops at the end of this function.
     let _shared = lock_shared(layout, &|lock| {
-        crate::diag::note(&format!(
-            "waiting for the shared store's lock `{}`, which `sbx gc` takes while it collects the \
-             shared store",
-            lock.display()
-        ))
+        crate::diag::note(&seed_shared_lock_wait_note(lock))
     })?;
     let shared_store = layout.store_dir();
     let closure = closure_of(engine.nix_store, &shared_store, roots)?;
@@ -469,6 +465,17 @@ pub(crate) fn prepare(
     gcroot_roots(&store_dir, roots)?;
 
     Ok(ProjectStore { store_dir })
+}
+
+/// The note a seed gives before it waits for the shared store's lock. The lock file lies under
+/// sbx's data directory, which the environment places, so it is named the way
+/// [`crate::diag::visible_path`] writes it.
+fn seed_shared_lock_wait_note(lock: &Path) -> String {
+    format!(
+        "waiting for the shared store's lock `{}`, which `sbx gc` takes while it collects the \
+         shared store",
+        crate::diag::visible_path(lock)
+    )
 }
 
 /// The transitive closure of `roots` in `shared_store`, as logical store paths
@@ -663,7 +670,7 @@ fn copy_recursive(from: &Path, dir: &OwnedFd, name: &OsStr, reflink_ok: bool) ->
             format!(
                 "`{}` is not a file, a directory or a symlink, which is all a store path holds, so \
                  the seed does not copy it",
-                from.display()
+                crate::diag::visible_path(from)
             ),
         ))
     }
@@ -687,7 +694,7 @@ fn already_there(dir: &OwnedFd, name: &OsStr, e: io::Error) -> io::Error {
             "`{}` already exists where the seed creates a new entry, and nothing was written \
              through it. This tree is writable by a cage of this project, so the entry is left in \
              place for you to see",
-            super::cagedir::shown(dir, name).display()
+            crate::diag::visible_path(&super::cagedir::shown(dir, name))
         ),
     )
 }
@@ -767,13 +774,7 @@ fn record_seed_mode(store_dir: &Path, all_cloned: bool) -> io::Result<()> {
     let _held = flock_at(
         &store_dir.join(SEED_MODE_LOCK),
         true,
-        Some(&|lock| {
-            crate::diag::note(&format!(
-                "waiting for `{}`, which another launch of this project holds while it records \
-                 how the project's store was seeded",
-                lock.display()
-            ))
-        }),
+        Some(&|lock| crate::diag::note(&seed_mode_lock_wait_note(lock))),
     )?;
     let path = store_dir.join(SEED_MODE);
     let before = fs::read_to_string(&path).ok();
@@ -786,6 +787,17 @@ fn record_seed_mode(store_dir: &Path, all_cloned: bool) -> io::Result<()> {
         return Ok(());
     }
     super::atomicfile::write_atomic(&path, format!("{now}\n").as_bytes())
+}
+
+/// The note a seed gives before it waits for the lock on its record of how the project's store was
+/// seeded. The lock file lies under sbx's data directory, which the environment places, so it is
+/// named the way [`crate::diag::visible_path`] writes it.
+fn seed_mode_lock_wait_note(lock: &Path) -> String {
+    format!(
+        "waiting for `{}`, which another launch of this project holds while it records how the \
+         project's store was seeded",
+        crate::diag::visible_path(lock)
+    )
 }
 
 /// Clone `src`'s contents into `dst` copy-on-write, via the `FICLONE` ioctl (contents
@@ -1647,7 +1659,7 @@ fn refuse_unless_file(path: &Path) -> io::Result<()> {
         format!(
             "`{}` is {kind}, where `nix-store` keeps a file of its own. This tree is writable by \
              the cage, so `nix-store` is not run on it until that entry is removed by hand",
-            path.display()
+            crate::diag::visible_path(path)
         ),
     ))
 }
@@ -1673,7 +1685,10 @@ fn gcroot_roots(store_dir: &Path, roots: &[PathBuf]) -> io::Result<()> {
         let name = root.file_name().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("`{}` names no store path to root", root.display()),
+                format!(
+                    "`{}` names no store path to root",
+                    crate::diag::visible_path(root)
+                ),
             )
         })?;
         let link = super::cagedir::entry(&dir, name)?;
@@ -3241,6 +3256,89 @@ mod tests {
         assert_eq!(mode(&nix.join("var/nix/db")), 0o700);
         assert_eq!(mode(&nix.join("var/nix/gcroots")), 0o750);
         assert_eq!(mode(&path), 0o555, "a store path is read-only by design");
+    }
+
+    /// The paths a seed names lie under sbx's data directory, which the environment places, and a
+    /// line break there must not start a line that reads as sbx's own. One row per message, each
+    /// with a phrase only that message prints: the notes before a wait for a lock, and the refusals
+    /// of an entry the seed does not copy, of one already there, of one where `nix-store` keeps a
+    /// file of its own, and of a root with no name.
+    #[test]
+    fn the_paths_a_seed_names_are_written_out() {
+        const FORGED: &str = "sbx: note: forged";
+        let base = TmpDir::new();
+        let data = base.join(&format!("o\n{FORGED}"));
+        let layout = Layout::under(&data);
+        let store_dir = store_dir_for(&layout, "p1");
+
+        let src = data.join("shared");
+        std::fs::create_dir_all(&src).unwrap();
+        crate::testutil::make_fifo(&src.join("fifo"));
+        let (from, at) = (src.clone(), data.clone());
+        let not_copied = crate::testutil::returns_within(
+            std::time::Duration::from_secs(10),
+            "a copy of a tree holding a FIFO",
+            move || copy_recursive(&from, &hold(&at), OsStr::new("dst"), false),
+        )
+        .expect_err("a FIFO is no store path's content");
+
+        std::fs::write(src.join("file"), b"payload").unwrap();
+        std::fs::write(data.join("taken"), b"").unwrap();
+        let already = copy_recursive(&src.join("file"), &hold(&data), OsStr::new("taken"), false)
+            .expect_err("an entry already there is not written through");
+
+        let nix = store_dir.join("nix");
+        std::fs::create_dir_all(nix.join("var/nix")).unwrap();
+        symlink("/etc/hostname", nix.join("var/nix/gc.lock")).unwrap();
+        let not_a_file = refuse_unless_file(&nix.join("var/nix/gc.lock"))
+            .expect_err("a link where nix-store keeps a file is refused");
+
+        let nameless = gcroot_roots(
+            &store_dir,
+            &[PathBuf::from(format!("/nix/store/x\n{FORGED}/.."))],
+        )
+        .expect_err("a root with no name is refused");
+
+        let rows = [
+            (
+                "the shared store's lock",
+                seed_shared_lock_wait_note(&shared_gc_lock_path(&layout)),
+                "which `sbx gc` takes while it collects the shared store",
+            ),
+            (
+                "the seed record's lock",
+                seed_mode_lock_wait_note(&store_dir.join(SEED_MODE_LOCK)),
+                "while it records how the project's store was seeded",
+            ),
+            (
+                "an entry the seed does not copy",
+                not_copied.to_string(),
+                "is not a file, a directory or a symlink",
+            ),
+            (
+                "an entry already there",
+                already.to_string(),
+                "already exists where the seed creates a new entry",
+            ),
+            (
+                "an entry where nix-store keeps a file",
+                not_a_file.to_string(),
+                "where `nix-store` keeps a file of its own",
+            ),
+            (
+                "a root with no name",
+                nameless.to_string(),
+                "names no store path to root",
+            ),
+        ];
+        let failed: Vec<_> = rows
+            .iter()
+            .filter(|(_, message, phrase)| {
+                !message.contains(phrase) || message.lines().any(|line| line.starts_with(FORGED))
+            })
+            .map(|(label, message, _)| (label, message))
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 }
 
