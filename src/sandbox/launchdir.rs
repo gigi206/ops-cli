@@ -36,10 +36,11 @@ impl LiveDir {
         if !live.insert(dir.to_path_buf()) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
+                // Under the data directory the environment places, so its name is written out.
                 format!(
                     "another launch of this process holds {}; one launch at a time per process \
                      uses it",
-                    dir.display()
+                    crate::diag::visible_path(dir)
                 ),
             ));
         }
@@ -141,6 +142,27 @@ mod tests {
         assert!(
             outside.join("kept").exists(),
             "a link inside is not followed"
+        );
+    }
+
+    /// The directory a second launch of this process is refused sits under the data directory,
+    /// which the environment places, so its name is written out: a line break in it would start a
+    /// line that reads as sbx's own.
+    #[test]
+    fn the_directory_a_second_launch_is_refused_is_written_out() {
+        let forged = "sbx: note: forged";
+        let tmp = TmpDir::new();
+        let dir = tmp.path().join(format!("o\n{forged}")).join("fwd-1");
+        let first = LiveDir::take(&dir).expect("the first launch holds the directory");
+        let shown = LiveDir::take(&dir)
+            .err()
+            .expect("a second launch is refused")
+            .to_string();
+        drop(first);
+        assert!(
+            shown.contains("another launch of this process holds")
+                && !shown.lines().any(|line| line.starts_with(forged)),
+            "{shown}"
         );
     }
 }
