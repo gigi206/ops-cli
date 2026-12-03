@@ -174,6 +174,21 @@ pub(crate) fn provision(
 /// [`crate::store::read_lock_lines`] answers them.
 type LockRead = Option<(String, Option<String>)>;
 
+/// The note a launch leaves when the lock it read moved while it provisioned
+/// ([`pin_unless_moved`]).
+///
+/// The lock sits under the data directory, which the environment places, so its name is written
+/// out: a line break in it would start a line that reads as sbx's own.
+fn moved_lock_note(lock_path: &Path, locator: &str) -> String {
+    format!(
+        "the image lock `{}` changed while this launch provisioned `{}`, as when `sbx \
+         upgrade` rolls the image meanwhile: this launch runs on what it provisioned and \
+         leaves the lock as it now reads, which the next launch follows",
+        crate::diag::visible_path(lock_path),
+        crate::diag::visible(locator)
+    )
+}
+
 /// Record `key` for `locator` in the lock, unless the lock moved since it was `read`; whether the
 /// lock now pins `key`.
 ///
@@ -201,13 +216,7 @@ fn pin_unless_moved(
         return Ok(true);
     }
     if now != *read {
-        crate::diag::note(&format!(
-            "the image lock `{}` changed while this launch provisioned `{}`, as when `sbx \
-             upgrade` rolls the image meanwhile: this launch runs on what it provisioned and \
-             leaves the lock as it now reads, which the next launch follows",
-            lock_path.display(),
-            crate::diag::visible(locator)
-        ));
+        crate::diag::note(&moved_lock_note(lock_path, locator));
         return Ok(false);
     }
     crate::store::write_lock(lock_path, locator, key)?;
@@ -237,6 +246,19 @@ pub(crate) struct Rolled {
     /// and "you edited a command" are different answers to the only question a roll is asked.
     pub(crate) base: String,
     pub(crate) previous_base: Option<String>,
+}
+
+/// The note a roll leaves when the tree its lock recorded has a base that cannot be read
+/// ([`refresh`]); `e` is the refusal [`recorded_base`] gave.
+///
+/// The lock sits under the data directory, which the environment places, so its name is written
+/// out, as the base's is in `e`: a line break in either would start a line that reads as sbx's own.
+fn unread_base_note(lock_path: &Path, e: &io::Error) -> String {
+    format!(
+        "the image lock `{}` recorded a tree whose base cannot be read ({e}), so this roll does \
+         not say which base it replaces",
+        crate::diag::visible_path(lock_path)
+    )
 }
 
 /// Re-resolve `locator` and rewrite its lock, whatever the lock already said.
@@ -271,11 +293,7 @@ pub(crate) fn refresh(
         .and_then(|key| match recorded_base(layout, key) {
             Ok(base) => base,
             Err(e) => {
-                crate::diag::note(&format!(
-                    "the image lock `{}` recorded a tree whose base cannot be read ({e}), so this \
-                     roll does not say which base it replaces",
-                    lock_path.display()
-                ));
+                crate::diag::note(&unread_base_note(lock_path, &e));
                 None
             }
         });
@@ -357,7 +375,8 @@ fn recorded_base(layout: &Layout, key: &str) -> io::Result<Option<String>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io::Error::new(
             e.kind(),
-            format!("cannot read `{}`: {e}", path.display()),
+            // Under the data directory, which the environment places, so its name is written out.
+            format!("cannot read `{}`: {e}", crate::diag::visible_path(&path)),
         )),
     }
 }

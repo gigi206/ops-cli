@@ -399,6 +399,43 @@ fn an_unreadable_base_is_an_error_and_a_missing_one_is_not() {
     assert_eq!(rolled.previous_base, None);
 }
 
+/// The lock a note names and the `base` a refusal names sit under the data directory, which the
+/// environment places, so each is written out: a line break in the directory's name would start a
+/// line that reads as sbx's own.
+#[test]
+fn the_lock_and_the_base_a_note_names_are_written_out() {
+    let forged = "sbx: note: forged";
+    let tmp = crate::testutil::TmpDir::new();
+    let data = tmp.join(&format!("o\n{forged}"));
+    let layout = layout_under(&data);
+    let key = format!("derived:sha256:{}", "4".repeat(64));
+    std::fs::create_dir_all(image_dir(&layout, &key).join(BASE_FILE)).unwrap();
+    let lock = data.join(DISTRO_LOCK);
+    let locator = "oci:docker.io/library/debian:12";
+    crate::store::write_lock(&lock, locator, &key).unwrap();
+    let refused = locked_base(&layout, &lock, locator)
+        .expect_err("a directory is not a base")
+        .to_string();
+
+    let mut failed = Vec::new();
+    for (shown, phrase) in [
+        (
+            moved_lock_note(&lock, locator),
+            "changed while this launch provisioned",
+        ),
+        (
+            unread_base_note(&lock, &io::Error::other("unreadable")),
+            "recorded a tree whose base cannot be read",
+        ),
+        (refused, "cannot read `"),
+    ] {
+        if !shown.contains(phrase) || shown.lines().any(|line| line.starts_with(forged)) {
+            failed.push(shown);
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// A lookup that fails for any reason but absence is not a path the image lacks: a loop is
 /// reported as the failure it is, while a parent that is a file is an absent path.
 #[test]
