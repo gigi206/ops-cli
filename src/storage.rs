@@ -1371,17 +1371,24 @@ impl ToolStore {
     }
 }
 
+/// What a volume creation says when it cannot remove the [`ToolStore`] it formatted from. The
+/// store sits in the data directory, whose path the environment spells, so it is written out.
+fn tool_store_left_behind(dir: &Path, e: &io::Error) -> String {
+    format!(
+        "sbx: cannot remove {}: {e} — it holds only the btrfs-progs that formatted the volume",
+        crate::diag::visible_path(dir)
+    )
+}
+
 impl Drop for ToolStore {
     fn drop(&mut self) {
         // Best-effort: the volume is formatted whatever happens here, so a store left behind is
         // named for whoever wants the space back rather than failing what already succeeded. The
         // next volume creation clears it in any case.
         match crate::sandbox::gc::force_remove_dir_all(&self.dir) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => crate::diag::error(&format!(
-                "sbx: cannot remove {}: {e} — it holds only the btrfs-progs that formatted the \
-                 volume",
-                self.dir.display()
-            )),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                crate::diag::error(&tool_store_left_behind(&self.dir, &e));
+            }
             _ => {}
         }
     }
@@ -1725,13 +1732,25 @@ fn mounted_here(
     reported: &Path,
 ) -> Result<(PathBuf, String), String> {
     mount_of(loop_dev, mountinfo).ok_or_else(|| {
+        // The device is read from udisks' report when this call attached it, so it is written out
+        // as the mount point is.
         format!(
-            "udisks reports {loop_dev} mounted at {}, but this process's mount table does not \
-             show it, so sbx would write beside the volume rather than into it — run sbx in the \
-             mount namespace udisks mounts in",
+            "udisks reports {} mounted at {}, but this process's mount table does not show it, so \
+             sbx would write beside the volume rather than into it — run sbx in the mount \
+             namespace udisks mounts in",
+            crate::diag::visible(loop_dev),
             crate::diag::visible_path(reported)
         )
     })
+}
+
+/// What `up` says when the volume it mounted refuses compression. The mount point is named after
+/// the label whoever made the image chose, so it is written out.
+fn compression_refused(mount_point: &Path, e: &io::Error) -> String {
+    format!(
+        "sbx: could not enable compression on {}: {e}",
+        crate::diag::visible_path(mount_point)
+    )
 }
 
 /// Attach and mount the volume, and return where it landed. Idempotent: an already-mounted
@@ -1832,10 +1851,7 @@ pub(crate) fn up(image: &Path) -> Result<PathBuf, String> {
 
     // Best-effort: an uncompressed volume is a working volume, just a larger one.
     if let Err(e) = set_compression(&mount_point, "zstd") {
-        crate::diag::error(&format!(
-            "sbx: could not enable compression on {}: {e}",
-            mount_point.display()
-        ));
+        crate::diag::error(&compression_refused(&mount_point, &e));
     }
     Ok(mount_point)
 }
@@ -4226,10 +4242,10 @@ this line has no separator at all
         assert!(msg.contains("loop") && msg.contains("udisks"), "{msg}");
     }
 
-    /// A path a volume refusal names is written out. A mount point is named after the label whoever
-    /// made the image chose, the tool store sits in the data directory, and a link the copy refuses
-    /// is named by what a cage wrote: a line break in one would start a line of its own that reads
-    /// as sbx's.
+    /// A path or a device a volume refusal names is written out. A mount point is named after the
+    /// label whoever made the image chose, the tool store sits in the data directory, a link the
+    /// copy refuses is named by what a cage wrote, and a loop device is read from udisks' report: a
+    /// line break in one would start a line of its own that reads as sbx's.
     #[test]
     fn every_path_a_volume_refusal_names_is_written_out() {
         let base = crate::testutil::TmpDir::new();
@@ -4253,7 +4269,16 @@ this line has no separator at all
             ),
             (
                 "this process's mount table does not show it",
-                mounted_here("loop9", b"", &odd).expect_err("a mount the table does not show"),
+                mounted_here(&format!("loop9\n{forged}"), b"", &odd)
+                    .expect_err("a mount the table does not show"),
+            ),
+            (
+                "it holds only the btrfs-progs",
+                tool_store_left_behind(&odd, &io::Error::from(io::ErrorKind::PermissionDenied)),
+            ),
+            (
+                "could not enable compression on",
+                compression_refused(&odd, &io::Error::from(io::ErrorKind::Unsupported)),
             ),
         ];
         let failed: Vec<&(&str, String)> = said
