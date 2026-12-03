@@ -593,9 +593,10 @@ pub(crate) fn prefetch_file(
 /// Reduce nix's captured prefetch stderr to a single actionable cause for the summary line. nix
 /// emits one `error:` line at the end of a failed download (after any retry `warning:` lines), so
 /// the last `error:` line — with its prefix stripped — is the real reason (`unable to download
-/// '…': Could not resolve host: github.com`). Falls back to the whole trimmed stderr when there is
-/// no `error:` line, and to the empty string when there is nothing at all. Pure, so it is unit-tested
-/// against real nix output without invoking nix.
+/// '…': Could not resolve host: github.com`). Falls back to the whole stderr when there is no
+/// `error:` line, folded onto one line by [`crate::diag::one_line`] so that none of nix's lines can
+/// pass for one of sbx's, and to the empty string when there is nothing at all. Pure, so it is
+/// unit-tested against real nix output without invoking nix.
 fn fold_prefetch_cause(stderr: &str) -> String {
     stderr
         .lines()
@@ -603,7 +604,7 @@ fn fold_prefetch_cause(stderr: &str) -> String {
         .filter(|l| !l.is_empty())
         .rev()
         .find_map(|l| l.strip_prefix("error:").map(|r| r.trim().to_string()))
-        .unwrap_or_else(|| stderr.trim().to_string())
+        .unwrap_or_else(|| crate::diag::one_line(stderr))
 }
 
 /// The architecture name tokens for `system`: `(accepted, rejected)`. A release asset whose lowercased
@@ -2589,7 +2590,7 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
 
     #[test]
     fn fold_prefetch_cause_falls_back_when_there_is_no_error_line() {
-        // No `error:` line: keep the whole trimmed stderr rather than dropping the cause.
+        // No `error:` line: keep the whole stderr, on one line, rather than dropping the cause.
         assert_eq!(
             fold_prefetch_cause("  something went wrong  "),
             "something went wrong"
@@ -2636,6 +2637,35 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
         let loud =
             prefetch_hash(&nix, &layout, url, false, None).expect_err("the stand-in engine fails");
         assert_eq!(loud.to_string(), "nix store prefetch-file failed");
+    }
+
+    /// A failed prefetch whose stderr has no `error:` line is reported by that whole stderr, which
+    /// nix wrote, so it comes back on one line: none of its lines can pass for one of sbx's.
+    #[test]
+    fn what_nix_says_of_a_failed_prefetch_is_written_on_one_line() {
+        const FORGED: &str = "sbx: note: forged";
+        let tmp = TmpDir::new();
+        let nix = tmp.join("fake-nix");
+        crate::testutil::write_script(
+            &nix,
+            &format!("echo 'the stand-in names no error line' >&2\necho '{FORGED}' >&2\nexit 1"),
+        );
+        let message = crate::testutil::result_past_etxtbsy("the stand-in engine", || {
+            prefetch_hash(
+                &nix,
+                &Layout::under(tmp.path()),
+                "https://e/d.tar.gz",
+                true,
+                None,
+            )
+        })
+        .expect_err("the stand-in engine fails")
+        .to_string();
+        assert!(
+            message.contains("the stand-in names no error line")
+                && !message.lines().any(|line| line.starts_with(FORGED)),
+            "{message:?}"
+        );
     }
 
     /// Each refusal here names a value sbx did not choose, and writes it out: the lock and the
