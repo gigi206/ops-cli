@@ -205,8 +205,9 @@ pub(crate) fn record(
     // record or the new one, never a half-written file, and an existing record (including one
     // orphaned by a hand-removed plugin) is replaced rather than kept.
     let path = path_of(layout, plugin);
+    // The data directory is the user's to spell; the plugin's name is held to an install name.
     crate::sandbox::atomicfile::write_atomic_mode(&path, text.as_bytes(), Some(0o600))
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+        .map_err(|e| format!("cannot write {}: {e}", crate::diag::visible_path(&path)))
 }
 
 /// Where a plugin came from, or [`Origin::Unknown`] when nothing usable is recorded. Infallible by
@@ -452,6 +453,32 @@ mod tests {
         assert_eq!(read(&layout, "kp"), origin("/src/kp"));
         record(&layout, "other", &origin("/src/other")).unwrap();
         assert_eq!(read(&layout, "other"), origin("/src/other"));
+    }
+
+    /// A record that cannot be written is named written out: it sits under the data directory,
+    /// which the user spells, and what failed reaches the terminal as a warning of the install.
+    #[test]
+    fn a_record_that_cannot_be_written_is_named_written_out() {
+        let forged = "sbx: note: forged";
+        let tmp = crate::testutil::TmpDir::new();
+        let layout = layout(&tmp.path().join(format!("odd\n{forged}")));
+        // A directory at the record's name: the rename that publishes the record fails on it,
+        // whatever the uid.
+        std::fs::create_dir_all(path_of(&layout, "kp")).unwrap();
+        let origin = Origin::Local {
+            path: None,
+            sha256: None,
+        };
+        let why =
+            record(&layout, "kp", &origin).expect_err("a directory sits at the record's name");
+        let shown = format!(
+            "cannot write {}",
+            crate::diag::visible_path(&path_of(&layout, "kp"))
+        );
+        assert!(
+            why.contains(&shown) && !why.lines().any(|l| l.starts_with(forged)),
+            "{why}"
+        );
     }
 
     #[test]
