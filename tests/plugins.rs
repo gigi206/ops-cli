@@ -1140,6 +1140,32 @@ fn a_plugin_directory_whose_name_is_not_utf8_is_said_and_not_loaded() {
     );
 }
 
+/// A grant entry a load drops for want of the variable it starts with is named written out: it is
+/// the manifest's text, a TOML string carries a line break, and the warning goes to the terminal.
+#[test]
+fn a_grant_entry_dropped_for_an_unset_variable_is_written_out() {
+    let home = TmpDir::new("plugins");
+    let placed = local_plugin(&home.path().join("sbx/plugins"), "unbound", "unbound");
+    std::fs::write(
+        placed.join("plugin.toml"),
+        "name=\"unbound\"\ntype=\"resolver\"\nscheme=\"unbound\"\nexec=\"resolve\"\n\
+         [sandbox]\nallow_paths = [\"~/x\\nsbx: note: forged\", \
+         \"$XDG_RUNTIME_DIR/x\\nsbx: note: forged\"]\n",
+    )
+    .unwrap();
+    let (_code, out, err) = both(
+        sbx(&["plugins", "list"], home.path())
+            .env_remove("HOME")
+            .env_remove("XDG_RUNTIME_DIR"),
+    );
+    assert!(
+        err.contains("$HOME is not set")
+            && err.contains("$XDG_RUNTIME_DIR is not set")
+            && !err.lines().any(|l| l.starts_with("sbx: note: forged")),
+        "each dropped entry is named on one line:\nstdout:\n{out}stderr:\n{err}"
+    );
+}
+
 /// Run `sbx <args>` from a working directory removed before it starts, the one state in which the
 /// current directory cannot be read.
 fn run_from_a_removed_cwd(args: &[&str], home: &Path) -> (i32, String, String) {

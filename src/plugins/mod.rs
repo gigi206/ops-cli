@@ -659,6 +659,12 @@ impl Claimant for signer::SignerPlugin {
     }
 }
 
+/// The name of an entry of the plugins directory as a warning quotes it. A directory placed by hand
+/// may be named anything, so a line break in its name is written out.
+fn shown_name(name: &OsStr) -> String {
+    crate::diag::visible(&name.to_string_lossy())
+}
+
 /// File one plugin under `key`, or record the ambiguity if something already claims it.
 ///
 /// One rule for both indexes: the second claimant unseats the first, so an ambiguous key resolves
@@ -721,14 +727,16 @@ impl PluginRegistry {
         //
         // What cannot be read is said rather than passed over: an unreadable directory or entry
         // holds plugins this load does not see, and a silent inventory reads as none being there.
+        // The data directory's, or the tree a publish reads, which a user names: a line break in
+        // it is written out in both warnings that name it.
+        let shown_dir = crate::diag::visible_path(plugins_dir);
         let entries = match std::fs::read_dir(plugins_dir) {
             Ok(entries) => entries,
             // No plugins directory means no plugins — the common case, not an error.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
             Err(e) => {
                 warnings.push(format!(
-                    "plugins: cannot read {} ({e}) — no plugin is loaded from it",
-                    crate::diag::visible_path(plugins_dir)
+                    "plugins: cannot read {shown_dir} ({e}) — no plugin is loaded from it"
                 ));
                 return Self::default();
             }
@@ -739,8 +747,7 @@ impl PluginRegistry {
                 Ok(entry) => entry,
                 Err(e) => {
                     warnings.push(format!(
-                        "plugins: cannot read an entry of {} ({e}) — it is not loaded",
-                        plugins_dir.display()
+                        "plugins: cannot read an entry of {shown_dir} ({e}) — it is not loaded"
                     ));
                     continue;
                 }
@@ -750,7 +757,7 @@ impl PluginRegistry {
                 Err(e) => {
                     warnings.push(format!(
                         "plugins: ignoring `{}` — its type cannot be read ({e})",
-                        entry.file_name().to_string_lossy()
+                        shown_name(&entry.file_name())
                     ));
                     continue;
                 }
@@ -770,10 +777,7 @@ impl PluginRegistry {
         let mut conflicts: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut name_conflicts: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (dir, link) in dirs {
-            // A directory placed by hand may be named anything: a line break in its name is
-            // written out wherever a warning quotes it.
-            let shown =
-                crate::diag::visible(&dir.file_name().unwrap_or_default().to_string_lossy());
+            let shown = shown_name(dir.file_name().unwrap_or_default());
             if link {
                 warnings.push(format!(
                     "plugins: ignoring `{shown}` — it is a symbolic link, and a plugin is read \
@@ -1561,16 +1565,14 @@ fn expand_allow_path(field: &str, raw: &str, exp: &Expansion) -> Result<Option<P
         "~" | "$HOME" => match exp.home.clone() {
             Some(h) => h,
             None => {
-                crate::diag::warn(&format!("plugins: not binding `{raw}` — $HOME is not set"));
+                crate::diag::warn(&not_binding(raw, "$HOME"));
                 return Ok(None);
             }
         },
         "$XDG_RUNTIME_DIR" => match exp.runtime.clone() {
             Some(r) => r,
             None => {
-                crate::diag::warn(&format!(
-                    "plugins: not binding `{raw}` — $XDG_RUNTIME_DIR is not set"
-                ));
+                crate::diag::warn(&not_binding(raw, "$XDG_RUNTIME_DIR"));
                 return Ok(None);
             }
         },
@@ -1589,6 +1591,16 @@ fn expand_allow_path(field: &str, raw: &str, exp: &Expansion) -> Result<Option<P
         Some(r) => base.join(r),
         None => base,
     })
+}
+
+/// The warning for a grant entry dropped because the variable it starts with, `var`, is not set.
+/// The entry is the manifest's text, and a TOML string may carry a line break, so it is written
+/// out.
+fn not_binding(raw: &str, var: &str) -> String {
+    format!(
+        "plugins: not binding `{}` — {var} is not set",
+        crate::diag::visible(raw)
+    )
 }
 
 /// A POSIX-ish environment variable name: a non-empty run of letters, digits, and `_` not
@@ -4583,8 +4595,9 @@ mod tests {
     }
 
     /// Every name a plugin warning quotes is written out: a directory placed by hand under the
-    /// plugins directory may be named anything, and so may the tree a publish reads, and a line
-    /// break in one would start a line of its own that reads as sbx's.
+    /// plugins directory may be named anything, and so may the tree a publish reads and the grant
+    /// path a manifest spells, and a line break in one would start a line of its own that reads as
+    /// sbx's.
     #[test]
     fn every_name_a_plugin_warning_quotes_is_written_out() {
         let forged = "sbx: note: forged";
@@ -4623,6 +4636,14 @@ mod tests {
             (
                 "is claimed by more than one plugin",
                 warned("is claimed by more than one plugin"),
+            ),
+            (
+                "$HOME is not set",
+                not_binding(&format!("~/x\n{forged}"), "$HOME"),
+            ),
+            (
+                "$XDG_RUNTIME_DIR is not set",
+                not_binding(&format!("$XDG_RUNTIME_DIR/x\n{forged}"), "$XDG_RUNTIME_DIR"),
             ),
         ];
         let failed: Vec<&(&str, String)> = said
