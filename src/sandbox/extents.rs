@@ -342,13 +342,7 @@ pub(crate) fn measure(root: &Path, owners: &[Vec<PathBuf>]) -> io::Result<Extent
     let meta = root.symlink_metadata()?;
     walk.entry(root, &meta, owner);
     if walk.refused && !walk.answered {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!(
-                "the filesystem holding {} does not report file extents (FIEMAP)",
-                root.display()
-            ),
-        ));
+        return Err(no_extents(root));
     }
     let unreadable = walk.unreadable;
     let (owners, distinct_bytes) = walk.ledger.finish();
@@ -357,6 +351,20 @@ pub(crate) fn measure(root: &Path, owners: &[Vec<PathBuf>]) -> io::Result<Extent
         distinct_bytes,
         unreadable,
     })
+}
+
+/// The refusal [`measure`] returns when a file under `root` refused FIEMAP as unsupported and none
+/// answered it. Its callers measure the data directory, which the environment places, so `root` is
+/// named the way [`crate::diag::visible_path`] writes it: a line break in it cannot start a line
+/// that reads as sbx's own.
+fn no_extents(root: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "the filesystem holding {} does not report file extents (FIEMAP)",
+            crate::diag::visible_path(root)
+        ),
+    )
 }
 
 impl Walk<'_> {
@@ -597,6 +605,22 @@ mod tests {
         assert_eq!(
             report.owners[2].inodes, 2,
             "the walk's root and `apps/` belong to the rest"
+        );
+    }
+
+    /// The refusal names the walk's root, the data directory the environment places, and writes it
+    /// out. It stays `Unsupported`, the kind the real walks below take for a filesystem without
+    /// FIEMAP.
+    #[test]
+    fn the_root_a_refusal_names_is_written_out() {
+        const FORGED: &str = "sbx: note: forged";
+        let e = no_extents(Path::new(&format!("/data/o\n{FORGED}")));
+        let message = e.to_string();
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{message:?}");
+        assert!(
+            message.contains("does not report file extents (FIEMAP)")
+                && !message.lines().any(|line| line.starts_with(FORGED)),
+            "{message:?}"
         );
     }
 
