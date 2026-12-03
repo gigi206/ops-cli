@@ -304,6 +304,30 @@ fn a_verb_stopped_by_a_refused_data_directory_points_at_the_refusal() {
     );
 }
 
+/// The data directory `sbx store` cannot list is named written out. The environment places it, so a
+/// line break in its name would start a line that reads as sbx's own.
+#[test]
+fn the_data_directory_a_store_report_cannot_list_is_written_out() {
+    let forged = "sbx: note: forged";
+    let data = TmpDir::new("dr");
+    // A file where the data directory goes: its listing fails without a mode to defeat. Named by
+    // `$SBX_DATA_DIR`, which a volume pointer does not redirect, so no pointer is read in it first.
+    let dir = data.path().join(format!("o\n{forged}"));
+    std::fs::write(&dir, "").unwrap();
+    let out = sbx()
+        .arg("store")
+        .env("SBX_DATA_DIR", &dir)
+        .output()
+        .expect("spawn sbx store");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr was:\n{stderr}");
+    assert!(
+        stderr.contains("so what it holds cannot be measured")
+            && !stderr.lines().any(|l| l.starts_with(forged)),
+        "stderr was:\n{stderr}"
+    );
+}
+
 /// Whether an unprivileged process gets a capability-bearing user namespace here, asked the way
 /// `doctor`'s own stand-in asks before it classifies a failed launch: a forked child creates a user
 /// namespace, then a mount namespace inside it, which needs `CAP_SYS_ADMIN` there.

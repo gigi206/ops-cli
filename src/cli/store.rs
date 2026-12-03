@@ -162,9 +162,10 @@ pub(crate) fn store_cmd(args: &[OsString]) -> ExitCode {
     let mut view = match build(layout.data_dir(), &layout.store_dir(), !shared) {
         Ok(v) => v,
         Err(e) => {
+            // The environment places the data directory, so its name is written out.
             diag::error(&format!(
                 "sbx: store: cannot read {} ({e}), so what it holds cannot be measured.",
-                layout.data_dir().display()
+                diag::visible_path(layout.data_dir())
             ));
             return ExitCode::FAILURE;
         }
