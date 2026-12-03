@@ -929,9 +929,12 @@ fn place_plugin(
 
     let catalogue = cached_catalogue(layout, store_name)?;
     let entry = catalogue.plugins.get(plugin_name).ok_or_else(|| {
+        // The name an install was asked for, as the user typed it: nothing before this lookup holds
+        // it to a charset, so a line break in it is written out.
         format!(
-            "store `{store_name}` lists no plugin named `{plugin_name}` \
-             (see `sbx plugins store info {store_name}`)"
+            "store `{store_name}` lists no plugin named `{}` \
+             (see `sbx plugins store info {store_name}`)",
+            crate::diag::visible(plugin_name)
         )
     })?;
 
@@ -2387,9 +2390,10 @@ mod tests {
         );
     }
 
-    /// What a store refusal names is written out: the key file a user named, the data directory
-    /// sbx keeps its stores under and the repository a publish was pointed at are each someone
-    /// else's to spell, and a line break in one would start a line of its own that reads as sbx's.
+    /// What a store refusal names is written out: the key file a user named, the plugin name typed
+    /// at an install, the data directory sbx keeps its stores under and the repository a publish
+    /// was pointed at are each someone else's to spell, and a line break in one would start a line
+    /// of its own that reads as sbx's.
     #[test]
     fn what_a_store_refusal_names_is_written_out() {
         // The refusal a call answered with; a call that succeeded fails the test by name.
@@ -2418,6 +2422,9 @@ mod tests {
             format!("url = \"\"\npubkey = \"{}\"\n", "ab".repeat(32)),
         )
         .unwrap();
+        // An empty catalogue in its cache, so a plugin it does not list is refused by name.
+        std::fs::create_dir_all(store.join(CHECKOUT)).unwrap();
+        std::fs::write(store.join(CHECKOUT).join(CATALOGUE), "rev = 1\n").unwrap();
         let file = odd.join("file");
         std::fs::write(&file, b"").unwrap();
         // A plugin tree under the odd directory for each refusal past the first checks, and a key
@@ -2479,6 +2486,13 @@ mod tests {
             (
                 "is refused",
                 refusal(read_configured(&layout, "demo"), "an empty url"),
+            ),
+            (
+                "lists no plugin named",
+                refusal(
+                    install_plugin(&layout, "demo", &format!("x\n{forged}")),
+                    "a plugin the store does not list",
+                ),
             ),
             (
                 "is not a valid Ed25519 PKCS#8 key",
