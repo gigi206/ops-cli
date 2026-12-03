@@ -661,7 +661,7 @@ impl Claimant for signer::SignerPlugin {
 
 /// The name of an entry of the plugins directory as a warning quotes it. A directory placed by hand
 /// may be named anything, so a line break in its name is written out.
-fn shown_name(name: &OsStr) -> String {
+pub(crate) fn shown_name(name: &OsStr) -> String {
     crate::diag::visible(&name.to_string_lossy())
 }
 

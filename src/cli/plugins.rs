@@ -266,14 +266,16 @@ impl InstalledIndex {
         let mut strays = std::collections::BTreeMap::new();
         // What cannot be read is said rather than passed over: every answer built on this index —
         // what a listing offers, what `upgrade` and `verify` go through — would otherwise leave an
-        // unreadable plugin out without a word, and `verify` would report on the rest alone.
+        // unreadable plugin out without a word, and `verify` would report on the rest alone. The
+        // directory is the data directory's, whose path its variable chose, so a line break in it is
+        // written out in both warnings that name it.
+        let shown_dir = diag::visible_path(&plugins_dir);
         let entries = match std::fs::read_dir(&plugins_dir) {
             Ok(entries) => Some(entries),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
                 diag::warn(&format!(
-                    "plugins: cannot read {} ({e}) — what is installed cannot be told",
-                    plugins_dir.display()
+                    "plugins: cannot read {shown_dir} ({e}) — what is installed cannot be told"
                 ));
                 None
             }
@@ -284,8 +286,7 @@ impl InstalledIndex {
                     Ok(e) => e,
                     Err(why) => {
                         diag::warn(&format!(
-                            "plugins: cannot read an entry of {} ({why}) — it is left out",
-                            plugins_dir.display()
+                            "plugins: cannot read an entry of {shown_dir} ({why}) — it is left out"
                         ));
                         continue;
                     }
@@ -295,7 +296,7 @@ impl InstalledIndex {
                     Err(why) => {
                         diag::warn(&format!(
                             "plugins: `{}` is left out — its type cannot be read ({why})",
-                            e.file_name().to_string_lossy()
+                            plugins::shown_name(&e.file_name())
                         ));
                         continue;
                     }
@@ -2025,11 +2026,13 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
         let mut stores_out: Vec<serde_json::Value> = Vec::new();
         for name in &names {
             // Said as the human listing says it: a configured store that leaves the document
-            // without a word reads as one that is not configured.
+            // without a word reads as one that is not configured. The name is a directory of
+            // `<data>/stores` as `stores::list` found it, which is what was just refused, so it is
+            // written out.
             let cfg = match stores::read_configured(layout, name) {
                 Ok(cfg) => cfg,
                 Err(why) => {
-                    diag::warn(&format!("store '{name}': {why}"));
+                    diag::warn(&format!("store '{}': {why}", diag::visible(name)));
                     continue;
                 }
             };
@@ -2071,10 +2074,12 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
     }
     outln!("{h}configured plugin stores{r} (update with: sbx plugins store update <name>):");
     for name in &names {
+        // A name refused here is a directory of `<data>/stores` held to nothing yet: written out,
+        // as the JSON listing writes it.
         let cfg = match stores::read_configured(layout, name) {
             Ok(cfg) => cfg,
             Err(why) => {
-                diag::warn(&format!("store '{name}': {why}"));
+                diag::warn(&format!("store '{}': {why}", diag::visible(name)));
                 continue;
             }
         };
@@ -2181,12 +2186,13 @@ fn plugins_remove(args: &[OsString]) -> ExitCode {
                 // What could not be deleted is named. The plugin is gone from the registry either
                 // way (its tree was renamed aside first), but a leftover state directory holds
                 // what a `state = true` plugin persisted, which for a resolver is a live
-                // credential: a verb that reported the removal has to report that too.
+                // credential: a verb that reported the removal has to report that too. It lies under
+                // the data directory, whose path its variable chose: written out.
                 for path in left {
                     diag::warn(&format!(
                         "`{name}` is removed, but `{}` could not be deleted and still holds what \
                          the plugin kept — remove it by hand",
-                        path.display()
+                        diag::visible_path(&path)
                     ));
                 }
             }

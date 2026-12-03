@@ -1317,6 +1317,62 @@ fn the_source_an_install_refuses_is_written_out() {
     );
 }
 
+/// What a plugin verb quotes from the data directory is written out: the directory's own path, which
+/// its variable chose, and the name of a directory under `<data>/stores`, which nothing holds to a
+/// charset until the store is read. A line break in either would end the warning partway and start
+/// a line that reads as sbx's. One row per site, each with a phrase only that site prints, and every
+/// row run before any is judged.
+#[test]
+fn what_a_plugin_verb_quotes_from_the_data_directory_is_written_out() {
+    let forged = "sbx: note: forged";
+    // Short tags: the data directory is held to the length a socket path leaves it, and the line
+    // break below is part of it.
+    let unread = TmpDir::new("pl");
+    let unread_home = unread.path().join(format!("o\n{forged}"));
+    std::fs::create_dir_all(unread_home.join("sbx")).unwrap();
+    // A file where the plugins directory goes: its listing fails without a mode to defeat.
+    std::fs::write(unread_home.join("sbx/plugins"), "").unwrap();
+
+    let stores = TmpDir::new("pl");
+    std::fs::create_dir_all(stores.path().join(format!("sbx/stores/x\n{forged}"))).unwrap();
+
+    let left = TmpDir::new("pl");
+    let left_home = left.path().join(format!("o\n{forged}"));
+    local_plugin(&left_home.join("sbx/plugins"), "kp", "kp");
+    // A file where the plugin's state directory goes: it is moved aside, and the recursive delete
+    // that follows refuses it as no directory, so the removal names it as left behind.
+    std::fs::create_dir_all(left_home.join("sbx/plugin-state")).unwrap();
+    std::fs::write(left_home.join("sbx/plugin-state/kp"), "").unwrap();
+
+    let rows: [(&str, &[&str], &Path); 4] = [
+        (
+            "what is installed cannot be told",
+            &["plugins", "verify"],
+            &unread_home,
+        ),
+        ("store 'x", &["plugins", "store", "list"], stores.path()),
+        (
+            "store 'x",
+            &["plugins", "store", "list", "--json"],
+            stores.path(),
+        ),
+        (
+            "could not be deleted and still holds",
+            &["plugins", "rm", "kp"],
+            &left_home,
+        ),
+    ];
+    let failed: Vec<String> = rows
+        .iter()
+        .filter_map(|(phrase, args, home)| {
+            let (code, _out, err) = run_both(args, home);
+            (!err.contains(phrase) || err.lines().any(|l| l.starts_with(forged)))
+                .then(|| format!("{}: {phrase}: exit {code}\n{err}", args.join(" ")))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// A configured store whose configuration cannot be read is said by the JSON listing as by the
 /// human one, rather than left out of the document without a word.
 #[test]
