@@ -103,9 +103,15 @@ pub(crate) fn pins(layout: &Layout, project_id: &str) -> io::Result<BTreeMap<Str
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => {
+            // The lock lies under sbx's data directory, which the environment places, so the
+            // refusal names it the way `diag::visible_path` writes it: a line break there would
+            // start a line of its own.
             return Err(io::Error::new(
                 e.kind(),
-                format!("cannot read the flake lock {}: {e}", path.display()),
+                format!(
+                    "cannot read the flake lock {}: {e}",
+                    crate::diag::visible_path(&path)
+                ),
             ));
         }
     };
@@ -1106,6 +1112,28 @@ mod tests {
         assert!(
             err.as_deref().is_some_and(|e| e.contains("flake lock")),
             "{err:?}"
+        );
+    }
+
+    /// The flake lock a failed read names is written out. It lies under sbx's data directory,
+    /// which the environment places, so a line break in that directory's name would start a line
+    /// that reads as sbx's own.
+    #[test]
+    fn the_flake_lock_a_failed_read_names_is_written_out() {
+        const FORGED: &str = "sbx: note: forged";
+        let tmp = TmpDir::new();
+        let layout = Layout::under(&tmp.join(&format!("o\n{FORGED}")));
+        // A directory where the lock belongs: there, so not `NotFound`, and unreadable as a file
+        // whatever this process's rights.
+        std::fs::create_dir_all(lock_path(&layout, PROJ).unwrap())
+            .expect("the obstruction is placed");
+        let message = pins(&layout, PROJ)
+            .expect_err("a directory is not a lock")
+            .to_string();
+        let forged = message.lines().any(|line| line.starts_with(FORGED));
+        assert!(
+            !forged && message.contains("cannot read the flake lock"),
+            "{message:?}"
         );
     }
 
