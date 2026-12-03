@@ -510,11 +510,7 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
     // them. The pointer file is not data, so a previously-adopted volume can be re-migrated.
     let occupied = occupied_subtrees(&mount_point);
     if !occupied.is_empty() && !opts.force {
-        return fail(format!(
-            "{} already holds {} — refusing to migrate into it (--force overrides)",
-            mount_point.display(),
-            occupied.join(", ")
-        ));
+        return fail(volume_already_holds(&mount_point, &occupied));
     }
 
     // The pointer stays behind in the source directory; it is what is written at the end.
@@ -654,6 +650,16 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
     // After the set-aside, which takes everything but the pointer with it, the record included.
     decided_by_hand(&dir);
     ExitCode::SUCCESS
+}
+
+/// What `migrate` says when the volume it mounted already holds a data directory. The mount point
+/// is named after the label whoever made the image chose, so it is written out.
+fn volume_already_holds(mount_point: &Path, occupied: &[&str]) -> String {
+    format!(
+        "{} already holds {} — refusing to migrate into it (--force overrides)",
+        shown_path(mount_point),
+        occupied.join(", ")
+    )
 }
 
 /// Whether the volume holds nothing but sbx's own pointer file — the question the failure sweep in
@@ -1299,6 +1305,13 @@ pub(crate) fn maybe_settle_on_launch(name: &str, rest: &[OsString]) {
     settle_first_launch(&default_dir, &pre);
 }
 
+/// What the first launch says once a volume is adopted. The image at the default path may be one
+/// `sbx storage init --label` formatted, and the mount point is named after its label, so it is
+/// written out.
+fn now_using_the_volume(mount_point: &Path) -> String {
+    format!("sbx: now using the volume at {}", shown_path(mount_point))
+}
+
 /// Empty data directory → adopt a volume, without a question, and keep the plain directory when it
 /// cannot be set up. A data directory that already holds data → a single line pointing at
 /// `sbx storage migrate`, since copying it is slow and can fail on its own checks, and hijacking
@@ -1332,10 +1345,7 @@ fn settle_first_launch(default_dir: &Path, pre: &storage::Preflight) {
     ));
     match adopt_empty(default_dir) {
         Ok(mount_point) => {
-            diag::error_in(
-                diag::Hue::Ok,
-                &format!("sbx: now using the volume at {}", mount_point.display()),
-            );
+            diag::error_in(diag::Hue::Ok, &now_using_the_volume(&mount_point));
             diag::hint(
                 "     after a reboot, open your desktop session before the first sbx command: \
                  udisks mounts the volume without a password while it is open.",
@@ -1488,9 +1498,10 @@ mod tests {
         );
     }
 
-    /// Every path a storage refusal names is written out. The data directory is
-    /// `$XDG_DATA_HOME`'s or `$SBX_DATA_DIR`'s to spell, `--image` is typed, and a session registry
-    /// is read under either: a line break in one would start a line of its own that reads as sbx's.
+    /// Every path a storage message names is written out. The data directory is `$XDG_DATA_HOME`'s
+    /// or `$SBX_DATA_DIR`'s to spell, `--image` is typed, a session registry is read under either,
+    /// and a mount point is named after the label whoever made the image chose: a line break in one
+    /// would start a line of its own that reads as sbx's.
     #[test]
     fn every_path_a_storage_refusal_names_is_written_out() {
         use crate::session::{Kind, Registry, Session, SessionRuntime};
@@ -1550,6 +1561,11 @@ mod tests {
                 "from the volume at",
                 migrate_refusal(&held, &volume).expect("a session runs from the volume"),
             ),
+            (
+                "refusing to migrate into it",
+                volume_already_holds(&volume, &["store"]),
+            ),
+            ("now using the volume at", now_using_the_volume(&volume)),
         ];
         let failed: Vec<&(&str, String)> = said
             .iter()
