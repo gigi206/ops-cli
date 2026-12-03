@@ -137,6 +137,8 @@ pub(crate) fn check_kind_grant_paths<'a>(
         return Ok(());
     }
     for (field, path) in paths {
+        // The manifest's or the environment's to spell: a line break in it is written out.
+        let shown = crate::diag::visible_path(path);
         // Follows, deliberately: bwrap binds what the path resolves to, so a symlink to a socket
         // has to read as the socket it reaches.
         let meta = match std::fs::metadata(path) {
@@ -144,20 +146,18 @@ pub(crate) fn check_kind_grant_paths<'a>(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
                 return Err(format!(
-                    "a {} plugin's `{field}` entry `{}` cannot be examined: {e} — what it is has \
-                     to be known before it is bound",
+                    "a {} plugin's `{field}` entry `{shown}` cannot be examined: {e} — what it is \
+                     has to be known before it is bound",
                     kind.token(),
-                    path.display()
                 ));
             }
         };
         if !meta.is_file() {
             return Err(format!(
-                "a {} plugin's `{field}` entry `{}` is {}, and only a regular file may be bound \
-                 into this cage — a socket carries in both directions whatever the mount is \
+                "a {} plugin's `{field}` entry `{shown}` is {}, and only a regular file may be \
+                 bound into this cage — a socket carries in both directions whatever the mount is \
                  read-only, and a directory grants every socket inside it",
                 kind.token(),
-                path.display(),
                 describe_file_type(&meta.file_type())
             ));
         }
@@ -221,23 +221,24 @@ pub(crate) fn check_grant_control_plane_for<'a>(
     roots: &[PathBuf],
 ) -> Result<(), String> {
     for (field, path) in paths {
+        // A grant path is the manifest's or the environment's to spell, and a root is a directory
+        // the environment names: a line break in either is written out.
+        let shown = crate::diag::visible_path(path);
         // Before anything is resolved: a `..` is what can leave the resolution short of the root
         // the kernel reaches, so a path that has one is not judged at all (see [`climbs`]).
         if climbs(path) {
             return Err(format!(
-                "an `{field}` entry names `{}`, which climbs with `..` — a grant path names its \
-                 target directly, so what it reaches is known before it is mounted",
-                path.display()
+                "an `{field}` entry names `{shown}`, which climbs with `..` — a grant path names \
+                 its target directly, so what it reaches is known before it is mounted"
             ));
         }
         let canon = crate::trust::canonicalize_existing_prefix(path);
         if let Some(root) = roots.iter().find(|r| canon.starts_with(r)) {
             return Err(format!(
-                "an `{field}` entry names `{}`, which is inside sbx's own control plane `{}` — \
-                 a plugin's grant does not reach the directory holding the other plugins' \
+                "an `{field}` entry names `{shown}`, which is inside sbx's own control plane \
+                 `{}` — a plugin's grant does not reach the directory holding the other plugins' \
                  credentials, the store caches, or the trust markers",
-                path.display(),
-                root.display()
+                crate::diag::visible_path(root)
             ));
         }
         // The other direction of the same overlap. A grant that *contains* a root reaches it just
@@ -249,12 +250,11 @@ pub(crate) fn check_grant_control_plane_for<'a>(
             .find(|r| r.starts_with(&canon) && r.as_path() != canon)
         {
             return Err(format!(
-                "an `{field}` entry names `{}`, which contains sbx's own control plane `{}` — \
-                 a plugin's grant does not reach the directory holding the other plugins' \
+                "an `{field}` entry names `{shown}`, which contains sbx's own control plane \
+                 `{}` — a plugin's grant does not reach the directory holding the other plugins' \
                  credentials, the store caches, or the trust markers, whether it names it or a \
                  parent of it",
-                path.display(),
-                root.display()
+                crate::diag::visible_path(root)
             ));
         }
         // The cage's own filesystems. A grant is mounted after them, and bwrap resolves a bind's
@@ -270,10 +270,10 @@ pub(crate) fn check_grant_control_plane_for<'a>(
             });
         if let Some(mount) = structural {
             return Err(format!(
-                "an `{field}` entry names `{}`, which reaches `{}` — the plugin cage mounts that \
-                 for itself, and a grant is layered over it, so the bind would give the plugin the \
-                 host's copy and every same-uid process's environment and open files with it",
-                path.display(),
+                "an `{field}` entry names `{shown}`, which reaches `{}` — the plugin cage mounts \
+                 that for itself, and a grant is layered over it, so the bind would give the \
+                 plugin the host's copy and every same-uid process's environment and open files \
+                 with it",
                 mount.display()
             ));
         }
@@ -1889,12 +1889,15 @@ fn install_inner(
         if let Some(other) = installed.resolver(scheme)
             && other.dir != dest
         {
+            // A tree placed by hand is named by whoever placed it: a line break in it is written
+            // out.
             let holder = other.dir_name();
             return Err(format!(
                 "scheme `{scheme}://` is already claimed by the installed plugin `{}` (from \
-                 {}) — remove it first with `sbx plugins rm {holder}`",
+                 {}) — remove it first with `sbx plugins rm {}`",
                 other.name,
-                origin::read(layout, holder).short()
+                origin::read(layout, holder).short(),
+                crate::diag::visible(holder)
             ));
         }
     }
@@ -1928,8 +1931,9 @@ fn install_inner(
     {
         return Err(format!(
             "the plugin name `{name}` is already taken by the installed plugin from {} — \
-             remove it first with `sbx plugins rm {holder}`",
-            origin::read(layout, holder).short()
+             remove it first with `sbx plugins rm {}`",
+            origin::read(layout, holder).short(),
+            crate::diag::visible(holder)
         ));
     }
 
@@ -2030,8 +2034,8 @@ fn install_inner(
                     ),
                     Err(why) => format!(
                         "plugin `{name}` changed since it was compared with its store, and it \
-                         could not be put back ({why}) — it is at {}",
-                        aside.display()
+                         could not be put back ({why}) — {}",
+                        left_aside(&aside)
                     ),
                 });
             }
@@ -2079,8 +2083,8 @@ fn install_inner(
                 if let Err(why) = std::fs::rename(aside, &dest) {
                     return Err(format!(
                         "could not place the new plugin ({e}), and the installed one could not be \
-                         restored ({why}) — it is at {}",
-                        aside.display()
+                         restored ({why}) — {}",
+                        left_aside(aside)
                     ));
                 }
                 return Err(format!(
@@ -2099,6 +2103,12 @@ fn install_inner(
             }
         }
     }
+}
+
+/// Where an upgrade says the plugin it moved aside is, when it could not put it back. The path is
+/// under the data directory, which the environment spells, so a line break in it is written out.
+fn left_aside(aside: &Path) -> String {
+    format!("it is at {}", crate::diag::visible_path(aside))
 }
 
 /// Whether an installed plugin's tree still hashes to what was recorded when it was placed.
@@ -2310,12 +2320,19 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
     copy_into(src, dst)
 }
 
+/// What a step of placing a plugin tree says when it fails: what it could not do, to the path it
+/// names. The path is under the source a user named or under the data directory, and either may
+/// hold a line break, so it is written out.
+fn failed_to(what: &str, path: &Path, e: &std::io::Error) -> String {
+    format!("cannot {what} {}: {e}", crate::diag::visible_path(path))
+}
+
 /// Create `dir` owner-only, and only if nothing is there. A recursive create accepts a name that
 /// already resolves to a directory, a link to one included, so a link planted where a staging tree
 /// is about to be made would carry the copy into its target; `mkdir` refuses any existing entry,
 /// a link among them, without following it.
 fn create_fresh_dir(dir: &Path) -> Result<(), String> {
-    make_fresh_dir(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))
+    make_fresh_dir(dir).map_err(|e| failed_to("create", dir, &e))
 }
 
 /// The `mkdir` behind [`create_fresh_dir`], with the error kept whole for a caller that tells a
@@ -2334,7 +2351,7 @@ fn discard(tree: &Path) -> Result<(), String> {
     crate::sandbox::gc::force_remove_dir_all(tree).map_err(|why| {
         format!(
             "plugins: could not remove {} ({why}) — it is left in place; remove it by hand",
-            tree.display()
+            crate::diag::visible_path(tree)
         )
     })
 }
@@ -2354,12 +2371,12 @@ fn create_fresh_sibling(
         match make_fresh_dir(&dir) {
             Ok(()) => return Ok(dir),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
+            Err(e) => return Err(failed_to("create", &dir, &e)),
         }
     }
     Err(format!(
         "cannot create a staging directory under {}: the {TRIES} names tried are all taken",
-        parent.display()
+        crate::diag::visible_path(parent)
     ))
 }
 
@@ -2386,7 +2403,7 @@ fn copy_into(src: &Path, dst: &Path) -> Result<(), String> {
                 crate::diag::visible_path(src)
             )
         } else {
-            format!("cannot open {}: {e}", src.display())
+            failed_to("open", src, &e)
         }
     })?;
     copy_from(root, src, dst)
@@ -2422,7 +2439,7 @@ fn copy_from(root: std::os::fd::OwnedFd, shown: &Path, dst: &Path) -> Result<(),
                     .map(|entry| entry.and_then(|e| Ok((e.file_name(), e.file_type()?))))
                     .collect::<std::io::Result<Vec<_>>>()
             })
-            .map_err(|e| format!("cannot read {}: {e}", shown.display()))?;
+            .map_err(|e| failed_to("read", &shown, &e))?;
         Ok::<_, String>(Level {
             handle,
             pending,
@@ -2456,13 +2473,11 @@ fn copy_from(root: std::os::fd::OwnedFd, shown: &Path, dst: &Path) -> Result<(),
             crate::sandbox::gc::open_entry_nofollow(&level.handle, &c).map_err(|e| {
                 match e.raw_os_error() {
                     Some(libc::ELOOP) | Some(libc::ENXIO) => refused(&from),
-                    _ => format!("cannot open {}: {e}", crate::diag::visible_path(&from)),
+                    _ => failed_to("open", &from, &e),
                 }
             })?;
         let file = std::fs::File::from(entry);
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("cannot stat {}: {e}", from.display()))?;
+        let meta = file.metadata().map_err(|e| failed_to("stat", &from, &e))?;
         if meta.is_dir() {
             create_fresh_dir(&to)?;
             let below = read(file.into(), from, to)?;
@@ -2500,16 +2515,15 @@ fn copy_file(
         .create_new(true)
         .mode(0o600)
         .open(to)
-        .map_err(|e| format!("cannot create {}: {e}", to.display()))?;
-    std::io::copy(&mut file, &mut out)
-        .map_err(|e| format!("cannot copy {}: {e}", from.display()))?;
+        .map_err(|e| failed_to("create", to, &e))?;
+    std::io::copy(&mut file, &mut out).map_err(|e| failed_to("copy", from, &e))?;
     let canonical = if meta.permissions().mode() & 0o111 != 0 {
         0o755
     } else {
         0o644
     };
     out.set_permissions(std::fs::Permissions::from_mode(canonical))
-        .map_err(|e| format!("cannot set the mode of {}: {e}", to.display()))
+        .map_err(|e| failed_to("set the mode of", to, &e))
 }
 
 /// Create `dir` (and any missing parents) owner-only, tightening it if it already existed with
@@ -4304,9 +4318,10 @@ mod tests {
     }
 
     /// What a plugin refusal names is written out: a name that failed the charset, the source a
-    /// user named with the paths and the links under it, the data directory sbx installs under and
-    /// a key of the manifest the parser does not know are each someone else's to spell, and a line
-    /// break in one would start a line of its own that reads as sbx's.
+    /// user named with the paths and the links under it, the data directory sbx installs under, a
+    /// key of the manifest the parser does not know, a tree placed by hand under the plugins
+    /// directory, and a grant path with the control plane it reaches are each someone else's to
+    /// spell, and a line break in one would start a line of its own that reads as sbx's.
     #[test]
     fn what_a_plugin_refusal_names_is_written_out() {
         // The refusal a call answered with; a call that succeeded fails the test by name.
@@ -4368,6 +4383,33 @@ mod tests {
             &format!("\"a\\n{forged}\" = 1\n"),
             0o755,
         );
+        // A tree placed by hand under the plugins directory is named by whoever placed it, and an
+        // install that collides with it names it as the plugin to remove: by the scheme it claims,
+        // then by its manifest name.
+        let held_scheme = crate::store::Layout::under(&data.path().join("held-scheme"));
+        source_plugin(
+            &held_scheme.plugins_dir(),
+            &format!("taken\n{forged}"),
+            "name=\"other\"\ntype=\"resolver\"\nscheme=\"pass\"\nexec=\"resolve\"\n",
+            0o755,
+        );
+        let held_name = crate::store::Layout::under(&data.path().join("held-name"));
+        source_plugin(
+            &held_name.plugins_dir(),
+            &format!("named\n{forged}"),
+            "name=\"pass\"\ntype=\"resolver\"\nscheme=\"other\"\nexec=\"resolve\"\n",
+            0o755,
+        );
+        // The control plane a grant is held off is the data and config directories, which the
+        // environment spells; the directory stands for both a root and a grant path.
+        let plane = data.path().join(format!("plane\n{forged}"));
+        fs::create_dir_all(plane.join("inner")).unwrap();
+        let plane = plane.canonicalize().unwrap();
+        // A directory every name tried under is already taken, and a fresh file to copy into.
+        let full = data.path().join(format!("full\n{forged}"));
+        fs::create_dir_all(full.join("taken")).unwrap();
+        let copied = data.path().join("copied");
+        let opened = |path: &Path| fs::File::open(path).unwrap();
         let said = [
             (
                 "must not start with a dot",
@@ -4429,6 +4471,106 @@ mod tests {
             (
                 "may not ship symlinks or special files",
                 refusal(install(&clean, &holds_link), "a source holding a link"),
+            ),
+            (
+                "is already claimed by the installed plugin",
+                refusal(
+                    install(&held_scheme, &source),
+                    "a scheme a tree placed by hand claims",
+                ),
+            ),
+            (
+                "is already taken by the installed plugin",
+                refusal(
+                    install(&held_name, &source),
+                    "a name a tree placed by hand claims",
+                ),
+            ),
+            (
+                "cannot be examined",
+                check_kind_grant_paths(PluginKind::Broker, [("allow_paths", &*file.join("x"))])
+                    .unwrap_err(),
+            ),
+            (
+                "only a regular file may be bound",
+                check_kind_grant_paths(PluginKind::Broker, [("allow_paths", &*plane)]).unwrap_err(),
+            ),
+            (
+                "which climbs with",
+                check_grant_control_plane_for(
+                    [("allow_paths", Path::new(&format!("/x\n{forged}/../y")))],
+                    &[],
+                )
+                .unwrap_err(),
+            ),
+            (
+                "is inside sbx's own control plane",
+                check_grant_control_plane_for(
+                    [("allow_paths", &*plane.join("inner"))],
+                    std::slice::from_ref(&plane),
+                )
+                .unwrap_err(),
+            ),
+            (
+                "contains sbx's own control plane",
+                check_grant_control_plane_for([("allow_paths", &*plane)], &[plane.join("inner")])
+                    .unwrap_err(),
+            ),
+            (
+                "the plugin cage mounts that for itself",
+                check_grant_control_plane_for(
+                    [("allow_paths", Path::new(&format!("/proc/x\n{forged}")))],
+                    &[],
+                )
+                .unwrap_err(),
+            ),
+            (
+                "a-fresh-dir",
+                create_fresh_dir(&file.join("a-fresh-dir")).unwrap_err(),
+            ),
+            (
+                "a-staging-name",
+                create_fresh_sibling(&file, || "a-staging-name".to_string()).unwrap_err(),
+            ),
+            (
+                "names tried are all taken",
+                create_fresh_sibling(&full, || "taken".to_string()).unwrap_err(),
+            ),
+            (
+                "cannot open",
+                copy_into(&file.join("x"), &copied).unwrap_err(),
+            ),
+            (
+                "cannot read",
+                copy_from(opened(&file).into(), &file, &copied).unwrap_err(),
+            ),
+            (
+                "a-copy-target",
+                copy_file(
+                    opened(&plane),
+                    &fs::metadata(&plane).unwrap(),
+                    &plane,
+                    &file.join("a-copy-target"),
+                )
+                .unwrap_err(),
+            ),
+            (
+                "cannot copy",
+                copy_file(
+                    opened(&plane),
+                    &fs::metadata(&plane).unwrap(),
+                    &plane,
+                    &copied,
+                )
+                .unwrap_err(),
+            ),
+            (
+                "could not remove",
+                discard(&data.path().join(format!("gone\n{forged}"))).unwrap_err(),
+            ),
+            (
+                "it is at",
+                left_aside(&data.path().join(format!("aside\n{forged}"))),
             ),
         ];
         let failed: Vec<&(&str, String)> = said
