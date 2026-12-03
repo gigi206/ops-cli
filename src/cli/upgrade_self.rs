@@ -197,12 +197,18 @@ fn running_sessions_note(data_dir: &Path) -> Result<Option<String>, String> {
 fn replaceable_target() -> Result<PathBuf, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("cannot locate the running sbx binary: {e}"))?;
+    replaceable(exe)
+}
+
+/// `exe`, the file this process was started from, when its user can replace it. A refusal writes
+/// out the paths it names: the binary sits where its user installed it, under names they chose.
+fn replaceable(exe: PathBuf) -> Result<PathBuf, String> {
     // The kernel names a file replaced or removed since the process started with this suffix.
     if exe.as_os_str().to_string_lossy().ends_with(" (deleted)") {
         return Err(format!(
             "the file this sbx was started from has been replaced or removed since ({}); run the \
              sbx installed now",
-            exe.display()
+            diag::visible_path(&exe)
         ));
     }
     let dir = exe.parent().unwrap_or_else(|| Path::new("/"));
@@ -216,8 +222,8 @@ fn replaceable_target() -> Result<PathBuf, String> {
         };
         return Err(format!(
             "{} is in a directory you cannot write ({}); {remedy}",
-            exe.display(),
-            dir.display()
+            diag::visible_path(&exe),
+            diag::visible_path(dir)
         ));
     }
     Ok(exe)
@@ -298,7 +304,7 @@ fn upgrade(run: &Upgrade) -> Result<Outcome, String> {
         let installed = std::fs::metadata(run.target).map_err(|e| {
             format!(
                 "cannot read {}, the binary to replace: {e}; nothing was written in its place",
-                run.target.display()
+                diag::visible_path(run.target)
             )
         })?;
         installed.permissions().mode() & 0o777 | 0o100
@@ -317,7 +323,7 @@ fn upgrade(run: &Upgrade) -> Result<Outcome, String> {
         to = line;
         Ok(())
     })
-    .map_err(|e| format!("{} was left as it was: {e}", run.target.display()))?;
+    .map_err(|e| format!("{} was left as it was: {e}", diag::visible_path(run.target)))?;
     Ok(Outcome::Replaced { to })
 }
 
@@ -752,6 +758,70 @@ mod tests {
                 failures.push(format!("{shape}: {outcome:?}, the target holds {kept:?}"));
             }
         }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// A refusal names the binary it would replace and the directory it sits in, both of which its
+    /// user chose, so a line break in either is written out rather than starting a line that reads
+    /// as sbx's. Every refusal is checked before the verdict.
+    #[test]
+    fn the_paths_an_upgrade_refusal_names_are_written_out() {
+        const FORGED: &str = "sbx: note: forged";
+        let tmp = TmpDir::new();
+        // Never created, so a binary named below it is in a directory that cannot be written.
+        let forged = tmp.join(&format!("o\n{FORGED}"));
+        let served = binary("Exec format error", 126);
+        let sums = format!("{}  {}\n", sha256(&served), asset());
+        // A binary removed before the write, below a directory named with a line break.
+        let mut removed = Bench::new(&served, &sums, "{}");
+        removed.target = removed.dir.join(&format!("o\n{FORGED}/sbx"));
+        // A binary below such a directory, which a download that does not run leaves in place.
+        let mut kept = Bench::new(&served, &sums, "{}");
+        kept.target = kept.dir.join(&format!("o\n{FORGED}/sbx"));
+        std::fs::create_dir_all(kept.target.parent().unwrap()).unwrap();
+        std::fs::write(&kept.target, "the old binary").unwrap();
+        std::fs::set_permissions(&kept.target, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rows: [(&str, Result<(), String>, &str); 5] = [
+            (
+                "a binary replaced since it was started",
+                replaceable(forged.join("sbx (deleted)")).map(drop),
+                "the file this sbx was started from",
+            ),
+            (
+                "a binary named with a line break",
+                replaceable(tmp.join(&format!("absent/sbx\n{FORGED}"))).map(drop),
+                "is in a directory you cannot write",
+            ),
+            (
+                "a directory named with a line break",
+                replaceable(forged.join("sbx")).map(drop),
+                "is in a directory you cannot write",
+            ),
+            (
+                "a binary removed before the write",
+                removed.run("latest").map(drop),
+                "the binary to replace",
+            ),
+            (
+                "a binary a download that does not run leaves in place",
+                kept.run("latest").map(drop),
+                "was left as it was",
+            ),
+        ];
+        let failures: Vec<String> = rows
+            .into_iter()
+            .filter_map(|(what, result, phrase)| match result {
+                Ok(()) => Some(format!("{what}: no refusal")),
+                Err(message)
+                    if message.contains(phrase)
+                        && !message.lines().any(|line| line.starts_with(FORGED)) =>
+                {
+                    None
+                }
+                Err(message) => Some(format!("{what}: {message:?}")),
+            })
+            .collect();
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
