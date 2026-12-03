@@ -209,8 +209,7 @@ pub(crate) fn dir_digest(root: &Path) -> Result<[u8; 32], String> {
     // A symlinked root would otherwise be followed by `read_dir`, letting a fetched store redirect
     // a plugin's whole directory outside the verified checkout; refuse it fail-closed at the source,
     // so `verify_entry` and every other caller inherit the guarantee.
-    let root_meta =
-        std::fs::symlink_metadata(root).map_err(|e| format!("stat {}: {e}", visible_path(root)))?;
+    let root_meta = std::fs::symlink_metadata(root).map_err(|e| failed_at("stat", root, &e))?;
     if root_meta.file_type().is_symlink() {
         return Err(format!("plugin root is a symlink: {}", visible_path(root)));
     }
@@ -269,12 +268,11 @@ fn collect_dir(
     out: &mut Vec<(String, bool, [u8; 32])>,
     pending: &mut Vec<std::path::PathBuf>,
 ) -> Result<(), String> {
-    let rd = std::fs::read_dir(dir).map_err(|e| format!("reading {}: {e}", visible_path(dir)))?;
+    let rd = std::fs::read_dir(dir).map_err(|e| failed_at("reading", dir, &e))?;
     for entry in rd {
-        let entry = entry.map_err(|e| format!("reading {}: {e}", dir.display()))?;
+        let entry = entry.map_err(|e| failed_at("reading", dir, &e))?;
         let path = entry.path();
-        let meta = std::fs::symlink_metadata(&path)
-            .map_err(|e| format!("stat {}: {e}", path.display()))?;
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| failed_at("stat", &path, &e))?;
         let ft = meta.file_type();
         if ft.is_symlink() {
             return Err(format!(
@@ -290,7 +288,7 @@ fn collect_dir(
             let rel = repo_rel(rel)?;
             let file_hash = std::fs::File::open(&path)
                 .and_then(stream_digest)
-                .map_err(|e| format!("read {}: {e}", visible_path(&path)))?;
+                .map_err(|e| failed_at("read", &path, &e))?;
             let exec = (meta.permissions().mode() & 0o100) != 0;
             out.push((rel, exec, file_hash));
         } else {
@@ -301,6 +299,13 @@ fn collect_dir(
         }
     }
     Ok(())
+}
+
+/// What a step of the walk says when it fails on `path`: the step, the path written out, and
+/// why. Every name below the root was chosen by whoever wrote the tree, and the root is a path the
+/// user named or one under the data directory.
+fn failed_at(step: &str, path: &Path, e: &std::io::Error) -> String {
+    format!("{step} {}: {e}", visible_path(path))
 }
 
 /// How much of a plugin's file [`stream_digest`] holds at once.
@@ -982,8 +987,9 @@ mod tests {
         assert!(failed.is_empty(), "{failed:#?}");
     }
 
-    /// A directory or a file of the tree that cannot be read is named written out, as every other
-    /// path a digest refusal names is.
+    /// A directory or a file of the tree that cannot be read, or an entry of a directory that can
+    /// be listed but not searched, is named written out, as every other path a digest refusal
+    /// names is.
     #[test]
     fn an_unreadable_part_of_a_digested_tree_is_named_written_out() {
         let forged = "sbx: note: forged";
@@ -993,28 +999,38 @@ mod tests {
         write(&closed.join("sub/run"), b"x", false);
         let sealed = odd.join("sealed");
         write(&sealed.join("run"), b"x", false);
+        let unsearched = odd.join("unsearched");
+        let hidden = unsearched.join("sub/hidden");
+        write(&hidden, b"x", false);
         let set = |path: &Path, mode: u32| {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
         };
         set(&closed.join("sub"), 0o000);
         set(&sealed.join("run"), 0o000);
-        // The failures provoked are a directory and a file this process may not read, which a
-        // process allowed past the mode never meets: the probe asks this process rather than its
-        // uid. The modes are restored before anything is asserted.
-        let meets_it = std::fs::read_dir(closed.join("sub"))
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+        set(&unsearched.join("sub"), 0o400);
+        // The failures provoked are a directory and a file this process may not read, and an entry
+        // of a directory it may list but not search, which a process allowed past the mode never
+        // meets: the probes ask this process rather than its uid. The modes are restored before
+        // anything is asserted.
+        let denied = |e: std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied;
+        let meets_it = std::fs::read_dir(closed.join("sub")).is_err_and(denied)
+            && std::fs::symlink_metadata(&hidden).is_err_and(denied);
+        // The root's own refusal says `stat` too; only the entry's names a path inside the tree.
+        let unstated = format!("stat {}", visible_path(&hidden));
         let said = meets_it.then(|| {
             [
                 ("reading", dir_digest(&closed)),
                 ("read", dir_digest(&sealed)),
+                (unstated.as_str(), dir_digest(&unsearched)),
             ]
         });
         set(&closed.join("sub"), 0o700);
         set(&sealed.join("run"), 0o600);
+        set(&unsearched.join("sub"), 0o700);
         let Some(said) = said else {
             skip_incapable!(
                 "skipping the unreadable-tree test: this process reads a directory without a \
-                 read bit"
+                 read bit, or searches one without a search bit"
             );
             return;
         };
