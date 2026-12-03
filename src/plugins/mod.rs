@@ -1171,11 +1171,13 @@ fn load_one(dir: &Path, exp: &Expansion) -> Result<Option<Plugin>, String> {
     // way `diag::visible` writes it, whole: a line break in a value cannot start a line. That is
     // done here rather than where each is built, so a check added later is covered without anyone
     // remembering to. The parser's message spans lines on purpose, drawing the line at fault, so
-    // it is escaped a line at a time.
+    // it is escaped a line at a time. What it says under the drawing quotes a key it does not know
+    // as the document decoded it, a line break included, so that part is written out whole.
     let raw: RawManifest = toml::from_str(text).map_err(|e| {
+        let said = e.message();
         format!(
             "invalid plugin.toml: {}",
-            crate::diag::visible_lines(&e.to_string())
+            crate::diag::visible_lines(&e.to_string().replace(said, &crate::diag::visible(said)))
         )
     })?;
     admit_manifest(dir, raw, exp)
@@ -4302,9 +4304,9 @@ mod tests {
     }
 
     /// What a plugin refusal names is written out: a name that failed the charset, the source a
-    /// user named with the paths and the links under it, and the data directory sbx installs under
-    /// are each someone else's to spell, and a line break in one would start a line of its own that
-    /// reads as sbx's.
+    /// user named with the paths and the links under it, the data directory sbx installs under and
+    /// a key of the manifest the parser does not know are each someone else's to spell, and a line
+    /// break in one would start a line of its own that reads as sbx's.
     #[test]
     fn what_a_plugin_refusal_names_is_written_out() {
         // The refusal a call answered with; a call that succeeded fails the test by name.
@@ -4358,6 +4360,14 @@ mod tests {
         std::os::unix::fs::symlink(&source, &linked_source).unwrap();
         let holds_link = source_plugin(&odd, "holds-link", &manifest("resolve"), 0o755);
         std::os::unix::fs::symlink(&file, holds_link.join("out")).unwrap();
+        // The parser quotes a key it does not know as the document decoded it, so it is the key
+        // that breaks the line here, under a source and a data directory that name nothing odd.
+        let unknown_key = source_plugin(
+            src_root.path(),
+            "unknown-key",
+            &format!("\"a\\n{forged}\" = 1\n"),
+            0o755,
+        );
         let said = [
             (
                 "must not start with a dot",
@@ -4374,6 +4384,13 @@ mod tests {
             (
                 "is not a usable plugin",
                 refusal(install(&layout, &broken), "a broken manifest"),
+            ),
+            (
+                "unknown field",
+                refusal(
+                    install(&clean, &unknown_key),
+                    "a manifest with an unknown key",
+                ),
             ),
             (
                 "not a plugin directory",
