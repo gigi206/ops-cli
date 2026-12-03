@@ -369,7 +369,10 @@ pub(crate) fn read_pins(
         Err(e) => {
             return Err(io::Error::new(
                 e.kind(),
-                format!("cannot read the lock {}: {e}", path.display()),
+                format!(
+                    "cannot read the lock {}: {e}",
+                    crate::diag::visible_path(&path)
+                ),
             ));
         }
     };
@@ -573,7 +576,8 @@ pub(crate) fn prefetch_file(
         .ok_or_else(|| io::Error::other("prefetch-file JSON has no `hash`"))?;
     if !is_sri(hash) {
         return Err(io::Error::other(format!(
-            "prefetch-file returned a non-SRI hash: {hash}"
+            "prefetch-file returned a non-SRI hash: {}",
+            crate::diag::visible(hash)
         )));
     }
     let store_path = v
@@ -710,7 +714,8 @@ pub(crate) fn validate_release_asset(
     if !kind.url_validator()(&url, false) {
         return Err(io::Error::other(format!(
             "the latest release of {owner}/{repo} selected an asset URL that is not a \
-             valid `https://` {artefact} URL: {url}"
+             valid `https://` {artefact} URL: {}",
+            crate::diag::visible(&url)
         )));
     }
     Ok(url)
@@ -1152,6 +1157,17 @@ where
     build_pinned(kind, ctx, project_id.as_str(), name, &url, &hash, decor)
 }
 
+/// The note a launch gives before it waits for another to mint the pin `key`. The guard it waits
+/// on lies under sbx's data directory, which the environment places, so it is named the way
+/// [`crate::diag::visible_path`] writes it; `key` is a declared locator or a `resolve:<name>`,
+/// which the config's grammar holds to characters that start no line.
+fn mint_wait_note(key: &str, held: &Path) -> String {
+    format!(
+        "waiting for another sbx pinning `{key}` (it holds `{}`)",
+        crate::diag::visible_path(held)
+    )
+}
+
 /// The pin `key` holds in the project's lock `lock_file`, minting it with `mint` and writing it when
 /// it holds none.
 ///
@@ -1187,12 +1203,7 @@ where
         ".mint-{}",
         &crate::trust::hash_bytes(key.as_bytes())[..16]
     ));
-    let waiting = |held: &Path| {
-        crate::diag::note(&format!(
-            "waiting for another sbx pinning `{key}` (it holds `{}`)",
-            held.display()
-        ));
-    };
+    let waiting = |held: &Path| crate::diag::note(&mint_wait_note(key, held));
     let _minting = crate::sandbox::flock_at(&path.with_file_name(minting), true, Some(&waiting))?;
     let mut lock = read_pins(layout, project_id, lock_file)?;
     let ((url, hash), minted) = pinned_or_mint(&mut lock, key, mint)?;
@@ -2625,6 +2636,87 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
         let loud =
             prefetch_hash(&nix, &layout, url, false, None).expect_err("the stand-in engine fails");
         assert_eq!(loud.to_string(), "nix store prefetch-file failed");
+    }
+
+    /// Each refusal here names a value sbx did not choose, and writes it out: the lock and the
+    /// mint guard lie under the data directory the environment places, the hash is what nix
+    /// answered, and the asset URL is what a release document names.
+    #[test]
+    fn the_values_a_prebuilt_refusal_names_are_written_out() {
+        const FORGED: &str = "sbx: note: forged";
+        let tmp = TmpDir::new();
+        // A data directory named with a line break, and a directory where the lock file goes, so
+        // reading the lock fails with something other than its absence.
+        let forged = tmp.join(&format!("o\n{FORGED}"));
+        let layout = Layout::under(&forged);
+        std::fs::create_dir_all(lock_path(&layout, "p1", "deb-packages.lock"))
+            .expect("a directory stands where the lock goes");
+        // A stand-in engine whose answer carries a hash with a line break in it.
+        let nix = tmp.join("fake-nix");
+        crate::testutil::write_script(
+            &nix,
+            r#"printf '%s\n' '{"hash":"sha256-x\nsbx: note: forged","storePath":"/x"}'"#,
+        );
+        let release = serde_json::json!({
+            "assets": [
+                { "name": "demo-app_1.0_amd64.deb",
+                  "browser_download_url": format!("https://e/demo-app_1.0_amd64.deb\n{FORGED}") }
+            ]
+        });
+
+        let rows: [(&str, Result<(), String>, &str); 4] = [
+            (
+                "a lock under a data directory named with a line break",
+                read_pins(&layout, "p1", "deb-packages.lock")
+                    .map(drop)
+                    .map_err(|e| e.to_string()),
+                "cannot read the lock",
+            ),
+            (
+                "a hash nix answered with a line break in it",
+                crate::testutil::result_past_etxtbsy("the stand-in engine", || {
+                    prefetch_hash(
+                        &nix,
+                        &Layout::under(tmp.path()),
+                        "https://e/d.tar.gz",
+                        true,
+                        None,
+                    )
+                })
+                .map(drop)
+                .map_err(|e| e.to_string()),
+                "non-SRI hash",
+            ),
+            (
+                "an asset URL a release names with a line break",
+                validate_release_asset(&Deb, &release, "o", "r", "x86_64-linux")
+                    .map(drop)
+                    .map_err(|e| e.to_string()),
+                "selected an asset URL",
+            ),
+            (
+                "a mint guard under a data directory named with a line break",
+                Err(mint_wait_note(
+                    "https://e/d.deb",
+                    &forged.join("deb-packages.lock.mint-0"),
+                )),
+                "waiting for another sbx pinning",
+            ),
+        ];
+        let failures: Vec<String> = rows
+            .into_iter()
+            .filter_map(|(what, result, phrase)| match result {
+                Ok(()) => Some(format!("{what}: no refusal")),
+                Err(message)
+                    if message.contains(phrase)
+                        && !message.lines().any(|line| line.starts_with(FORGED)) =>
+                {
+                    None
+                }
+                Err(message) => Some(format!("{what}: {message:?}")),
+            })
+            .collect();
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
