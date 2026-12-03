@@ -429,6 +429,8 @@ fn attest_index(
             "the apt Packages URL names no index path under its suite: {packages_url}"
         ))
     })?;
+    // The pin lies under sbx's data directory, which the environment places, so a refusal names it
+    // the way `diag::visible_path` writes it: a line break there would start a line of its own.
     let pin = pinned_key_path(layout, &url);
     // Only *absent* means "never pinned". `.ok()` collapsed every error to that — a permission
     // problem, an I/O error, a directory left at the path — and "never pinned" is the branch that
@@ -447,7 +449,7 @@ fn attest_index(
             return Err(io::Error::other(format!(
                 "the signing key sbx pinned for {url} cannot be read ({}): {e} — refusing to \
                  re-pin, which would trust whatever key the repository names today",
-                pin.display()
+                crate::diag::visible_path(&pin)
             )));
         }
     };
@@ -478,7 +480,7 @@ fn attest_index(
                 io::Error::other(format!(
                     "the signing key pinned for {url} cannot be read ({e}); remove {} to pin it \
                      again from the repository",
-                    pin.display()
+                    crate::diag::visible_path(&pin)
                 ))
             })?;
             (key, None, anchor)
@@ -1691,6 +1693,62 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
             Ok(_) => panic!("a repository that publishes nothing sbx can fetch cannot be attested"),
             Err(e) => panic!("an absent pin is the ordinary first-use path, not an error: {e}"),
         }
+    }
+
+    /// The pinned key a refusal names is written out. It lies under sbx's data directory, which
+    /// the environment places, so a line break in that directory's name would start a line that
+    /// reads as sbx's own. One row per refusal, each told apart by a phrase only it prints.
+    #[test]
+    fn the_pinned_key_a_refusal_names_is_written_out() {
+        const FORGED: &str = "sbx: note: forged";
+        const INDEX: &str = "https://vendor.test/apt/dists/stable/main/binary-amd64/Packages";
+        let tmp = TmpDir::new();
+        let forged = tmp.join(&format!("o\n{FORGED}"));
+        let layout = Layout::under(&forged);
+        let url = inrelease_url(INDEX).expect("the index names its suite");
+        let pin = pinned_key_path(&layout, &url);
+        // A stand-in engine that answers every fetch, so a resolve reaches the pinned key. It is
+        // run once past `ETXTBSY` here, where a spawn failure is still an `io::Error` of its own:
+        // inside the attestation it would come back wrapped as an unpublished `InRelease`.
+        let nix = tmp.join("fake-nix");
+        crate::testutil::write_script(&nix, "printf 'x'");
+        crate::testutil::result_past_etxtbsy("the stand-in engine", || {
+            crate::sandbox::nixhub::fetch_url_text(&nix, &layout, &url, false)
+        })
+        .expect("the stand-in engine answers");
+
+        // A directory where the key belongs: there, so not `NotFound`, and unreadable as a file.
+        std::fs::create_dir_all(&pin).expect("the obstruction is placed");
+        let unreadable = attest_index(&nix, &layout, INDEX, "", false);
+        // A file there that holds no key: read, then refused when it is parsed.
+        std::fs::remove_dir(&pin).expect("the obstruction is removed");
+        std::fs::write(&pin, "not a key").expect("the keyless pin is written");
+        let unparsable = attest_index(&nix, &layout, INDEX, "", false);
+
+        let rows = [
+            (
+                "a pin that cannot be read",
+                unreadable,
+                "refusing to re-pin",
+            ),
+            (
+                "a pin that holds no key",
+                unparsable,
+                "to pin it again from the repository",
+            ),
+        ];
+        let failures: Vec<String> = rows
+            .into_iter()
+            .filter_map(|(what, result, phrase)| match result {
+                Ok(_) => Some(format!("{what}: no refusal")),
+                Err(e) => {
+                    let message = e.to_string();
+                    let forged = message.lines().any(|line| line.starts_with(FORGED));
+                    (forged || !message.contains(phrase)).then(|| format!("{what}: {message:?}"))
+                }
+            })
+            .collect();
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
