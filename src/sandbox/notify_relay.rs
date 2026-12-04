@@ -1164,9 +1164,13 @@ impl NotifyRelay {
                 if let Err(e) = zbus::block_on(run(private_socket, host_bus, rx, needles))
                     && !ended_with_the_cage(&e.to_string())
                 {
+                    // The error can quote what the environment or the cage wrote: the host bus's
+                    // address, or a refusal the private bus words. A line break in it must not
+                    // start a line that reads as sbx's own.
                     diag::warn(&format!(
-                        "`dbus = true`: the notifications relay stopped ({e}) — the app runs \
-                         without desktop notifications"
+                        "`dbus = true`: the notifications relay stopped ({}) — the app runs \
+                         without desktop notifications",
+                        diag::visible(&e.to_string())
                     ));
                 }
             })
@@ -2026,34 +2030,38 @@ mod tests {
 
     /// A relay whose private bus takes its connection and whose host bus refuses it, its socket
     /// left at its name with nothing listening, run alone by
-    /// [`a_host_bus_that_refuses_the_relay_is_warned_about`]; anywhere else it does nothing. It
-    /// waits for the relay to stop on its own before tearing it down, since a teardown that came
-    /// first would end the relay without a word.
+    /// [`a_host_bus_that_refuses_the_relay_is_warned_about`]; anywhere else it does nothing.
     #[test]
     #[ignore = "run alone by the test that reads what it wrote"]
     fn a_relay_whose_host_bus_refuses() {
         crate::testutil::when_run_alone(|dir| {
-            use std::os::unix::net::UnixListener;
             let dir = std::path::Path::new(dir);
-            let sock = dir.join("bus");
-            let _private = UnixListener::bind(&sock)?;
             let host = dir.join("host");
             crate::testutil::leave_stale_socket(&host);
-            let relay = NotifyRelay::start_on(sock, Some(address_of(&host)), Default::default());
-            let started = Instant::now();
-            while !relay
-                .handle
-                .as_ref()
-                .is_some_and(std::thread::JoinHandle::is_finished)
-            {
-                if started.elapsed() >= SOCKET_WAIT {
-                    return Err(std::io::Error::other("the relay did not stop on its own"));
-                }
-                std::thread::sleep(POLL_INTERVAL);
-            }
-            drop(relay);
-            Ok(())
+            relay_stopping_on_its_own(dir, address_of(&host))
         });
+    }
+
+    /// Run a relay whose private bus, at `bus` in `dir`, takes its connection and whose host bus is
+    /// at `host_bus`, until it stops on its own, then tear it down. It is waited for first, since a
+    /// teardown that came first would end the relay without a word.
+    fn relay_stopping_on_its_own(dir: &std::path::Path, host_bus: String) -> std::io::Result<()> {
+        let sock = dir.join("bus");
+        let _private = std::os::unix::net::UnixListener::bind(&sock)?;
+        let relay = NotifyRelay::start_on(sock, Some(host_bus), Default::default());
+        let started = Instant::now();
+        while !relay
+            .handle
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            if started.elapsed() >= SOCKET_WAIT {
+                return Err(std::io::Error::other("the relay did not stop on its own"));
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        drop(relay);
+        Ok(())
     }
 
     /// A host bus that refuses the relay stops it with a warning: the app runs without
@@ -2068,6 +2076,47 @@ mod tests {
             ran.stderr.contains("the notifications relay stopped")
                 && ran.stderr.contains("Connection refused"),
             "a host bus that refuses is left unsaid: {}",
+            ran.stderr
+        );
+    }
+
+    /// The line a host bus address forges in
+    /// [`a_host_bus_address_a_relay_stops_on_is_written_out`].
+    const FORGED_NOTE: &str = "sbx: note: forged";
+
+    /// A relay whose host bus address names a `tcp` family with a line break in it, which the bus
+    /// library quotes as written when it refuses the address, run alone by
+    /// [`a_host_bus_address_a_relay_stops_on_is_written_out`]; anywhere else it does nothing.
+    #[test]
+    #[ignore = "run alone by the test that reads what it wrote"]
+    fn a_relay_whose_host_bus_address_breaks_a_line() {
+        crate::testutil::when_run_alone(|dir| {
+            relay_stopping_on_its_own(
+                std::path::Path::new(dir),
+                format!("tcp:host=localhost,port=1,family=ipv4\n{FORGED_NOTE}"),
+            )
+        });
+    }
+
+    /// The host bus's address is the environment's (`DBUS_SESSION_BUS_ADDRESS`), and the error a
+    /// relay stops on can quote it: the warning writes the error out, so a line break in the
+    /// address starts no line that reads as sbx's own.
+    #[test]
+    fn a_host_bus_address_a_relay_stops_on_is_written_out() {
+        let ran = crate::testutil::run_alone(concat!(
+            module_path!(),
+            "::a_relay_whose_host_bus_address_breaks_a_line"
+        ));
+        assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
+        assert!(
+            ran.stderr.contains("the notifications relay stopped")
+                && ran.stderr.contains(FORGED_NOTE),
+            "the relay did not stop on the address it was given: {}",
+            ran.stderr
+        );
+        assert!(
+            !ran.stderr.lines().any(|l| l.starts_with(FORGED_NOTE)),
+            "a line of the warning reads as sbx's own: {}",
             ran.stderr
         );
     }
