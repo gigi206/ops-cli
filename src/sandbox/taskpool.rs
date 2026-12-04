@@ -480,13 +480,7 @@ pub(crate) fn ensure(
     // failed run surfaces them rather than swallowing them behind a generic message. No credential
     // is ever in scope here — a pool install carries none — so this needs no substitution pass.
     if !output.ok {
-        let tail = String::from_utf8_lossy(output.diagnostics());
-        let tail = tail.trim();
-        crate::diag::warn(&format!(
-            "the task tool pool did not install {} — {}",
-            missing.join(", "),
-            if tail.is_empty() { "no output" } else { tail }
-        ));
+        crate::diag::warn(&install_failure_warning(&missing, &output));
     }
     let still_missing = bins_for(pool, tokens).missing;
     Ok(PoolOutcome::Installed {
@@ -514,11 +508,17 @@ fn lock_pool(pool: &Path, waiting: &dyn Fn(&Path)) -> io::Result<PoolLock> {
 
 /// What a fill or a roll says when another sbx holds the pool's lock `lock`.
 fn announce_pool_wait(lock: &Path) {
-    crate::diag::note(&format!(
+    crate::diag::note(&pool_lock_wait_note(lock));
+}
+
+/// The note [`announce_pool_wait`] gives. The pool lies under sbx's data directory, which the
+/// environment places, so the lock is named the way [`crate::diag::visible_path`] writes it.
+fn pool_lock_wait_note(lock: &Path) -> String {
+    format!(
         "waiting for the task tool pool's lock `{}`, which another sbx holds while it installs or \
          rolls this project's task tools",
-        lock.display()
-    ));
+        crate::diag::visible_path(lock)
+    )
 }
 
 /// Roll the pool's tools forward: `mise upgrade <tokens>` in the same install cage [`ensure`] uses.
@@ -735,6 +735,26 @@ impl InstallRun {
     }
 }
 
+/// The warning a fill gives when its install of `missing` failed, quoting
+/// [`InstallRun::diagnostics`].
+///
+/// mise, the registries it fetches from and the backends' install scripts write that text, and its
+/// last lines are what tell a registry outage from a typo'd token, so each is kept as a line of its
+/// own. Each but the first is written under the indent a diagnostic's continuation takes: at the
+/// start of a line, one of theirs could read as sbx's own.
+fn install_failure_warning(missing: &[String], run: &InstallRun) -> String {
+    let tail = String::from_utf8_lossy(run.diagnostics());
+    let tail = tail.trim();
+    let quoted = match tail.is_empty() {
+        true => "no output".to_string(),
+        false => tail.lines().collect::<Vec<_>>().join("\n       "),
+    };
+    format!(
+        "the task tool pool did not install {} — {quoted}",
+        missing.join(", ")
+    )
+}
+
 /// The line a cold install announces itself with, each tool folded by [`super::sanitize`] as the
 /// launch folds a mise token it names: a `mise:` token is held to no whitespace and no control
 /// character, not to the characters that reorder a line.
@@ -815,8 +835,9 @@ fn tee_to_stderr(pipe: &mut impl std::io::Read) -> Vec<u8> {
 /// [`tee_to_stderr`] onto `out`, a line at a time through
 /// [`super::observe_feed::relay_lines`]: mise, the registries it fetches from and the backends'
 /// install scripts write on these pipes, and `sbx upgrade` and a detached launch show them on a
-/// terminal the cage does not own. The tail is kept as written, since it reaches the terminal
-/// through `diag`, which escapes it.
+/// terminal the cage does not own. The tail is kept as written: the failure warning quotes it
+/// through [`install_failure_warning`], which indents each of its lines but the first, and
+/// `diag`, which escapes what would drive the terminal.
 fn tee(pipe: &mut impl std::io::Read, out: impl std::io::Write) -> Vec<u8> {
     let mut tail = Tail {
         pipe,
@@ -1575,7 +1596,7 @@ mod tests {
     /// What the install cage writes is forwarded as text that drives nothing: mise, the registries
     /// it fetches from and the backends' install scripts write there, and `sbx upgrade` shows it on
     /// a terminal the cage does not own. The tail kept for the failure message stays as written; it
-    /// reaches the terminal through `diag`, which escapes it.
+    /// reaches the terminal through [`install_failure_warning`] and `diag`, which write it out.
     #[test]
     fn an_install_is_forwarded_as_text_that_drives_nothing_and_its_tail_kept_as_written() {
         let written = "fetching\n\u{1b}[2K\u{1b}[1Aforged\u{202e}X\rdone";
@@ -1646,5 +1667,40 @@ mod tests {
             "the second fill did not take the lock once the first let it go"
         );
         handle.join().unwrap();
+    }
+
+    /// What the pool says lies outside sbx's choosing: the lock file under the data directory,
+    /// which the environment places, and the text the install cage wrote. Each reaches the
+    /// terminal through `diag`, which keeps a line break, and a line break in either must not start
+    /// a line that reads as sbx's own. One row per message, each with a phrase only it prints.
+    #[test]
+    fn what_the_task_pool_quotes_is_written_out() {
+        const FORGED: &str = "sbx: note: forged";
+        let data = PathBuf::from(format!("/home/u/.local/share/sbx\n{FORGED}"));
+        let failed_install = InstallRun {
+            ok: false,
+            stderr: format!("mise ERROR failed to resolve tool\n{FORGED}").into_bytes(),
+            stdout: Vec::new(),
+        };
+        let rows = [
+            (
+                "the pool's lock",
+                pool_lock_wait_note(&data.join("projects/p1/task-mise.lock")),
+                "which another sbx holds while it installs or",
+            ),
+            (
+                "the install's output",
+                install_failure_warning(&["jq".to_string()], &failed_install),
+                "the task tool pool did not install jq — mise ERROR",
+            ),
+        ];
+        let failed: Vec<_> = rows
+            .iter()
+            .filter(|(_, message, phrase)| {
+                !message.contains(phrase) || message.lines().any(|line| line.starts_with(FORGED))
+            })
+            .map(|(label, message, _)| (label, message))
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 }
