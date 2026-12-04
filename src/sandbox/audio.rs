@@ -315,6 +315,10 @@ pub(crate) fn host_sockets(runtime_dir: Option<&str>, is_wsl: bool) -> Vec<PathB
 /// sentence before, and a third candidate added to the search would have left both saying something
 /// false with nothing to catch it.
 ///
+/// The runtime-dir candidate is built from `$XDG_RUNTIME_DIR` as the environment gives it, and
+/// `diag::warn` keeps line breaks, so each path is written the way [`crate::diag::visible_path`]
+/// writes it.
+///
 /// An empty list is its own answer, and a different fact from having looked and found nothing: a
 /// host with no `$XDG_RUNTIME_DIR`, off WSL, is told there was nothing to look for rather than being
 /// sent to a path that was never a candidate.
@@ -326,7 +330,7 @@ pub(crate) fn no_socket_warning(candidates: &[PathBuf]) -> String {
     }
     let named = candidates
         .iter()
-        .map(|p| format!("`{}`", p.display()))
+        .map(|p| format!("`{}`", crate::diag::visible_path(p)))
         .collect::<Vec<_>>()
         .join(" or ");
     format!(
@@ -537,6 +541,25 @@ mod tests {
             !none.contains("pulse/native"),
             "and names no path at all: {none}"
         );
+    }
+
+    /// The runtime-dir candidate is built from `$XDG_RUNTIME_DIR` as the environment gives it, and
+    /// `diag::warn` keeps line breaks, so a directory carrying one is written out rather than
+    /// starting a line of its own in sbx's output. Both spellings of the search are checked: the
+    /// candidate alone, and offered beside WSLg's socket.
+    #[test]
+    fn the_runtime_dir_an_audio_warning_names_is_written_out() {
+        let forged = "sbx: note: forged";
+        let dir = format!("/run/user/1000/o\n{forged}");
+        let failed: Vec<_> = [false, true]
+            .into_iter()
+            .map(|wsl| (wsl, no_socket_warning(&host_sockets(Some(&dir), wsl))))
+            .filter(|(_, msg)| {
+                !msg.contains("no PulseAudio socket was found at")
+                    || msg.lines().any(|line| line.starts_with(forged))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     #[test]
