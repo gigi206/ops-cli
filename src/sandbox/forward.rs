@@ -586,9 +586,10 @@ pub(crate) fn dial_cage_socket(sock: &Path) -> io::Result<UnixStream> {
     let c_sock = std::ffi::CString::new(sock.as_os_str().as_encoded_bytes()).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
+            // Under the data directory the environment places, so its name is written out.
             format!(
                 "`{}` cannot name a socket to dial — the path holds a NUL byte",
-                sock.display()
+                crate::diag::visible_path(sock)
             ),
         )
     })?;
@@ -607,10 +608,11 @@ pub(crate) fn dial_cage_socket(sock: &Path) -> io::Result<UnixStream> {
     if !pinned.metadata()?.file_type().is_socket() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
+            // Under the data directory the environment places, so its name is written out.
             format!(
                 "`{}` is not a socket: the cage left something else at that name, and nothing \
                  is dialed through it until a socket is back",
-                sock.display()
+                crate::diag::visible_path(sock)
             ),
         ));
     }
@@ -1367,6 +1369,38 @@ mod tests {
         cage.accept()
             .expect("the dial reached the socket at the name");
         drop(client);
+    }
+
+    /// The socket a connection is bridged into sits under the data directory, which the environment
+    /// places, so a refusal to dial it writes its name out: a line break in the directory's name
+    /// would start a line that reads as sbx's own on the line printed for a connection that could
+    /// not be bridged.
+    #[test]
+    fn the_socket_a_bridge_cannot_dial_is_written_out() {
+        let forged = "sbx: note: forged";
+        let tmp = TmpDir::new();
+        let dir = tmp.path().join(format!("o\n{forged}"));
+        std::fs::create_dir_all(&dir).expect("make the forward directory");
+        // A regular file where the in-cage forwarder's socket should be.
+        let file = dir.join("p-9119.sock");
+        std::fs::write(&file, b"").expect("leave a file at the socket's name");
+        let nul = dir.join("p-\0.sock");
+
+        let mut failed = Vec::new();
+        for (sock, phrase) in [
+            (&file, "is not a socket"),
+            (&nul, "cannot name a socket to dial"),
+        ] {
+            let refused = dial_cage_socket(sock).expect_err("nothing is dialed at that name");
+            // A count of its own per row: a second failure in one interval goes unsaid.
+            let failures = std::sync::Mutex::new(super::super::conncap::Refusals::new());
+            let line = bridge_failure(&failures, 9119, Err(refused), std::time::Instant::now())
+                .expect("the first failure is said");
+            if !line.contains(phrase) || line.lines().any(|l| l.starts_with(forged)) {
+                failed.push(line);
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     #[test]
