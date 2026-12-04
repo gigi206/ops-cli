@@ -314,11 +314,13 @@ fn env_fd(spec: &SandboxSpec) -> io::Result<Option<File>> {
         // find the declaration, and printing the value would print a credential. A NUL in the
         // *name* is reported without quoting anything — the old message said "the value of `{key}`"
         // and then printed `key`, so it both mislabelled the half and echoed the poisoned bytes it
-        // exists to refuse into the terminal reading it.
+        // exists to refuse into the terminal reading it. The key is written out (`diag::visible`):
+        // a project's mise `[env]` hands names over unchecked, and one carrying a line break would
+        // start a line of its own.
         let carrier = if key.as_bytes().contains(&0) {
             Some("a variable name".to_string())
         } else if value.as_bytes().contains(&0) {
-            Some(format!("the value of `{key}`"))
+            Some(format!("the value of `{}`", crate::diag::visible(key)))
         } else {
             None
         };
@@ -1354,6 +1356,27 @@ mod tests {
         assert!(
             !err.contains("PO"),
             "the refusal must not echo the bytes it refuses: {err:?}"
+        );
+    }
+
+    /// The key a poisoned value is found by is written out. A project's mise `[env]` hands names
+    /// over unchecked, so one can carry a line break, and the refusal is printed on the terminal of
+    /// whoever launched the cage.
+    #[test]
+    fn the_key_a_nul_refusal_names_is_written_out() {
+        const FORGED: &str = "sbx: note: forged";
+        let poisoned_value = spec(
+            Vec::new(),
+            vec![(format!("FOO\n{FORGED}"), "a\0b".to_string())],
+            NetPolicy::Shared,
+        );
+        let err = compose(Path::new("/bwrap"), &poisoned_value)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("the value of `FOO"), "{err}");
+        assert!(
+            !err.lines().any(|line| line.starts_with(FORGED)),
+            "the key is written out, not laid on a line of its own: {err:?}"
         );
     }
 
