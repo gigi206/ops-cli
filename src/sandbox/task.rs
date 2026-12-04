@@ -1843,17 +1843,26 @@ impl TaskEngine {
     /// closing it would mean addressing a caller by the `execve` it came from rather than by what
     /// it is, which is a different contract between the shim and the supervisor than this one.
     fn warn_if_multicall(&self, program: &str, incage: &str, task: &TaskSpec) {
+        if let Some(warning) = self.multicall_warning(program, incage, task) {
+            crate::diag::warn(&warning);
+        }
+    }
+
+    /// The warning [`Self::warn_if_multicall`] prints, or `None` when `program` is the name of the
+    /// binary it reaches. That binary's name is read off a link's target on the host, which whoever
+    /// wrote the link chose, a project's own link included, so a line break in it is written out.
+    fn multicall_warning(&self, program: &str, incage: &str, task: &TaskSpec) -> Option<String> {
         let canonical = self.canonical_incage(incage, task);
         let real = Path::new(&canonical).file_name().unwrap_or_default();
         let named = Path::new(incage).file_name().unwrap_or_default();
-        if real != named {
-            crate::diag::warn(&format!(
-                "task `{}`: `{program}` is one name of `{}`, a binary that answers to several — so \
-                 what `{program}` may run, every program sharing that binary may run too",
+        (real != named).then(|| {
+            format!(
+                "task `{}`: `{program}` is one name of `{}`, a binary that answers to several — \
+                 so what `{program}` may run, every program sharing that binary may run too",
                 task.name,
-                real.to_string_lossy()
-            ));
-        }
+                crate::diag::visible(&real.to_string_lossy())
+            )
+        })
     }
 
     /// The program a cage path is **entered as**: itself for a binary, its interpreter for a script.

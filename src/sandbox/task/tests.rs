@@ -2132,3 +2132,45 @@ fn a_deeply_nested_output_is_sized_without_recursing() {
         .expect("the deep tree is removed");
     assert_eq!(size, 8);
 }
+
+/// The binary a multi-call warning names is read off a link's target on the host, and a project's
+/// own link is one: a line feed in that target is written out rather than starting a line that
+/// reads as sbx's. A program that is its own binary is not warned about.
+#[test]
+fn the_binary_a_multicall_warning_names_is_written_out() {
+    const FORGED: &str = "sbx: note: forged";
+    let root = crate::testutil::TmpDir::new();
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).expect("the project");
+    // Dangling: the warning reads only the last component of the target.
+    let linked = project.join("gen");
+    std::os::unix::fs::symlink(format!("/nix/store/demo/bin/gen\n{FORGED}"), &linked)
+        .expect("the link");
+    let plain = project.join("plain");
+    std::fs::write(&plain, b"").expect("a file that is no link");
+    let task = task();
+    let mut engine = TaskEngine::inventory_only(vec![task.clone()]);
+    engine.project = project;
+
+    let mut failures = Vec::new();
+    let linked = linked.to_string_lossy();
+    match engine.multicall_warning(&linked, &linked, &task) {
+        Some(said) if !said.contains("a binary that answers to several") => {
+            failures.push(format!("a linked program: not reached, got {said:?}"));
+        }
+        Some(said) if said.lines().any(|line| line.starts_with(FORGED)) => {
+            failures.push(format!(
+                "a linked program: starts a line of its own: {said:?}"
+            ));
+        }
+        Some(_) => {}
+        None => failures.push("a linked program: not reached, no warning".to_string()),
+    }
+    let plain = plain.to_string_lossy();
+    if let Some(said) = engine.multicall_warning(&plain, &plain, &task) {
+        failures.push(format!(
+            "a program that is its own binary: warned, {said:?}"
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
