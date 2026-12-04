@@ -256,7 +256,12 @@ pub(super) fn cage_spec_for(plan: &CagePlan<'_>) -> io::Result<SandboxSpec> {
     crate::plugins::check_exec_at(plan.dir, plan.exec).map_err(|why| {
         io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("refusing to run the plugin {}: {why}", plan.exec.display()),
+            // Under the plugin's directory, whose name a hand-placed tree chooses, and the data
+            // directory, which the environment names: a line break in either is written out.
+            format!(
+                "refusing to run the plugin {}: {why}",
+                crate::diag::visible_path(plan.exec)
+            ),
         )
     })?;
 
@@ -273,6 +278,9 @@ pub(super) fn cage_spec_for(plan: &CagePlan<'_>) -> io::Result<SandboxSpec> {
                 plan.dir.display()
             ))
         })?;
+        // Named by the plugin's directory, whose name a hand-placed tree chooses, under the data
+        // directory, which the environment names: a line break in either is written out.
+        let shown = crate::diag::visible_path(&dir);
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -280,18 +288,16 @@ pub(super) fn cage_spec_for(plan: &CagePlan<'_>) -> io::Result<SandboxSpec> {
             .create(&dir)
             .map_err(|e| {
                 io::Error::other(format!(
-                    "could not create the state directory for the `{}` plugin at {}: {e}",
+                    "could not create the state directory for the `{}` plugin at {shown}: {e}",
                     plan.called,
-                    dir.display()
                 ))
             })?;
         check_state_dir(&dir).map_err(|why| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
-                    "refusing the state directory of the `{}` plugin at {}: {why}",
+                    "refusing the state directory of the `{}` plugin at {shown}: {why}",
                     plan.called,
-                    dir.display()
                 ),
             )
         })?;
@@ -973,7 +979,10 @@ fn resolve_programs(plugin: &CagePlan<'_>) -> io::Result<Vec<Program>> {
                  `sbx plugins rm {}`, then install the plugin again",
                 plugin.called,
                 plugin.configured_as,
-                dir_name.map_or_else(|| plugin.dir.display().to_string(), str::to_string),
+                // A hand-placed tree chooses its directory name: a line break in it is written out.
+                crate::diag::visible(
+                    &dir_name.map_or_else(|| plugin.dir.display().to_string(), str::to_string)
+                ),
             ),
         ));
     }
@@ -1144,7 +1153,7 @@ fn nix_closure_once(
     if let Some(hit) = crate::sandbox::locks::locked(answered).get(&key) {
         return Ok(hit.clone());
     }
-    let closure = nix_closure(program, layout)?;
+    let closure = nix_closure(crate::store::resolve_nix_store(None), program, layout)?;
     crate::sandbox::locks::locked(answered).insert(key, closure.clone());
     Ok(closure)
 }
@@ -1161,15 +1170,24 @@ fn nix_closure_once(
 /// Fails rather than falling back to binding nothing. A silent fallback would reproduce the trap
 /// this repository already paid for once: a binary that is present and executable and still dies
 /// at `execve`, surfacing as a bare exit 127 with nothing pointing at the cause.
-fn nix_closure(program: &Path, layout: Option<&crate::store::Layout>) -> io::Result<Vec<PathBuf>> {
-    let nix_store = crate::store::resolve_nix_store(None).ok_or_else(|| {
+///
+/// `nix_store` is the binary the query runs, `None` where none resolved. The caller resolves it,
+/// so a test can hand in one of its own.
+fn nix_closure(
+    nix_store: Option<PathBuf>,
+    program: &Path,
+    layout: Option<&crate::store::Layout>,
+) -> io::Result<Vec<PathBuf>> {
+    // A file in a store path is named by whatever built it: a line break in it is written out.
+    let shown = crate::diag::visible_path(program);
+    let nix_store = nix_store.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             format!(
                 "`{}` is a nix store path, so the paths it needs must be read with `nix-store`, \
                  which is not on sbx's PATH — install nix, or use a build of that program which \
                  does not come from the store",
-                program.display()
+                shown
             ),
         )
     })?;
@@ -1191,11 +1209,16 @@ fn nix_closure(program: &Path, layout: Option<&crate::store::Layout>) -> io::Res
         .arg(program)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| io::Error::other(format!("could not run {}: {e}", nix_store.display())))?;
+        .map_err(|e| {
+            // `SBX_NIX_BIN` or a `PATH` entry, the environment's: a line break is written out.
+            io::Error::other(format!(
+                "could not run {}: {e}",
+                crate::diag::visible_path(&nix_store)
+            ))
+        })?;
     if !out.status.success() {
         return Err(io::Error::other(format!(
-            "could not read the store paths `{}` needs: {}",
-            program.display(),
+            "could not read the store paths `{shown}` needs: {}",
             one_line_detail(&out.stderr)
         )));
     }
@@ -1264,10 +1287,7 @@ pub(crate) fn locate_program(name: &str) -> Option<PathBuf> {
         };
         match crate::store::host_exec_verdict(meta.uid(), meta.mode(), euid) {
             Ok(()) => usable.push(cand),
-            Err(why) => crate::diag::warn(&format!(
-                "ignoring {} for the program `{name}` ({why})",
-                cand.display()
-            )),
+            Err(why) => crate::diag::warn(&passed_over(&cand, name, &why)),
         }
     }
 
@@ -1277,12 +1297,7 @@ pub(crate) fn locate_program(name: &str) -> Option<PathBuf> {
     // manifest can express and no error message explains.
     if let Some(loadable) = usable.iter().find(|p| cage_can_load(p)) {
         if usable.first() != Some(loadable) {
-            crate::diag::warn(&format!(
-                "using {} for the program `{name}` rather than {}, whose libraries live outside \
-                 the resolver sandbox",
-                loadable.display(),
-                usable[0].display()
-            ));
+            crate::diag::warn(&preferred_over(name, loadable, &usable[0]));
         }
         return Some(loadable.clone());
     }
@@ -1290,13 +1305,39 @@ pub(crate) fn locate_program(name: &str) -> Option<PathBuf> {
     // self-contained bundle runs fine, and refusing here would break a working setup on a guess —
     // but say what will break if it does not, since the loader's own message will not.
     let first = usable.into_iter().next()?;
-    crate::diag::warn(&format!(
+    crate::diag::warn(&outside_userland(name, &first));
+    Some(first)
+}
+
+/// The warning for a `PATH` candidate [`locate_program`] passes over, and why. The path is a
+/// `PATH` entry's, the environment's, so a line break in it is written out; so are the paths the
+/// two warnings below name.
+fn passed_over(cand: &Path, name: &str, why: &str) -> String {
+    format!(
+        "ignoring {} for the program `{name}` ({why})",
+        crate::diag::visible_path(cand)
+    )
+}
+
+/// The warning for a candidate [`locate_program`] takes over an earlier one whose libraries the
+/// cage does not hold.
+fn preferred_over(name: &str, loadable: &Path, passed: &Path) -> String {
+    format!(
+        "using {} for the program `{name}` rather than {}, whose libraries live outside the \
+         resolver sandbox",
+        crate::diag::visible_path(loadable),
+        crate::diag::visible_path(passed)
+    )
+}
+
+/// The warning for a program [`locate_program`] takes from outside the userland the cage binds.
+fn outside_userland(name: &str, first: &Path) -> String {
+    format!(
         "the program `{name}` resolves to {}, outside the host userland the resolver sandbox \
          binds — if it fails with `cannot execute: required file not found`, its shared libraries \
          are the reason, and a system build of `{name}` would resolve it",
-        first.display()
-    ));
-    Some(first)
+        crate::diag::visible_path(first)
+    )
 }
 
 /// Build the cage for one resolver run. Pure: a plugin grant, the already-resolved `allow_env`
@@ -3288,5 +3329,133 @@ printf 'run-%s' "$n""#,
         let err = run(&bwrap, &p, "test://x", &[]).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(err.to_string().contains("group or other"), "{err}");
+    }
+
+    /// Every path a resolver message names is written out, so a line feed in it cannot start a
+    /// line that reads as sbx's: the plugin's executable and directory name, which a hand-placed
+    /// tree chooses, its state directory under the data directory, which the environment names, a
+    /// `PATH` entry a program is found in, a store path and the `nix-store` binary. One row per
+    /// site, each message built by the code that builds it, every row judged before failing.
+    #[test]
+    fn every_path_a_resolver_message_names_is_written_out() {
+        const FORGED: &str = "sbx: note: forged";
+        let tmp = TmpDir::new();
+        let odd = |name: &str| tmp.path().join(format!("{name}\n{FORGED}"));
+        let refused =
+            |r: io::Result<SandboxSpec>| r.err().map(|e| e.to_string()).unwrap_or_default();
+        // A plugin installed under `data`: an executable a runner accepts, its state asked for.
+        let stateful = |data: &Path| {
+            let dir = data.join("plugins").join("p");
+            std::fs::create_dir_all(&dir).unwrap();
+            let p = plugin_in(
+                &dir,
+                SandboxGrant {
+                    state: true,
+                    ..SandboxGrant::default()
+                },
+            );
+            std::fs::write(&p.exec, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&p.exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        let exec_dir = odd("exec");
+        std::fs::create_dir(&exec_dir).unwrap();
+        let open_exec = plugin_in(&exec_dir, SandboxGrant::default());
+        std::fs::write(&open_exec.exec, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&open_exec.exec, std::fs::Permissions::from_mode(0o775)).unwrap();
+
+        let blocked = odd("blocked");
+        let unmade = stateful(&blocked);
+        std::fs::write(blocked.join("plugin-state"), b"").unwrap();
+
+        let open = stateful(&odd("open"));
+        let state = state_dir(&open).expect("a state directory");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let missing = plugin_in(
+            &odd("hand-placed"),
+            SandboxGrant {
+                programs: vec!["sbx-no-such-program".to_string()],
+                ..SandboxGrant::default()
+            },
+        );
+
+        let store_path = PathBuf::from(format!("/nix/store/aaa-x\n{FORGED}/bin/x"));
+        let queried = |nix_store: Option<PathBuf>, program: &Path| {
+            nix_closure(nix_store, program, None)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+        };
+
+        let said = [
+            (
+                "an executable refused",
+                "refusing to run the plugin ",
+                refused(cage_spec_for(&plan_for(&open_exec, "test://x"))),
+            ),
+            (
+                "a state directory not made",
+                "could not create the state directory",
+                refused(cage_spec_for(&plan_for(&unmade, "test://x"))),
+            ),
+            (
+                "a state directory refused",
+                "refusing the state directory",
+                refused(cage_spec_for(&plan_for(&open, "test://x"))),
+            ),
+            (
+                "a program on neither PATH nor the store",
+                "sbx plugins rm ",
+                resolve_programs(&plan_for(&missing, "test://x"))
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default(),
+            ),
+            (
+                "no nix-store to read a closure with",
+                "is a nix store path",
+                queried(None, &store_path),
+            ),
+            (
+                "a nix-store that cannot run",
+                "could not run ",
+                queried(
+                    Some(odd("engine").join("nix-store")),
+                    Path::new("/nix/store/aaa-x/bin/x"),
+                ),
+            ),
+            (
+                "a closure nix-store could not read",
+                "could not read the store paths",
+                queried(Some(PathBuf::from("/bin/false")), &store_path),
+            ),
+            (
+                "a PATH candidate passed over",
+                "ignoring ",
+                passed_over(&odd("passed").join("x"), "x", "world-writable"),
+            ),
+            (
+                "a PATH candidate preferred",
+                "rather than",
+                preferred_over("x", &odd("loadable").join("x"), &odd("first").join("x")),
+            ),
+            (
+                "a program outside the userland",
+                "outside the host userland",
+                outside_userland("x", &odd("outside").join("x")),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (site, phrase, message) in &said {
+            if !message.contains(phrase) {
+                failures.push(format!("{site}: not reached, got {message:?}"));
+            } else if message.lines().any(|line| line.starts_with(FORGED)) {
+                failures.push(format!("{site}: starts a line of its own: {message:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }
