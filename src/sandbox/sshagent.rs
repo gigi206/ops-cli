@@ -909,6 +909,19 @@ fn admit<S: Read + Write>(host: &mut S, filter: &Filter) -> io::Result<Admission
     Ok(Admission { admitted, withheld })
 }
 
+/// The warning [`start`] gives when the socket `sbx ssh-agent log` reads the broker's decisions
+/// through cannot be stood up: the broker runs, and nothing reads what it decided. The socket lies
+/// under sbx's data directory, which the environment places, so it is written the way
+/// [`crate::diag::visible_path`] writes it: a line break in that directory must not start a line
+/// that reads as sbx's own.
+fn unreadable_log_warning(control_uds: &Path, e: &io::Error) -> String {
+    format!(
+        "the ssh-agent broker is running, but its decisions cannot be read \
+         (`{}`: {e}) — `sbx ssh-agent log` will report no broker for this session",
+        crate::diag::visible_path(control_uds)
+    )
+}
+
 /// Stand up the broker: bind its socket under the data directory, serve it, and return what the
 /// cage needs to reach it.
 ///
@@ -952,11 +965,7 @@ pub(crate) fn start(
     if let Err(e) = super::lens::bind_and_serve(&control_uds, move |control| {
         super::sshagent_control::serve(control, served)
     }) {
-        crate::diag::warn(&format!(
-            "the ssh-agent broker is running, but its decisions cannot be read \
-             (`{}`: {e}) — `sbx ssh-agent log` will report no broker for this session",
-            control_uds.display()
-        ));
+        crate::diag::warn(&unreadable_log_warning(&control_uds, &e));
     }
 
     let filter = Filter::new(allow);
@@ -2102,5 +2111,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parse_identities(&reply).unwrap(), vec![]);
+    }
+
+    /// The warning a launch gives when the broker's decision record cannot be stood up names its
+    /// control socket, which lies under sbx's data directory: a line break in that directory is
+    /// written out rather than starting a line that reads as sbx's own.
+    #[test]
+    fn the_control_socket_an_agent_warning_names_is_written_out() {
+        const FORGED: &str = "sbx: note: forged";
+        let data = PathBuf::from(format!("/data/o\n{FORGED}"));
+        let socket = crate::sandbox::sshagent_control::agent_control_socket(&data, 7);
+        let said = unreadable_log_warning(&socket, &io::Error::from_raw_os_error(libc::EACCES));
+        assert!(said.contains("its decisions cannot be read"), "{said:?}");
+        assert!(
+            !said.lines().any(|l| l.starts_with(FORGED)),
+            "a line of the warning reads as sbx's own: {said:?}"
+        );
     }
 }
