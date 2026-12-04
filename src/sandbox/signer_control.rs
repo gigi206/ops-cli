@@ -249,6 +249,19 @@ impl Drop for SignerFeed {
     }
 }
 
+/// The warning [`stand_up_feed`] gives when the socket `sbx logs --feed signer` reads cannot be
+/// stood up: credentials are still signed, and nothing reads what was signed. The socket lies under
+/// sbx's data directory, which the environment places, so it is written the way
+/// [`crate::diag::visible_path`] writes it: a line break in that directory must not start a line
+/// that reads as sbx's own.
+fn unreadable_feed_warning(control_uds: &Path, e: &io::Error) -> String {
+    format!(
+        "credentials will be signed, but what was signed cannot be read (`{}`: {e}) — \
+         `sbx logs --feed signer` will report no signer for this session",
+        crate::diag::visible_path(control_uds)
+    )
+}
+
 /// Stand up the session's signer record: the shared ring, and the socket
 /// `sbx logs --feed signer` reads it through.
 ///
@@ -275,11 +288,7 @@ pub(crate) fn stand_up_feed(
     match bound {
         Ok(()) => (ring, Some(SignerFeed { control_uds })),
         Err(e) => {
-            crate::diag::warn(&format!(
-                "credentials will be signed, but what was signed cannot be read (`{}`: {e}) — \
-                 `sbx logs --feed signer` will report no signer for this session",
-                control_uds.display()
-            ));
+            crate::diag::warn(&unreadable_feed_warning(&control_uds, &e));
             (ring, None)
         }
     }
@@ -665,5 +674,21 @@ mod tests {
             SignerEvent::parse_line(line.trim_end()).expect("a redacted line must still parse");
         assert_eq!(back.seq, 4);
         assert_eq!(back.detail, "GET s3.amazonaws.com ${API_TOKEN}");
+    }
+
+    /// The warning a launch gives when the signer feed cannot be stood up names the feed's control
+    /// socket, which lies under sbx's data directory: a line break in that directory is written out
+    /// rather than starting a line that reads as sbx's own.
+    #[test]
+    fn the_feed_socket_a_signer_warning_names_is_written_out() {
+        const FORGED: &str = "sbx: note: forged";
+        let data = PathBuf::from(format!("/data/o\n{FORGED}"));
+        let socket = signer_control_socket(&data, 7);
+        let said = unreadable_feed_warning(&socket, &io::Error::from_raw_os_error(libc::EACCES));
+        assert!(said.contains("what was signed cannot be read"), "{said:?}");
+        assert!(
+            !said.lines().any(|l| l.starts_with(FORGED)),
+            "a line of the warning reads as sbx's own: {said:?}"
+        );
     }
 }
