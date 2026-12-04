@@ -477,12 +477,19 @@ fn first_trusted(
         match verdict(&cand) {
             None => return Some(cand),
             Some(why) if why.is_empty() => {}
-            Some(why) => {
-                crate::diag::warn(&format!("ignoring {} for `{name}` ({why})", cand.display()));
-            }
+            Some(why) => crate::diag::warn(&skipped_candidate(&cand, name, &why)),
         }
     }
     None
+}
+
+/// The warning for a `PATH` candidate [`first_trusted`] skips, and why. The path is a `PATH`
+/// entry's, the environment's, so a line break in it is written out.
+fn skipped_candidate(cand: &Path, name: &str, why: &str) -> String {
+    format!(
+        "ignoring {} for `{name}` ({why})",
+        crate::diag::visible_path(cand)
+    )
 }
 
 /// Probe a candidate engine path: absent, present-but-untrusted, or trusted. Metadata is read
@@ -817,41 +824,64 @@ pub(crate) fn resolve_git() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    /// A refused engine override is named by the path its variable gives, and the variable is the
-    /// invoker's to set: a line break in the path, or in the refused sibling's, is written out
-    /// rather than starting a line that reads as sbx's.
+    /// Every path an engine message names is written out, so a line feed in it cannot start a line
+    /// that reads as sbx's: an override's path and the sibling refused beside it, which the
+    /// invoker's variable names, and a `PATH` candidate the trusted scan skips, which the
+    /// environment's `PATH` names. One row per site, every row judged before failing.
     #[test]
-    fn a_refused_engine_override_is_named_written_out() {
-        let forged = "sbx: note: forged";
-        let path = PathBuf::from(format!("/opt/nix\n{forged}/bin/nix"));
+    fn every_path_an_engine_message_names_is_written_out() {
+        const FORGED: &str = "sbx: note: forged";
+        let path = PathBuf::from(format!("/opt/nix\n{FORGED}/bin/nix"));
         let said = [
-            EngineMiss::Refused {
-                env: ENGINE_OVERRIDE_ENV,
-                path: path.clone(),
-                sibling: None,
-            }
-            .clause("nix"),
-            EngineMiss::Refused {
-                env: ENGINE_OVERRIDE_ENV,
-                path: PathBuf::from("/opt/nix/bin/nix"),
-                sibling: Some(PathBuf::from(format!("/opt/nix/bin\n{forged}/nix-store"))),
-            }
-            .clause("nix"),
-            EngineMiss::Refused {
-                env: ENGINE_OVERRIDE_ENV,
-                path,
-                sibling: Some(PathBuf::from("/opt/nix/bin/nix-store")),
-            }
-            .clause("nix"),
+            (
+                "an override refused",
+                "which sbx will not run",
+                EngineMiss::Refused {
+                    env: ENGINE_OVERRIDE_ENV,
+                    path: path.clone(),
+                    sibling: None,
+                }
+                .clause("nix"),
+            ),
+            (
+                "a sibling refused",
+                "sits beside the",
+                EngineMiss::Refused {
+                    env: ENGINE_OVERRIDE_ENV,
+                    path: PathBuf::from("/opt/nix/bin/nix"),
+                    sibling: Some(PathBuf::from(format!("/opt/nix/bin\n{FORGED}/nix-store"))),
+                }
+                .clause("nix"),
+            ),
+            (
+                "the override a refused sibling sits beside",
+                "sits beside the",
+                EngineMiss::Refused {
+                    env: ENGINE_OVERRIDE_ENV,
+                    path,
+                    sibling: Some(PathBuf::from("/opt/nix/bin/nix-store")),
+                }
+                .clause("nix"),
+            ),
+            (
+                "a PATH candidate skipped",
+                "for `nft` (world-writable)",
+                skipped_candidate(
+                    Path::new(&format!("/opt/bin\n{FORGED}/nft")),
+                    "nft",
+                    "world-writable",
+                ),
+            ),
         ];
-        let failed: Vec<&String> = said
-            .iter()
-            .filter(|text| {
-                !text.starts_with("nix refused")
-                    || text.lines().any(|line| line.starts_with(forged))
-            })
-            .collect();
-        assert!(failed.is_empty(), "{failed:#?}");
+        let mut failures = Vec::new();
+        for (site, phrase, message) in &said {
+            if !message.contains(phrase) {
+                failures.push(format!("{site}: not reached, got {message:?}"));
+            } else if message.lines().any(|line| line.starts_with(FORGED)) {
+                failures.push(format!("{site}: starts a line of its own: {message:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
     use crate::testutil::TmpDir;
 
