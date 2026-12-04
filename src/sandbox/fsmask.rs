@@ -53,7 +53,7 @@
 use super::binds::ExtraBind;
 use super::spec::Mount;
 use crate::config::fspolicy::{FsPolicy, has_wildcard, matches_component};
-use crate::diag::visible;
+use crate::diag::{visible, visible_path};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -3435,7 +3435,7 @@ pub(crate) fn create_absent_dirs(expanded: &Expanded) -> io::Result<()> {
             let not_a_directory = |e: io::Error| match e.raw_os_error() {
                 Some(libc::ELOOP | libc::ENOTDIR) => io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    format!("{} is not a directory", at.display()),
+                    format!("{} is not a directory", visible_path(&at)),
                 ),
                 _ => e,
             };
@@ -5133,6 +5133,34 @@ mod tests {
             !elsewhere.join("sub").exists(),
             "nothing made through the link"
         );
+    }
+
+    /// The component in the way of a directory mask the launch makes is named the way
+    /// `diag::visible_path` writes it: the project's path is whatever whoever created it spelled,
+    /// and a line break in it would start a line that reads as sbx's own. A `core.hooksPath` that
+    /// climbs out of an absent directory into a file reaches this refusal with no race.
+    #[test]
+    fn the_component_in_the_way_of_a_masked_directory_is_written_out() {
+        let forged = "sbx: note: forged";
+        let tmp = TmpDir::new();
+        let root = tmp.path().join(format!("o\n{forged}")).join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("f"), b"").unwrap();
+        let planted = Expanded {
+            readonly: vec![Masked {
+                path: root.join("f/x"),
+                is_dir: true,
+                pattern: String::new(),
+                builtin: true,
+            }],
+            reach: Reach::of(&root, &[], None),
+            ..Expanded::default()
+        };
+        let refusal = create_absent_dirs(&planted)
+            .expect_err("a file where a directory goes")
+            .to_string();
+        assert!(refusal.contains("is not a directory"), "{refusal}");
+        assert!(!refusal.lines().any(|l| l.starts_with(forged)), "{refusal}");
     }
 
     /// `core.hooksPath` inside the project is protected like `.git/hooks` — husky's `.husky/_`,
