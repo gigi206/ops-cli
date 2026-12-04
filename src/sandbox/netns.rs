@@ -1061,7 +1061,9 @@ fn probe_within(
     if status.success() {
         return Probe::Passed;
     }
-    let why = String::from_utf8_lossy(&said).trim().to_string();
+    // On one line: the probe's words are quoted in the warning a launch gives on its terminal and
+    // in `doctor`'s report, where a line break would start a line that reads as sbx's own.
+    let why = super::resolver::one_line(&said);
     let why = match (why.is_empty(), status.code()) {
         (false, _) => why,
         (true, None) => format!("the probe was ended by a signal ({status})"),
@@ -1089,7 +1091,7 @@ const PROBE_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 /// Asked before a launch chooses the holder, never by the holder itself. A configurer that fails
 /// would leave the cage in bwrap's empty namespace anyway, but the cage's `/etc/resolv.conf` names
 /// the tap's resolver only when the holder is chosen, and a cage whose tap could never stand up
-/// would be left with no DNS at all. `Err` carries the probe's words.
+/// would be left with no DNS at all. `Err` carries the probe's words, on one line.
 pub(super) fn probe_namespace(exe: &Path, bwrap: &Path) -> Result<(), String> {
     match probe(exe, bwrap, None) {
         Probe::Passed => Ok(()),
@@ -2273,6 +2275,52 @@ mod tests {
             matches!(&answer, Probe::RulesRefused(why) if why == "nft said no"),
             "an exit other than the namespace's code is rules refused"
         );
+    }
+
+    /// What the probe and `nft` say on their standard error is quoted on one line. The probe's
+    /// words reach the warning a launch gives when sbx cannot configure the cage's network
+    /// namespace, and `nft`'s the one it gives when the capture tap cannot stand up, both on the
+    /// terminal of whoever launched the cage: a line break in either would start a line that reads
+    /// as sbx's own.
+    #[test]
+    fn what_the_probe_and_nft_say_is_written_on_one_line() {
+        const FORGED: &str = "sbx: note: forged";
+        let tmp = crate::testutil::TmpDir::new();
+        let forges = |text: &str| text.lines().any(|line| line.starts_with(FORGED));
+        let mut failures = Vec::new();
+
+        let body = format!(
+            "printf 'the namespace was refused\\n{FORGED}\\n' >&2; exit {}",
+            PROBE_NAMESPACE_REFUSED
+        );
+        let probe = stand_in(&tmp, "probe", &body);
+        let said = loop {
+            match probe_namespace(&probe, Path::new("/bin/false")) {
+                Err(why) if why.contains("Text file busy") => continue,
+                other => break other,
+            }
+        };
+        match said {
+            Err(why) if why.contains("the namespace was refused") && !forges(&why) => {}
+            other => failures.push(format!("probe_namespace: {other:?}")),
+        }
+
+        // It reads the rules first, so the refusal is what it says rather than a closed pipe.
+        let body = format!("cat >/dev/null; printf 'Error: refused\\n{FORGED}\\n' >&2; exit 1");
+        let nft = stand_in(&tmp, "nft", &body);
+        let said = loop {
+            match crate::sandbox::nettap::install_redirect(&nft) {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                other => break other.map_err(|e| e.to_string()),
+            }
+        };
+        match said {
+            Err(why) if why.contains("nft refused the redirect rules") && !forges(&why) => {}
+            other => failures.push(format!("install_redirect: {other:?}")),
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// bwrap's report is read only as far as its bound while waiting for the child's pid: a report

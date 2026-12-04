@@ -241,6 +241,9 @@ const NFT_TABLE: &str = "sbx";
 /// degrades to the environment-variable path alone. The program is installed as a unit, so a kernel
 /// that cannot refuse the uncaptured protocols does not capture either, and the cage keeps the
 /// routeless behaviour it had before the tap existed.
+///
+/// `Err` quotes what `nft` said on one line: it reaches the warning a launch gives on its terminal
+/// when the capture cannot stand up, where a line break would start a line that reads as sbx's own.
 pub(crate) fn install_redirect(nft: &Path) -> io::Result<()> {
     let mut child = std::process::Command::new(nft)
         .arg("-f")
@@ -260,7 +263,7 @@ pub(crate) fn install_redirect(nft: &Path) -> io::Result<()> {
     }
     Err(io::Error::other(format!(
         "nft refused the redirect rules: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
+        super::resolver::one_line(&out.stderr)
     )))
 }
 
