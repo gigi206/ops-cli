@@ -143,10 +143,7 @@ fn detached_child(
     let log = match open_detach_log(&log_path) {
         Ok(f) => f,
         Err(e) => {
-            crate::diag::error(&format!(
-                "sbx: cannot open the session log {}: {e}",
-                log_path.display()
-            ));
+            crate::diag::error(&unopened_log(&log_path, &e));
             fail_detached(write_fd, guard);
         }
     };
@@ -248,10 +245,7 @@ fn detach_parent(
     let read = pipe.read(&mut byte);
     if let Some(recorded) = readiness(matches!(read, Ok(1)).then_some(byte[0])) {
         let log = detach_log_path(data_dir, child as u32);
-        crate::diag::error(&format!(
-            "sbx: started `{label}` as detached session {child} (logs: {})",
-            log.display()
-        ));
+        crate::diag::error(&started_announcement(label, child, &log));
         crate::diag::hint(&started_hint(child, recorded));
         ExitCode::SUCCESS
     } else {
@@ -295,6 +289,28 @@ fn ready_byte(recorded: bool) -> u8 {
     } else {
         DETACH_READY_UNRECORDED
     }
+}
+
+/// What the daemon says when the session log at `path` cannot be opened, for the reason `e`.
+///
+/// The log is under the data directory, which the environment names (`SBX_DATA_DIR`,
+/// `XDG_DATA_HOME` or `HOME`), so its path is written the way [`crate::diag::visible_path`]
+/// writes it: a line break in it would start a line that reads as sbx's own.
+fn unopened_log(path: &Path, e: &io::Error) -> String {
+    format!(
+        "sbx: cannot open the session log {}: {e}",
+        crate::diag::visible_path(path)
+    )
+}
+
+/// What the parent says once detached session `child` runs `label`, its output going to `log`.
+///
+/// `log` is under the data directory, and is written the way [`unopened_log`] writes it.
+fn started_announcement(label: &str, child: libc::pid_t, log: &Path) -> String {
+    format!(
+        "sbx: started `{label}` as detached session {child} (logs: {})",
+        crate::diag::visible_path(log)
+    )
 }
 
 /// The verbs the parent names after announcing detached session `child`.

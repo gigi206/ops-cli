@@ -450,3 +450,34 @@ fn the_daemon_writes_the_readiness_its_parent_reads() {
         assert_eq!(readiness(written.first().copied()), Some(recorded));
     }
 }
+
+/// What a detached launch says of its session log names the log's path, which is under the data
+/// directory the environment names (`SBX_DATA_DIR`, `XDG_DATA_HOME` or `HOME`): a line break
+/// there is written out, or it would start a line that reads as sbx's own.
+#[test]
+fn the_session_log_a_detached_launch_names_is_written_out() {
+    const FORGED: &str = "sbx: note: forged";
+    let data = PathBuf::from(format!("/data/o\n{FORGED}"));
+    let log = detach_log_path(&data, 4242);
+    let written = format!("/data/o\\x0a{FORGED}/logs/4242.log");
+    let refused = io::Error::from_raw_os_error(libc::EACCES);
+    let mut failures = Vec::new();
+    for (site, said, phrase) in [
+        (
+            "unopened_log",
+            unopened_log(&log, &refused),
+            "sbx: cannot open the session log ",
+        ),
+        (
+            "started_announcement",
+            started_announcement("demo", 4242, &log),
+            "sbx: started `demo` as detached session 4242 (logs: ",
+        ),
+    ] {
+        let forges = said.lines().any(|line| line.starts_with(FORGED));
+        if forges || !said.contains(phrase) || !said.contains(&written) {
+            failures.push(format!("{site}: {said:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
