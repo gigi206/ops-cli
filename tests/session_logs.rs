@@ -212,6 +212,59 @@ fn an_unreadable_registry_leaves_the_state_unknown_and_refuses_a_follow() {
     }
 }
 
+/// What a reading says about a log it cannot show names the log's path, which is under the data
+/// directory, and that is whatever `SBX_DATA_DIR`, `XDG_DATA_HOME` or `HOME` named: a line
+/// break in it must not start a line that reads as sbx's own. One case per sentence that cites the
+/// path: a log that cannot be opened, one whose header cannot be scanned, and one that is not
+/// there, with the registry read and with it unreadable. Every case runs before the test fails, so
+/// a failure names each one that broke.
+#[test]
+fn the_log_path_a_reading_cites_is_written_out() {
+    // The data directory's name holds a line break and a mark, and the fixture appends
+    // `-<pid>-<counter>` to it: a line the break let through starts with `forged`.
+    let data = Data::new("\nsbx: note");
+    let forged = "sbx: note-";
+    assert!(
+        data.0.path().to_string_lossy().contains("\nsbx: note-"),
+        "the fixture's name lost the mark: {:?}",
+        data.0.path()
+    );
+    // A link to itself fails to open, and a directory opens but fails to be read.
+    std::os::unix::fs::symlink("4242.log", data.log(4242)).expect("link a log to itself");
+    std::fs::create_dir(data.log(4343)).expect("make a directory where a log goes");
+
+    let mut failures = Vec::new();
+    let mut check = |args: &[&str], code: i32, says: &str| {
+        let o = sbx_in(data.0.path(), args);
+        let e = err(&o);
+        if o.status.code() != Some(code)
+            || !e.contains(says)
+            || !e.contains(forged)
+            || e.lines().any(|l| l.starts_with(forged))
+        {
+            failures.push(format!("{args:?}: exit {:?}\n{e}", o.status.code()));
+        }
+    };
+    check(
+        &["session", "logs", "4242"],
+        1,
+        "cannot read the session log",
+    );
+    check(
+        &["session", "logs", "4343", "--all"],
+        1,
+        "cannot scan the session log",
+    );
+    check(&["session", "logs", "9999"], 2, "no log for session 9999");
+    std::fs::write(data.0.join("sessions"), b"not a directory").expect("write the registry");
+    check(
+        &["session", "logs", "9999"],
+        1,
+        "cannot read the session registry",
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// The same shapes with a session past the read window: the answers must not change, and the note
 /// must still name when the session started.
 ///

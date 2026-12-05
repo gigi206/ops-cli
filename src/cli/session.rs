@@ -678,11 +678,12 @@ fn logs_cmd(args: &[OsString]) -> ExitCode {
     // every verb's unwritable output is (`crate::cli::note_output_failure`): a reader that walked
     // away (`… | head`) leaves exit 0, since Rust ignores `SIGPIPE` and the write error is the only
     // notice of it, and anything else, a full disk under `> file`, is said once and exits 1. A log
-    // that cannot be read is a failure of its own, named by its path.
+    // that cannot be read is a failure of its own, named by its path, written out: the path is
+    // under the data directory the environment names, and a line break in it must not start a line.
     let unreadable = |e: std::io::Error| {
         diag::error(&format!(
             "sbx: cannot read the session log {}: {e}",
-            path.display()
+            diag::visible_path(&path)
         ));
         ExitCode::FAILURE
     };
@@ -714,13 +715,7 @@ fn logs_cmd(args: &[OsString]) -> ExitCode {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return explain_missing_log(data_dir, parsed.id, &path);
         }
-        Err(e) => {
-            diag::error(&format!(
-                "sbx: cannot read the session log {}: {e}",
-                path.display()
-            ));
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return unreadable(e),
     };
 
     // Sample liveness before printing, so the note describes the state the output belongs to.
@@ -739,7 +734,7 @@ fn logs_cmd(args: &[OsString]) -> ExitCode {
             Err(e) => {
                 diag::error(&format!(
                     "sbx: cannot scan the session log {} for its header: {e}",
-                    path.display()
+                    diag::visible_path(&path)
                 ));
                 return ExitCode::FAILURE;
             }
@@ -857,7 +852,7 @@ fn explain_missing_log(data_dir: &Path, id: u32, path: &Path) -> ExitCode {
             diag::error(&format!(
                 "sbx: no log for session {id} ({}) — {why}, so whether that session runs is not \
                  known.",
-                path.display()
+                diag::visible_path(path)
             ));
             return ExitCode::FAILURE;
         }
@@ -876,7 +871,7 @@ fn explain_missing_log(data_dir: &Path, id: u32, path: &Path) -> ExitCode {
         _ => {
             diag::error(&format!(
                 "sbx: no log for session {id} ({}).",
-                path.display()
+                diag::visible_path(path)
             ));
             diag::hint(
                 "       `sbx session ls` lists the live sessions and whether each one is detached.",
