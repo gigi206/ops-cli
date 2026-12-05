@@ -446,10 +446,9 @@ fn run_windows_watch(home: &Path, stdout: std::process::ChildStdout) {
 /// there trains its reader to ignore the one that matters, so the three shapes that race names
 /// are swallowed and everything else is reported.
 ///
-/// A free function because the decision is the testable half of a thread whose emission is not:
-/// proving the warning reaches a terminal would mean capturing `diag::warn` across the relay
-/// thread with a live bus behind it. The predicate is where the judgement lives, so it is the part
-/// a test can hold to its word.
+/// A free function so each shape can be named to a test without a bus going away under a relay:
+/// the predicate is where the judgement lives, so it is the part a test holds to its word. The
+/// warning itself is read from a relay run in a process of its own.
 fn bus_error_is_a_teardown_race(msg: &str) -> bool {
     const TEARDOWN: [&str; 3] = ["Connection refused", "Broken pipe", "reset by peer"];
     TEARDOWN.iter().any(|shape| msg.contains(shape))
@@ -476,9 +475,13 @@ fn run_relay(
         if let Err(e) = zbus::block_on(run_portal(home, shutdown))
             && !bus_error_is_a_teardown_race(&e.to_string())
         {
+            // The error can quote what the environment wrote: the bus library quotes the part of
+            // the host bus's address ($DBUS_SESSION_BUS_ADDRESS) it refuses as written. A line
+            // break in it must not start a line that reads as sbx's own.
             diag::warn(&format!(
-                "`dbus = true`: the live-theme relay stopped ({e}) — the app keeps its \
-                 at-launch theme"
+                "`dbus = true`: the live-theme relay stopped ({}) — the app keeps its \
+                 at-launch theme",
+                diag::visible(&e.to_string())
             ));
         }
         return;
@@ -897,6 +900,70 @@ mod tests {
                     "the relay took {took:?} to end with its launch"
                 ))),
             }
+        });
+    }
+
+    /// The line a host bus address forges in
+    /// [`a_host_bus_address_a_relay_stops_on_is_written_out`].
+    const FORGED_NOTE: &str = "sbx: note: forged";
+
+    /// The host bus's address is the environment's (`DBUS_SESSION_BUS_ADDRESS`), and the bus
+    /// library quotes the `tcp` family it refuses in it as written: the warning the relay stops
+    /// with writes the error out, so a line break in the address starts no line that reads as
+    /// sbx's own. Run alone, so the process's session bus address can be that one.
+    #[test]
+    fn a_host_bus_address_a_relay_stops_on_is_written_out() {
+        let dir = crate::testutil::TmpDir::new();
+        let ran = crate::testutil::run_within(
+            crate::testutil::alone(
+                concat!(module_path!(), "::a_relay_on_an_address_that_breaks_a_line"),
+                dir.path(),
+            )
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("tcp:host=localhost,port=1,family=ipv4\n{FORGED_NOTE}"),
+            )
+            .stdin(std::process::Stdio::null()),
+            "the relay on a host bus address that breaks a line",
+        );
+        assert!(
+            ran.ended_well(),
+            "the process ended with {}: {}{}",
+            ran.status,
+            ran.stdout,
+            ran.stderr
+        );
+        assert!(
+            ran.stderr.contains("the live-theme relay stopped") && ran.stderr.contains(FORGED_NOTE),
+            "the relay did not stop on the address it was given: {}",
+            ran.stderr
+        );
+        assert!(
+            !ran.stderr.lines().any(|l| l.starts_with(FORGED_NOTE)),
+            "a line of the warning reads as sbx's own: {}",
+            ran.stderr
+        );
+    }
+
+    /// The relay run by [`a_host_bus_address_a_relay_stops_on_is_written_out`], told the portal
+    /// answered so it follows the bus on any host; anywhere else it does nothing. It is waited for
+    /// until it stops on its own, since a teardown that came first would end it without a word.
+    #[test]
+    #[ignore = "run alone, on a session bus address of the test that runs it"]
+    fn a_relay_on_an_address_that_breaks_a_line() {
+        crate::testutil::when_run_alone(|dir| {
+            let home = Path::new(dir).join("home");
+            std::fs::create_dir_all(&home)?;
+            let relay = ThemeRelay::start(home, true);
+            let started = std::time::Instant::now();
+            while !relay.handle.as_ref().is_some_and(JoinHandle::is_finished) {
+                if started.elapsed() >= std::time::Duration::from_secs(5) {
+                    return Err(std::io::Error::other("the relay did not stop on its own"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            drop(relay);
+            Ok(())
         });
     }
 
