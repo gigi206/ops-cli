@@ -1557,6 +1557,40 @@ fn a_reused_pid_reads_one_session_across_every_feed() {
     );
 }
 
+/// A finished session's view that cannot read its record names the record's path, which lies under
+/// sbx's data directory, and that is whatever `XDG_DATA_HOME` named: a line break in it must not
+/// start a line that reads as sbx's own. The record is there and belongs to this project; an event
+/// line that is not UTF-8 is what fails the read.
+#[test]
+fn the_record_path_a_view_cannot_read_is_written_out() {
+    const FORGED: &str = "sbx: note: forged";
+    let dir = TmpDir::new("l");
+    let data = dir.path().join(format!("o\n{FORGED}"));
+    let project = TmpDir::new("p");
+    let canon = std::fs::canonicalize(project.path()).unwrap();
+    let lens_dir = data.join("sbx").join("fs");
+    std::fs::create_dir_all(&lens_dir).unwrap();
+    let mut record = format!("project={}\n", canon.display()).into_bytes();
+    record.extend_from_slice(b"event seq=1 at=1700000000100 kind=write path=\xff\n");
+    std::fs::write(lens_dir.join("record-7-100.log"), record).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+        .args(["fs", "logs", "7"])
+        .current_dir(&canon)
+        .env("XDG_DATA_HOME", &data)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the recorded view");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("cannot read the session record"), "{err}");
+    assert!(err.contains(FORGED), "the path is named: {err}");
+    assert!(
+        !err.lines().any(|l| l.starts_with(FORGED)),
+        "a line of the refusal reads as sbx's own: {err}"
+    );
+}
+
 /// With no id the scope is this project. Another project's session is live on the same machine in
 /// nearly every real case, and answering with it hides the listing that makes a finished session
 /// nameable: a foreground `sbx run` never printed its pid, and a record is in no other view.

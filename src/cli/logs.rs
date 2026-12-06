@@ -463,7 +463,7 @@ fn record_view<E: crate::sandbox::lens::Event>(
             diag::error(&format!(
                 "sbx: {}: cannot read the session record {}: {e}",
                 view.verb,
-                path.display()
+                diag::visible_path(path)
             ));
             return ExitCode::FAILURE;
         }
