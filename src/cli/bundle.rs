@@ -131,7 +131,10 @@ fn bundle_rm(args: &[OsString]) -> ExitCode {
                 absent = true;
             }
             Err(e) => {
-                diag::error(&format!("sbx: cannot remove {}: {e}", path.display()));
+                diag::error(&format!(
+                    "sbx: cannot remove {}: {e}",
+                    diag::visible_path(&path)
+                ));
                 had_error = true;
             }
         }

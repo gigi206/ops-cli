@@ -2747,7 +2747,7 @@ fn the_destination_an_export_cannot_write_is_written_out() {
 fn a_config_directory_a_message_names_is_written_out() {
     let forged = "sbx: note: forged";
     let mut failed = Vec::new();
-    for row in 0..9 {
+    for row in 0..10 {
         let fx = Project::new("app");
         let config = fx.config_home.path().join(format!("o\n{forged}"));
         let apps = config.join("sbx/apps");
@@ -2824,6 +2824,10 @@ fn a_config_directory_a_message_names_is_written_out() {
             7 => {
                 std::fs::create_dir(apps.join("demo.toml")).unwrap();
                 (cmd(&["app", "rm", "demo", "--purge"]), "cannot remove")
+            }
+            8 => {
+                std::fs::create_dir(bundles.join("demo.toml")).unwrap();
+                (cmd(&["bundle", "rm", "demo"]), "cannot remove")
             }
             _ => {
                 std::fs::remove_dir(&apps).unwrap();
