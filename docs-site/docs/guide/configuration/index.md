@@ -111,7 +111,7 @@ The global config and imported app profiles are **trusted by location**; a proje
 | `[notify]` | security | [notify](notify) |
 | `[service]` | security | [service](service) |
 | `[open]` | security | [open](open) |
-| `[broker.<name>]` | security (global-only) | [broker](broker) |
+| `[broker.<name>]` | security; `socket` and `secret` global only | [broker](broker) |
 | `[secret]` | security | [secret](secret) |
 | `[redact]` | security | [redaction](../secrets/redaction#the-length-floor) |
 | `[observe]` | security | [observe](observe) |

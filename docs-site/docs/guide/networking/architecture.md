@@ -693,7 +693,8 @@ not read as one),
 [reserved for other programs](../configuration/network#destinations-reserved-for-named-programs-reserve)),
 `signer-body-too-large`, `body-buffer-cap`,
 `connection-cap`, `supervisor-busy` (the supervisor was already opening as many
-connections as it opens at once, twice `[network] max_connections`), `splice-cap` (the
+connections as it opens at once, twice `[network] max_connections`, or could not start
+the thread to open this one), `splice-cap` (the
 concurrent raw `tcp://` tunnel ceiling),
 `injected-header-invalid`, and the transport-side `dns-failure`, `upstream-unreachable`,
 `upstream-cert-rejected`, `upstream-http2-unsupported`, `upstream-closed`,
@@ -721,7 +722,8 @@ that, immediate `asked-denied`), 128 concurrent raw `tcp://` splices (`503 splic
 and 8 interim `1xx` heads per exchange (`502 interim-head-cap`). A `connection-cap`
 refusal is answered on accept, under 50ms, before the request is even read. Bodies held
 for pool reuse stay under 256 KiB per body; past that they stream. The request-body
-budget is 16 times the per-request cap, floored by available memory.
+budget is 16 times the per-request cap, capped at a sixteenth of the host's memory and
+never below the per-request cap itself.
 
 On an `http2` host three more reasons exist: `http2-handshake` (a TLS handshake that
 failed or did not complete within the socket timeout: no common ALPN, a client that

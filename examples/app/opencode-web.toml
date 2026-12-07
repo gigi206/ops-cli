@@ -66,7 +66,7 @@ forward = [4096]
 #
 # THE BUNDLE IS NOT IN THIS FILE — import it too, in either order:
 #     sbx bundle import examples/bundle/opencode.toml
-# Without it the launch warns that the bundle is undeclared and the agent is simply absent.
+# Without it `sbx app run` refuses the launch, naming the bundle that is not declared.
 use = ["opencode"]
 
 # No `[packages]` here: the agent's package comes from its bundle — see `use` above.

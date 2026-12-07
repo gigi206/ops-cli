@@ -86,7 +86,7 @@ contract = { arg = "--ide-guidelines" }
 #
 # THE BUNDLE IS NOT IN THIS FILE — import it too, in either order:
 #     sbx bundle import examples/bundle/junie.toml
-# Without it the launch warns that the bundle is undeclared and the agent is simply absent.
+# Without it `sbx app run` refuses the launch, naming the bundle that is not declared.
 use = ["junie"]
 
 # No `[packages]` here: the agent's packages come from its bundle — see `use` above.

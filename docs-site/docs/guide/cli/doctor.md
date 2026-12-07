@@ -5,11 +5,11 @@ description: "Verify the runtime prerequisites, and report the store location an
 # `sbx doctor`
 
 ```
-sbx doctor
+sbx doctor [--json]
 ```
 
-Verify the runtime prerequisites before anything can run. Takes no argument: anything
-extra is refused (usage, exit 2).
+Verify the runtime prerequisites before anything can run. Takes no argument other than
+`--json`: anything extra is refused (usage, exit 2).
 
 Checks the load-bearing requirements: capability-bearing unprivileged user namespaces
 (the security boundary everything rests on), the bubblewrap engine, and the nix binary
@@ -31,6 +31,15 @@ reboot. And it flags a volume pointer (`storage.toml`) that cannot be read, whic
 refuses on, rather than reporting the data directory as local, and an image the pointer names that
 is gone or whose state cannot be read, rather than calling it unmounted.
 
+| Option | Meaning |
+|---|---|
+| `--json` | print the same checks as a document instead of the report |
+
+The document holds every check with its `name`, its `status` (`ok`, `warn` or `fail`), its
+`detail` and its `notes` (the context lines printed under it), plus the `remediation` hints
+and a single `ok` boolean, true when there is no remediation to give. The exit status is the
+same either way.
+
 For the full explanation of each check, see
 [`sbx doctor` and prerequisites](../getting-started/doctor).
 
@@ -39,10 +48,12 @@ For the full explanation of each check, see
 ```sh
 sbx doctor                     # the preflight, before anything else
 sbx doctor && sbx run -- ./ci.sh   # gate a script on a usable host
+sbx doctor --json | jq -e .ok > /dev/null || echo "this host cannot run sbx"
 ```
 
 `doctor` exits non-zero when a load-bearing requirement is missing, so the second
-form is the way to make a CI job fail on the preflight rather than mid-launch. A
+form is the way to make a CI job fail on the preflight rather than mid-launch. The third
+reads the same verdict from the document, which also carries what to do about it. A
 run through the [sample output](../getting-started/doctor#a-passing-host) shows what
 each line asserts.
 

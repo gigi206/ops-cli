@@ -5,7 +5,7 @@ description: "The credential inventory this configuration declares, by name and 
 # `sbx secret`
 
 ```
-sbx secret list [-a|--app <name>] [--sources]
+sbx secret list [-a|--app <name>] [--sources] [--json]
 ```
 
 The **credential inventory** this configuration declares: by name, and what each is for.

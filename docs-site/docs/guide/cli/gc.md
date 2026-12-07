@@ -141,7 +141,8 @@ detached session killed later), and the cleanup does not run then.
 So every launch first sweeps whatever its predecessors left, identifying a leftover by
 its launcher pid: an entry whose pid is gone is removed, one whose pid is still live is
 never touched. `sbx gc --all` runs the same sweep, for a data directory nothing launches
-from any more.
+from any more. It also prunes the session records whose session is gone, and says how many
+it pruned.
 
 **Per-session egress statistics are folded, never swept.** They outlive their session by
 design, they are the data [`sbx net stats`](net) aggregates, so removing them would

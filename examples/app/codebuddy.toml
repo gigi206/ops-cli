@@ -87,7 +87,7 @@ exec codebuddy "$@"
 #
 # THE BUNDLE IS NOT IN THIS FILE — import it too, in either order:
 #     sbx bundle import examples/bundle/codebuddy.toml
-# Without it the launch warns that the bundle is undeclared and the agent is simply absent.
+# Without it `sbx app run` refuses the launch, naming the bundle that is not declared.
 use = ["codebuddy"]
 
 # No `[packages]` here: the agent's package comes from its bundle — see `use` above.

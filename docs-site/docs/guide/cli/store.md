@@ -30,7 +30,7 @@ sbx store — /home/you/.local/share/sbx (34.4 GiB, 589 948 inodes)
   apps/              13.1 GiB  201 874 inodes  global app homes (one per app, shared across projects)
   projects/          10.7 GiB  156 824 inodes  per-project runtime trees (store, home, locks)
   store/             10.6 GiB  230 342 inodes  shared daemonless nix store (the `nix --store` target)
-  engine/            38.8 MiB        6 inodes  embedded nix + bwrap engines sbx materializes
+  engine/            38.8 MiB        6 inodes  embedded engines and the exec shim sbx materializes
   …
 
   shared store: 5 310 realised path(s), 167 256 file(s) deduplicated into `.links`

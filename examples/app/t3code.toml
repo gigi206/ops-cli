@@ -152,7 +152,7 @@ dbus = true
 # reads from one declaration shared with that agent's own profile. IMPORT THE BUNDLE TOO — it is not
 # in this file:
 #     sbx bundle import examples/bundle/claude-code.toml
-# Without it the app resolves with a note saying the bundle is undeclared, and T3 finds no agent.
+# Without it `sbx app run` refuses the launch, naming the bundle that is not declared.
 #
 # Note for this profile specifically: now that egress is filtered, a bundle's egress rules LAND in
 # the `[network]` table below rather than being dropped as redundant — so naming `claude-code` here

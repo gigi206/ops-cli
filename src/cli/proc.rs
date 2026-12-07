@@ -177,7 +177,7 @@ fn persist_proc_removal(
 /// `sbx proc pending`, and the proc analogue of `sbx net allow|deny --session`. The supervisor folds
 /// the overlay into every decision (deny wins over any allow), so a `--session deny` cuts a target
 /// immediately and a `--session allow` un-parks one under `ask`. It writes no config (no re-trust) and
-/// dies with the session. Scopes to the current project by default; `-a <app>` / `--all` widen it.
+/// dies with the session. Scopes to the current project; `-a <app>` narrows, `--all` widens it.
 fn proc_inject_session(
     list: config::manage::ProcList,
     rule: &str,

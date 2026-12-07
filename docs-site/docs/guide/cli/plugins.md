@@ -30,6 +30,14 @@ See also: [Plugins](../plugins/) · [Signed plugin stores](../plugins/stores) ·
 
 `install` is a deliberate user act (an agent in the cage cannot run it); the staged
 copy is validated exactly as the launcher will and refused, fail-closed, on any flaw.
+`install` and `store install` also build what `[plugin.<name>] programs` names as `nix:` for a
+program the host does not have (see [Configuring plugins](../plugins/configuring)); a build that
+fails makes the exit code non-zero, with the plugin already in place.
+
+`info` on a built-in scheme (`env`, `file`, `sops`) answers
+`<scheme>: a built-in resolver (compiled into sbx, not a plugin)` and exits 0.
+`verify` exits 1 when a tree changed or cannot be hashed, and 2 for a name no installed plugin
+has; a plugin with no recorded digest is reported as `no digest recorded` without failing.
 
 `info` and `verify` write what a manifest and the host's config chose as text, as
 [`sbx config show`](config) writes a config: a control character or a character that reorders a

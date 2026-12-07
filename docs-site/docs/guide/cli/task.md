@@ -215,7 +215,7 @@ the output, so keep names non-sensitive.
 ## `run`
 
 ```
-sbx task run <name> [--param KEY=VALUE]... [--env KEY=VALUE]... [--detach] [--session <id>] [--json]
+sbx task run <operation> [--param KEY=VALUE]... [--env KEY=VALUE]... [--detach] [--session <id>] [--json]
 ```
 
 Invoke one operation.

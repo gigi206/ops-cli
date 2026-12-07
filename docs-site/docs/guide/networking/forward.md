@@ -105,6 +105,9 @@ forward = ["9200:9119"]
   say, not to guess, which is what `"<host>:<cage>"` is for. Two simultaneous
   `sbx app run codex` logins collide on 1455; the second fails (login is a one-shot,
   acceptable, and remapping it is not the fix, since the redirect is fixed at 1455).
+- **At most 512 connections at once per listener.** A connection past that is closed on
+  accept rather than bridged. A forward bound on both `127.0.0.1` and `[::1]` has a
+  listener on each, so each admits 512.
 - **Orthogonal to egress.** Inbound is a new, declared *inbound* hole; the empty netns and the
   egress allowlist are unchanged. An OAuth flow needs **both**: `forward` for the callback,
   and the provider's host in `[network].allow` so the CLI can reach the authorize endpoint

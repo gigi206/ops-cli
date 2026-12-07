@@ -112,13 +112,14 @@ Putting the entry back is `sbx bundle import --force ~/.config/sbx/bundles/demo.
 A re-import that changes nothing keeps no copy and reports no loss.
 
 Because an import is the one moment you consciously take in another author's data, a
-bundle that would grant **egress, a credential or an install step** is named right after
-the import:
+bundle that would grant anything beyond the tools it installs and their environment
+(**egress, a credential, an install step**, a declared operation, and so on) is named right
+after the import:
 
 ```
-imported 1 bundle(s) into ~/.config/sbx/sbx.toml — added claude-code
-sbx: warning: an app that names these gains their egress, credentials and install steps:
-     claude-code (6 egress rule(s), 1 credential(s)) — inspect with `sbx bundle <name>`
+imported bundle `claude-code` into ~/.config/sbx/bundles/claude-code.toml
+sbx: warning: an app that names these gains everything they declare:
+     claude-code (6 egress rule(s)) — inspect with `sbx bundle <name>`
 ```
 
 Inspect it before an app uses it. An imported bundle is **inert** until an app names it

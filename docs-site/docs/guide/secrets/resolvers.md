@@ -69,6 +69,9 @@ type   = "bearer"
 ```
 
 `sops://<file>#<key>` decrypts an encrypted file host-side and extracts one key.
+Without `#<key>`, `sops://<file>` decrypts the whole file and takes its plaintext
+as the value, so it must decrypt to a single line: a multi-line plaintext is a
+hard error.
 The decryption uses the host-side age/KMS key material, which stays on the host,
 outside the cage. This is the clean demonstration that the SOURCE layer is
 distinct from the SINK: the same first-party HTTP-header broker consumes a value
@@ -208,7 +211,10 @@ them.
 
 What pinning does not do is keep the launch alive. Every declared secret must
 resolve or the launch aborts, so an entry that needs an unavailable vault stops
-it either way. The difference is whether that entry is the only one that
+it either way, unless the entry is
+[`optional = true`](../configuration/secret#a-secret-entrys-fields): its
+destination is then denied for the run and the launch goes on. A roll of an
+app's install steps does the same for every secret. The difference is whether that entry is the only one that
 needed it.
 :::
 

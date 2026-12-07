@@ -29,7 +29,7 @@ See also: [The trust gate](../concepts/trust) · [Configuration overview](../con
 Inside the cage, environment values are layered:
 
 ```
-structural (set by sbx)  <  passthrough (TERM/LANG)  <  sbx-injected  <  config env
+structural (set by sbx)  <  passthrough (TERM/LANG/LC_ALL)  <  sbx-injected  <  config env
 ```
 
 So a trusted config `env` value wins over `sbx`'s own structural defaults. (An
@@ -215,7 +215,7 @@ A host `export API_TOKEN=…` does not reach the cage on its own, which is why t
 ## What the cage inherits
 
 The cage does **not** inherit your host environment. Only a small structural set
-(`TERM`, `LANG`, the paths `sbx` sets, and whatever `env` declares) reaches it: part
+(`TERM`, `LANG`, `LC_ALL`, the paths `sbx` sets, and whatever `env` declares) reaches it: part
 of [confidentiality by absence](../concepts/security-model). So a variable a tool
 needs must be declared in `env` (or injected as a [secret](secret) if it is a
 credential, a credential should **not** go in `env`, which is visible in the cage).

@@ -90,7 +90,7 @@ dbus = true
 #
 # THE BUNDLE IS NOT IN THIS FILE — import it too, in either order:
 #     sbx bundle import examples/bundle/traycer-desktop.toml
-# Without it the launch warns that the bundle is undeclared and the tooling is simply absent.
+# Without it `sbx app run` refuses the launch, naming the bundle that is not declared.
 use = ["traycer-desktop"]
 
 # No `[packages]` here: what the bundle installs comes from it — see `use` above.

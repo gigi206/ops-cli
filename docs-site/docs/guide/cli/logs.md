@@ -54,7 +54,7 @@ The tokens are each feed's own, not a vocabulary invented here:
 
 | Feed | Tokens |
 |---|---|
-| `proc` | `allow`, `deny`, `ask` under enforcement; `observe` for the poll observer, which records what ran rather than a decision |
+| `proc` | `allow`, `deny`, `ask` under enforcement, and `absent` for a refused exec of a file that was not there (one per `PATH` entry a name lookup passes through); `observe` for the poll observer, which records what ran rather than a decision |
 | `net` | `allow`, `deny`, `blocked`, `error`; `resolved` for a name the cage asked the transparent-capture tap for, which is a question rather than a decision |
 | `fs` | `write`, `create`, `remove`, `rename` |
 | `ssh` | `list`, `sign`, `refuse` |
@@ -95,7 +95,8 @@ Most sessions record two or three. Each feed needs something to have been decide
 
 | Feed | Needs |
 |---|---|
-| `proc`, `fs` | observation on: [`sbx run --observe`](run#observing-a-run---observe) |
+| `proc` | observation on: [`sbx run --observe`](run#observing-a-run---observe), or a [`[proc] mode`](../configuration/proc) of `observe`, `enforce` or `ask` |
+| `fs` | observation on: [`sbx run --observe`](run#observing-a-run---observe) |
 | `net` | a filtering [`[network] mode`](../configuration/network) (`deny`, `allow` or `ask`) |
 | `ssh` | an [`[ssh_agent] allow`](../configuration/ssh-agent) grant |
 | `broker` | a [`[broker.<name>]`](../configuration/broker) table in this config |
@@ -161,10 +162,12 @@ in full is asked again. The feeds are independent, so one ending is not the sess
 
 `sbx logs` is not [`sbx session logs`](session#logs). That one reads the agent's own stdout and
 stderr, held on disk for a detached session. This one reads what **sbx observed** about the agent,
-which lives in the supervisor's memory and is gone when the session exits.
+which lives in the supervisor's memory and is gone when the session exits, unless the session ran
+under [`[observe] record`](../configuration/observe).
 
-> **Note.** If a run needs a durable record of what it did, pipe `sbx logs --json` to a file while
-> it runs. Nothing here is written to disk.
+> **Note.** If a run needs a durable record of what it did, launch it under
+> [`[observe] record`](../configuration/observe), or pipe `sbx logs --json` to a file while it
+> runs. `sbx logs` itself writes nothing to disk.
 
 Host-side and read-only. It stands nothing up, and reaches the same owner-only control sockets the
 per-feed verbs use. None of those is ever bound into the cage, so what is recorded here is out of

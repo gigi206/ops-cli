@@ -19,6 +19,8 @@ See also: [The trust gate](trust) · [Provisioning](provisioning) · [Configurat
 |---|---|
 | `sbx.toml` | the **global** config: [trusted by location](trust) |
 | `apps/<name>.toml` | imported **app profiles**: trusted by location |
+| `bundles/<name>.toml` | imported [bundles](../configuration/bundles), one file per bundle, named by the file: trusted by location |
+| `net-groups/<name>.toml` | imported [egress groups](../networking/groups), one file per group, named by the file: trusted by location |
 
 A project's `.sbx.toml` lives in the project directory itself, not here, and is
 [trusted by content](trust).

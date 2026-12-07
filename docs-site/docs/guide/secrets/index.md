@@ -47,8 +47,8 @@ about it: it sits at rest in a file the agent can read.
 
 It is not left unwatched, though. The proxy terminates the cage's TLS, so it sees
 that credential the first time the cage authenticates with it, and from then on it
-is scanned for like a declared one: refused if it is re-sent anywhere, masked if it
-comes back in a response, hidden from `sbx net logs`. See
+is scanned for like a declared one: refused if it is sent to any host other than its
+own service, masked if it comes back in a response, hidden from `sbx net logs`. See
 [observed credentials](redaction#credentials-the-cage-obtained-for-itself).
 
 What that does **not** give you is the invariant. The token is still in the cage,

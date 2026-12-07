@@ -187,7 +187,7 @@ dbus = true
 #
 # THE BUNDLE IS NOT IN THIS FILE — import it too, in either order:
 #     sbx bundle import examples/bundle/kiro-desktop.toml
-# Without it the launch warns that the bundle is undeclared and the IDE is simply absent.
+# Without it `sbx app run` refuses the launch, naming the bundle that is not declared.
 use = ["kiro-desktop"]
 
 # No `[packages]` table here, and no `[tarball.kiro]` resolver: both come from the bundle.

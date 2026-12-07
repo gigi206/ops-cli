@@ -126,7 +126,7 @@ exec devin "$@"
 #
 # THE BUNDLE IS NOT IN THIS FILE — import it too, in either order:
 #     sbx bundle import examples/bundle/devin.toml
-# Without it the launch warns that the bundle is undeclared and the agent is simply absent.
+# Without it `sbx app run` refuses the launch, naming the bundle that is not declared.
 use = ["devin"]
 
 # No `[packages]` here: what the bundle provisions comes from it — see `use` above.

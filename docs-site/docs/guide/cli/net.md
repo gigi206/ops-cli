@@ -34,10 +34,11 @@ sbx net rules [-a|--app <name>] [-s|--source config|builtin|session] [-f|--filte
 ```
 
 Lists the allow/deny rules of the effective filtering posture, each tagged `config` or
-`built-in`, reflecting the trust gate. An inspected L7 rule shows `https://`, a raw L4
+`builtin`, reflecting the trust gate. An inspected L7 rule shows `https://`, a raw L4
 rule shows `tcp://`; an egress group shows as one `@<name>` row (`--expand`
 unfolds it). `--app <name>` shows what `sbx app run <name>` would launch with. `--source
-session` queries live `ask`-session rules remembered from `--session` answers (`manual`
+session` queries the rules loaded into running sessions' live overlay, by an `allow`, `deny` or
+`mute` with `--session` or a `pending … --session` answer, in any filtering posture (`manual`
 is accepted as an alias), names a session that does not answer in full, refuses the question or
 cannot be asked, and then exits 1
 ([exit codes](../reference/exit-codes#a-listing-that-could-not-read-a-session-exits-1)). Under
@@ -53,20 +54,21 @@ catch-all spellings](../networking/rules#the-catch-all-spellings).
 
 ```
 sbx net groups [<name>…] [--json]
-sbx net groups export [<name>…] [-o|--out <file>]
+sbx net groups export [<name>…] [-o|--out <file>] [--out-dir <dir>]
 sbx net groups import <file> [--as <name>] [-f|--force]
 ```
 
 An egress group is a named set of egress entries declared once beside the global
 config and referenced by `@<name>`. `sbx net groups` lists them; `sbx net groups
 <name>` resolves one; `export`/`import` move them between machines. Global-only (no
-scope flag). See [Egress groups](../networking/groups).
+scope flag). A group named `export` or `import` is listed and referenced as `@export`/`@import`,
+but cannot be resolved by bare name, since those words are the subcommands. See [Egress groups](../networking/groups).
 
 ## sbx net allow and deny
 
 ```
-sbx net allow <rule> [-l|--local|-g|--global|-c|--config <file>] [-a|--app <name>] [--session [--all]]
-sbx net deny <rule> [-l|--local|-g|--global|-c|--config <file>] [-a|--app <name>] [--session [--all]]
+sbx net allow <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]
+sbx net deny <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]
 ```
 
 Validates the rule, then persists it to a config file. `allow` on a fresh config
@@ -98,7 +100,9 @@ error. It writes no file (so it never re-trusts the project) and dies with the
 session. By default it scopes to the current project's session(s); `-a <app>` narrows to one
 app, `--all` widens to every reachable session. The config-scope flags (`-l`/`-g`) do not apply
 with `--session`; only a filtering posture runs the proxy, so a `shared`/`none` session has
-nothing to load into.
+nothing to load into. A `@<group>` is refused with `--session` (exit 2): a group is expanded from
+the config at launch and the live overlay has no group vocabulary, so pass its concrete rules, or
+add the group to the config without `--session`.
 
 ```sh
 sbx net allow api.example.com --session          # for this project's live ask session(s)
@@ -109,9 +113,9 @@ sbx net deny ads.example.com --session --all     # every reachable session, this
 ## sbx net unallow, undeny and unmute
 
 ```
-sbx net unallow <rule> [-l|--local|-g|--global|-c|--config <file>] [-a|--app <name>]
-sbx net undeny <rule> [-l|--local|-g|--global|-c|--config <file>] [-a|--app <name>]
-sbx net unmute <rule> [-l|--local|-g|--global|-c|--config <file>] [-a|--app <name>]
+sbx net unallow <rule> [-l|--local|-g|--global] [-a|--app <name>]
+sbx net undeny <rule> [-l|--local|-g|--global] [-a|--app <name>]
+sbx net unmute <rule> [-l|--local|-g|--global] [-a|--app <name>]
 ```
 
 Each takes one rule back out of the config file it was written to, in the vocabulary it was
@@ -163,7 +167,7 @@ sbx net unmute play.googleapis.com -a agy    # stop suppressing that refusal's l
 ## sbx net mute
 
 ```
-sbx net mute <rule> [-l|--local|-g|--global|-c|--config <file>] [-a|--app <name>] [--session [--all]]
+sbx net mute <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]
 ```
 
 `mute` adds a [`[network] mute`](../networking/observability#muting-noisy-refusals-network-mute-selinux-dontaudit)
@@ -201,14 +205,19 @@ sbx net pending watch [-i|--interval <secs>] [-a|--app <name>]
 ```
 
 Under `[network] mode = "ask"`, a request no rule decides parks until answered. With no
-verb, lists what is parked (id `<pid>.<seq>`; identical retries collapse to `×N`).
+verb, lists what is parked (id `<pid>.<seq>@<ticks>`, the tag naming the session incarnation the id
+belongs to, so a later session given the same pid cannot apply the answer; an older session's
+untagged `<pid>.<seq>` is still accepted; identical retries collapse to `×N`).
 `allow <id>`/`deny <id>` answer a whole destination; `--all` drains; `--session`
 remembers for the live session; `--save` persists a rule; `watch` redraws live. See
 [Ask mode](../networking/ask). `watch` needs a terminal: in a pipe, use the one-shot
-listing or add `--json`. The listing names a session that does not answer in full and exits 1
+listing, with `--json` to script it. The listing names a session that does not answer in full and exits 1
 ([exit codes](../reference/exit-codes#a-listing-that-could-not-read-a-session-exits-1)); `watch` names it in its frame, for as long as it does not answer.
 An answer by id or a drain that a session did not give in full names that session and exits 2,
-since what it answered there is not known.
+since what it answered there is not known. On an answer by id, `-a <app>` asserts the session
+belongs to that app: a session the registry records as another app is refused (exit 2), and a
+registry that could not be read is warned about, except under `--save`, where it refuses (exit 1)
+before anything is answered or saved.
 
 ## `sbx net stats`
 
@@ -362,7 +371,7 @@ looking at first.
 ### Answer an `ask` session
 
 ```sh
-sbx net pending                        # what is parked, by id <pid>.<seq>
+sbx net pending                        # what is parked, by id <pid>.<seq>@<ticks>
 sbx net pending watch                  # …redrawn live, in a second terminal
 sbx net pending allow 1234.1           # let this destination through, this session
 sbx net pending allow 1234.1 --save    # …and persist the rule to the project config

@@ -116,6 +116,13 @@ only names.**
 | `params` | a value for each declared name | the **value**, a `match` pattern or an `enum` is mandatory, and it must match the whole value |
 | `env_allow` | `KEY=VALUE` for a listed name | the **name** only: the value is any string |
 
+The caller passes a variable with `--env KEY=VALUE` (`-e`), once per variable, as it passes a
+parameter with `--param` (`-p`):
+
+```sh
+sbx task run build --env MAKEFLAGS=-j8
+```
+
 One thing is refused on both sides whatever you declared: a value carrying a **NUL byte**. It cannot
 be an argument or an environment entry, and a `match` pattern written with `.` would otherwise admit
 one. The refusal names the field, and it happens before the invocation is admitted rather than when

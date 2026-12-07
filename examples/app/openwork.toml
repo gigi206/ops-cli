@@ -158,7 +158,7 @@ dbus = true
 #
 # THE BUNDLE IS NOT IN THIS FILE — import it too, in either order:
 #     sbx bundle import examples/bundle/openwork.toml
-# Without it the launch warns that the bundle is undeclared and the app is simply absent.
+# Without it `sbx app run` refuses the launch, naming the bundle that is not declared.
 use = ["openwork"]
 
 # The app itself and its `[appimage.openwork]` resolver come from the bundle; the only package

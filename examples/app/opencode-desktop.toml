@@ -107,7 +107,7 @@ dbus = true
 #
 # THE BUNDLE IS NOT IN THIS FILE — import it too, in either order:
 #     sbx bundle import examples/bundle/opencode-desktop.toml
-# Without it the launch warns that the bundle is undeclared and the app is simply absent.
+# Without it `sbx app run` refuses the launch, naming the bundle that is not declared.
 use = ["opencode-desktop"]
 
 # No `[packages]` here: the app's package comes from its bundle — see `use` above.

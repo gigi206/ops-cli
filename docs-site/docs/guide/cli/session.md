@@ -211,7 +211,7 @@ not a fresh cage that merely shares the home. With no command it opens an **inte
 
 | Operand | Meaning |
 |---|---|
-| `<id>` | the PID `sbx session ls` shows for the session (exactly one) |
+| `<id>` | the NAME or the PID `sbx session ls` shows for the session (exactly one) |
 | `-- command [args...]` | run this command in the cage instead of an interactive shell |
 
 A `--` with nothing after it is refused (usage, exit 2): attach either takes a command
@@ -245,9 +245,10 @@ or command has exited, even when a job started from it in the background is stil
 in the cage; that job stays there, and loses its terminal.
 
 The status `attach` returns is the joined command's own, and `128 + N` for one a signal
-ended. Three codes are the join itself failing rather than the command: `125` the
-confinement could not be re-applied, `126` the cage could not be joined, `127` the cage
-has no such program. See [Exit codes](../reference/exit-codes#sbx-session-attach-has-three-failures-of-its-own).
+ended. Two codes are the join itself failing rather than the command: `125` nothing was
+started (the cage could not be joined or its confinement could not be re-applied), `127` the
+cage has no such program. A session with no live process left to enter, or a shell that could
+not be reaped, exits `1`. See [Exit codes](../reference/exit-codes#sbx-session-attach-has-two-failures-of-its-own).
 
 ```sh
 sbx session ls                        # find the id
@@ -276,13 +277,13 @@ the whole cage subtree. Either ids or `--all` is required, not both.
 
 | Option | Meaning |
 |---|---|
-| `<id>...` | the PIDs `sbx session ls` shows for the sessions to stop |
+| `<id>...` | the NAME or the PID `sbx session ls` shows, for each session to stop |
 | `--all` | stop every live session (mutually exclusive with explicit ids) |
 | `--delay <secs>` | seconds to wait after `SIGTERM` before `SIGKILL` (default 10; `0` = at once). A value above one year is refused, the same ceiling a config duration is held to and for the same reason: the grace becomes a deadline, and a number no clock can represent is not a long wait but an unusable one |
 
 A bare `--` ends the options: everything after it is read as an id, even `--all`
-(ids are PIDs, so `sbx session stop -- --all` reports an unknown session rather than
-stopping everything).
+(no session answers to `--all`, so `sbx session stop -- --all` reports an unknown session
+rather than stopping everything).
 
 `--all` targets every session, interactive shells included. An interactive session stopped this
 way gives its terminal back before it ends: that terminal reads `sbx: this session was asked to

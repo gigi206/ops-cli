@@ -94,7 +94,7 @@ host ``) and in the `sbx config show --json` view, so the two spellings meet the
 A secret must have **exactly one** of `key` or `from`. It must have a `header` and a
 `type`, either on itself or from `[secret.defaults]`: a secret that names neither is
 an **explicit error**, never a silent (and likely wrong) default. The `header` must be
-non-empty and carry no control character, space or `:`; the `prefix` no control character;
+a non-empty HTTP token (letters, digits and `` !#$%&'*+-.^_`|~ ``); the `prefix` no control character;
 a `type` outside `bearer` / `basic` / `raw` is an error. The destination is always one
 concrete inspected-TLS host: no `{verb}` prefix, no `tcp://` or `http://` scheme, no
 `*.domain` wildcard, no `re:` regex.
@@ -203,6 +203,9 @@ dir  = "/run/secrets"
 [secret."api.github.com"]
 key = "github_token"       # → env://GITHUB_TOKEN, else sops://secrets/prod.yaml#github_token
 ```
+
+`case` takes `"upper"`, `"lower"` or `"asis"`, the default, which uses the key unchanged; any
+other value is refused when a terse key is expanded through `env`.
 
 Because `defaults` is reserved, a host cannot be named `defaults`.
 

@@ -542,8 +542,9 @@ pattern out as another one. Nothing is lost by the refusal, since content that r
 character is matched by spelling it as a regex escape (`\n`, `\t`, `\x1b`, `\x{202e}`), which is
 plain text on the way back.
 
-This is the one key in the table that a trust gate holds. The rest of `[fs]` is honoured from an
-untrusted project because nothing in it can widen what another layer closed; a ceiling can, by
+This is one of the two keys in the table that a trust gate holds, the other being `git_writable`.
+The masks of `[fs]` are honoured from an untrusted project because none of them can widen what
+another layer closed; a ceiling can, by
 being lowered, so an untrusted layer's `scan_max_kb` is refused rather than merely out-voted, and
 the refusal is named in the launch warnings. The patterns that layer listed are unaffected. A
 trusted project sets the ceiling as before.

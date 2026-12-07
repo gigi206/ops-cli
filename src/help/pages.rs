@@ -213,12 +213,13 @@ pub(super) const PAGES: &[Page] = &[
             `--config` blob's `[proc]` table (or `sbx proc allow/deny --session` after launch);\n\
             `--notify` likewise sets one mode for every event, and the per-event table and\n\
             `repeat_after` live in a `--config` blob's `[notify]` table. Every\n\
-            flag has an environment\n\
+            override flag has an environment\n\
             equivalent — `SBX_CONFIG`, `SBX_ENV_<KEY>`, `SBX_NET`, `SBX_GUI`, `SBX_PROC`,\n\
             `SBX_NOTIFY`, `SBX_NIXPKGS`,\n\
             `SBX_BIND`,\n\
             `SBX_FORWARD`, `SBX_LIMIT_<key>`, `SBX_PACKAGE_<name>`, `SBX_SECCOMP`, `SBX_DEVICE`,\n\
-            `SBX_FS`, `SBX_GPU`, `SBX_AUDIO`, `SBX_DBUS`.\n\
+            `SBX_FS`, `SBX_GPU`, `SBX_AUDIO`, `SBX_DBUS`; `--detach` and `--observe` have\n\
+            none.\n\
             Precedence, lowest to highest:\n\
             `SBX_CONFIG < SBX_* typed < --config < --* typed` — the command line always beats the\n\
             environment, and a typed flag beats the blob. Scalars\n\
@@ -487,8 +488,8 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "<id>",
-                "the PID `sbx session ls` shows, of any project; omit it when this project has \
-                one live session",
+                "the NAME or the PID `sbx session ls` shows, of any project; omit it when this \
+                project has one live session",
             ),
             (
                 "--json",
@@ -508,8 +509,8 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "<id>",
-                "the PID `sbx session ls` shows, of any project; omit it when this project has \
-                one live session",
+                "the NAME or the PID `sbx session ls` shows, of any project; omit it when this \
+                project has one live session",
             ),
             (
                 "-i, --interval <secs>",
@@ -535,8 +536,8 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "<id>",
-                "a session PID, live or finished; omit it to use this project's sole live \
-                 session, or to list its finished ones",
+                "a session's NAME or PID while it runs, its PID once it has finished; omit it to \
+                 use this project's sole live session, or to list its finished ones",
             ),
             (
                 "-f, --follow",
@@ -742,7 +743,7 @@ pub(super) const PAGES: &[Page] = &[
         details: "Lists the exec rules loaded live with `sbx proc allow`/`deny --session` across the running\n\
             enforcing session(s). These are session-scoped and never written to config, so nothing else\n\
             surfaces them — the config-file `[proc]` rules are shown by `sbx config show`. Scopes to the\n\
-            current project by default; `-a <app>`/`--all` widen it.",
+            current project by default; `-a <app>` narrows it to one app's sessions, `--all` widens it.",
     },
     Page {
         path: &["logs"],
@@ -752,8 +753,8 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "<id>",
-                "a session PID, live or finished; omit it to use this project's sole live \
-                 session, or to list its finished ones",
+                "a session's NAME or PID while it runs, its PID once it has finished; omit it to \
+                 use this project's sole live session, or to list its finished ones",
             ),
             (
                 "--feed <a,b,...>",
@@ -939,8 +940,8 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "<id>",
-                "a session PID, live or finished; omit it to use this project's sole live \
-                 session, or to list its finished ones",
+                "a session's NAME or PID while it runs, its PID once it has finished; omit it to \
+                 use this project's sole live session, or to list its finished ones",
             ),
             (
                 "-f, --follow",
@@ -983,8 +984,8 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "<id>",
-                "a session PID, live or finished; omit it to use this project's sole live \
-                 session, or to list its finished ones",
+                "a session's NAME or PID while it runs, its PID once it has finished; omit it to \
+                 use this project's sole live session, or to list its finished ones",
             ),
             (
                 "-f, --follow",

@@ -83,7 +83,7 @@ environment it reads and the hosts it must reach live in a [bundle](../configura
 which follows upstream, while the profile holds what you configure. So a starter profile
 takes two imports. Either order works, and the app is inert until you launch it; what does
 not work is skipping one. If you do, `sbx app import` names the file you still need, and
-`sbx app run` starts an agent that is simply absent.
+`sbx app run` refuses the launch, naming the bundle that is not declared.
 
 To do both in one gesture, `sbx app import examples/app/claude-code.toml --with-deps` follows
 what the profile references and imports it from the files beside it. It writes into your

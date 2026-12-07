@@ -10,7 +10,8 @@ sbx search <query>
 
 Discover the `nix:` tools a project can declare, via [nixhub](https://www.nixhub.io/).
 Host-side and read-only: it resolves nothing into the sandbox and needs no trust.
-Only the first word is searched; extra words are ignored.
+Only the first word is searched; extra words are ignored. The verb takes no options, so a word
+starting with `-` is refused (exit 2) rather than skipped.
 
 See also: [`packages`](../configuration/packages) · [`[tools]`](../configuration/tools) · [Provisioning](../concepts/provisioning).
 
@@ -18,7 +19,7 @@ See also: [`packages`](../configuration/packages) · [`[tools]`](../configuratio
 
 - A **fuzzy** query lists matches (`name: summary`), capped at 25.
 - A query that **names a package exactly** (case-insensitive) leads with that package's
-  versions for your system and the lines to declare it in
+  versions for your system (the newest 12, then a count of the older ones) and the lines to declare it in
   [`[tools]`](../configuration/tools) or [`[packages]`](../configuration/packages),
   with a `related:` footer.
 

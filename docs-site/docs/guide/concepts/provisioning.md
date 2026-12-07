@@ -29,8 +29,10 @@ The consequence is the property the design calls **"seeded, not baked"**:
 > Tool versions move **only** on an explicit `sbx upgrade`. Updating the `sbx`
 > binary never changes what versions your projects get.
 
-`sbx upgrade [all|nix|mise|distro]` re-resolves the relevant channel and rewrites its
-lock; a launch reads the lock that `upgrade` wrote. See
+`sbx upgrade` with `all`, `nix`, `mise` or `distro` re-resolves the relevant channel and
+rewrites its lock; a launch reads the lock that `upgrade` wrote. Its other two targets
+rewrite no channel lock: `provision` re-runs the apps' bundle install steps, and `self` replaces the
+`sbx` binary. See
 [Upgrading](../housekeeping/upgrade) and the [`sbx upgrade` reference](../cli/upgrade).
 
 ## The shared store

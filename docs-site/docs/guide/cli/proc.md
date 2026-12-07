@@ -9,10 +9,10 @@ sbx proc ls [<id>] [--json]
 sbx proc live [<id>] [-i|--interval <secs>] [--json]
 sbx proc logs [<id>] [-f|--follow] [--json]
 sbx proc pending [allow|deny <id>] [--json]
-sbx proc allow <rule> [-l|--local|-g|--global|-c|--config <file>] [-a|--app <name>] [--session [--all]]
-sbx proc deny <rule> [-l|--local|-g|--global|-c|--config <file>] [-a|--app <name>] [--session [--all]]
-sbx proc unallow <rule> [-l|--local|-g|--global|-c|--config <file>] [-a|--app <name>]
-sbx proc undeny <rule> [-l|--local|-g|--global|-c|--config <file>] [-a|--app <name>]
+sbx proc allow <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]
+sbx proc deny <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]
+sbx proc unallow <rule> [-l|--local|-g|--global] [-a|--app <name>]
+sbx proc undeny <rule> [-l|--local|-g|--global] [-a|--app <name>]
 sbx proc rules [-a <app>] [--all] [--json]
 ```
 
@@ -47,7 +47,7 @@ its descendants in host pid-space, so a plain `/proc` walk from that root shows 
 
 | Operand / option | Meaning |
 |---|---|
-| `<id>` | the PID [`sbx session ls`](session) shows, of any project; omit it when this project has one live session |
+| `<id>` | the NAME or the PID [`sbx session ls`](session) shows, of any project; omit it when this project has one live session |
 | `--json` | emit the tree as JSON instead of the indented view |
 
 With no `<id>` this project's sole live session is used; if several are live, they are listed so
@@ -95,7 +95,7 @@ processes in real time**.
 
 | Operand / option | Meaning |
 |---|---|
-| `<id>` | the PID [`sbx session ls`](session) shows, of any project; omit it when this project has one live session |
+| `<id>` | the NAME or the PID [`sbx session ls`](session) shows, of any project; omit it when this project has one live session |
 | `-i`, `--interval <secs>` | redraw interval in seconds (default 1) |
 | `--json` | emit one snapshot object per tick (NDJSON): for a pipe, not a terminal |
 
@@ -125,7 +125,7 @@ shown empty. `sbx proc log` is an accepted alias.
 
 | Operand / option | Meaning |
 |---|---|
-| `<id>` | a session PID, live or finished; omit it to use this project's sole live session, or to list its finished ones |
+| `<id>` | a session's NAME or PID while it runs, its PID once it has finished; omit it to use this project's sole live session, or to list its finished ones |
 | `-f`, `--follow` | stream new events until the session ends (`Ctrl-C` to stop) |
 | `--json` | emit one object per event (NDJSON): works in a pipe |
 
@@ -267,7 +267,8 @@ sbx proc allow git --session -a claude-code   # un-park `git` in that app's ask 
 ```
 
 It writes **no config** (so, unlike a config write, it never re-trusts the project) and scopes to the
-current project by default; `-a <app>` / `--all` widen it, and the config-scope flags (`-l`/`-g`) do
+current project by default; `-a <app>` narrows it to one app's sessions, `--all` widens it to every
+reachable session, and the config-scope flags (`-l`/`-g`) do
 not apply. A `--session allow` only loads into an `ask` session (it is inert under `enforce`, and is
 reported as such). A load that reached no enforcing session in scope, or that a session refused,
 exits 1: the rule is not in force there. So does one whose scope is not known because the session
@@ -329,8 +330,8 @@ sbx proc rules [-a|--app <name>] [--all] [--json]
 
 List the live `--session` rule overlay of the running enforcing session(s): the rules loaded with
 `sbx proc allow`/`deny --session`, which nothing else surfaces (the config-file `[proc]` rules are
-shown by [`sbx config show`](config)). Scopes to the current project by default; `-a <app>`/`--all`
-widen it. A session in scope that does not answer in full is named, and the listing exits 1, as it
+shown by [`sbx config show`](config)). Scopes to the current project by default; `-a <app>` narrows
+it to one app's sessions, `--all` widens it to every session. A session in scope that does not answer in full is named, and the listing exits 1, as it
 does when the session registry it takes its sessions from cannot be read
 ([exit codes](../reference/exit-codes#a-listing-that-could-not-read-a-session-exits-1)).
 

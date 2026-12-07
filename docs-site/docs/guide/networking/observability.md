@@ -58,7 +58,8 @@ The **sources**:
 - `config`: the rules your `.sbx.toml`/global config declared.
 - `builtin`, the [always-allowed self-equip hosts](modes#the-built-in-self-equip-set),
   unioned into every filtering policy regardless of trust.
-- `session`, this project's live `ask`-mode sessions' remembered rules (from
+- `session`, the remembered rules of this project's live sessions, under any filtering
+  posture (from
   [`--session` answers](ask#remembering-vs-persisting-an-answer); `manual` is accepted
   as an alias). Combines with `-a <name>` to scope the query to one app's sessions.
 
@@ -82,6 +83,10 @@ sbx net allow "{POST} api.example.com/submit" -a writer   # under an app
 needs an existing filtering posture (it will not open one). Writing the project
 config re-trusts it (it must be absent or already trusted first); the global config
 and app profiles are trusted by location.
+
+`sbx net unallow` / `sbx net undeny` take a persisted rule back out of the file it was
+written to, matched exactly as `rules` lists it; the posture is left alone. See
+[`sbx net unallow`, `undeny` and `unmute`](../cli/net#sbx-net-unallow-undeny-and-unmute).
 
 ---
 

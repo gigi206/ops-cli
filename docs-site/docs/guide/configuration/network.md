@@ -633,7 +633,7 @@ The mode is the only setting that carries down. Declaring a `[network]` table **
 the layer below rather than adding to it, so anything else that layer set reverts to the
 built-in value: `mute`, `http2`, `dns_cache_ttl`, `pool`, `idle_timeout`, `max_connections`,
 `body_max_mb`, `ca_roots`, `capture` (with its `capture_max_kb`), `websocket_secret`,
-`ask_timeout` and `ask_notice`. The `allow`/`deny` rules are replaced too, which is what declaring a table is
+`shared_credential`, `reserve`, `ask_timeout` and `ask_notice`. The `allow`/`deny` rules are replaced too, which is what declaring a table is
 for; a posture laid over the global config names the `deny` rules it drops, as shown below.
 
 This is easy to reach without meaning to, because [`sbx net allow --local`](../cli/net)

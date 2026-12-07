@@ -186,6 +186,19 @@ See [Directory layout](../concepts/directory-layout).
 [`sbx config edit`](../cli/config) opens the target file in `$VISUAL`, then
 `$EDITOR`, falling back to `vi`.
 
+## Host integration variables (host)
+
+`sbx` reads these from its own environment, never from a config [`env`](../configuration/env),
+to reach what the host already runs:
+
+| Variable | Read for |
+|---|---|
+| `NIX_CONFIG` | when the store sits on btrfs, `sbx`'s host-side nix invocations append `extra-ignored-acls = btrfs.compression` to it, keeping your own settings in force. The cage's `NIX_CONFIG` is set by `sbx`, not inherited |
+| `SSH_AUTH_SOCK` | the host agent an [`[ssh_agent]`](../configuration/ssh-agent) grant brokers. Unset or empty means no agent: the launch warns and the cage gets none. The cage's own `SSH_AUTH_SOCK` points at the broker's socket, never at this one |
+| `SSH_ASKPASS` | the helper [`[ssh_agent] confirm`](../configuration/ssh-agent#asking-before-every-signature) prompts through, tried before `ssh-askpass` on `PATH` and OpenSSH's packaged helpers |
+| `WAYLAND_DISPLAY` | under [`gui = "wayland"`](../configuration/gui#wayland), the compositor socket bound read-only into the cage: an absolute value is the socket path, any other a name under `XDG_RUNTIME_DIR`. Unset or empty, the launch warns and runs without a display |
+| `SSH_CONNECTION`, `SSH_TTY` | either one set, even empty, marks the session as remote: the first launch then adopts no [storage volume](../cli/storage) on its own and `sbx doctor` does not recommend one, since udisks asks for authentication over SSH |
+
 ## Development and test variables (host)
 
 These are knobs for working **on** sbx, not for running it: the test harness reads the

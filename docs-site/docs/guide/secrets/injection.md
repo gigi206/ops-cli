@@ -60,6 +60,10 @@ reserved key, `defaults`, holds the resolver settings: so a host cannot be named
 | `type` | How to shape the value: `bearer`, `basic`, or `raw`. |
 | `prefix` | Optional override of the type's default prefix. |
 
+The table covers the fields that shape the header. `name`, `description`, `sign`,
+`optional`, `by` and `by_other`, and the destination forms a secret refuses, are in the
+[`[secret]` reference](../configuration/secret#a-secret-entrys-fields).
+
 ### `header` and `type` are required: never silently defaulted
 
 A secret must name a `header` and a `type`, either on the entry itself or via
@@ -114,8 +118,10 @@ Injection **strips any client-supplied copy of the header and replaces it** with
 `sbx`'s value. "Copy" is read generously on purpose: names are compared
 case-insensitively and with `_` treated as `-`, because a server that folds
 `X_API_KEY` onto `X-Api-Key` would otherwise receive the caller's spelling
-sitting beside `sbx`'s. The same rule applies on every path a request can take,
-HTTP/1.1, HTTP/2 and a WebSocket upgrade alike. An agent that tries to set its
+sitting beside `sbx`'s. The same rule applies on HTTP/1.1 and HTTP/2 alike. A
+WebSocket upgrade toward an injected host is not stripped but refused with a `403`
+(`ws-injection-refused`), because the frames past the handshake cannot be
+redacted; see [OAuth](oauth#limits-worth-knowing-before-you-start). An agent that tries to set its
 own `Authorization` header cannot smuggle a value past the broker or observe
 interference: the proxy always presents `sbx`'s credential, and only that, to the
 upstream. Injection is re-matched per request, so it tracks the live,

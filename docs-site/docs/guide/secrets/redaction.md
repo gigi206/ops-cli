@@ -105,8 +105,10 @@ response back, replacing it with an **equal-length run of `*`**:
 - **equal-length**: the `*` run is the same byte length as the secret, so
   `Content-Length`/chunked framing stays intact and `*` never introduces a
   `CR`/`LF`;
-- **streaming-safe**: the proxy carries the trailing bytes of each chunk so a
-  value straddling two reads is still caught.
+- **streaming-safe on HTTP/1.1**: the proxy carries the trailing bytes of each
+  chunk so a value straddling two reads is still caught. On HTTP/2 each DATA frame
+  is masked on its own and relayed whole, so a value split across two frames is
+  not masked.
 
 ### Scoped to injection-target responses only
 
@@ -303,8 +305,8 @@ A short secret disables the outbound half at launch, loudly, rather than silentl
 scanning nothing:
 
 ```
-sbx: warning: the secret for `Authorization` is too short (6 bytes) to redact from outbound
-     requests safely; outbound leak-blocking is disabled for it (the injection still applies)
+sbx: warning: the secret for `Authorization` is too short (6 bytes, under the 8-byte `[redact] min_len`
+     floor) to redact from outbound requests safely; outbound leak-blocking is disabled for it (the injection still applies)
 ```
 
 Inbound masking is visible in the response itself: an upstream that echoes the header

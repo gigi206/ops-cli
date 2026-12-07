@@ -49,6 +49,9 @@ character or a character that reorders a line is written out as an escape (`\x1b
 | `-a, --app <name>` | test against that app's effective policy (baseline + overlay) |
 | `-X, --method <verb>` | the HTTP method to test (default `GET`); a `{GET}` rule only matches that verb (ignored for `tcp://`) |
 
+Under a `shared` or `none` network posture there is no policy to test a URL against: one line
+says so (every URL reachable, or none) and the command exits 0 without a verdict.
+
 ## `sbx test fs`
 
 Reports **DENIED / READ-ONLY / OPEN** against the [`[fs]`](../configuration/fs) masks a launch
@@ -80,7 +83,9 @@ launch and so this report too ([the git files](../configuration/fs#read-only-wit
 
 The expansion's own warnings are printed here as well, which is half of what the verb is for: an
 entry that matched nothing, a second hard link reaching a closed file, a path git tracks. A
-refusal is fatal here for the same reason it is fatal to a launch, because a run without the masks
+refusal, a mask the expansion cannot place (such as when the project directory does not resolve, the masks need
+more mounts than the ceiling, a path an entry names cannot be read), exits 1 with no verdict: it is
+fatal here for the same reason it is fatal to a launch, because a run without the masks
 leaves open exactly the paths the policy closes.
 
 ### What it cannot tell you
@@ -105,7 +110,9 @@ sbx itself.
 Reports **ALLOWED / DENIED / PARKED** against the effective [`[proc]`](../configuration/proc)
 exec policy a launch enforces, and names the mode that decides a program no rule matches.
 Reflects the [trust gate](../concepts/trust) the same way: an untrusted project's `[proc]` is
-dropped, so the tester reports the baseline rather than the policy the file asks for.
+dropped, so the tester reports the baseline rather than the policy the file asks for. Under
+`mode = "off"` one line says nothing is enforced and every program runs, and the command exits 0
+without a verdict.
 
 | Option | Meaning |
 |---|---|

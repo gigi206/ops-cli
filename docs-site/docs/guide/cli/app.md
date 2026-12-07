@@ -211,7 +211,7 @@ A package a layer you have not trusted declared is counted rather than dropped, 
 untrusted project never reads as "nothing advances this app":
 
 ```
-  2 package(s) withheld (untrusted) — not equipped, so not rolled; run `sbx trust`.
+  2 mise: package(s) withheld (untrusted) — not rolled; run `sbx trust`.
 ```
 
 ### The install step runs here
@@ -295,20 +295,22 @@ beside the profile in the same catalogue:
 $ sbx app import examples/app/aider.toml --with-deps
 imported app profile 'aider' -> ~/.config/sbx/apps/aider.toml
   ...
-imported 1 bundle(s) into ~/.config/sbx/sbx.toml — added aider
-imported 1 egress group(s) into ~/.config/sbx/sbx.toml — added pypi
+imported bundle `aider` into ~/.config/sbx/bundles/aider.toml
+imported egress group `pypi` into ~/.config/sbx/net-groups/pypi.toml
+sbx: warning: an app that names these gains everything they declare:
+     aider (2 egress rule(s)) — inspect with `sbx bundle <name>`
 ```
 
-It is a flag rather than the default because of **where it writes**. Importing a profile
-places a file at a path sbx owns; a bundle and a group are merged into `sbx.toml`, the config
-you maintain by hand. Following a reference therefore gives one command a second write target
-inside your own file, chosen by the contents of a profile. That is an admission, so it is
-asked for explicitly.
+It is a flag rather than the default because of **what it writes**. Importing a profile
+places one file under `apps/`; following its references also writes one file per bundle under
+`bundles/` and one per group under `net-groups/`, beside the global config. Those files are
+chosen by the contents of a profile rather than named by you, and each widens what an app that
+names it reaches. That is an admission, so it is asked for explicitly.
 
 What it will and will not do:
 
-- **Only the referenced names** are merged, never the rest of a fragment that happens to
-  declare more.
+- **Only the referenced names** are written, one file each, never anything else the
+  catalogue holds.
 - **Nothing already declared is replaced.** Only references nothing defines are written.
 - **A group a bundle reaches** is followed too, which is where most of them live. A group
   reached through a bundle that is *already* declared is out of scope: that bundle arrived

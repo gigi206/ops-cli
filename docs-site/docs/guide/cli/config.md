@@ -85,11 +85,11 @@ declaration set it. `inherited` means a config layer set it and the app takes th
 `default` means no layer set it at all: the value is sbx's own.
 
 A field tagged `default` is not printed. It would say the same thing for every app on the
-machine, and there are ten of them, which is enough to bury the few fields that tell this
+machine, and there are eleven of them, which is enough to bury the few fields that tell this
 app from the next one. They are named together on a single line instead:
 
 ```
-  at their default: proc, gui, gpu, audio, dbus, limits, forward, seccomp, devices — see --details
+  at their default: proc, notify, gui, gpu, allow_insecure_http, audio, dbus, limits, forward, seccomp, devices — see --details
 ```
 
 Nothing is dropped without being listed, and `--details` prints every one of them back in
@@ -189,9 +189,10 @@ than a string that would make the loader drop the whole layer. Handing a list a 
 value is refused instead of dropping its other entries, and the error names the three
 ways to say what you meant.
 
-Every value the loader would drop is refused here instead, so a write that reports
+Most values the loader would drop are refused here instead, so that a write that reports
 success is one the next launch honours. That covers the egress and `proc` rule lists,
-`forward` remaps, the `[fs]` entries and patterns, and `[seccomp] allow`: a name that is
+`forward` remaps, the `[fs]` entries and patterns, `[devices] allow`, `[ssh_agent] allow`,
+the `[network]` table's `http2` and `shared_credential` lists, and `[seccomp] allow`: a name that is
 not in sbx's denylist is refused at the write rather than committed and dropped, since a
 config claiming a syscall is reopened and a kernel that still denies it is the worst of
 the two outcomes. It also covers the values read out of a fixed set: a `network`, `proc`,
@@ -206,6 +207,11 @@ omission. Adding an entry already present, or removing one that is not there, ch
 nothing and says so. That matters beyond tidiness: an unchanged file keeps its trust
 marker, so repeating a command cannot disarm a trusted config's security fields.
 Removing the last entry leaves `deny = []` rather than deleting the key, because "nothing
+Three values are not checked yet, and are still committed and then dropped at the next
+load: a relative `binds` path (a write checks only that a bare string does not end in the
+command line's `:ro`/`:rw`), an `[open]` key that is not a URI scheme, and a `[packages]`
+name outside the characters the loader admits.
+
 is closed here" and "this layer says nothing" are different claims. Use `unset` for the
 second.
 

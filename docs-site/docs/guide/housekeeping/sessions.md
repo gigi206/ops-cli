@@ -57,7 +57,7 @@ sbx session stop --all  # every session
 - [`sbx session stop`](../cli/session#stop) tears down the whole cage subtree (SIGTERM → SIGKILL after
   `--delay`, default 10s).
 
-The `<id>` is the PID `sbx session ls` shows.
+The `<id>` is the NAME or the PID `sbx session ls` shows.
 
 ## Background agents
 

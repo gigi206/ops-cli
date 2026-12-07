@@ -180,8 +180,8 @@ ordinary roll and is reported as one: only the digits moved.
 
 `deb:`, `appimage:`, `tarball:` and `binary:` each accept a `resolve` form, for a vendor that offers a
 download API but no `latest`/apt/`github:` locator. On upgrade, `sbx` re-runs the package's
-`[deb.<name>]` / `[appimage.<name>]` / `[tarball.<name>]` `resolve` command **in a hermetic
-sandbox** to discover the current download URL, so those packages still roll forward. The
+`[deb.<name>]` / `[appimage.<name>]` / `[tarball.<name>]` / `[binary.<name>]` `resolve` command
+**in a hermetic sandbox** to discover the current download URL, so those packages still roll forward. The
 heavy artifact is re-fetched only when that URL actually changed.
 
 A direct `tarball:<url>` (no `resolve`) re-resolves the same URL, so a version-stamped one is

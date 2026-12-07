@@ -58,7 +58,8 @@ whatever your host can. It is the right posture for your own interactive shell
 (`sbx run`) and for trusted work where filtering would only get in the way. There is
 no proxy, so no rules, stats, or log apply. It is also the only posture that reaches
 your **host loopback** (a local database, a model server, a dev server) and your
-**LAN**, which no filtering posture ever exposes.
+**LAN** wholesale: a filtering posture reaches an address there only through an allow
+rule that names that exact host (see [the SSRF guard](architecture#the-ssrf-guard)).
 
 `shared` is the documented **escape hatch** from the filtering default: set
 `network = "shared"` in your global config to make open networking the baseline for
@@ -188,8 +189,8 @@ under one of these.
 `shared` puts the cage in **your** network namespace, so there is nothing to filter
 with: no proxy is started, no `http_proxy`/`https_proxy` is set, and a tool connects
 out exactly as it would on the host. That includes your **host loopback** (a database
-on `127.0.0.1`, a local model server, a dev server) and your **LAN**, which no
-filtering posture ever exposes.
+on `127.0.0.1`, a local model server, a dev server) and your **LAN**, which a
+filtering posture reaches only through an allow rule that names that exact host.
 
 Three consequences are worth knowing before reaching for it:
 
@@ -332,12 +333,13 @@ every table but one: the mode-less app overlay
 keeps the posture it amends, `allow` included, because it adds to that layer rather
 than standing in for it and a `deny` written there is the gesture that tightens a
 denylist. So a mode-less table can never silently widen the network: a `mode`
-typo is warned about and the layer is ignored, so the parent posture stands
-(the global layer, having no parent, falls back to `deny`). Inheritance follows the layer chain: an app takes the baseline's mode, a
+typo is refused, and a launch stops rather than run under the layer below. Inheritance follows the layer chain: an app takes the baseline's mode, a
 project takes the global's.
 
-The `ask_notice` and `stats` fields inherit the same way: a layer that does not
-mention them leaves the inherited value unchanged.
+The `stats` field inherits the same way: a layer that does not mention it leaves the
+inherited value unchanged. `ask_notice` does not: a `[network]` table that replaces the
+layer below resets it to its default (see
+[what a table does not inherit](../configuration/network#what-a-table-does-not-inherit)).
 
 ---
 

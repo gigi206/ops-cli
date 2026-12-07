@@ -58,8 +58,9 @@ into its own store and binds that.
 - **The build happens at `sbx plugins install`**, not at launch. A plugin is installed once and
   any project may route a secret through it, so its program belongs to the plugin rather than to
   a project, and a launch only reads the result. The consequence is worth knowing: adding
-  `programs` **after** installing takes one command, `sbx plugins install` again. The error a
-  launch raises for a missing program says so.
+  `programs` **after** installing is not picked up by running `sbx plugins install` again, since
+  an install over a name already taken is refused. Remove the plugin with `sbx plugins rm <name>`,
+  then install it once more. The error a launch raises for a missing program names that sequence.
 - It uses the **global** nixpkgs pin, never a project's, so one plugin's tool cannot differ
   between the projects that share it.
 - Removing the plugin removes what was built for it.

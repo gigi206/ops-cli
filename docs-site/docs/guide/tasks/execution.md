@@ -63,7 +63,8 @@ success code. So the invocation reports what it refused, by name:
 $ sbx task run db-query -p 'sql=…'
 sbx: warning: the operation was not allowed to run:
   /bin/sh
-sbx: note: this operation declares `spawn`; a program it needs must be listed there.
+sbx: note: this operation declares `spawn`; list the target there when the caller is the command
+       itself, and under `[task.<name>.exec.<caller>]` otherwise.
 ```
 
 That is how a missing entry reads as a missing entry rather than as a command that mysteriously

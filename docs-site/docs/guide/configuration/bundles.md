@@ -427,7 +427,7 @@ other 7 consume **another** agent's, because nothing would ever compose them in 
 `t3code` names `claude-code`; `aionui`, `opencode-web`, `open-design` and `orca-desktop`
 name `opencode`; `hermes-web` and `hermes-webui` name `hermes`. No shipped profile is a
 one-step import: importing one alone leaves its bundle (and any group that bundle
-REQUIRES) undeclared, and the launch warns.
+REQUIRES) undeclared, and the launch is refused.
 
 Eight bundles carry an **install step** (`provision`), because their agent is finished by a command
 rather than by unpacking: `junie`, `odysseus`, `openfox` and `trae` build or

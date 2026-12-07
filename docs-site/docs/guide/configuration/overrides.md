@@ -9,7 +9,7 @@ without editing a file. It is carried on the command line (or the environment) a
 the **authoritative final word**: it beats a trusted project config *and* an app's own
 posture. The exceptions are declarations that belong in a reviewed config rather than on
 a command line (`distro`, `[task]`, `[plugin.*]`, `[broker.*]`, `accepts_fresh_releases`,
-the `flakes` and resolver tables, `[app.*]`, `[bundle.*]`, `[mise]`, `[network] groups`),
+the `flakes` and resolver tables, `[apps]`, `[app.*]`, `[bundle.*]`, `[mise]`, `[network] groups`),
 and each is named in a notice before the launch: see below.
 
 See also: [Configuration overview](../configuration/) · [`sbx run`](../cli/run) · [`sbx app`](../cli/app) · [Environment variables](../reference/environment-variables).
@@ -31,7 +31,7 @@ field. Repeatable (later wins). A few declarations are not one-shot launch field
 ignored in a blob: the `distro` userland, `[task]` operations, `[plugin.*]` / `[broker.*]`
 plugin bindings, `accepts_fresh_releases`, and the `flakes` / `tarball` / `deb` / `appimage` /
 `binary` resolver tables belong in a config that is read and reviewed, not assembled on a
-command line. So do `[app.*]`, `[bundle.*]`, `[mise]` and a `groups` table under `[network]`.
+command line. So do `[apps]`, `[app.*]`, `[bundle.*]`, `[mise]` and a `groups` table under `[network]`.
 
 **Every one of them is named in a notice before the launch.** A blob that declares nothing else
 governs nothing, and there is no file to re-read afterwards to find out why, so the notice is the
@@ -402,7 +402,7 @@ explicit per-invocation).
 
 Every field an override carries is either noticed or deliberately not, and the two
 lists are exhaustive: `nixpkgs`, `network`, `gui`, `proc`, `notify`, `gpu`, `audio`,
-`dbus`, `secret`, `redact`, `allow_insecure_http`, `fs`, `binds`, `packages`,
+`dbus`, `secret`, `redact`, `observe`, `allow_insecure_http`, `fs`, `binds`, `packages`,
 `limits`, `forward`, `seccomp`, `devices`, `ssh_agent`, `open` and `service` are
 named; `env` is free (folded without a word) and `timezone` is not a security field.
 

@@ -31,7 +31,7 @@ immediately. See [Deduplication](../cli/gc#deduplication).
 |---|---|
 | `sbx gc` | the **current project's** store (dry run) |
 | `sbx gc --prune` | the current project's store (reclaim) |
-| `sbx gc --all` | also the **shared** store's orphaned closures, and the runtime files of launches that are gone (dry run) |
+| `sbx gc --all` | also the **shared** store's orphaned closures, the unpacked distribution trees nothing names, and the runtime files of launches that are gone (dry run) |
 | `sbx gc --all --prune` | the above, collected under an exclusive lock |
 
 ### The build of a removed package
@@ -77,10 +77,20 @@ resolving the channel materializes that source (a few hundred MiB), so collectin
 only mean rewriting it on the next command that resolves the channel. It is reclaimed with
 the rest of its revision once no project pins that channel any more.
 
+### Distribution image trees (`--all`)
+
+`--all` also reports the root filesystems a [`distro`](../configuration/distro) declaration
+unpacked that no lock names and no live session holds, and `--prune` removes them. They are
+not nix paths, so the store collection never sees them, and they are usually the largest
+thing a reclaim frees. See [Distribution image trees](../cli/gc#distribution-image-trees).
+
 ### Per-launch runtime files (`--all`)
 
-`--all` also sweeps the egress MITM CA and its proxy/control sockets, the inbound
-forwarder's and in-cage portal's runtime directories, and the process-observation sockets.
+`--all` also sweeps the egress MITM CA and its proxy/control sockets, the ssh-agent,
+broker-plugin and signer sockets, the inbound forwarder's and in-cage portal's runtime
+directories, the process- and filesystem-observation sockets with the decoys an
+[`[fs]`](../configuration/fs) policy mounts, and the declared-operations plane's socket
+directories.
 
 A clean exit unlinks them, but a cage normally ends on a signal (Ctrl-C,
 [`sbx session stop`](../cli/session), a detached session killed later) and the cleanup
@@ -88,8 +98,14 @@ does not run then. A leftover is identified by its launcher pid: gone, it is rem
 live, it is never touched. Every launch already runs this sweep before adding its own files,
 so `--all` matters for a data directory nothing launches from any more.
 
-Per-session **egress statistics are never swept**: they outlive their session by design, as
-the data [`sbx net stats`](../cli/net) aggregates (`sbx net stats --reset` is their purge).
+Per-session **egress statistics are folded, never swept**: they outlive their session by
+design, as the data [`sbx net stats`](../cli/net) aggregates, so `--all --prune` adds the finished
+sessions' files together into one file per project and removes the originals, leaving the
+totals unchanged; a dry run counts the files it would fold (`sbx net stats --reset` is their
+purge).
+
+`--all` also drops the records of sessions that are gone from the session registry, even in a
+dry run, and when it drops any it says how many on stderr (`sbx: note: pruned <n> stale session record(s); <m> live.`).
 
 ### Whole project trees
 

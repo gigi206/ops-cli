@@ -123,7 +123,7 @@ event stream, the session must have been launched with **observation on**:
 
 | Operand / option | Meaning |
 |---|---|
-| `<id>` | a session PID, live or finished; omit it to use this project's sole live session, or to list its finished ones |
+| `<id>` | a session's NAME or PID while it runs, its PID once it has finished; omit it to use this project's sole live session, or to list its finished ones |
 | `-f`, `--follow` | stream new events until the session ends (`Ctrl-C` to stop) |
 | `--json` | emit one object per event (NDJSON): works in a pipe |
 

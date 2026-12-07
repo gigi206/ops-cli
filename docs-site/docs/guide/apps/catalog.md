@@ -15,9 +15,11 @@ sbx app run claude-code
 
 **Every profile below takes two imports.** All 76 name a bundle in `use`: the bundle holds
 the agent's package, environment and egress and follows upstream, the profile holds what
-you configure, and each ships as `examples/bundle/<name>.toml` beside
-`examples/app/<name>.toml`. Either order works, and nothing runs until you launch. Some
-profiles need a third file, a shared [egress group](../networking/) from
+you configure. 69 of the 76 name their own bundle, shipped as `examples/bundle/<name>.toml`
+beside `examples/app/<name>.toml`; the other 7 name another agent's (`t3code` names
+`claude-code`; `aionui`, `opencode-web`, `open-design` and `orca-desktop` name `opencode`;
+`hermes-web` and `hermes-webui` name `hermes`). Either order works, and nothing runs until
+you launch. Some profiles need a third file, a shared [egress group](../networking/) from
 `examples/net-groups/`; their own header names it, and so does the import when the group is
 undefined. Each profile's `Provider / egress` cell below tells you what it will reach.
 
@@ -225,6 +227,10 @@ into the rule that would have admitted it:
 ```sh
 sbx app run claude-code --net-learn --dry-run    # preview the rules, write nothing
 ```
+
+Its exec counterpart, [`--proc-learn`](../cli/app#learning-what-an-app-runs---proc-learn),
+adds the programs the app ran to its `[proc] allow` list and sets `mode = "ask"`; it takes
+the same `--dry-run`.
 
 ## Status and honest scope
 

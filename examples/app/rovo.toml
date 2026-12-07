@@ -125,7 +125,7 @@ exec acli rovodev "$@"
 #
 # THE BUNDLE IS NOT IN THIS FILE — import it too, in either order:
 #     sbx bundle import examples/bundle/rovo.toml
-# Without it the launch warns that the bundle is undeclared and the CLI is simply absent.
+# Without it `sbx app run` refuses the launch, naming the bundle that is not declared.
 use = ["rovo"]
 
 # No `[packages]` here: what the bundle provisions comes from it — see `use` above.

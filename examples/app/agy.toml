@@ -105,7 +105,7 @@ exec agy "$@"
 #
 # THE BUNDLE IS NOT IN THIS FILE — import it too, in either order:
 #     sbx bundle import examples/bundle/agy.toml
-# Without it the launch warns that a bundle is undeclared and the agent is simply absent.
+# Without it `sbx app run` refuses the launch, naming the bundle that is not declared.
 # The `agy` bundle carries the agent itself; the Google account sign-in hosts (accounts.google.com,
 # oauth2.googleapis.com, …) live in the app's OWN [network] allow below, not in the bundle.
 use = ["agy"]

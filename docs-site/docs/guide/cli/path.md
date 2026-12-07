@@ -32,19 +32,33 @@ $ sbx path
 sbx on-disk locations (grouped by XDG base)
 
 data:    ~/.local/share/sbx  (present)  $SBX_DATA_DIR, else $XDG_DATA_HOME/sbx (else ~/.local/share/sbx)
-  store/        ~/.local/share/sbx/store  (present)  shared daemonless nix store (the `nix --store` target)
-  engine/       ~/.local/share/sbx/engine  (present)  embedded engines and the exec shim sbx materializes
-  plugins/      ~/.local/share/sbx/plugins  (present)  installed resolver plugins (one directory each)
-  sessions/     ~/.local/share/sbx/sessions  (present)  session registry read by `sbx session ls`
-  logs/         ~/.local/share/sbx/logs  (present)  detached sessions' output, read by `sbx session logs`
-  projects/     ~/.local/share/sbx/projects  (present)  per-project runtime trees (store, home, locks)
-    fedf617023b39e1b  …/projects/fedf617023b39e1b  (idle)  2026-08-02  ~/src/demo-app  *
-    a09391eaba715387  …/projects/a09391eaba715387  (dead)  2026-07-28  ~/src/gone
-  apps/         ~/.local/share/sbx/apps  (present)  global app homes (one per app, shared across projects)
-    claude-code       ~/.local/share/sbx/apps/claude-code
+  store/         ~/.local/share/sbx/store  (present)  shared daemonless nix store (the `nix --store` target)
+  engine/        ~/.local/share/sbx/engine  (present)  embedded engines and the exec shim sbx materializes
+  plugins/       ~/.local/share/sbx/plugins  (present)  installed resolver plugins (one directory each)
+  …
+  sessions/      ~/.local/share/sbx/sessions  (present)  session registry read by `sbx session ls`
+  …
+  logs/          ~/.local/share/sbx/logs  (present)  detached sessions' output, read by `sbx session logs` (newest 100 kept)
+  projects/      ~/.local/share/sbx/projects  (present)  per-project runtime trees (store, home, locks)
+    fedf617023b39e1b  ~/.local/share/sbx/projects/fedf617023b39e1b  (idle)  2026-08-02  ~/src/demo-app  *
+    a09391eaba715387  ~/.local/share/sbx/projects/a09391eaba715387  (dead)  2026-07-28  ~/src/gone
+  apps/          ~/.local/share/sbx/apps  (present)  global app homes (one per app, shared across projects)
+    claude-code  ~/.local/share/sbx/apps/claude-code
+
+config:  ~/.config/sbx  (present)  $XDG_CONFIG_HOME/sbx (else ~/.config/sbx)
+  sbx.toml  ~/.config/sbx/sbx.toml  (present)  global config (trusted by location)
+  apps/     ~/.config/sbx/apps  (present)  imported app profiles (one file per app)
+    claude-code  ~/.config/sbx/apps/claude-code.toml
+
+state:   ~/.local/state/sbx  (present)  $XDG_STATE_HOME/sbx (else ~/.local/state/sbx)
+  trusted/  ~/.local/state/sbx/trusted  (present)  trust markers (one per trusted config file, with the contents it approved)
+
+for the config files in resolution order, see `sbx config path`.
 ```
 
-Each `projects/` row carries a liveness state and the last-used date. The `*` marks
+The listing is abridged: each `…` stands for entries of the data base left out here, where
+`sbx path` prints every directory sbx owns under its data root, in a fixed order. Each
+`projects/` row carries a liveness state and the last-used date. The `*` marks
 the tree for the current directory, `dead` means the project directory itself is
 gone (sweepable with [`sbx projects rm --dead`](projects)). The project path on a row is the
 one the tree's marker records, written as [`sbx config show`](config) writes a value: a control

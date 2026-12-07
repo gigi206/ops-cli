@@ -171,7 +171,7 @@ home_scope = "global"
 # TOO — it is not in this file:
 #     sbx bundle import examples/bundle/opencode.toml
 #     sbx app import examples/app/open-design.toml
-# Without it the app resolves with a note saying the bundle is undeclared, and the engine is absent.
+# Without it `sbx app run` refuses the launch, naming the bundle that is not declared.
 #
 # The bundle installs the binary as `opencode`; Open Design's runtime def looks for `opencode-cli`
 # first and falls back to `opencode`, so detection finds it.  Set `OPENCODE_BIN` in [env] to point at

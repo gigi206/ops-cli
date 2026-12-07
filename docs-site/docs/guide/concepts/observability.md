@@ -97,7 +97,7 @@ A non-interactive launch enables the exec lens when invoked with `--observe`:
 
 ```sh
 sbx run --observe -- rg pattern /path   # foreground non-tty: rings + inline `[sbx:exec] <cmd>` line
-sbx run --observe --detach --agent     # detached: rings only, no inline echo
+sbx run --observe --detach -- claude   # detached: rings only, no inline echo
 ```
 
 `--observe` forces the launch onto a **supervised path**: sbx stays alive across the
@@ -122,7 +122,7 @@ missed.
 
 The command's argv is **sanitised** before it leaves the lens: ASCII/Unicode control
 characters (`\n`, `\r`, `\t`, …) are replaced with spaces, and the value is capped at
-512 graphemes. A hostile argv cannot forge a second event line on the line-based
+512 characters. A hostile argv cannot forge a second event line on the line-based
 control wire, and a 5 KiB argv cannot bloat the ring.
 
 ### The filesystem ring

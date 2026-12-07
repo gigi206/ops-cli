@@ -39,7 +39,8 @@ See also: [Quick start](../getting-started/quickstart) · [`sbx app`](app) · [O
 | `--dbus[=true\|false]` | one-shot in-cage desktop portal (bare `--dbus` = true) |
 | `--` | end `sbx`'s own flags; everything after runs literally |
 
-Every flag has an `SBX_*` environment equivalent. Every value-taking flag also
+Every override flag has an `SBX_*` environment equivalent; `--detach` and `--observe`
+have none. Every value-taking flag also
 accepts the inline `--flag=value` spelling (so `--env=K=V` keeps `K=V`). `--detach`
 and `--observe` take no value: `--detach=x` is refused (usage, exit 2). See
 [One-shot overrides](../configuration/overrides) for the full precedence and merge
@@ -97,8 +98,9 @@ On a **non-interactive foreground run** the process events are *also* echoed inl
   **detached** (`--detach`) one. Only the inline stderr echo is limited, to a non-interactive
   foreground run under a non-enforcing `[proc]` mode: an interactive `[sbx:exec]` stream would fight
   a TUI for the screen, a detached session has no terminal at all, and an enforcing mode reads exec
-  through the seccomp lens described below rather than the poll that feeds this echo. A launch that
-  cannot show the echo says so rather than accepting the flag silently. In every other case watch
+  through the seccomp lens described below rather than the poll that feeds this echo. An interactive
+  launch, or one under an enforcing mode, says the echo is not shown rather than accepting the flag
+  silently; a detached launch under a non-enforcing mode says nothing. In every other case watch
   the session from another
   terminal with [`sbx proc logs <id> -f`](proc#logs) / [`sbx fs logs <id> -f`](fs#logs), which, for a detached run, is the only way to see what it does.
 - Honest limit: the process feed polls, so a process shorter than a tick (~300 ms) is missed; the
