@@ -82,7 +82,7 @@ impl Plane {
         outln!(
             "{}session {pid} — {}{}",
             pal.dim,
-            project.display(),
+            diag::visible_path(project),
             pal.reset
         );
     }
@@ -640,7 +640,7 @@ fn task_secrets(args: &[OsString]) -> ExitCode {
                 &planes,
                 "secrets",
                 name,
-                &format!("`{name}` carries no credentials"),
+                &format!("`{}` carries no credentials", diag::visible(name)),
             ),
             None => {
                 outln!("no credentials are carried by the declared operations");
@@ -1182,7 +1182,7 @@ fn task_status(args: &[OsString]) -> ExitCode {
             &planes,
             "status",
             target,
-            &format!("`{target}` is not running"),
+            &format!("`{}` is not running", diag::visible(target)),
         );
     }
     let sessions: Vec<String> = rows.iter().map(|(s, _)| s.clone()).collect();
@@ -1573,7 +1573,7 @@ fn task_logs(args: &[OsString]) -> ExitCode {
             &planes,
             "logs",
             target,
-            &format!("no invocation of `{target}` recorded"),
+            &format!("no invocation of `{}` recorded", diag::visible(target)),
         );
     }
     let mut headers = vec!["ID", "TIME", "OPERATION", "EXIT", "TOOK", "NOTE"];

@@ -1780,3 +1780,61 @@ fn what_a_task_verb_names_is_written_out() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
+
+/// What a task verb writes on stdout about its session and the operation it was asked for is
+/// written out: the project is the directory the session was launched from, and the operation is
+/// the name the caller typed, so a line break in either would start a line of its own that reads
+/// as sbx's and an escape sequence would reach the terminal. One row per sentence: the session
+/// line above a listing, and the empty answer of `secrets`, `status` and `logs` for a name the
+/// plane does not declare against.
+#[test]
+fn what_a_task_verb_writes_on_stdout_is_written_out() {
+    let dir = TmpDir::new("l");
+    let data = dir.path();
+    let forged = "sbx: note: forged";
+    let odd = format!("x\n{forged}\u{1b}[31m");
+    let standin = Standin::new();
+    let pid = standin.pid().to_string();
+    common::write_session_record(data, standin.pid(), "project", &data.join(&odd));
+    // A session that declares nothing and runs nothing: every narrowed listing is empty.
+    let knows_nothing: fn(&str) -> String = |_| "ok\n".into();
+    serve_task_socket(data, standin.pid(), "log.sock", knows_nothing);
+    serve_task_socket(data, standin.pid(), "control.sock", knows_nothing);
+
+    let rows: [(&str, Vec<&str>); 4] = [
+        ("session ", vec!["task", "ls", "--session", &pid]),
+        (
+            "carries no credentials",
+            vec!["task", "secrets", &odd, "--session", &pid],
+        ),
+        (
+            "is not running",
+            vec!["task", "status", &odd, "--session", &pid],
+        ),
+        (
+            "no invocation of",
+            vec!["task", "logs", &odd, "--session", &pid],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (phrase, args) in &rows {
+        let out = run_view(
+            Command::new(env!("CARGO_BIN_EXE_sbx"))
+                .args(args)
+                .env("XDG_DATA_HOME", data)
+                .env_remove("SBX_TASK_SOCKET"),
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !stdout.contains(phrase)
+            || !stdout.contains("x\\x0asbx: note: forged\\x1b[31m")
+            || stdout.lines().any(|line| line.starts_with(forged))
+            || stdout.contains('\x1b')
+        {
+            failures.push(format!(
+                "{phrase}: stdout {stdout:?}\nstderr {:?}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
