@@ -1994,7 +1994,8 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
                 diag::visible(want)
             ));
             if !names.is_empty() {
-                errln!("sbx: configured stores: {}", names.join(", "));
+                let shown: Vec<String> = names.iter().map(|n| diag::visible(n)).collect();
+                errln!("sbx: configured stores: {}", shown.join(", "));
             }
             return ExitCode::from(2);
         }

@@ -254,6 +254,25 @@ fn an_unreadable_stores_directory_fails_the_listing_rather_than_reporting_none()
     assert!(answered.is_empty(), "{}", answered.join("\n\n"));
 }
 
+/// The stores a refused store name is answered with are written out: each is the name of a
+/// directory under the data directory, which nothing validates on the way in, so a line break in
+/// one would start a line that reads as sbx's own and an escape sequence would reach the terminal.
+#[test]
+fn the_stores_a_refused_store_name_lists_are_written_out() {
+    let forged = "sbx: note: forged";
+    let home = TmpDir::new("plugins");
+    let stores = home.path().join("sbx").join("stores");
+    std::fs::create_dir_all(stores.join(format!("o\n{forged}\u{1b}[31m"))).unwrap();
+    let (code, stderr) = run_failing(&["plugins", "store", "list", "nope"], home.path());
+    assert!(
+        code == 2
+            && stderr.contains("configured stores: o\\x0asbx: note: forged\\x1b[31m")
+            && !stderr.lines().any(|l| l.starts_with(forged))
+            && !stderr.contains('\x1b'),
+        "exit {code}\n{stderr:?}"
+    );
+}
+
 #[test]
 fn adding_a_store_with_no_trust_anchor_shows_the_key_it_ships_and_configures_nothing() {
     if !git_works() {
