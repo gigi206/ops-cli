@@ -770,7 +770,11 @@ fn bundle_export(args: &[OsString]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
-            outln!("exported {} bundle(s) to {}", rendered.len(), dir.display());
+            outln!(
+                "exported {} bundle(s) to {}",
+                rendered.len(),
+                diag::visible_path(&dir)
+            );
         }
         (None, Some(path)) => {
             // No mode of sbx's own: `sbx bundle export demo > demo.toml` and `--out <file>` are
@@ -779,7 +783,11 @@ fn bundle_export(args: &[OsString]) -> ExitCode {
                 diag::error(&format!("sbx: bundle export: {e}"));
                 return ExitCode::FAILURE;
             }
-            outln!("exported bundle `{}` to {}", rendered[0].0, path.display());
+            outln!(
+                "exported bundle `{}` to {}",
+                rendered[0].0,
+                diag::visible_path(&path)
+            );
         }
         (None, None) => crate::cli::print_document(&rendered[0].1),
     }
@@ -847,7 +855,10 @@ fn bundle_import(args: &[OsString]) -> ExitCode {
             Ok(i) => i,
             Err(code) => return code,
         };
-    outln!("imported bundle `{name}` into {}", installed.dest.display());
+    outln!(
+        "imported bundle `{name}` into {}",
+        diag::visible_path(&installed.dest)
+    );
     // An overwrite is the one import that can LOSE something — a rule or a package added by hand on
     // this machine. Both sides are named: a fragment that only ADDS widens what an app that uses it
     // reaches, which is exactly as worth saying as a drop.

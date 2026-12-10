@@ -2843,6 +2843,45 @@ fn a_config_directory_a_message_names_is_written_out() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// What `bundle export` and `bundle import` write on stdout names a path, written out: an export's
+/// destination is the caller's to spell and an import lands under the config home, so a line break
+/// in either would start a line that reads as sbx's own and an escape sequence would reach the
+/// terminal. One row per sentence: a file exported, a directory exported, a bundle imported.
+#[test]
+fn the_path_a_bundle_export_or_import_names_is_written_out() {
+    let fx = Project::new("app");
+    fx.write_bundle("demo", "packages = { demo = \"mise:aqua:example/demo\" }\n");
+    let frag = fx.proj.path().join("demo.toml");
+    let out = fx.run_with_path(&["bundle", "export", "demo", "--out"], &frag, &[]);
+    assert!(out.status.success(), "{}", text(&out));
+    let forged = "sbx: note: forged";
+    let odd = fx.scratch().join(format!("o\n{forged}\u{1b}[31m"));
+    let mut to_file = fx.cmd(&["bundle", "export", "demo", "--out"]);
+    to_file.arg(odd.join("demo.toml"));
+    let mut to_dir = fx.cmd(&["bundle", "export", "demo", "--out-dir"]);
+    to_dir.arg(odd.join("out"));
+    let mut import = fx.cmd(&["bundle", "import"]);
+    import.arg(&frag).env("XDG_CONFIG_HOME", odd.join("config"));
+    let failed: Vec<String> = [
+        ("exported bundle `demo` to", to_file),
+        ("exported 1 bundle(s) to", to_dir),
+        ("imported bundle `demo` into", import),
+    ]
+    .into_iter()
+    .filter_map(|(phrase, mut cmd)| {
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        (!out.status.success()
+            || !stdout.contains(phrase)
+            || !stdout.contains("o\\x0asbx: note: forged\\x1b[31m")
+            || stdout.lines().any(|l| l.starts_with(forged))
+            || stdout.contains('\x1b'))
+        .then(|| format!("{phrase}: {:?}", text(&out)))
+    })
+    .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// Run `cmd`, whose refusal is to print `phrase`: what failed, naming the command, when the phrase
 /// is missing or a line starts with `forged`, and nothing otherwise.
 fn forged_or_missing(
