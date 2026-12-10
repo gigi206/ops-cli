@@ -524,6 +524,48 @@ fn a_view_writes_its_sessions_project_as_text() {
     );
 }
 
+/// The list printed when several live sessions answer names each one's project written out. A
+/// directory is the user's to name, so a line break in it would start a line that reads as sbx's
+/// own, and an escape sequence would reach the terminal. One row per list: `proc ls` and a view
+/// with no id, which two sessions of the project answer, then both with the cage name they share.
+#[test]
+fn the_list_printed_when_several_sessions_answer_writes_the_project_out() {
+    let forged = "sbx: note: forged";
+    let (data, root) = (TmpDir::new("l"), TmpDir::new("l"));
+    let project = root.path().join(format!("o\n{forged}\u{1b}[31m"));
+    std::fs::create_dir(&project).unwrap();
+    let project = std::fs::canonicalize(&project).unwrap();
+    let (one, two) = (Standin::new(), Standin::new());
+    for pid in [one.pid(), two.pid()] {
+        common::write_session_record(data.path(), pid, "project", &project);
+    }
+    // The cage name both sessions answer to: `sbx-` and the sanitized basename.
+    let shared = "sbx-o-sbx-note-forged-31m";
+    let failed: Vec<String> = [
+        (&["proc", "ls"][..], "live sessions — name one by its PID"),
+        (&["fs", "logs"], "live sessions — name one by its PID"),
+        (&["proc", "ls", shared], "live sessions answer to"),
+        (&["fs", "logs", shared], "live sessions answer to"),
+    ]
+    .into_iter()
+    .filter_map(|(args, phrase)| {
+        let out = run_view(
+            Command::new(env!("CARGO_BIN_EXE_sbx"))
+                .args(args)
+                .current_dir(&project)
+                .env("XDG_DATA_HOME", data.path()),
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        (!err.contains(phrase)
+            || !err.contains("o\\x0asbx: note: forged\\x1b[31m")
+            || err.lines().any(|l| l.starts_with(forged))
+            || err.contains('\x1b'))
+        .then(|| format!("{args:?}: {err:?}"))
+    })
+    .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// A view whose output cannot be written for any other reason than the reader leaving fails, and
 /// says so once, as every verb's output does. With standard output on `/dev/full`, every write is
 /// `ENOSPC`, what a `> file` on a full disk meets: read as a reader gone, the view ended at exit 0

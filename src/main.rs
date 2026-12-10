@@ -310,7 +310,7 @@ fn resolve_session_target<'a>(
                     many.len()
                 );
                 for s in many {
-                    errln!("       {}  [{}]  {}", s.pid, s.label(), s.project.display());
+                    errln!("{}", s.choice_line());
                 }
                 Err(ExitCode::from(2))
             }

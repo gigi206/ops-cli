@@ -230,6 +230,18 @@ impl Session {
         self.pid.to_string() == id || crate::sandbox::cage_name(self.app(), &self.project) == id
     }
 
+    /// This session as one line of the list a refusal prints when several sessions answer: the pid
+    /// that tells them apart, the label, and the project, written out because a directory name
+    /// may carry a line break or an escape sequence.
+    pub(crate) fn choice_line(&self) -> String {
+        format!(
+            "       {}  [{}]  {}",
+            self.pid,
+            self.label(),
+            crate::diag::visible_path(&self.project)
+        )
+    }
+
     /// Stop this session's process: SIGTERM, then SIGKILL if it has not exited within `grace`.
     ///
     /// Signalling goes through a **pidfd**, not a bare pid, for two reasons that matter here. A
@@ -321,7 +333,7 @@ pub(crate) fn report_ambiguous_id(verb: &str, id: &str, many: &[&Session]) {
         many.len()
     );
     for s in many {
-        errln!("       {}  [{}]  {}", s.pid, s.label(), s.project.display());
+        errln!("{}", s.choice_line());
     }
 }
 

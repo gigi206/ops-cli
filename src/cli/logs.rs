@@ -250,12 +250,7 @@ fn resolve_source(
                 many.len()
             );
             for s in many {
-                errln!(
-                    "       {}  [{}]  {}",
-                    s.pid,
-                    s.label(),
-                    diag::visible_path(&s.project)
-                );
+                errln!("{}", s.choice_line());
             }
             Err(ExitCode::from(2))
         }
