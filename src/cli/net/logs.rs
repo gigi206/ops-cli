@@ -698,7 +698,7 @@ fn render_logs(
         let scope = view
             .app
             .as_deref()
-            .map(|a| format!(" for app `{a}`"))
+            .map(|a| format!(" for app `{}`", diag::visible(a)))
             .unwrap_or_default();
         let _ = writeln!(
             o,

@@ -261,7 +261,7 @@ fn net_rules_manual(cwd: &Path, app: Option<&str>, filter: Option<&str>, json: b
         .into_iter()
         .filter(|pid| in_scope(*pid, &project_pids, &app_pids));
     let scope = app
-        .map(|name| format!(" (app: {name})"))
+        .map(|name| format!(" (app: {})", diag::visible(name)))
         .unwrap_or_default();
 
     // Merge + dedup the manual rules across this project's sessions.

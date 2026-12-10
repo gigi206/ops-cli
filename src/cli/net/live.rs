@@ -108,6 +108,7 @@ fn render_live(
     if total == 0 && unread.is_empty() {
         match app {
             Some(name) => {
+                let name = diag::visible(name);
                 let _ = writeln!(
                     o,
                     "{h}open egress flows:{r} {}",
@@ -408,6 +409,28 @@ mod tests {
         assert!(
             empty_app.contains("app `demo-app`"),
             "app-scoped empty: {empty_app}"
+        );
+    }
+
+    /// The app an empty frame is scoped to is written out: the name is the one typed after `--app`,
+    /// where a line break would start a line that reads as sbx's own and an escape sequence would
+    /// reach the terminal.
+    #[test]
+    fn the_app_an_empty_frame_names_is_written_out() {
+        let forged = "sbx: note: forged";
+        let out = render_live(
+            &[],
+            &[],
+            &[],
+            Some(&format!("x\n{forged}\u{1b}[31m")),
+            0,
+            &style::Palette::plain(),
+        );
+        assert!(
+            out.contains("x\\x0asbx: note: forged\\x1b[31m")
+                && !out.lines().any(|l| l.starts_with(forged))
+                && !out.contains('\x1b'),
+            "{out:?}"
         );
     }
 
