@@ -216,7 +216,7 @@ fn absolute_override(env_key: &str) -> Option<PathBuf> {
     } else {
         errln!(
             "sbx: ignoring {env_key}={} — an engine override must be an absolute path",
-            path.display()
+            crate::diag::visible_path(&path)
         );
         None
     }
@@ -382,7 +382,7 @@ fn refuse_override(env: &'static str, path: &Path) -> EngineMiss {
     errln!(
         "sbx: refusing {env}={} — sbx will not silently substitute another engine. Fix the \
          file's ownership or permissions, or unset the variable.",
-        path.display()
+        crate::diag::visible_path(path)
     );
     EngineMiss::Refused {
         env,
@@ -521,7 +521,10 @@ fn engine_probe(path: &Path) -> EngineProbe {
         // as one, an override behind a directory sbx may not search was replaced by the next tier
         // in silence, the substitution an override is refused to prevent.
         Err(e) => {
-            errln!("sbx: engine binary {} cannot be read: {e}", path.display());
+            errln!(
+                "sbx: engine binary {} cannot be read: {e}",
+                crate::diag::visible_path(path)
+            );
             return EngineProbe::Untrusted;
         }
     };
@@ -535,7 +538,10 @@ fn engine_probe(path: &Path) -> EngineProbe {
             // dispose of an untrusted binary differently — the override is refused outright, a
             // lower tier is skipped in favour of the next. Each tier says which below, so neither
             // has to be implied by a word chosen here.
-            errln!("sbx: untrusted engine binary {}: {why}", path.display());
+            errln!(
+                "sbx: untrusted engine binary {}: {why}",
+                crate::diag::visible_path(path)
+            );
             EngineProbe::Untrusted
         }
     }

@@ -385,6 +385,63 @@ fn the_data_directory_a_doctor_report_names_is_written_out() {
     assert!(named, "the document names the directory as it is: {doc:#}");
 }
 
+/// The override a report refuses is written out: `$SBX_NIX_BIN` is the environment's to spell, so a
+/// line break in it would start a line that reads as sbx's own, and an escape sequence would reach
+/// the terminal. Each refusal is a row, read on both streams: a relative path, a binary anyone may
+/// write, and one behind a link that points at itself, which cannot be resolved.
+#[test]
+fn an_engine_override_a_report_refuses_is_written_out() {
+    use std::os::unix::fs::PermissionsExt;
+    let forged = "sbx: note: forged";
+    let odd = format!("o\n{forged}\u{1b}[31m");
+    let root = TmpDir::new("dr");
+    let data = root.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let open = root.path().join("w").join(&odd);
+    std::fs::create_dir_all(&open).unwrap();
+    let writable = open.join("nix");
+    std::fs::write(&writable, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let looped = root.path().join("l").join(&odd);
+    std::fs::create_dir_all(&looped).unwrap();
+    std::os::unix::fs::symlink("loop", looped.join("loop")).unwrap();
+
+    let failed: Vec<String> = [
+        (
+            std::path::PathBuf::from(format!("{odd}/nix")),
+            &["an engine override must be an absolute path"][..],
+        ),
+        (
+            writable,
+            &[
+                "untrusted engine binary",
+                "sbx will not silently substitute",
+            ][..],
+        ),
+        (looped.join("loop/nix"), &["cannot be read"][..]),
+    ]
+    .into_iter()
+    .filter_map(|(nix, phrases)| {
+        let out = sbx()
+            .arg("doctor")
+            .env("SBX_DATA_DIR", &data)
+            .env("SBX_NIX_BIN", &nix)
+            .output()
+            .expect("run sbx doctor");
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let painted = [&stdout, &stderr]
+            .iter()
+            .any(|s| s.lines().any(|l| l.starts_with(forged)) || s.contains('\x1b'));
+        (painted || phrases.iter().any(|p| !stderr.contains(p)))
+            .then(|| format!("{phrases:?}:\nstdout: {stdout:?}\nstderr: {stderr:?}"))
+    })
+    .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// Whether an unprivileged process gets a capability-bearing user namespace here, asked the way
 /// `doctor`'s own stand-in asks before it classifies a failed launch: a forked child creates a user
 /// namespace, then a mount namespace inside it, which needs `CAP_SYS_ADMIN` there.
