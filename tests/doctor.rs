@@ -328,18 +328,36 @@ fn the_data_directory_a_store_report_cannot_list_is_written_out() {
     );
 }
 
-/// The data directory the report names is written out. The environment places it, so a line break
-/// in its name would start a line of the report that reads as sbx's own. The document `--json`
-/// prints keeps it as it is: JSON escapes it there.
+/// What the report names is written out: the data directory the environment places, where a line
+/// break would start a line of the report that reads as sbx's own, and the version line the engine
+/// answers, which an escape sequence would carry to the terminal. A check's detail and a note, one
+/// row each. The document `--json` prints keeps both as they are: JSON escapes them there.
 #[test]
 fn the_data_directory_a_doctor_report_names_is_written_out() {
     let forged = "sbx: note: forged";
     let data = TmpDir::new("dr");
     let dir = data.path().join(format!("o\n{forged}"));
     std::fs::create_dir_all(&dir).unwrap();
+    // A nix that answers on any host, unlike the launch probe, whose stderr reaches a note only
+    // where the host lets a stand-in engine run. Written by a child shell, so no descriptor open on
+    // it here is inherited by a test that forks meanwhile and execs it busy.
+    let nix = data.path().join("nix");
+    let written = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+            "sh",
+        ])
+        .arg("#!/bin/sh\nprintf 'nix (Nix) 2.0\\033[31m\\n'\n")
+        .arg(&nix)
+        .status()
+        .expect("spawn /bin/sh");
+    assert!(written.success(), "writing the stand-in nix");
     let run = |json: bool| {
         let mut cmd = sbx();
-        cmd.arg("doctor").env("SBX_DATA_DIR", &dir);
+        cmd.arg("doctor")
+            .env("SBX_DATA_DIR", &dir)
+            .env("SBX_NIX_BIN", &nix);
         if json {
             cmd.arg("--json");
         }
@@ -352,6 +370,11 @@ fn the_data_directory_a_doctor_report_names_is_written_out() {
             |d| d.contains("o\\x0asbx: note: forged") && d.contains("via $SBX_DATA_DIR")
         ) && !human.lines().any(|l| l.starts_with(forged)),
         "stdout was:\n{human}"
+    );
+    let engine = the_check(&human, "nix");
+    assert!(
+        engine.notes.contains(&"nix (Nix) 2.0\\x1b[31m") && !human.contains('\x1b'),
+        "stdout was:\n{human:?}"
     );
     let doc = common::json_of(&run(true));
     let named = doc["checks"]
