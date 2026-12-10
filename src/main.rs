@@ -1267,6 +1267,9 @@ fn precheck_local_save(cwd: &Path) -> Result<(), (u8, String)> {
 /// The one divergence from a plain scope→path map is an **app-scoped global** write: a global app
 /// lives as a profile file (`apps/<name>.toml`), never an inline `[app.<name>]` in the global config
 /// (which is forbidden), so it targets the profile with a top-level key.
+///
+/// The description is only ever printed, so the app and the paths in it are written out
+/// ([`diag::visible`], [`diag::visible_path`]) where it is built rather than at each report.
 fn egress_write_target<'a>(
     scope: &config::manage::Scope,
     app: Option<&'a str>,
@@ -1287,13 +1290,16 @@ fn egress_write_target<'a>(
             app,
         ),
     };
-    let target = match (scope, app) {
+    // Written out: the config home and a `-c` file are the environment's and the caller's to spell.
+    let target = match (scope, app.map(diag::visible)) {
         (Scope::Global, None) => "the global config".to_string(),
-        (Scope::Global, Some(a)) => format!("the app profile `{a}` ({})", path.display()),
+        (Scope::Global, Some(a)) => {
+            format!("the app profile `{a}` ({})", diag::visible_path(&path))
+        }
         (Scope::Local, None) => "the project config".to_string(),
         (Scope::Local, Some(a)) => format!("the project config (app `{a}`)"),
-        (Scope::File(p), None) => p.display().to_string(),
-        (Scope::File(p), Some(a)) => format!("{} (app `{a}`)", p.display()),
+        (Scope::File(p), None) => diag::visible_path(p),
+        (Scope::File(p), Some(a)) => format!("{} (app `{a}`)", diag::visible_path(p)),
     };
     Ok((path, app_key, target))
 }
@@ -2409,6 +2415,29 @@ mod tests {
         assert_eq!(path, explicit);
         assert_eq!(key, None);
         assert_eq!(target, "/etc/sbx.toml");
+    }
+
+    /// The target names the app and the file it was given, written out: a line break in either
+    /// would start a line of the success message that reads as sbx's own.
+    #[test]
+    fn egress_write_target_writes_the_app_and_the_file_out() {
+        use config::manage::Scope;
+        let cwd = std::path::Path::new("/some/cwd");
+        let odd = "o\nsbx: note: forged\u{1b}[31m";
+        let file = std::path::PathBuf::from(format!("/x/{odd}.toml"));
+        for (scope, app) in [
+            (Scope::Local, Some(odd)),
+            (Scope::File(file.clone()), None),
+            (Scope::File(file.clone()), Some(odd)),
+        ] {
+            let (_, _, target) = egress_write_target(&scope, app, cwd).unwrap();
+            assert!(
+                target.contains("o\\x0asbx: note: forged\\x1b[31m")
+                    && !target.contains('\n')
+                    && !target.contains('\u{1b}'),
+                "{target:?}"
+            );
+        }
     }
 
     /// A `--session` load succeeds only when it reached a session and every one it reached holds

@@ -2533,6 +2533,46 @@ fn the_target_a_policy_test_names_is_written_out() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// The app profile a global rule write names is written out: its path is under the config home,
+/// which is the environment's to spell, so a line break in it would start a line of the success
+/// message that reads as sbx's own and an escape sequence would reach the terminal. One row per
+/// writer that reports into it: an egress rule added and removed, and an exec rule added.
+#[test]
+fn the_app_profile_a_global_rule_write_names_is_written_out() {
+    let fx = Project::new("net");
+    let forged = "sbx: note: forged";
+    let home = fx.scratch().join(format!("o\n{forged}\u{1b}[31m"));
+    std::fs::create_dir_all(&home).unwrap();
+    let failed: Vec<String> = [
+        ["net", "allow", "h.test", "-g", "-a", "demo"],
+        ["net", "unallow", "h.test", "-g", "-a", "demo"],
+        ["proc", "deny", "curl", "-g", "-a", "demo"],
+    ]
+    .into_iter()
+    .filter_map(|args| {
+        let out = fx
+            .cmd(&args)
+            .env("XDG_CONFIG_HOME", &home)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        (!out.status.success()
+            || !stdout.contains("the app profile `demo`")
+            || !stdout.contains("o\\x0asbx: note: forged\\x1b[31m")
+            || stdout.lines().any(|l| l.starts_with(forged))
+            || stdout.contains('\x1b'))
+        .then(|| {
+            format!(
+                "{args:?}: exit {:?}\nstdout: {stdout:?}\nstderr: {:?}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+    })
+    .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 #[test]
 fn net_stats_aggregates_a_projects_sessions_and_filters_by_app() {
     // Hand-author session stat files keyed by this project's canonical path (the header
