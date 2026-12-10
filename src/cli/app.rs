@@ -822,7 +822,10 @@ fn write_deps(plan: &DepPlan) -> Result<(), ExitCode> {
         // Never `--force`: the plan holds only names nothing declares, and the pre-check above
         // proved each destination free.
         let installed = crate::cli::install_named_file(dir, name, bytes, false, noun)?;
-        outln!("imported {noun} `{name}` into {}", installed.dest.display());
+        outln!(
+            "imported {noun} `{name}` into {}",
+            diag::visible_path(&installed.dest)
+        );
     }
     // The grant belongs to the bytes, not to the verb that wrote them: this is the one import where
     // a reader did not name the bundle themselves, so it is the one where an unannounced credential
@@ -2159,7 +2162,7 @@ fn render_app_show(v: &AppShow, pal: &style::Palette) -> String {
     let _ = writeln!(s, "{h}app{r} {n}{}{r}", v.name);
     match &v.profile {
         Some(p) => {
-            let _ = writeln!(s, "  profile:  {p}");
+            let _ = writeln!(s, "  profile:  {}", diag::visible(p));
         }
         None if v.home_scope.is_some() => {
             let _ = writeln!(s, "  profile:  {dim}inline (no imported profile){r}");

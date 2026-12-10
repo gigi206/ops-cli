@@ -2882,6 +2882,42 @@ fn the_path_a_bundle_export_or_import_names_is_written_out() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// What `app import --with-deps` and `app show` write on stdout names a file under the config
+/// home, written out: `XDG_CONFIG_HOME` is the environment's to spell, so a line break in it would
+/// start a line that reads as sbx's own and an escape sequence would reach the terminal. One row
+/// per sentence: a dependency imported beside the profile, and the profile `app show` reads.
+#[test]
+fn the_config_home_an_app_import_or_show_names_is_written_out() {
+    let fx = Project::new("app");
+    let forged = "sbx: note: forged";
+    let config = fx.scratch().join(format!("o\n{forged}\u{1b}[31m"));
+    let catalogue = fx.scratch().join("catalogue");
+    for kind in ["app", "bundle"] {
+        std::fs::create_dir_all(catalogue.join(kind)).unwrap();
+    }
+    std::fs::write(catalogue.join("bundle/bb.toml"), "[env]\nA = \"1\"\n").unwrap();
+    let profile = catalogue.join("app/demo.toml");
+    std::fs::write(&profile, "use = [\"bb\"]\ncmd = \"demo\"\n").unwrap();
+    let mut with_deps = fx.cmd(&["app", "import", "--with-deps"]);
+    with_deps.arg(&profile).env("XDG_CONFIG_HOME", &config);
+    let mut show = fx.cmd(&["app", "show", "demo"]);
+    show.env("XDG_CONFIG_HOME", &config);
+    let failed: Vec<String> = [("imported bundle `bb` into", with_deps), ("profile:", show)]
+        .into_iter()
+        .filter_map(|(phrase, mut cmd)| {
+            let out = cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            (!out.status.success()
+                || !stdout.contains(phrase)
+                || !stdout.contains("o\\x0asbx: note: forged\\x1b[31m")
+                || stdout.lines().any(|l| l.starts_with(forged))
+                || stdout.contains('\x1b'))
+            .then(|| format!("{phrase}: {:?}", text(&out)))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// Run `cmd`, whose refusal is to print `phrase`: what failed, naming the command, when the phrase
 /// is missing or a line starts with `forged`, and nothing otherwise.
 fn forged_or_missing(
