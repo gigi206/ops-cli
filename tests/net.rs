@@ -2385,6 +2385,54 @@ fn net_pending_all_accepts_an_app_filter_and_lists_accept_it_too() {
     );
 }
 
+/// What `net pending` writes about the app it was scoped to is written out: the name is the one
+/// typed after `--app`, so a line break in it would start a line of the report that reads as
+/// sbx's own and an escape sequence would reach the terminal. One row per sentence that names it:
+/// the listing, a drain, and the two scopes of a drain that would save.
+#[test]
+fn the_app_a_pending_report_names_is_written_out() {
+    let fx = Project::new("net");
+    let forged = "sbx: note: forged";
+    let app = format!("x\n{forged}\u{1b}[31m");
+    let failed: Vec<String> = [
+        (vec!["net", "pending", "-a", &app], "none for app"),
+        (
+            vec!["net", "pending", "allow", "-a", &app, "--all", "--session"],
+            "no pending requests for app",
+        ),
+        (
+            vec![
+                "net", "pending", "allow", "--all", "--save", "--local", "-a", &app,
+            ],
+            "in this project",
+        ),
+        (
+            vec![
+                "net", "pending", "allow", "--all", "--save", "--global", "-a", &app,
+            ],
+            "no pending requests for app",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(args, phrase)| {
+        let out = fx.run(&args);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        (!stdout.contains(phrase)
+            || !stdout.contains("x\\x0asbx: note: forged\\x1b[31m")
+            || stdout.lines().any(|l| l.starts_with(forged))
+            || stdout.contains('\x1b'))
+        .then(|| {
+            format!(
+                "{args:?}: exit {:?}\nstdout: {stdout:?}\nstderr: {:?}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+    })
+    .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 #[test]
 fn net_stats_aggregates_a_projects_sessions_and_filters_by_app() {
     // Hand-author session stat files keyed by this project's canonical path (the header

@@ -356,6 +356,7 @@ fn render_pending(
     if total == 0 && unread.is_empty() {
         match app {
             Some(name) => {
+                let name = diag::visible(name);
                 let _ = writeln!(
                     o,
                     "{h}pending egress requests:{r} {}",
@@ -911,6 +912,7 @@ fn render_drain(
         if !drain.left_parked() {
             match app {
                 Some(name) => {
+                    let name = diag::visible(name);
                     let _ = writeln!(
                         o,
                         "{}",
@@ -1064,9 +1066,9 @@ fn write_unsupported_note(o: &mut String, unsupported: &[u32], pal: &style::Pale
 /// queue that is not empty.
 fn drain_scope_note(local: bool, app: Option<&str>) -> String {
     match (local, app) {
-        (true, Some(name)) => format!("for app `{name}` in this project"),
+        (true, Some(name)) => format!("for app `{}` in this project", diag::visible(name)),
         (true, None) => "for this project".to_string(),
-        (false, Some(name)) => format!("for app `{name}`"),
+        (false, Some(name)) => format!("for app `{}`", diag::visible(name)),
         (false, None) => "across any ask-mode session".to_string(),
     }
 }
