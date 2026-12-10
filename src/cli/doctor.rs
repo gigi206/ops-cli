@@ -79,16 +79,7 @@ impl<'a> Report<'a> {
     /// column every check shares, so the details line up whatever the probe was called.
     fn check(&mut self, status: &'static str, name: &str, detail: &str) {
         if !self.json {
-            let tag = match status {
-                "ok" => tag_ok(self.pal),
-                "warn" => tag_warn(self.pal),
-                _ => tag_fail(self.pal),
-            };
-            if detail.is_empty() {
-                outln!("  {tag} {name}");
-            } else {
-                outln!("  {tag} {name:<18}{}", style::prose(detail, self.pal));
-            }
+            outln!("{}", check_line(self.pal, status, name, detail));
         }
         self.checks.push(Check {
             name: name.to_string(),
@@ -102,10 +93,7 @@ impl<'a> Report<'a> {
     /// silence, which cannot happen from this module: every note here follows a check.
     fn note(&mut self, text: &str) {
         if !self.json {
-            outln!(
-                "         {}",
-                style::dim_prose(&format!("· {text}"), self.pal)
-            );
+            outln!("{}", note_line(self.pal, text));
         }
         if let Some(last) = self.checks.last_mut() {
             last.notes.push(text.to_string());
@@ -117,10 +105,7 @@ impl<'a> Report<'a> {
     /// document carries them in the same note, one per line.
     fn note_with_lines(&mut self, text: &str, lines: &[String]) {
         if !self.json {
-            outln!(
-                "         {}",
-                style::dim_prose(&format!("· {text}"), self.pal)
-            );
+            outln!("{}", note_line(self.pal, text));
             for line in lines {
                 outln!("             {line}");
             }
@@ -154,6 +139,36 @@ impl<'a> Report<'a> {
             "remediation": remediation,
         })
     }
+}
+
+/// One check as the human report prints it: the tag, the name padded to the column every check
+/// shares, and the detail.
+///
+/// The detail is written out by [`crate::diag::visible`]. It carries paths the environment places
+/// and errors that quote them, and a line break there would start a line that reads as a check or a
+/// note of its own. The report is one line per check by construction: a producer whose text spans
+/// lines is split at its call, as the launch probe's stderr is, so no detail is meant to break.
+/// Written out before it is painted, so the code hue the report adds is kept and only what the
+/// value carried is escaped. The document `--json` prints keeps the detail as it is, since JSON
+/// escapes it there.
+fn check_line(pal: &style::Palette, status: &str, name: &str, detail: &str) -> String {
+    let tag = match status {
+        "ok" => tag_ok(pal),
+        "warn" => tag_warn(pal),
+        _ => tag_fail(pal),
+    };
+    if detail.is_empty() {
+        format!("  {tag} {name}")
+    } else {
+        let detail = crate::diag::visible(detail);
+        format!("  {tag} {name:<18}{}", style::prose(&detail, pal))
+    }
+}
+
+/// A context line under a check, written out the way [`check_line`] writes a detail.
+fn note_line(pal: &style::Palette, text: &str) -> String {
+    let text = crate::diag::visible(text);
+    format!("         {}", style::dim_prose(&format!("· {text}"), pal))
 }
 
 /// A colored `[ ok ]` status tag (green when the stream is a terminal, plain otherwise).
@@ -810,11 +825,14 @@ fn report_apparmor_profile(rep: &mut Report<'_>) {
 /// and confines it no further: `unconfined` keeps every other permission it has today.
 ///
 /// `None` when the path cannot be written between the profile's double quotes as it stands: a
-/// quote, a backslash or a line break would change what the profile says, so the caller names the
-/// remedy without writing it out.
+/// quote or a backslash would change what the profile says, and a character
+/// [`crate::diag::visible`] writes out (a line break, an escape sequence, a mark that reorders the
+/// line) would reach the terminal or name another file once escaped, since these lines are printed
+/// to be copied as they stand. The caller then names the remedy without writing it out, in a note
+/// that writes the path out.
 fn apparmor_profile(exe: &Path) -> Option<Vec<String>> {
     let path = exe.to_str()?;
-    if path.contains(['"', '\\', '\n', '\r']) {
+    if path.contains(['"', '\\']) || crate::diag::visible(path) != path {
         return None;
     }
     Some(vec![
@@ -949,9 +967,76 @@ mod tests {
             "{lines:?}"
         );
         assert!(lines.contains(&"  userns,".to_string()), "{lines:?}");
-        for path in ["/a\"b/sbx", "/a\\b/sbx", "/a\nb/sbx"] {
+        for path in [
+            "/a\"b/sbx",
+            "/a\\b/sbx",
+            "/a\nb/sbx",
+            "/a\x1b[31mb/sbx",
+            "/a\u{2028}b/sbx",
+            "/a\u{202e}b/sbx",
+        ] {
             assert_eq!(apparmor_profile(Path::new(path)), None, "{path:?}");
         }
+    }
+
+    /// What the human report prints is written out: a line break in a path the environment places
+    /// would start a line that reads as a check or a note of its own, and an escape sequence would
+    /// reach the terminal. One row per printer, each told apart by a phrase only it prints, under
+    /// both palettes: painted, the line keeps the hue the report adds and carries no escape of the
+    /// value's.
+    #[test]
+    fn what_the_human_report_prints_is_written_out() {
+        const FORGED: &str = "sbx: note: forged";
+        let value = format!("/d/o\n{FORGED}\x1b[31m `code`");
+        let mut wrong = Vec::new();
+        for (palette, pal) in [
+            ("plain", style::Palette::plain()),
+            ("colored", style::Palette::colored()),
+        ] {
+            let own = [
+                pal.name, pal.flag, pal.arg, pal.code, pal.head, pal.ok, pal.warn, pal.err,
+                pal.dim, pal.reset,
+            ];
+            let rows = [
+                (
+                    "a check's detail",
+                    check_line(&pal, "ok", "store", &format!("{value} (detail)")),
+                    "(detail)",
+                ),
+                (
+                    "a note",
+                    note_line(&pal, &format!("{value} (note)")),
+                    "(note)",
+                ),
+            ];
+            for (what, line, phrase) in rows {
+                let bare = own
+                    .iter()
+                    .filter(|s| !s.is_empty())
+                    .fold(line.clone(), |l, s| l.replace(s, ""));
+                if !line.contains(phrase)
+                    || line.contains('\n')
+                    || bare.contains('\x1b')
+                    || !line.contains(pal.code)
+                {
+                    wrong.push(format!("{palette}, {what}: {line:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The document keeps a detail and a note as they are: JSON escapes a line break in a string, so
+    /// a caller reading it gets the path the environment named, not the report's written-out form.
+    #[test]
+    fn the_document_keeps_what_the_report_writes_out() {
+        let pal = style::Palette::plain();
+        let mut rep = Report::new(true, &pal);
+        rep.check("ok", "store", "/d/o\nx");
+        rep.note("/d/o\ny");
+        let doc = rep.to_json(&[]);
+        assert_eq!(doc["checks"][0]["detail"], "/d/o\nx", "{doc:#}");
+        assert_eq!(doc["checks"][0]["notes"][0], "/d/o\ny", "{doc:#}");
     }
 
     /// The `capture` check `doctor` records for a namespace the kernel refused, beside a boundary

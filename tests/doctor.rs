@@ -328,6 +328,40 @@ fn the_data_directory_a_store_report_cannot_list_is_written_out() {
     );
 }
 
+/// The data directory the report names is written out. The environment places it, so a line break
+/// in its name would start a line of the report that reads as sbx's own. The document `--json`
+/// prints keeps it as it is: JSON escapes it there.
+#[test]
+fn the_data_directory_a_doctor_report_names_is_written_out() {
+    let forged = "sbx: note: forged";
+    let data = TmpDir::new("dr");
+    let dir = data.path().join(format!("o\n{forged}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |json: bool| {
+        let mut cmd = sbx();
+        cmd.arg("doctor").env("SBX_DATA_DIR", &dir);
+        if json {
+            cmd.arg("--json");
+        }
+        cmd.output().expect("run sbx doctor")
+    };
+    let human = common::stdout_of(&run(false));
+    let store = the_check(&human, "store");
+    assert!(
+        detail(store.text, "store").is_some_and(
+            |d| d.contains("o\\x0asbx: note: forged") && d.contains("via $SBX_DATA_DIR")
+        ) && !human.lines().any(|l| l.starts_with(forged)),
+        "stdout was:\n{human}"
+    );
+    let doc = common::json_of(&run(true));
+    let named = doc["checks"]
+        .as_array()
+        .and_then(|checks| checks.iter().find(|c| c["name"] == "store"))
+        .and_then(|c| c["detail"].as_str())
+        .is_some_and(|d| d.contains(&format!("o\n{forged}")));
+    assert!(named, "the document names the directory as it is: {doc:#}");
+}
+
 /// Whether an unprivileged process gets a capability-bearing user namespace here, asked the way
 /// `doctor`'s own stand-in asks before it classifies a failed launch: a forked child creates a user
 /// namespace, then a mount namespace inside it, which needs `CAP_SYS_ADMIN` there.
@@ -393,10 +427,16 @@ fn a_failed_launch_with_a_working_namespace_blames_bubblewrap() {
             .expect("spawn sbx run")
     );
 
-    // A stub bwrap, first on PATH, that always fails with a recognizable message.
+    // A stub bwrap, first on PATH, that always fails with a recognizable message. Its second line
+    // carries an escape sequence, which the note quoting it writes out: the engine's stderr is
+    // relayed line by line, so a line break cannot reach the report this way, and an escape can.
     let stub_dir = TmpDir::new("dr");
     let stub = stub_dir.path().join("bwrap");
-    std::fs::write(&stub, "#!/bin/sh\necho boom >&2\nexit 1\n").expect("write stub bwrap");
+    std::fs::write(
+        &stub,
+        "#!/bin/sh\necho boom >&2\nprintf 'tilt\\033[31m\\n' >&2\nexit 1\n",
+    )
+    .expect("write stub bwrap");
     {
         use std::os::unix::fs::PermissionsExt;
         let mut perm = std::fs::metadata(&stub).unwrap().permissions();
@@ -464,6 +504,10 @@ fn a_failed_launch_with_a_working_namespace_blames_bubblewrap() {
     assert!(
         sandbox.notes.contains(&"boom"),
         "bwrap's own stderr should be surfaced under the failed launch; stdout was:\n{stdout}"
+    );
+    assert!(
+        sandbox.notes.contains(&"tilt\\x1b[31m") && !stdout.contains('\x1b'),
+        "bwrap's stderr is quoted written out; stdout was:\n{stdout:?}"
     );
 }
 
