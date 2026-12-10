@@ -137,7 +137,7 @@ pub(crate) fn prompt(question: &str) -> bool {
 
 /// Print `sbx: warning: <msg>` to stderr — the prefix in the caution hue, the message's
 /// `` `identifiers` `` in the identifier hue, when stderr is a terminal. The message must be the
-/// bare text (no `sbx: warning:` prefix — this adds it), so a slip cannot double the prefix.
+/// bare text: this adds `sbx: warning:`, so a message that opened with `sbx:` would read it twice.
 pub(crate) fn warn(msg: &str) {
     errln!(
         "{}",
@@ -165,7 +165,7 @@ pub(crate) fn warn_config(msg: &str) {
 
 /// Print `sbx: note: <msg>` to stderr — an advisory. The prefix is bold (not the caution hue): a
 /// note explains a silent no-op (e.g. why a security field did not apply), so it must stay visible
-/// without reading as a problem. Same `` `identifier` `` highlighting as [`warn`].
+/// without reading as a problem. Same bare text and `` `identifier` `` highlighting as [`warn`].
 pub(crate) fn note(msg: &str) {
     errln!(
         "{}",

@@ -2860,13 +2860,13 @@ fn app_prune(args: &[OsString]) -> ExitCode {
 
     for line in &skipped {
         diag::note(&format!(
-            "sbx: app prune: skipped {line} — a live session holds that home"
+            "app prune: skipped {line} — a live session holds that home"
         ));
         had_error = true;
     }
     for line in &unread {
         diag::note(&format!(
-            "sbx: app prune: {line}. Its stale versions are left alone, since what it asks to \
+            "app prune: {line}. Its stale versions are left alone, since what it asks to \
              keep could not be read"
         ));
         had_error = true;
@@ -2874,25 +2874,25 @@ fn app_prune(args: &[OsString]) -> ExitCode {
     if !held.is_empty() {
         // Each reason once: the configuration's own are the same for every app it held.
         for why in &resolved.refusals {
-            diag::note(&format!("sbx: app prune: {why}"));
+            diag::note(&format!("app prune: {why}"));
         }
         for app_name in &held {
             match resolved.apps.get(app_name) {
                 Some(app) => {
                     for why in &app.refusals {
-                        diag::note(&format!("sbx: app prune: {app_name}: {why}"));
+                        diag::note(&format!("app prune: {app_name}: {why}"));
                     }
                 }
                 None => {
                     if let Some(why) = crate::config::undeclarable_app(&resolved, app_name) {
-                        diag::note(&format!("sbx: app prune: {why}"));
+                        diag::note(&format!("app prune: {why}"));
                     }
                 }
             }
         }
         let names: Vec<String> = held.iter().map(|name| diag::visible(name)).collect();
         diag::note(&format!(
-            "sbx: app prune: the undeclared mise tools of {} are left alone, since the \
+            "app prune: the undeclared mise tools of {} are left alone, since the \
              configuration that declares them cannot be read whole as it stands",
             names.join(", ")
         ));

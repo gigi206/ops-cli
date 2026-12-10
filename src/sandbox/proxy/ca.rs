@@ -203,13 +203,15 @@ impl ResolvesServerCert for CertResolver {
         let host = client_hello.server_name()?;
         self.ca
             .leaf_for(host)
-            .map_err(|e| {
-                crate::diag::warn(&format!(
-                    "sbx: egress proxy: no certificate for `{host}`, the handshake is refused: {e}"
-                ));
-            })
+            .map_err(|e| crate::diag::warn(&no_certificate_warning(host, &e)))
             .ok()
     }
+}
+
+/// What [`CertResolver`] warns when it has no certificate for `host`, so the handshake is refused.
+/// Separate from the resolver so the text can be tested: no test makes a mint fail.
+fn no_certificate_warning(host: &str, e: &io::Error) -> String {
+    format!("egress proxy: no certificate for `{host}`, the handshake is refused: {e}")
 }
 
 /// The shared client configuration the proxy uses for its own connections to real upstreams:
@@ -262,6 +264,17 @@ pub(crate) fn upstream_server_name(host: &str) -> io::Result<ServerName<'static>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The warning a handshake with no certificate prints is the bare text: [`crate::diag::warn`]
+    /// writes `sbx: warning:`, so a text that opened with `sbx:` would read the prefix twice.
+    #[test]
+    fn a_handshake_with_no_certificate_warns_in_bare_text() {
+        let why = no_certificate_warning("api.example.com", &io::Error::other("refused"));
+        assert!(
+            why.starts_with("egress proxy: no certificate for `api.example.com`"),
+            "{why}"
+        );
+    }
 
     #[test]
     fn a_provider_already_installed_is_not_a_panic() {

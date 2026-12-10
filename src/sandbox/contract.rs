@@ -96,28 +96,8 @@ impl TextDelivery {
     /// included: a bare option would take the caller's next argument as its value.
     pub(crate) fn splice(&self, mut argv: Vec<OsString>, summary: &str) -> Vec<OsString> {
         let value = format!("{}={}", self.key, toml::Value::String(summary.to_owned()));
-        if value.len() >= MAX_ARG_STRLEN {
-            crate::diag::warn(&format!(
-                "sbx: the cage's summary is too long to pass as one argument ({} bytes, the \
-                 kernel's limit is {MAX_ARG_STRLEN}): `{} {}=…` is left out of this launch, and \
-                 the summary stays at {CONTRACT_SUMMARY_INCAGE}",
-                value.len(),
-                self.arg,
-                self.key
-            ));
-            return argv;
-        }
-        if self.at > argv.len() {
-            // The argv was reshaped after the position was taken; appended anywhere else, the
-            // option would land among arguments it was never meant to precede.
-            crate::diag::warn(&format!(
-                "sbx: `{} {}=…` is left out of this launch: its position ({}) is past the end of the \
-                 command ({} arguments)",
-                self.arg,
-                self.key,
-                self.at,
-                argv.len()
-            ));
+        if let Some(why) = self.left_out(&value, argv.len()) {
+            crate::diag::warn(&why);
             return argv;
         }
         argv.splice(
@@ -125,6 +105,31 @@ impl TextDelivery {
             [OsString::from(&self.arg), OsString::from(value)],
         );
         argv
+    }
+
+    /// Why [`Self::splice`] leaves the assignment `value` out of an argv of `argc` arguments, as
+    /// the warning it prints; `None` when it goes in. Separate from the splice so the text can be
+    /// tested without capturing stderr.
+    fn left_out(&self, value: &str, argc: usize) -> Option<String> {
+        if value.len() >= MAX_ARG_STRLEN {
+            return Some(format!(
+                "the cage's summary is too long to pass as one argument ({} bytes, the kernel's \
+                 limit is {MAX_ARG_STRLEN}): `{} {}=…` is left out of this launch, and the summary \
+                 stays at {CONTRACT_SUMMARY_INCAGE}",
+                value.len(),
+                self.arg,
+                self.key
+            ));
+        }
+        // The argv was reshaped after the position was taken; appended anywhere else, the option
+        // would land among arguments it was never meant to precede.
+        (self.at > argc).then(|| {
+            format!(
+                "`{} {}=…` is left out of this launch: its position ({}) is past the end of the \
+                 command ({argc} arguments)",
+                self.arg, self.key, self.at
+            )
+        })
     }
 }
 
@@ -2667,5 +2672,31 @@ mod tests {
         let argv: Vec<OsString> = ["codex"].iter().map(OsString::from).collect();
         assert_eq!(delivery(2).splice(argv.clone(), "summary"), argv);
         assert_eq!(delivery(1).splice(argv, "summary").len(), 3);
+    }
+
+    /// What a left-out contract warns is the bare text: [`crate::diag::warn`] writes
+    /// `sbx: warning:`, so a text that opened with `sbx:` would read the prefix twice. A row per
+    /// reason, and none when the assignment goes in.
+    #[test]
+    fn a_left_out_contract_warns_in_bare_text() {
+        let too_long = "a".repeat(MAX_ARG_STRLEN);
+        let failed: Vec<String> = [
+            (
+                delivery(1).left_out(&too_long, 2),
+                "the cage's summary is too long",
+            ),
+            (
+                delivery(2).left_out("summary", 1),
+                "`-c developer_instructions=…` is left out of this launch",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(why, opening)| match why {
+            Some(why) if why.starts_with(opening) => None,
+            other => Some(format!("{opening}: {other:?}")),
+        })
+        .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+        assert_eq!(delivery(1).left_out("summary", 1), None);
     }
 }

@@ -3019,6 +3019,67 @@ fn what_a_prune_of_every_app_names_is_written_out() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// The notes `app prune` prints carry sbx's prefix once: `diag::note` writes `sbx: note:`, so a
+/// note that opened with `sbx:` again would read it twice. Each note is a row: an app a live
+/// session holds, a home whose mise config cannot be read, a project config that cannot be read, an
+/// app whose bundle is missing, an app whose profile cannot be loaded, and the tools these leave
+/// alone.
+#[test]
+fn the_notes_a_prune_prints_carry_one_prefix() {
+    let stderr = |out: std::process::Output| String::from_utf8_lossy(&out.stderr).into_owned();
+    let mut rows = Vec::new();
+
+    let fx = fixture_with_a_leftover();
+    register_live_session(&fx, "demo-app");
+    let out = fx.run(&["app", "prune", "--all", "--yes"]);
+    rows.push(("a live session holds that home", stderr(out)));
+
+    let fx = Project::new("app");
+    let config = fx
+        .data_home
+        .path()
+        .join("sbx/apps/demo/home/.config/mise/config.toml");
+    std::fs::create_dir_all(config).unwrap();
+    let out = fx.run(&["app", "prune", "--all", "--stale"]);
+    rows.push(("Its stale versions are left alone", stderr(out)));
+
+    let fx = fixture_with_a_leftover();
+    fx.write_project("x = \n");
+    let unread = stderr(fx.run(&["app", "prune", "--all"]));
+    rows.push((
+        "the project config exists but cannot be read",
+        unread.clone(),
+    ));
+    rows.push((
+        "the undeclared mise tools of demo-app are left alone",
+        unread,
+    ));
+
+    let fx = fixture_with_a_leftover();
+    fx.write_project("[app.bundled]\ncmd = [\"demo\"]\nuse = [\"tools\"]\n");
+    let out = fx.run(&["trust", "--yes"]);
+    assert!(out.status.success(), "trust failed: {}", text(&out));
+    fx.install_mise_tool("bundled", "aqua-demo-tool", "1.0.0");
+    let out = fx.run(&["app", "prune", "--all", "--yes"]);
+    rows.push(("bundled: uses bundle `tools`", stderr(out)));
+
+    let fx = fixture_with_a_leftover();
+    fx.write_profile("demo-app", "cmd = \"demo\"\n\n[packages\n");
+    let out = fx.run(&["app", "prune", "--all", "--yes"]);
+    rows.push(("could not be loaded", stderr(out)));
+
+    let failed: Vec<_> = rows
+        .into_iter()
+        .filter(|(phrase, err)| {
+            let noted = err
+                .lines()
+                .any(|line| line.starts_with("sbx: note: app prune: ") && line.contains(phrase));
+            !noted || err.contains("sbx: note: sbx: ")
+        })
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// A purge waits for a launch of the app that holds a project's store lock, and names the lock: a
 /// path under the data directory, which can hold a line break that would otherwise start a line
 /// that reads as sbx's own.
