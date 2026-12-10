@@ -2159,18 +2159,18 @@ fn git_commondir_refusal(reach: &Reach, repo: &GitRepo) -> Option<String> {
     }
     match std::fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => Some(format!(
+        Err(e) => Some(visible(&format!(
             "`{}`: {}",
             repo.shown(reach.project(), "commondir"),
-            visible(&git_unreadable("look at", &path, &e))
-        )),
-        Ok(_) => Some(format!(
+            git_unreadable("look at", &path, &e)
+        ))),
+        Ok(_) => Some(visible(&format!(
             "`{}` is present: git writes this file only for a linked worktree, and in a \
              repository's own git directory it makes your git read its configuration from the \
              directory it names instead of the `config` beside it, which sbx protects. Check what \
              it names and remove it, then launch again. {GIT_WRITABLE_HINT}",
             path.display()
-        )),
+        ))),
     }
 }
 
@@ -5410,6 +5410,45 @@ mod tests {
             expand(&root, &lifted, &[], None).refused.is_none(),
             "git_writable lifts it"
         );
+    }
+
+    /// The refusal a `commondir` earns is written out the way `diag::visible` writes it: the
+    /// project's path and a submodule's path from the index are whoever wrote them's to spell, and
+    /// a line break in one would start a line that reads as sbx's own. One row per arm, the one
+    /// that finds the file and the one that cannot look at it, every row judged before failing.
+    #[test]
+    fn the_commondir_a_launch_refuses_on_is_written_out() {
+        let forged = "sbx: note: forged";
+        let tmp = TmpDir::new();
+        let root = tmp.path().join(format!("o\n{forged}")).join("proj");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/commondir"), "../other.git\n").unwrap();
+        // A repository whose git directory is a file: looking for `commondir` in it fails with
+        // `ENOTDIR`, the arm a git directory the cage made unreadable reaches too.
+        let sub = root.join(format!("s\n{forged}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(".git"), b"").unwrap();
+        let reach = Reach::with_git_global(&root, &[], None, &[]);
+        let rows = [
+            (
+                "a commondir in the project's own repository",
+                "is present: git writes this file only",
+                expand_against(&root, &FsPolicy::default(), &[], None, |_| Vec::new()).refused,
+            ),
+            (
+                "a commondir that cannot be looked at",
+                "commondir`: cannot look at",
+                git_commondir_refusal(&reach, &GitRepo::at(sub.join(".git"), sub.clone())),
+            ),
+        ];
+        let mut failed = Vec::new();
+        for (name, phrase, said) in rows {
+            let said = said.unwrap_or_default();
+            if !said.contains(phrase) || said.lines().any(|l| l.starts_with(forged)) {
+                failed.push(format!("{name}: {said:?}"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     /// A repository with no `config` of its own, where the cage writes, refuses the launch: there
