@@ -226,7 +226,7 @@ pub(super) fn net_groups_export(args: &[OsString]) -> ExitCode {
             outln!(
                 "exported {} egress group(s) to {}",
                 rendered.len(),
-                dir.display()
+                diag::visible_path(&dir)
             );
             ExitCode::SUCCESS
         }
@@ -253,7 +253,10 @@ pub(super) fn net_groups_export(args: &[OsString]) -> ExitCode {
 fn write_group_file(path: &Path, name: &str, text: &str) -> ExitCode {
     match config::manage::write_text(path, text, None) {
         Ok(()) => {
-            outln!("exported egress group `{name}` to {}", path.display());
+            outln!(
+                "exported egress group `{name}` to {}",
+                diag::visible_path(path)
+            );
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -324,7 +327,7 @@ pub(super) fn net_groups_import(args: &[OsString]) -> ExitCode {
         };
     outln!(
         "imported egress group `{name}` into {}",
-        installed.dest.display()
+        diag::visible_path(&installed.dest)
     );
     // An egress group is policy, so a silent drop widens or narrows what an app may reach. Both
     // sides of the replacement are named, for the reason `sbx bundle import` gives.

@@ -2573,6 +2573,56 @@ fn the_app_profile_a_global_rule_write_names_is_written_out() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// What `net groups export` and `net groups import` write on stdout names a path, written out: an
+/// export's destination is the caller's to spell and an import lands under the config home, so a
+/// line break in either would start a line that reads as sbx's own and an escape sequence would
+/// reach the terminal. One row per sentence: a file exported, a directory exported, a group
+/// imported.
+#[test]
+fn the_path_a_group_export_or_import_names_is_written_out() {
+    let fx = Project::new("net");
+    fx.write_group("mcp", &["{*} mcp.context7.com:443"]);
+    let frag = fx.proj.path().join("mcp.toml");
+    let out = fx.run_with_path(&["net", "groups", "export", "mcp", "--out"], &frag, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let forged = "sbx: note: forged";
+    let odd = fx.scratch().join(format!("o\n{forged}\u{1b}[31m"));
+    let mut to_file = fx.cmd(&["net", "groups", "export", "mcp", "--out"]);
+    to_file.arg(odd.join("mcp.toml"));
+    let mut to_dir = fx.cmd(&["net", "groups", "export", "mcp", "--out-dir"]);
+    to_dir.arg(odd.join("out"));
+    let mut import = fx.cmd(&["net", "groups", "import"]);
+    import.arg(&frag).env("XDG_CONFIG_HOME", odd.join("config"));
+    let failed: Vec<String> = [
+        ("exported egress group `mcp` to", to_file),
+        ("exported 1 egress group(s) to", to_dir),
+        ("imported egress group `mcp` into", import),
+    ]
+    .into_iter()
+    .filter_map(|(phrase, mut cmd)| {
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        (!out.status.success()
+            || !stdout.contains(phrase)
+            || !stdout.contains("o\\x0asbx: note: forged\\x1b[31m")
+            || stdout.lines().any(|l| l.starts_with(forged))
+            || stdout.contains('\x1b'))
+        .then(|| {
+            format!(
+                "{phrase}: exit {:?}\nstdout: {stdout:?}\nstderr: {:?}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+    })
+    .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 #[test]
 fn net_stats_aggregates_a_projects_sessions_and_filters_by_app() {
     // Hand-author session stat files keyed by this project's canonical path (the header
