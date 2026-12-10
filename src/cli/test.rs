@@ -330,8 +330,9 @@ fn render_url_verdict(
     let (dim, r) = (pal.dim, pal.reset);
     o.push_str(&format!(
         "  {dim}note: the fragment `#{}` stays with the client and is not sent, so this is the \
-         verdict for `{sent}`{r}\n",
-        crate::diag::visible(fragment)
+         verdict for `{}`{r}\n",
+        crate::diag::visible(fragment),
+        crate::diag::visible(sent)
     ));
     Ok(o)
 }
@@ -356,6 +357,8 @@ fn render_sent_url_verdict(
     pal: &style::Palette,
 ) -> Result<String, String> {
     let (host, port, path) = allowlist::parse_url_target(url)?;
+    // The URL as the verdict lines show it: its path is the operator's to spell.
+    let shown = crate::diag::visible(url);
     let mut o = String::new();
     // An `http://` URL is a cleartext (L7Clear) question, decided through the same
     // `explain_clear` the proxy's absolute-form handler uses (so the tester cannot drift from
@@ -374,7 +377,7 @@ fn render_sent_url_verdict(
             effective.explain(&host, port, &path, method),
             allowlist::Decision::AllowedBy(_) | allowlist::Decision::AllowedDefault
         );
-        o.push_str(&render_ip_literal_refusal(url, &host, port, named, pal));
+        o.push_str(&render_ip_literal_refusal(&shown, &host, port, named, pal));
         return Ok(o);
     }
     let decision = if clear {
@@ -420,10 +423,10 @@ fn render_sent_url_verdict(
             Some(rule) => format!("the policy allows it (allow rule: {})", shown_rule(rule)),
             None => "the policy allows it (allow-by-default)".to_string(),
         };
-        o.push_str(&render_addr_refusal(url, &by, &refusal, pal));
+        o.push_str(&render_addr_refusal(&shown, &by, &refusal, pal));
         return Ok(o);
     }
-    o.push_str(&render_net_decision(url, &decision, builtin, pal));
+    o.push_str(&render_net_decision(&shown, &decision, builtin, pal));
     if allowed
         && host.parse::<std::net::IpAddr>().is_err()
         && !sandbox::names_exact_host(&host, deciding)
@@ -915,11 +918,15 @@ fn proc_test(args: &[OsString]) -> ExitCode {
         crate::proc_policy::Verdict::Deny => ("DENIED", pal.err),
         crate::proc_policy::Verdict::Ask => ("PARKED", pal.warn),
     };
-    outln!("  {hue}{word}{r}  {program}");
+    outln!("  {hue}{word}{r}  {}", diag::visible(program));
     if !caller.is_empty() {
         outln!(
             "  {dim}called by: {}{r}",
-            caller.join(" -> "),
+            caller
+                .iter()
+                .map(|c| diag::visible(c))
+                .collect::<Vec<_>>()
+                .join(" -> "),
             dim = pal.dim
         );
     }

@@ -2468,6 +2468,71 @@ fn the_app_a_net_view_names_is_written_out() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// What `test net` and `test proc` echo of their target is written out: a URL's path, a fragment,
+/// a program and a caller are the operator's to spell, so a line break in one would start a line of
+/// the verdict that reads as sbx's own and an escape sequence would reach the terminal. One row per
+/// presenter that echoes it: a policy verdict, an IP-literal refusal, an address-guard refusal, the
+/// note on a fragment, and the program and the caller of a proc verdict.
+#[test]
+fn the_target_a_policy_test_names_is_written_out() {
+    let fx = Project::new("net");
+    fx.write_project(
+        "[network]\nmode = \"deny\"\nallow = [\"h.test\", \"http://169.254.169.254\"]\n\n\
+         [proc]\nmode = \"enforce\"\n",
+    );
+    assert!(fx.run(&["trust", "--yes", ".sbx.toml"]).status.success());
+    let forged = "sbx: note: forged";
+    let odd = format!("x\n{forged}\u{1b}[31m");
+    let failed: Vec<String> = [
+        (
+            vec!["net".to_string(), format!("https://h.test/{odd}")],
+            "ALLOWED",
+        ),
+        (
+            vec!["net".to_string(), format!("https://10.0.0.1/{odd}")],
+            "IP-literal",
+        ),
+        (
+            vec!["net".to_string(), format!("http://169.254.169.254/{odd}")],
+            "connect",
+        ),
+        (
+            vec!["net".to_string(), format!("https://h.test/{odd}#f")],
+            "fragment",
+        ),
+        (vec!["proc".to_string(), odd.clone()], "ALLOWED"),
+        (
+            vec![
+                "proc".to_string(),
+                "ls".to_string(),
+                "--caller".to_string(),
+                odd.clone(),
+            ],
+            "called by:",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(args, phrase)| {
+        let mut argv = vec!["test"];
+        argv.extend(args.iter().map(String::as_str));
+        let out = fx.run(&argv);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        (!stdout.contains(phrase)
+            || !stdout.contains("x\\x0asbx: note: forged\\x1b[31m")
+            || stdout.lines().any(|l| l.starts_with(forged))
+            || stdout.contains('\x1b'))
+        .then(|| {
+            format!(
+                "{args:?}: exit {:?}\nstdout: {stdout:?}\nstderr: {:?}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+    })
+    .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 #[test]
 fn net_stats_aggregates_a_projects_sessions_and_filters_by_app() {
     // Hand-author session stat files keyed by this project's canonical path (the header
