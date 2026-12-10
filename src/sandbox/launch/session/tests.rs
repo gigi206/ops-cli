@@ -227,6 +227,25 @@ fn session_verb_confirmations_color_their_outcome_and_identifier_spans() {
     assert!(render_no_active_sessions(&p).contains(p.dim));
 }
 
+/// The graphical stop hint writes out the name it shows: for a plain `sbx run` it is the basename
+/// of the command as typed, where a line break would start a line that reads as sbx's own and an
+/// escape sequence would reach the terminal.
+#[test]
+fn the_graphical_stop_hint_writes_its_name_out() {
+    let forged = "sbx: note: forged";
+    let hint = render_gui_stop_hint(
+        &format!("x\n{forged}\u{1b}[31m"),
+        4242,
+        &crate::style::Palette::plain(),
+    );
+    assert!(
+        hint.contains("x\\x0asbx: note: forged\\x1b[31m")
+            && !hint.lines().any(|l| l.starts_with(forged))
+            && !hint.contains('\x1b'),
+        "{hint:?}"
+    );
+}
+
 /// The C strings an `attach_argv` result carries, as UTF-8 for assertion.
 fn argv_strings(argv: &[CString]) -> Vec<String> {
     argv.iter()

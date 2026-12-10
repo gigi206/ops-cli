@@ -50,9 +50,11 @@ pub(super) fn launch_display_name(runtime: &binds::Runtime, cmd: &[OsString]) ->
 /// to bring it back from. Then the two escape hatches, because a single Ctrl+C — though forwarded —
 /// is ignored by a GUI app: a double Ctrl+C force-quits the session, and `sbx session stop <pid>`
 /// works from any other terminal. The app name is the identifier (cyan); the rest is plain, matching
-/// the restraint of the attach announcements.
+/// the restraint of the attach announcements. The name is written out ([`crate::diag::visible`]):
+/// for a plain `sbx run` it is the basename of the command as typed.
 pub(super) fn render_gui_stop_hint(name: &str, pid: u32, pal: &crate::style::Palette) -> String {
     let (n, r) = (pal.name, pal.reset);
+    let name = crate::diag::visible(name);
     format!(
         "sbx: {n}{name}{r} {}",
         crate::style::prose(
