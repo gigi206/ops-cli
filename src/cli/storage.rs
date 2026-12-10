@@ -238,11 +238,7 @@ fn init(args: Vec<OsString>) -> ExitCode {
             "       the volume will still be created; `sbx storage use` needs those to start using it.",
         );
     }
-    outln!(
-        "creating {} ({} logical, sparse — it occupies only what is written)",
-        image.display(),
-        sandbox::human_bytes(size)
-    );
+    outln!("{}", creating_line(&image, size));
     // Resolved before the image is created, so a host without btrfs-progs learns that sbx is
     // fetching its own rather than watching an unexplained pause.
     let mkfs = match storage::resolve_mkfs() {
@@ -519,7 +515,7 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
         Ok(c) => c,
         Err(e) => return fail(format!("cannot read {shown}: {e}")),
     };
-    outln!("migrating {} → {}", dir.display(), shown_path(&mount_point));
+    outln!("{}", migrating_line(&dir, &mount_point));
     outln!(
         "  {} files ({} distinct), {} dirs, {} symlinks, {}",
         before.files,
@@ -622,11 +618,7 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
                 pal.reset,
                 shown_path(&mount_point)
             );
-            outln!(
-                "the previous data is kept at {} — delete it when you are satisfied:\n  rm -rf {}",
-                old.display(),
-                old.display()
-            );
+            outln!("{}", kept_at_lines(&old));
         }
         Ok(None) => outln!(
             "\n{}sbx now uses{} {}",
@@ -829,7 +821,7 @@ fn unuse_volume(args: Vec<OsString>) -> ExitCode {
     if let Err(e) = storage::clear_pointer(&dir) {
         return fail(format!("cannot clear the volume record: {e}"));
     }
-    outln!("sbx now uses {} again.", dir.display());
+    outln!("{}", back_to_dir_line(&dir));
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
     outln!(
         "{}",
@@ -1096,6 +1088,45 @@ fn shown_path(path: &Path) -> String {
     diag::visible_path(path)
 }
 
+/// The line `init` opens with, naming the image it creates as these pages print a path.
+fn creating_line(image: &Path, size: u64) -> String {
+    format!(
+        "creating {} ({} logical, sparse — it occupies only what is written)",
+        shown_path(image),
+        sandbox::human_bytes(size)
+    )
+}
+
+/// The line `migrate` opens with: the data directory it copies from and the mount point it copies
+/// to. The data directory is where the environment puts it, `$XDG_DATA_HOME` or `$SBX_DATA_DIR`.
+fn migrating_line(dir: &Path, mount_point: &Path) -> String {
+    format!(
+        "migrating {} → {}",
+        shown_path(dir),
+        shown_path(mount_point)
+    )
+}
+
+/// Where `migrate` set the previous data aside, then the command that deletes it, the directory in
+/// it quoted for the shell as one word.
+///
+/// Quoted because the data directory is held to no charset, so a space in it would split the
+/// command into several paths for `rm -rf` to delete. The word quoted is the written-out form, so a
+/// directory whose name carries a character [`diag::visible`] escapes makes a command that names a
+/// path no one has, rather than one cut at the line break.
+fn kept_at_lines(old: &Path) -> String {
+    let shown = shown_path(old);
+    format!(
+        "the previous data is kept at {shown} — delete it when you are satisfied:\n  rm -rf {}",
+        sandbox::shell_quote(&shown)
+    )
+}
+
+/// What `unuse` says once the pointer is cleared, naming the data directory sbx reads again.
+fn back_to_dir_line(dir: &Path) -> String {
+    format!("sbx now uses {} again.", shown_path(dir))
+}
+
 fn status_next_step(mounted: bool, adopted: bool) -> StatusHint {
     match (mounted, adopted) {
         (true, true) => StatusHint::InUse,
@@ -1108,7 +1139,7 @@ fn status_next_step(mounted: bool, adopted: bool) -> StatusHint {
 fn render(v: &StatusView) {
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
     let (h, r, dim) = (pal.head, pal.reset, pal.dim);
-    outln!("{h}sbx storage{r} — {}", v.image.display());
+    outln!("{h}sbx storage{r} — {}", shown_path(&v.image));
     outln!("  type        {}", v.kind);
     outln!("  state       {}", v.state);
     if !v.exists {
@@ -1456,6 +1487,62 @@ fn adopt_refusal(default_dir: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The paths these pages print are written out. The data directory is where the environment
+    /// puts it and the image is the one `--image` named, so a line break, an escape sequence or a
+    /// line separator in either would start a line, or reach the terminal, as sbx's own. One row per
+    /// printer, each told apart by a phrase only it prints.
+    #[test]
+    fn the_paths_storage_prints_are_written_out() {
+        const FORGED: &str = "sbx: note: forged";
+        let forged = PathBuf::from(format!("/d/o\n{FORGED}\x1b[31m\u{2028}x"));
+        let plain = Path::new("/d/plain");
+        let rows = [
+            (
+                "creating",
+                creating_line(&forged, 1 << 30),
+                "logical, sparse",
+                1,
+            ),
+            (
+                "migrating from",
+                migrating_line(&forged, plain),
+                "migrating",
+                1,
+            ),
+            (
+                "migrating to",
+                migrating_line(plain, &forged),
+                "migrating",
+                1,
+            ),
+            ("kept at", kept_at_lines(&forged), "delete it when", 2),
+            ("back to", back_to_dir_line(&forged), "again.", 1),
+        ];
+        let mut wrong = Vec::new();
+        for (what, text, phrase, lines) in rows {
+            if !text.contains(phrase)
+                || text.lines().count() != lines
+                || text.lines().any(|l| l.starts_with(FORGED))
+                || text.contains(['\x1b', '\u{2028}'])
+            {
+                wrong.push(format!("{what}: {text:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The command `migrate` prints to delete the previous data names that one directory: a space in
+    /// it, which the data directory is free to carry, would otherwise hand `rm -rf` two paths.
+    #[test]
+    fn the_command_that_deletes_the_previous_data_names_one_directory() {
+        let text = kept_at_lines(Path::new("/home/you/My Data/sbx.old-1"));
+        assert_eq!(
+            text.lines().nth(1),
+            Some("  rm -rf '/home/you/My Data/sbx.old-1'"),
+            "{text}"
+        );
+    }
 
     /// `migrate` refuses while a sandbox may run from the volume it copies into, not only from the
     /// data directory it copies: one there writes into the destination during the copy. A registry

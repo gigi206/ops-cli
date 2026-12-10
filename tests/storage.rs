@@ -227,6 +227,87 @@ fn a_first_interactive_launch_adopts_a_volume_without_asking_and_keeps_the_plain
     );
 }
 
+/// The paths `sbx storage unuse`, `status` and `init` print on stdout are written out: the data
+/// directory is where `$XDG_DATA_HOME` puts it, and the image is the one `--image` named, which
+/// the pointer's rule holds to no control character but lets carry a line separator. One row per
+/// verb, each told apart by a phrase only it prints. Nothing is mounted: `init` meets a stand-in
+/// `mkfs.btrfs` that refuses, after the line that names the image.
+///
+/// The fixture root is short on purpose: the data directory, `sbx` under that home, must stay
+/// within the length sbx admits for the sockets it binds there, on a runner whose home is longer
+/// than this one's.
+#[test]
+fn the_paths_a_storage_report_names_are_written_out() {
+    let forged = "sbx: note: forged";
+    let root = TmpDir::new("st");
+    // A data home whose name carries a line break, holding a pointer for `unuse` to clear.
+    let data_home = root.join(format!("o\n{forged}"));
+    let dir = data_home.join("sbx");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("storage.toml"),
+        "image = \"/nonexistent-by-construction/v.btrfs\"\n",
+    )
+    .unwrap();
+    let unuse = common::isolated_sbx("st-")
+        .args(["storage", "unuse"])
+        .env("XDG_DATA_HOME", &data_home)
+        .env_remove("SBX_DATA_DIR")
+        .output()
+        .expect("spawn sbx storage unuse");
+    // An image that does not exist, whose name carries a line separator.
+    let image = root.join("v\u{2028}sbx: note: forged.btrfs");
+    let status = common::isolated_sbx("st-")
+        .args(["storage", "status", "--image"])
+        .arg(&image)
+        .env("XDG_DATA_HOME", root.join("plain"))
+        .env_remove("SBX_DATA_DIR")
+        .output()
+        .expect("spawn sbx storage status");
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    stand_in(
+        &bin,
+        "mkfs.btrfs",
+        &root.join("calls.log"),
+        1,
+        "stand-in refuses",
+    );
+    let inherited = std::env::var_os("PATH").filter(|p| !p.is_empty());
+    let path = std::env::join_paths(
+        std::iter::once(bin.clone()).chain(inherited.iter().flat_map(std::env::split_paths)),
+    )
+    .expect("a PATH entry holds a `:`");
+    let init = common::isolated_sbx("st-")
+        .args(["storage", "init", "--image"])
+        .arg(root.join("i\u{2028}sbx: note: forged.btrfs"))
+        .env("PATH", path)
+        .env("XDG_DATA_HOME", root.join("plain"))
+        .env_remove("SBX_DATA_DIR")
+        .output()
+        .expect("spawn sbx storage init");
+    let mut wrong = Vec::new();
+    for (verb, out, phrase, code) in [
+        ("unuse", &unuse, "again.", 0),
+        ("status", &status, "sbx storage", 0),
+        ("init", &init, "logical, sparse", 1),
+    ] {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if out.status.code() != Some(code)
+            || !stdout.contains(phrase)
+            || stdout.lines().any(|l| l.starts_with(forged))
+            || stdout.contains('\u{2028}')
+        {
+            wrong.push(format!(
+                "{verb}: {}\nstdout: {stdout:?}\nstderr: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A storage verb run by hand settles where the data lives, so the first interactive launch after
 /// it adopts nothing: after `sbx storage unuse`, a volume adopted there would undo what was just
 /// asked for. Gated on a launch in a second, untouched data home adopting one, so a host where no
