@@ -415,6 +415,16 @@ fn gc_live_session_refusal(
     }
 }
 
+/// The heading the current project's sweep opens its report with: the project, by its directory.
+/// Written out: a project is whatever directory `sbx gc` runs from, and its name is any bytes.
+fn sweep_heading(project: &Path, pal: &crate::style::Palette) -> String {
+    let (h, n, r) = (pal.head, pal.name, pal.reset);
+    format!(
+        "{h}sbx gc{r} — {n}{}{r}",
+        crate::diag::visible_path(project)
+    )
+}
+
 /// Reclaim the current project's own writable store.
 ///
 /// The agent self-equips into a per-project store — `flake:` builds, in-cage installs — and over
@@ -447,7 +457,7 @@ fn gc_live_session_refusal(
 /// ([`crate::sandbox::projectstore::HeldStore`]), where that path is not the cage's, and the build
 /// would be collected. The supported self-equip paths all root by store path, so they survive.
 fn sweep_current(prune: bool, optimise: bool, pal: &crate::style::Palette) -> Result<(), ExitCode> {
-    let (h, n, dim, r) = (pal.head, pal.name, pal.dim, pal.reset);
+    let (dim, r) = (pal.dim, pal.reset);
 
     // A project that was never launched has no store to reclaim — and finding that out must not
     // cost anything, so the check runs **before** the preparation. Preparing provisions the base
@@ -466,8 +476,8 @@ fn sweep_current(prune: bool, optimise: bool, pal: &crate::style::Palette) -> Re
         && !crate::sandbox::projectstore::store_exists(layout, id)
     {
         outln!(
-            "{h}sbx gc{r} — {n}{}{r}: {dim}no per-project store yet, nothing to reclaim.{r}",
-            project.display()
+            "{}: {dim}no per-project store yet, nothing to reclaim.{r}",
+            sweep_heading(project, pal)
         );
         return Ok(());
     }
@@ -500,8 +510,8 @@ fn sweep_current(prune: bool, optimise: bool, pal: &crate::style::Palette) -> Re
         // is left to reclaim, and going on would seed the store again only to sweep it.
         Ok(None) => {
             outln!(
-                "{h}sbx gc{r} — {n}{}{r}: {dim}no per-project store any more, nothing to reclaim.{r}",
-                project.display()
+                "{}: {dim}no per-project store any more, nothing to reclaim.{r}",
+                sweep_heading(&project, pal)
             );
             return Ok(());
         }
@@ -614,7 +624,7 @@ fn sweep_current(prune: bool, optimise: bool, pal: &crate::style::Palette) -> Re
         0
     };
 
-    outln!("{h}sbx gc{r} — {n}{}{r}", project.display());
+    outln!("{}", sweep_heading(&project, pal));
     // In a cage of its own, like the registration the seed above ran: the store is the project's
     // cage's to write, and nix and SQLite read here what it wrote.
     let slug = crate::sandbox::naming::cage_slug(None, &prep.cwd);

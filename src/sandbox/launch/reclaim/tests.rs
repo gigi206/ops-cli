@@ -256,3 +256,16 @@ fn the_lock_files_sbx_gc_waits_for_are_written_out() {
         .collect();
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// The heading of `sbx gc`'s sweep names the project by its directory, which is any directory the
+/// verb runs from: a line break in it must not start a line that reads as sbx's own, and an escape
+/// sequence must not reach the terminal. Every line of the sweep that names the project opens
+/// with it, including those only a store a cage builds reaches.
+#[test]
+fn the_heading_of_the_sweep_writes_the_project_out() {
+    let heading = sweep_heading(
+        Path::new("/home/u/o\nsbx: note: forged\u{1b}[31m"),
+        &crate::style::Palette::plain(),
+    );
+    assert_eq!(heading, "sbx gc — /home/u/o\\x0asbx: note: forged\\x1b[31m");
+}

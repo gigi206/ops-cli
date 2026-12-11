@@ -1456,6 +1456,30 @@ fn the_current_project_sweep_runs_before_the_shared_collection() {
     );
 }
 
+/// The project `sbx gc` names is the directory it runs from, and a directory's name is any bytes:
+/// a line break in it must not start a line that reads as sbx's own, and an escape sequence must
+/// not reach the terminal. Run where no store was ever made, so the sweep stops at the line that
+/// says so, before anything is provisioned.
+#[test]
+fn the_project_sbx_gc_names_is_written_out() {
+    const FORGED: &str = "sbx: note: forged";
+    let fx = Project::new("projects");
+    let dir = fx.proj.path().join(format!("o\n{FORGED}\u{1b}[31m"));
+    std::fs::create_dir(&dir).unwrap();
+    let out = fx.run_in(&dir, &["gc"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success()
+            && stdout.contains(&format!(
+                "o\\x0a{FORGED}\\x1b[31m: no per-project store yet"
+            ))
+            && !stdout.lines().any(|line| line.starts_with(FORGED))
+            && !stdout.contains('\x1b'),
+        "{}",
+        text(&out)
+    );
+}
+
 /// `sbx gc` does not provision in order to discover it has nothing to reclaim.
 ///
 /// The sweep needs a provisioned, re-rooted store to report truthfully — but only when there *is* a
