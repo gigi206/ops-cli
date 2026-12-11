@@ -66,8 +66,10 @@ The tokens are each feed's own, not a vocabulary invented here:
 
 `broker` and `signer` carry text a plugin wrote, and they are framed so that what `sbx` observed
 comes first and what the plugin claimed follows it. A plugin cannot make a refusal read as a
-success by choosing its words, and on the `signer` feed the whole line is scrubbed of every
-credential the launch declared before it is recorded:
+success by choosing its words, and on the `signer` feed the whole line is scrubbed before it is
+recorded, as [`sbx net logs`](net#sbx-net-logs) scrubs the path it shows: of every credential the
+launch declared, and of a token the cage signed in with on the service the request goes to, even
+once newer tokens have replaced it:
 
 ```
 $ sbx logs 4019373 --feed signer

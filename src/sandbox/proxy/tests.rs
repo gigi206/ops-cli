@@ -13979,3 +13979,36 @@ fn a_reserved_destination_is_refused_on_the_absolute_form_plane() {
         "{resp:?}"
     );
 }
+
+/// The signer feed a proxy records to carries the history its record is masked with, read from the
+/// credentials this proxy holds, as the logged path reads it ([`ProxyCtx::redact_query`]).
+#[test]
+fn the_signer_feed_carries_the_masking_history_of_the_proxys_credentials() {
+    use crate::sandbox::signer_control::{SIGNER_RING_CAP, SignerRing};
+    const TOKEN: &str = "signed-in-session-token-0123456789";
+    let events = super::events::spawn(super::events::Sinks {
+        signer_log: Some(Arc::new(SignerRing::new(SIGNER_RING_CAP))),
+        ..Default::default()
+    })
+    .unwrap();
+    let credentials = Arc::new(super::inject::Credentials::new(
+        Vec::new(),
+        Vec::new(),
+        crate::sandbox::redact::MIN_LEN_DEFAULT,
+        Vec::new(),
+    ));
+    assert!(credentials.observe("authorization", &format!("Bearer {TOKEN}"), "api.test"));
+    let ctx = ProxyCtx::new(Arc::new(Ca::ephemeral().unwrap()), policy(&["api.test:*"]))
+        .unwrap()
+        .with_events(events)
+        .with_shared_credentials(credentials);
+    let feed = ctx
+        .signer_feed()
+        .expect("a launch that keeps a signer feed");
+    assert!(
+        feed.masking
+            .iter()
+            .any(|n| n.as_bytes() == TOKEN.as_bytes()),
+        "the history the logged path is masked with"
+    );
+}

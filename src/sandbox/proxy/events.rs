@@ -1541,7 +1541,7 @@ mod tests {
             "GET api.example.com/",
             None,
             Some(&"\u{1f980}".repeat(100_000)),
-            &[],
+            &[] as &[crate::sandbox::proxy::SecretNeedle],
         );
         assert!(longest.len() <= MAX_SIGNER_DETAIL, "{}", longest.len());
         for detail in [

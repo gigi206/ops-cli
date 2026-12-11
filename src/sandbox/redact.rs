@@ -15,6 +15,7 @@
 //! host-side by the substituter.
 
 use crate::sandbox::proxy::SecretNeedle;
+use std::borrow::Borrow;
 
 /// The floor a launch that configures none runs under: a value shorter than this many bytes is
 /// never scanned for. Two independent reasons, both pointing the same way: on the wire such a
@@ -83,11 +84,12 @@ impl Placeholder {
 /// with — so both renderings find an occurrence by the identical rule, and an empty needle (which
 /// would otherwise match at every offset while consuming nothing, and so never terminate) is
 /// declined there rather than by a condition each caller could forget.
-pub(crate) fn redact_named(
+pub(crate) fn redact_named<N: Borrow<SecretNeedle>>(
     buf: &[u8],
-    needles: &[SecretNeedle],
+    needles: &[N],
     placeholder: &Placeholder,
 ) -> (Vec<u8>, usize) {
+    let needles: Vec<&SecretNeedle> = needles.iter().map(Borrow::borrow).collect();
     let rendered: Vec<Vec<u8>> = needles
         .iter()
         .map(|n| placeholder.render(n.name()).into_bytes())
@@ -129,9 +131,9 @@ pub(crate) fn redact_named(
 
 /// Substitute over a `String`, for the sinks that are already text (a log line, an error message
 /// sbx composes). The result is lossy-decoded, which is safe *after* the byte-level scan.
-pub(crate) fn redact_string(
+pub(crate) fn redact_string<N: Borrow<SecretNeedle>>(
     text: &str,
-    needles: &[SecretNeedle],
+    needles: &[N],
     placeholder: &Placeholder,
 ) -> (String, usize) {
     let (bytes, count) = redact_named(text.as_bytes(), needles, placeholder);

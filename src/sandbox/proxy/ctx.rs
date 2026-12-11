@@ -305,10 +305,17 @@ impl ProxyCtx {
         self
     }
 
-    /// Where a credential a signer forms is reported, for the one call that forms credentials —
-    /// `None` when the launch keeps no signer feed.
-    pub(super) fn signer_events(&self) -> Option<&super::events::Emitter> {
-        self.events.as_ref().filter(|e| e.keeps().signatures)
+    /// Where a credential a signer forms is reported, and the history its record is masked with,
+    /// for the one call that forms credentials — `None` when the launch keeps no signer feed, and
+    /// the history is read only when it does.
+    pub(super) fn signer_feed(&self) -> Option<super::inject::SignerFeed<'_>> {
+        self.events
+            .as_ref()
+            .filter(|e| e.keeps().signatures)
+            .map(|events| super::inject::SignerFeed {
+                events,
+                masking: self.credentials.masking_needles(),
+            })
     }
 
     /// Open a capture for the permitted exchange logged as `id`, or `None` when this launch does

@@ -294,6 +294,15 @@ pub(crate) struct SignRefusal {
     pub(crate) why: String,
 }
 
+/// The signer feed of one proxy, as [`pairs_for`] records to it: where each answer and each
+/// refusal is reported, and the history the record is masked with.
+pub(crate) struct SignerFeed<'a> {
+    pub(crate) events: &'a super::events::Emitter,
+    /// Every value the launch has carried ([`Credentials::masking_needles`]), which the logged path
+    /// and the capture are masked with too.
+    pub(crate) masking: std::sync::Arc<[SecretNeedle]>,
+}
+
 /// The `(header, value)` pairs a request's matched injections put on it.
 ///
 /// Fixed injections contribute what they were formed with. A signed one asks its plugin, once per
@@ -301,7 +310,7 @@ pub(crate) struct SignRefusal {
 /// sent unsigned, since it would arrive at the destination as an anonymous one and come back an
 /// authentication error for a reason that has nothing to do with the credential.
 ///
-/// `events` is where each answer and each refusal is reported for the session's signer feed. It is
+/// `feed` is where each answer and each refusal is reported for the session's signer feed. It is
 /// passed in rather than held on the injection because a credential refresh rebuilds every signed
 /// injection from scratch (see [`super::CredentialRefresh`]): a reporter carried on one would have
 /// to survive that rebuild, and the feed would go quiet after the first refresh with every unit test
@@ -309,30 +318,40 @@ pub(crate) struct SignRefusal {
 /// signer).
 ///
 /// One session's proxies share that feed — the agent's, and one per invocation of a declared
-/// operation — but each records against **its own** needles, which are the ones in `creds` here.
-/// That is the correct set and not an approximation: a plugin is told one credential, its own
-/// declaration's, resolved by this very proxy, so the only value it could echo back is one these
-/// needles cover. The exception is a credential under the launch's redaction floor, which has no
-/// needle anywhere — the launch says so when it resolves it, and this record is no different from
-/// the wire in that respect.
+/// operation — but each records against **its own** needles: the set in `creds` and the history in
+/// `feed`. A plugin is told one credential, its own declaration's, which the set covers; it is also
+/// shown the request, its target and the headers it `sees`, which the cage wrote, and the record
+/// quotes the target itself. A token the cage signed in with may ride there after newer learned
+/// tokens have pushed it out of the live set, so the record is masked as the logged path and the
+/// capture are: with every value the launch has carried, under the rule of the operator's record
+/// ([`SecretNeedle::masks_record_for`]). The exception is a credential under the launch's
+/// redaction floor, which has no needle anywhere — the launch says so when it resolves it, and this
+/// record is no different from the wire in that respect.
 pub(crate) fn pairs_for(
     creds: &CredentialSet,
     ids: &[usize],
     req: &RequestFacts<'_>,
-    events: Option<&super::events::Emitter>,
+    feed: Option<SignerFeed<'_>>,
 ) -> Result<Vec<(String, String)>, SignRefusal> {
     use crate::sandbox::signer_control::{SignerKind, signer_detail};
     // Composed and redacted here, on the proxy's side, so the line that leaves carries no value a
-    // signer was handed.
+    // signer was handed. The set this exchange holds is applied beside the history, which is
+    // bounded and need not still carry every value of an older set.
     let record = |kind: SignerKind,
                   signer: &str,
                   request: &str,
                   formed: Option<&str>,
                   claimed: Option<&str>| {
-        if let Some(events) = events {
-            events.send(super::events::ProxyEvent::Signer {
+        if let Some(feed) = &feed {
+            let masks: Vec<&SecretNeedle> = feed
+                .masking
+                .iter()
+                .chain(&creds.needles)
+                .filter(|n| n.masks_record_for(req.host))
+                .collect();
+            feed.events.send(super::events::ProxyEvent::Signer {
                 kind,
-                detail: signer_detail(signer, request, formed, claimed, &creds.needles),
+                detail: signer_detail(signer, request, formed, claimed, &masks),
             });
         }
     };
@@ -361,7 +380,7 @@ pub(crate) fn pairs_for(
                 // the reason a request was not sent is written, `sbx net logs` saying only
                 // `signer-refused`.
                 let refuse = |why: String| {
-                    if events.is_some() {
+                    if feed.is_some() {
                         record(SignerKind::Refuse, &signed.name, &asked(), None, Some(&why));
                     }
                     SignRefusal {
@@ -425,7 +444,7 @@ pub(crate) fn pairs_for(
                     // declared. A plugin that placed the marker gets the credential on the wire; it
                     // never learns what it was.
                     Ok(sig) => {
-                        if events.is_some() {
+                        if feed.is_some() {
                             let names: Vec<&str> =
                                 sig.headers.iter().map(|(n, _)| n.as_str()).collect();
                             record(
@@ -2531,6 +2550,15 @@ mod tests {
         }
     }
 
+    /// A signer feed over `events` with no history: what a launch that has carried nothing but the
+    /// set an exchange holds records with.
+    fn no_history(events: &super::super::events::Emitter) -> SignerFeed<'_> {
+        SignerFeed {
+            events,
+            masking: Arc::from(Vec::new()),
+        }
+    }
+
     fn facts<'a>(headers: &'a Vec<(String, String)>) -> RequestFacts<'a> {
         RequestFacts {
             method: "GET",
@@ -2800,6 +2828,169 @@ mod tests {
         );
     }
 
+    /// A token the cage signed in with is still one it may send after newer learned tokens have
+    /// pushed it out of the live set, and the signer feed is the same operator surface as the event
+    /// ring and the capture: a request target carrying it to the service it was learned on is
+    /// recorded with the token masked, as the record of that exchange masks it there
+    /// ([`SecretNeedle::masks_record_for`]).
+    #[test]
+    fn a_learned_token_pushed_out_of_the_live_set_stays_masked_in_the_signer_feed() {
+        use crate::sandbox::signer_control::{SIGNER_RING_CAP, SignerRing};
+        const EARLY: &str = "early-session-token-0123456789";
+        let creds = default_creds(
+            vec![signed_injection(
+                Ok(vec![("Authorization", "SIG abc")]),
+                None,
+            )],
+            Vec::new(),
+        );
+        assert!(creds.observe(
+            "authorization",
+            &format!("Bearer {EARLY}"),
+            "api.example.com"
+        ));
+        for i in 0..OBSERVE_MAX {
+            let later = format!("Bearer later-{i:0>20}");
+            assert!(creds.observe("authorization", &later, "api.example.com"));
+        }
+        let held = |set: &[SecretNeedle]| set.iter().any(|n| n.as_bytes() == EARLY.as_bytes());
+        let live = creds.snapshot();
+        assert!(!held(&live.needles), "pushed out of the live set");
+        assert!(
+            held(&creds.masking_needles()),
+            "and kept in the masking history"
+        );
+        let target = format!("/v1/thing?session={EARLY}");
+        let mut logged = target.clone().into_bytes();
+        crate::sandbox::proxy::redact_record_in_place(
+            &mut logged,
+            &creds.masking_needles(),
+            "api.example.com",
+        );
+        assert!(
+            !String::from_utf8_lossy(&logged).contains(EARLY),
+            "the logged path of the exchange masks it"
+        );
+
+        let ring = Arc::new(SignerRing::new(SIGNER_RING_CAP));
+        let events = super::super::events::spawn(super::super::events::Sinks {
+            signer_log: Some(Arc::clone(&ring)),
+            ..Default::default()
+        })
+        .unwrap();
+        let headers = Vec::new();
+        let req = RequestFacts {
+            target: &target,
+            ..facts(&headers)
+        };
+        let feed = SignerFeed {
+            events: &events,
+            masking: creds.masking_needles(),
+        };
+        pairs_for(&live, &[0], &req, Some(feed)).unwrap_or_else(|e| panic!("{}", e.why));
+        events.flush();
+        let detail = ring.snapshot(None).events[0].detail.clone();
+        assert!(detail.contains("GET api.example.com/v1/thing"), "{detail}");
+        assert!(
+            !detail.contains(EARLY),
+            "the signer feed masks it as well: {detail}"
+        );
+    }
+
+    /// The rule of the operator's record holds both ways: a token the cage signed in with on
+    /// another service, pushed out of the live set, stays legible in the signer feed of this one,
+    /// as it does in the logged path, which is where a reader goes to see where it went.
+    #[test]
+    fn a_learned_token_stays_legible_in_the_signer_feed_of_another_service() {
+        use crate::sandbox::signer_control::{SIGNER_RING_CAP, SignerRing};
+        const EARLY: &str = "early-session-token-0123456789";
+        let creds = default_creds(
+            vec![signed_injection(
+                Ok(vec![("Authorization", "SIG abc")]),
+                None,
+            )],
+            Vec::new(),
+        );
+        assert!(creds.observe(
+            "authorization",
+            &format!("Bearer {EARLY}"),
+            "elsewhere.test"
+        ));
+        for i in 0..OBSERVE_MAX {
+            let later = format!("Bearer later-{i:0>20}");
+            assert!(creds.observe("authorization", &later, "elsewhere.test"));
+        }
+        let target = format!("/v1/thing?session={EARLY}");
+        let mut logged = target.clone().into_bytes();
+        crate::sandbox::proxy::redact_record_in_place(
+            &mut logged,
+            &creds.masking_needles(),
+            "api.example.com",
+        );
+        assert!(
+            String::from_utf8_lossy(&logged).contains(EARLY),
+            "the logged path of the exchange keeps it legible"
+        );
+
+        let ring = Arc::new(SignerRing::new(SIGNER_RING_CAP));
+        let events = super::super::events::spawn(super::super::events::Sinks {
+            signer_log: Some(Arc::clone(&ring)),
+            ..Default::default()
+        })
+        .unwrap();
+        let headers = Vec::new();
+        let req = RequestFacts {
+            target: &target,
+            ..facts(&headers)
+        };
+        let feed = SignerFeed {
+            events: &events,
+            masking: creds.masking_needles(),
+        };
+        pairs_for(&creds.snapshot(), &[0], &req, Some(feed))
+            .unwrap_or_else(|e| panic!("{}", e.why));
+        events.flush();
+        let detail = ring.snapshot(None).events[0].detail.clone();
+        assert!(
+            detail.contains(EARLY),
+            "the signer feed keeps it legible too: {detail}"
+        );
+    }
+
+    /// The set an exchange holds masks its record beside the history, which is bounded and need
+    /// not still carry every value of an older set: a value of that set is masked in the signer
+    /// feed with no history at all.
+    #[test]
+    fn a_value_of_the_set_an_exchange_holds_is_masked_in_the_signer_feed() {
+        use crate::sandbox::signer_control::{SIGNER_RING_CAP, SignerRing};
+        const HELD: &str = "held-by-this-exchange-0123456789";
+        let set = CredentialSet {
+            injections: vec![signed_injection(
+                Ok(vec![("Authorization", "SIG abc")]),
+                None,
+            )],
+            needles: vec![SecretNeedle::named("tok", HELD.as_bytes().to_vec())],
+        };
+        let ring = Arc::new(SignerRing::new(SIGNER_RING_CAP));
+        let events = super::super::events::spawn(super::super::events::Sinks {
+            signer_log: Some(Arc::clone(&ring)),
+            ..Default::default()
+        })
+        .unwrap();
+        let headers = Vec::new();
+        let target = format!("/v1/thing?key={HELD}");
+        let req = RequestFacts {
+            target: &target,
+            ..facts(&headers)
+        };
+        pairs_for(&set, &[0], &req, Some(no_history(&events)))
+            .unwrap_or_else(|e| panic!("{}", e.why));
+        events.flush();
+        let detail = ring.snapshot(None).events[0].detail.clone();
+        assert!(detail.contains("GET api.example.com/v1/thing"), "{detail}");
+        assert!(!detail.contains(HELD), "{detail}");
+    }
+
     /// What the signer feed is for: a request's credential is formed by a plugin, and neither the
     /// egress log nor the launch note can say which declaration formed it or what it put on. Both
     /// outcomes are recorded — an answer and a refusal — because a feed that only showed failures
@@ -2822,7 +3013,7 @@ mod tests {
             needles: Vec::new(),
         };
         let headers = Vec::new();
-        pairs_for(&signs, &[0], &facts(&headers), Some(&events))
+        pairs_for(&signs, &[0], &facts(&headers), Some(no_history(&events)))
             .unwrap_or_else(|e| panic!("{}", e.why));
 
         let refuses = CredentialSet {
@@ -2833,7 +3024,7 @@ mod tests {
             needles: Vec::new(),
         };
         assert!(
-            pairs_for(&refuses, &[0], &facts(&headers), Some(&events)).is_err(),
+            pairs_for(&refuses, &[0], &facts(&headers), Some(no_history(&events))).is_err(),
             "the scripted refusal refuses"
         );
 
@@ -2900,7 +3091,7 @@ mod tests {
                 ..facts(&headers)
             };
             assert!(
-                pairs_for(&creds, &[0], &req, Some(&events)).is_err(),
+                pairs_for(&creds, &[0], &req, Some(no_history(&events))).is_err(),
                 "the request is refused"
             );
         }

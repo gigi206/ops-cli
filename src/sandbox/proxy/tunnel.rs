@@ -515,7 +515,7 @@ pub(super) fn serve_tunneled_request(
             headers: &inner.headers,
             body: body_facts.as_ref(),
         },
-        ctx.signer_events(),
+        ctx.signer_feed(),
     ) {
         Ok(pairs) => pairs,
         Err(refusal) => {

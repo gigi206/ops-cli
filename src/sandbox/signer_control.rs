@@ -164,21 +164,22 @@ const REQUEST_FLOOR: usize = super::lens::DETAIL_MAX / 3;
 /// the line, and on the host the reason is nowhere else: `sbx net logs` records a refusal as
 /// `signer-refused` alone.
 ///
-/// `needles` are the launch's credential needles, and they are applied before anything is cut, in
-/// that order and not the other way round: to the request on its own before it is cut to its room,
-/// then to the **whole** detail before it is capped. A signer is the one plugin type that may be
-/// handed a credential in plaintext, so a value echoed into a label is a real path to this record,
-/// and a target may carry one the cage obtained for itself. A cut applied first would cut a value
-/// in half, leaving the front of it in the line and no needle left to match. Composed on the
-/// proxy's side, so no value a signer was handed leaves the proxy in the clear; and capped there,
-/// as the record keeps it ([`super::lens::sanitize_detail`]), so what leaves the proxy is no longer
-/// than what the ring holds, and the supervisor can drop anything longer on arrival.
-pub(crate) fn signer_detail(
+/// `needles` are the ones that mask the operator's record of the exchange, which the proxy selects
+/// for it, and they are applied before anything is cut, in that order and not the other way round:
+/// to the request on its own before it is cut to its room, then to the **whole** detail before it
+/// is capped. A signer is the one plugin type that may be handed a credential in plaintext, so a
+/// value echoed into a label is a real path to this record, and a target may carry one the cage
+/// obtained for itself. A cut applied first would cut a value in half, leaving the front of it in
+/// the line and no needle left to match. Composed on the proxy's side, so no value a signer was
+/// handed leaves the proxy in the clear; and capped there, as the record keeps it
+/// ([`super::lens::sanitize_detail`]), so what leaves the proxy is no longer than what the ring
+/// holds, and the supervisor can drop anything longer on arrival.
+pub(crate) fn signer_detail<N: std::borrow::Borrow<SecretNeedle>>(
     signer: &str,
     request: &str,
     formed: Option<&str>,
     claimed: Option<&str>,
-    needles: &[SecretNeedle],
+    needles: &[N],
 ) -> String {
     let redact = |text: &str| {
         crate::sandbox::redact::redact_string(

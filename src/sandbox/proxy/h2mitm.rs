@@ -596,7 +596,7 @@ async fn relay(
             headers: &H2Headers(req.headers()),
             body: body_facts.as_ref(),
         },
-        ctx.signer_events(),
+        ctx.signer_feed(),
     ) {
         Ok(pairs) => pairs,
         Err(refusal) => {
