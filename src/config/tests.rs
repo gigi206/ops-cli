@@ -6132,6 +6132,8 @@ fn a_flake_reference_takes_its_scheme_from_the_flake_not_the_attribute() {
         ("climbs", "flake:a/../../outside/x:y#x"),
         ("dot-ref", "flake:github:o/r/..#x"),
         ("dot-dir", "flake:github:o/r?dir=..#x"),
+        ("dot-then-query", "flake:github:o/r/..?dir=x"),
+        ("dot-then-param", "flake:github:o/r?ref=..&dir=x"),
         ("digit-scheme", "flake:9p:o/r#x"),
     ];
     let admitted = [
