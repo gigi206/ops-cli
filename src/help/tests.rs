@@ -946,7 +946,6 @@ const GROUP: &str = "dispatches to its subcommand pages";
 /// fails a sweep is not left out here; the refusal is the defect.
 const NOT_SWEPT: &[(&str, &str)] = &[
     ("app", GROUP),
-    ("app export", WRITES),
     ("app import", WRITES),
     ("app prune", WRITES),
     ("app rm", WRITES),

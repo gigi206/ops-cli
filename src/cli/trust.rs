@@ -126,7 +126,9 @@ fn parse_trust_args(args: Vec<OsString>) -> Result<TrustArgs, String> {
             }
             _ => {
                 if parsed.path.is_some() {
-                    return Err("trust takes a single path".to_string());
+                    return Err(format!(
+                        "trust takes a single path, and {arg:?} is a second one"
+                    ));
                 }
                 parsed.path = Some(arg);
             }
@@ -631,7 +633,10 @@ mod tests {
         // An unknown flag or a second path is rejected (so a typo cannot fall through to a record).
         assert!(parse_trust_args(vec![os("--shwo")]).is_err());
         assert!(parse_trust_args(vec![os("--y")]).is_err());
-        assert!(parse_trust_args(vec![os("a.toml"), os("b.toml")]).is_err());
+        assert_eq!(
+            parse_trust_args(vec![os("a.toml"), os("b.toml")]).unwrap_err(),
+            r#"trust takes a single path, and "b.toml" is a second one"#
+        );
     }
 
     #[test]

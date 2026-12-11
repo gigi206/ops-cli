@@ -966,7 +966,9 @@ fn app_export(args: &[OsString]) -> ExitCode {
                 return ExitCode::from(2);
             }
             _ => {
-                diag::error("sbx: sbx app export takes a single name");
+                diag::error(&format!(
+                    "sbx: app export takes a single name, and {arg:?} is a second one"
+                ));
                 return ExitCode::from(2);
             }
         }

@@ -113,10 +113,12 @@ const READ_ONLY_VERBS: &[&[&str]] = &[
     // The shell is the one positional of `completion`, and a required one.
     &["completion", "bash"],
     &["store"],
-    // A tree's id and an app's name are the one positional of `projects show` and `app show`, and
-    // the path and the program under test that of `test fs` and `test proc`.
+    // A tree's id and an app's name are the one positional of `projects show`, `app show` and
+    // `app export`, whose export without `--out` is printed, and the path and the program under
+    // test that of `test fs` and `test proc`.
     &["projects", "show", "nope"],
     &["app", "show", "nope"],
+    &["app", "export", "nope"],
     &["test", "fs", "src"],
     &["test", "proc", "/bin/true"],
     // The target is the one positional of `test net`, and a plugin's name that of `plugins info`
@@ -317,9 +319,11 @@ fn a_verb_that_takes_a_positional_still_refuses_a_second_one() {
     std::fs::write(home.path().join(".sbx.toml"), "env = { A = \"1\" }\n").unwrap();
     for args in SECOND_POSITIONALS {
         let (code, out) = run(args, home.path());
+        let surplus = args.last().expect("a row ends on its surplus token");
         assert!(
-            refused(code, &out),
-            "`sbx {}` accepted a surplus argument (exit {code}):\n{out}",
+            refused(code, &out) && names_on_its_refusal(&out, surplus),
+            "`sbx {}` accepted a surplus argument, or refused it without naming it \
+             (exit {code}):\n{out}",
             args.join(" ")
         );
     }
