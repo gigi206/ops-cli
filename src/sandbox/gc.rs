@@ -5555,6 +5555,18 @@ done"#,
             err.to_string().contains(&looped.display().to_string()),
             "{err}"
         );
+        std::fs::remove_file(&looped).unwrap();
+
+        let global = d.join("apps/looped/home");
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("home", &global).unwrap();
+        let err = installed_app_homes(d)
+            .err()
+            .expect("a global home cannot be looked at");
+        assert!(
+            err.to_string().contains(&global.display().to_string()),
+            "{err}"
+        );
     }
 
     #[test]
