@@ -502,9 +502,11 @@ impl HeaderShape {
     }
 }
 
-/// Standard base64 (RFC 4648) with `=` padding, for HTTP Basic credentials, the text a Windows toast
-/// carries into PowerShell, and — with the padding trimmed — an ssh key fingerprint. Hand-rolled
-/// rather than pulling a dependency for one short, well-specified transform.
+/// Standard base64 (RFC 4648) with `=` padding, the one encoder of the crate: HTTP Basic
+/// credentials (a registry's token service among their readers), a WebSocket accept key, a
+/// captured body on the line-based capture wire, the text a Windows toast carries into PowerShell,
+/// and — with the padding trimmed — an ssh key fingerprint. Hand-rolled rather than pulling a
+/// dependency for one short, well-specified transform.
 pub(crate) fn base64_encode(input: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -1141,5 +1143,8 @@ mod tests {
         ] {
             assert_eq!(base64_encode(input.as_bytes()), want, "base64({input:?})");
         }
+        // The two characters that separate this from the URL-safe alphabet: a token endpoint reads
+        // standard base64, and `-`/`_` here would be rejected as a malformed credential.
+        assert_eq!(base64_encode(&[0xfb, 0xff, 0xbe]), "+/++");
     }
 }

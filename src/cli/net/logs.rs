@@ -1069,7 +1069,7 @@ fn capture_json(cap: &sandbox::control::Capture, view: &LogView) -> serde_json::
         obj.insert(
             part.as_str().replace('-', "_"),
             serde_json::json!({
-                "b64": sandbox::control::base64_encode(&bytes.bytes),
+                "b64": crate::config::base64_encode(&bytes.bytes),
                 "truncated": bytes.truncated,
             }),
         );

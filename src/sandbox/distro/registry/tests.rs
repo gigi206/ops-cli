@@ -343,25 +343,6 @@ fn a_layer_is_verified_against_its_digest_as_it_lands() {
 }
 
 #[test]
-fn base64_matches_the_standard_alphabet_and_padding() {
-    // The RFC 4648 vectors, which is what a registry's token service decodes with.
-    for (plain, encoded) in [
-        ("", ""),
-        ("f", "Zg=="),
-        ("fo", "Zm8="),
-        ("foo", "Zm9v"),
-        ("foob", "Zm9vYg=="),
-        ("fooba", "Zm9vYmE="),
-        ("foobar", "Zm9vYmFy"),
-    ] {
-        assert_eq!(base64(plain.as_bytes()), encoded, "`{plain}`");
-    }
-    // The two characters that separate this from the URL-safe alphabet: a token endpoint reads
-    // standard base64, and `-`/`_` here would be rejected as a malformed credential.
-    assert_eq!(base64(&[0xfb, 0xff, 0xbe]), "+/++");
-}
-
-#[test]
 fn a_credential_carries_its_header_and_never_prints_itself() {
     let c = Credential::basic("robot$ci:hunter2");
     assert_eq!(c.header(), "Basic cm9ib3QkY2k6aHVudGVyMg==");

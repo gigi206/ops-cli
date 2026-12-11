@@ -2295,7 +2295,7 @@ fn format_capture_lines(cap: &Capture) -> String {
             cap.seq,
             part.as_str(),
             u8::from(bytes.truncated),
-            base64_encode(&bytes.bytes),
+            crate::config::base64_encode(&bytes.bytes),
         ));
     }
     out

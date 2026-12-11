@@ -560,39 +560,13 @@ impl CaptureRing {
     }
 }
 
-/// Encode `bytes` as standard base64 (RFC 4648, padded). The capture wire is line-based and a body
-/// is arbitrary binary, so it travels encoded — base64 has no byte that can end a line or be
-/// mistaken for a field separator.
-pub(crate) fn base64_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            chunk.get(1).copied().unwrap_or(0),
-            chunk.get(2).copied().unwrap_or(0),
-        ];
-        let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
-        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-/// Decode standard base64, returning `None` on any malformed input (a bad character, a bad length,
-/// misplaced padding) — a capture that does not decode is dropped rather than rendered as garbage.
+/// Decode standard base64 as [`crate::config::base64_encode`] writes it, returning `None` on any
+/// malformed input (a bad character, a bad length, misplaced padding) — a capture that does not
+/// decode is dropped rather than rendered as garbage. The capture wire is line-based and a body is
+/// arbitrary binary, so it travels encoded: base64 has no byte that can end a line or be mistaken
+/// for a field separator.
 pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    // Padded, as [`base64_encode`] writes it: whole groups of four, ending in at most two `=`.
+    // Padded, as the encoder writes it: whole groups of four, ending in at most two `=`.
     if !s.len().is_multiple_of(4) {
         return None;
     }
@@ -648,7 +622,7 @@ mod tests {
     fn base64_round_trips_every_length_and_binary_bytes() {
         for len in 0..=32usize {
             let raw: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
-            let encoded = base64_encode(&raw);
+            let encoded = crate::config::base64_encode(&raw);
             assert_eq!(
                 base64_decode(&encoded).as_deref(),
                 Some(raw.as_slice()),
@@ -656,13 +630,13 @@ mod tests {
             );
         }
         // Known vectors, so an encoder bug cannot hide behind a symmetric decoder bug.
-        assert_eq!(base64_encode(b"f"), "Zg==");
-        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(crate::config::base64_encode(b"f"), "Zg==");
+        assert_eq!(crate::config::base64_encode(b"foobar"), "Zm9vYmFy");
         assert_eq!(base64_decode("Zm9vYmFy").as_deref(), Some(&b"foobar"[..]));
         // A body is arbitrary binary — every byte value survives.
         let all: Vec<u8> = (0..=255u8).collect();
         assert_eq!(
-            base64_decode(&base64_encode(&all)).as_deref(),
+            base64_decode(&crate::config::base64_encode(&all)).as_deref(),
             Some(&all[..])
         );
     }
