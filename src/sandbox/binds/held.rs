@@ -40,18 +40,24 @@ pub(crate) fn hold_bind_sources(binds: &[crate::config::Bind]) -> Result<Vec<Hel
 }
 
 /// The script [`held_source_check`] runs. Its arguments, in order: the `stat` to run, the number of
-/// pairs, each pair's path and the identity held for it, then the command.
+/// sources, then for each its path, that path as a refusal writes it
+/// ([`crate::diag::visible_path`]) and the identity held for it, then the command. The refusal
+/// names the bind in that written form, so a line break or an escape in a configured path neither
+/// starts a line of its own on the cage's stderr nor reaches the terminal.
 ///
 /// Everything it reads arrives as an argument, so a path from the config is data and never syntax.
-/// A path that cannot be read is a difference like any other.
+/// A path that cannot be read is a difference like any other, and is reported as nothing readable
+/// rather than in `stat`'s words: those quote the path again, and GNU `stat` under a UTF-8 locale
+/// leaves a reordering character in it as it is.
 const CHECK: &str = r#"stat=$1; n=$2; shift 2
 while [ "$n" -gt 0 ]; do
-  found=$("$stat" -c %d:%i -- "$1" 2>&1) || found="unreadable: $found"
-  if [ "$found" != "$2" ]; then
-    printf 'sbx: the bind at %s is not the source the launch opened (found %s, opened %s), so the command was not run\n' "$1" "$found" "$2" >&2
+  found=$("$stat" -c %d:%i -- "$1" 2>/dev/null) || found='nothing readable'
+  if [ "$found" != "$3" ]; then
+    printf 'sbx: the bind at %s is not the source the launch opened (found %s, opened %s), %s\n' \
+      "$2" "$found" "$3" 'so the command was not run' >&2
     exit 125
   fi
-  shift 2
+  shift 3
   n=$((n - 1))
 done
 exec "$@"
@@ -101,6 +107,7 @@ pub(crate) fn held_source_check(
             .identity()
             .map_err(|e| unreadable_held_source(held.path(), &e))?;
         argv.push(held.dest().as_os_str().to_owned());
+        argv.push(OsString::from(crate::diag::visible_path(held.dest())));
         argv.push(OsString::from(identity));
     }
     Ok(argv)

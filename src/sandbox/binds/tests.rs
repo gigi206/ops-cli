@@ -3818,6 +3818,82 @@ fn the_cage_runs_its_command_only_while_each_held_source_is_the_object_held() {
     );
 }
 
+/// The bind the cage's check refuses is named as every refusal names a path, written out: a line
+/// break, an escape or a reordering character in a configured path neither starts a line that reads
+/// as sbx's own nor reaches the terminal, and a letter outside ASCII is kept as it is. One row per
+/// form, each a source held, then replaced at its path or removed from it, under a UTF-8 locale:
+/// there, GNU `stat` quotes a path it cannot read with a reordering character left as it is.
+#[test]
+fn the_bind_the_cage_check_refuses_is_named_written_out() {
+    let bash = crate::pathfind::find_on_path("bash").expect("bash on PATH");
+    let stat = crate::pathfind::find_on_path("stat").expect("stat on PATH");
+    let env_bin = stat.with_file_name("env");
+    let tmp = TmpDir::new();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let forged = "sbx: note: forged";
+    let mut slipped = Vec::new();
+    for (row, name) in [
+        format!("a\n{forged}"),
+        "b\u{1b}[31mred".to_string(),
+        "c\u{202e}d".to_string(),
+        "café".to_string(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for how in ["replaced", "removed"] {
+            let parent = base.join(how);
+            std::fs::create_dir_all(&parent).unwrap();
+            let dir = parent.join(&name);
+            std::fs::create_dir(&dir).unwrap();
+            let bind = crate::config::Bind {
+                path: dir.clone(),
+                writable: false,
+            };
+            let held = hold_bind_sources(&[bind]).expect("a real path is held");
+            let spec = SandboxSpec::new(
+                PathBuf::from("/work"),
+                vec![Mount::RoBind {
+                    src: dir.clone(),
+                    dest: dir.clone(),
+                }],
+                Vec::new(),
+                NetPolicy::Shared,
+                vec![OsString::from("/bin/true")],
+            )
+            .expect("valid spec")
+            .with_held_sources(held);
+            let check = held_source_check(&bash, &env_bin, &spec).expect("the identity is read");
+            std::fs::rename(&dir, base.join(format!("moved-{how}-{row}"))).unwrap();
+            if how == "replaced" {
+                std::fs::create_dir(&dir).unwrap();
+            }
+            let out = std::process::Command::new(&check[0])
+                .args(&check[1..])
+                .arg("true")
+                .env("LC_ALL", "C.UTF-8")
+                .output()
+                .expect("run the check");
+            let err = String::from_utf8_lossy(&out.stderr);
+            let named = format!(
+                "the bind at {} is not the source",
+                crate::diag::visible_path(&dir)
+            );
+            if out.status.code() != Some(125)
+                || !err.contains(&named)
+                || err.lines().any(|l| l.starts_with(forged))
+                || err.contains(['\x1b', '\u{202e}'])
+            {
+                slipped.push(format!(
+                    "{name:?} {how}: exit {:?}\n{err}",
+                    out.status.code()
+                ));
+            }
+        }
+    }
+    assert!(slipped.is_empty(), "{}", slipped.join("\n"));
+}
+
 /// A link an image carries is read as the image reads it, never followed onto the host: an absolute
 /// target names a path inside the image, which the image may lack. Followed on the host, a
 /// destination under `/link` read as carried when the host held it, and an empty host directory
