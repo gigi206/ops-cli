@@ -1090,26 +1090,46 @@ fn pool_holds_a_tool(pool: &Path) -> bool {
 ///
 /// [`app_home_dirs`]: super::inspect::app_home_dirs
 ///
-/// A data directory with no `apps/` or no `projects/` yet, and a project tree with no `apps/`,
-/// hold no home there. One of those that cannot be read, or a `home/` that cannot be looked at, is
-/// an error which names it: the homes in it are installed too, and a list without them would say
-/// an app has nothing on disk while its login state is still there.
+/// A data directory with no `apps/` or no `projects/` yet, and a project tree with no `apps/`, hold
+/// no home there. One of those that cannot be read or listed whole, or a `home/` that cannot be
+/// looked at, is an error which names it: the homes in it are installed too, and a list without
+/// them would say an app has nothing on disk while its login state is still there.
 pub(crate) fn installed_app_homes(data_dir: &Path) -> io::Result<Vec<InstalledApp>> {
+    installed_app_homes_read_by(data_dir, |dir| std::fs::read_dir(dir))
+}
+
+/// [`installed_app_homes`], with `read_dir` listing each directory it walks: where a test stands an
+/// entry that cannot be read between real ones, which no filesystem a test can set up yields.
+fn installed_app_homes_read_by<I>(
+    data_dir: &Path,
+    read_dir: impl Fn(&Path) -> io::Result<I>,
+) -> io::Result<Vec<InstalledApp>>
+where
+    I: Iterator<Item = io::Result<std::fs::DirEntry>>,
+{
     use std::collections::BTreeMap;
+    fn unreadable(dir: &Path, e: io::Error) -> io::Error {
+        io::Error::new(
+            e.kind(),
+            format!("cannot read {}: {e}", crate::diag::visible_path(dir)),
+        )
+    }
     // name -> (global_bytes, project_homes, project_pools, project_bytes)
     let mut apps: BTreeMap<String, (Option<u64>, usize, usize, u64)> = BTreeMap::new();
-    let listed = |dir: PathBuf| match std::fs::read_dir(&dir) {
-        Ok(entries) => Ok(Some(entries)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(io::Error::new(
-            e.kind(),
-            format!("cannot read {}: {e}", crate::diag::visible_path(&dir)),
+    // An entry a listing could not read is an error naming the directory, as the directory is: the
+    // homes behind it are installed too.
+    let listed = |dir: PathBuf| match read_dir(&dir) {
+        Ok(entries) => Ok(Some(
+            entries.map(move |entry| entry.map_err(|e| unreadable(&dir, e))),
         )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(unreadable(&dir, e)),
     };
 
     // Global homes: <data>/apps/<name>/, when it actually carries one.
     if let Some(entries) = listed(data_dir.join("apps"))? {
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = entry?;
             if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 continue;
             }
@@ -1126,14 +1146,16 @@ pub(crate) fn installed_app_homes(data_dir: &Path) -> io::Result<Vec<InstalledAp
     // Per-project trees: <data>/projects/<id>/apps/<name>/ — a home only when it carries `home/`,
     // otherwise the global app's mise pool for that project.
     if let Some(projects) = listed(data_dir.join("projects"))? {
-        for project in projects.flatten() {
+        for project in projects {
+            let project = project?;
             if !project.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 continue;
             }
             let Some(entries) = listed(project.path().join("apps"))? else {
                 continue;
             };
-            for entry in entries.flatten() {
+            for entry in entries {
+                let entry = entry?;
                 if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                     continue;
                 }
@@ -5567,6 +5589,59 @@ done"#,
             err.to_string().contains(&global.display().to_string()),
             "{err}"
         );
+    }
+
+    /// An entry the listing of a directory of homes could not read fails the listing by that
+    /// directory's name, in each of the three it walks, rather than leaving the homes behind it out
+    /// of it. No filesystem a test can set up yields such an entry, so the error stands between two
+    /// real ones in the listing of one directory at a time.
+    #[test]
+    fn installed_app_homes_is_an_error_over_an_entry_it_cannot_read() {
+        let data = TmpDir::new();
+        let d = data.path();
+        for home in [
+            "apps/demo-app/home",
+            "apps/demo-tool/home",
+            "projects/p1/apps/other-app/home",
+            "projects/p1/apps/scratch/home",
+            "projects/p2/apps/demo-app/home",
+        ] {
+            mk_home(&d.join(home));
+        }
+        let failing_in = |failing: PathBuf| {
+            move |dir: &Path| -> io::Result<std::vec::IntoIter<io::Result<std::fs::DirEntry>>> {
+                let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect();
+                if dir == failing {
+                    entries.insert(1, Err(io::Error::from_raw_os_error(libc::EIO)));
+                }
+                Ok(entries.into_iter())
+            }
+        };
+        let read = installed_app_homes_read_by(d, failing_in(d.join("nowhere")))
+            .expect("every entry was read");
+        assert_eq!(
+            read.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+            ["demo-app", "demo-tool", "other-app", "scratch"]
+        );
+        let mut wrong = Vec::new();
+        for dir in [
+            d.join("apps"),
+            d.join("projects"),
+            d.join("projects/p1/apps"),
+        ] {
+            match installed_app_homes_read_by(d, failing_in(dir.clone())) {
+                Err(e)
+                    if e.to_string().contains(&dir.display().to_string())
+                        && e.to_string()
+                            .contains(&io::Error::from_raw_os_error(libc::EIO).to_string()) => {}
+                other => wrong.push(format!(
+                    "{}: {:?}",
+                    dir.display(),
+                    other.map(|apps| apps.len())
+                )),
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
