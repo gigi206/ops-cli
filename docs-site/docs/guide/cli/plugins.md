@@ -40,10 +40,10 @@ fails makes the exit code non-zero, with the plugin already in place.
 has; a plugin with no recorded digest is reported as `no digest recorded` without failing.
 
 `info` and `verify` write what a manifest and the host's config chose as text, as
-[`sbx config show`](config) writes a config: a control character or a character that reorders a
-line, in the `exec` path, a grant path, a `[broker.<name>] allow` entry, a `[plugin.<name>] env`
-value or a file name an integrity error quotes, is written out as an escape (`\x1b`, `\u{202e}`,
-a line break as `\x0a`).
+[`sbx config show`](config) writes a config: a control character, a character that reorders a
+line or a line separator, in the `exec` path, a grant path, a `[broker.<name>] allow` entry, a
+`[plugin.<name>] env` value or a file name an integrity error quotes, is written out as an escape
+(`\x1b`, `\u{202e}`, `\u{2028}`, a line break as `\x0a`).
 
 `--json` on `list`, `info` and `store list` emits a document instead of the listing. `list` keeps
 one array per kind rather than flattening them, because the distinction is load-bearing: a

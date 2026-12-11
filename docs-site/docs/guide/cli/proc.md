@@ -80,8 +80,8 @@ Reading `/proc` needs **no privilege**: unlike kernel-tracing observability it r
 
 A project directory can be named anything. The heading writes its path as
 [`sbx projects list`](projects) does, and so does the frame of [`live`](#live): a control
-character or a character that reorders a line is written out as an escape (`\x1b`, `\u{202e}`).
-`--json` keeps the path as it is.
+character, a character that reorders a line or a line separator is written out as an escape
+(`\x1b`, `\u{202e}`, `\u{2028}`). `--json` keeps the path as it is.
 
 ## `live`
 

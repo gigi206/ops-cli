@@ -39,8 +39,8 @@ self-equip allow-set is included, and a declared [credential injection](../secre
 is noted (by header and source, never the value, and not resolved). Reflects the
 [trust gate](../concepts/trust): an untrusted project's policy is dropped. The rule and the
 credential are written as text, as [`sbx config show`](config) writes them: a control
-character or a character that reorders a line is written out as an escape (`\x1b`,
-`\u{202e}`, a line break as `\x0a`).
+character, a character that reorders a line or a line separator is written out as an escape
+(`\x1b`, `\u{202e}`, `\u{2028}`, a line break as `\x0a`).
 
 | Option | Meaning |
 |---|---|

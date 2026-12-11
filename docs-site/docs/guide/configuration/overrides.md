@@ -57,9 +57,9 @@ that, since it caps one argument or variable at 32 pages (128 KiB with 4 KiB pag
 large override belongs in a file named with `@<file>`.
 
 A file that is not valid TOML is a usage error (exit 2), and the error quotes the line it
-stopped at. That line is printed as text: a control character or a character that reorders
-a line is written out as an escape (`\x1b`, `\u{202e}`), so the quote shows what the file
-holds without driving the terminal.
+stopped at. That line is printed as text: a control character, a character that reorders
+a line or a line separator is written out as an escape (`\x1b`, `\u{202e}`, `\u{2028}`), so the
+quote shows what the file holds without driving the terminal.
 
 A blob is also refused (exit 2), before it changes anything, when it carries a restriction sbx
 cannot apply: an `[fs]` entry or `scan` pattern the grammar refuses or an `[fs]` key it does

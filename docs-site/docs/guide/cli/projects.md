@@ -29,8 +29,9 @@ accepted alias.
 
 The project path is the one the tree's marker records, and a directory can be named anything.
 The listing, `show`, and the `rm --dead` and `--markerless` sweeps write it as
-[`sbx config show`](config) writes a value: a control character or a character that reorders a
-line is written out as an escape (`\x1b`, `\u{202e}`). `--json` keeps the path as it is.
+[`sbx config show`](config) writes a value: a control character, a character that reorders a
+line or a line separator is written out as an escape (`\x1b`, `\u{202e}`, `\u{2028}`). `--json`
+keeps the path as it is.
 
 :::warning What the size column counts, and what it leaves out
 A tree's store is **seeded from the shared one**, path for path, and on a filesystem that
@@ -86,9 +87,9 @@ rather than seeded:
   **not built yet**, an untrusted declaration is flagged `withheld` (a launch would not
   provision it), distinct from a trusted one simply not equipped yet. A dead tree shows
   realized state only. What the project's files declare is written as text, as
-  [`sbx config show`](config) writes it: a control character or a character that reorders a
-  line, in a mise tool's name or version, is written out as an escape (`\x1b`, `\u{202e}`, a line
-  break as `\x0a`).
+  [`sbx config show`](config) writes it: a control character, a character that reorders a
+  line or a line separator, in a mise tool's name or version, is written out as an escape (`\x1b`,
+  `\u{202e}`, `\u{2028}`, a line break as `\x0a`).
 
 Read-only (no sandbox, no nix, no network). `--json` emits the same model, with the bytes the
 files hold. A tree whose store roots cannot be read is not reported as one with none: `show`

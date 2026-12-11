@@ -62,8 +62,8 @@ The listing is abridged: each `…` stands for entries of the data base left out
 the tree for the current directory, `dead` means the project directory itself is
 gone (sweepable with [`sbx projects rm --dead`](projects)). The project path on a row is the
 one the tree's marker records, written as [`sbx config show`](config) writes a value: a control
-character or a character that reorders a line is written out as an escape, and `--json` keeps
-the path as it is. An `(absent)` on an
+character, a character that reorders a line or a line separator is written out as an escape, and
+`--json` keeps the path as it is. An `(absent)` on an
 entry simply means nothing has needed it yet. An `(unreadable)` one means sbx could not tell,
 because a directory above it refuses the lookup; the reason is printed on the next line, and
 the same line follows an entry that is present but could not be listed whole (a directory that

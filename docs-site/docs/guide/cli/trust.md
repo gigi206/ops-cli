@@ -53,7 +53,8 @@ line that added it.
 
 For the same reason, the review never lets a line act on your terminal. A control
 character (an escape sequence, a carriage return) is printed as an escape such as `\x1b`
-or `\x0d`, and so is a character that reorders the text around it, such as `\u{202e}`.
+or `\x0d`, and so is a character that reorders the text around it, such as `\u{202e}`,
+or a line separator, such as `\u{2028}`.
 You see that the character is there rather than what it would do to the lines you read.
 A tab is left as it is.
 
