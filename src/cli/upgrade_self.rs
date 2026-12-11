@@ -90,6 +90,15 @@ struct Upgrade<'a> {
 /// comes far inside it; a binary that does not answer leaves the command waiting on nothing.
 const VERSION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The line `sbx upgrade self` ends a replacement on, naming the binary it replaced. Written out:
+/// the binary is wherever its user installed it.
+fn replaced_line(target: &Path, from: &str, to: &str) -> String {
+    format!(
+        "sbx: replaced {}: {from} → {to}",
+        diag::visible_path(target)
+    )
+}
+
 /// `sbx upgrade self`: find the binary to replace, then fetch and install what its release serves.
 ///
 /// Under [`crate::sandbox::RollMode::DryRun`] it stops once it knows whether the release serves
@@ -152,7 +161,7 @@ pub(crate) fn upgrade_self_cmd(mode: crate::sandbox::RollMode) -> ExitCode {
             );
         }
         Ok(Outcome::Replaced { to }) => {
-            outln!("sbx: replaced {}: {from} → {to}", target.display());
+            outln!("{}", replaced_line(&target, &from, &to));
             match running_sessions_note(layout.data_dir()) {
                 Ok(Some(note)) => diag::note(&note),
                 Ok(None) => {}
@@ -823,6 +832,23 @@ mod tests {
             })
             .collect();
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// The line a replacement ends on names the binary it replaced, which is wherever its user
+    /// installed it, so a line break in that path is written out rather than starting a line that
+    /// reads as sbx's, and an escape sequence does not reach the terminal. Reached only past a
+    /// download, so the line is checked where it is made.
+    #[test]
+    fn the_binary_a_replacement_names_is_written_out() {
+        const FORGED: &str = "sbx: note: forged";
+        let target = PathBuf::from(format!("/opt/o\n{FORGED}\u{1b}[31m/sbx"));
+        assert_eq!(
+            replaced_line(&target, "sbx 1.0.0 (v1.0.0, a)", "sbx 1.1.0 (v1.1.0, b)"),
+            format!(
+                "sbx: replaced /opt/o\\x0a{FORGED}\\x1b[31m/sbx: sbx 1.0.0 (v1.0.0, a) → \
+                 sbx 1.1.0 (v1.1.0, b)"
+            )
+        );
     }
 
     #[test]
