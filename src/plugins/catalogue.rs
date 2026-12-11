@@ -1387,6 +1387,12 @@ mod tests {
             + &"a".repeat(64)
             + "\"\n";
         assert!(Catalogue::parse(bad_name.as_bytes()).is_err());
+        // a name every `sbx plugins` verb would read as an option
+        let dashed = bad_name.replace(".hidden", "-x");
+        match Catalogue::parse(dashed.as_bytes()) {
+            Err(why) => assert!(why.contains("must not start with `-`"), "{why}"),
+            Ok(_) => panic!("a catalogue entry named `-x` was accepted"),
+        }
         // a built-in scheme a plugin may never claim
         assert!(Catalogue::parse(one_entry("scheme", "env").as_bytes()).is_err());
     }

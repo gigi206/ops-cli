@@ -412,13 +412,13 @@ pub(crate) fn dir_name_of<'a>(dir: &'a Path, name: &'a str) -> &'a str {
 
 /// The token `sbx plugins rm` takes for the installed plugin at `dir`, or `None` when it takes
 /// none. The command names a plugin by its directory, and takes a name held to the install-name
-/// rules ([`validate_install_name`]) that does not open on a `-`, which it reads as an option. A
+/// rules ([`validate_install_name`]), which keep out a `-` at the start, read as an option. A
 /// tree placed by hand may be named otherwise, and a remedy naming the command for it would fail as
-/// well: such a tree is named by its path, written out, to remove by hand.
+/// well: such a tree is named by its path, written out, instead.
 pub(crate) fn removal_token(dir: &Path) -> Option<&str> {
     dir.file_name()
         .and_then(OsStr::to_str)
-        .filter(|name| validate_install_name(name).is_ok() && !name.starts_with('-'))
+        .filter(|name| validate_install_name(name).is_ok())
 }
 
 /// The way out of a collision with the installed plugin at `dir`, as the clause a refusal ends on:
@@ -2340,6 +2340,11 @@ pub(crate) fn remove(
 /// must not begin with a dot (which would collide with the `.plugin-*` staging namespace and hide
 /// it from listings), and is held to a conservative name charset. The leading-dot and charset rules
 /// together reject every traversal form (`.`, `..`, `a/b`).
+///
+/// Nor may it begin with `-`, the rule an app name keeps for the same reason
+/// ([`crate::config::is_valid_app_name`]): every `sbx plugins` verb reads such an argument as
+/// an option, so a plugin installed under it could never be named on the command line again, not
+/// even to remove it.
 pub(crate) fn validate_install_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("the plugin name is empty".to_string());
@@ -2347,6 +2352,13 @@ pub(crate) fn validate_install_name(name: &str) -> Result<(), String> {
     if name.starts_with('.') {
         return Err(format!(
             "plugin name `{}` must not start with a dot",
+            crate::diag::visible(name)
+        ));
+    }
+    if name.starts_with('-') {
+        return Err(format!(
+            "plugin name `{}` must not start with `-`, which every `sbx plugins` verb reads as an \
+             option",
             crate::diag::visible(name)
         ));
     }
@@ -5133,6 +5145,33 @@ mod tests {
         );
         let err = install(&layout, &source).unwrap_err();
         assert!(err.contains("must not start with a dot"), "{err}");
+    }
+
+    /// A name that opens on a `-` is no install name: every `sbx plugins` verb reads it as an
+    /// option, so a plugin installed under it could never be named again, not even to remove it.
+    /// A `-` anywhere else is a name like any other. The install is refused before anything is
+    /// placed, with the way to choose another name.
+    #[test]
+    fn an_install_name_that_opens_on_a_dash_is_refused() {
+        let why = validate_install_name("-x").unwrap_err();
+        assert!(why.contains("must not start with `-`"), "{why}");
+        assert_eq!(validate_install_name("x-"), Ok(()));
+        assert_eq!(validate_install_name("a-b"), Ok(()));
+        let data = crate::testutil::TmpDir::new();
+        let src_root = crate::testutil::TmpDir::new();
+        let layout = crate::store::Layout::under(data.path());
+        let source = source_plugin(
+            src_root.path(),
+            "dashed",
+            "name=\"-x\"\ntype=\"resolver\"\nscheme=\"dashx\"\nexec=\"resolve\"\n",
+            0o755,
+        );
+        let err = install(&layout, &source).unwrap_err();
+        assert!(
+            err.contains("must not start with `-`") && err.contains("set a `name"),
+            "{err}"
+        );
+        assert!(!layout.plugins_dir().join("-x").exists());
     }
 
     #[test]

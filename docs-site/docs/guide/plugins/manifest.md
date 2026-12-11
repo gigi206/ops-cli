@@ -36,7 +36,8 @@ brokers     = []                   # broker plugins whose fenced socket replaces
   `+`, `-` and `.`, starting with a lowercase letter.
 - `exec` is resolved against the plugin directory and must be traversal-free.
 - `name` defaults to the directory name. An install holds it to letters, digits,
-  `.`, `_` or `-`, never starting with a dot.
+  `.`, `_` or `-`, never starting with a dot, nor with a `-`, which every
+  `sbx plugins` verb would read as an option.
 - `name` and `version` are printed as written wherever the plugin is listed, so a
   control character or a character that reorders a line (a directional mark, an
   embedding, an override or an isolate) in either refuses the plugin with a

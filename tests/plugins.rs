@@ -1064,6 +1064,33 @@ fn plugins_rm_takes_several_names_and_one_failure_spares_the_rest() {
     );
 }
 
+/// A plugin is not installed under a name that opens on a `-`: every `sbx plugins` verb reads
+/// such a name as an option, so `sbx plugins rm` could never name it again. The install is refused
+/// before anything is placed, as a failure (exit 1), whether the name is the manifest's or, with
+/// none, the source directory's, and the refusal names the way to choose another.
+#[test]
+fn an_install_name_that_opens_on_a_dash_is_refused() {
+    let src = TmpDir::new("plugins");
+    let named = local_plugin(src.path(), "-x", "dashx");
+    let unnamed = local_plugin(src.path(), "-y", "dashy");
+    std::fs::write(
+        unnamed.join("plugin.toml"),
+        "type=\"resolver\"\nscheme=\"dashy\"\nexec=\"resolve\"\n",
+    )
+    .unwrap();
+    let mut wrong = Vec::new();
+    for (row, source, name) in [("manifest", &named, "-x"), ("directory", &unnamed, "-y")] {
+        let home = TmpDir::new("plugins");
+        let (code, out, err) = install_both(source, home.path());
+        let placed = home.path().join("sbx/plugins").join(name).exists();
+        let refused = format!("plugin name `{name}` must not start with `-`");
+        if code != 1 || placed || !err.contains(&refused) || !err.contains("set a `name") {
+            wrong.push(format!("{row}: exit {code}, placed {placed}:\n{out}{err}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn plugins_rm_rejects_an_unsafe_name_before_removing_anything() {
     let home = TmpDir::new("plugins");
@@ -1091,8 +1118,8 @@ fn plugins_rm_rejects_an_unsafe_name_before_removing_anything() {
 
 /// An install refused because a plugin placed by hand already holds the scheme or the name names a
 /// way out that works. `sbx plugins rm` takes the directory's name where the command accepts it,
-/// and the remedy names the command there; it accepts no name outside the install-name rules and
-/// none that opens on a `-`, and the remedy then names the directory, written out, to remove by
+/// and the remedy names the command there; it accepts no name outside the install-name rules, which
+/// keep out a `-` at the start, and the remedy then names the directory, written out, to remove by
 /// hand. Every remedy that names the command is run. One row per directory name, each placed as the
 /// holder of the scheme and as the holder of the name.
 #[test]
@@ -1158,10 +1185,10 @@ fn a_collision_with_a_plugin_placed_by_hand_names_a_way_out_that_works() {
 /// A program `[plugin.<name>] programs` configures after the install is built by taking the
 /// plugin out of the plugins directory and installing it again, and the way to build it names a way
 /// out that works. `sbx plugins info` names `sbx plugins rm` with the directory's name where the
-/// command takes it, and the directory, written out, to move out by hand where it does not: outside
-/// the install-name rules, or opening on a `-`. Every remedy it names is carried out: the command
-/// run, or the tree moved and the moved copy installed. An install that cannot read its
-/// configuration names the same way out, for a plugin installed under a name that opens on a `-`.
+/// command takes it, and the directory, written out, to move out by hand where it does not, outside
+/// the install-name rules. Every remedy it names is carried out: the command run, or the tree moved
+/// and the moved copy installed. An install that cannot read its configuration names the command,
+/// which takes every name an install places.
 #[test]
 fn the_way_to_build_a_configured_program_names_a_way_out_that_works() {
     let src = TmpDir::new("plugins");
@@ -1248,11 +1275,11 @@ fn the_way_to_build_a_configured_program_names_a_way_out_that_works() {
     }
 
     // The install's own remedy, reached when the current directory is gone and so no configuration
-    // is read, for a plugin installed under a name the command reads as an option.
+    // is read.
     let home = TmpDir::new("plugins");
     let gone = home.path().join("gone");
     std::fs::create_dir(&gone).unwrap();
-    let dashed = with_program("-dash", "dash");
+    let dashed = with_program("dash", "dash");
     let cmd = sbx(&[], home.path());
     let out = Command::new("sh")
         .args([
@@ -1267,14 +1294,14 @@ fn the_way_to_build_a_configured_program_names_a_way_out_that_works() {
         .output()
         .expect("spawn sh");
     let said = String::from_utf8_lossy(&out.stderr).to_string();
-    let dir = home.path().join("sbx/plugins/-dash");
+    let dir = home.path().join("sbx/plugins/dash");
     if !dir.is_dir() || !said.contains("is not read") {
         wrong.push(format!(
             "install from a directory that is gone: not reached ({}):\n{said}",
             out.status
         ));
     } else {
-        judge("install, \"-dash\"", &said, home.path(), &dir, false);
+        judge("install", &said, home.path(), &dir, true);
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
