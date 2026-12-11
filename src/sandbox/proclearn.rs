@@ -22,6 +22,7 @@ use std::collections::BTreeSet;
 use crate::proc_policy::{self, ProcMode, ProcPolicy, Verdict};
 
 use super::learn::Synthesis;
+use super::locks::locked;
 
 /// How wide a rule `--proc-learn` synthesizes for each observed target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -230,9 +231,7 @@ impl Learned {
         };
         // A poisoned lock still holds a consistent set: nothing panics between the check and the
         // insert below, so the learning a run has done is kept rather than dropped.
-        let mut set = into
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut set = locked(into);
         if set.contains(target.as_ref()) {
             return; // the hot path: the same program run again allocates nothing
         }
@@ -247,11 +246,7 @@ impl Learned {
     /// The targets recorded so far. Read once the workload has exited: nothing execs after that, so
     /// the set is the run's.
     pub(crate) fn snapshot(&self) -> Record {
-        let read = |set: &std::sync::Mutex<BTreeSet<String>>| {
-            set.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-        };
+        let read = |set: &std::sync::Mutex<BTreeSet<String>>| locked(set).clone();
         Record {
             targets: read(&self.targets),
             session_denied: read(&self.session_denied),

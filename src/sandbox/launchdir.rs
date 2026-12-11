@@ -14,8 +14,15 @@ use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
+use super::locks::locked;
+
 /// The launch directories a launch of this process holds, so a second launch running at the same
 /// time is refused its directory rather than emptying it under the first.
+///
+/// Taken through [`locked`], which recovers from a panic that poisoned it, though what it guards
+/// decides a refusal rather than being kept for a reader: each mutation is one call, an insert or
+/// a remove, so a panic leaves the set valid, and a set that refused itself afterwards would panic
+/// every later launch of this process.
 static LIVE_DIRS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
@@ -30,9 +37,7 @@ impl LiveDir {
     /// process — `sbx upgrade` drops each launch's guard before the next — so this is the shape a
     /// future caller could reach rather than one that runs today.
     pub(crate) fn take(dir: &Path) -> io::Result<Self> {
-        let mut live = LIVE_DIRS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut live = locked(&LIVE_DIRS);
         if !live.insert(dir.to_path_buf()) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -50,10 +55,7 @@ impl LiveDir {
 
 impl Drop for LiveDir {
     fn drop(&mut self) {
-        LIVE_DIRS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.0);
+        locked(&LIVE_DIRS).remove(&self.0);
     }
 }
 

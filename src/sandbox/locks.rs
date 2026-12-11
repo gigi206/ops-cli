@@ -23,7 +23,7 @@
 //! rather than these helpers, and keep it: `proxy/pool.rs` and the resolution cache in `proxy/dns.rs`. Named rather than
 //! linked because both are private to the proxy, so a doc link from here would resolve to nothing.
 //!
-//! Six sites recover on neither argument, and each says so where it lives, because a lock that
+//! Seven sites recover on neither argument, and each says so where it lives, because a lock that
 //! guards a decision rather than data owes that argument in full at its own definition and does not
 //! inherit one from here. `ProcOverlay` in `sandbox/proc_enforce/overlay.rs` and `ManualRules` in
 //! `sandbox/control` are the live `--session` exec and egress rule overlays: **live policy**, which
@@ -43,7 +43,9 @@
 //! `proxy/events.rs` (`Progress` and `Sent`): it numbers the decisions and barriers queued and
 //! counts the room left, each mutation a single call, and a queue that refused itself after a
 //! panic would stop every later report and flush, panicking each connection thread that reports a
-//! request.
+//! request. The seventh is the set of launch directories in `launchdir.rs` (`LIVE_DIRS`): it
+//! decides whether a launch may take its directory, each mutation an insert or a remove, and a set
+//! that refused itself after a panic would panic every later launch of the process.
 //!
 //! The line between the two cases above is what the data is *for*, not what type it has. A record whose reader
 //! would act on it as if nothing had happened is the case to look at twice: recovery must not turn
@@ -100,6 +102,58 @@ mod tests {
             *locked(&m),
             vec![1, 2],
             "including what the holder had already written"
+        );
+    }
+
+    /// A poisoned lock is recovered here or nowhere. Outside this module, the only production code
+    /// that takes the data back from a `PoisonError` is a `Condvar` wait, which hands back the
+    /// guard it was given and which [`locked`] cannot stand in for. A lock recovered by hand
+    /// anywhere else is one the header never classified, so whether it should recover was decided
+    /// nowhere.
+    ///
+    /// Read from the sources: every `unwrap_or_else(` whose argument names `into_inner`, in the
+    /// production half of a shipped source other than this one, belongs to a statement that waits.
+    /// The population of waits is checked too.
+    #[test]
+    fn a_lock_is_recovered_by_hand_only_at_a_condvar_wait() {
+        let here = std::path::Path::new(file!());
+        let test_only = crate::testutil::test_only_sources();
+        let mut waits = 0;
+        let mut by_hand = Vec::new();
+        for path in crate::testutil::crate_sources() {
+            if path.ends_with(here) || test_only.contains(&path) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("read a source");
+            let production = crate::testutil::production_half(&text);
+            for (at, _) in production.match_indices("unwrap_or_else(") {
+                let rest = &production[at..];
+                let argument = &rest[..rest.find(')').map_or(rest.len(), |end| end + 1)];
+                if !argument.contains("into_inner") {
+                    continue;
+                }
+                let start = production[..at].rfind([';', '{', '}']).map_or(0, |i| i + 1);
+                let statement = &production[start..at];
+                let waits_here = [
+                    ".wait(",
+                    ".wait_timeout(",
+                    ".wait_while(",
+                    ".wait_timeout_while(",
+                ]
+                .iter()
+                .any(|wait| statement.contains(wait));
+                if waits_here {
+                    waits += 1;
+                } else {
+                    let line = production[..at].lines().count();
+                    by_hand.push(format!("{}:{line}", path.display()));
+                }
+            }
+        }
+        assert!(waits >= 5, "the guard found only {waits} `Condvar` waits");
+        assert!(
+            by_hand.is_empty(),
+            "these recover a poisoned lock by hand rather than through `locked`: {by_hand:?}"
         );
     }
 

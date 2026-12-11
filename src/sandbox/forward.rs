@@ -43,6 +43,7 @@
 
 use super::binds::ExtraBind;
 use super::launchdir::{LiveDir, fresh_dir};
+use super::locks::locked;
 use crate::config::ForwardPort;
 use crate::store::Layout;
 use std::ffi::OsString;
@@ -452,9 +453,7 @@ fn bridge_failure(
     bridged: io::Result<()>,
     now: std::time::Instant,
 ) -> Option<String> {
-    let mut count = failures
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut count = locked(failures);
     let (n, why) = match bridged {
         Ok(()) => (count.served()?, String::new()),
         Err(e) if goes_unsaid(&e) => return None,
