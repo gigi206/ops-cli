@@ -398,9 +398,10 @@ session started meanwhile. A first launch of the app in a project where it has n
 not covered: what it is creating can be removed under it, and it fails or runs on a removed
 home. Launching again recreates it; what is lost is the state the purge was asked to remove.
 
-The global home is under the data directory's `apps/`, the per-project ones under its
-`projects/`. When one of those places cannot be read, the purge still removes what it found
-elsewhere, names the place and fails: any home there, and the login state in it, is left.
+The global home is under the data directory's `apps/`, the per-project ones in each project's
+tree under its `projects/`. When one of those places, or a project's tree, cannot be read, the
+purge still removes what it found elsewhere, names the place and fails: any home there, and the
+login state in it, is left.
 `sbx app list`, with or without `--shared`, `sbx app prune` and `sbx app show` fail the same
 way, by name as with `--all`, since the installed homes they read include those.
 
