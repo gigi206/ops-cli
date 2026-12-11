@@ -7559,6 +7559,11 @@ fn the_mise_engine_source_accepts_three_spellings_and_refuses_a_movable_name() {
         &format!("gitlab:jdx/mise/{REV}"),
         &format!("github:jdx/{REV}"),
         &format!("github:jdx/mise/{REV}/extra"),
+        // An owner or a repository that is a dot segment, which names no GitHub repository.
+        &format!("github:../mise/{REV}"),
+        &format!("github:jdx/../{REV}"),
+        &format!("github:./mise/{REV}"),
+        &format!("github:jdx/./{REV}"),
         // An attribute that is not a plain identifier, or is empty.
         &format!("github:jdx/mise/{REV}#"),
         &format!("github:jdx/mise/{REV}#legacyPackages.x86_64-linux.mise"),

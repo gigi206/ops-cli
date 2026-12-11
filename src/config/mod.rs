@@ -4866,8 +4866,12 @@ fn is_valid_mise_engine(s: &str) -> bool {
     let [owner, repo, rev] = parts[..] else {
         return false;
     };
+    // `.` and `..` are no owner and no repository: nix takes them as such and asks GitHub for
+    // `https://github.com/../<repo>/archive/<rev>.tar.gz`, a URL no repository can answer.
     let ident = |p: &str| {
         !p.is_empty()
+            && p != "."
+            && p != ".."
             && p.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
     };
