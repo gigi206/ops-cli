@@ -111,9 +111,9 @@ mod tests {
     /// anywhere else is one the header never classified, so whether it should recover was decided
     /// nowhere.
     ///
-    /// Read from the sources: every `unwrap_or_else(` whose argument names `into_inner`, in the
-    /// production half of a shipped source other than this one, belongs to a statement that waits.
-    /// The population of waits is checked too.
+    /// Read from the sources: every recovery [`poison_recoveries`] finds, in the production half of
+    /// a shipped source other than this one, belongs to a statement that waits. The population of
+    /// waits is checked too.
     #[test]
     fn a_lock_is_recovered_by_hand_only_at_a_condvar_wait() {
         let here = std::path::Path::new(file!());
@@ -126,12 +126,7 @@ mod tests {
             }
             let text = std::fs::read_to_string(&path).expect("read a source");
             let production = crate::testutil::production_half(&text);
-            for (at, _) in production.match_indices("unwrap_or_else(") {
-                let rest = &production[at..];
-                let argument = &rest[..rest.find(')').map_or(rest.len(), |end| end + 1)];
-                if !argument.contains("into_inner") {
-                    continue;
-                }
+            for at in poison_recoveries(&production) {
                 let start = production[..at].rfind([';', '{', '}']).map_or(0, |i| i + 1);
                 let statement = &production[start..at];
                 let waits_here = [
@@ -155,6 +150,51 @@ mod tests {
             by_hand.is_empty(),
             "these recover a poisoned lock by hand rather than through `locked`: {by_hand:?}"
         );
+    }
+
+    /// Where `text` takes the data back from a `PoisonError`, by byte offset, in each form that
+    /// does it: the path `PoisonError::into_inner`, whatever combinator carries it, a closure that
+    /// calls `into_inner` on its own argument, and a match arm that calls it on the error it binds.
+    fn poison_recoveries(text: &str) -> Vec<usize> {
+        let mut found: Vec<usize> = text
+            .match_indices("PoisonError::into_inner")
+            .map(|(at, _)| at)
+            .collect();
+        for (at, _) in text.match_indices(".into_inner()") {
+            let named = text[..at]
+                .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .map_or(0, |end| end + 1);
+            let name = &text[named..at];
+            let lead = text[..named].trim_end();
+            let closure = lead
+                .strip_suffix('|')
+                .is_some_and(|l| l.ends_with(&format!("|{name}")));
+            let arm = lead
+                .strip_suffix("=>")
+                .is_some_and(|l| l.trim_end().ends_with(&format!("Err({name})")));
+            if !name.is_empty() && (closure || arm) {
+                found.push(at);
+            }
+        }
+        found.sort_unstable();
+        found
+    }
+
+    /// Each form [`poison_recoveries`] names is found, and an `into_inner` that recovers nothing,
+    /// a buffered reader's, is not.
+    #[test]
+    fn every_form_of_recovery_is_found() {
+        for form in [
+            "m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)",
+            "m.lock().map_err(PoisonError::into_inner)",
+            "m.lock().unwrap_or_else(|e| e.into_inner())",
+            "match m.lock() { Ok(g) => g, Err(p) => p.into_inner() }",
+        ] {
+            assert_eq!(poison_recoveries(form).len(), 1, "not found: {form}");
+        }
+        for other in ["reader.into_inner()", ".map(|r| other.into_inner())"] {
+            assert!(poison_recoveries(other).is_empty(), "found: {other}");
+        }
     }
 
     #[test]

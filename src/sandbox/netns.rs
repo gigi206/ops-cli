@@ -1298,10 +1298,7 @@ fn tap_said(child: &mut std::process::Child) -> String {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 };
-                let mut heard = match heard.lock() {
-                    Ok(heard) => heard,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
+                let mut heard = super::locks::locked(&heard);
                 let room = TAP_SAID_MAX.saturating_sub(heard.len());
                 heard.extend_from_slice(&chunk[..n.min(room)]);
                 if n >= room {
@@ -1312,10 +1309,7 @@ fn tap_said(child: &mut std::process::Child) -> String {
         });
     }
     let _ = finished.recv_timeout(TAP_SAID_WAIT);
-    let heard = match heard.lock() {
-        Ok(heard) => heard.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
-    };
+    let heard = super::locks::locked(&heard).clone();
     String::from_utf8_lossy(&heard)
         .lines()
         .map(super::observe_feed::sanitize)

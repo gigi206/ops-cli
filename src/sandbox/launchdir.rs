@@ -21,8 +21,9 @@ use super::locks::locked;
 ///
 /// Taken through [`locked`], which recovers from a panic that poisoned it, though what it guards
 /// decides a refusal rather than being kept for a reader: each mutation is one call, an insert or
-/// a remove, so a panic leaves the set valid, and a set that refused itself afterwards would panic
-/// every later launch of this process.
+/// a remove, so a panic leaves the set valid. At worst an entry outlives its launch, and that
+/// directory is refused, the safe side; a set that refused itself would panic every later launch
+/// of this process.
 static LIVE_DIRS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
