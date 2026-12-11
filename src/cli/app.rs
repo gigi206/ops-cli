@@ -421,7 +421,9 @@ fn parse_app_launch(args: &[OsString]) -> Result<AppLaunch, ExitCode> {
                     }
                     if name.is_some() {
                         diag::error(&format!(
-                            "sbx: app takes a single name — usage: {}",
+                            "sbx: app run takes a single name, and {:?} is a second one — \
+                             usage: {}",
+                            head[0],
                             help::synopsis_of(&["app", "run"])
                         ));
                         return Err(ExitCode::from(2));

@@ -645,6 +645,22 @@ fn a_learning_run_refused_before_its_app_ran_keeps_the_refusals_code() {
     }
 }
 
+/// A second name is refused by name, under the verb's own name: `app run` takes one, and a refusal
+/// that only said so would leave the user to find which token it read as the second. The refusal
+/// comes from the parser, before any app is looked up or launched.
+#[test]
+fn app_run_names_the_second_name_it_refuses() {
+    let fx = Project::new("app");
+    let out = fx.run(&["app", "run", "nope", "zzz"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.code() == Some(2)
+            && stderr.contains("sbx: app run takes a single name, and \"zzz\" is a second one"),
+        "`sbx app run nope zzz` must name the second name it refuses:\n{}",
+        text(&out)
+    );
+}
+
 /// A demo-app fixture with one declared mise tool installed and one undeclared leftover, plus a home
 /// mise config listing both — the shape `sbx app prune` acts on.
 fn fixture_with_a_leftover() -> Project {
