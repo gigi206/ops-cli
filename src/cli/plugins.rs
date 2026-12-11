@@ -2972,7 +2972,8 @@ fn info_broker(
         None => outln!("  bound by the global config: cannot be told (the config is not read)"),
         Some(Some((socket, allow))) => {
             outln!("  bound by the global config:");
-            outln!("    socket:      {n}{socket}{r}");
+            // Written out: a Unix socket is any absolute path the global config names.
+            outln!("    socket:      {n}{}{r}", diag::visible(&socket));
             outln!(
                 "    allow:       {}",
                 match allow.is_empty() {

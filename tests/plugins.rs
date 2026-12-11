@@ -1525,6 +1525,30 @@ fn what_plugins_info_names_a_program_or_its_state_by_is_written_out() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// The socket `plugins info` names for a broker is written out: `[broker.<name>] socket` is any
+/// absolute path once expanded, so a line break in it would start a line that reads as sbx's own
+/// and an escape sequence would reach the terminal.
+#[test]
+fn the_socket_plugins_info_names_for_a_broker_is_written_out() {
+    let forged = "sbx: note: forged";
+    let home = TmpDir::new("pl");
+    let src = TmpDir::new("pb");
+    install(&local_broker(src.path(), "kb", ""), home.path());
+    std::fs::write(
+        home.path().join("sbx/sbx.toml"),
+        "[broker.kb]\nsocket = \"/o\\nsbx: note: forged\\u001b[31m\"\n",
+    )
+    .unwrap();
+    let (code, out, err) = run_both(&["plugins", "info", "kb"], home.path());
+    let line = out.lines().find(|l| l.trim_start().starts_with("socket:"));
+    assert!(
+        line.is_some_and(|l| l.contains("/o\\x0asbx: note: forged\\x1b[31m"))
+            && !out.lines().any(|l| l.starts_with(forged))
+            && !out.contains('\x1b'),
+        "exit {code}\n{out}\n{err}"
+    );
+}
+
 /// A configured store whose configuration cannot be read is said by the JSON listing as by the
 /// human one, rather than left out of the document without a word.
 #[test]
