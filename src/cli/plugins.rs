@@ -806,6 +806,24 @@ fn config_here(consequence: &str) -> Option<crate::config::Resolved> {
     }
 }
 
+/// What `sbx plugins install` says about one program it was configured to provision: found on
+/// `PATH`, or built into sbx's store. Both paths are written out: one is where the program found
+/// on `PATH` really lives, any directory on the machine, and the other the store path a build
+/// produced. The plugin's name passed the install name rule and the program's the program name
+/// rule.
+fn provisioned_line(plugin_name: &str, one: &plugins::programs::Provisioned) -> String {
+    match one {
+        plugins::programs::Provisioned::OnPath { path } => format!(
+            "  {plugin_name}: already on PATH at {} (the configured package is unused)",
+            diag::visible_path(path)
+        ),
+        plugins::programs::Provisioned::Built { program, path } => format!(
+            "  {plugin_name}: provisioned `{program}` at {}",
+            diag::visible_path(path)
+        ),
+    }
+}
+
 /// Build whatever `[plugin.<name>] programs` names for the plugin just placed, and report it.
 ///
 /// Runs here rather than at launch because a plugin's program is **project-independent**: it is
@@ -891,18 +909,7 @@ fn provision_configured_programs(layout: &store::Layout, plugin_name: &str) -> E
     match plugins::programs::provision(layout, &nix, &nixpkgs, dir_name, &wanted) {
         Ok(done) => {
             for one in &done {
-                match one {
-                    plugins::programs::Provisioned::OnPath { path } => outln!(
-                        "  {}: already on PATH at {} (the configured package is unused)",
-                        plugin_name,
-                        path.display()
-                    ),
-                    plugins::programs::Provisioned::Built { program, path } => outln!(
-                        "  {}: provisioned `{program}` at {}",
-                        plugin_name,
-                        path.display()
-                    ),
-                }
+                outln!("{}", provisioned_line(plugin_name, one));
             }
             ExitCode::SUCCESS
         }
@@ -3793,6 +3800,37 @@ mod tests {
             line.contains("nix:keepassxc"),
             "the attribute that would be built is still named: {line}"
         );
+    }
+
+    /// What an install says it provisioned is written out: a program found on `PATH` is named by
+    /// where it really lives, which any directory on the machine can be, so a line break in it
+    /// would start a line that reads as sbx's own and an escape sequence would reach the terminal.
+    /// Both arms, since a built program's path is written by the same line.
+    #[test]
+    fn what_an_install_says_it_provisioned_is_written_out() {
+        use plugins::programs::Provisioned;
+        let path = PathBuf::from("/o\nsbx: note: forged\u{1b}[31m/kprog");
+        for (phrase, one) in [
+            (
+                "  kp: already on PATH at ",
+                Provisioned::OnPath { path: path.clone() },
+            ),
+            (
+                "  kp: provisioned `kprog` at ",
+                Provisioned::Built {
+                    program: "kprog".to_string(),
+                    path: path.clone(),
+                },
+            ),
+        ] {
+            let line = provisioned_line("kp", &one);
+            assert!(
+                line.starts_with(&format!("{phrase}/o\\x0asbx: note: forged\\x1b[31m/kprog"))
+                    && !line.contains('\n')
+                    && !line.contains('\x1b'),
+                "{phrase}: {line:?}"
+            );
+        }
     }
 
     /// `plugins info` answers three namespaces, so a miss names three — a mistyped broker or
