@@ -829,14 +829,15 @@ pub(crate) fn production_half(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Where the delimiter that `text[open]` opens is closed — a parenthesis when it is `(`, a brace
-/// otherwise — counting only the delimiters that are code: one inside a string, a raw string, a
-/// character literal or a comment — a fixture's JSON, a shell function a test runs, the `{}` of a
-/// format string — opens nothing.
+/// Where the delimiter that `text[open]` opens is closed — a parenthesis when it is `(`, a bracket
+/// when it is `[`, a brace otherwise — counting only the delimiters that are code: one inside a
+/// string, a raw string, a character literal or a comment — a fixture's JSON, a shell function a
+/// test runs, the `{}` of a format string — opens nothing.
 pub(crate) fn closing_delimiter(text: &[u8], open: usize) -> Option<usize> {
     let ident = |b: u8| b == b'_' || b.is_ascii_alphanumeric();
     let (opens, closes) = match text.get(open) {
         Some(b'(') => (b'(', b')'),
+        Some(b'[') => (b'[', b']'),
         _ => (b'{', b'}'),
     };
     let mut depth = 0usize;
@@ -2173,6 +2174,15 @@ mod helper_tests {
         let text = "call(\"a ) b\", g(1), ')') tail";
         let close = closing_delimiter(text.as_bytes(), text.find('(').unwrap());
         assert_eq!(close.map(|at| &text[at..]), Some(") tail"));
+    }
+
+    /// A bracket is closed by the one that matches it: a `]` inside a string closes nothing, and a
+    /// nested slice is passed over whole.
+    #[test]
+    fn a_bracket_is_closed_by_the_one_that_matches_it() {
+        let text = "&[&[\"a ] b\"], &[\"c\"]] tail";
+        let close = closing_delimiter(text.as_bytes(), text.find('[').unwrap());
+        assert_eq!(close.map(|at| &text[at..]), Some("] tail"));
     }
 
     /// A function's body runs to the brace that closes its own. A line holding a lone `}` inside a

@@ -63,6 +63,7 @@ const REFUSALS: &[&str] = &[
     "at most one",
     "unknown argument",
     "unexpected argument",
+    "unexpected extra argument",
     "unknown flag",
     "unknown option",
     "is an option",
@@ -94,9 +95,10 @@ fn names_on_its_refusal(out: &str, token: &str) -> bool {
 }
 
 /// Every read-only verb, with the arguments it legitimately takes (so the probe appends a token
-/// that can only be surplus). Kept explicit rather than derived from the help pages, so a verb is
-/// swept only once it is listed here: one added later is not swept until someone lists it with the
-/// arguments it takes. `search` is left out, since it asks a package index over the network.
+/// that can only be surplus). Kept explicit, since only a person knows which arguments a verb
+/// takes. A page no sweep here lists is named, with the reason, in the `NOT_SWEPT` table of
+/// `src/help/tests.rs`, whose guard fails on a page that is in neither: `search` is left out
+/// there, since it asks a package index over the network.
 const READ_ONLY_VERBS: &[&[&str]] = &[
     &["doctor"],
     &["version"],
@@ -108,14 +110,32 @@ const READ_ONLY_VERBS: &[&[&str]] = &[
     &["config", "path"],
     // The key is the one positional, and a required one.
     &["config", "get", "env.X"],
+    // The shell is the one positional of `completion`, and a required one.
+    &["completion", "bash"],
+    &["store"],
+    // A tree's id and an app's name are the one positional of `projects show` and `app show`, and
+    // the path and the program under test that of `test fs` and `test proc`.
+    &["projects", "show", "nope"],
+    &["app", "show", "nope"],
+    &["test", "fs", "src"],
+    &["test", "proc", "/bin/true"],
+    // The target is the one positional of `test net`, and a plugin's name that of `plugins info`
+    // and a store's that of `plugins store info`.
+    &["test", "net", "https://example.invalid/"],
+    &["plugins", "info", "vault"],
+    &["plugins", "store", "info", "nope"],
     &["net", "rules"],
     &["net", "pending"],
     &["net", "stats"],
-    // A session id is the one positional of `proc ls`, `proc live`, `proc logs`, `logs`, `fs logs`
-    // and `ssh-agent logs`, and a store's name that of `plugins store list`: each is probed after
-    // one, since a bare token after the verb names a session or a store, and one that names nothing
-    // is a failure of its own. `proc live` without a terminal refuses to start, and a probe that
-    // did not end would be named by `PROBE_LIMIT` rather than hold the suite.
+    // The live views refuse a token before they look for a session, so none needs one running.
+    &["net", "pending", "watch"],
+    &["net", "logs"],
+    &["net", "live"],
+    // A session id is the one positional of `proc ls`, `proc live`, `proc logs`, `logs`, `fs logs`,
+    // `ssh-agent logs` and `session logs`, and a store's name that of `plugins store list`: each is
+    // probed after one, since a bare token after the verb names a session or a store, and one that
+    // names nothing is a failure of its own. `proc live` without a terminal refuses to start, and a
+    // probe that did not end would be named by `PROBE_LIMIT` rather than hold the suite.
     &["proc", "ls", "999999"],
     &["proc", "live", "999999"],
     &["proc", "logs", "999999"],
@@ -124,6 +144,7 @@ const READ_ONLY_VERBS: &[&[&str]] = &[
     &["logs", "999999"],
     &["fs", "logs", "999999"],
     &["ssh-agent", "logs", "999999"],
+    &["session", "logs", "999999"],
     &["secret", "list"],
     // The operation is their one positional (an invocation too, for `show` and `logs`), so the
     // probe follows one: a bare token after the verb names what to narrow to, which no session
@@ -132,14 +153,25 @@ const READ_ONLY_VERBS: &[&[&str]] = &[
     &["task", "status", "build"],
     &["task", "show", "build"],
     &["task", "logs", "build"],
+    &["task", "secrets", "build"],
+    // The invocation is the one positional of `task result`, and a required one.
+    &["task", "result", "999999"],
     &["storage", "status"],
     &["plugins", "list"],
+    // An installed plugin's name is the one positional of `plugins verify`.
+    &["plugins", "verify", "nope"],
     &["plugins", "store", "list", "nope"],
 ];
 
 /// Read-only verbs whose positionals are names, any number of them. No bare token can be surplus
 /// there, so they are swept for a flag alone.
-const READ_ONLY_VERBS_TAKING_ANY_NUMBER_OF_NAMES: &[&[&str]] = &[&["bundle"], &["net", "groups"]];
+const READ_ONLY_VERBS_TAKING_ANY_NUMBER_OF_NAMES: &[&[&str]] = &[
+    &["bundle"],
+    &["net", "groups"],
+    // Without `--out`, an export prints what it writes.
+    &["bundle", "export"],
+    &["net", "groups", "export"],
+];
 
 #[test]
 fn no_read_only_verb_accepts_a_surplus_flag() {
@@ -272,20 +304,18 @@ fn no_read_only_verb_accepts_a_surplus_argument() {
     );
 }
 
+/// Verbs that take one positional, each given it and then a second token: the first is a
+/// legitimate argument, so only the second can be surplus.
+const SECOND_POSITIONALS: &[&[&str]] = &[
+    &["untrust", ".sbx.toml", "zzz-surplus"],
+    &["trust", ".sbx.toml", "zzz-surplus"],
+];
+
 #[test]
 fn a_verb_that_takes_a_positional_still_refuses_a_second_one() {
     let home = TmpDir::new("argv");
-    // The first token is a legitimate argument, so only the second can be surplus.
-    let cases: &[&[&str]] = &[
-        &["untrust", ".sbx.toml", "zzz-surplus"],
-        &["trust", ".sbx.toml", "zzz-surplus"],
-        &["path", "zzz-one", "zzz-two"],
-        &["plugins", "info", "vault", "zzz-surplus"],
-        &["plugins", "store", "info", "nope", "zzz-surplus"],
-        &["test", "net", "https://example.invalid/", "zzz-surplus"],
-    ];
     std::fs::write(home.path().join(".sbx.toml"), "env = { A = \"1\" }\n").unwrap();
-    for args in cases {
+    for args in SECOND_POSITIONALS {
         let (code, out) = run(args, home.path());
         assert!(
             refused(code, &out),

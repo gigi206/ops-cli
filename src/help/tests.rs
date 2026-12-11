@@ -924,3 +924,171 @@ fn no_page_offers_a_run_of_flags_one_of_which_it_does_not_take() {
         wrong.join("\n  ")
     );
 }
+
+/// The sweeps of `tests/argv.rs` that run a verb with a token it cannot mean, each a const of rows:
+/// a verb's words, then the arguments it legitimately takes.
+const ARGV_SWEEPS: &[&str] = &[
+    "READ_ONLY_VERBS",
+    "READ_ONLY_VERBS_TAKING_ANY_NUMBER_OF_NAMES",
+    "VERBS_TAKING_AN_OPTIONAL_PATH",
+    "SECOND_POSITIONALS",
+];
+
+const WRITES: &str = "writes or removes a file";
+const LAUNCHES: &str = "launches a cage, or runs a command in one";
+const NETWORK: &str = "asks the network";
+const ANSWERS: &str = "acts on a running session: answers a parked request, or stops what runs";
+const GROUP: &str = "dispatches to its subcommand pages";
+
+/// The pages the sweeps of `tests/argv.rs` leave out, each with the reason. A sweep runs its verb
+/// with a token it cannot mean and counts on the verb refusing it, so a verb that writes, launches
+/// or fetches is left out: one that took the token would act on it. A read-only verb whose refusal
+/// fails a sweep is not left out here; the refusal is the defect.
+const NOT_SWEPT: &[(&str, &str)] = &[
+    ("app", GROUP),
+    ("app export", WRITES),
+    ("app import", WRITES),
+    ("app prune", WRITES),
+    ("app rm", WRITES),
+    ("app run", LAUNCHES),
+    ("app upgrade", NETWORK),
+    ("bundle import", WRITES),
+    ("bundle rm", WRITES),
+    ("config", GROUP),
+    ("config add", WRITES),
+    ("config edit", WRITES),
+    ("config rm", WRITES),
+    ("config set", WRITES),
+    ("config unset", WRITES),
+    ("fs", GROUP),
+    ("fs deny", WRITES),
+    ("fs readonly", WRITES),
+    ("fs undeny", WRITES),
+    ("fs unreadonly", WRITES),
+    ("gc", WRITES),
+    ("mise", LAUNCHES),
+    ("net", GROUP),
+    ("net allow", WRITES),
+    ("net deny", WRITES),
+    ("net groups import", WRITES),
+    ("net mute", WRITES),
+    ("net pending allow", ANSWERS),
+    ("net pending deny", ANSWERS),
+    ("net unallow", WRITES),
+    ("net undeny", WRITES),
+    ("net unmute", WRITES),
+    ("plugins", GROUP),
+    ("plugins install", WRITES),
+    ("plugins rm", WRITES),
+    ("plugins store", GROUP),
+    ("plugins store add", NETWORK),
+    ("plugins store install", WRITES),
+    ("plugins store publish", WRITES),
+    ("plugins store rekey", WRITES),
+    ("plugins store rm", WRITES),
+    ("plugins store update", NETWORK),
+    ("plugins store verify", WRITES),
+    ("plugins upgrade", NETWORK),
+    ("proc", GROUP),
+    ("proc allow", WRITES),
+    ("proc deny", WRITES),
+    ("proc unallow", WRITES),
+    ("proc undeny", WRITES),
+    ("run", LAUNCHES),
+    ("search", NETWORK),
+    ("secret", GROUP),
+    ("session", GROUP),
+    ("session attach", LAUNCHES),
+    ("session stop", ANSWERS),
+    ("ssh-agent", GROUP),
+    ("task", GROUP),
+    ("task run", LAUNCHES),
+    ("task stop", ANSWERS),
+    ("test", GROUP),
+    ("upgrade", NETWORK),
+];
+
+/// The rows of the `&[&[&str]]` const `name` that `source` declares, each as its words. A row's
+/// literals hold no quote, so a word is the text between two of them. A line that is a comment is
+/// dropped first, since a comment may quote a word of its own.
+fn argv_rows(source: &str, name: &str) -> Vec<Vec<String>> {
+    let at = source
+        .find(&format!("const {name}: "))
+        .unwrap_or_else(|| panic!("tests/argv.rs declares no `{name}`"));
+    let open = at
+        + source[at..]
+            .find("= &[")
+            .unwrap_or_else(|| panic!("`{name}` is not a slice"))
+        + "= &".len();
+    let close = crate::testutil::closing_delimiter(source.as_bytes(), open)
+        .unwrap_or_else(|| panic!("`{name}` never closes"));
+    let code: Vec<&str> = source[open + 1..close]
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect();
+    code.join("\n")
+        .split("&[")
+        .skip(1)
+        .map(|row| {
+            let row = &row[..row.find(']').unwrap_or(row.len())];
+            row.split('"')
+                .skip(1)
+                .step_by(2)
+                .map(str::to_string)
+                .collect()
+        })
+        .collect()
+}
+
+/// Every page is either swept by `tests/argv.rs` or named in [`NOT_SWEPT`] with the reason.
+///
+/// The sweeps are lists written by hand, since only a person knows which arguments a verb takes,
+/// so a verb added to the table is swept by none of them until someone lists it, and the suite's
+/// promise that no verb accepts an argument it does not use holds only for the verbs it names. A
+/// row probes the longest page its leading words name, the words after it being the arguments the
+/// verb takes, and a row that probes no page, or a page both swept and left out, is named too.
+#[test]
+fn every_page_is_swept_by_the_argv_suite_or_left_out_by_name() {
+    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/argv.rs"))
+        .expect("read tests/argv.rs");
+    let pages: Vec<String> = all_paths().iter().map(|path| path.join(" ")).collect();
+    let mut swept = std::collections::BTreeSet::new();
+    let mut wrong = Vec::new();
+    for sweep in ARGV_SWEEPS {
+        for row in argv_rows(&source, sweep) {
+            match (1..=row.len())
+                .rev()
+                .map(|n| row[..n].join(" "))
+                .find(|words| pages.contains(words))
+            {
+                Some(page) => {
+                    swept.insert(page);
+                }
+                None => wrong.push(format!("{sweep}: `sbx {}` probes no page", row.join(" "))),
+            }
+        }
+    }
+    for (page, _) in NOT_SWEPT {
+        if !pages.iter().any(|p| p == page) {
+            wrong.push(format!("NOT_SWEPT: `sbx {page}` has no page"));
+        }
+        if swept.contains(*page) {
+            wrong.push(format!(
+                "`sbx {page}` is swept, and NOT_SWEPT leaves it out"
+            ));
+        }
+    }
+    for page in &pages {
+        if !swept.contains(page) && !NOT_SWEPT.iter().any(|(p, _)| p == page) {
+            wrong.push(format!(
+                "`sbx {page}`: no sweep of tests/argv.rs probes it, and NOT_SWEPT does not say why"
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "list each page in a sweep of tests/argv.rs with the arguments it takes, or name it in \
+         NOT_SWEPT with the reason it cannot be probed:\n  {}",
+        wrong.join("\n  ")
+    );
+}
