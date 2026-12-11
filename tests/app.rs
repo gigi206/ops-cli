@@ -914,7 +914,9 @@ fn prune_reports_nothing_when_all_installed_tools_are_declared() {
 
 /// An empty `--all` sweep names what it swept. Over apps that have a home and nothing to prune it
 /// says every app with an installed home had nothing, and with no home at all it says there is
-/// none; "no app" as the subject of a sweep that found apps read as there being none.
+/// none. A sweep that left an app alone, here one a live session holds, says neither: its notes say
+/// why, and "nothing to prune" would claim the app it did not look at. "no app" as the subject of a
+/// sweep that found apps would read as there being none.
 #[test]
 fn an_empty_sweep_of_every_app_names_what_it_swept() {
     let fx = Project::new("app");
@@ -938,6 +940,15 @@ fn an_empty_sweep_of_every_app_names_what_it_swept() {
         || said.contains("no app")
     {
         wrong.push(format!("with a home: {}", text(&some)));
+    }
+
+    register_live_session(&fx, "demo-app");
+    let held = fx.run(&["app", "prune", "--all", "--yes"]);
+    if held.status.code() != Some(1)
+        || String::from_utf8_lossy(&held.stdout).contains("to prune")
+        || !String::from_utf8_lossy(&held.stderr).contains("a live session holds that home")
+    {
+        wrong.push(format!("with a live session: {}", text(&held)));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n---\n"));
 }

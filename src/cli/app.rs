@@ -2933,8 +2933,9 @@ fn app_prune(args: &[OsString]) -> ExitCode {
     }
 
     if totals.tools == 0 && totals.versions == 0 && totals.entries == 0 {
-        // "Nothing to prune" is not what a run that left a sweep alone found: the notes say why.
-        if !held.is_empty() {
+        // "Nothing to prune" is not what a run that left a sweep alone, or could not run one,
+        // found: the notes and errors above say why.
+        if had_error {
             return ExitCode::FAILURE;
         }
         // `--all` sweeps every app with an installed home, and a sweep that found none says so
@@ -2959,11 +2960,7 @@ fn app_prune(args: &[OsString]) -> ExitCode {
             "undeclared mise tools"
         };
         outln!("{h}sbx app prune{r} {dim}— {subject}: no {what} to prune.{r}");
-        return if had_error {
-            ExitCode::FAILURE
-        } else {
-            ExitCode::SUCCESS
-        };
+        return ExitCode::SUCCESS;
     }
 
     let size = sandbox::human_bytes(totals.bytes);
