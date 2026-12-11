@@ -456,9 +456,13 @@ impl Masked {
 /// Recovery is sound because no critical section writes a value and its own qualifier as two steps
 /// an unwind could separate — the caveat `sandbox::locks` names. A part's `truncated` flag
 /// is settled on the forwarding side before the bytes ever reach this ring, so no recovered guard
-/// can present a cut capture as whole; the byte budget is the only state an unwind mid-insert
-/// could leave out of step with the entries, and it can be out by at most the one capture being
-/// filed, which shifts when the oldest is evicted and nothing else.
+/// can present a cut capture as whole. Two counters follow the entries a step behind them, and they
+/// are the only state an unwind mid-insert could leave out of step: the byte budget, out by at most
+/// one capture's weight, which shifts when the oldest is evicted and nothing else; and the eviction
+/// count [`get`](CaptureRing::get) hands a reader, short by at most the one capture just evicted,
+/// which would tell that reader of one loss fewer than there was. What runs between an eviction and
+/// its count is a saturating subtraction of a sum of lengths held to the per-part caps, which does
+/// not unwind.
 pub(crate) struct CaptureRing {
     inner: Mutex<CaptureInner>,
     caps: CaptureCaps,
