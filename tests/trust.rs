@@ -9,15 +9,11 @@ use std::path::Path;
 use std::process::Command;
 
 fn sbx() -> Command {
-    // The global config is isolated the way every other suite isolates it: a launch that reads the
-    // developer's own `~/.config/sbx` measures that machine rather than sbx.
-    let config = common::fixtures_root().join("isolated-config");
-    let _ = std::fs::create_dir_all(&config);
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sbx"));
-    cmd.env("XDG_CONFIG_HOME", config)
-        .env("LC_ALL", "C.UTF-8")
-        .env_remove("LANG");
-    cmd
+    // The global config is isolated the way every other suite isolates it
+    // ([`common::isolated_sbx`]): a launch that reads the developer's own `~/.config/sbx` measures
+    // that machine rather than sbx. Every test here names the trust store it writes, so the default
+    // one stays empty, and its own prefix keeps it apart from the suites that only read one.
+    common::isolated_sbx("trust-")
 }
 
 /// The marker files under a redirected trust store: the entries named as a marker is, by the 64 hex

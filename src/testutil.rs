@@ -1211,6 +1211,30 @@ mod fixture_root_tests {
         proc
     }
 
+    /// A suite that isolates its launcher does it through `common::isolated_sbx`, which redirects
+    /// the trust store beside the global config and pins the locale. A copy of the older launcher
+    /// redirected the config alone, so a launch in a project carrying a config looked its trust
+    /// marker up in the developer's own store.
+    #[test]
+    fn a_suite_isolates_its_launcher_through_the_common_one() {
+        let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+        let common = tests.join("common");
+        let copies: Vec<PathBuf> = super::files_under(&tests, &["rs"])
+            .into_iter()
+            .filter(|file| !file.starts_with(&common))
+            .filter(|file| {
+                std::fs::read_to_string(file)
+                    .unwrap_or_else(|e| panic!("`{}` cannot be read: {e}", file.display()))
+                    .contains("isolated-config")
+            })
+            .collect();
+        assert!(
+            copies.is_empty(),
+            "a suite builds its own isolated launcher; use `common::isolated_sbx(prefix)`: \
+             {copies:?}"
+        );
+    }
+
     #[test]
     fn a_fixture_name_yields_its_owner_pid_and_nothing_else_does() {
         // Both spellings, and a tag carrying its own dashes and digits.
