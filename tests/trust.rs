@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Command;
 
 fn sbx() -> Command {
-    // The global config is isolated the way every other suite isolates it
+    // The global config and the default trust store are directories of the test tree
     // ([`common::isolated_sbx`]): a launch that reads the developer's own `~/.config/sbx` measures
     // that machine rather than sbx. Every test here names the trust store it writes, so the default
     // one stays empty, and its own prefix keeps it apart from the suites that only read one.
