@@ -1392,6 +1392,49 @@ fn what_a_plugin_verb_quotes_from_the_data_directory_is_written_out() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// What a plugin verb writes on stdout about an installed plugin's directory is written out: a
+/// plugin is managed by its directory's name under the data directory, which the load holds to
+/// UTF-8 and nothing more, so a line break in it would start a line that reads as sbx's own and an
+/// escape sequence would reach the terminal. One row per verb, each against a fresh home: a
+/// verification, an upgrade of a plugin no store installed, and a listing whose two plugins claim
+/// one scheme.
+#[test]
+fn the_plugin_directory_a_verb_names_is_written_out() {
+    let forged = "sbx: note: forged";
+    let odd = format!("o\n{forged}\u{1b}[31m");
+    let mut failed = Vec::new();
+    for (phrase, args, twin) in [
+        ("o\\x0a", &["plugins", "verify"][..], false),
+        (
+            "no store to upgrade from",
+            &["plugins", "upgrade", "<dir>"][..],
+            false,
+        ),
+        ("claimed by 2 plugins", &["plugins", "list"][..], true),
+    ] {
+        let home = TmpDir::new("pl");
+        let plugins = home.path().join("sbx/plugins");
+        local_plugin(&plugins, "kp", "kp");
+        std::fs::rename(plugins.join("kp"), plugins.join(&odd)).unwrap();
+        if twin {
+            local_plugin(&plugins, "kq", "kp");
+        }
+        let args: Vec<&str> = args
+            .iter()
+            .map(|a| if *a == "<dir>" { odd.as_str() } else { a })
+            .collect();
+        let (code, out, err) = run_both(&args, home.path());
+        if !out.contains(phrase)
+            || !out.contains("o\\x0asbx: note: forged\\x1b[31m")
+            || out.lines().any(|l| l.starts_with(forged))
+            || out.contains('\x1b')
+        {
+            failed.push(format!("{}: exit {code}\n{out}\n{err}", args.join(" ")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// A configured store whose configuration cannot be read is said by the JSON listing as by the
 /// human one, rather than left out of the document without a word.
 #[test]

@@ -693,9 +693,12 @@ fn print_conflicts(
 ) {
     let (n, dim, err, r) = (pal.name, pal.dim, pal.err, pal.reset);
     let claimant_lines = |claimants: &[String]| {
+        // Written out: a plugin is named by its directory's name, which the load holds to UTF-8
+        // and nothing more.
         for dir_name in claimants {
             outln!(
-                "    {n}{dir_name}{r}  {dim}from: {}{r}",
+                "    {n}{}{r}  {dim}from: {}{r}",
+                diag::visible(dir_name),
                 plugins::origin::read(layout, dir_name).label()
             );
         }
@@ -2334,9 +2337,12 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
             // Not from a store: there is nothing to upgrade *from*. Named only when it was asked
             // for by name, so a bare run is not a list of things it will never do.
             None => {
+                // Written out: a plugin no store installed may be one whose directory was named
+                // by hand, held to UTF-8 and nothing more.
                 if name.is_some() {
                     outln!(
-                        "  {n}{dir_name}{r}  {dim}installed from {} — no store to upgrade from{r}",
+                        "  {n}{}{r}  {dim}installed from {} — no store to upgrade from{r}",
+                        diag::visible(dir_name),
                         installed.origin.short()
                     );
                 }
@@ -2471,7 +2477,8 @@ fn plugins_verify(name: Option<&str>) -> ExitCode {
                 format!("{err}cannot be hashed{r} {dim}({}){r}", diag::visible(why))
             }
         };
-        outln!("  {n}{dir_name}{r}  {line}");
+        // Written out: the directory's name is held to UTF-8 and nothing more.
+        outln!("  {n}{}{r}  {line}", diag::visible(dir_name));
         if verdict == plugins::Integrity::Modified {
             outln!(
                 "    {dim}from: {}{r}",
