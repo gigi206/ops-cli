@@ -409,6 +409,25 @@ fn dir_name_of<'a>(dir: &'a Path, name: &'a str) -> &'a str {
     dir.file_name().and_then(OsStr::to_str).unwrap_or(name)
 }
 
+/// The way out of a collision with the installed plugin at `dir`, as the clause a refusal ends on.
+/// `sbx plugins rm` names a plugin by its directory, and takes a name held to the install-name
+/// rules ([`validate_install_name`]) that does not open on a `-`, which it reads as an option. A
+/// tree placed by hand may be named otherwise, and a remedy naming the command for it would fail as
+/// well, so that tree is named by its path, written out, to remove by hand.
+pub(crate) fn removal_remedy(dir: &Path) -> String {
+    let token = dir
+        .file_name()
+        .and_then(OsStr::to_str)
+        .filter(|name| validate_install_name(name).is_ok() && !name.starts_with('-'));
+    match token {
+        Some(name) => format!("remove it first with `sbx plugins rm {name}`"),
+        None => format!(
+            "`sbx plugins rm` cannot name its directory, so remove {} by hand first",
+            crate::diag::visible_path(dir)
+        ),
+    }
+}
+
 /// The executable's own metadata, reached from the plugin directory without following a link at
 /// any step. `exec` is held to plain components by the manifest's rules, but only lexically: a
 /// link as the executable, or as a directory on the way to it, would run a file outside the tree
@@ -1901,15 +1920,14 @@ fn install_inner(
         if let Some(other) = installed.resolver(scheme)
             && other.dir != dest
         {
-            // A tree placed by hand is named by whoever placed it: a line break in it is written
-            // out.
-            let holder = other.dir_name();
+            // A tree placed by hand is named by whoever placed it, so the way out named is the one
+            // that works for that name ([`removal_remedy`]).
             return Err(format!(
                 "scheme `{scheme}://` is already claimed by the installed plugin `{}` (from \
-                 {}) — remove it first with `sbx plugins rm {}`",
+                 {}) — {}",
                 other.name,
-                origin::read(layout, holder).short(),
-                crate::diag::visible(holder)
+                origin::read(layout, other.dir_name()).short(),
+                removal_remedy(&other.dir)
             ));
         }
     }
@@ -1942,10 +1960,9 @@ fn install_inner(
         && dir != dest
     {
         return Err(format!(
-            "the plugin name `{name}` is already taken by the installed plugin from {} — \
-             remove it first with `sbx plugins rm {}`",
+            "the plugin name `{name}` is already taken by the installed plugin from {} — {}",
             origin::read(layout, holder).short(),
-            crate::diag::visible(holder)
+            removal_remedy(dir)
         ));
     }
 

@@ -156,6 +156,12 @@ the config with `unknown secret resolver scheme`. Removing all but one claimant
 (`sbx plugins rm <name>`: the **directory** name, which is what the conflict
 lists) restores it immediately.
 
+An install refused because a plugin placed by hand already holds the scheme or
+the name ends on that plugin's way out: `sbx plugins rm <directory>` where the
+command takes the directory's name, and otherwise the directory's path, to remove
+by hand. `sbx plugins rm` takes a name of letters, digits, `.`, `_` and `-` that
+opens on neither `.` nor `-`, and a directory placed by hand may be named anything.
+
 ## Installing from a signed store
 
 The other way a plugin arrives is a **signed store**: a git repository whose catalogue

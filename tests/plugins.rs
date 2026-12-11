@@ -1089,6 +1089,72 @@ fn plugins_rm_rejects_an_unsafe_name_before_removing_anything() {
     );
 }
 
+/// An install refused because a plugin placed by hand already holds the scheme or the name names a
+/// way out that works. `sbx plugins rm` takes the directory's name where the command accepts it,
+/// and the remedy names the command there; it accepts no name outside the install-name rules and
+/// none that opens on a `-`, and the remedy then names the directory, written out, to remove by
+/// hand. Every remedy that names the command is run. One row per directory name, each placed as the
+/// holder of the scheme and as the holder of the name.
+#[test]
+fn a_collision_with_a_plugin_placed_by_hand_names_a_way_out_that_works() {
+    let src = TmpDir::new("plugins");
+    let newcomer = local_plugin(src.path(), "pass", "pass");
+    let forged = "sbx: note: forged";
+    let line_break = format!("a\n{forged}");
+    let mut wrong = Vec::new();
+    for placed_as in ["by-hand", "with space", line_break.as_str(), "-dash"] {
+        // The one name the command takes, whose remedy must name it.
+        let takes = placed_as == "by-hand";
+        for (holds, (name, scheme)) in [
+            ("the scheme", ("other", "pass")),
+            ("the name", ("pass", "other")),
+        ] {
+            let home = TmpDir::new("plugins");
+            let holder_src = TmpDir::new("plugins");
+            install(&local_plugin(holder_src.path(), name, scheme), home.path());
+            let plugins = home.path().join("sbx/plugins");
+            let dir = plugins.join(placed_as);
+            std::fs::rename(plugins.join(name), &dir).unwrap();
+            let (code, _, err) = install_both(&newcomer, home.path());
+            let row = format!("{placed_as:?} holding {holds}");
+            if code == 0 {
+                wrong.push(format!("{row}: the install was accepted"));
+                continue;
+            }
+            if err.lines().any(|l| l.starts_with(forged)) {
+                wrong.push(format!("{row}: a line reads as sbx's own:\n{err}"));
+            }
+            let named = err
+                .split_once("`sbx plugins rm ")
+                .and_then(|(_, rest)| rest.split_once('`'));
+            match named {
+                Some((token, _)) => {
+                    let (rm, _, rm_err) = run_both(&["plugins", "rm", token], home.path());
+                    if rm != 0 || dir.exists() {
+                        wrong.push(format!(
+                            "{row}: `sbx plugins rm {token}` exits {rm}, the directory stays: \
+                             {}:\n{err}{rm_err}",
+                            dir.exists()
+                        ));
+                    }
+                }
+                None if takes => {
+                    wrong.push(format!("{row}: the command is not named:\n{err}"));
+                }
+                None => {
+                    let written = dir.display().to_string().replace('\n', "\\x0a");
+                    if !(err.contains(&written) && err.contains("by hand")) {
+                        wrong.push(format!(
+                            "{row}: neither the command nor {written} by hand:\n{err}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn a_plugin_edited_after_install_is_reported_by_every_inspection_path() {
     let home = TmpDir::new("plugins");
