@@ -5374,20 +5374,27 @@ mod tests {
     /// A `core.hooksPath` or an include that climbs with `..` out of a directory it names in the
     /// project refuses the launch before anything is made for it, in the project or beside it. One
     /// that climbs out of the directory it is read against is not judged: the top of the working
-    /// tree for `core.hooksPath`, `.git` for an include in `.git/config`. Read from the host's git,
-    /// so this needs one.
+    /// tree for `core.hooksPath`, `.git` for an include in `.git/config`. A path the launch admits
+    /// is judged where git resolves it, through a link outside the project that leads into it even
+    /// where the directory it leads to does not exist yet: the hooks directory there is held, and
+    /// an include there refuses as one the cage could create. Read from the host's git, so this
+    /// needs one.
     #[test]
     fn a_git_path_that_climbs_out_of_a_directory_the_cage_writes_refuses_the_launch() {
+        const CLIMBS: &str = "climbs with `..` out of";
+        const CREATES: &str = "the cage could create it";
         let mut wrong = Vec::new();
-        for (key, value, refuses) in [
-            ("core.hooksPath", "b/../../x", true),
-            ("core.hooksPath", "a/../hooks", true),
-            ("core.hooksPath", "hooks", false),
-            ("core.hooksPath", "../up", false),
-            ("core.hooksPath", "../n/../x", false),
-            ("include.path", "../a/../inc.gitconfig", true),
-            ("include.path", "../inc.gitconfig", false),
-            ("include.path", "../../n/../inc.gitconfig", false),
+        for (key, value, refusal, held_dir) in [
+            ("core.hooksPath", "b/../../x", Some(CLIMBS), None),
+            ("core.hooksPath", "a/../hooks", Some(CLIMBS), None),
+            ("core.hooksPath", "hooks", None, Some("hooks")),
+            ("core.hooksPath", "../up", None, None),
+            ("core.hooksPath", "../n/../x", None, None),
+            ("core.hooksPath", "OUT/l/hooks", None, Some("gone/hooks")),
+            ("include.path", "../a/../inc.gitconfig", Some(CLIMBS), None),
+            ("include.path", "../inc.gitconfig", None, None),
+            ("include.path", "../../n/../inc.gitconfig", None, None),
+            ("include.path", "OUT/l/inc.gitconfig", Some(CREATES), None),
         ] {
             let tmp = TmpDir::new();
             let root = project(&tmp).canonicalize().unwrap();
@@ -5404,7 +5411,13 @@ mod tests {
             assert!(init.status.success());
             std::fs::create_dir_all(root.join("a")).unwrap();
             std::fs::write(root.join("inc.gitconfig"), "[core]\n").unwrap();
-            let set = git(&git_args!["config", key, value]).unwrap();
+            // A link outside the project, which the cage does not write, into a directory of the
+            // project that does not exist.
+            let out = tmp.path().canonicalize().unwrap().join("out");
+            std::fs::create_dir_all(&out).unwrap();
+            std::os::unix::fs::symlink(root.join("gone"), out.join("l")).unwrap();
+            let value = value.replace("OUT", &out.to_string_lossy());
+            let set = git(&git_args!["config", key, &value]).unwrap();
             assert!(set.status.success());
             let e = expand(&root, &FsPolicy::default(), &[], None);
             if e.refused.is_none() {
@@ -5427,12 +5440,17 @@ mod tests {
                 .collect();
             let holds_the_base = value != "../inc.gitconfig"
                 || (held.contains(&root.join(".git")) && !held.contains(&root.join("a")));
-            let answered = if refuses {
-                said.contains("climbs with `..` out of")
-            } else {
-                e.refused.is_none()
+            let answered = match refusal {
+                Some(phrase) => said.contains(phrase),
+                None => e.refused.is_none(),
             };
-            if !answered || !made.is_empty() || !outside.is_empty() || !holds_the_base {
+            let held_dir = held_dir.is_none_or(|dir| {
+                e.readonly
+                    .iter()
+                    .any(|m| m.path == root.join(dir) && m.is_dir)
+            });
+            if !answered || !made.is_empty() || !outside.is_empty() || !holds_the_base || !held_dir
+            {
                 wrong.push((key, value, said, made, format!("{outside:?}"), held.clone()));
             }
         }
