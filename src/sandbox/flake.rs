@@ -451,7 +451,9 @@ pub(crate) fn upgrade(
     )?;
     let mut disk = pins(layout, project_id)?;
     let before = disk.clone();
-    store::prune_unchanged(&mut disk, stale);
+    let kept = store::prune_unchanged(&mut disk, stale);
+    outcomes
+        .retain(|o| !matches!(o, FlakeUpgrade::Pruned { reference } if kept.contains(reference)));
     disk.extend(resolved);
     if disk != before {
         write_pins(layout, project_id, &disk)?;
@@ -815,7 +817,7 @@ mod tests {
             ),
         );
 
-        crate::testutil::result_past_etxtbsy("nix", || {
+        let outcomes = crate::testutil::result_past_etxtbsy("nix", || {
             upgrade(
                 &nix,
                 &layout,
@@ -826,6 +828,12 @@ mod tests {
             )
         })
         .expect("the roll resolves its app");
+        assert!(
+            !outcomes
+                .iter()
+                .any(|o| matches!(o, FlakeUpgrade::Pruned { reference } if reference == gone)),
+            "the roll does not report as pruned the entry it kept"
+        );
         let after = pins(&layout, &id).unwrap();
         assert!(
             after.contains_key(app),

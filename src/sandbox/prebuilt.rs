@@ -1526,7 +1526,8 @@ pub(crate) fn upgrade(
     )?;
     let mut disk = read_pins(layout, project_id, &lock_file)?;
     let before = disk.clone();
-    crate::store::prune_unchanged(&mut disk, pruned);
+    let kept = crate::store::prune_unchanged(&mut disk, pruned);
+    outcomes.retain(|o| !matches!(o, Upgrade::Pruned { url } if kept.contains(url)));
     // A resolution that just happened is the freshest statement about its key there is, so it lands
     // over whatever the entry currently holds. Every key this roll decided nothing about — one whose
     // resolution failed, one another process pinned meanwhile — is left exactly as found.
@@ -2030,6 +2031,18 @@ mod tests {
             after.get(repinned).map(|p| p.hash.as_str()),
             Some("sha256-RRRR"),
             "an entry a launch pinned again while the roll resolved is kept"
+        );
+        let pruned: Vec<&str> = outcomes
+            .iter()
+            .filter_map(|o| match o {
+                Upgrade::Pruned { url } => Some(url.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            pruned,
+            vec![gone],
+            "only the entry the roll removed is reported pruned"
         );
     }
 

@@ -574,7 +574,11 @@ pub(crate) fn upgrade_tools(
             &crate::store::waiting_for_writer("the tools lock"),
         )?;
         let mut disk = ResolutionLock::read(&lock_path);
-        store::prune_unchanged(&mut disk.entries, stale);
+        let kept = store::prune_unchanged(&mut disk.entries, stale);
+        outcomes.retain(|o| {
+            !matches!(o, ToolUpgrade::Pruned { pkg, request }
+                if kept.iter().any(|(p, r, _)| p == pkg && r == request))
+        });
         for (pkg, request, pin) in &rolled {
             disk.insert(pkg, request, system, pin);
         }
@@ -2158,12 +2162,18 @@ mod resolve_tests {
             theirs.insert("oldtool", "1.0", &system, &pin('b'));
             theirs.write(&lock_path).expect("the launch's write");
         }
-        roll.join().unwrap().expect("the roll");
+        let outcomes = roll.join().unwrap().expect("the roll");
 
         assert_eq!(
             ResolutionLock::read(&lock_path).get("oldtool", "1.0", &system),
             Some(pin('b')),
             "the launch's newer pin survives the roll that read the tool as stale"
+        );
+        assert!(
+            !outcomes
+                .iter()
+                .any(|o| matches!(o, ToolUpgrade::Pruned { pkg, .. } if pkg == "oldtool")),
+            "the roll does not report as pruned the entry it kept: {outcomes:?}"
         );
     }
 }

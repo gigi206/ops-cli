@@ -770,21 +770,29 @@ fn writer_wait_note(guard: &Path, lock: &str) -> String {
 }
 
 /// Take out of `disk`, a lock as a roll reads it again under its writer guard, each entry of
-/// `stale` that still holds what the roll's snapshot read.
+/// `stale` that still holds what the roll's snapshot read; the keys of `stale` whose entry stays.
 ///
 /// A roll reads its lock, resolves for as long as the network takes, then prunes what is no longer
 /// declared. An entry another writer changed in between was written by a process whose reading of
 /// the config is newer than the roll's, so its pin outranks the roll's "no longer declared": only
-/// an entry still exactly as the snapshot found it is removed.
+/// an entry still exactly as the snapshot found it is removed. The roll announced every stale key
+/// as pruned from its snapshot, so the keys that stay are handed back for it to take the
+/// announcement back; one another writer removed meanwhile is gone, as announced.
 pub(crate) fn prune_unchanged<K: Ord, V: PartialEq>(
     disk: &mut std::collections::BTreeMap<K, V>,
     stale: impl IntoIterator<Item = (K, V)>,
-) {
+) -> Vec<K> {
+    let mut kept = Vec::new();
     for (key, read) in stale {
-        if disk.get(&key) == Some(&read) {
-            disk.remove(&key);
+        match disk.get(&key) {
+            Some(now) if *now == read => {
+                disk.remove(&key);
+            }
+            Some(_) => kept.push(key),
+            None => {}
         }
     }
+    kept
 }
 
 /// What [`hold_lock_for_write`] hands back: the lock's writers take turns while it lives.
@@ -1824,6 +1832,16 @@ mod tests {
             Some(("nixos-unstable".to_string(), rolled.to_string())),
             "the roll's revision stands"
         );
+    }
+
+    /// Each arm of [`prune_unchanged`]: an entry as the snapshot read it is removed, one changed
+    /// since stays and is handed back, and one already gone is neither.
+    #[test]
+    fn a_stale_entry_is_pruned_only_while_unchanged_and_one_that_stays_is_named() {
+        let mut disk = std::collections::BTreeMap::from([("same", 1), ("changed", 3)]);
+        let kept = prune_unchanged(&mut disk, [("same", 1), ("changed", 2), ("gone", 4)]);
+        assert_eq!(disk, std::collections::BTreeMap::from([("changed", 3)]));
+        assert_eq!(kept, vec!["changed"]);
     }
 
     /// A first pin resolved with no seed is recorded the same way: a 40-hex source resolves to
