@@ -8799,8 +8799,9 @@ mod tests {
     /// refuses the launch: a linked worktree's `commondir`, the project's as well as another
     /// worktree's, and another worktree's `.git` file. The file is held, but the link is a name the
     /// cage could point at a repository of its own during the session, which the host's git would
-    /// then read. Each refusal names the value git writes there, and writing it admits the launch.
-    /// A link where the cage does not write is followed, and `git_writable` lifts the rest.
+    /// then read, wherever the worktree is. Each refusal names the value git writes there, and
+    /// writing it admits the launch. A link where the cage does not write is followed, and
+    /// `git_writable` lifts the rest.
     #[test]
     fn a_held_git_pointer_through_a_link_the_cage_writes_refuses() {
         let judge = |row: String, why: Option<String>, link: Option<&Path>| match (why, link) {
@@ -8914,6 +8915,17 @@ mod tests {
             why,
             None,
         ));
+        // The project's other worktree, out of what the cage writes, whose `.git` names its
+        // directory under `worktrees` through a link in the project: the file is out of reach, the
+        // link is not.
+        let far = feat.join(".git");
+        link(&main.join("far"), &own);
+        std::fs::write(&far, path_line("gitdir: ", &main.join("far"))).unwrap();
+        let again = || expand(&main, &FsPolicy::default(), &[], None).refused;
+        let (row, why) = ("a worktree out of reach".to_string(), again());
+        wrong.extend(judge(row.clone(), why.clone(), Some(&main.join("far"))));
+        let remedy = (format!("gitdir: {}", own.display()), far);
+        wrong.extend(remedied(row, why, remedy, &again));
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
