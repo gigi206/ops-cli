@@ -1382,7 +1382,8 @@ mod tests {
     #[test]
     fn a_verdict_names_its_rule_and_credential_as_text_that_drives_nothing() {
         let p = style::Palette::plain();
-        let rule = allowlist::classify("api.test/T01\u{202e}X").expect("a rule the grammar admits");
+        let rule = allowlist::classify("api.test/T01\u{202e}X\u{2028}Y")
+            .expect("a rule the grammar admits");
         let allowed = render_net_decision(
             "https://api.test/T01",
             &allowlist::Decision::AllowedBy(&rule),
@@ -1404,7 +1405,7 @@ mod tests {
                 "/S02\u{1b}[7m\nforged\u{202e}X".into(),
             )],
             to: rule.clone(),
-            header: "X-H03\u{202e}X".into(),
+            header: "X-H03\u{202e}X\u{2028}Y".into(),
             shape: config::HeaderShape::new("Bearer ", false),
             signer: None,
             optional: false,
@@ -1412,10 +1413,16 @@ mod tests {
         let note = render_injection_note(&secret, &p);
         for text in [&allowed, &denied, &note] {
             assert!(
-                !text
-                    .chars()
-                    .any(|c| (c.is_control() && c != '\n') || crate::diag::reorders(c)),
+                !text.chars().any(|c| (c.is_control() && c != '\n')
+                    || crate::diag::reorders(c)
+                    || crate::diag::separates_lines(c)),
                 "{text:?}"
+            );
+        }
+        for text in [&allowed, &denied, &note] {
+            assert!(
+                text.contains("\\u{2028}"),
+                "a line separator is written out as an escape: {text:?}"
             );
         }
         assert!(

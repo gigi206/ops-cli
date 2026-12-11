@@ -1379,7 +1379,7 @@ mod tests {
     fn a_bundles_contents_are_listed_as_text_that_drives_nothing() {
         let b: config::RawBundle = toml::from_str(concat!(
             "packages = { \"K01\\u202eX\" = \"nix:V02\\u001b[7m\" }\n",
-            "allow = [\"A03\\u001b[7m\\nforged\\u202eX\"]\n",
+            "allow = [\"A03\\u001b[7m\\nforged\\u202eX\\u2028Y\"]\n",
             "provision = [\"sh\", \"-c\", \"P04\\u001b[2K\\u202eX\"]\n",
         ))
         .expect("the fragment parses");
@@ -1387,10 +1387,14 @@ mod tests {
         let pal = style::Palette::plain();
         let shown = render_bundles(&[(&name, &b)], false, &pal);
         assert!(
-            !shown
-                .chars()
-                .any(|c| (c.is_control() && c != '\n') || crate::diag::reorders(c)),
+            !shown.chars().any(|c| (c.is_control() && c != '\n')
+                || crate::diag::reorders(c)
+                || crate::diag::separates_lines(c)),
             "{shown:?}"
+        );
+        assert!(
+            shown.contains("\\u{2028}"),
+            "a line separator is written out as an escape: {shown:?}"
         );
         for tag in ["K01", "V02", "P04"] {
             assert!(shown.contains(tag), "{tag} is still listed: {shown:?}");

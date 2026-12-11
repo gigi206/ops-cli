@@ -851,19 +851,22 @@ mod tests {
         let now = shown(&[
             (
                 ".sbx.toml",
-                "a = 1\x1b[1A\x1b[2K\nb = 2\rc = 3\nd = \"\u{202e}x\"\te = 4\n",
+                "a = 1\x1b[1A\x1b[2K\nb = 2\rc = 3\nd = \"\u{202e}x\u{2028}y\"\te = 4\n",
             ),
             ("mise\x07.toml", "[tools]\n"),
         ]);
         let out = render_trust_review(Path::new("p\x1b/.sbx.toml"), None, &now, None, &p);
         assert!(
-            !out.contains(['\x1b', '\r', '\x07', '\u{202e}']),
+            !out.contains(['\x1b', '\r', '\x07', '\u{202e}', '\u{2028}']),
             "a raw control character reached the review: {out:?}"
         );
         assert!(out.contains("p\\x1b/.sbx.toml"), "{out:?}");
         assert!(out.contains("+a = 1\\x1b[1A\\x1b[2K\n"), "{out:?}");
         assert!(out.contains("+b = 2\\x0dc = 3\n"), "{out:?}");
-        assert!(out.contains("+d = \"\\u{202e}x\"\te = 4\n"), "{out:?}");
+        assert!(
+            out.contains("+d = \"\\u{202e}x\\u{2028}y\"\te = 4\n"),
+            "{out:?}"
+        );
         assert!(out.contains("--- mise\\x07.toml\n"), "{out:?}");
     }
 
