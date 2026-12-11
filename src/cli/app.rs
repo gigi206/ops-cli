@@ -1405,7 +1405,7 @@ fn app_rm_purge_one(
         outln!(
             "{ok}removed{r} {} {n}{}{r} {dim}({}){r}",
             if home.carried_home { "home" } else { "state" },
-            home.path.display(),
+            diag::visible_path(&home.path),
             sandbox::human_bytes(home.bytes)
         );
     }
@@ -2730,12 +2730,13 @@ fn app_prune(args: &[OsString]) -> ExitCode {
                     sandbox::human_bytes(p.bytes)
                 );
             }
+            // Written out: under `--drop` the entry is named as the caller typed it.
             for e in &taken {
                 totals.entries += 1;
                 totals.bytes += e.bytes;
                 outln!(
                     "  {n}{}{r}  {dim}{}{r}",
-                    e.rel,
+                    diag::visible(&e.rel),
                     sandbox::human_bytes(e.bytes)
                 );
             }

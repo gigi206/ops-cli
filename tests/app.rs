@@ -2939,6 +2939,43 @@ fn the_section_a_bundle_summary_names_is_written_out() {
     );
 }
 
+/// What `app prune --drop` and `app rm --purge` write on stdout about what they remove is written
+/// out: the entry `--drop` names is the caller's to spell and a removed home's path sits under the
+/// data directory, which is `XDG_DATA_HOME`'s to name, so a line break in either would start a
+/// line that reads as sbx's own and an escape sequence would reach the terminal. One row per
+/// sentence: an entry a drop would take, and a home a purge removed.
+#[test]
+fn what_an_app_verb_removes_is_written_out() {
+    let fx = Project::new("app");
+    fx.write_profile("demo", "cmd = \"demo\"\n");
+    let forged = "sbx: note: forged";
+    let odd = format!("o\n{forged}\u{1b}[31m");
+    let entry = fx.data_home.path().join("sbx/apps/demo/home").join(&odd);
+    std::fs::create_dir_all(&entry).unwrap();
+    std::fs::write(entry.join("f"), b"x").unwrap();
+    let data = fx.scratch().join(&odd);
+    let home = data.join("sbx/apps/demo/home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("state"), b"x").unwrap();
+    let drop = fx.cmd(&["app", "prune", "demo", "--drop", &odd]);
+    let mut purge = fx.cmd(&["app", "rm", "demo", "--purge"]);
+    purge.env("XDG_DATA_HOME", &data);
+    let failed: Vec<String> = [("global home", drop), ("removed home", purge)]
+        .into_iter()
+        .filter_map(|(phrase, mut cmd)| {
+            let out = cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            (!out.status.success()
+                || !stdout.contains(phrase)
+                || !stdout.contains("o\\x0asbx: note: forged\\x1b[31m")
+                || stdout.lines().any(|l| l.starts_with(forged))
+                || stdout.contains('\x1b'))
+            .then(|| format!("{phrase}: {:?}", text(&out)))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// Run `cmd`, whose refusal is to print `phrase`: what failed, naming the command, when the phrase
 /// is missing or a line starts with `forged`, and nothing otherwise.
 fn forged_or_missing(
