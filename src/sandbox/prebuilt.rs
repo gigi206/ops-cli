@@ -1936,14 +1936,26 @@ mod tests {
             vec![],
         );
 
-        // An entry nothing declares any more, and nothing touches while the roll runs.
-        let stale = BTreeMap::from([(
-            gone.to_string(),
-            Pin {
-                hash: RECORDED_HASH.to_string(),
-                url: gone.to_string(),
-            },
-        )]);
+        // An entry nothing declares any more, and nothing touches while the roll runs; and one the
+        // roll reads as stale too, which a launch with a newer reading of the config pins again
+        // while the roll runs.
+        let repinned = "https://example.com/repinned.tar.gz";
+        let stale = BTreeMap::from([
+            (
+                gone.to_string(),
+                Pin {
+                    hash: RECORDED_HASH.to_string(),
+                    url: gone.to_string(),
+                },
+            ),
+            (
+                repinned.to_string(),
+                Pin {
+                    hash: RECORDED_HASH.to_string(),
+                    url: repinned.to_string(),
+                },
+            ),
+        ]);
         write_pins(&layout, &id, &lock_name, &stale).unwrap();
 
         // A cold launch of the same project mints `other-app`'s pin while this roll is off resolving
@@ -1961,6 +1973,13 @@ mod tests {
                     Pin {
                         hash: "sha256-OOOO".to_string(),
                         url: "https://example.com/other-app.tar.gz".to_string(),
+                    },
+                );
+                disk.insert(
+                    repinned.to_string(),
+                    Pin {
+                        hash: "sha256-RRRR".to_string(),
+                        url: repinned.to_string(),
                     },
                 );
                 write_pins(&layout, &id, &lock_name, &disk).unwrap();
@@ -2006,6 +2025,11 @@ mod tests {
         assert!(
             !after.contains_key(gone),
             "an entry no longer declared, and unchanged since the snapshot, is still pruned"
+        );
+        assert_eq!(
+            after.get(repinned).map(|p| p.hash.as_str()),
+            Some("sha256-RRRR"),
+            "an entry a launch pinned again while the roll resolved is kept"
         );
     }
 
