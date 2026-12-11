@@ -170,13 +170,13 @@ fn runtime_housekeeping(
 }
 
 /// Garbage-collect the **shared** store: drop the gc roots of channel revisions no longer locked
-/// and of projects whose runtime tree is gone, then `nix-store --gc` the shared store.
-/// `sbx projects rm --gc` runs it after its removal, so a removed project's pin no longer keeps its
-/// channel revision alive. Held under the exclusive shared-store lock for the whole prune +
-/// collection, so a concurrent seed's reflink copy (which holds the same lock shared) can never
-/// race the deletion. Best-effort: a missing `nix-store`, or an unlockable store, skips with a note
-/// rather than failing the command, and under `sbx gc --all` it runs whatever the current-project
-/// sweep did.
+/// and of projects whose runtime tree is gone, then `nix-store --gc` the shared store. After a
+/// removal, `sbx projects rm --gc` runs it, so a removed project's pin no longer keeps its channel
+/// revision alive. Held under the exclusive shared-store lock for the whole prune + collection, so
+/// a concurrent seed's reflink copy (which holds the same lock shared) can never race the
+/// deletion. Best-effort: a missing `nix-store`, or an unlockable store, skips with a note rather
+/// than failing the command, and under `sbx gc --all` it runs whatever the current-project sweep
+/// did.
 ///
 /// Concurrency scope, precisely: the lock closes the one corruption window — the seeder's direct
 /// copy versus this collector deleting mid-copy. It does **not** cover a launch *provisioning* a
