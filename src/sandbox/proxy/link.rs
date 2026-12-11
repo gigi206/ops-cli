@@ -1243,10 +1243,12 @@ fn refuse(side: &SupervisorSide, id: u64, refusal: ConnectRefusal) {
 /// could be started.
 fn serve_refresh(side: &SupervisorSide, id: u64) {
     let Some(refresh) = &side.refresh else {
-        return refreshed(side, id, None);
+        refreshed(side, id, None);
+        return;
     };
     let Some(started) = refresh.start() else {
-        return refreshed(side, id, None);
+        refreshed(side, id, None);
+        return;
     };
     // A refresh that cannot be handed over drops its admission with it, so the next is admitted.
     let queued = locked(&side.refreshes)
@@ -1265,11 +1267,15 @@ fn run_refreshes(
 ) {
     for (id, started) in queued {
         // A resolver that panics is answered like one that failed: the proxy waits for this answer,
-        // and nothing else will send it.
-        let set =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| refresh.finish(started)))
-                .unwrap_or(None);
-        refreshed(side, id, set);
+        // and nothing else will send it. A panic after the set was offered answers a second time,
+        // which finds nobody waiting.
+        let offered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            refresh.finish(started, |set| refreshed(side, id, Some(set)))
+        }))
+        .unwrap_or(false);
+        if !offered {
+            refreshed(side, id, None);
+        }
     }
 }
 
@@ -1278,13 +1284,16 @@ fn answer(side: &SupervisorSide, id: u64, verdict: Verdict) {
     let _ = send(side, ToProxy::Answer { id, verdict });
 }
 
-/// Answer the refresh the proxy asked for as `id` with `set`, or with nothing when the set cannot
-/// cross (it names more plugins than one message hands over): the proxy waits for an answer, and
-/// nothing else will send it.
-fn refreshed(side: &SupervisorSide, id: u64, set: Option<Transfer>) {
-    if send(side, ToProxy::Refreshed { id, set }).is_err() {
-        let _ = send(side, ToProxy::Refreshed { id, set: None });
+/// Answer the refresh the proxy asked for as `id` with `set`, or with nothing when `set` cannot be
+/// sent (it names more plugins than one message hands over, or the send fails): the proxy waits for
+/// an answer, and nothing else will send it. Whether `set` itself was sent, which is what the
+/// supervisor's copy is replaced on ([`CredentialRefresh::finish`]).
+fn refreshed(side: &SupervisorSide, id: u64, set: Option<Transfer>) -> bool {
+    if send(side, ToProxy::Refreshed { id, set }).is_ok() {
+        return true;
     }
+    let _ = send(side, ToProxy::Refreshed { id, set: None });
+    false
 }
 
 /// Send `message` to the proxy. An error when the link has ended, or when the proxy leaves no room
@@ -2012,10 +2021,13 @@ mod tests {
         let (_read, write) = std::io::pipe().unwrap();
         let write = OwnedFd::from(write);
         let many = (0..254).map(|_| write.try_clone().unwrap()).collect();
-        refreshed(
-            &supervisor.side,
-            7,
-            Some(Transfer::from_parts(b"{}".to_vec(), many)),
+        assert!(
+            !refreshed(
+                &supervisor.side,
+                7,
+                Some(Transfer::from_parts(b"{}".to_vec(), many)),
+            ),
+            "the set itself is not sent"
         );
         let (message, fds) = next_down(&proxy);
         assert!(
@@ -2032,6 +2044,68 @@ mod tests {
         assert!(matches!(message, ToProxy::Overlay { version: 1, .. }));
         proxy.send_up(br#"{"Installed":{"version":1}}"#).unwrap();
         pushing.join().unwrap().unwrap();
+    }
+
+    /// A re-resolved set whose answer could not be sent is not installed in the supervisor's copy,
+    /// which stays the set the proxy holds: the next re-resolution finds its value new and hands it
+    /// over, where a copy that had taken the lost set would find the value unchanged and stop for
+    /// good with the proxy on the refused one. A send that fails while the link lives (a file the
+    /// document cannot be written to, a resource `sendmsg` cannot get) is not one a test causes at
+    /// will: this one takes the way down out for the first answer, so that send fails, and puts it
+    /// back for the second. The answer with nothing fails here too, where in that case it goes
+    /// through; `a_set_too_many_plugins_to_cross_is_answered_as_none_and_the_link_serves_on` is the
+    /// test of that one.
+    #[test]
+    fn a_set_whose_answer_was_not_sent_is_not_installed_and_the_next_refresh_hands_it_over() {
+        use super::super::inject::{Credentials, HeaderInjection};
+        let injection = |v: &str| {
+            HeaderInjection::fixed(
+                crate::allowlist::classify("api.test").unwrap(),
+                "authorization".to_string(),
+                v.to_string(),
+            )
+        };
+        let credentials = Arc::new(Credentials::new(
+            vec![injection("Bearer old")],
+            Vec::new(),
+            crate::sandbox::redact::MIN_LEN_DEFAULT,
+            Vec::new(),
+        ));
+        let refresh = CredentialRefresh::new(
+            Arc::clone(&credentials),
+            Box::new(move |_| Ok((vec![injection("Bearer new")], Vec::new()))),
+        )
+        .with_gap(Duration::ZERO);
+        let (supervisor, _reader, proxy) = supervised();
+        let serve = |id| {
+            let (jobs, queued) = channel();
+            jobs.send((id, refresh.start().expect("admitted"))).unwrap();
+            drop(jobs);
+            run_refreshes(&supervisor.side, &refresh, &queued);
+        };
+
+        let down = locked(&supervisor.side.down).take();
+        serve(1);
+        assert_eq!(
+            credentials.snapshot().injections[0].value(),
+            "Bearer old",
+            "a set the proxy was not handed is not the supervisor's either"
+        );
+
+        *locked(&supervisor.side.down) = down;
+        serve(2);
+        let (message, _) = next_down(&proxy);
+        assert!(
+            matches!(
+                message,
+                ToProxy::Refreshed {
+                    id: 2,
+                    set: Some(_)
+                }
+            ),
+            "the next refresh hands the set over"
+        );
+        assert_eq!(credentials.snapshot().injections[0].value(), "Bearer new");
     }
 
     /// A flush asked through the link returns once what the proxy reported before it is applied,

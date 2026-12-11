@@ -1203,8 +1203,8 @@ const MIN_REFRESH_GAP: std::time::Duration = std::time::Duration::from_secs(30);
 pub(crate) struct CredentialRefresh {
     refresher: Refresher,
     /// The supervisor's copy of the credential state: what a re-resolution is compared against and
-    /// shown, replaced by each one that succeeds. The proxy holds its own copy, which it replaces
-    /// with the set [`Self::finish`] hands it.
+    /// shown, replaced by each one the proxy is handed. The proxy holds its own copy, which it
+    /// replaces with the same set ([`Self::finish`]).
     credentials: std::sync::Arc<Credentials>,
     state: std::sync::Arc<std::sync::Mutex<RefreshState>>,
     /// The notifier's needle set, when this launch has one. A refresh produces a value the launch
@@ -1296,10 +1296,11 @@ impl CredentialRefresh {
         Some(Started(std::sync::Arc::clone(&self.state)))
     }
 
-    /// Run the re-resolution `started` admitted, and return the new set in the form the proxy is
-    /// handed it. `None` covers every no-op: the source failed, the value came back identical, or
-    /// the set cannot make the crossing — each of which stops the mechanism for good.
-    pub(crate) fn finish(&self, started: Started) -> Option<Transfer> {
+    /// Run the re-resolution `started` admitted, and offer the new set to `hand` in the form the
+    /// proxy is handed it, `hand` saying whether the proxy was. Whether a set was offered: `false`
+    /// covers every no-op, the source failed, the value came back identical, or the set cannot
+    /// make the crossing, each of which stops the mechanism for good.
+    pub(crate) fn finish(&self, started: Started, hand: impl FnOnce(Transfer) -> bool) -> bool {
         let _running = started;
         // Taken before the re-resolution, and handed to it: it is both what the answer is compared
         // against and what the answer may reuse.
@@ -1378,26 +1379,35 @@ impl CredentialRefresh {
                 return self.stop();
             }
         };
+        // Installed in the supervisor's copy only once the proxy was handed it. A set whose answer
+        // could not be sent leaves the proxy on the one in force, and a copy that took it anyway
+        // would compare the next re-resolution against a value the proxy never injected, find it
+        // unchanged, and stop for good. Dropped here, the set takes with it the plugins the
+        // re-resolution started, and the copy keeps the ones in force.
+        if !hand(handed) {
+            return true;
+        }
         let replaced = replaced_plugins(&current, &set);
         self.credentials.replace(set);
         retire(replaced, self.retire_after);
-        Some(handed)
+        true
     }
 
-    /// Give up for good, as a re-resolution that failed or came back unchanged does.
-    fn stop(&self) -> Option<Transfer> {
+    /// Give up for good, as a re-resolution that failed or came back unchanged does: no set is
+    /// offered.
+    fn stop(&self) -> bool {
         if let Ok(mut state) = self.state.lock() {
             state.stopped = true;
         }
-        None
+        false
     }
 
-    /// [`Self::start`] then [`Self::finish`], reporting whether the supervisor's copy changed: a
-    /// re-resolution as the tests of the bounds drive one.
+    /// [`Self::start`] then [`Self::finish`] with a proxy that takes every set, reporting whether
+    /// the supervisor's copy changed: a re-resolution as the tests of the bounds drive one.
     #[cfg(test)]
     pub(crate) fn on_refusal(&self) -> bool {
         self.start()
-            .is_some_and(|started| self.finish(started).is_some())
+            .is_some_and(|started| self.finish(started, |_| true))
     }
 
     /// Shorten the gap between two attempts, so a test can make a second one.
@@ -3073,6 +3083,61 @@ mod tests {
             std::io::Read::read(&mut &old_plugin, &mut byte).unwrap(),
             0,
             "and goes once its time is up"
+        );
+    }
+
+    /// A re-resolved set the proxy was not handed is installed in neither copy: the supervisor's
+    /// keeps the set in force, and with it the plugin that set's signer runs, which a replacement
+    /// would have retired. The plugin the re-resolution started goes with the set it was started
+    /// for.
+    #[test]
+    fn a_set_the_proxy_was_not_handed_is_dropped_with_its_plugin_and_the_copy_kept() {
+        let (old, old_plugin) = stand_in();
+        let creds = Arc::new(default_creds(vec![signed_by(&old, "key-one")], Vec::new()));
+        drop(old);
+        let started_plugin: Arc<std::sync::Mutex<Option<std::os::unix::net::UnixStream>>> =
+            Arc::default();
+        let slot = Arc::clone(&started_plugin);
+        let refresh = CredentialRefresh::new(
+            creds.clone(),
+            Box::new(move |_| {
+                let (new, new_plugin) = stand_in();
+                *slot.lock().unwrap() = Some(new_plugin);
+                Ok((vec![signed_by(&new, "key-two")], Vec::new()))
+            }),
+        )
+        .with_retire_after(std::time::Duration::ZERO);
+        let started = refresh.start().expect("a first refusal re-resolves");
+        assert!(refresh.finish(started, |_| false), "a set was offered");
+
+        match &creds.snapshot().injections[0].form {
+            Form::Signed(Signed { key, .. }) => assert_eq!(key, "key-one"),
+            _ => panic!("the supervisor's copy lost its signed injection"),
+        }
+        let mut byte = [0u8; 1];
+        old_plugin
+            .set_read_timeout(Some(std::time::Duration::from_millis(300)))
+            .unwrap();
+        match std::io::Read::read(&mut &old_plugin, &mut byte) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            other => panic!("the plugin of the set in force was let go: {other:?}"),
+        }
+        let new_plugin = started_plugin
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the re-resolution started a plugin");
+        new_plugin
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        assert_eq!(
+            std::io::Read::read(&mut &new_plugin, &mut byte).unwrap(),
+            0,
+            "the plugin the lost set was started for goes with it"
         );
     }
 
