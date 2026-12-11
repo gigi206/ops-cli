@@ -939,10 +939,9 @@ pub(crate) fn unbindable(value: &str) -> Option<&'static str> {
 /// `sbx plugins install` already built is used instead. Only the out-link is read here — a launch
 /// never builds — so the fallback costs one `readlink` and never stalls a secret on a nix build.
 fn resolve_programs(plugin: &CagePlan<'_>) -> io::Result<Vec<Program>> {
-    // The installed directory's name, which is the key provisioned out-links are filed under and
-    // the token `sbx plugins rm` takes — neither of them the manifest `name` the remedy also cites.
-    // `None` for a directory name that is not UTF-8, which no `sbx plugins install` produces: such a
-    // plugin has no provisioned programs to find, and the remedy names its path instead.
+    // The installed directory's name, which is the key provisioned out-links are filed under, not
+    // the manifest `name` the remedy also cites. `None` for a directory name that is not UTF-8,
+    // which no `sbx plugins install` produces: such a plugin has no provisioned programs to find.
     let dir_name = plugin.dir.file_name().and_then(|n| n.to_str());
     let mut out = Vec::with_capacity(plugin.grant.programs.len());
     for name in &plugin.grant.programs {
@@ -975,14 +974,10 @@ fn resolve_programs(plugin: &CagePlan<'_>) -> io::Result<Vec<Program>> {
             format!(
                 "the `{}` plugin needs the program `{name}`, which is not on sbx's PATH and has \
                  not been provisioned — install it (or add its directory to PATH), or name it in \
-                 `[plugin.{}] programs` as `{name} = \"nix:<attribute>\"` and build it with \
-                 `sbx plugins rm {}`, then install the plugin again",
+                 `[plugin.{}] programs` as `{name} = \"nix:<attribute>\"` and build it {}",
                 plugin.called,
                 plugin.configured_as,
-                // A hand-placed tree chooses its directory name: a line break in it is written out.
-                crate::diag::visible(
-                    &dir_name.map_or_else(|| plugin.dir.display().to_string(), str::to_string)
-                ),
+                crate::plugins::rebuild_remedy(plugin.dir),
             ),
         ));
     }
@@ -2889,29 +2884,45 @@ printf 'run-%s' "$n""#,
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
     }
 
-    /// A plugin directory whose name is not UTF-8 is named by its path in the remedy, rather than
-    /// by an empty token `sbx plugins rm` could not take.
+    /// A plugin directory `sbx plugins rm` cannot name — not UTF-8, outside the install-name
+    /// rules, or opening on a `-` — is named in the remedy by its path, written out, to move out of
+    /// the plugins directory by hand: the command given that name, or that path, is refused.
     #[test]
-    fn the_missing_program_refusal_names_a_non_utf8_directory_by_its_path() {
+    fn the_missing_program_refusal_names_a_directory_rm_cannot_take_by_its_path() {
         use std::os::unix::ffi::OsStrExt;
         let tmp = TmpDir::new();
-        let dir = tmp.path().join(std::ffi::OsStr::from_bytes(b"p\xff"));
-        std::fs::create_dir(&dir).unwrap();
-        let plugin = plugin_in(
-            &dir,
-            SandboxGrant {
-                programs: vec!["sbx-no-such-program".to_string()],
-                ..SandboxGrant::default()
-            },
-        );
-        let Err(err) = resolve_programs(&plan_for(&plugin, "test://x")) else {
-            panic!("a program that is on neither PATH nor the store must fail closed");
-        };
-        let msg = err.to_string();
-        assert!(
-            msg.contains(&format!("sbx plugins rm {}", dir.display())),
-            "{msg}"
-        );
+        let mut wrong = Vec::new();
+        for name in [
+            &b"p\xff"[..],
+            b"with space",
+            b"a\nsbx: note: forged",
+            b"-dash",
+        ] {
+            let dir = tmp.path().join(std::ffi::OsStr::from_bytes(name));
+            std::fs::create_dir(&dir).unwrap();
+            let plugin = plugin_in(
+                &dir,
+                SandboxGrant {
+                    programs: vec!["sbx-no-such-program".to_string()],
+                    ..SandboxGrant::default()
+                },
+            );
+            let Err(err) = resolve_programs(&plan_for(&plugin, "test://x")) else {
+                panic!("a program that is on neither PATH nor the store must fail closed");
+            };
+            let msg = err.to_string();
+            let by_hand = format!(
+                "by moving {} out of the plugins directory by hand",
+                crate::diag::visible_path(&dir)
+            );
+            if !msg.contains(&by_hand)
+                || msg.contains("`sbx plugins rm ")
+                || !msg.contains("then installing the moved copy")
+            {
+                wrong.push(msg);
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
@@ -3408,7 +3419,7 @@ printf 'run-%s' "$n""#,
             ),
             (
                 "a program on neither PATH nor the store",
-                "sbx plugins rm ",
+                "has not been provisioned",
                 resolve_programs(&plan_for(&missing, "test://x"))
                     .err()
                     .map(|e| e.to_string())

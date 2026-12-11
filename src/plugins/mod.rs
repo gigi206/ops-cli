@@ -402,27 +402,49 @@ impl ResolverPlugin {
 }
 
 /// A plugin's on-disk identity: the directory name, falling back to the manifest `name` only if
-/// it is not UTF-8, which discovery refuses, so a loaded plugin never reaches it. Shared by both
-/// plugin types, because every message whose remedy is a `sbx plugins rm` must spell the token
-/// that command takes — the manifest `name` may differ from it.
-fn dir_name_of<'a>(dir: &'a Path, name: &'a str) -> &'a str {
+/// it is not UTF-8, which discovery refuses, so a loaded plugin never reaches it. The plugin's
+/// origin record and its provisioned programs are filed under it. It is the token `sbx plugins rm`
+/// takes only where the command accepts the name at all, so a remedy that names the command spells
+/// [`removal_token`]'s answer instead; the manifest `name` may differ from both.
+pub(crate) fn dir_name_of<'a>(dir: &'a Path, name: &'a str) -> &'a str {
     dir.file_name().and_then(OsStr::to_str).unwrap_or(name)
 }
 
-/// The way out of a collision with the installed plugin at `dir`, as the clause a refusal ends on.
-/// `sbx plugins rm` names a plugin by its directory, and takes a name held to the install-name
+/// The token `sbx plugins rm` takes for the installed plugin at `dir`, or `None` when it takes
+/// none. The command names a plugin by its directory, and takes a name held to the install-name
 /// rules ([`validate_install_name`]) that does not open on a `-`, which it reads as an option. A
 /// tree placed by hand may be named otherwise, and a remedy naming the command for it would fail as
-/// well, so that tree is named by its path, written out, to remove by hand.
-pub(crate) fn removal_remedy(dir: &Path) -> String {
-    let token = dir
-        .file_name()
+/// well: such a tree is named by its path, written out, to remove by hand.
+pub(crate) fn removal_token(dir: &Path) -> Option<&str> {
+    dir.file_name()
         .and_then(OsStr::to_str)
-        .filter(|name| validate_install_name(name).is_ok() && !name.starts_with('-'));
-    match token {
+        .filter(|name| validate_install_name(name).is_ok() && !name.starts_with('-'))
+}
+
+/// The way out of a collision with the installed plugin at `dir`, as the clause a refusal ends on:
+/// the command where [`removal_token`] finds a token, else the path to remove by hand.
+pub(crate) fn removal_remedy(dir: &Path) -> String {
+    match removal_token(dir) {
         Some(name) => format!("remove it first with `sbx plugins rm {name}`"),
         None => format!(
             "`sbx plugins rm` cannot name its directory, so remove {} by hand first",
+            crate::diag::visible_path(dir)
+        ),
+    }
+}
+
+/// How the programs `[plugin.<name>] programs` configures for the installed plugin at `dir` are
+/// built, as the clause that follows "build it". Only an install builds them, and an install
+/// refuses a name already installed, so the plugin leaves the plugins directory and is installed
+/// again: with the command where [`removal_token`] finds a token, else moved out by hand from its
+/// path, written out, and installed from where it lands. Moved rather than removed, because a tree
+/// under a name the command does not take was placed by hand, and may be the only copy there is.
+pub(crate) fn rebuild_remedy(dir: &Path) -> String {
+    match removal_token(dir) {
+        Some(name) => format!("with `sbx plugins rm {name}`, then install the plugin again"),
+        None => format!(
+            "by moving {} out of the plugins directory by hand, since `sbx plugins rm` cannot \
+             name it, then installing the moved copy",
             crate::diag::visible_path(dir)
         ),
     }
@@ -5138,6 +5160,39 @@ mod tests {
         // Both are local installs — the same source — so the refusal offers the way to replace it
         // rather than only naming the collision.
         assert!(err.contains("then install it again"), "{err}");
+    }
+
+    /// The way to rebuild a plugin's configured programs names a way out of the plugins directory
+    /// that works for its directory: `sbx plugins rm` with the name it takes, else the path,
+    /// written out, to move by hand. One row per shape the command refuses, beside the one it
+    /// takes.
+    #[test]
+    fn a_rebuild_names_the_way_out_that_works_for_the_directory() {
+        use std::os::unix::ffi::OsStrExt;
+        let at = |name: &[u8]| Path::new("/d/plugins").join(OsStr::from_bytes(name));
+        assert_eq!(
+            rebuild_remedy(&at(b"kp-2.x_y")),
+            "with `sbx plugins rm kp-2.x_y`, then install the plugin again"
+        );
+        for name in [
+            &b"with space"[..],
+            b"-dash",
+            b".dot",
+            b"a\nsbx: note: forged",
+            b"p\xff",
+        ] {
+            let dir = at(name);
+            assert_eq!(removal_token(&dir), None, "{dir:?}");
+            assert_eq!(
+                rebuild_remedy(&dir),
+                format!(
+                    "by moving {} out of the plugins directory by hand, since `sbx plugins rm` \
+                     cannot name it, then installing the moved copy",
+                    crate::diag::visible_path(&dir)
+                ),
+                "{dir:?}"
+            );
+        }
     }
 
     /// Something other than a plugin directory under the name an install takes is refused with

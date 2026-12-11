@@ -848,29 +848,29 @@ fn provision_configured_programs(layout: &store::Layout, plugin_name: &str) -> E
     // plugin type shares. A resolver is indexed by its scheme and the others by their name, but
     // what is being provisioned here is the manifest's `programs`, which no index is about: every
     // kind runs a program, so every kind is searched.
-    let Some((programs, dir_name)) = registry
+    let Some((programs, dir_name, dir)) = registry
         .resolvers()
         .find(|p| p.name == plugin_name)
-        .map(|p| (&p.sandbox.programs, p.dir_name()))
+        .map(|p| (&p.sandbox.programs, p.dir_name(), p.dir.as_path()))
         .or_else(|| {
             registry
                 .brokers()
                 .find(|p| p.name == plugin_name)
-                .map(|p| (&p.sandbox.programs, p.dir_name()))
+                .map(|p| (&p.sandbox.programs, p.dir_name(), p.dir.as_path()))
         })
         .or_else(|| {
             registry
                 .signers()
                 .find(|p| p.name == plugin_name)
-                .map(|p| (&p.sandbox.programs, p.dir_name()))
+                .map(|p| (&p.sandbox.programs, p.dir_name(), p.dir.as_path()))
         })
     else {
         return ExitCode::SUCCESS;
     };
     let Some(resolved) = config_here(&format!(
         "`[plugin.{plugin_name}] programs` is not read, so nothing it names is built: if it names \
-         a program the plugin runs, run `sbx plugins rm {dir_name}` and install it again from a \
-         readable directory"
+         a program the plugin runs, build it {}, from a readable current directory",
+        plugins::rebuild_remedy(dir)
     )) else {
         return ExitCode::SUCCESS;
     };
@@ -2670,7 +2670,7 @@ fn plugins_info(key: Option<&str>, json: bool) -> ExitCode {
     outln!("    state:       {}", state_grant(p));
     print_shared_grant(
         &layout,
-        p.dir_name(),
+        &p.dir,
         &p.name,
         &p.sandbox,
         Some(&p.sandbox.brokers),
@@ -2749,13 +2749,12 @@ fn print_about(
 /// is ever printed for. What does reach the build is the two-step way out the install's own
 /// refusal names, remove and install again, which comes back through
 /// [`provision_configured_programs`].
-fn unbuilt_program_line(program: &str, attr: &str, dir_name: &str, err: &str, r: &str) -> String {
-    // Written out: the plugin's directory name is held to UTF-8 and nothing more. The program and
-    // the attribute are held to a charset where the manifest and the config are read.
+fn unbuilt_program_line(program: &str, attr: &str, dir: &Path, err: &str, r: &str) -> String {
+    // The program and the attribute are held to a charset where the manifest and the config are
+    // read; the plugin's directory is named as `sbx plugins rm` takes it, or written out.
     format!(
-        "{program} -> {err}nix:{attr} configured but not built{r} (build it with: sbx plugins rm \
-         {}, then install it again)",
-        diag::visible(dir_name)
+        "{program} -> {err}nix:{attr} configured but not built{r} (build it {})",
+        plugins::rebuild_remedy(dir)
     )
 }
 
@@ -2776,13 +2775,14 @@ fn unbuilt_program_line(program: &str, attr: &str, dir_name: &str, err: &str, r:
 /// where a resolver that cannot find its CLI does.
 fn print_grant_programs(
     layout: &store::Layout,
-    dir_name: &str,
+    dir: &Path,
     name: &str,
     programs: &[String],
     here: Option<&crate::config::Resolved>,
     err: &str,
     r: &str,
 ) {
+    let dir_name = plugins::dir_name_of(dir, name);
     if programs.is_empty() {
         outln!("    programs:    (none)");
         return;
@@ -2813,7 +2813,7 @@ fn print_grant_programs(
                 return format!("{name} -> {} (provisioned)", diag::visible_path(&path));
             }
             match configured.get(name) {
-                Some(attr) => unbuilt_program_line(name, attr, dir_name, err, r),
+                Some(attr) => unbuilt_program_line(name, attr, dir, err, r),
                 None => format!("{name} -> {err}not on PATH{r}"),
             }
         })
@@ -2836,7 +2836,7 @@ fn print_grant_programs(
 /// rule of the type.
 fn print_shared_grant(
     layout: &store::Layout,
-    dir_name: &str,
+    dir: &Path,
     name: &str,
     grant: &plugins::SandboxGrant,
     fences: Option<&[String]>,
@@ -2844,7 +2844,7 @@ fn print_shared_grant(
     pal: &style::Palette,
 ) {
     let (err, r) = (pal.err, pal.reset);
-    print_grant_programs(layout, dir_name, name, &grant.programs, here, err, r);
+    print_grant_programs(layout, dir, name, &grant.programs, here, err, r);
     print_grant_paths("allow_paths", &grant.allow_paths);
     print_grant_masks(&grant.mask_paths);
     print_grant_env("allow_env", &grant.allow_env);
@@ -3017,7 +3017,7 @@ fn info_broker(
     print_kind_path_rule("broker");
     print_shared_grant(
         layout,
-        p.dir_name(),
+        &p.dir,
         &p.name,
         &p.sandbox,
         None,
@@ -3086,7 +3086,7 @@ fn info_signer(
     print_kind_path_rule("signer");
     print_shared_grant(
         layout,
-        p.dir_name(),
+        &p.dir,
         &p.name,
         &p.sandbox,
         None,
@@ -3789,7 +3789,7 @@ mod tests {
     /// build is the sequence the install's own refusal names.
     #[test]
     fn a_program_configured_after_installing_is_told_a_sequence_that_can_run() {
-        let line = unbuilt_program_line("keepassxc-cli", "keepassxc", "kp", "", "");
+        let line = unbuilt_program_line("keepassxc-cli", "keepassxc", Path::new("/d/kp"), "", "");
         assert!(
             line.contains("sbx plugins rm kp"),
             "removing first is what makes the install that builds it possible: {line}"

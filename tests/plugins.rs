@@ -1155,6 +1155,130 @@ fn a_collision_with_a_plugin_placed_by_hand_names_a_way_out_that_works() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A program `[plugin.<name>] programs` configures after the install is built by taking the
+/// plugin out of the plugins directory and installing it again, and the way to build it names a way
+/// out that works. `sbx plugins info` names `sbx plugins rm` with the directory's name where the
+/// command takes it, and the directory, written out, to move out by hand where it does not: outside
+/// the install-name rules, or opening on a `-`. Every remedy it names is carried out: the command
+/// run, or the tree moved and the moved copy installed. An install that cannot read its
+/// configuration names the same way out, for a plugin installed under a name that opens on a `-`.
+#[test]
+fn the_way_to_build_a_configured_program_names_a_way_out_that_works() {
+    let src = TmpDir::new("plugins");
+    let forged = "sbx: note: forged";
+    let line_break = format!("a\n{forged}");
+    let with_program = |name: &str, scheme: &str| {
+        let dir = local_plugin(src.path(), name, scheme);
+        let manifest = dir.join("plugin.toml");
+        let mut text = std::fs::read_to_string(&manifest).unwrap();
+        text.push_str("[sandbox]\nprograms = [\"sbxnosuchprog\"]\n");
+        std::fs::write(&manifest, text).unwrap();
+        dir
+    };
+    let source = with_program("pass", "pass");
+    let mut wrong = Vec::new();
+    // What one remedy says, against the directory it is for: the command, run, or the path.
+    let mut judge = |row: &str, said: &str, home: &Path, dir: &Path, takes: bool| {
+        if said.lines().any(|l| l.starts_with(forged)) {
+            wrong.push(format!("{row}: a line reads as sbx's own:\n{said}"));
+        }
+        let named = said
+            .split_once("`sbx plugins rm ")
+            .and_then(|(_, rest)| rest.split_once('`'));
+        match named {
+            Some((token, _)) => {
+                let (rm, _, rm_err) = run_both(&["plugins", "rm", token], home);
+                if rm != 0 || dir.exists() {
+                    wrong.push(format!(
+                        "{row}: `sbx plugins rm {token}` exits {rm}, the directory stays: \
+                         {}:\n{said}{rm_err}",
+                        dir.exists()
+                    ));
+                }
+            }
+            None if takes => wrong.push(format!("{row}: the command is not named:\n{said}")),
+            None => {
+                let written = dir.display().to_string().replace('\n', "\\x0a");
+                if !said.contains(&format!(
+                    "by moving {written} out of the plugins directory by hand"
+                )) {
+                    wrong.push(format!(
+                        "{row}: neither the command nor {written} to move by hand:\n{said}"
+                    ));
+                    return;
+                }
+                // Carried out: the tree moved out, then the moved copy installed. The program
+                // stays unconfigured for that install, which would otherwise build it with nix.
+                let moved = home.join("moved");
+                std::fs::rename(dir, &moved).unwrap();
+                let _ = std::fs::remove_file(home.join("sbx/sbx.toml"));
+                let (code, _, install_err) = install_both(&moved, home);
+                if code != 0 {
+                    wrong.push(format!(
+                        "{row}: the moved copy does not install ({code}):\n{said}{install_err}"
+                    ));
+                }
+            }
+        }
+    };
+    for placed_as in ["by-hand", "with space", line_break.as_str(), "-dash"] {
+        let home = TmpDir::new("plugins");
+        install(&source, home.path());
+        let plugins = home.path().join("sbx/plugins");
+        let dir = plugins.join(placed_as);
+        std::fs::rename(plugins.join("pass"), &dir).unwrap();
+        std::fs::write(
+            home.path().join("sbx/sbx.toml"),
+            "[plugin.pass]\nprograms = { sbxnosuchprog = \"nix:hello\" }\n",
+        )
+        .unwrap();
+        let info = run(&["plugins", "info", "pass"], home.path());
+        let said = info
+            .lines()
+            .find(|l| l.contains("configured but not built"))
+            .unwrap_or(&info)
+            .to_string();
+        judge(
+            &format!("info, {placed_as:?}"),
+            &said,
+            home.path(),
+            &dir,
+            placed_as == "by-hand",
+        );
+    }
+
+    // The install's own remedy, reached when the current directory is gone and so no configuration
+    // is read, for a plugin installed under a name the command reads as an option.
+    let home = TmpDir::new("plugins");
+    let gone = home.path().join("gone");
+    std::fs::create_dir(&gone).unwrap();
+    let dashed = with_program("-dash", "dash");
+    let cmd = sbx(&[], home.path());
+    let out = Command::new("sh")
+        .args([
+            "-c",
+            "cd \"$1\" && rmdir \"$1\" && exec \"$2\" plugins install \"$3\"",
+            "sh",
+        ])
+        .arg(&gone)
+        .arg(env!("CARGO_BIN_EXE_sbx"))
+        .arg(&dashed)
+        .envs(cmd.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+        .output()
+        .expect("spawn sh");
+    let said = String::from_utf8_lossy(&out.stderr).to_string();
+    let dir = home.path().join("sbx/plugins/-dash");
+    if !dir.is_dir() || !said.contains("is not read") {
+        wrong.push(format!(
+            "install from a directory that is gone: not reached ({}):\n{said}",
+            out.status
+        ));
+    } else {
+        judge("install, \"-dash\"", &said, home.path(), &dir, false);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn a_plugin_edited_after_install_is_reported_by_every_inspection_path() {
     let home = TmpDir::new("plugins");
