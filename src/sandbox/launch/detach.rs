@@ -542,12 +542,13 @@ fn note_trust_drops(
 
 /// The trust-drop warnings of a launch, redacted, in the order they were produced.
 ///
-/// `needles` redacts each note the way [`crate::sandbox::notify_sink`] redacts the very same string on its
-/// way to the desktop. No producer of a trust-drop warning interpolates agent-chosen text today —
-/// they carry a layer label, a caller-spelled field phrase, a bind count, plugin table names and a
-/// nix tool name — so this is a no-op on every string it currently sees. It is here for the producer
-/// added later: [`crate::config::is_trust_drop`] matches on the remedy a warning closes on rather
-/// than on any one reason's wording, so a new one that closes on it flows into this writer without
+/// `needles` redacts each note the way [`crate::sandbox::notify_sink`] redacts the very same string
+/// on its way to the desktop. A trust-drop warning quotes what the project file spells: a bind's
+/// path, the name of a bundle, of a package, of a `[broker.*]` or `[plugin.*]` table. The project
+/// tree is writable from the cage, so a note can repeat whatever the cage wrote there, and the
+/// redaction keeps a credential of the needle set out of the log as it keeps it out of the
+/// notification. [`crate::config::is_trust_drop`] matches on the remedy a warning closes on rather
+/// than on any one reason's wording, so a producer added later flows into this writer without
 /// anyone revisiting it. A launch that needs no guard carries no needle set, and then the note goes
 /// out as the terminal already had it.
 ///
