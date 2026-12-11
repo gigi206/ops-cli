@@ -9337,12 +9337,28 @@ fn a_trusted_devices_grant_binds_a_host_device_into_the_cage() {
     );
 }
 
+/// What sbx warned of the best-effort provisioning a launch went on without, for the skip line that
+/// counts what it left unproven: the warning lines themselves, or that there were none.
+fn provisioning_warnings(out: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let warned: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.contains("could not be provisioned"))
+        .collect();
+    if warned.is_empty() {
+        "sbx warned of no provisioning".to_string()
+    } else {
+        warned.join(" ")
+    }
+}
+
 /// A trusted `gpu = true` threads the GPU hole's device grant and `/sys` DRM subtree into the cage,
 /// gated by trust. The firm teeth are network-independent: the render node `/dev/dri` and the
 /// `/sys/class/drm` index are ABSENT under an untrusted (dropped) posture and PRESENT once trusted —
 /// the whole gpu→launch→`--dev-bind-try`/`--ro-bind` thread a `build_spec` unit test cannot reach.
-/// The mesa driver env is best-effort (its provisioning may not reach the cache in this env), so it
-/// is reported, not asserted; `driver_env` is unit-tested and the full render is proven live.
+/// The mesa driver env is best-effort: sbx warns and launches without it when its download fails,
+/// so its absence is counted as a skip quoting that warning; `driver_env` is unit-tested and the
+/// full render is proven live.
 ///
 /// Skips if the host has no GPU render node or cannot sandbox.
 #[test]
@@ -9433,27 +9449,28 @@ fn a_trusted_gpu_posture_grants_the_render_node_and_sys_to_the_cage() {
         stdout.contains("SYS-PRESENT"),
         "the trusted `gpu = true` posture must bind the /sys DRM subtree into the cage:\n{stdout}"
     );
-    // The mesa driver env is best-effort (provisioning may not reach the cache here) — reported, not
-    // asserted, since a missing closure degrades to software rendering rather than a launch failure.
-    eprintln!(
-        "gpu e2e: mesa driver env {}",
-        if stdout.contains("ENV-SET") {
-            "reached the cage"
-        } else {
-            "was not provisioned (best-effort)"
-        }
-    );
+    // A mesa that could not be fetched degrades to software rendering rather than failing the
+    // launch, so its absence is not asserted against. It is counted all the same: `cargo test`
+    // keeps a passing test's stderr to itself, and a line printed here is read by no run.
+    if !stdout.contains("ENV-SET") {
+        skip_unreachable!(
+            "gpu e2e: the mesa driver env did not reach the cage, so the driver path is unproven \
+             ({})",
+            provisioning_warnings(&out)
+        );
+    }
 }
 
 /// A trusted `audio = true` binds the host PulseAudio socket into the cage and wires the ALSA→pulse
 /// shim, gated by trust. The firm teeth are network-independent: the cage socket `/run/sbx-pulse` and
 /// `PULSE_SERVER` are ABSENT under an untrusted (dropped) posture and PRESENT once trusted — the whole
 /// audio→launch→`--ro-bind` thread a `build_spec` unit test cannot reach. The shim (the `asound.conf`
-/// bind + `ALSA_*` env) and a REAL `arecord` capture through it are best-effort (they need the
-/// userspace provisioned AND a live microphone), so they are reported, not asserted; the shim
-/// mechanism is proven separately (an ALSA client captures via the pulse socket in a hermetic cage),
-/// and a real voice-mode recording in a shipped CLI is the live user ship-gate. Skips if the host has
-/// no PulseAudio socket or cannot sandbox.
+/// bind + `ALSA_*` env) is best-effort: sbx warns and launches without it when its download fails,
+/// so its absence is counted as a skip quoting that warning. A REAL `arecord` capture through it
+/// needs a live microphone as well, and is printed only. The shim mechanism is proven separately
+/// (an ALSA client captures via the pulse socket in a hermetic cage), and a real voice-mode
+/// recording in a shipped CLI is the live user ship-gate. Skips if the host has no PulseAudio
+/// socket or cannot sandbox.
 #[test]
 fn a_trusted_audio_posture_binds_the_pulseaudio_socket_into_the_cage() {
     let host_socket = std::env::var("XDG_RUNTIME_DIR")
@@ -9546,39 +9563,38 @@ fn a_trusted_audio_posture_binds_the_pulseaudio_socket_into_the_cage() {
         stdout.contains("ENV-SET"),
         "the trusted `audio = true` posture must set PULSE_SERVER:\n{stdout}"
     );
-    // The ALSA→pulse shim + a real capture are best-effort (need provisioning + a live mic here) —
-    // reported, not asserted, since a missing closure or absent mic degrades to no-audio rather than
-    // a launch failure. A `CAPTURED-<bytes>` line is the full sbx-wired shim proven end-to-end.
+    // A shim that could not be fetched leaves an ALSA client without audio rather than failing the
+    // launch, so its absence is not asserted against. It is counted all the same: `cargo test`
+    // keeps a passing test's stderr to itself, and a line printed here is read by no run. A real
+    // capture needs a live microphone too, which a host lacks through no fault of sbx's, so it is
+    // printed only, for a run with `--nocapture`: a `CAPTURED-<bytes>` line is the full sbx-wired
+    // shim proven end-to-end.
+    if !(stdout.contains("ASOUND-PRESENT") && stdout.contains("ALSAENV-SET")) {
+        skip_unreachable!(
+            "audio e2e: the ALSA→PulseAudio shim did not reach the cage, so an ALSA client's \
+             capture is unproven ({})",
+            provisioning_warnings(&out)
+        );
+    }
     let capture = stdout
         .lines()
         .find(|l| l.starts_with("CAPTURED-") || *l == "CAPTURE-FAILED")
         .unwrap_or("CAPTURE-?");
-    eprintln!(
-        "audio e2e: ALSA shim asound.conf={} env={}, real capture: {capture}",
-        if stdout.contains("ASOUND-PRESENT") {
-            "bound"
-        } else {
-            "absent (best-effort)"
-        },
-        if stdout.contains("ALSAENV-SET") {
-            "set"
-        } else {
-            "unset (best-effort)"
-        },
-    );
+    eprintln!("audio e2e: real capture: {capture}");
 }
 
 /// A trusted `audio = true` also equips a Python **PortAudio** tool (`sounddevice`) — the third audio
 /// client kind, distinct from the ALSA-direct path the `arecord` e2e above covers (that one passed
 /// while PortAudio was broken — the false-green this test closes). The firm, network-independent
 /// teeth: the `find_library` shim `/opt/sbx/audio-pyshim/sitecustomize.py` is ABSENT under an
-/// untrusted (dropped) posture — the shim is gated by trust. When provisioning succeeds (needs the nix
-/// cache), the test installs an UNPATCHED PyPI `sounddevice` and asserts it imports: that exercises
-/// the real PortAudio path — the shim resolving `libportaudio.so.2` off `LD_LIBRARY_PATH`, which the
-/// stock hermetic `find_library` (no ldconfig/gcc/ld) cannot. A real recorded sample needs a live mic,
-/// so it is reported, not asserted. App-agnostic: a generic project with `nix:python312` + PyPI
-/// `sounddevice`, never a shipped profile. Skips if the host has no PulseAudio socket or cannot
-/// sandbox.
+/// untrusted (dropped) posture — the shim is gated by trust. When provisioning fails, sbx warns and
+/// launches without the shim, and the test counts a skip quoting that warning. When it succeeds
+/// (needs the nix cache), the test installs an UNPATCHED PyPI `sounddevice` and asserts it imports:
+/// that exercises the real PortAudio path — the shim resolving `libportaudio.so.2` off
+/// `LD_LIBRARY_PATH`, which the stock hermetic `find_library` (no ldconfig/gcc/ld) cannot. A real
+/// recorded sample needs a live mic, so it is printed only. App-agnostic: a generic project with
+/// `nix:python312` + PyPI `sounddevice`, never a shipped profile. Skips if the host has no
+/// PulseAudio socket or cannot sandbox.
 #[test]
 fn a_trusted_audio_posture_equips_a_python_portaudio_tool() {
     let host_socket = std::env::var("XDG_RUNTIME_DIR")
@@ -9684,9 +9700,9 @@ fi"#;
     // When PortAudio provisioned (best-effort — needs the nix cache), the whole path must hold: the
     // shim is bound, PYTHONPATH points at it, portaudio is on the loader path, and — unless offline —
     // an UNPATCHED PyPI `sounddevice` imports through the shim. These are the teeth on the PortAudio
-    // path (not the ALSA-direct one); they degrade when the cache is unreachable (PYSHIM-ABSENT),
-    // and an install that did not run (PA-NOT-INSTALLED) is counted as a skip quoting `uv`'s own
-    // error, since its import is then unproven.
+    // path (not the ALSA-direct one); they degrade when the cache is unreachable (PYSHIM-ABSENT)
+    // and when an install did not run (PA-NOT-INSTALLED), and each is counted as a skip quoting
+    // the failure's own words, sbx's warning or `uv`'s error, since the import is then unproven.
     if stdout.contains("PYSHIM-PRESENT") {
         assert!(
             stdout.contains("PYTHONPATH-SET"),
@@ -9707,6 +9723,12 @@ fi"#;
                  find_library shim + libportaudio integration is broken:\n{stdout}"
             ),
         }
+    } else {
+        skip_unreachable!(
+            "PortAudio e2e: the PortAudio shim did not reach the cage, so a Python PortAudio \
+             tool's import is unproven ({})",
+            provisioning_warnings(&out)
+        );
     }
     let devices = stdout
         .lines()
