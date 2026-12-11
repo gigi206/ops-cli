@@ -487,6 +487,9 @@ pub(super) fn single_threaded() -> io::Result<()> {
 ///
 /// With a tap, this process stays: it is the tap's parent, the tap dies with it
 /// (`PR_SET_PDEATHSIG`), and it dies with the holder, which by then is the cage's bwrap.
+///
+/// Once bwrap is reporting, this process ends only through [`end`], which reads that report to its
+/// end after the cage is released.
 fn configure(holder: libc::pid_t, info: OwnedFd, block: OwnedFd, tap: Option<&TapWiring>) -> ! {
     let mut keep = vec![info.as_raw_fd(), block.as_raw_fd()];
     // The tap's end of the report channel, which the configurer hands the tap it starts.
@@ -506,16 +509,16 @@ fn configure(holder: libc::pid_t, info: OwnedFd, block: OwnedFd, tap: Option<&Ta
                 tap.is_some(),
                 &format!("bwrap did not report its sandbox ({e})"),
             );
-            release(block);
+            release(block, info);
         }
     };
-    finish_report(info);
+    finish_report(&info);
     if let Err(e) = join_netns(child, holder) {
         unconfigured(
             tap.is_some(),
             &format!("the cage's network namespace could not be joined ({e})"),
         );
-        release(block);
+        release(block, info);
     }
     // Joining a user namespace changed this process's credentials, which clears the parent-death
     // signal armed above; it is armed again for the credentials it now runs with.
@@ -536,14 +539,40 @@ fn configure(holder: libc::pid_t, info: OwnedFd, block: OwnedFd, tap: Option<&Ta
     if let Some(mut tap) = tap {
         let _ = tap.wait();
     }
-    std::process::exit(0);
+    end(info)
 }
 
-/// Release the cage unconfigured and end the configurer. Closing the block pipe is enough to
-/// release it; the byte is written first so bwrap reads a release rather than an end.
-fn release(block: OwnedFd) -> ! {
+/// Release the cage unconfigured and end the configurer ([`end`]). Closing the block pipe is enough
+/// to release it; the byte is written first so bwrap reads a release rather than an end.
+fn release(block: OwnedFd, info: OwnedFd) -> ! {
     let _ = write_byte(&block);
     drop(block);
+    end(info)
+}
+
+/// End the configurer, once bwrap's `--info-fd` report has been read to its end.
+///
+/// This process holds the report's only reading end, and closing it under a bwrap still writing
+/// has bwrap's next write meet a pipe with no reader, at `SIGPIPE`'s default ([`finish_report`]).
+/// Before its command, bwrap has not yet tied its child's life to its own: dead of the signal
+/// there, it leaves that child waiting on it for good, holding the launch's streams. The configurer
+/// stops waiting on the report after [`CHILD_PID_TIMEOUT`], to release the cage unconfigured or to
+/// configure it without the report's end, but an exit would close the pipe all the same. So every
+/// way out of it comes through here, and reads the report to its end first.
+///
+/// That read has no deadline, since one would reopen the hole. It ends when bwrap closes its end,
+/// once the report is written, or dies, which closes it too. The cage is released before it, so a
+/// configurer waiting here never holds the cage.
+fn end(info: OwnedFd) -> ! {
+    let mut buf = [0u8; 512];
+    loop {
+        // SAFETY: `buf` is a live buffer of the length passed.
+        let n = unsafe { libc::read(info.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n == 0 || (n < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted) {
+            break;
+        }
+    }
+    drop(info);
     std::process::exit(0);
 }
 
@@ -687,7 +716,7 @@ fn read_child_pid(info: &OwnedFd, timeout: std::time::Duration) -> io::Result<li
 /// is a few hundred bytes, and the pid is its first member.
 const INFO_REPORT_MAX: usize = 64 * 1024;
 
-/// Read the rest of bwrap's `--info-fd` report, to its end, before the reading end is closed.
+/// Read the rest of bwrap's `--info-fd` report, to its end, before the namespace is configured.
 ///
 /// bwrap writes the report in several writes — the child's pid, then the ids of its namespaces,
 /// then the closing brace — and the pid is all [`read_child_pid`] waits for. A reading end closed
@@ -695,9 +724,9 @@ const INFO_REPORT_MAX: usize = 64 * 1024;
 /// bwrap `SIGPIPE` at its default ([`super::memfd::default_signals_across_exec`]): bwrap, and the
 /// cage with it, would die of the signal before running anything, whenever the configurer won the
 /// race. bwrap closes its end once the report is written, so the end is near; a report that does
-/// not end within [`CHILD_PID_TIMEOUT`] leaves the reading end open for the rest of this process
-/// rather than closed under a bwrap still writing.
-fn finish_report(info: OwnedFd) {
+/// not end within [`CHILD_PID_TIMEOUT`] is left to [`end`], which reads it to its end before this
+/// process exits, rather than closed under a bwrap still writing.
+fn finish_report(info: &OwnedFd) {
     let deadline = std::time::Instant::now() + CHILD_PID_TIMEOUT;
     let mut buf = [0u8; 512];
     loop {
@@ -711,14 +740,12 @@ fn finish_report(info: OwnedFd) {
         // SAFETY: `pfd` is one live `pollfd` the call reads and writes.
         let ready = unsafe { libc::poll(&mut pfd, 1, ms) };
         if ready == 0 || left.is_zero() {
-            std::mem::forget(info);
             return;
         }
         if ready < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            std::mem::forget(info);
             return;
         }
         // SAFETY: `buf` is a live buffer of the length passed.
@@ -727,7 +754,6 @@ fn finish_report(info: OwnedFd) {
             return;
         }
         if n < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            std::mem::forget(info);
             return;
         }
     }

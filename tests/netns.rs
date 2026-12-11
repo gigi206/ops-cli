@@ -227,15 +227,21 @@ fn a_program_on_path_is_one_this_process_may_execute() {
 /// certain: it becomes `bwrap`, while a copy of it left behind writes bwrap's report to the holder
 /// in the pieces bwrap writes it, with a pause after the first namespace id. It `exec`s `bwrap`
 /// rather than starting it, so the process the report names is a child of the process the holder
-/// started, as the holder checks it is. The copy ignores `SIGPIPE` and records in `dir/unread` each
-/// piece it could not write, the pipe having no reader.
+/// started, as the holder checks it is. The copy ignores `SIGPIPE`, records in `dir/unread` each
+/// piece it could not write, the pipe having no reader, and marks `dir/done` once it has written
+/// the last one.
 ///
 /// The copy holds the holder's output streams until it ends, so a test reading that output waits
 /// for it. A `bwrap` that never writes a whole report — one that does not start, or that fails
 /// before reporting — would keep it waiting for good, and the copy running long after the test, so
 /// it gives up once the stand-in has run `give_up` seconds, and says so on the holder's error
-/// stream.
-fn report_stand_in(dir: &TmpDir, bwrap: &std::path::Path, give_up: u32) -> std::path::PathBuf {
+/// stream. The pause after the first namespace id lasts `pause` seconds.
+fn report_stand_in(
+    dir: &TmpDir,
+    bwrap: &std::path::Path,
+    give_up: u32,
+    pause: u32,
+) -> std::path::PathBuf {
     let slow = dir.join("slow-bwrap");
     // Every path is a shell word (`common::sh`): the fixture root comes from the environment, and a
     // quote or a `$` in it would otherwise end a string early or run as code.
@@ -258,14 +264,16 @@ rest=${{whole#"$pid_part"}}
 tail_ns=${{rest#,}}; first_ns=",${{tail_ns%%,*}}"
 printf '%s' "$pid_part" >&"$info" || echo first >>{unread}
 printf '%s' "$first_ns" >&"$info" || echo second >>{unread}
-sleep 1
+sleep {pause}
 printf '%s\n' "${{rest#"$first_ns"}}" >&"$info" || echo rest >>{unread}
+: >{done}
 ) &
 exec {bwrap} --info-fd 9 --block-fd "$block" "$@" 9>{report} {{info}}>&-
 "#,
         bwrap = common::sh(bwrap),
         report = common::sh(&dir.join("report")),
         unread = common::sh(&dir.join("unread")),
+        done = common::sh(&dir.join("done")),
     );
     std::fs::write(&slow, script).expect("write the stand-in");
     {
@@ -294,7 +302,7 @@ fn the_holder_waits_for_the_whole_bwrap_report() {
     let unread = dir.join("unread");
     // bwrap reports within moments of starting; the bound only keeps a bwrap that never does from
     // holding the test.
-    let slow = report_stand_in(&dir, &bwrap, 30);
+    let slow = report_stand_in(&dir, &bwrap, 30, 1);
     let cmd = ["/bin/sh", "-c", "echo ran"].map(OsString::from);
     let mut argv = holder_argv(&bwrap, &cmd);
     argv[0] = slow.into();
@@ -341,7 +349,7 @@ fn the_report_stand_in_gives_up_on_a_bwrap_that_never_starts() {
     std::fs::set_permissions(&unrunnable, std::fs::Permissions::from_mode(0o644))
         .expect("make the bwrap unrunnable");
     let mut argv = holder_argv(&unrunnable, &[OsString::from("/bin/true")]);
-    argv[0] = report_stand_in(&dir, &unrunnable, 1).into();
+    argv[0] = report_stand_in(&dir, &unrunnable, 1, 1).into();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_sbx"));
     cmd.args(["__netns-holder", "--"]).args(argv);
     // The race test reads the holder's output with `output`, which waits for every holder of the
@@ -731,6 +739,120 @@ fn the_holder_names_the_argument_it_refused() {
     assert!(
         stderr.contains("`--report-fd` 1 is one of the standard three")
             && !stderr.contains("no `--`"),
+        "{stderr}"
+    );
+}
+
+/// A configurer that gives up on bwrap's report still reads it to its end before it exits.
+///
+/// It gives up on a report that runs past its bound without naming a child, or that names none in
+/// time, and releases the cage unconfigured. Its exit then closed the report's only reading end, so
+/// bwrap's next write met a pipe with no reader and bwrap died of `SIGPIPE` before tying its
+/// child's life to its own: the child stayed for good. The stand-in plays bwrap without one: it
+/// writes past the bound, waits for the release, then writes two last pieces a pause apart, and
+/// records each that met no reader. Only those two are asserted on, the long write before them
+/// being cut short or not depending on when the configurer stopped reading it.
+#[test]
+fn a_configurer_that_gives_up_on_the_report_reads_it_to_its_end() {
+    let dir = TmpDir::new("netns-report-end");
+    let unread = dir.join("unread");
+    let stand_in = dir.join("bwrap");
+    let script = format!(
+        r#"#!/bin/bash
+[ "$1" = --info-fd ] && [ "$3" = --block-fd ] || exit 99
+info=$2; block=$4
+trap '' PIPE
+head -c 70000 /dev/zero | tr '\0' x >&"$info" 2>/dev/null
+read -r -n 1 -t 10 _ <&"$block" || echo release >>{unread}
+exec {{block}}<&-
+sleep 0.3
+printf 'a' >&"$info" || echo first >>{unread}
+sleep 0.3
+printf '}}\n' >&"$info" || echo last >>{unread}
+exec {{info}}>&-
+echo ran
+"#,
+        unread = common::sh(&unread),
+    );
+    std::fs::write(&stand_in, script).expect("write the stand-in");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755))
+            .expect("make the stand-in executable");
+    }
+    let out = holder_output(
+        Command::new(env!("CARGO_BIN_EXE_sbx"))
+            .args(["__netns-holder", "--"])
+            .arg(&stand_in),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("did not report its sandbox"),
+        "the configurer gave up on the report: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&unread).unwrap_or_default(),
+        "",
+        "the cage was not released, or a piece of the report met no reader: {stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "ran",
+        "{stderr}"
+    );
+}
+
+/// A report whose end comes after the configurer stopped waiting for it is still read to its end.
+///
+/// The configurer waits ten seconds (`CHILD_PID_TIMEOUT`) for the end of bwrap's report before it
+/// configures the namespace without it. It then released the cage and, with no tap to serve,
+/// exited, closing the report's only reading end under a bwrap still writing. The stand-in
+/// [`report_stand_in`] pauses twelve seconds after the first namespace id, past that wait, and
+/// the command, once released, waits for the copy to have written the last piece, so the bwrap the
+/// configurer dies with is still running then, as the bwrap writing it would be. Twelve seconds is
+/// the floor this test costs; a piece the copy records as unread is the failure.
+#[test]
+fn a_report_that_ends_after_the_configurer_stopped_waiting_is_still_read_to_its_end() {
+    let Some(bwrap) = common::bwrap_on_path() else {
+        skip_incapable!("skipping the late end of a bwrap report: no bwrap on PATH");
+        return;
+    };
+    let dir = TmpDir::new("netns-report-late");
+    let unread = dir.join("unread");
+    let slow = report_stand_in(&dir, &bwrap, 30, 12);
+    // Bounded at thirty seconds, so a copy that never writes fails the run rather than holding it.
+    let wait = format!(
+        "i=0; while [ ! -e {done} ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; echo ran",
+        done = common::sh(&dir.join("done"))
+    );
+    let cmd = [
+        OsString::from("/bin/sh"),
+        OsString::from("-c"),
+        OsString::from(wait),
+    ];
+    let mut argv = holder_argv(&bwrap, &cmd);
+    argv[0] = slow.into();
+    let out = holder_output(
+        Command::new(env!("CARGO_BIN_EXE_sbx"))
+            .args(["__netns-holder", "--"])
+            .args(argv),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("could not be joined") {
+        skip_incapable!(
+            "skipping the late end of a bwrap report: the holder could not join the namespace ({})",
+            stderr.trim()
+        );
+        return;
+    }
+    assert_eq!(
+        std::fs::read_to_string(&unread).unwrap_or_default(),
+        "",
+        "the configurer closed the report before its end, so these pieces met no reader: {stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "ran",
         "{stderr}"
     );
 }
