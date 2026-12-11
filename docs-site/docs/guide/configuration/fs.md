@@ -228,11 +228,13 @@ A **symbolic link** on the way to any of these refuses the launch, naming the li
 leads: `.git` itself, `.git/hooks`, `.git/config`, a directory above the one `core.hooksPath`
 names, a directory on the way to a file git includes, or one on the way to what a file git
 reads a repository's place from names: the `gitdir:` of a `.git` file, a linked worktree's
-`commondir` and its `gitdir`. sbx protects each of these paths by
-laying a read-only mount on what it resolves to at launch, and a link where the cage writes, in
-the project or in a read-write bind, is a name the cage could point elsewhere during the
-session, after which your git would read what the link names instead. The refusal names a form
-sbx holds in place. For a hooks directory kept in the tree, remove the `.git/hooks` link and
+`commondir` and its `gitdir`. sbx protects each of these paths by laying a read-only mount on
+what it resolves to at launch, and a link where the cage writes, in the project or in a
+read-write bind, is a name the cage could point elsewhere during the session, after which your
+git would read what the link names instead. The refusal names a form sbx holds in place: for a
+linked worktree's `commondir` and for the `.git` file of another worktree, the value git writes
+there, `../..` and `gitdir:` followed by the worktree's directory under `.git/worktrees`.
+For a hooks directory kept in the tree, remove the `.git/hooks` link and
 point `core.hooksPath` at the directory (`git config core.hooksPath .githooks`). For a
 configuration file kept in the tree, give the repository a `.git/config` of its own that
 includes it (`git config include.path ../repo.gitconfig`). `git_writable` lifts this along
