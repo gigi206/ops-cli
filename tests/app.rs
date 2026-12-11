@@ -2479,8 +2479,9 @@ fn sbx_app_rm_purge_over_an_unreadable_projects_directory_is_not_clean() {
     }
 }
 
-/// An app's homes are found under `projects/` and `apps/`: a listing, or a prune of every
-/// installed app, that cannot read either fails rather than saying an app has nothing on disk.
+/// An app's homes are found under `projects/`, in a project's tree, and under `apps/`: a listing,
+/// or a prune of every installed app, that cannot read one of those fails rather than saying an app
+/// has nothing on disk.
 #[test]
 fn sbx_app_list_and_prune_fail_over_an_unreadable_projects_directory() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -2488,11 +2489,23 @@ fn sbx_app_list_and_prune_fail_over_an_unreadable_projects_directory() {
     let sbx_dir = fx.data_home.path().join("sbx");
     touch_under(&sbx_dir.join("projects/testproj/apps/claude/home/state"));
     touch_under(&sbx_dir.join("apps/codex/home/state"));
-    for hidden in ["projects", "apps"] {
+    // Each directory of homes refused whole, `projects/` listed but not entered, and one tree's
+    // apps refused.
+    for (hidden, refused) in [
+        ("projects", 0o000),
+        ("apps", 0o000),
+        ("projects", 0o444),
+        ("projects/testproj/apps", 0o000),
+    ] {
         let dir = sbx_dir.join(hidden);
         let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m));
-        mode(0o000).unwrap();
-        if std::fs::read_dir(&dir).is_ok() {
+        mode(refused).unwrap();
+        let shut = if hidden == "apps" {
+            dir.clone()
+        } else {
+            sbx_dir.join("projects/testproj/apps")
+        };
+        if std::fs::read_dir(&shut).is_ok() {
             mode(0o700).unwrap();
             skip_incapable!("running as root, which reads a directory its mode refuses");
             return;
@@ -2509,7 +2522,7 @@ fn sbx_app_list_and_prune_fail_over_an_unreadable_projects_directory() {
             assert!(
                 out.status.code() == Some(1)
                     && String::from_utf8_lossy(&out.stderr).contains("cannot read"),
-                "{args:?} read an unreadable {hidden}/ as holding no home: {}",
+                "{args:?} read {hidden} at {refused:o} as holding no home: {}",
                 text(out)
             );
         }

@@ -1090,9 +1090,10 @@ fn pool_holds_a_tool(pool: &Path) -> bool {
 ///
 /// [`app_home_dirs`]: super::inspect::app_home_dirs
 ///
-/// A data directory with no `apps/` or no `projects/` yet holds no home there. One that cannot be
-/// read is an error, which names it: the homes in it are installed too, and a list without them
-/// would say an app has nothing on disk while its login state is still there.
+/// A data directory with no `apps/` or no `projects/` yet, and a project tree with no `apps/`,
+/// hold no home there. One of those that cannot be read, or a `home/` that cannot be looked at, is
+/// an error which names it: the homes in it are installed too, and a list without them would say
+/// an app has nothing on disk while its login state is still there.
 pub(crate) fn installed_app_homes(data_dir: &Path) -> io::Result<Vec<InstalledApp>> {
     use std::collections::BTreeMap;
     // name -> (global_bytes, project_homes, project_pools, project_bytes)
@@ -1112,7 +1113,7 @@ pub(crate) fn installed_app_homes(data_dir: &Path) -> io::Result<Vec<InstalledAp
             if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 continue;
             }
-            if !entry.path().join("home").is_dir() {
+            if !directory_at(&entry.path().join("home"))? {
                 continue;
             }
             if let Some(name) = entry.file_name().to_str() {
@@ -1129,7 +1130,7 @@ pub(crate) fn installed_app_homes(data_dir: &Path) -> io::Result<Vec<InstalledAp
             if !project.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 continue;
             }
-            let Ok(entries) = std::fs::read_dir(project.path().join("apps")) else {
+            let Some(entries) = listed(project.path().join("apps"))? else {
                 continue;
             };
             for entry in entries.flatten() {
@@ -1140,7 +1141,7 @@ pub(crate) fn installed_app_homes(data_dir: &Path) -> io::Result<Vec<InstalledAp
                     let path = entry.path();
                     let bytes = tree_size(&path);
                     let e = apps.entry(name.to_string()).or_default();
-                    if path.join("home").is_dir() {
+                    if directory_at(&path.join("home"))? {
                         e.1 += 1;
                     } else if pool_holds_a_tool(&path.join("mise")) {
                         e.2 += 1;
@@ -5511,6 +5512,51 @@ done"#,
         assert!(demo_app.project_bytes > 0);
     }
 
+    /// A project tree whose `apps` cannot be listed, and a `home` that cannot be looked at, fail
+    /// the listing by name rather than leave the homes there out of it. A tree with no `apps`, a
+    /// tree where the app never ran, and an entry beside the trees that is not one, hide nothing.
+    /// Both failures are staged so that they hold for every uid: a file where `apps` is listed, and
+    /// a `home` that is a loop of links.
+    #[test]
+    fn installed_app_homes_is_an_error_over_a_tree_it_cannot_read() {
+        let data = TmpDir::new();
+        let d = data.path();
+        mk_home(&d.join("apps/demo-app/home"));
+        mk_home(&d.join("projects/p1/apps/other-app/home"));
+        std::fs::create_dir_all(d.join("projects/p3")).unwrap();
+        std::fs::write(d.join("projects/stray"), b"").unwrap();
+        let names =
+            |apps: Vec<InstalledApp>| -> Vec<String> { apps.into_iter().map(|a| a.name).collect() };
+        assert_eq!(
+            names(installed_app_homes(d).expect("every place is readable")),
+            ["demo-app", "other-app"]
+        );
+
+        let p2 = d.join("projects/p2");
+        std::fs::create_dir_all(&p2).unwrap();
+        std::fs::write(p2.join("apps"), b"").unwrap();
+        let err = installed_app_homes(d)
+            .err()
+            .expect("a tree's apps cannot be listed");
+        assert!(
+            err.to_string()
+                .contains(&p2.join("apps").display().to_string()),
+            "{err}"
+        );
+        std::fs::remove_dir_all(&p2).unwrap();
+
+        let looped = d.join("projects/p1/apps/looped/home");
+        std::fs::create_dir_all(looped.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("home", &looped).unwrap();
+        let err = installed_app_homes(d)
+            .err()
+            .expect("a home cannot be looked at");
+        assert!(
+            err.to_string().contains(&looped.display().to_string()),
+            "{err}"
+        );
+    }
+
     #[test]
     fn installed_app_homes_is_empty_without_a_data_tree() {
         let data = TmpDir::new();
@@ -5947,6 +5993,7 @@ done"#,
                 .map(|e| e.to_string())
                 .unwrap_or_default(),
             err(installed_app_homes(&apps).map(|_| ())),
+            err(installed_app_homes(&trees).map(|_| ())),
             app_trees_found(&trees, "demo")
                 .1
                 .first()
