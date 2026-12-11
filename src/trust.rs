@@ -196,8 +196,35 @@ pub(crate) enum ResolutionStop {
 /// to the end, or a relative `path`, which has no start to walk from.
 pub(crate) fn resolution_stop(
     path: &Path,
-    mut stop: impl FnMut(&Path, bool) -> bool,
+    stop: impl FnMut(&Path, bool) -> bool,
 ) -> Option<ResolutionStop> {
+    if !path.is_absolute() {
+        return None;
+    }
+    resolution_walk(path, stop).err()
+}
+
+/// Where the kernel resolves the absolute `path`: the links on the way followed where they exist,
+/// and a `..` after a name that does not exist yet taken as that name's parent, which is where it
+/// leads once the name is made as a directory. The answer has no link and no `..` in it, so a path
+/// compared against it by its components is compared against where the kernel goes. `None` for a
+/// relative `path`, or one that meets more links than the kernel follows in one resolution.
+///
+/// Unlike [`canonicalize_existing_prefix`], which gives back as written a path whose `..` follows a
+/// name that does not exist, this answers for such a path too.
+pub(crate) fn kernel_resolution(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    resolution_walk(path, |_, _| false).ok()
+}
+
+/// The walk of [`resolution_stop`] on an absolute `path`: where it ended when `stop` never
+/// answered yes, or where it stopped.
+fn resolution_walk(
+    path: &Path,
+    mut stop: impl FnMut(&Path, bool) -> bool,
+) -> Result<PathBuf, ResolutionStop> {
     use std::path::Component;
     /// The links the kernel follows in one resolution before it answers `ELOOP`.
     const MAX_LINKS: usize = 40;
@@ -209,9 +236,6 @@ pub(crate) fn resolution_stop(
             .collect();
         steps.reverse();
         steps
-    }
-    if !path.is_absolute() {
-        return None;
     }
     let mut links = 0;
     let mut pending: Vec<std::ffi::OsString> = steps(path)
@@ -229,11 +253,11 @@ pub(crate) fn resolution_stop(
                 at.push(name);
                 let target = std::fs::read_link(&at).ok();
                 if stop(&at, target.is_some()) {
-                    return Some(ResolutionStop::At(at));
+                    return Err(ResolutionStop::At(at));
                 }
                 if let Some(target) = target {
                     if links == MAX_LINKS {
-                        return Some(ResolutionStop::TooManyLinks(at));
+                        return Err(ResolutionStop::TooManyLinks(at));
                     }
                     links += 1;
                     at.pop();
@@ -243,7 +267,7 @@ pub(crate) fn resolution_stop(
             _ => {}
         }
     }
-    None
+    Ok(at)
 }
 
 /// Whether `path` is in the project at `project_root`, as [`in_project`] answers once the root is
@@ -1901,6 +1925,27 @@ mod tests {
             .unwrap();
         for (path, (searched, walked)) in paths.iter().zip(answers) {
             assert_eq!(searched, walked, "for {path:?}");
+        }
+    }
+
+    /// The kernel's resolution of a path follows the links that exist and takes a `..` after a name
+    /// that does not as that name's parent, so the answer holds no link and no `..`. A relative
+    /// path has no start to resolve from.
+    #[test]
+    fn a_path_is_resolved_where_the_kernel_resolves_it_absent_names_included() {
+        let tmp = TmpDir::new();
+        let base = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(base.join("proj/s/t")).unwrap();
+        std::os::unix::fs::symlink("s/t", base.join("proj/l")).unwrap();
+        let rows = [
+            (base.join("proj/l/../x"), Some(base.join("proj/s/x"))),
+            (base.join("proj/n/../x"), Some(base.join("proj/x"))),
+            (base.join("proj/../n/../x"), Some(base.join("x"))),
+            (base.join("proj/l/n/../../y"), Some(base.join("proj/s/y"))),
+            (PathBuf::from("proj/n/../x"), None),
+        ];
+        for (path, expected) in rows {
+            assert_eq!(kernel_resolution(&path), expected, "{path:?}");
         }
     }
 

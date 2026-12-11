@@ -1544,6 +1544,11 @@ fn git_repo_refusal(reach: &Reach, repo: &GitRepo) -> Option<String> {
 /// **A link on the way refuses the launch**, whether it is `.git/hooks` itself or a directory above
 /// the one `core.hooksPath` names, and wherever it leads ([`git_link_on_the_way`]). The refusal
 /// names the form sbx holds in place: `core.hooksPath` pointed at the directory itself.
+///
+/// **So does a `core.hooksPath` that climbs with `..` out of a directory it names** where the cage
+/// writes ([`git_value_climb`]): nothing holds that directory in place. A `..` after a name that
+/// does not exist is resolved before the reach is asked about the path ([`git_absent_target`]), so
+/// the directory masked and made is the one git resolves.
 fn git_hook_dirs(
     reach: &Reach,
     repo: &GitRepo,
@@ -1556,7 +1561,7 @@ fn git_hook_dirs(
         "Replace it with the directory it names, or remove it and point `core.hooksPath` at that \
          directory (`git config core.hooksPath <dir>`), which sbx protects in place",
     )];
-    match git_hooks_path(repo) {
+    match git_hooks_path(reach, repo) {
         Ok(Some(named)) => {
             let shown = format!("core.hooksPath = {}", named.display());
             dirs.push((
@@ -1578,9 +1583,7 @@ fn git_hook_dirs(
             continue;
         }
         let canon = match std::fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                crate::trust::canonicalize_existing_prefix(&path)
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => git_absent_target(&path),
             Err(e) => {
                 refused.get_or_insert_with(|| {
                     visible(&format!(
@@ -1874,13 +1877,80 @@ impl Drop for GitAsking {
 
 /// A path from git's configuration, as git answered it with `--type=path`, which has already
 /// expanded `~/`, `~user/` and `%(prefix)/`: a relative one against `base`, or `None` when it is
-/// relative and there is no base to read it against.
-fn git_config_path(value: &Path, base: Option<&Path>) -> Option<PathBuf> {
-    if value.is_absolute() {
+/// relative and there is no base to read it against. `Err` names a directory the value climbs out
+/// of with `..` where the cage could replace it ([`git_value_climb`]).
+fn git_config_path(
+    reach: &Reach,
+    value: &Path,
+    base: Option<&Path>,
+) -> Result<Option<PathBuf>, PathBuf> {
+    if let Some(climbed) = git_value_climb(reach, value, base) {
+        return Err(climbed);
+    }
+    Ok(if value.is_absolute() {
         Some(value.to_path_buf())
     } else {
         base.map(|b| b.join(value))
+    })
+}
+
+/// The directory a path from git's configuration names and then climbs out of with `..` where
+/// the cage could replace it, spelled as `value` read against `base` spells it, or `None` when
+/// it climbs out of none.
+///
+/// A mask holds what a path resolved to at launch, and every directory between a mask and the root
+/// the cage writes it through is held in place ([`holding_dirs`]). A directory the value names and
+/// then climbs back out of is not on the way to the mask, so nothing holds it: the cage could
+/// replace it with a symbolic link during the session, and the host's git, which resolves the `..`
+/// through whatever stands there, would read a directory no mask holds. Each such directory is
+/// judged where it resolves, so a link the cage does not write cannot hide one in the project. The
+/// project root and a read-write bind are mounts of their own, which the cage cannot replace.
+///
+/// A `..` out of a directory `base` names is not judged: the value is read against the directory
+/// of the file git read it from, which sbx holds where the cage writes it, or against the directory
+/// git resolves `core.hooksPath` from, the top of the working tree or a bare repository itself,
+/// which holds the repository sbx protects.
+fn git_value_climb(reach: &Reach, value: &Path, base: Option<&Path>) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut named = if value.is_absolute() {
+        PathBuf::new()
+    } else {
+        base?.to_path_buf()
+    };
+    let mut depth = 0usize;
+    for part in value.components() {
+        match part {
+            Component::ParentDir if depth > 0 => {
+                let climbed = git_absent_target(&named);
+                if reach
+                    .root_of(&climbed)
+                    .is_some_and(|root| root != climbed.as_path())
+                {
+                    return Some(named);
+                }
+                depth -= 1;
+            }
+            Component::Normal(_) => depth += 1,
+            _ => {}
+        }
+        if !matches!(part, Component::CurDir) {
+            named.push(part);
+        }
     }
+    None
+}
+
+/// Where the kernel resolves `path`, which a path from git's configuration may name before it
+/// exists ([`crate::trust::kernel_resolution`]), or `path` resolved as far as it exists when the
+/// kernel answers nothing for it.
+///
+/// What a mask is laid on, what the reach is asked about and what the launch creates must name the
+/// directory git will resolve. A path that climbs with `..` after a name that does not exist names
+/// it only once resolved, and read by its components it would be counted where it is spelled: in
+/// the project, for `<project>/../n/../x`, which lies beside it.
+fn git_absent_target(path: &Path) -> PathBuf {
+    crate::trust::kernel_resolution(path)
+        .unwrap_or_else(|| crate::trust::canonicalize_existing_prefix(path))
 }
 
 /// The host git's `core.hooksPath` for `repo`, resolved the way git resolves it for a working tree
@@ -1889,7 +1959,7 @@ fn git_config_path(value: &Path, base: Option<&Path>) -> Option<PathBuf> {
 ///
 /// The value is a path, taken as the bytes git answered. Read as text, a value that is not UTF-8
 /// was taken for an unset one, so the directory git runs hooks from was neither held nor refused.
-fn git_hooks_path(repo: &GitRepo) -> Result<Option<PathBuf>, String> {
+fn git_hooks_path(reach: &Reach, repo: &GitRepo) -> Result<Option<PathBuf>, String> {
     use std::os::unix::ffi::OsStrExt as _;
     let Some(out) = host_git_config(repo, &["--type=path", "--get", "core.hooksPath"])? else {
         return Ok(None);
@@ -1901,10 +1971,16 @@ fn git_hooks_path(repo: &GitRepo) -> Result<Option<PathBuf>, String> {
     if value.is_empty() {
         return Ok(None);
     }
-    Ok(git_config_path(
-        Path::new(std::ffi::OsStr::from_bytes(value)),
-        Some(&repo.work_tree),
-    ))
+    let value = Path::new(std::ffi::OsStr::from_bytes(value));
+    git_config_path(reach, value, Some(&repo.work_tree)).map_err(|climbed| {
+        git_climb_refusal(
+            &climbed,
+            &format!(
+                "the directory your git runs hooks from (core.hooksPath = {})",
+                value.display()
+            ),
+        )
+    })
 }
 
 /// The files the cage writes ([`Reach`]) that an `include.path` or `includeIf.<condition>.path`
@@ -1925,8 +2001,10 @@ fn git_hooks_path(repo: &GitRepo) -> Result<Option<PathBuf>, String> {
 /// than being created: the cage could create it and git would read it, and a configuration file is
 /// not sbx's to write into the user's tree the way an empty hooks directory is. The refusal names
 /// the file and the way out. An include reached through a symbolic link where the cage writes
-/// refuses the launch as well, wherever the link leads ([`git_link_on_the_way`]), and so does an
-/// include in sbx's data directory, present or not, which the cage writes under other names.
+/// refuses the launch as well, wherever the link leads ([`git_link_on_the_way`]), and so do an
+/// include in sbx's data directory, present or not, which the cage writes under other names, and
+/// one that climbs with `..` out of a directory it names where the cage writes
+/// ([`git_value_climb`]).
 fn git_include_files(reach: &Reach, repo: &GitRepo, refused: &mut Option<String>) -> Vec<Masked> {
     const INCLUDES: [&str; 5] = [
         "-z",
@@ -2059,11 +2137,16 @@ fn include_masks(
             .strip_prefix(b"file:")
             .and_then(|f| Path::new(std::ffi::OsStr::from_bytes(f)).parent())
             .map(Path::to_path_buf);
-        let Some(path) = git_config_path(Path::new(value), base.as_deref()) else {
-            continue;
-        };
         let pattern = format!("{key} = {value}");
         let what = format!("{GIT_CONFIG_READ} ({pattern})");
+        let path = match git_config_path(reach, Path::new(value), base.as_deref()) {
+            Ok(Some(path)) => path,
+            Ok(None) => continue,
+            Err(climbed) => {
+                refused.get_or_insert_with(|| git_climb_refusal(&climbed, &what));
+                continue;
+            }
+        };
         if let Some(reason) = git_link_on_the_way(
             reach,
             &path,
@@ -2075,7 +2158,7 @@ fn include_masks(
         }
         let canon = match std::fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let canon = crate::trust::canonicalize_existing_prefix(&path);
+                let canon = git_absent_target(&path);
                 if reach.written_elsewhere(&canon) {
                     refused.get_or_insert_with(|| git_data_refusal(&what, &canon));
                 } else if reach.holds(&canon) {
@@ -3382,6 +3465,20 @@ fn git_link_refusal(link: &Path, what: &str, instead: &str) -> String {
          during the session: your git would then read what it names rather than what sbx \
          protects. {instead}, then launch again. {GIT_WRITABLE_HINT}",
         link.display()
+    ))
+}
+
+/// The refusal a path from git's configuration earns when it climbs with `..` out of a directory
+/// the cage could replace ([`git_value_climb`]), with the path escaped for the terminal. `what`
+/// names what git reads through it.
+fn git_climb_refusal(climbed: &Path, what: &str) -> String {
+    visible(&format!(
+        "the path to {what} climbs with `..` out of `{}`, a directory the cage writes and \
+         nothing holds in place: the cage could replace it with a symbolic link during the \
+         session, and your git would then read what the link leads to rather than what sbx \
+         protects. Name the path without climbing out of that directory, then launch again. \
+         {GIT_WRITABLE_HINT}",
+        climbed.display()
     ))
 }
 
@@ -5137,8 +5234,7 @@ mod tests {
 
     /// The component in the way of a directory mask the launch makes is named the way
     /// `diag::visible_path` writes it: the project's path is whatever whoever created it spelled,
-    /// and a line break in it would start a line that reads as sbx's own. A `core.hooksPath` that
-    /// climbs out of an absent directory into a file reaches this refusal with no race.
+    /// and a line break in it would start a line that reads as sbx's own.
     #[test]
     fn the_component_in_the_way_of_a_masked_directory_is_written_out() {
         let forged = "sbx: note: forged";
@@ -5216,6 +5312,131 @@ mod tests {
         );
         let e = expand(&root, &FsPolicy::default(), &[], None);
         assert!(!e.readonly.iter().any(|m| m.path.starts_with(&outside)));
+    }
+
+    /// A path from git's configuration that climbs with `..` out of a directory it names where the
+    /// cage writes is refused, the directory judged where it resolves and named as the value spells
+    /// it. One that climbs out of the directory it is read against, out of the project root, or
+    /// out of a directory the cage does not write, is not.
+    #[test]
+    fn a_git_path_that_climbs_out_of_a_directory_the_cage_could_replace_is_refused() {
+        let tmp = TmpDir::new();
+        let made = tmp.path().join("proj");
+        for dir in ["a", ".git", "s/t"] {
+            std::fs::create_dir_all(made.join(dir)).unwrap();
+        }
+        let root = made.canonicalize().unwrap();
+        let outside = tmp.path().canonicalize().unwrap().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&root, outside.join("in")).unwrap();
+        let top = tmp.path().canonicalize().unwrap();
+        let bind = top.join("bind");
+        std::fs::create_dir_all(bind.join("d")).unwrap();
+        let reach = Reach::of(&root, &[rw_bind(&bind)], None);
+        let forged = "sbx: note: forged";
+        let odd = format!("x\n{forged}");
+        let odd_value = format!("{odd}/../y");
+        let dot_git = root.join(".git");
+        let absolute = root.join("a/../hooks");
+        let rows: [(Option<&Path>, &Path, Option<PathBuf>); 14] = [
+            (Some(&root), Path::new("b/../../x"), Some(root.join("b"))),
+            (Some(&root), Path::new("a/../hooks"), Some(root.join("a"))),
+            (Some(&root), Path::new("a/b/../c"), Some(root.join("a/b"))),
+            (Some(&root), Path::new(&odd_value), Some(root.join(&odd))),
+            (
+                Some(&outside),
+                Path::new("in/a/../x"),
+                Some(outside.join("in/a")),
+            ),
+            (None, &absolute, Some(root.join("a"))),
+            (Some(&root), Path::new("hooks"), None),
+            (Some(&root), Path::new("../x"), None),
+            (Some(&dot_git), Path::new("../repo.gitconfig"), None),
+            (Some(&outside), Path::new("../proj/../x"), None),
+            (None, Path::new("a/../x"), None),
+            (Some(&bind), Path::new("d/../x"), Some(bind.join("d"))),
+            (Some(&top), Path::new("bind/../x"), None),
+            (Some(&root), Path::new("../n/../a/../x"), None),
+        ];
+        let mut wrong = Vec::new();
+        for (base, value, expected) in rows {
+            let found = git_value_climb(&reach, value, base);
+            if found != expected {
+                wrong.push((base, value, found, expected));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        let refusal = git_climb_refusal(&root.join(&odd), "the directory your git runs hooks from");
+        assert!(refusal.contains("climbs with `..` out of"), "{refusal}");
+        assert!(!refusal.lines().any(|l| l.starts_with(forged)), "{refusal}");
+    }
+
+    /// A `core.hooksPath` or an include that climbs with `..` out of a directory it names in the
+    /// project refuses the launch before anything is made for it, in the project or beside it. One
+    /// that climbs out of the directory it is read against is not judged: the top of the working
+    /// tree for `core.hooksPath`, `.git` for an include in `.git/config`. Read from the host's git,
+    /// so this needs one.
+    #[test]
+    fn a_git_path_that_climbs_out_of_a_directory_the_cage_writes_refuses_the_launch() {
+        let mut wrong = Vec::new();
+        for (key, value, refuses) in [
+            ("core.hooksPath", "b/../../x", true),
+            ("core.hooksPath", "a/../hooks", true),
+            ("core.hooksPath", "hooks", false),
+            ("core.hooksPath", "../up", false),
+            ("core.hooksPath", "../n/../x", false),
+            ("include.path", "../a/../inc.gitconfig", true),
+            ("include.path", "../inc.gitconfig", false),
+            ("include.path", "../../n/../inc.gitconfig", false),
+        ] {
+            let tmp = TmpDir::new();
+            let root = project(&tmp).canonicalize().unwrap();
+            let git = |args: &[&OsStr]| {
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&root)
+                    .output()
+            };
+            let Ok(init) = git(&git_args!["init", "-q"]) else {
+                skip_incapable!("skipping a climbing git path: no git on this host");
+                return;
+            };
+            assert!(init.status.success());
+            std::fs::create_dir_all(root.join("a")).unwrap();
+            std::fs::write(root.join("inc.gitconfig"), "[core]\n").unwrap();
+            let set = git(&git_args!["config", key, value]).unwrap();
+            assert!(set.status.success());
+            let e = expand(&root, &FsPolicy::default(), &[], None);
+            if e.refused.is_none() {
+                // What the launch does next with a launch it did not refuse.
+                create_absent_dirs(&e).unwrap();
+            }
+            let said = e.refused.clone().unwrap_or_default();
+            let beside = root.parent().unwrap();
+            let made: Vec<PathBuf> = [root.join("b"), beside.join("x"), beside.join("n")]
+                .into_iter()
+                .filter(|p| p.exists())
+                .collect();
+            let held = holding_dirs(&e);
+            let outside: Vec<&PathBuf> = e
+                .readonly
+                .iter()
+                .map(|m| &m.path)
+                .chain(&held)
+                .filter(|p| !p.starts_with(&root) || p.components().any(|c| c.as_os_str() == ".."))
+                .collect();
+            let holds_the_base = value != "../inc.gitconfig"
+                || (held.contains(&root.join(".git")) && !held.contains(&root.join("a")));
+            let answered = if refuses {
+                said.contains("climbs with `..` out of")
+            } else {
+                e.refused.is_none()
+            };
+            if !answered || !made.is_empty() || !outside.is_empty() || !holds_the_base {
+                wrong.push((key, value, said, made, format!("{outside:?}"), held.clone()));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// A file an include makes part of the host's git configuration is protected when it is in
