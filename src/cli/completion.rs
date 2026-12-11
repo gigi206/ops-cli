@@ -297,8 +297,10 @@ enum ValueKind {
     Sessions,
     /// An installed store's own plugins, the configured store names.
     Stores,
-    /// An installed resolver plugin.
-    Plugins,
+    /// An installed plugin by the name of its directory, which `plugins rm|upgrade|verify` take.
+    InstalledPlugins,
+    /// What `plugins info` takes: a resolver's scheme, a broker's or a signer's name.
+    PluginKeys,
     /// The plugins of a store named earlier on the same line.
     Catalogue(String),
     /// An application: an imported profile or an installed app home.
@@ -444,22 +446,41 @@ fn registry_values(kind: &ValueKind) -> Vec<(String, String)> {
                 out.push((name, String::new()));
             }
         }
-        Plugins => {
+        InstalledPlugins => {
+            // The directories themselves rather than the manifests they hold: a tree placed by
+            // hand may declare a name its directory does not carry, and a plugin a contested
+            // scheme or name disabled, or whose manifest is malformed, is still there to remove.
+            // A link or a file is no plugin, and neither a directory `plugins rm` refuses to
+            // remove, one carrying no `plugin.toml`, nor a name it refuses is offered.
+            if let Ok(entries) = std::fs::read_dir(layout.plugins_dir()) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if entry.file_type().is_ok_and(|t| t.is_dir())
+                        && path.join("plugin.toml").is_file()
+                        && let Some(name) = plugins::removal_token(&path)
+                    {
+                        out.push((name.to_string(), String::new()));
+                    }
+                }
+            }
+            out.sort();
+        }
+        PluginKeys => {
             let mut warnings = Vec::new();
             let registry =
                 plugins::PluginRegistry::load_quiet(&layout.plugins_dir(), &mut warnings);
-            // Every kind, because the verbs that take this value take a plugin whatever it
-            // does — and a broker and a signer claim no scheme, so the name completion
-            // withholds is the only token that reaches them.
-            for name in registry
+            // Every kind, each by the key `plugins info` finds it under: a resolver by the
+            // scheme it claims, and a broker and a signer, which claim none, by their name.
+            for key in registry
                 .resolvers()
-                .map(|p| &p.name)
+                .map(|p| &p.scheme)
                 .chain(registry.brokers().map(|p| &p.name))
                 .chain(registry.signers().map(|p| &p.name))
             {
-                out.push((name.clone(), String::new()));
+                out.push((key.clone(), String::new()));
             }
             out.sort();
+            out.dedup();
         }
         Catalogue(store) => {
             if let Ok(cat) = stores::cached_catalogue(&layout, store) {
@@ -891,12 +912,12 @@ fn kind_of_metavar(name: &str, path: &[&str]) -> Option<ValueKind> {
     // by page.
     if path.first() == Some(&"plugins") && name == "name" {
         // `<name>` means two registries under this verb, and neither is the app it means
-        // everywhere else: a configured store on the `store` pages, an installed plugin on
-        // `plugins rm|upgrade|verify`. Keyed on the page rather than on the verb, because the
-        // set of pages on each side grows.
+        // everywhere else: a configured store on the `store` pages, an installed plugin's
+        // directory on `plugins rm|upgrade|verify`. Keyed on the page rather than on the verb,
+        // because the set of pages on each side grows.
         return Some(match path.get(1) {
             Some(&"store") => ValueKind::Stores,
-            _ => ValueKind::Plugins,
+            _ => ValueKind::InstalledPlugins,
         });
     }
     if path.first() == Some(&"projects") && (name == "id" || name == "project") {
@@ -916,7 +937,8 @@ fn kind_of_metavar(name: &str, path: &[&str]) -> Option<ValueKind> {
         "id" | "pid" | "session" => ValueKind::Sessions,
         "name" | "app" | "profile" | "sketch" => ValueKind::Apps,
         "store" => ValueKind::Stores,
-        "plugin" | "scheme" => ValueKind::Plugins,
+        "plugin" => ValueKind::InstalledPlugins,
+        "scheme" => ValueKind::PluginKeys,
         "invocation" | "operation" | "task" => ValueKind::Tasks,
         "key" => ValueKind::ConfigKeys,
         // A URL is deliberately absent: it is no more a path than a rule is, and handing
@@ -1113,7 +1135,7 @@ fn cursor_value_kind(path: &[&str], before: &[String]) -> Option<ValueKind> {
     }
     // `plugins store install <store> <plugin>`: the second operand is a plugin of the
     // store just named, asked of that store's signed catalogue.
-    if matches!(kind, Some(ValueKind::Plugins))
+    if matches!(kind, Some(ValueKind::InstalledPlugins))
         && path.len() >= 2
         && path[0] == "plugins"
         && path[1] == "store"
@@ -1236,7 +1258,7 @@ fn flag_metavar_kind(name: &str) -> Option<ValueKind> {
         // parser refuses.
         "app" | "profile" | "name" | "sketch" => Some(ValueKind::Apps),
         "store" => Some(ValueKind::Stores),
-        "plugin" => Some(ValueKind::Plugins),
+        "plugin" => Some(ValueKind::InstalledPlugins),
         "operation" | "task" => Some(ValueKind::Tasks),
         "key" => Some(ValueKind::ConfigKeys),
         _ => None,

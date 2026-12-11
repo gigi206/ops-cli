@@ -2276,6 +2276,9 @@ fn every_kind_of_plugin_shows_the_grant_it_declared() {
 /// on the `plugins` verb rather than on the `store` page, so it swallowed the sibling pages whose
 /// `<name>` is an installed plugin.
 ///
+/// Each kind is offered by the token its page takes: a resolver by the scheme it claims on
+/// `plugins info`, and by its directory elsewhere.
+///
 /// Driven through the real oracle against a real registry: the mapping is derived from the help
 /// pages, so only the emitted answer says which registry a page ended up pointed at.
 #[test]
@@ -2291,22 +2294,31 @@ fn completing_a_plugin_name_offers_every_kind_and_never_a_store() {
         install(source, home.path());
     }
 
-    for page in [
-        ["plugins", "info"],
-        ["plugins", "rm"],
-        ["plugins", "upgrade"],
-        ["plugins", "verify"],
+    // `info` finds the resolver by the scheme it claims, the other pages by its directory, which an
+    // install names after the manifest.
+    for (page, every_kind) in [
+        (["plugins", "info"], ["demo", "demo-broker", "demo-signer"]),
+        (
+            ["plugins", "rm"],
+            ["demo-broker", "demo-resolver", "demo-signer"],
+        ),
+        (
+            ["plugins", "upgrade"],
+            ["demo-broker", "demo-resolver", "demo-signer"],
+        ),
+        (
+            ["plugins", "verify"],
+            ["demo-broker", "demo-resolver", "demo-signer"],
+        ),
     ] {
         let offered: Vec<String> = run(&["__complete", "--", page[0], page[1], ""], home.path())
             .lines()
             .filter_map(|l| l.split('\t').next().map(str::to_string))
             .collect();
         assert_eq!(
-            offered,
-            ["demo-broker", "demo-resolver", "demo-signer"],
+            offered, every_kind,
             "`sbx {} {}` completes every installed plugin, whatever its kind",
-            page[0],
-            page[1]
+            page[0], page[1]
         );
     }
 
@@ -2325,6 +2337,98 @@ fn completing_a_plugin_name_offers_every_kind_and_never_a_store() {
             page[1]
         );
     }
+}
+
+/// Each word completion offers for an installed plugin is one the verb of its page takes. `plugins
+/// info` looks a resolver up by the scheme it claims and a broker or a signer by its name, while
+/// `plugins rm|upgrade|verify` name a plugin by its directory, which a tree placed by hand need not
+/// have named after its manifest, and which `plugins rm` takes only under the install-name rules.
+/// A word completed and then refused would send the user to a usage error from the very key that
+/// wrote it. Each word offered is run: `rm` last, and asked to have removed the directory.
+#[test]
+fn every_plugin_name_completion_offers_is_one_its_verb_takes() {
+    let home = TmpDir::new("plugins");
+    let src = TmpDir::new("plugins");
+    let plugins = home.path().join("sbx/plugins");
+    install(
+        &local_plugin(src.path(), "demo-resolver", "demo"),
+        home.path(),
+    );
+    install(&local_broker(src.path(), "demo-broker", ""), home.path());
+    install(
+        &local_signer(src.path(), "demo-signer", "Authorization", ""),
+        home.path(),
+    );
+    // Each placed by hand: written under its manifest's name, then moved where it is found.
+    let place = |made: PathBuf, dir: &str| std::fs::rename(made, plugins.join(dir)).unwrap();
+    place(local_plugin(src.path(), "other", "rq"), "rq");
+    place(local_plugin(src.path(), "mp", "mp"), "my plugin");
+    place(local_plugin(src.path(), "dupa", "dup"), "dup1");
+    place(local_plugin(src.path(), "dupb", "dup"), "dup2");
+    std::os::unix::fs::symlink(plugins.join("rq"), plugins.join("lnk")).unwrap();
+    std::fs::create_dir(plugins.join("bare")).unwrap();
+    std::fs::create_dir(plugins.join("broken")).unwrap();
+    std::fs::write(plugins.join("broken/plugin.toml"), "not a manifest").unwrap();
+
+    // `my plugin` is no name `rm` takes, a link is no plugin, and `rm` refuses a directory
+    // carrying no `plugin.toml`. A malformed manifest loads nothing but is still there to remove,
+    // and so are the two claimants of `dup`, where removing one is the way out of the conflict;
+    // `info` is offered neither, since it answers a contested scheme with the conflict.
+    let dirs = [
+        "broken",
+        "demo-broker",
+        "demo-resolver",
+        "demo-signer",
+        "dup1",
+        "dup2",
+        "rq",
+    ];
+    let mut wrong = Vec::new();
+    for (verb, expected) in [
+        (
+            "info",
+            &["demo", "demo-broker", "demo-signer", "mp", "rq"][..],
+        ),
+        ("verify", &dirs[..]),
+        ("upgrade", &dirs[..]),
+        ("rm", &dirs[..]),
+    ] {
+        let offered: Vec<String> = run(&["__complete", "--", "plugins", verb, ""], home.path())
+            .lines()
+            .filter_map(|l| l.split('\t').next().map(str::to_string))
+            .collect();
+        if offered != expected {
+            wrong.push(format!(
+                "`plugins {verb}` offers {offered:?}, not {expected:?}"
+            ));
+        }
+        for word in &offered {
+            let mut args = vec!["plugins", verb, word.as_str()];
+            if verb == "upgrade" {
+                args.push("--dry-run");
+            }
+            let mut cmd = sbx(&args, home.path());
+            let out = cmd.output().expect("spawn sbx");
+            let (stdout, stderr) = streams(&cmd, &out);
+            // `verify` and `upgrade` answer a plugin they cannot vouch for with a failure, and a
+            // name that names nothing with a usage error.
+            let taken = match verb {
+                "info" | "rm" => out.status.success(),
+                _ => out.status.code() != Some(2),
+            };
+            if !taken {
+                wrong.push(format!(
+                    "`sbx {}`, offered: {:?}\n{stdout}{stderr}",
+                    shown(&cmd),
+                    out.status.code()
+                ));
+            }
+            if verb == "rm" && plugins.join(word).exists() {
+                wrong.push(format!("`sbx plugins rm {word}` left {word} in place"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// The one signer manifest field that changes how sbx **forwards** a request rather than what the
