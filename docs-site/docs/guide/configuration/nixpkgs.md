@@ -28,7 +28,9 @@ If what you need is one tool on its own revision while the base stays put, that 
 
 - A **branch/channel** name: e.g. `nixos-23.11`, `nixos-unstable` (the default when
   unset).
-- A **40-hex revision** under `NixOS/nixpkgs`: an exact, immutable pin.
+- A **40-hex revision** under `NixOS/nixpkgs`, in the lowercase git prints: an exact,
+  immutable pin. Nix reads one with an uppercase digit as a revision too, but sbx would
+  track it as a branch, so such a value is refused.
 
 The value is checked before it reaches a flake reference: the characters a branch name
 uses, in the shape nix reads as one (no leading `.` or `-`, no `..`, no trailing `.` or
@@ -123,8 +125,8 @@ the global config only, and it governs every cage
   pin that no upgrade rolls.
 - A **flake reference**, `github:<owner>/<repo>/<rev>`, with an optional `#<attr>`. The
   attribute defaults to `mise`, which is what nixpkgs calls the package; mise's own flake
-  calls it `default`, so that form writes it out. In either `github:` spelling the
-  revision is the 40 lowercase hex characters git prints.
+  calls it `default`, so that form writes it out. In every spelling, the bare one
+  included, the revision is the 40 lowercase hex characters git prints.
 
 The last two forms carry a revision because they *are* the pin. Nothing resolves them, so
 `sbx upgrade mise` reports them frozen and the way to move one is to edit it here. A

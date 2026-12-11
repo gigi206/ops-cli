@@ -4805,6 +4805,11 @@ fn has_name_charset(name: &str) -> bool {
 /// `..`, no trailing `.` or `.lock`. Nix does not refuse a value outside that shape: it reads
 /// `github:NixOS/nixpkgs/<value>` as a path under the directory it runs in, which for a launch is
 /// the project: `..` would name `<project>/github:NixOS`, a flake the project can carry.
+///
+/// Nor is a value of 40 hex digits taken unless they are lowercase. Nix reads 40 hex digits as a
+/// revision whatever their case, and sbx reads a revision in lowercase only
+/// ([`crate::store::is_revision`]): one with an uppercase digit would be resolved through nix and
+/// rolled by `sbx upgrade` as a tracked branch, when it is a pin.
 fn is_valid_nixpkgs_source(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
@@ -4813,6 +4818,9 @@ fn is_valid_nixpkgs_source(s: &str) -> bool {
         && !s.contains("..")
         && !s.ends_with('.')
         && !s.ends_with(".lock")
+        && !(s.len() == 40
+            && s.bytes().all(|b| b.is_ascii_hexdigit())
+            && !crate::store::is_revision(s))
 }
 
 /// Whether `s` is a distribution userland locator.

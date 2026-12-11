@@ -9450,6 +9450,45 @@ fn a_nixpkgs_source_nix_would_read_as_a_path_is_refused() {
     }
 }
 
+/// 40 hex digits are a pin only in lowercase, the revision sbx reads. Nix reads them as a revision
+/// whatever their case, so one with an uppercase digit is refused rather than tracked as a branch,
+/// as the engine's source too, bare or under `github:NixOS/nixpkgs/`. Branch names of the same
+/// length that are not all hex, or of hex one short of a revision, stay branches.
+#[test]
+fn a_revision_with_an_uppercase_digit_is_refused_not_tracked() {
+    let rev = "9ae611a455b90cf061d8f332b977e387bda8e1ca";
+    let mixed = format!("9A{}", &rev[2..]);
+    for upper in [rev.to_uppercase(), mixed] {
+        assert!(!is_valid_nixpkgs_source(&upper), "{upper}");
+        assert!(!is_valid_mise_engine(&upper), "{upper}");
+        let reference = format!("github:NixOS/nixpkgs/{upper}");
+        assert!(!is_valid_mise_engine(&reference), "{reference}");
+        // Each warning that drops it names the spelling that would be taken.
+        let mut warnings = Vec::new();
+        assert_eq!(
+            validate::validate_nixpkgs(&mut warnings, "test", upper.clone()),
+            None
+        );
+        assert_eq!(
+            validate::validate_mise_engine(&mut warnings, "test", upper.clone()),
+            None
+        );
+        for (field, warning) in ["nixpkgs", "engine"].iter().zip(&warnings) {
+            assert!(
+                warning.contains("a 40-hex revision in lowercase"),
+                "{field}: {warning}"
+            );
+        }
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+    }
+    assert!(is_valid_nixpkgs_source(rev));
+    assert!(crate::store::is_pinned_revision(rev));
+    let upper = rev.to_uppercase();
+    for branch in ["G".repeat(40), upper[..39].to_string(), format!("{upper}A")] {
+        assert!(is_valid_nixpkgs_source(&branch), "{branch}");
+    }
+}
+
 #[test]
 fn distro_locator_validator() {
     let digest = "a".repeat(64);

@@ -342,6 +342,63 @@ fn upgrade_resolves_and_locks_the_default_channel() {
     );
 }
 
+/// A 40-hex revision with an uppercase digit is not rolled as a branch. Nix reads it as the
+/// revision it names, so resolving it through nix and reporting it rolled would treat a pin as a
+/// tracked channel: it is refused, the lowercase spelling named, and nix is never asked about it. A
+/// fake nix stands in, so no network is needed, and `--dry-run` writes no lock.
+#[test]
+fn an_uppercase_revision_is_refused_not_rolled_as_a_branch() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (bin, home, config, data, state, proj) = (
+        TmpDir::new("upg"),
+        TmpDir::new("upg"),
+        TmpDir::new("upg"),
+        TmpDir::new("upg"),
+        TmpDir::new("upg"),
+        TmpDir::new("upg"),
+    );
+    let nix = bin.path().join("nix");
+    let log = bin.path().join("nix.log");
+    std::fs::write(
+        &nix,
+        "#!/bin/sh\necho \"$*\" >> \"$FAKE_NIX_LOG\"\ncase \"$*\" in\n*\"flake metadata\"*)\n  \
+         echo \"Revision:      9ae611a455b90cf061d8f332b977e387bda8e1ca\";;\n*) echo \"nix (Nix) \
+         2.34.0\";;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&nix, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let upper = "9AE611A455B90CF061D8F332B977E387BDA8E1CA";
+    std::fs::create_dir_all(config.path().join("sbx")).unwrap();
+    std::fs::write(
+        config.path().join("sbx/sbx.toml"),
+        format!("nixpkgs = \"{upper}\"\n"),
+    )
+    .unwrap();
+    let out = sbx()
+        .args(["upgrade", "nix", "--dry-run"])
+        .current_dir(proj.path())
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", config.path())
+        .env("XDG_DATA_HOME", data.path())
+        .env("XDG_STATE_HOME", state.path())
+        .env("SBX_NIX_BIN", &nix)
+        .env("FAKE_NIX_LOG", &log)
+        .output()
+        .expect("spawn sbx upgrade");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let asked = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        !asked.contains(upper),
+        "nix was asked to resolve the pin as a branch:\n{asked}\n{stdout}"
+    );
+    assert!(
+        stderr.contains(&format!("ignoring malformed nixpkgs source `{upper}`"))
+            && stderr.contains("in lowercase"),
+        "the value is not refused with its lowercase spelling named:\n{stderr}{stdout}"
+    );
+}
+
 /// Write an app profile at `<config>/sbx/apps/<name>.toml` — an imported profile, trusted by
 /// location, so its packages are admitted without a trust gate standing in the way.
 fn write_profile(config_home: &Path, name: &str, body: &str) {

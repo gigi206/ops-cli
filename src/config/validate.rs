@@ -306,7 +306,8 @@ pub(super) fn validate_nixpkgs(
         Some(value)
     } else {
         warnings.push(format!(
-            "{source_label}: ignoring malformed nixpkgs source `{value}`"
+            "{source_label}: ignoring malformed nixpkgs source `{value}` — expected a branch or \
+             channel name, or a 40-hex revision in lowercase"
         ));
         None
     }
@@ -395,7 +396,7 @@ pub(super) fn validate_mise_engine(
     } else {
         warnings.push(format!(
             "{source_label}: ignoring malformed `[mise] engine` source `{value}` — expected a \
-             channel, a 40-hex revision, or \
+             channel, a 40-hex revision in lowercase, or \
              `github:<owner>/<repo>/<40-hex revision in lowercase>[#<attr>]`"
         ));
         None
