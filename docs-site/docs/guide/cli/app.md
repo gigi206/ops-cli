@@ -315,9 +315,10 @@ What it will and will not do:
 - **A group a bundle reaches** is followed too, which is where most of them live. A group
   reached through a bundle that is *already* declared is out of scope: that bundle arrived
   through `sbx bundle import`, which named the gap at the time.
-- **All or nothing.** If any reference has no file behind it, the command refuses and writes
-  nothing at all, profile included. Outside a catalogue layout there is nothing to follow, so
-  drop the flag and the plain import will name what to fetch.
+- **All or nothing.** If any reference has no file behind it, or a file already sits where one
+  would be written, the command refuses and writes nothing at all, profile included. Outside a
+  catalogue layout there is nothing to follow, so drop the flag and the plain import will name
+  what to fetch.
 - The **grant** a bundle carries is announced exactly as `sbx bundle import` announces it.
   This is the one import where you did not name the bundle yourself, so it is the one where
   an unexpected credential or egress rule matters most.

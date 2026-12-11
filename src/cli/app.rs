@@ -603,6 +603,11 @@ fn app_import(args: &[OsString]) -> ExitCode {
     } else {
         None
     };
+    // Where the dependencies go, each checked free here, while nothing is on disk yet.
+    let writes = match plan.as_ref().map(dep_writes).transpose() {
+        Ok(writes) => writes,
+        Err(code) => return code,
+    };
 
     // `--force` replaces a file the user may have edited: a per-machine allow rule, a `[secret]`
     // block, a package they swapped. The write, the refusal and the copy kept beside it are the
@@ -634,9 +639,9 @@ fn app_import(args: &[OsString]) -> ExitCode {
     // reference resolve against the global config, both are silent at launch in the way that matters
     // (an absent tool, a dropped egress rule), and import is the moment to act on it or say so — it
     // is when the user is holding the file.
-    match plan {
-        Some(plan) => {
-            if let Err(code) = write_deps(&plan) {
+    match plan.as_ref().zip(writes.as_deref()) {
+        Some((plan, writes)) => {
+            if let Err(code) = write_deps(plan, writes) {
                 return code;
             }
         }
@@ -771,28 +776,33 @@ fn bundle_values(
         .collect()
 }
 
-/// Install everything the plan holds: one file per bundle under `bundles/`, one per group under
-/// `net-groups/`.
+/// One file `--with-deps` writes: the directory it goes under, the kind it is named as, its name
+/// and its bytes.
+type DepWrite<'p> = (std::path::PathBuf, &'static str, &'p str, &'p [u8]);
+
+/// Where each file the plan holds goes, one per bundle under `bundles/` and one per group under
+/// `net-groups/`, every destination checked free.
 ///
-/// **All-or-nothing across both kinds.** Every destination is checked free before the first byte is
-/// written, because `--with-deps` promises one act where there are now many writes: a collision
-/// found halfway would leave a profile beside some of the dependencies it needs and not the others,
-/// which is the half-installed state the flag exists to avoid. Only I/O can fail after that point.
-fn write_deps(plan: &DepPlan) -> Result<(), ExitCode> {
+/// **All-or-nothing across the profile and both kinds.** Called before the profile is written,
+/// because `--with-deps` promises one act where there are now many writes: a collision found after
+/// the profile, or halfway through the dependencies, would leave a profile beside some of what it
+/// needs and not the rest, which is the half-installed state the flag exists to avoid. Only I/O can
+/// fail after this.
+fn dep_writes(plan: &DepPlan) -> Result<Vec<DepWrite<'_>>, ExitCode> {
     if plan.bundles.is_empty() && plan.groups.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let (Some(bundles_dir), Some(groups_dir)) = (config::bundles_dir(), config::net_groups_dir())
     else {
         diag::error("sbx: cannot locate the config directory (set $HOME or $XDG_CONFIG_HOME)");
         return Err(ExitCode::from(1));
     };
-    let planned: Vec<(&Path, &str, &str, &[u8])> = plan
+    let planned: Vec<DepWrite<'_>> = plan
         .bundles
         .iter()
         .map(|e| {
             (
-                bundles_dir.as_path(),
+                bundles_dir.clone(),
                 "bundle",
                 e.name.as_str(),
                 e.bytes.as_slice(),
@@ -800,7 +810,7 @@ fn write_deps(plan: &DepPlan) -> Result<(), ExitCode> {
         })
         .chain(plan.groups.iter().map(|e| {
             (
-                groups_dir.as_path(),
+                groups_dir.clone(),
                 "egress group",
                 e.name.as_str(),
                 e.bytes.as_slice(),
@@ -818,9 +828,17 @@ fn write_deps(plan: &DepPlan) -> Result<(), ExitCode> {
             return Err(ExitCode::from(1));
         }
     }
-    for (dir, noun, name, bytes) in &planned {
-        // Never `--force`: the plan holds only names nothing declares, and the pre-check above
-        // proved each destination free.
+    Ok(planned)
+}
+
+/// Install the files [`dep_writes`] found free, and say what naming the bundles grants.
+fn write_deps(plan: &DepPlan, planned: &[DepWrite<'_>]) -> Result<(), ExitCode> {
+    if planned.is_empty() {
+        return Ok(());
+    }
+    for (dir, noun, name, bytes) in planned {
+        // Never `--force`: the plan holds only names nothing declares, and `dep_writes` proved each
+        // destination free.
         let installed = crate::cli::install_named_file(dir, name, bytes, false, noun)?;
         outln!(
             "imported {noun} `{name}` into {}",

@@ -2212,6 +2212,47 @@ fn with_deps_refuses_a_name_that_would_be_dropped_at_load() {
     );
 }
 
+/// `--with-deps` refuses a dependency whose file name is already taken, by a bundle or a group file
+/// the load drops and so declares nothing, and says nothing was written. The refusal lands before
+/// the profile does: a profile written first would stay installed short of what it names, the
+/// half-installed state the flag exists to avoid. One row per kind.
+#[test]
+fn with_deps_refuses_a_taken_dependency_before_the_profile_lands() {
+    let mut failed = Vec::new();
+    for kind in ["bundle", "net-groups"] {
+        let fx = Project::new("app");
+        let (taken, dep, profile) = if kind == "bundle" {
+            (
+                fx.bundle_path("dep"),
+                "[env]\nA = \"1\"\n",
+                "cmd = \"demo\"\nuse = [\"dep\"]\n",
+            )
+        } else {
+            (
+                fx.group_path("dep"),
+                "entries = [\"api.example.com\"]\n",
+                "cmd = \"demo\"\n[network]\nmode = \"deny\"\nallow = [\"@dep\"]\n",
+            )
+        };
+        std::fs::create_dir_all(taken.parent().unwrap()).unwrap();
+        std::fs::write(&taken, "not toml =\n").unwrap();
+        fx.catalogue(kind, "dep", dep);
+        let profile = fx.catalogue("app", "demo-app", profile);
+        let out = fx.run_with_path(&["app", "import"], &profile, &["--with-deps"]);
+        if out.status.code() != Some(1)
+            || !String::from_utf8_lossy(&out.stderr).contains("already exists at")
+            || fx.profile_path("demo-app").exists()
+        {
+            failed.push(format!(
+                "{kind}: profile left behind: {}\n{}",
+                fx.profile_path("demo-app").exists(),
+                text(&out)
+            ));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 #[test]
 fn with_deps_merges_only_the_referenced_name_from_a_fragment() {
     let fx = Project::new("app");
