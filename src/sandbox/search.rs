@@ -191,6 +191,9 @@ fn render(
     pal: &Palette,
 ) -> String {
     let (h, n, dim, r) = (pal.head, pal.name, pal.dim, pal.reset);
+    // Written out, once, for every heading below: the query is the word the user typed, and a
+    // word may carry a line break or an escape sequence.
+    let query = &crate::diag::visible(query);
     let mut out = String::new();
     if matches.is_empty() {
         out.push_str(&format!(
@@ -568,6 +571,50 @@ mod tests {
             &Palette::plain(),
         );
         assert!(out.contains("no packages found"));
+    }
+
+    /// The query a report names is written out: it is the word the user typed, which may carry a
+    /// line break or an escape sequence, and the report quotes it on every heading it writes. One
+    /// row per heading, each with a phrase only that heading prints.
+    #[test]
+    fn the_query_a_report_names_is_written_out() {
+        let query = "o\nsbx: note: forged\u{1b}[31m";
+        let shown = "\"o\\x0asbx: note: forged\\x1b[31m\"";
+        let jq = || {
+            vec![Match {
+                name: "jq".into(),
+                summary: "JSON processor".into(),
+            }]
+        };
+        let resolved = |summary: &str| Exact::Resolved {
+            pkg: "jq".into(),
+            summary: summary.into(),
+            versions: vec![VersionRow {
+                version: "1.7.1".into(),
+                commit: "a".repeat(40),
+                attr: "jq".into(),
+            }],
+        };
+        let (bare, described) = (resolved(""), resolved("JSON processor"));
+        let rows: [(&str, Vec<Match>, Option<&Exact>); 4] = [
+            ("— no packages found on nixhub", Vec::new(), None),
+            ("— 1 match on nixhub", jq(), None),
+            ("— `jq`", jq(), Some(&bare)),
+            ("— `jq`: JSON processor", jq(), Some(&described)),
+        ];
+        let failed: Vec<_> = rows
+            .into_iter()
+            .map(|(phrase, matches, exact)| {
+                let out = render(query, &matches, exact, "x86_64-linux", &Palette::plain());
+                (phrase, out)
+            })
+            .filter(|(phrase, out)| {
+                !out.contains(&format!("{shown} {phrase}"))
+                    || out.lines().any(|l| l.starts_with("sbx: note: forged"))
+                    || out.contains('\u{1b}')
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     #[test]
