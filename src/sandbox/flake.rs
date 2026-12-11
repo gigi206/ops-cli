@@ -451,11 +451,7 @@ pub(crate) fn upgrade(
     )?;
     let mut disk = pins(layout, project_id)?;
     let before = disk.clone();
-    for (key, previous) in stale {
-        if disk.get(&key) == Some(&previous) {
-            disk.remove(&key);
-        }
-    }
+    store::prune_unchanged(&mut disk, stale);
     disk.extend(resolved);
     if disk != before {
         write_pins(layout, project_id, &disk)?;

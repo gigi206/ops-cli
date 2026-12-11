@@ -530,13 +530,13 @@ pub(crate) fn upgrade_tools(
         .collect();
     // Not when a mise file cannot be read: every pin of a tool it declares would read as stale.
     // The file is reported, and the roll exits non-zero on it.
-    let stale: Vec<(String, String, String)> = if declared.unparsed.is_empty() {
+    let stale: Vec<((String, String, String), Pin)> = if declared.unparsed.is_empty() {
         lock.entries
-            .keys()
-            .filter(|(pkg, req, sys)| {
+            .iter()
+            .filter(|((pkg, req, sys), _)| {
                 sys == system && !declared_keys.contains(&(pkg.as_str(), req.as_str()))
             })
-            .cloned()
+            .map(|(key, pin)| (key.clone(), pin.clone()))
             .collect()
     } else {
         Vec::new()
@@ -544,9 +544,7 @@ pub(crate) fn upgrade_tools(
     for file in &declared.unparsed {
         outcomes.push(ToolUpgrade::Unread { file: file.clone() });
     }
-    for (pkg, request, sys) in &stale {
-        lock.entries
-            .remove(&(pkg.clone(), request.clone(), sys.clone()));
+    for ((pkg, request, _), _) in &stale {
         outcomes.push(ToolUpgrade::Pruned {
             pkg: pkg.clone(),
             request: request.clone(),
@@ -569,15 +567,14 @@ pub(crate) fn upgrade_tools(
     if mode.applies() {
         // Re-read under the writer guard and apply only what this roll decided: a pin a launch
         // added while the resolutions ran is kept, where writing the snapshot taken before them
-        // dropped it, and the next launch went back to the network for it.
+        // dropped it, and the next launch went back to the network for it. A stale entry is
+        // pruned only while it holds what the snapshot read (`store::prune_unchanged`).
         let _writing = store::hold_lock_for_write(
             &lock_path,
             &crate::store::waiting_for_writer("the tools lock"),
         )?;
         let mut disk = ResolutionLock::read(&lock_path);
-        for (pkg, request, sys) in stale {
-            disk.entries.remove(&(pkg, request, sys));
-        }
+        store::prune_unchanged(&mut disk.entries, stale);
         for (pkg, request, pin) in &rolled {
             disk.insert(pkg, request, system, pin);
         }
@@ -2103,6 +2100,70 @@ mod resolve_tests {
         assert!(
             after.get("oldtool", "1.0", &system).is_none(),
             "the roll's pruning still lands"
+        );
+    }
+
+    /// A roll prunes an entry no longer declared only while it holds what the roll's snapshot read:
+    /// one a launch rewrote while the roll resolved comes from a newer reading of the config, and
+    /// stays. The resolution is made to take a second by a stand-in `nix` that sleeps, then fails.
+    #[test]
+    fn a_roll_keeps_a_stale_entry_a_launch_rewrote_while_it_resolved() {
+        use crate::testutil::TmpDir;
+        let data = TmpDir::new();
+        let layout = Layout::under(data.path());
+        let project = TmpDir::new();
+        let bin = TmpDir::new();
+        let slow_nix = bin.path().join("nix");
+        crate::testutil::write_script(&slow_nix, "sleep 1; exit 1");
+        let system = current_system();
+        let id = super::super::binds::project_runtime_id(project.path()).expect("project id");
+        let lock_path = layout
+            .data_dir()
+            .join("projects")
+            .join(&id)
+            .join(TOOLS_LOCK);
+        let pin = |commit: char| Pin {
+            commit: commit.to_string().repeat(40),
+            attr: "x".to_string(),
+            version: "1.0".to_string(),
+        };
+        let mut seed = ResolutionLock::read(Path::new("/nonexistent-seed"));
+        seed.insert("ripgrep", "latest", &system, &pin('a'));
+        seed.insert("oldtool", "1.0", &system, &pin('a'));
+        seed.write(&lock_path).expect("seed the lock");
+        let mise_files = vec![(
+            ".mise.toml".to_string(),
+            b"[tools]\n\"nix:ripgrep\" = \"latest\"\n".to_vec(),
+        )];
+
+        let roll = {
+            let (layout, project, system) =
+                (layout.clone(), project.path().to_path_buf(), system.clone());
+            std::thread::spawn(move || {
+                upgrade_tools(
+                    &slow_nix,
+                    &layout,
+                    &project,
+                    &mise_files,
+                    &system,
+                    crate::sandbox::RollMode::Apply,
+                )
+            })
+        };
+        // While the roll resolves, a launch whose config declares `oldtool` again pins it anew.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        {
+            let _writing = store::hold_lock_for_write(&lock_path, &|_| {}).expect("the guard");
+            let mut theirs = ResolutionLock::read(&lock_path);
+            theirs.insert("oldtool", "1.0", &system, &pin('b'));
+            theirs.write(&lock_path).expect("the launch's write");
+        }
+        roll.join().unwrap().expect("the roll");
+
+        assert_eq!(
+            ResolutionLock::read(&lock_path).get("oldtool", "1.0", &system),
+            Some(pin('b')),
+            "the launch's newer pin survives the roll that read the tool as stale"
         );
     }
 }

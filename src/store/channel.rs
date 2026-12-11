@@ -769,6 +769,24 @@ fn writer_wait_note(guard: &Path, lock: &str) -> String {
     )
 }
 
+/// Take out of `disk`, a lock as a roll reads it again under its writer guard, each entry of
+/// `stale` that still holds what the roll's snapshot read.
+///
+/// A roll reads its lock, resolves for as long as the network takes, then prunes what is no longer
+/// declared. An entry another writer changed in between was written by a process whose reading of
+/// the config is newer than the roll's, so its pin outranks the roll's "no longer declared": only
+/// an entry still exactly as the snapshot found it is removed.
+pub(crate) fn prune_unchanged<K: Ord, V: PartialEq>(
+    disk: &mut std::collections::BTreeMap<K, V>,
+    stale: impl IntoIterator<Item = (K, V)>,
+) {
+    for (key, read) in stale {
+        if disk.get(&key) == Some(&read) {
+            disk.remove(&key);
+        }
+    }
+}
+
 /// What [`hold_lock_for_write`] hands back: the lock's writers take turns while it lives.
 pub(crate) struct LockWriter(
     // Held only for its `Drop`: closing the fd is what releases the `flock`. Never read.

@@ -1526,14 +1526,7 @@ pub(crate) fn upgrade(
     )?;
     let mut disk = read_pins(layout, project_id, &lock_file)?;
     let before = disk.clone();
-    for (key, previous) in pruned {
-        // Compare and swap, key by key. An entry that changed while this roll resolved was written
-        // by a process whose config read is newer than this one's, so its pin outranks this roll's
-        // "no longer declared" — only an entry still exactly as the snapshot found it is pruned.
-        if disk.get(&key) == Some(&previous) {
-            disk.remove(&key);
-        }
-    }
+    crate::store::prune_unchanged(&mut disk, pruned);
     // A resolution that just happened is the freshest statement about its key there is, so it lands
     // over whatever the entry currently holds. Every key this roll decided nothing about — one whose
     // resolution failed, one another process pinned meanwhile — is left exactly as found.
