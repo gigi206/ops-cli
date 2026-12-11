@@ -1097,13 +1097,13 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
                     let dir = dir(data_dir);
                     // The file this lens holds for the session resolved above, read; failing that,
                     // the file and what failed, when the lookup answered none because the file is
-                    // there and cannot be opened.
+                    // there and its header cannot be read.
                     let opened = match ticks {
                         None => Err(None),
                         Some(t) => {
                             match crate::sandbox::lens::record_of_session(&dir, &project, pid, t) {
                                 Some(path) => read_record(&path).map_err(|e| Some((path, e))),
-                                None => Err(crate::sandbox::lens::unopenable_record(&dir, pid, t)),
+                                None => Err(crate::sandbox::lens::unreadable_record(&dir, pid, t)),
                             }
                         }
                     };

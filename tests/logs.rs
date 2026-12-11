@@ -1639,7 +1639,9 @@ fn the_record_path_a_view_cannot_read_is_written_out() {
 /// `--feed`, it shows nothing and says so; beside a feed whose rows are shown, in text, in `--json`
 /// and under `--follow`, it shows them and names the record. Either way it exits 1, as the
 /// single-feed view does. A record whose event is not UTF-8 is read and fails; one this account
-/// cannot open is not even matched to the session, since its `project=` header is out of reach.
+/// cannot open, one that is a directory and one whose `project=` header is not text are named all
+/// the same, though no header says which project they are for: another lens's record placed the
+/// session in this project, and a session's records share one name.
 #[test]
 fn the_merged_view_names_a_record_it_cannot_read_rather_than_calling_it_absent() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1709,6 +1711,29 @@ fn the_merged_view_names_a_record_it_cannot_read_rather_than_calling_it_absent()
             FORGED,
         ));
     }
+    // A record whose header cannot be read beside it: a directory where the file goes, and a header
+    // line that is not text. Neither can say which project it is for, and the session it is named
+    // for is this project's.
+    std::fs::set_permissions(&fs, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::remove_file(&fs).unwrap();
+    std::fs::create_dir(&fs).unwrap();
+    let args = &["logs", "7"][..];
+    wrong.extend(the_unreadable_record_is_named(
+        &run(args),
+        args,
+        Some("still shown"),
+        FORGED,
+    ));
+    std::fs::remove_dir(&fs).unwrap();
+    let mut header = format!("project={}", canon.display()).into_bytes();
+    header.extend_from_slice(b"\xff\nevent seq=1 at=1700000000100 kind=write path=x\n");
+    std::fs::write(&fs, header).unwrap();
+    wrong.extend(the_unreadable_record_is_named(
+        &run(args),
+        args,
+        Some("still shown"),
+        FORGED,
+    ));
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 

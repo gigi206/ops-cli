@@ -126,10 +126,11 @@ logs` and `sbx ssh-agent logs` when their one feed did not.
 
 Once a finished session is found, a record of it that is there and cannot be read is not a lens
 that did not run: it is named with its path and what failed, on standard error, and the view exits
-1, as `sbx fs logs` does for its one record. Beside a feed whose events are shown, those are shown
-and the header names the one that cannot be read; with nothing else to show, the view shows
-nothing. A session is found by a record whose `project=` header names this project, so one whose
-only record cannot be opened is not found at all.
+1. Beside a feed whose events are shown, those are shown and the header names the one that cannot
+be read; with nothing else to show, the view shows nothing. A session is found by a record whose
+`project=` header names this project, so one whose only record cannot be opened, or has a header
+that cannot be read, is not found at all. `sbx fs logs` reads its one record alone, so it names
+such a record only when its header can be read, and otherwise does not find the session.
 
 ## Ordering
 

@@ -734,17 +734,23 @@ pub(crate) fn read_record_with<T>(
 /// the sessions spent. The scan stops at the first line that is not a header, which the writer
 /// guarantees is the first event.
 pub(crate) fn record_project(path: &Path) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
+    read_record_project(path).ok().flatten()
+}
+
+/// [`record_project`], keeping why the header could not be read: the file does not open, or a line
+/// above the first event is not text, or cannot be read at all, as a directory cannot.
+fn read_record_project(path: &Path) -> io::Result<Option<String>> {
+    let file = std::fs::File::open(path)?;
     for line in BufReader::new(file).lines() {
-        let line = line.ok()?;
+        let line = line?;
         if let Some(rest) = line.strip_prefix("project=") {
-            return Some(rest.to_string());
+            return Ok(Some(rest.to_string()));
         }
         if !RECORD_RESERVED.iter().any(|p| line.starts_with(p)) {
-            return None;
+            return Ok(None);
         }
     }
-    None
+    Ok(None)
 }
 
 /// One record file in a lens's directory, as the reader finds it.
@@ -865,12 +871,14 @@ pub(crate) fn record_of_session(
     (record_project(&path).as_deref() == Some(project)).then_some(path)
 }
 
-/// The file one lens holds for that session and what failed opening it, when it is there and
-/// cannot be opened: what [`record_of_session`] answers `None` for without the lens having recorded
-/// nothing, since the `project=` header it checks is out of reach.
-pub(crate) fn unopenable_record(dir: &Path, pid: u32, ticks: u64) -> Option<(PathBuf, io::Error)> {
+/// The file one lens holds for that session and what failed reading its `project=` header, when it
+/// is there and the header cannot be read: what [`record_of_session`] answers `None` for without
+/// the lens having recorded nothing. The session was resolved from a record that names this
+/// project, and every lens's copy of a session is under the same name, so the file is that
+/// session's whatever its header would have said.
+pub(crate) fn unreadable_record(dir: &Path, pid: u32, ticks: u64) -> Option<(PathBuf, io::Error)> {
     let path = record_path(dir, pid, ticks);
-    match std::fs::File::open(&path) {
+    match read_record_project(&path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Some((path, e)),
         _ => None,
     }
@@ -1960,6 +1968,33 @@ mod tests {
         // question the reader actually asked, which was about this project.
         assert!(record_of_session(dir.path(), "/mine", 11, 1).is_none());
         assert!(record_of_session(dir.path(), "/mine", 10, 1).is_some());
+    }
+
+    /// A session's file that is there and whose header cannot be read is named with what failed:
+    /// one that does not open, a directory, a header line that is not text. A file that is absent,
+    /// or whose header reads, is not: the first is a lens that recorded nothing, and the second is
+    /// one [`record_of_session`] answers for itself.
+    #[test]
+    fn a_record_whose_header_cannot_be_read_is_named_with_what_failed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::testutil::TmpDir::new();
+        let at = |pid: u32| record_path(dir.path(), pid, 1);
+        std::fs::create_dir(at(2)).unwrap();
+        std::fs::write(at(3), b"project=/p\xff\n").unwrap();
+        std::fs::write(at(4), "project=/p\n").unwrap();
+        std::fs::write(at(5), "event seq=1 at=1 kind=write path=x\n").unwrap();
+        std::fs::write(at(6), "project=/p\n").unwrap();
+        std::fs::set_permissions(at(6), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = |pid: u32| unreadable_record(dir.path(), pid, 1).map(|(path, _)| path);
+        assert_eq!(unreadable(1), None, "absent");
+        assert_eq!(unreadable(2), Some(at(2)), "a directory");
+        assert_eq!(unreadable(3), Some(at(3)), "a header that is not text");
+        assert_eq!(unreadable(4), None, "a header that reads");
+        assert_eq!(unreadable(5), None, "no header at all");
+        // An account that opens it all the same reads its header.
+        if std::fs::File::open(at(6)).is_err() {
+            assert_eq!(unreadable(6), Some(at(6)), "a file that does not open");
+        }
     }
 
     /// A pid the kernel wrapped round onto names two records. The newest is the answer — the session
