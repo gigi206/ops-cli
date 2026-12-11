@@ -148,7 +148,7 @@ fn reap_dead_trees(
         ufreed += tree.bytes;
         outln!(
             "  {ok}reclaimed{r} {warn}(no marker, deadness unverified){r}: {n}{}{r} ({})",
-            tree.dir.display(),
+            crate::diag::visible_path(&tree.dir),
             super::gc::human_bytes(tree.bytes)
         );
     }
@@ -173,7 +173,7 @@ fn reap_dead_trees(
         };
         outln!(
             "  {warn}unidentified{r} (no marker, project path unknown): {n}{}{r} ({}) — {hint}",
-            tree.dir.display(),
+            crate::diag::visible_path(&tree.dir),
             super::gc::human_bytes(tree.bytes)
         );
     }
@@ -624,7 +624,14 @@ fn render_project_show(v: &ProjectShowView, pal: &crate::style::Palette) -> Stri
     use std::fmt::Write;
     let (h, n, ok, warn, dim, r) = (pal.head, pal.name, pal.ok, pal.warn, pal.dim, pal.reset);
     let mut s = String::new();
-    let _ = writeln!(s, "{h}project{r} {n}{}{r}  {}", v.id, v.state);
+    // Written out: the id is a directory's name under the data directory, the nixpkgs pin is read
+    // from a lock file in the tree, and a store root is a file's name under the gcroots.
+    let _ = writeln!(
+        s,
+        "{h}project{r} {n}{}{r}  {}",
+        crate::diag::visible(&v.id),
+        v.state
+    );
     match &v.project {
         // Read from the tree's marker: a directory name is any bytes, so it is written escaped, as
         // `sbx config show` writes a value. `--json` keeps the bytes.
@@ -664,7 +671,8 @@ fn render_project_show(v: &ProjectShowView, pal: &crate::style::Palette) -> Stri
             let _ = writeln!(
                 s,
                 "  nixpkgs:  {} @ {}  {dim}({scope}){r}",
-                np.source, np.rev
+                crate::diag::visible(&np.source),
+                crate::diag::visible(&np.rev)
             );
         }
         None => {
@@ -686,7 +694,11 @@ fn render_project_show(v: &ProjectShowView, pal: &crate::style::Palette) -> Stri
         );
         let mut row = |label: &str, items: &[String]| {
             if !items.is_empty() {
-                let _ = writeln!(s, "    {label:<9} {n}{}{r}", items.join(", "));
+                let _ = writeln!(
+                    s,
+                    "    {label:<9} {n}{}{r}",
+                    crate::diag::visible(&items.join(", "))
+                );
             }
         };
         row("nix", &v.store_roots.nix);
@@ -802,7 +814,8 @@ pub(crate) fn projects_list(json: bool, pal: &crate::style::Palette) -> ExitCode
         );
         outln!(
             "  {n}{id}{r}  {state}  {size}  {dim}{last}{r}  {path}{mark}",
-            id = row.id,
+            // Written out: the id is a directory's name under the data directory.
+            id = crate::diag::visible(&row.id),
             last = row.last_used,
         );
     }
@@ -1007,23 +1020,26 @@ pub(crate) fn projects_rm(
                 } else {
                     format!("{warn}removable unless a session holds it{r}")
                 };
+                // Written out: the id is a directory's name under the data directory, and the path
+                // is that directory's.
                 outln!(
                     "  {verb}: {n}{}{r} ({})",
-                    dir.display(),
+                    crate::diag::visible_path(&dir),
                     super::gc::human_bytes(bytes)
                 );
                 if !apply {
+                    let shown = crate::diag::visible(id);
                     let next = if live_ids.is_some() {
                         format!(
-                            "{h}sbx projects rm:{r} {n}{id}{r} removable ({}) — \
-                             run `sbx projects rm {id}` on its own to remove it.",
+                            "{h}sbx projects rm:{r} {n}{shown}{r} removable ({}) — \
+                             run `sbx projects rm {shown}` on its own to remove it.",
                             super::gc::human_bytes(bytes)
                         )
                     } else {
                         format!(
-                            "{h}sbx projects rm:{r} {n}{id}{r} removable ({}) unless a session \
-                             holds it — `sbx projects rm {id}` refuses until the session registry \
-                             can be read.",
+                            "{h}sbx projects rm:{r} {n}{shown}{r} removable ({}) unless a session \
+                             holds it — `sbx projects rm {shown}` refuses until the session \
+                             registry can be read.",
                             super::gc::human_bytes(bytes)
                         )
                     };

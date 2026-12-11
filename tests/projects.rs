@@ -746,6 +746,103 @@ fn a_marker_path_is_written_as_text_that_drives_nothing() {
     assert_eq!(v[0]["project"], gone.to_str().unwrap(), "{}", text(&json));
 }
 
+/// What `sbx projects` and `sbx projects rm` write on stdout about a tree is written out: a tree is
+/// named by its id, a directory's name under the data directory, and by that directory's path, so a
+/// line break in the id would start a line that reads as sbx's own and an escape sequence would
+/// reach the terminal. One row per sentence, each against a fresh fixture: the listing, a named
+/// preview with the session registry read and without it, a dead sweep's markerless tree, and a
+/// markerless sweep.
+#[test]
+fn what_projects_names_a_tree_by_is_written_out() {
+    let forged = "sbx: note: forged";
+    let odd = format!("o\n{forged}\u{1b}[31m");
+    let mut failed = Vec::new();
+    for (phrase, args, marked, registry) in [
+        ("(1 tree(s)", &["projects", "list"][..], true, true),
+        (
+            "on its own to remove it",
+            &["projects", "rm", "<id>", "--dry-run"][..],
+            true,
+            true,
+        ),
+        (
+            "refuses until the session registry",
+            &["projects", "rm", "<id>", "--dry-run"][..],
+            true,
+            false,
+        ),
+        (
+            "unidentified",
+            &["projects", "rm", "--dead"][..],
+            false,
+            true,
+        ),
+        (
+            "deadness unverified",
+            &["projects", "rm", "--markerless", "--yes"][..],
+            false,
+            true,
+        ),
+    ] {
+        let fx = Project::new("projects");
+        let gone = fx.proj.path().join("gone");
+        fx.make_tree(&odd, marked.then_some(gone.as_path()));
+        if !registry {
+            let sessions = fx.data_home.path().join("sbx/sessions");
+            let _ = std::fs::remove_dir_all(&sessions);
+            std::fs::write(&sessions, b"not a directory").unwrap();
+        }
+        let args: Vec<&str> = args
+            .iter()
+            .map(|a| if *a == "<id>" { odd.as_str() } else { a })
+            .collect();
+        let out = fx.run(&args);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success()
+            || !stdout.contains(phrase)
+            || !stdout.contains("o\\x0asbx: note: forged\\x1b[31m")
+            || stdout.lines().any(|l| l.starts_with(forged))
+            || stdout.contains('\x1b')
+        {
+            failed.push(format!("{phrase}: {:?}", text(&out)));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// What `sbx projects show` writes on stdout is written out: the tree's id is a directory's name
+/// under the data directory, the nixpkgs pin is read from a lock file in the tree, and a store root
+/// is named by a file under the data directory's gcroots, so a line break in the id or a root would
+/// start a line that reads as sbx's own and an escape sequence in any of them would reach the
+/// terminal. One run carries the three lines, and each is required to be there.
+#[test]
+fn what_projects_show_names_is_written_out() {
+    let fx = Project::new("projects");
+    let forged = "sbx: note: forged";
+    let odd = format!("o\n{forged}\u{1b}[31m");
+    let dir = fx.make_tree(&odd, Some(&fx.proj.path().join("gone")));
+    std::fs::write(dir.join("nixpkgs.lock"), "s\u{1b}[31m\n\u{1b}[32mabcdef\n").unwrap();
+    fx.make_gcroot(&odd, &format!("g\n{forged}\u{1b}[33m"));
+    let out = fx.run(&["projects", "show", &odd]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let missing: Vec<String> = [
+        "project o\\x0asbx: note: forged\\x1b[31m".to_string(),
+        "nixpkgs:  s\\x1b[31m @ \\x1b[32mabc".to_string(),
+        format!("{:<9} g\\x0asbx: note: forged\\x1b[33m", "nix"),
+    ]
+    .into_iter()
+    .filter(|line| !stdout.contains(line.as_str()))
+    .collect();
+    assert!(
+        out.status.success()
+            && missing.is_empty()
+            && !stdout.lines().any(|l| l.starts_with(forged))
+            && !stdout.contains('\x1b'),
+        "missing {missing:?}: {:?}",
+        text(&out)
+    );
+}
+
 /// A listing answers rather than deletes, so it keeps answering — but `idle` is a finding, and one
 /// stated off a registry nothing could read would be a claim nothing checked.
 #[test]
