@@ -229,6 +229,27 @@ fn a_signature_names_the_issuer_whose_key_a_first_pin_must_fetch() {
     assert_eq!(hex(&issuer_fingerprint(CLEARSIGNED).unwrap()), FINGERPRINT);
 }
 
+/// A first pin learns its issuer only from a signature [`verify_clearsigned`] reads. One in a form
+/// it does not read names no key to fetch, so the first pin falls back to unpinned before asking a
+/// keyserver, rather than fetching a key and then refusing over the form.
+#[test]
+fn a_signature_in_a_form_not_read_names_no_issuer_to_pin() {
+    let doctored = fixture_signed_with_sha384();
+    let doc = split_clearsigned(&doctored).unwrap();
+    assert_eq!(
+        (
+            split_clearsigned(CLEARSIGNED).unwrap().signature[6],
+            doc.signature[6]
+        ),
+        (10, 9),
+        "the doctored octet is the hash algorithm, SHA-512 read as SHA-384"
+    );
+    // The packet still names the pinned issuer, so what refuses is the form and not the claim.
+    assert_eq!(issuer_of_for_test(&doc.signature), Some(pinned()));
+    let err = issuer_fingerprint(&doctored).expect_err("a form not read names no issuer");
+    assert!(err.contains("SHA-256 or SHA-512"), "{err}");
+}
+
 #[test]
 fn malformed_input_is_an_error_and_never_a_panic() {
     let key = parse_public_key(KEY).unwrap();

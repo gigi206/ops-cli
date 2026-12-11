@@ -1781,6 +1781,69 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         assert!(openpgp::verify_clearsigned(signed, &fetched, &anchor).is_ok());
     }
 
+    /// A first pin over a signature in a form `openpgp` does not read leaves the repository
+    /// unpinned, as [`attest_index`] says of "a signature this module does not read", rather than
+    /// refusing it: the resolve keeps the trust a `deb:` URL has always had. That latitude is for a
+    /// form not read on a first pin, and for nothing else: a signature it reads and that does not
+    /// hold is refused on a first pin, and with a key pinned the very same document is refused.
+    ///
+    /// A stand-in engine serves the document as the `InRelease` and the fixture key as the
+    /// keyserver's answer, so the first pin reaches every step the network would give it.
+    #[test]
+    fn a_first_pin_over_a_signature_form_it_does_not_read_leaves_the_repository_unpinned() {
+        const INDEX: &str = "https://vendor.test/apt/dists/stable/main/binary-amd64/Packages";
+        const KEY: &str = include_str!("openpgp/key.asc");
+        let tmp = TmpDir::new();
+        let layout = Layout::under(&tmp.join("data"));
+        let inrelease = tmp.join("InRelease");
+        let key = tmp.join("key.asc");
+        std::fs::write(&inrelease, openpgp::fixture_signed_with_sha384())
+            .expect("the InRelease is written");
+        std::fs::write(&key, KEY).expect("the key is written");
+        let nix = tmp.join("fake-nix");
+        crate::testutil::write_script(
+            &nix,
+            &format!(
+                "case \"$*\" in *InRelease*) cat {};; *by-fingerprint*) cat {};; *) exit 1;; esac",
+                crate::testutil::sh_word(&inrelease),
+                crate::testutil::sh_word(&key)
+            ),
+        );
+        crate::testutil::result_past_etxtbsy("the stand-in engine", || {
+            crate::sandbox::nixhub::fetch_url_text(&nix, &layout, &keyserver_url(&[0; 20]), false)
+        })
+        .expect("the stand-in engine answers");
+
+        match attest_index(&nix, &layout, INDEX, "", false) {
+            Ok(Attested::Unpinned(why)) => assert!(why.contains("SHA-256 or SHA-512"), "{why}"),
+            Ok(Attested::Yes) => panic!("a signature that was not read attested the index"),
+            Err(e) => panic!("a first pin over a form sbx does not read refused: {e}"),
+        }
+        let pin = pinned_key_path(&layout, &inrelease_url(INDEX).unwrap());
+        assert!(!pin.exists(), "nothing is pinned");
+
+        // A signature in the form read, over a message it does not cover.
+        let changed =
+            include_str!("openpgp/clearsigned.txt").replacen("Suite: stable", "Suite: x", 1);
+        std::fs::write(&inrelease, changed).expect("the InRelease is rewritten");
+        match attest_index(&nix, &layout, INDEX, "", false) {
+            Err(e) => assert!(
+                e.to_string().contains("signature verification failed"),
+                "{e}"
+            ),
+            Ok(_) => panic!("a first pin went past a signature that does not hold"),
+        }
+        assert!(!pin.exists(), "nothing is pinned");
+
+        std::fs::write(&inrelease, openpgp::fixture_signed_with_sha384())
+            .expect("the InRelease is written back");
+        write_pinned_key(&pin, KEY).expect("the pin is written");
+        match attest_index(&nix, &layout, INDEX, "", false) {
+            Err(e) => assert!(e.to_string().contains("SHA-256 or SHA-512"), "{e}"),
+            Ok(_) => panic!("a pinned repository resolved over a signature form sbx does not read"),
+        }
+    }
+
     #[test]
     fn a_signed_release_attests_an_index_by_a_digest_an_attacker_cannot_collide() {
         let release = attested_release();

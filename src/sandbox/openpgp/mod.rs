@@ -428,6 +428,10 @@ pub(crate) fn verify_clearsigned(
 /// fingerprint). Used **only** to learn which key to fetch on a first pin; it is a claim by whoever
 /// wrote the signature and attests nothing, which is why the key fetched by it is bound back to it
 /// before any verification happens.
+///
+/// The document is also held to the form [`verify_clearsigned`] reads, and one it does not read is
+/// an error here, before any key is fetched: a first pin then keeps the trust level of a repository
+/// that publishes no signature, rather than fetching a key and refusing over the form.
 pub(crate) fn issuer_fingerprint(text: &str) -> Result<Fingerprint, String> {
     let doc = split_clearsigned(text)?;
     let packets = packets(&doc.signature)?;
@@ -435,7 +439,9 @@ pub(crate) fn issuer_fingerprint(text: &str) -> Result<Fingerprint, String> {
         .iter()
         .find(|(tag, _)| *tag == 2)
         .ok_or("the document carries no signature packet")?;
-    issuer_of(body)
+    let issuer = issuer_of(body)?;
+    parse_signature(&doc.signature, &issuer)?;
+    Ok(issuer)
 }
 
 /// The issuer fingerprint one signature packet's body names, read from hashed subpacket 33.
@@ -487,6 +493,21 @@ fn issuer_of(body: &[u8]) -> Result<Fingerprint, String> {
         at += header + len;
     }
     Err("the signature does not name its issuer's fingerprint".to_string())
+}
+
+/// The fixture document of this module's tests with its signature's hash algorithm read as SHA-384,
+/// a form [`verify_clearsigned`] does not read. The packet's seventh octet is the hash algorithm,
+/// 10 (SHA-512) in the fixture: in the armor, its third base64 group `CgAd` spells `0a 00 1d`, and
+/// `CQAd` spells `09 00 1d`. The armor's CRC is not checked, so nothing else has to change.
+#[cfg(test)]
+pub(crate) fn fixture_signed_with_sha384() -> String {
+    const SIGNED: &str = include_str!("clearsigned.txt");
+    let doctored = SIGNED.replacen("iQIzBAEBCgAd", "iQIzBAEBCQAd", 1);
+    assert_ne!(
+        doctored, SIGNED,
+        "the fixture's signature opens differently"
+    );
+    doctored
 }
 
 #[cfg(test)]
