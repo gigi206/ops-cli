@@ -1551,6 +1551,61 @@ fn the_socket_plugins_info_names_for_a_broker_is_written_out() {
     );
 }
 
+/// The installed plugin a store listing names as holding an entry's scheme or name is written out:
+/// it is named by its directory under the data directory, which the load holds to UTF-8 and nothing
+/// more, so a line break in it would start a line that reads as sbx's own and an escape sequence
+/// would reach the terminal. One row per marker, each against a fresh home whose store's
+/// configuration and catalogue are written into the cache directly: a plugin claiming the entry's
+/// scheme under another name, and one claiming the entry's name under another scheme.
+#[test]
+fn the_plugin_a_store_listing_names_as_holder_is_written_out() {
+    let forged = "sbx: note: forged";
+    let odd = format!("o\n{forged}\u{1b}[31m");
+    let mut failed = Vec::new();
+    for (phrase, name, scheme) in [
+        (
+            "[scheme kp:// taken by the installed plugin '",
+            "my-kp",
+            "kp",
+        ),
+        ("[name taken by the installed plugin '", "kp", "kq"),
+    ] {
+        let home = TmpDir::new("pl");
+        let store = home.path().join("sbx/stores/mine");
+        std::fs::create_dir_all(store.join("checkout")).unwrap();
+        std::fs::write(
+            store.join("store.toml"),
+            format!(
+                "url = \"file:///x\"\npubkey = \"{}\"\ntrust = \"pinned\"\n",
+                "0".repeat(64)
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            store.join("checkout/catalogue.toml"),
+            format!(
+                "rev = 1\n\n[plugin.\"kp\"]\ntype = \"resolver\"\nscheme = \"kp\"\n\
+                 version = \"1\"\ndescription = \"\"\npath = \"plugins/kp\"\nsha256 = \"{}\"\n",
+                "0".repeat(64)
+            ),
+        )
+        .unwrap();
+        let plugins = home.path().join("sbx/plugins");
+        local_plugin(&plugins, name, scheme);
+        std::fs::rename(plugins.join(name), plugins.join(&odd)).unwrap();
+        let (code, out, err) = run_both(&["plugins", "store", "list"], home.path());
+        let line = out.lines().find(|l| l.contains("(kp://)"));
+        if !line
+            .is_some_and(|l| l.contains(phrase) && l.contains("o\\x0asbx: note: forged\\x1b[31m"))
+            || out.lines().any(|l| l.starts_with(forged))
+            || out.contains('\x1b')
+        {
+            failed.push(format!("{name}: exit {code}\n{out}\n{err}"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// A configured store whose configuration cannot be read is said by the JSON listing as by the
 /// human one, rather than left out of the document without a word.
 #[test]

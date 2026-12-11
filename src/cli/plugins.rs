@@ -423,10 +423,12 @@ impl InstalledIndex {
         if let Some(scheme) = scheme {
             // The name is free, but a scheme is claimed by exactly one plugin — an install would be
             // refused for the scheme instead, which is far from obvious from a listing.
+            // Written out: the holder is named by its directory, held to UTF-8 and nothing more.
             if let Some(other) = self.by_scheme.get(scheme) {
                 return format!(
-                    "  {}[scheme {scheme}:// taken by the installed plugin '{other}']{r}",
-                    pal.warn
+                    "  {}[scheme {scheme}:// taken by the installed plugin '{}']{r}",
+                    pal.warn,
+                    diag::visible(other)
                 );
             }
             // The name is free and nothing *resolves* that scheme — but several plugins claim it,
@@ -443,10 +445,12 @@ impl InstalledIndex {
         // answer — that one is keyed by directory, and the two part company for a hand-placed tree.
         // The install checks the manifest name after a resolver's scheme, so this does too, or a
         // listing offers an entry the install refuses, or names another reason than the refusal.
+        // Written out, as the scheme's holder above is.
         if let Some(other) = self.by_plugin_name.get(name) {
             return format!(
-                "  {}[name taken by the installed plugin '{other}']{r}",
-                pal.warn
+                "  {}[name taken by the installed plugin '{}']{r}",
+                pal.warn,
+                diag::visible(other)
             );
         }
         if let Some(claimants) = self.name_conflicts.get(name) {
