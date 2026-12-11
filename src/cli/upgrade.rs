@@ -1394,8 +1394,12 @@ fn flake_upgrade_summary(
                 short_rev(rev),
                 mode.says("newly pinned.", "would be pinned.")
             ),
+            // Written out: a reference no longer declared is a key read from the lock, held only
+            // to `is_locked_ref`, which lets a line separator, a C1 control and a bidi override
+            // through.
             Pruned { reference } => format!(
-                "  {n}flake:{reference}{r}: {dim}{} (no longer declared).{r}",
+                "  {n}flake:{}{r}: {dim}{} (no longer declared).{r}",
+                diag::visible(reference),
                 mode.says("removed from the lock", "would be removed from the lock")
             ),
             Failed {
@@ -1522,8 +1526,11 @@ fn prebuilt_upgrade_summary(
                 short_hash(hash),
                 mode.says("newly pinned.", "would be pinned.")
             ),
+            // Written out: a locator no longer declared is a key read from the lock, held to no
+            // grammar but the line it sits on.
             Pruned { url } => format!(
-                "  {n}{kind}:{url}{r}: {dim}{} (no longer declared).{r}",
+                "  {n}{kind}:{}{r}: {dim}{} (no longer declared).{r}",
+                diag::visible(url),
                 mode.says("removed from the lock", "would be removed from the lock")
             ),
             // The three below come out of a dry run only, which downloads nothing and so knows a
@@ -1740,6 +1747,8 @@ fn distro_upgrade_summary(
     let now = short(&rolled.key);
     let derived = rolled.key != rolled.base;
     let noun = if derived { "userland" } else { "image" };
+    // Written out where it is named: the key a roll moved from is the lock's second line, held to
+    // no grammar.
     let outcome = match &rolled.previous {
         None => format!(
             "  {} {n}{now}{r} {ok}(first pin){r} — the {noun} is built on the next launch.",
@@ -1766,13 +1775,13 @@ fn distro_upgrade_summary(
             format!(
                 "  {ok}{}{r} {n}{}{r} → {n}{now}{r} ({why}) — built on the next launch.",
                 mode.says("rebuilt", "would rebuild"),
-                short(prev)
+                diag::visible(&short(prev))
             )
         }
         Some(prev) => format!(
             "  {ok}{}{r} {n}{}{r} → {n}{now}{r} — the {noun} is unpacked on the next launch.",
             mode.says("rolled forward", "would roll forward"),
-            short(prev)
+            diag::visible(&short(prev))
         ),
     };
     vec![
@@ -1865,6 +1874,92 @@ mod tests {
             &pal,
         );
         assert!(pinned[2].contains("pinned to a fixed digest"), "{pinned:?}");
+    }
+
+    /// What a roll reads back from a lock and names is written out: a flake reference no longer
+    /// declared is a key held only to `is_locked_ref`, which lets a line separator, a C1 control
+    /// and a bidi override through; a prebuilt locator no longer declared is a key held to no
+    /// grammar but the line it sits on; the key a distribution roll moved from is the lock's second
+    /// line, held to none. One row per line that names such a value, each with a phrase only that
+    /// line prints.
+    #[test]
+    fn what_a_roll_reads_back_from_a_lock_is_written_out() {
+        let pal = style::Palette::plain();
+        let mode = sandbox::RollMode::Apply;
+        let raw = ['\u{1b}', '\u{2028}', '\u{9b}', '\u{202e}'];
+        let digest = |c: &str| format!("sha256:{}", c.repeat(64));
+        // Seven characters, the cut `short` makes.
+        let moved_from = "\u{1b}[31m\u{2028}x";
+        let distro = |key: String, base: String| sandbox::distro::store::Rolled {
+            locator: "oci:docker.io/library/debian:12".to_string(),
+            key,
+            previous: Some(moved_from.to_string()),
+            base,
+            previous_base: None,
+        };
+        let rows = [
+            (
+                "a flake reference",
+                flake_upgrade_summary(
+                    mode,
+                    &[sandbox::FlakeUpgrade::Pruned {
+                        reference: "github:o/r\u{2028}sbx:forged\u{9b}31m\u{202e}".into(),
+                    }],
+                    0,
+                    &pal,
+                ),
+                "github:o/r\\u{2028}sbx:forged\\x9b31m\\u{202e}: removed from the lock",
+            ),
+            (
+                "a prebuilt locator",
+                prebuilt_upgrade_summary(
+                    mode,
+                    "deb",
+                    &[sandbox::PrebuiltUpgrade::Pruned {
+                        url: "https://e.test/o\u{1b}[31m\u{2028}sbx: note: forged".into(),
+                    }],
+                    0,
+                    &pal,
+                ),
+                "https://e.test/o\\x1b[31m\\u{2028}sbx: note: forged: removed from the lock",
+            ),
+            (
+                "the image a roll moved from",
+                distro_upgrade_summary(
+                    mode,
+                    config::Provenance::Project,
+                    &distro(digest("b"), digest("b")),
+                    &pal,
+                ),
+                "rolled forward \\x1b[31m\\u{2028}x →",
+            ),
+            (
+                "the userland a roll rebuilt from",
+                distro_upgrade_summary(
+                    mode,
+                    config::Provenance::Project,
+                    &distro(
+                        format!(
+                            "{}{}",
+                            sandbox::distro::store::DERIVED_PREFIX,
+                            "c".repeat(64)
+                        ),
+                        digest("b"),
+                    ),
+                    &pal,
+                ),
+                "rebuilt \\x1b[31m\\u{2028}x →",
+            ),
+        ];
+        let failed: Vec<_> = rows
+            .iter()
+            .filter(|(_, lines, shown)| {
+                !lines.iter().any(|line| line.contains(shown))
+                    || lines.iter().any(|line| line.contains(raw))
+            })
+            .map(|(what, lines, _)| (what, lines))
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     #[test]
