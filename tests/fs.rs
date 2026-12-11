@@ -99,8 +99,8 @@ fn fs_logs_reports_an_unobserved_session() {
 /// A `Command` for the built binary with an isolated global config and trust store
 /// ([`common::isolated_sbx`]), so the cage-launching e2e never depends on the developer's
 /// `~/.config/sbx`, nor looks the trust marker of a project carrying a `.sbx.toml` up in their
-/// store. Every call here is a `sbx run`, which reads the store and never writes it (an app launch
-/// that learns does), so the shared directories are race-free.
+/// store. Its `sbx run` calls read the store and never write it (an app launch that learns does),
+/// and its `sbx trust` calls write the one they name, so the shared directories are race-free.
 fn sbx_isolated() -> Command {
     common::isolated_sbx("fs-")
 }
