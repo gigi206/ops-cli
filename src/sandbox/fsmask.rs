@@ -946,7 +946,8 @@ fn project_repo(reach: &Reach, git_writable: bool) -> Result<Option<GitRepo>, St
 /// relative `core.hooksPath` resolves against the project, and a read-write bind can carry the
 /// main repository's configuration and hooks.
 ///
-/// Refused: a link where the cage writes on the way to it ([`git_link_on_the_way`]), one in sbx's
+/// Refused: a link where the cage writes on the way to it ([`git_link_on_the_way`]), a path that
+/// climbs with `..` out of a directory the cage writes ([`read_held_git_path`]), one in sbx's
 /// data directory, which the cage writes under other names ([`Reach::written_elsewhere`]), one
 /// inside the project, a layout sbx does not hold, one that is not a directory where the cage
 /// could make one, and a `commondir` git would not have written ([`git_common_dir`]).
@@ -956,12 +957,13 @@ fn git_file_repo(reach: &Reach, git_writable: bool) -> Result<Option<GitRepo>, S
         return Ok(None);
     }
     let file = root.join(".git");
-    let target = match gitfile_target(&file) {
-        Ok(Some(target)) => target,
+    let what = "the repository your git reads";
+    let target = match held_gitfile_target(reach, &file) {
+        Ok(Some(Ok(target))) => target,
+        Ok(Some(Err(climbed))) => return Err(git_climb_refusal(&climbed, what)),
         Ok(None) => return Ok(None),
         Err(e) => return Err(visible(&git_unreadable("read", &file, &e))),
     };
-    let what = "the repository your git reads";
     if let Some(reason) = git_link_on_the_way(reach, &target, what, GIT_LINK_INSTEAD) {
         return Err(reason);
     }
@@ -996,7 +998,7 @@ fn git_file_repo(reach: &Reach, git_writable: bool) -> Result<Option<GitRepo>, S
             )));
         }
     }
-    let common = git_common_dir(&canon)?;
+    let common = git_common_dir(reach, &canon)?;
     Ok(Some(GitRepo {
         dir: canon,
         common,
@@ -1012,9 +1014,10 @@ fn git_file_repo(reach: &Reach, git_writable: bool) -> Result<Option<GitRepo>, S
 /// through `worktree add`, `move` and `repair`, with absolute and relative paths), and reads the
 /// configuration and the hooks from the directory it names. Any other `commondir` refuses the
 /// launch, since it would have the host's git read them from elsewhere: a link, one that is not
-/// under a `worktrees` directory, or one naming another directory. It is read the way git reads
-/// it, bounded like a `.git` file ([`read_git_path`]).
-fn git_common_dir(dir: &Path) -> Result<PathBuf, String> {
+/// under a `worktrees` directory, one naming another directory, or one that climbs with `..` out
+/// of a directory the cage writes ([`read_held_git_path`]). It is read the way git reads it,
+/// bounded like a `.git` file ([`read_git_value`]).
+fn git_common_dir(reach: &Reach, dir: &Path) -> Result<PathBuf, String> {
     let file = dir.join("commondir");
     let meta = match std::fs::symlink_metadata(&file) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(dir.to_path_buf()),
@@ -1022,7 +1025,18 @@ fn git_common_dir(dir: &Path) -> Result<PathBuf, String> {
         Ok(meta) => meta,
     };
     let named = if meta.is_file() {
-        read_git_path(&file, b"").map_err(|e| visible(&git_unreadable("read", &file, &e)))?
+        match read_held_git_path(reach, &file, b"")
+            .map_err(|e| visible(&git_unreadable("read", &file, &e)))?
+        {
+            Some(Ok(named)) => Some(named),
+            Some(Err(climbed)) => {
+                return Err(git_climb_refusal(
+                    &climbed,
+                    "the configuration and the hooks your git reads",
+                ));
+            }
+            None => None,
+        }
     } else {
         None
     };
@@ -1294,8 +1308,12 @@ fn submodule_carrier(
             meta if meta.is_dir() => dot_git,
             meta if meta.is_file() => {
                 git_file(reach, &dot_git, None, refused, masks);
-                let target = match gitfile_target(&dot_git) {
-                    Ok(Some(target)) => target,
+                let target = match held_gitfile_target(reach, &dot_git) {
+                    Ok(Some(Ok(target))) => target,
+                    Ok(Some(Err(climbed))) => {
+                        refused.get_or_insert_with(|| git_climb_refusal(&climbed, what));
+                        continue;
+                    }
                     Ok(None) => continue,
                     Err(e) => {
                         refused
@@ -1438,7 +1456,44 @@ fn gitfile_target(file: &Path) -> io::Result<Option<PathBuf>> {
     read_git_path(file, b"gitdir: ")
 }
 
-/// The path a file git reads a path from names, or `None` when it does not start with `prefix`.
+/// [`gitfile_target`] for a `.git` file the launch holds where the cage writes it
+/// ([`read_held_git_path`]).
+fn held_gitfile_target(reach: &Reach, file: &Path) -> io::Result<Option<Result<PathBuf, PathBuf>>> {
+    read_held_git_path(reach, file, b"gitdir: ")
+}
+
+/// The path a file git reads a path from names, or `None` when it does not start with `prefix`:
+/// [`read_git_value`], read against the file's directory when it is not absolute.
+fn read_git_path(file: &Path, prefix: &[u8]) -> io::Result<Option<PathBuf>> {
+    Ok(read_git_value(file, prefix)?.map(|value| git_file_dir(file).join(value)))
+}
+
+/// [`read_git_path`] for a file the launch holds where the cage writes it, with `Err` naming a
+/// directory the path climbs out of with `..` where the cage could replace it
+/// ([`git_value_climb`]), read against the file's directory as git reads it. The file is held, so
+/// a `..` through such a directory is the one way left to have the host's git read elsewhere.
+fn read_held_git_path(
+    reach: &Reach,
+    file: &Path,
+    prefix: &[u8],
+) -> io::Result<Option<Result<PathBuf, PathBuf>>> {
+    let Some(value) = read_git_value(file, prefix)? else {
+        return Ok(None);
+    };
+    let base = git_file_dir(file);
+    Ok(Some(match git_value_climb(reach, &value, Some(base)) {
+        Some(climbed) => Err(climbed),
+        None => Ok(base.join(value)),
+    }))
+}
+
+/// The directory a file git reads a path from sits in, which a relative path is read against.
+fn git_file_dir(file: &Path) -> &Path {
+    file.parent().unwrap_or(Path::new("/"))
+}
+
+/// The path a file git reads a path from names, as written, or `None` when it does not start with
+/// `prefix`.
 ///
 /// The file is read the way git reads a `.git` file or a `commondir`: everything after `prefix`,
 /// less the line ends that close it, is the path, relative to the file's directory when it is not
@@ -1449,7 +1504,7 @@ fn gitfile_target(file: &Path) -> io::Result<Option<PathBuf>> {
 /// and its type is checked on the descriptor, as [`super::inspect::read_cage_file`] does: a check
 /// on the path answers about whatever was there at that instant. Anything but a regular file is
 /// an error.
-fn read_git_path(file: &Path, prefix: &[u8]) -> io::Result<Option<PathBuf>> {
+fn read_git_value(file: &Path, prefix: &[u8]) -> io::Result<Option<PathBuf>> {
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
@@ -1479,8 +1534,7 @@ fn read_git_path(file: &Path, prefix: &[u8]) -> io::Result<Option<PathBuf>> {
     {
         named = rest;
     }
-    let base = file.parent().unwrap_or(Path::new("/"));
-    Ok(Some(base.join(std::ffi::OsStr::from_bytes(named))))
+    Ok(Some(PathBuf::from(std::ffi::OsStr::from_bytes(named))))
 }
 
 /// Whether the project's `.git` is a symbolic link while no trusted layer set `git_writable`, which
@@ -1894,9 +1948,9 @@ fn git_config_path(
     })
 }
 
-/// The directory a path from git's configuration names and then climbs out of with `..` where
-/// the cage could replace it, spelled as `value` read against `base` spells it, or `None` when
-/// it climbs out of none.
+/// The directory a path from git's configuration, or from a file git reads a path from, names and
+/// then climbs out of with `..` where the cage could replace it, spelled as `value` read against
+/// `base` spells it, or `None` when it climbs out of none.
 ///
 /// A mask holds what a path resolved to at launch, and every directory between a mask and the root
 /// the cage writes it through is held in place ([`holding_dirs`]). A directory the value names and
@@ -2487,7 +2541,7 @@ fn linked_common_dir_refusal(reach: &Reach, repo: &GitRepo, dir: &Path) -> Optio
     if !reach.holds(&file) {
         return None;
     }
-    match git_common_dir(dir) {
+    match git_common_dir(reach, dir) {
         Ok(common) if common == repo.common => None,
         Ok(_) => Some(visible(&format!(
             "`{}` holds no `commondir`, which git writes for every linked worktree: your git in \
@@ -2540,7 +2594,16 @@ fn main_work_tree(repo: &GitRepo) -> Result<Option<GitRepo>, String> {
 /// the cage does not write it, or where there is no `.git`, git reads no work tree of this
 /// repository there.
 fn linked_work_tree(reach: &Reach, dir: &Path) -> Result<Option<PathBuf>, String> {
-    let listed = match listed_work_tree(dir) {
+    let read = match read_held_git_path(reach, &dir.join("gitdir"), b"") {
+        Ok(Some(Err(climbed))) => {
+            return Err(git_climb_refusal(
+                &climbed,
+                "the work tree git lists for a worktree",
+            ));
+        }
+        read => read.map(|named| named.and_then(Result::ok)),
+    };
+    let listed = match work_tree_listed(read) {
         Ok(Some(listed)) => listed,
         Ok(None) => return Ok(None),
         // git runs in a work tree whatever its listing says, so one hidden from the listing where
@@ -2559,10 +2622,19 @@ fn linked_work_tree(reach: &Reach, dir: &Path) -> Result<Option<PathBuf>, String
     let (named, is_dir) = match std::fs::symlink_metadata(&dot_git) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => (Err(git_unreadable("look at", &dot_git, &e)), false),
-        Ok(meta) if meta.is_file() => (
-            gitfile_target(&dot_git).map_err(|e| git_unreadable("read", &dot_git, &e)),
-            false,
-        ),
+        Ok(meta) if meta.is_file() => match held_gitfile_target(reach, &dot_git) {
+            Ok(Some(Err(climbed))) => {
+                return Err(git_climb_refusal(
+                    &climbed,
+                    "the repository a worktree's `.git` file names",
+                ));
+            }
+            read => (
+                read.map(|named| named.and_then(Result::ok))
+                    .map_err(|e| git_unreadable("read", &dot_git, &e)),
+                false,
+            ),
+        },
         Ok(meta) => (Ok(None), meta.is_dir()),
     };
     if let Ok(Some(named)) = &named
@@ -2607,7 +2679,12 @@ fn linked_work_tree(reach: &Reach, dir: &Path) -> Result<Option<PathBuf>, String
 /// names, less a final `.git`, or `None` when there is none ([`read_git_path`]); the error when a
 /// `gitdir` is there and cannot be read, since git still runs in that work tree.
 fn listed_work_tree(dir: &Path) -> io::Result<Option<PathBuf>> {
-    let named = match read_git_path(&dir.join("gitdir"), b"") {
+    work_tree_listed(read_git_path(&dir.join("gitdir"), b""))
+}
+
+/// The work tree a linked worktree's `gitdir`, as `read` read it, lists ([`listed_work_tree`]).
+fn work_tree_listed(read: io::Result<Option<PathBuf>>) -> io::Result<Option<PathBuf>> {
+    let named = match read {
         Ok(Some(named)) => named,
         Ok(None) => return Ok(None),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -3272,9 +3349,10 @@ impl RepoWatch {
                     let common = if linked_common_dir_refusal(&self.reach, &self.repo, dir)
                         .is_some()
                     {
-                        ". Its `commondir` is missing or does not name this repository: your git \
-                         there reads the configuration and the hooks of another directory, and \
-                         the next launch refuses until it names this one"
+                        ". Its `commondir` is missing, names another directory or climbs with `..` \
+                         out of one the cage writes: your git there may read the configuration \
+                         and the hooks of another directory, and the next launch refuses until it \
+                         names this one as git writes it, `../..`"
                     } else {
                         ""
                     };
@@ -7160,8 +7238,8 @@ mod tests {
 
     /// The end of a session names a worktree that became one of the repository's where the cage
     /// writes, not one the launch carried, and says so when its `commondir` names another
-    /// repository, and a submodule's repository added to the index of a worktree the launch
-    /// carried.
+    /// repository or climbs with `..` out of a directory the cage writes, and a submodule's
+    /// repository added to the index of a worktree the launch carried.
     #[test]
     fn the_git_watch_names_a_worktree_added_during_the_session() {
         let tmp = TmpDir::new();
@@ -7204,6 +7282,22 @@ mod tests {
             .find(|f| f.contains(".wt/evil` became a worktree"))
             .expect("named");
         assert!(evil.contains("`commondir` is missing"), "{evil}");
+        assert!(git(&git_args![
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            ".wt/climb"
+        ]));
+        let climb = root.join(".git/worktrees/climb");
+        std::fs::create_dir(climb.join("x")).unwrap();
+        std::fs::write(climb.join("commondir"), "x/../../..\n").unwrap();
+        let found = watch.findings();
+        let climbed = found
+            .iter()
+            .find(|f| f.contains(".wt/climb` became a worktree"))
+            .expect("named");
+        assert!(climbed.contains("`commondir` is missing"), "{climbed}");
         assert!(
             named("inner/emb/.git` is a submodule's repository"),
             "{found:#?}"
@@ -8514,6 +8608,143 @@ mod tests {
             std::fs::write(&git, unread).unwrap();
             held_alone(&expand(&root, &FsPolicy::default(), &[], None));
         }
+    }
+
+    /// A path a file the launch holds names, and climbs with `..` out of a directory the cage
+    /// writes, refuses the launch: a `.git` file's, the project's, a submodule's or another
+    /// worktree's, a linked worktree's `commondir`, and the `gitdir` that lists its work tree. The
+    /// file is held, but nothing holds that directory, and the cage could replace it with a link
+    /// during the session, after which the host's git reads a repository the cage made, and the
+    /// value may be absolute. The forms git writes are admitted, a leading `..` out of the file's
+    /// directory or an absolute path that does not climb, and so is a `..` out of a directory the
+    /// cage does not write; `git_writable` lifts the rest.
+    #[test]
+    fn a_held_git_pointer_that_climbs_out_of_a_directory_the_cage_writes_refuses() {
+        let judge = |row: String, why: Option<String>, climbed: Option<&Path>| match (why, climbed)
+        {
+            (None, None) => None,
+            (Some(why), Some(dir))
+                if why.contains(&format!("climbs with `..` out of `{}`", dir.display())) =>
+            {
+                None
+            }
+            (why, _) => Some(format!("{row}: {why:?}")),
+        };
+        let mut wrong = Vec::new();
+
+        let tmp = TmpDir::new();
+        let root = project(&tmp).canonicalize().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        for dir in [base.join("ext/.git"), base.join("out/x"), root.join("a")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let git = root.join(".git");
+        for (pointer, climbed) in [
+            (b"gitdir: a/../../ext/.git\n".to_vec(), Some(root.join("a"))),
+            (b"gitdir: ../ext/.git\n".to_vec(), None),
+            (path_line("gitdir: ", &base.join("ext/.git")), None),
+            (b"gitdir: ../out/x/../../ext/.git\n".to_vec(), None),
+            (
+                path_line("gitdir: ", &root.join("a/../../ext/.git")),
+                Some(root.join("a")),
+            ),
+        ] {
+            std::fs::write(&git, &pointer).unwrap();
+            let row = format!("the project's {:?}", String::from_utf8_lossy(&pointer));
+            let why = expand(&root, &FsPolicy::default(), &[], None).refused;
+            wrong.extend(judge(row, why, climbed.as_deref()));
+        }
+        std::fs::write(&git, "gitdir: a/../../ext/.git\n").unwrap();
+        let lifted = FsPolicy {
+            git_writable: Some(true),
+            ..FsPolicy::default()
+        };
+        let why = expand(&root, &lifted, &[], None).refused;
+        wrong.extend(judge("git_writable".to_string(), why, None));
+
+        let tmp = TmpDir::new();
+        let Some((root, git)) = git_project(&tmp) else {
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+            skip_incapable!("skipping the pointers of a submodule and a worktree: no git");
+            return;
+        };
+        let repo = tmp.path().canonicalize().unwrap().join("subrepo");
+        let separate = git_args!["--separate-git-dir", repo.as_os_str()];
+        assert!(git_repo_at(&root.join("sub"), &separate) && git(&git_args!["add", "sub"]));
+        std::fs::create_dir_all(root.join("sub/q")).unwrap();
+        for (pointer, climbed) in [
+            (
+                b"gitdir: q/../../../subrepo\n".to_vec(),
+                Some(root.join("sub/q")),
+            ),
+            (b"gitdir: ../../subrepo\n".to_vec(), None),
+            (path_line("gitdir: ", &repo), None),
+        ] {
+            std::fs::write(root.join("sub/.git"), &pointer).unwrap();
+            let row = format!("a submodule's {:?}", String::from_utf8_lossy(&pointer));
+            let why = expand(&root, &FsPolicy::default(), &[], None).refused;
+            wrong.extend(judge(row, why, climbed.as_deref()));
+        }
+
+        let tmp = TmpDir::new();
+        let Some((main, feat, git)) = linked_worktree(&tmp) else {
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+            skip_incapable!("skipping the pointers of a worktree: no git, or a cage mount");
+            return;
+        };
+        assert!(git(&git_args![
+            "worktree", "add", "-q", "--detach", ".wt/sib"
+        ]));
+        let sib = main.join(".git/worktrees/sib");
+        let tree = main.join(".wt/sib");
+        for dir in [sib.join("x"), sib.join("q"), tree.join("q")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        // Each file in turn, the others as git wrote them.
+        for (file, value, climbed) in [
+            (
+                tree.join(".git"),
+                "gitdir: q/../../../.git/worktrees/sib\n",
+                Some(tree.join("q")),
+            ),
+            (
+                tree.join(".git"),
+                "gitdir: ../../.git/worktrees/sib\n",
+                None,
+            ),
+            (sib.join("commondir"), "x/../../..\n", Some(sib.join("x"))),
+            (sib.join("commondir"), "../..\n", None),
+            (
+                sib.join("gitdir"),
+                "q/../../../../.wt/sib/.git\n",
+                Some(sib.join("q")),
+            ),
+            (sib.join("gitdir"), "../../../.wt/sib/.git\n", None),
+        ] {
+            let kept = std::fs::read(&file).unwrap();
+            std::fs::write(&file, value).unwrap();
+            let row = format!("{}: {value:?}", file.display());
+            let why = expand(&main, &FsPolicy::default(), &[], None).refused;
+            wrong.extend(judge(row, why, climbed.as_deref()));
+            std::fs::write(&file, kept).unwrap();
+        }
+        // The project a linked worktree, whose repository the cage writes only through a bind.
+        let own = main.join(".git/worktrees/feat");
+        std::fs::create_dir_all(own.join("x")).unwrap();
+        std::fs::write(own.join("commondir"), "x/../../..\n").unwrap();
+        let why = expand(&feat, &FsPolicy::default(), &[rw_bind(&main)], None).refused;
+        wrong.extend(judge(
+            "the project's commondir, bound".to_string(),
+            why,
+            Some(&own.join("x")),
+        ));
+        let why = expand(&feat, &FsPolicy::default(), &[], None).refused;
+        wrong.extend(judge(
+            "the project's commondir, not bound".to_string(),
+            why,
+            None,
+        ));
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]

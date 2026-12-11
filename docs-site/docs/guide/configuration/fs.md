@@ -237,11 +237,14 @@ includes it (`git config include.path ../repo.gitconfig`). `git_writable` lifts 
 with the rest.
 
 A path that **climbs with `..`** out of a directory it names where the cage writes refuses the
-launch the same way: `core.hooksPath = a/../hooks`, or a file git includes by such a path. Nothing
-holds `a` in place, so the cage could replace it with a link during the session and move where
-your git resolves the path. A `..` out of the directory the value is read against is not judged:
-the top of the working tree for `core.hooksPath`, the directory of the file that holds an include,
-as in the `../repo.gitconfig` above.
+launch the same way: `core.hooksPath = a/../hooks`, a file git includes by such a path, or such a
+path in a file git reads a repository's place from, the `gitdir:` of a `.git` file (the
+project's, a submodule's or a worktree's) and a linked worktree's `commondir` and `gitdir`.
+Nothing holds `a` in place, so the cage could replace it with a link during the session and move
+where your git resolves the path. A `..` out of the directory the value is read against is not
+judged: the top of the working tree for `core.hooksPath`, the directory of the file that holds
+an include or a path, as in the `../repo.gitconfig` above and in each relative path git writes in
+those files itself.
 
 A **submodule** is a repository of its own that your git reads too: a `git status` in the
 superproject reads the configuration of every submodule the index names, whether or not
