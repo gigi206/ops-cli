@@ -162,6 +162,14 @@ command takes the directory's name, and otherwise the directory's path, to remov
 by hand. `sbx plugins rm` takes a name of letters, digits, `.`, `_` and `-` that
 opens on neither `.` nor `-`, and a directory placed by hand may be named anything.
 
+A listing holds to the same rule. A plugin is listed under its manifest's name,
+and an install places it in a directory of that name, which `sbx plugins rm`
+takes. A tree placed by hand in a directory of another name gets a line of its
+own beneath it, naming `sbx plugins rm <directory>` where the command takes the
+directory's name and otherwise its path, to remove by hand. So does a claimant of
+a conflict whose directory's name the command does not take, and an install
+refused over that conflict names the same path.
+
 ## Installing from a signed store
 
 The other way a plugin arrives is a **signed store**: a git repository whose catalogue

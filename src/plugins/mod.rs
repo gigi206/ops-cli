@@ -426,11 +426,52 @@ pub(crate) fn removal_token(dir: &Path) -> Option<&str> {
 pub(crate) fn removal_remedy(dir: &Path) -> String {
     match removal_token(dir) {
         Some(name) => format!("remove it first with `sbx plugins rm {name}`"),
-        None => format!(
-            "`sbx plugins rm` cannot name its directory, so remove {} by hand first",
-            crate::diag::visible_path(dir)
-        ),
+        None => format!("{} first", by_hand(dir)),
     }
+}
+
+/// How the installed plugin at `dir` is removed where a listing shows it as `name` and
+/// `sbx plugins rm <name>` would not remove it: the command with the token its directory takes
+/// ([`removal_token`]), else its path, written out, to remove by hand. `None` when the directory
+/// carries that name and the command takes it, which is every plugin an install placed.
+pub(crate) fn listed_removal(dir: &Path, name: &str) -> Option<String> {
+    match removal_token(dir) {
+        Some(token) if token == name => None,
+        Some(token) => Some(format!(
+            "remove it with `sbx plugins rm {token}`, the name of its directory"
+        )),
+        None => Some(by_hand(dir)),
+    }
+}
+
+/// The way out of a key that `claimants`, directories under `plugins_dir`, all claim, as the clause
+/// a refusal ends on: `sbx plugins rm` with their names, and the path, written out, of each one
+/// whose name the command does not take ([`removal_token`]), to remove by hand.
+fn claimants_remedy(plugins_dir: &Path, claimants: &[String]) -> String {
+    let by_hand: Vec<String> = claimants
+        .iter()
+        .map(|name| plugins_dir.join(name))
+        .filter(|dir| removal_token(dir).is_none())
+        .map(|dir| crate::diag::visible_path(&dir))
+        .collect();
+    if by_hand.is_empty() {
+        "remove all but one with `sbx plugins rm <name>` first".to_string()
+    } else {
+        format!(
+            "remove all but one first, with `sbx plugins rm <name>`, or by hand for a directory \
+             whose name the command does not take: {}",
+            by_hand.join(", ")
+        )
+    }
+}
+
+/// The removal of the installed plugin at `dir` by hand, as a clause naming its path, written out,
+/// for a directory [`removal_token`] finds no token for.
+fn by_hand(dir: &Path) -> String {
+    format!(
+        "`sbx plugins rm` cannot name its directory, so remove {} by hand",
+        crate::diag::visible_path(dir)
+    )
 }
 
 /// How the programs `[plugin.<name>] programs` configures for the installed plugin at `dir` are
@@ -1935,8 +1976,9 @@ fn install_inner(
         if let Some(claimants) = installed.conflict(scheme) {
             return Err(format!(
                 "scheme `{scheme}://` is claimed by more than one installed plugin ({}) — \
-                 they are all disabled; remove all but one with `sbx plugins rm <name>` first",
-                quoted_list(claimants)
+                 they are all disabled; {}",
+                quoted_list(claimants),
+                claimants_remedy(&plugins_dir, claimants)
             ));
         }
         if let Some(other) = installed.resolver(scheme)
@@ -1960,8 +2002,9 @@ fn install_inner(
     if let Some(claimants) = installed.name_conflict(&name) {
         return Err(format!(
             "the plugin name `{name}` is claimed by more than one installed plugin ({}) — \
-             they are all disabled; remove all but one with `sbx plugins rm <name>` first",
-            quoted_list(claimants)
+             they are all disabled; {}",
+            quoted_list(claimants),
+            claimants_remedy(&plugins_dir, claimants)
         ));
     }
     let held = installed

@@ -568,6 +568,7 @@ fn plugins_list(json: bool) -> ExitCode {
             outln!();
             print_description(p.description.as_deref(), &pal);
             print_provenance(&layout, p.dir_name(), &pal);
+            print_removal(&p.dir, &p.name, &pal);
         }
         outln!("{dim}(remove one with: sbx plugins rm <name>){r}");
     }
@@ -597,6 +598,7 @@ fn plugins_list(json: bool) -> ExitCode {
                 how_the_cage_finds_it(p)
             );
             print_provenance(&layout, p.dir_name(), &pal);
+            print_removal(&p.dir, &p.name, &pal);
         }
     }
     // Signers are listed apart again, and named by what a `[[secret]]` writes to be signed by them.
@@ -617,6 +619,7 @@ fn plugins_list(json: bool) -> ExitCode {
             outln!();
             print_description(p.description.as_deref(), &pal);
             print_provenance(&layout, p.dir_name(), &pal);
+            print_removal(&p.dir, &p.name, &pal);
         }
     }
     print_conflicts(&layout, &registry, None, &pal);
@@ -679,6 +682,15 @@ fn print_provenance(layout: &store::Layout, dir_name: &str, pal: &style::Palette
     );
 }
 
+/// The way to remove a listed plugin shown as `name` whose directory carries another, or one
+/// `sbx plugins rm` does not take, which only a tree placed by hand can: the listing's
+/// `sbx plugins rm <name>` would not remove it ([`plugins::listed_removal`]).
+fn print_removal(dir: &Path, name: &str, pal: &style::Palette) {
+    if let Some(way) = plugins::listed_removal(dir, name) {
+        outln!("    {}{way}{}", pal.dim, pal.reset);
+    }
+}
+
 /// The ambiguous keys, if any: a key claimed by more than one installed plugin resolves to nothing
 /// and every claimant is disabled. Reported on stdout, beside the plugins that *do* resolve,
 /// because it is the state of the installed set — not a passing diagnostic — and it stays until the
@@ -705,6 +717,10 @@ fn print_conflicts(
                 diag::visible(dir_name),
                 plugins::origin::read(layout, dir_name).label()
             );
+            let dir = layout.plugins_dir().join(dir_name);
+            if let Some(way) = plugins::listed_removal(&dir, dir_name) {
+                outln!("      {dim}{way}{r}");
+            }
         }
     };
     let mut any = false;
@@ -2145,8 +2161,10 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
     ExitCode::SUCCESS
 }
 
-/// `sbx plugins rm <name>...`: remove installed resolver plugins by name (the token `list` shows).
-/// Host-level, like `install`; refuses an unsafe name or a directory that is not a plugin.
+/// `sbx plugins rm <name>...`: remove installed plugins by the name of their directory, which
+/// `list` shows as the plugin's own name, and names under the plugin where a tree placed by hand
+/// carries another ([`plugins::listed_removal`]). Host-level, like `install`; refuses an unsafe
+/// name or a directory that is not a plugin.
 ///
 /// Several names may be given in one call, like `sbx app rm`. Each is removed independently, so one
 /// name failing (not installed, or a directory carrying no `plugin.toml`) leaves the others removed

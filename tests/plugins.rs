@@ -1182,6 +1182,127 @@ fn a_collision_with_a_plugin_placed_by_hand_names_a_way_out_that_works() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Every way to remove a plugin a listing names works for the plugin it stands beside. A plugin is
+/// removed by the name of its directory, which a listing shows as the plugin's own name: where a
+/// tree placed by hand carries another, or one `sbx plugins rm` does not take, the line under it
+/// names the command with its directory's name, or its path, written out, to remove by hand, for a
+/// resolver, a broker and a signer. So do the claimants of a contested scheme or name, in the
+/// listing and in the install it refuses. A plugin an install placed is listed as before.
+#[test]
+fn every_way_out_a_listing_names_removes_the_plugin_it_stands_beside() {
+    let home = TmpDir::new("plugins");
+    let src = TmpDir::new("plugins");
+    let plugins = home.path().join("sbx/plugins");
+    install(&local_plugin(src.path(), "same", "same"), home.path());
+    // Each placed by hand: written under its manifest's name, then moved where it is listed from.
+    let place = |made: PathBuf, dir: &str| std::fs::rename(made, plugins.join(dir)).unwrap();
+    place(local_plugin(src.path(), "other", "rq"), "rq");
+    place(local_plugin(src.path(), "mp", "mp"), "my plugin");
+    place(local_broker(src.path(), "brk", ""), "bdir");
+    place(
+        local_signer(src.path(), "sg", "Authorization", ""),
+        "sg dir",
+    );
+    place(local_plugin(src.path(), "dupa", "dup"), "dup one");
+    place(local_plugin(src.path(), "dupb", "dup"), "dup2");
+    place(local_plugin(src.path(), "nm", "nma"), "nm a");
+    place(local_signer(src.path(), "nm", "Authorization", ""), "nmb");
+
+    let list = run(&["plugins", "list"], home.path());
+    let lines: Vec<&str> = list.lines().collect();
+    // The lines under the first one that opens with `head`, up to the next one at its depth.
+    let under = |head: &str| -> Option<Vec<&str>> {
+        let at = lines.iter().position(|l| l.starts_with(head))?;
+        let depth = head.len() - head.trim_start().len();
+        Some(
+            lines[at + 1..]
+                .iter()
+                .take_while(|l| l.len() - l.trim_start().len() > depth)
+                .copied()
+                .collect(),
+        )
+    };
+    let mut wrong = Vec::new();
+    if !lines.contains(&"  same://  same  no-network") {
+        wrong.push("the plugin an install placed: its line changed".to_string());
+    }
+    let mut commands = Vec::new();
+    // None: no line of its own; Some(true): the command; Some(false): the path, by hand.
+    for (head, dir, takes) in [
+        ("  same://  same", "same", None),
+        ("  rq://  other", "rq", Some(true)),
+        ("  mp://  mp", "my plugin", Some(false)),
+        ("  brk", "bdir", Some(true)),
+        ("  sg", "sg dir", Some(false)),
+        ("    dup one", "dup one", Some(false)),
+        ("    dup2", "dup2", None),
+        ("    nm a", "nm a", Some(false)),
+        ("    nmb", "nmb", None),
+    ] {
+        let row = format!("{dir:?} listed as {head:?}");
+        let Some(block) = under(head) else {
+            wrong.push(format!("{row}: not listed"));
+            continue;
+        };
+        let block = block.join("\n");
+        let named = block
+            .split_once("`sbx plugins rm ")
+            .and_then(|(_, rest)| rest.split_once('`'))
+            .map(|(token, _)| token.to_string());
+        // What sbx writes of the path past the fixture root, which a test does not choose.
+        let written = format!("sbx/plugins/{dir} by hand");
+        match takes {
+            None if block.lines().any(|l| !l.trim_start().starts_with("from: ")) => {
+                wrong.push(format!("{row}: a line of its own:\n{block}"));
+            }
+            None => {}
+            Some(true) => match named {
+                Some(token) => commands.push((row, token, plugins.join(dir))),
+                None => wrong.push(format!("{row}: the command is not named:\n{block}")),
+            },
+            Some(false) if named.is_some() || !block.contains(&written) => {
+                wrong.push(format!("{row}: not …/{written}:\n{block}"));
+            }
+            Some(false) => {}
+        }
+    }
+    for (holds, made, by_hand, not) in [
+        (
+            "the scheme",
+            local_plugin(src.path(), "dupc", "dup"),
+            "dup one",
+            "dup2",
+        ),
+        (
+            "the name",
+            local_broker(src.path(), "nm", ""),
+            "nm a",
+            "nmb",
+        ),
+    ] {
+        let (code, _, err) = install_both(&made, home.path());
+        let (written, not) = (
+            format!("sbx/plugins/{by_hand}"),
+            format!("sbx/plugins/{not}"),
+        );
+        if code == 0 || !err.contains(&written) || err.contains(&not) {
+            wrong.push(format!(
+                "an install contesting {holds}: exit {code}, not …/{written} alone by hand:\n{err}"
+            ));
+        }
+    }
+    for (row, token, dir) in commands {
+        let (rm, _, rm_err) = run_both(&["plugins", "rm", &token], home.path());
+        if rm != 0 || dir.exists() {
+            wrong.push(format!(
+                "{row}: `sbx plugins rm {token}` exits {rm}, the directory stays: {}:\n{rm_err}",
+                dir.exists()
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}\n{list}", wrong.join("\n"));
+}
+
 /// A program `[plugin.<name>] programs` configures after the install is built by taking the
 /// plugin out of the plugins directory and installing it again, and the way to build it names a way
 /// out that works. `sbx plugins info` names `sbx plugins rm` with the directory's name where the
