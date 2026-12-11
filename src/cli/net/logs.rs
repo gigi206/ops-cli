@@ -10,7 +10,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use crate::{diag, help, sandbox, style};
+use crate::{diag, sandbox, style};
 use crate::{
     egress_dir_or_fail, format_log_time, interval_seconds, pending_session_context,
     session_pids_for_app,
@@ -125,9 +125,7 @@ fn parse_log_args(args: &[OsString]) -> Result<LogView, String> {
                 })?;
                 v.limit = Some(n);
             }
-            _ => {
-                return Err(format!("usage: {}", help::synopsis_of(&["net", "logs"])));
-            }
+            _ => return Err(crate::cli::unexpected_argument(a, &["net", "logs"])),
         }
     }
     Ok(v)

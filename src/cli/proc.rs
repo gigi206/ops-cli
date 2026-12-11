@@ -746,7 +746,12 @@ fn parse_proc_live_args(args: &[OsString]) -> Result<ProcLiveArgs, String> {
                 }
                 id = Some(s.to_string());
             }
-            _ => return Err(format!("usage: {}", help::synopsis_of(&["proc", "live"]))),
+            _ => {
+                return Err(format!(
+                    "proc live: {}",
+                    crate::cli::unexpected_argument(a, &["proc", "live"])
+                ));
+            }
         }
     }
     Ok(ProcLiveArgs {
@@ -981,10 +986,26 @@ mod tests {
             parse_proc_live_args(&osv(&["-i"])).is_err(),
             "missing value"
         );
-        assert!(
-            parse_proc_live_args(&osv(&["--nope"])).is_err(),
-            "unknown flag"
-        );
+        // An unknown flag and a token that is not UTF-8 are each named on the
+        // refusal's first line, the verb's usage under it.
+        use std::os::unix::ffi::OsStrExt as _;
+        for (token, named) in [
+            (OsString::from("--nope"), r#""--nope""#),
+            (
+                std::ffi::OsStr::from_bytes(b"\xff").to_os_string(),
+                r#""\xFF""#,
+            ),
+        ] {
+            let said = parse_proc_live_args(&[token]).unwrap_err();
+            let mut lines = said.lines();
+            assert!(lines.next().is_some_and(|l| l.contains(named)), "{said}");
+            assert!(
+                lines
+                    .next()
+                    .is_some_and(|l| l.starts_with("sbx: usage: sbx proc live")),
+                "{said}"
+            );
+        }
         assert!(
             parse_proc_live_args(&osv(&["1", "2"])).is_err(),
             "at most one id"

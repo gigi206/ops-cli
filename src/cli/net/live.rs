@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use crate::{diag, help, sandbox, style};
+use crate::{diag, sandbox, style};
 use crate::{egress_dir_or_fail, interval_seconds, pending_session_context, session_pids_for_app};
 
 use super::{write_session_header, write_unanswered};
@@ -38,7 +38,12 @@ fn parse_live_args(args: &[OsString]) -> Result<LiveArgs, String> {
                 app = Some(crate::cli::option_text(it.next(), "--app", "an app name")?.to_string());
             }
             Some("--json") => json = true,
-            _ => return Err(format!("usage: {}", help::synopsis_of(&["net", "live"]))),
+            _ => {
+                return Err(format!(
+                    "net live: {}",
+                    crate::cli::unexpected_argument(a, &["net", "live"])
+                ));
+            }
         }
     }
     Ok(LiveArgs {
@@ -344,7 +349,27 @@ mod tests {
             "missing interval value"
         );
         assert!(parse_live_args(&osv(&["-a"])).is_err(), "missing app value");
-        assert!(parse_live_args(&osv(&["--nope"])).is_err(), "unknown flag");
+        // An unknown flag, a surplus word and a token that is not UTF-8 are each named on the
+        // refusal's first line, the verb's usage under it.
+        use std::os::unix::ffi::OsStrExt as _;
+        for (token, named) in [
+            (OsString::from("--nope"), r#""--nope""#),
+            (OsString::from("zzz"), r#""zzz""#),
+            (
+                std::ffi::OsStr::from_bytes(b"\xff").to_os_string(),
+                r#""\xFF""#,
+            ),
+        ] {
+            let said = parse_live_args(&[token]).unwrap_err();
+            let mut lines = said.lines();
+            assert!(lines.next().is_some_and(|l| l.contains(named)), "{said}");
+            assert!(
+                lines
+                    .next()
+                    .is_some_and(|l| l.starts_with("sbx: usage: sbx net live")),
+                "{said}"
+            );
+        }
     }
 
     #[test]

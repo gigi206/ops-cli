@@ -211,8 +211,8 @@ fn parse_watch_args(args: &[OsString]) -> Result<WatchArgs, String> {
             }
             _ => {
                 return Err(format!(
-                    "usage: {}",
-                    help::synopsis_of(&["net", "pending", "watch"])
+                    "net pending watch: {}",
+                    crate::cli::unexpected_argument(a, &["net", "pending", "watch"])
                 ));
             }
         }
@@ -652,7 +652,14 @@ pub(super) fn net_pending_answer(
     };
     let id = match parsed.positionals.as_slice() {
         [id] => id.as_str(),
-        _ => {
+        [_, extra, ..] => {
+            diag::error(&format!(
+                "sbx: net pending {verb}: {}",
+                crate::cli::unexpected_argument(extra.as_ref(), &["net", "pending", verb])
+            ));
+            return ExitCode::from(2);
+        }
+        [] => {
             diag::error(&format!(
                 "sbx: usage: {}",
                 help::synopsis_of(&["net", "pending", verb])
@@ -1644,9 +1651,27 @@ mod tests {
         // A flag missing its value is an error, not a panic.
         assert!(parse_watch_args(&osv(&["-i"])).is_err());
         assert!(parse_watch_args(&osv(&["--app"])).is_err());
-        // An unknown flag (e.g. the contradictory `--json`) is refused with a usage hint.
-        assert!(parse_watch_args(&osv(&["--json"])).is_err());
-        assert!(parse_watch_args(&osv(&["bogus"])).is_err());
+        // An unknown flag, a surplus word and a token that is not UTF-8 are each named on the
+        // refusal's first line, the verb's usage under it.
+        use std::os::unix::ffi::OsStrExt as _;
+        for (token, named) in [
+            (OsString::from("--json"), r#""--json""#),
+            (OsString::from("bogus"), r#""bogus""#),
+            (
+                std::ffi::OsStr::from_bytes(b"\xff").to_os_string(),
+                r#""\xFF""#,
+            ),
+        ] {
+            let said = parse_watch_args(&[token]).unwrap_err();
+            let mut lines = said.lines();
+            assert!(lines.next().is_some_and(|l| l.contains(named)), "{said}");
+            assert!(
+                lines
+                    .next()
+                    .is_some_and(|l| l.starts_with("sbx: usage: sbx net pending watch")),
+                "{said}"
+            );
+        }
     }
 
     #[test]

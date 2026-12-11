@@ -81,6 +81,18 @@ fn refused(code: i32, out: &str) -> bool {
     code == 2 && REFUSALS.iter().any(|said| out.contains(said))
 }
 
+/// Whether `out` names `token` on a line that refuses it, which the usage line is not: searched in
+/// the whole output, the token would be met by any line that echoes it, and a refusal that printed
+/// the usage alone leaves the caller re-reading their own command line for what was wrong.
+fn names_on_its_refusal(out: &str, token: &str) -> bool {
+    out.lines().any(|line| {
+        line.contains(token)
+            && REFUSALS
+                .iter()
+                .any(|said| *said != "usage" && line.contains(said))
+    })
+}
+
 /// Every read-only verb, with the arguments it legitimately takes (so the probe appends a token
 /// that can only be surplus). Kept explicit rather than derived from the help pages, so a verb is
 /// swept only once it is listed here: one added later is not swept until someone lists it with the
@@ -140,7 +152,7 @@ fn no_read_only_verb_accepts_a_surplus_flag() {
         let mut args = verb.to_vec();
         args.push("--zzz-not-a-flag");
         let (code, out) = run(&args, home.path());
-        if !refused(code, &out) {
+        if !(refused(code, &out) && names_on_its_refusal(&out, "--zzz-not-a-flag")) {
             accepted.push(format!(
                 "sbx {} --zzz-not-a-flag (exit {code})\n{out}",
                 verb.join(" ")
@@ -149,7 +161,7 @@ fn no_read_only_verb_accepts_a_surplus_flag() {
     }
     assert!(
         accepted.is_empty(),
-        "these verbs silently ignored an unknown flag:\n{}",
+        "these verbs ignored an unknown flag, or refused it without naming it:\n{}",
         accepted.join("\n")
     );
 }

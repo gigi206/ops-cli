@@ -4155,3 +4155,47 @@ fn a_follow_holds_a_session_the_listing_missed_to_its_limit() {
         .collect();
     assert_eq!(seqs, [3], "{stdout}");
 }
+
+/// A token a `net` verb does not take is named on the refusal's own line, by its debug form, and
+/// the verb's usage line follows, at the usage exit. A refusal that printed the usage alone left
+/// the caller re-reading their own command line for what was wrong.
+#[test]
+fn a_net_verb_names_the_token_it_refuses() {
+    let fx = Project::new("net");
+    let cases: &[(&str, &[&str])] = &[
+        ("net rules", &["--zzz"]),
+        ("net rules", &["zzz"]),
+        ("net stats", &["--zzz"]),
+        ("net stats", &["zzz"]),
+        ("net pending allow", &["1.1", "zzz"]),
+        ("net pending deny", &["1.1", "zzz"]),
+        ("net pending watch", &["--zzz"]),
+        ("net live", &["--zzz"]),
+        ("net logs", &["--zzz"]),
+    ];
+    let mut unnamed = Vec::new();
+    for (verb, rest) in cases {
+        let args: Vec<&str> = verb.split(' ').chain(rest.iter().copied()).collect();
+        let out = fx.run(&args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        let refusal = format!(
+            "sbx: {verb}: unexpected argument {:?}",
+            rest[rest.len() - 1]
+        );
+        let usage = format!("sbx: usage: sbx {verb} ");
+        let named = err.lines().any(|l| l == refusal);
+        let followed = err.lines().any(|l| l.starts_with(&usage));
+        if out.status.code() != Some(2) || !named || !followed {
+            unnamed.push(format!(
+                "sbx {} (exit {:?})\n{err}",
+                args.join(" "),
+                out.status.code()
+            ));
+        }
+    }
+    assert!(
+        unnamed.is_empty(),
+        "these refusals do not name their token:\n{}",
+        unnamed.join("\n")
+    );
+}

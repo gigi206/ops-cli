@@ -9,7 +9,7 @@ use std::io::IsTerminal;
 use std::process::ExitCode;
 
 use crate::{config_cwd, egress_dir_or_fail};
-use crate::{diag, help, sandbox, style};
+use crate::{diag, sandbox, style};
 
 /// `sbx net stats [--app <name>] [--reset] [--json]`: report the per-host egress decision counters a
 /// project's launches recorded — how often each destination was allowed, denied by a rule, or
@@ -36,8 +36,8 @@ pub(super) fn net_stats(args: &[OsString]) -> ExitCode {
             }
             _ => {
                 diag::error(&format!(
-                    "sbx: usage: {}",
-                    help::synopsis_of(&["net", "stats"])
+                    "sbx: net stats: {}",
+                    crate::cli::unexpected_argument(arg, &["net", "stats"])
                 ));
                 return ExitCode::from(2);
             }

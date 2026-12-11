@@ -498,7 +498,27 @@ fn parse_log_args_reads_every_flag_and_rejects_bad_input() {
     assert!(parse_log_args(&osv(&["--host"])).is_err());
     assert!(parse_log_args(&osv(&["--verdict"])).is_err());
     assert!(parse_log_args(&osv(&["-n"])).is_err());
-    assert!(parse_log_args(&osv(&["--nonsense"])).is_err());
+    // An unknown flag, a surplus word and a token that is not UTF-8 are each named on the
+    // refusal's first line, the verb's usage under it.
+    use std::os::unix::ffi::OsStrExt as _;
+    for (token, named) in [
+        (OsString::from("--nonsense"), r#""--nonsense""#),
+        (OsString::from("zzz"), r#""zzz""#),
+        (
+            std::ffi::OsStr::from_bytes(b"\xff").to_os_string(),
+            r#""\xFF""#,
+        ),
+    ] {
+        let said = parse_log_args(&[token]).unwrap_err();
+        let mut lines = said.lines();
+        assert!(lines.next().is_some_and(|l| l.contains(named)), "{said}");
+        assert!(
+            lines
+                .next()
+                .is_some_and(|l| l.starts_with("sbx: usage: sbx net logs")),
+            "{said}"
+        );
+    }
 }
 
 #[test]

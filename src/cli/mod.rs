@@ -239,6 +239,21 @@ pub(crate) fn reject_option_as_name(
     }
 }
 
+/// The refusal of a token a verb does not take, as every parser of the `net`, `proc`, `config get`
+/// and `config path` verbs words it: `unexpected argument "<token>"`, then the verb's usage line.
+/// The token is named by its debug form, so one that is not UTF-8 is named for what it holds rather
+/// than read as nothing, and a usage line alone, which left the caller re-reading their own command
+/// line for what was wrong, is never the whole answer.
+///
+/// The caller writes the `sbx: <verb>: ` head before it: a parser that hands its refusal back is
+/// reported under a head its caller words.
+pub(crate) fn unexpected_argument(token: &OsStr, path: &[&str]) -> String {
+    format!(
+        "unexpected argument {token:?}\nsbx: usage: {}",
+        crate::help::synopsis_of(path)
+    )
+}
+
 /// The value an option takes, or the message refusing what stood in its place.
 ///
 /// One rule for the whole surface, because the surface disagreed with itself: `sbx config show
@@ -1078,6 +1093,25 @@ mod tests {
     };
     use std::ffi::OsString;
     use std::path::PathBuf;
+
+    /// A refused token is named by its debug form on the refusal's line, one that is not UTF-8 and
+    /// one holding a line separator included, and the verb's usage line follows.
+    #[test]
+    fn an_unexpected_argument_is_named_before_the_usage() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        for (token, named) in [
+            (std::ffi::OsStr::new("--zzz"), r#""--zzz""#),
+            (std::ffi::OsStr::from_bytes(b"-\xff"), r#""-\xFF""#),
+            (std::ffi::OsStr::new("a\u{2028}b"), r#""a\u{2028}b""#),
+        ] {
+            let said = super::unexpected_argument(token, &["net", "rules"]);
+            let lines: Vec<&str> = said.lines().collect();
+            assert_eq!(lines.len(), 2, "{said}");
+            assert_eq!(lines[0], format!("unexpected argument {named}"), "{said}");
+            assert!(lines[1].starts_with("sbx: usage: sbx net rules "), "{said}");
+        }
+    }
 
     /// A value an option refuses as another option is named as typed, a line break in it written
     /// out rather than starting a line that reads as sbx's.

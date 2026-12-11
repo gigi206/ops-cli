@@ -15,7 +15,7 @@ use crate::{
     persist_egress_rule, removal_takes_no_session_flags, report_rule_write, session_scope_pids,
     split_one_rule, split_session_flags,
 };
-use crate::{config, diag, help, sandbox, style};
+use crate::{config, diag, sandbox, style};
 
 use super::write_session_header;
 
@@ -66,8 +66,8 @@ pub(super) fn net_rules(args: &[OsString]) -> ExitCode {
             }
             _ => {
                 diag::error(&format!(
-                    "sbx: usage: {}",
-                    help::synopsis_of(&["net", "rules"])
+                    "sbx: net rules: {}",
+                    crate::cli::unexpected_argument(arg, &["net", "rules"])
                 ));
                 return ExitCode::from(2);
             }
