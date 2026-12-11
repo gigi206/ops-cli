@@ -45,9 +45,17 @@ pub(super) fn net_rules(args: &[OsString]) -> ExitCode {
                 }
             }
             Some("--source") | Some("-s") => {
-                let Some(v) = it.next().and_then(|a| a.to_str()) else {
-                    diag::error("sbx: `--source` needs a value (config, builtin, session)");
-                    return ExitCode::from(2);
+                let v = match crate::cli::option_value(
+                    it.next(),
+                    "net rules",
+                    "--source",
+                    "a value (config, builtin, session)",
+                ) {
+                    Ok(v) => v,
+                    Err(message) => {
+                        diag::error(&message);
+                        return ExitCode::from(2);
+                    }
                 };
                 source = Some(match rule_source(v) {
                     Ok(s) => s,
@@ -58,11 +66,13 @@ pub(super) fn net_rules(args: &[OsString]) -> ExitCode {
                 });
             }
             Some("--filter") | Some("-f") => {
-                let Some(v) = it.next().and_then(|a| a.to_str()) else {
-                    diag::error("sbx: `--filter` needs a substring");
-                    return ExitCode::from(2);
-                };
-                filter = Some(v.to_lowercase());
+                match crate::cli::option_value(it.next(), "net rules", "--filter", "a substring") {
+                    Ok(v) => filter = Some(v.to_lowercase()),
+                    Err(message) => {
+                        diag::error(&message);
+                        return ExitCode::from(2);
+                    }
+                }
             }
             _ => {
                 diag::error(&format!(

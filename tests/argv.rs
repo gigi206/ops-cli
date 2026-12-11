@@ -328,6 +328,8 @@ fn an_option_is_never_taken_as_another_options_value() {
         &["config", "show", "--app", "--json"],
         &["secret", "list", "--app", "--sources"],
         &["net", "rules", "--app", "--json"],
+        &["net", "rules", "--source", "--json"],
+        &["net", "rules", "--filter", "--json"],
         &["net", "pending", "--app", "--json"],
         &["net", "pending", "watch", "--app", "--json"],
         &["task", "list", "--session", "--json"],

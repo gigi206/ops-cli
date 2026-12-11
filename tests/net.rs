@@ -4199,3 +4199,36 @@ fn a_net_verb_names_the_token_it_refuses() {
         unnamed.join("\n")
     );
 }
+
+/// `--source` and `--filter` take their value by the rule every option of the surface follows: a
+/// value that is not UTF-8 is said to be so, where it was refused as a value never given, and an
+/// option standing in the value's place is refused. `--filter --json` took `--json` for the
+/// substring, matched no rule and exited 0, its `--json` never taking effect.
+#[test]
+fn net_rules_holds_source_and_filter_to_the_shared_value_rule() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let fx = Project::new("net");
+    for flag in ["--source", "--filter"] {
+        let out = fx
+            .cmd(&["net", "rules", flag])
+            .arg(std::ffi::OsStr::from_bytes(b"\xff"))
+            .output()
+            .expect("spawn sbx");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{flag} <not UTF-8>:\n{err}");
+        assert!(
+            err.contains(&format!("sbx: net rules: `{flag}` needs"))
+                && err.contains("its value is not valid UTF-8"),
+            "{flag} <not UTF-8>:\n{err}"
+        );
+
+        let out = fx.run(&["net", "rules", flag, "--json"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{flag} --json:\n{err}");
+        assert!(
+            err.contains("`--json` is an option"),
+            "{flag} --json:\n{err}"
+        );
+    }
+}
