@@ -2418,9 +2418,9 @@ fn held_to_admission(path: &Path, read: &std::io::Result<Vec<u8>>) -> Result<(),
 ///
 /// A fresh file is written owner-only (`0600`), independent of the caller's umask, so sbx's own
 /// write always passes its safety gate (a world-writable config is later refused); an existing
-/// file keeps its mode. The temp name carries the pid so two concurrent writers do not collide.
-/// Returns the exact text written, so a caller that must then attest to the file's *content* can
-/// hash what it composed instead of reading the path back — see [`Written`].
+/// regular file keeps its mode ([`write_text`]). The temp name carries the pid so two concurrent
+/// writers do not collide. Returns the exact text written, so a caller that must then attest to the
+/// file's *content* can hash what it composed instead of reading the path back — see [`Written`].
 fn write_doc(path: &Path, doc: &DocumentMut) -> Result<String, ManageError> {
     let text = doc.to_string();
     write_text(path, &text, Some(0o600))?;
@@ -2433,16 +2433,18 @@ fn write_doc(path: &Path, doc: &DocumentMut) -> Result<String, ManageError> {
 /// file at a destination whose whole purpose is to be imported back, which is the half-write this
 /// function exists to prevent for the config itself.
 ///
-/// `fresh_mode` is what a file that does not exist yet is given; an existing one keeps its own
-/// either way. With a `fresh_mode`, sbx is writing its own config, and a parent directory that does
-/// not exist yet is created owner-only, like every other directory sbx creates for itself
-/// (`Layout::ensure`, `config edit`, the profile, bundle and group imports): one left at the umask
-/// lists the names of an operator's apps and bundles to every other uid. An existing directory is
-/// left as it is. The two callers want different answers and neither should inherit the other's:
-/// sbx's config is `0600` so its own write always passes the safety gate that later refuses a
-/// world-writable config, while an exported fragment is an artifact meant to be handed to someone
-/// else, and the guide shows `sbx bundle export > bundles.toml` beside `--out`. `None` leaves the
-/// umask to decide, which is what makes those two spellings produce the same file.
+/// `fresh_mode` is what a new file is given; a regular file already at `path` keeps its own mode
+/// either way. A link, or any other entry that is not a directory, is replaced as if nothing were
+/// there: the link's target is not the file replaced, so its mode is not the one kept. A directory
+/// there fails the rename. With a `fresh_mode`, sbx is writing its own config, and a parent
+/// directory that does not exist yet is created owner-only, like every other directory sbx creates
+/// for itself (`Layout::ensure`, `config edit`, the profile, bundle and group imports): one left at
+/// the umask lists the names of an operator's apps and bundles to every other uid. An existing
+/// directory is left as it is. The two callers want different answers and neither should inherit
+/// the other's: sbx's config is `0600` so its own write always passes the safety gate that later
+/// refuses a world-writable config, while an exported fragment is an artifact meant to be handed to
+/// someone else, and the guide shows `sbx bundle export > bundles.toml` beside `--out`. `None`
+/// leaves the umask to decide, which is what makes those two spellings produce the same file.
 pub(crate) fn write_text(
     path: &Path,
     text: &str,
@@ -2463,9 +2465,13 @@ pub(crate) fn write_text(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("sbx.toml");
-    let mode = std::fs::metadata(path)
-        .map(|m| m.permissions().mode() & 0o777)
+    // The mode of the file being replaced, when there is one: a link is replaced, not written
+    // through, so its target is not that file and lends the new one nothing, and neither does an
+    // entry that is not a regular file.
+    let mode = std::fs::symlink_metadata(path)
         .ok()
+        .filter(|m| m.file_type().is_file())
+        .map(|m| m.permissions().mode() & 0o777)
         .or(fresh_mode);
     // The temp name carries a sequence number as well as the pid. The pid separates two processes;
     // within one it separates nothing, and two threads writing different config files under the same
@@ -2787,6 +2793,60 @@ mod tests {
             0o640,
             "a mode the user set is not reset by a rewrite"
         );
+    }
+
+    /// A link at the destination is replaced, not written through, so the file that ends up there
+    /// is a new one: it takes the mode its caller gives a fresh file, never the mode of the link's
+    /// target, which is not the file being replaced. Read through the link, the target's mode would
+    /// carry over: an export `--out` onto a link to an owner-only file would come out owner-only
+    /// where a fresh one takes the umask, and sbx's own config written over a link to a `0644` file
+    /// would come out `0644`. The target is left as it was. An entry that is not a regular file,
+    /// a FIFO here, lends no mode either. The link's target carries an execute bit no umask leaves,
+    /// so the export row tells the two apart under any umask. Every case is checked before the
+    /// test fails.
+    #[test]
+    fn a_link_at_the_destination_lends_the_new_file_none_of_its_targets_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::testutil::TmpDir::new();
+        let mode_of = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let redirected = dir.join("redirected.toml");
+        std::fs::write(&redirected, "x").unwrap();
+        let umask_mode = mode_of(&redirected);
+        let mut wrong = Vec::new();
+        for (name, entry, entry_mode, fresh, want) in [
+            ("export", "link", 0o700, None, umask_mode),
+            ("config", "link", 0o644, Some(0o600), 0o600),
+            ("fifo", "fifo", 0o640, Some(0o600), 0o600),
+        ] {
+            let dest = dir.path().join(format!("{name}.toml"));
+            let target = dir.path().join(format!("{name}.target"));
+            if entry == "link" {
+                std::fs::write(&target, "kept").unwrap();
+                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(entry_mode))
+                    .unwrap();
+                std::os::unix::fs::symlink(&target, &dest).unwrap();
+            } else {
+                crate::testutil::make_fifo(&dest);
+                std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(entry_mode))
+                    .unwrap();
+            }
+            write_text(&dest, "x", fresh).unwrap();
+            let file_type = std::fs::symlink_metadata(&dest).unwrap().file_type();
+            if !file_type.is_file() || mode_of(&dest) != want {
+                wrong.push(format!(
+                    "{name}: {:o}, a file: {}",
+                    mode_of(&dest),
+                    file_type.is_file()
+                ));
+            }
+            if entry == "link"
+                && (std::fs::read_to_string(&target).unwrap() != "kept"
+                    || mode_of(&target) != entry_mode)
+            {
+                wrong.push(format!("{name}: the target was changed"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// A config sbx writes can carry a token, and it lands in a directory sbx does not own — the
