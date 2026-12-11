@@ -8669,7 +8669,10 @@ mod tests {
         {
             (None, None) => None,
             (Some(why), Some(dir))
-                if why.contains(&format!("climbs with `..` out of `{}`", dir.display())) =>
+                if why.contains(&format!(
+                    "climbs with `..` out of `{}`",
+                    crate::diag::visible_path(dir)
+                )) =>
             {
                 None
             }
@@ -8805,26 +8808,30 @@ mod tests {
             (Some(why), Some(link))
                 if why.contains(&format!(
                     "`{}` is a symbolic link on the way to",
-                    link.display()
+                    crate::diag::visible_path(link)
                 )) =>
             {
                 None
             }
             (why, _) => Some(format!("{row}: {why:?}")),
         };
-        // The way out a refusal names, carried out: the value it says to write, written to the file
-        // it names, after which the launch is admitted.
-        let remedied = |row: String, why: Option<String>, again: &dyn Fn() -> Option<String>| {
-            let named = why.as_deref().and_then(|why| {
-                let (_, rest) = why.split_once("Write `")?;
-                let (value, rest) = rest.split_once("` to `")?;
-                Some((value.to_string(), rest.split_once('`')?.0.to_string()))
-            });
-            let Some((value, file)) = named else {
-                return Some(format!("{row}: no value to write is named: {why:?}"));
-            };
+        // The way out a refusal names, carried out: it names the value git writes and the file to
+        // write it to, escaped for the terminal as it writes every path, and once that value is
+        // written the launch is admitted.
+        let remedied = |row: String,
+                        why: Option<String>,
+                        (value, file): (String, PathBuf),
+                        again: &dyn Fn() -> Option<String>| {
+            let named = format!(
+                "Write `{}` to `{}`",
+                crate::diag::visible(&value),
+                crate::diag::visible_path(&file)
+            );
+            if !why.as_deref().is_some_and(|why| why.contains(&named)) {
+                return Some(format!("{row}: not named, {named}: {why:?}"));
+            }
             std::fs::write(&file, format!("{value}\n")).unwrap();
-            again().map(|still| format!("{row}: `{value}` written to {file}, still: {still}"))
+            again().map(|still| format!("{row}: {named}, done, still: {still}"))
         };
         let tmp = TmpDir::new();
         let Some((main, feat, git)) = linked_worktree(&tmp) else {
@@ -8845,11 +8852,14 @@ mod tests {
         link(&out.join("sib"), &sib);
         let mut wrong = Vec::new();
         // Each file in turn, the others as git wrote them.
+        // A row a link refuses names the link, and the value git writes there with its file.
+        let common = || ("../..".to_string(), sib.join("commondir"));
+        let back = || (format!("gitdir: {}", sib.display()), tree.join(".git"));
         for (file, value, through) in [
             (
                 sib.join("commondir"),
                 b"lnk\n".to_vec(),
-                Some(sib.join("lnk")),
+                Some((sib.join("lnk"), common())),
             ),
             (
                 sib.join("commondir"),
@@ -8859,7 +8869,7 @@ mod tests {
             (
                 tree.join(".git"),
                 b"gitdir: lnk\n".to_vec(),
-                Some(tree.join("lnk")),
+                Some((tree.join("lnk"), back())),
             ),
             (
                 tree.join(".git"),
@@ -8871,9 +8881,10 @@ mod tests {
             std::fs::write(&file, &value).unwrap();
             let row = format!("{}: {:?}", file.display(), String::from_utf8_lossy(&value));
             let why = expand(&main, &FsPolicy::default(), &[], None).refused;
-            wrong.extend(judge(row.clone(), why.clone(), through.as_deref()));
-            if through.is_some() {
-                wrong.extend(remedied(row, why, &|| {
+            let (link, remedy) = through.unzip();
+            wrong.extend(judge(row.clone(), why.clone(), link.as_deref()));
+            if let Some(remedy) = remedy {
+                wrong.extend(remedied(row, why, remedy, &|| {
                     expand(&main, &FsPolicy::default(), &[], None).refused
                 }));
             }
@@ -8895,7 +8906,8 @@ mod tests {
         let bound = || expand(&feat, &FsPolicy::default(), &[rw_bind(&main)], None).refused;
         let (row, why) = ("the project's commondir, bound".to_string(), bound());
         wrong.extend(judge(row.clone(), why.clone(), Some(&own.join("lnk"))));
-        wrong.extend(remedied(row, why, &bound));
+        let remedy = ("../..".to_string(), own.join("commondir"));
+        wrong.extend(remedied(row, why, remedy, &bound));
         let why = expand(&feat, &FsPolicy::default(), &[], None).refused;
         wrong.extend(judge(
             "the project's commondir, not bound".to_string(),
