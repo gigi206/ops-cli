@@ -912,6 +912,36 @@ fn prune_reports_nothing_when_all_installed_tools_are_declared() {
     );
 }
 
+/// An empty `--all` sweep names what it swept. Over apps that have a home and nothing to prune it
+/// says every app with an installed home had nothing, and with no home at all it says there is
+/// none; "no app" as the subject of a sweep that found apps read as there being none.
+#[test]
+fn an_empty_sweep_of_every_app_names_what_it_swept() {
+    let fx = Project::new("app");
+    let none = fx.run(&["app", "prune", "--all"]);
+    let said = String::from_utf8_lossy(&none.stdout).into_owned();
+    let mut wrong = Vec::new();
+    if !none.status.success() || !said.contains("no app has an installed home") {
+        wrong.push(format!("with no home: {}", text(&none)));
+    }
+
+    fx.write_profile(
+        "demo-app",
+        "cmd = \"demo\"\n\n[packages]\nkeep = \"mise:aqua:demo/keep\"\n",
+    );
+    fx.install_mise_tool("demo-app", "aqua-demo-keep", "1.0.0");
+    fx.set_tool_token("demo-app", "aqua-demo-keep", "aqua:demo/keep");
+    let some = fx.run(&["app", "prune", "--all"]);
+    let said = String::from_utf8_lossy(&some.stdout).into_owned();
+    if !some.status.success()
+        || !said.contains("every app with an installed home: no undeclared mise tools to prune.")
+        || said.contains("no app")
+    {
+        wrong.push(format!("with a home: {}", text(&some)));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n---\n"));
+}
+
 /// Which tools are undeclared is read from the configuration, so a project file a launch refuses
 /// as it stands says nothing about them: one that cannot be read declares no tool at all. The sweep
 /// is left alone and says why, in the preview as with `--yes`; once the file reads again, the same

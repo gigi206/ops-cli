@@ -2937,9 +2937,15 @@ fn app_prune(args: &[OsString]) -> ExitCode {
         if !held.is_empty() {
             return ExitCode::FAILURE;
         }
+        // `--all` sweeps every app with an installed home, and a sweep that found none says so
+        // rather than naming a subject it did not have.
         let subject = match &name {
             Some(n) => n.clone(),
-            None => "no app".to_string(),
+            None if targets.is_empty() => {
+                outln!("{h}sbx app prune{r} {dim}— no app has an installed home.{r}");
+                return ExitCode::SUCCESS;
+            }
+            None => "every app with an installed home".to_string(),
         };
         // Names what was asked for, so an empty run reads as an answer to the question rather than
         // to a different one: `--reset` and `--drop` stand on their own, and the other two compose.
