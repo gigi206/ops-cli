@@ -1514,6 +1514,163 @@ fn a_reset_with_no_answer_before_it_is_the_error_returned() {
     plane.join().expect("the plane");
 }
 
+/// Whether an invocation's error says it may have run follows whether the plane read the whole
+/// request, whose last line, `run`, is what starts an invocation. A plane that read it and closed
+/// with nothing said, with part of an answer, or with a stream shorter than it declared may have
+/// run the operation. One nothing listens on, one that closed with the request unread, with or
+/// without part of an answer, and one that answered after reading only the verb line of a request
+/// too large for the socket ran nothing, and saying the plane could not be reached is then the
+/// truth. The last holds when that plane stopped reading and took what was queued before it closed,
+/// which leaves the client's read an end of stream rather than a reset: the write that failed is
+/// then what says the request was not read whole. Each error keeps the kind and the words of its
+/// failure, and every case is checked before the test fails.
+#[test]
+fn an_invocation_error_says_it_may_have_run_once_the_plane_read_the_whole_request() {
+    use io::ErrorKind::{ConnectionReset, InvalidData, NotFound, UnexpectedEof};
+    #[derive(Clone, Copy)]
+    enum Double {
+        Absent,
+        /// Reads the request through its `run` line, writes this and closes.
+        ReadsWhole(&'static [u8]),
+        /// Waits for the whole request to sit unread, writes this and closes.
+        LeavesUnread(&'static [u8]),
+        /// Reads the verb line of a request too large for the socket, writes this and closes.
+        ReadsTheVerb(&'static [u8]),
+        /// Reads the verb line of a request too large for the socket, stops reading, takes what was
+        /// already queued, writes this and closes with nothing left unread.
+        StopsReading(&'static [u8]),
+    }
+    let cut = "ended before its closing `ok`";
+    let rows = [
+        ("nothing listens", Double::Absent, NotFound, "", false),
+        (
+            "read whole, nothing said",
+            Double::ReadsWhole(b""),
+            UnexpectedEof,
+            cut,
+            true,
+        ),
+        (
+            "read whole, part of an answer",
+            Double::ReadsWhole(b"id 3\nexit 0\n"),
+            UnexpectedEof,
+            cut,
+            true,
+        ),
+        (
+            "read whole, a stream shorter than declared",
+            Double::ReadsWhole(b"id 3\nstdout 10\nabc"),
+            InvalidData,
+            "declared 10 bytes of stdout and sent 3",
+            true,
+        ),
+        (
+            "left unread, nothing said",
+            Double::LeavesUnread(b""),
+            ConnectionReset,
+            "",
+            false,
+        ),
+        (
+            "left unread, part of an answer",
+            Double::LeavesUnread(b"id 3\nexit 0\n"),
+            UnexpectedEof,
+            cut,
+            false,
+        ),
+        (
+            "the verb read, part of an answer",
+            Double::ReadsTheVerb(b"id 3\nexit 0\n"),
+            UnexpectedEof,
+            cut,
+            false,
+        ),
+        (
+            "reading stopped after the verb, part of an answer",
+            Double::StopsReading(b"id 3\nexit 0\n"),
+            UnexpectedEof,
+            cut,
+            false,
+        ),
+    ];
+    let dir = TmpDir::new();
+    let mut wrong = Vec::new();
+    for (i, (shape, double, kind, words, may)) in rows.into_iter().enumerate() {
+        let socket = dir.path().join(format!("p{i}.sock"));
+        let sql = match double {
+            Double::ReadsTheVerb(_) | Double::StopsReading(_) => "x".repeat(1 << 20),
+            _ => "x".to_string(),
+        };
+        let plane = match double {
+            Double::Absent => None,
+            _ => {
+                let listener = UnixListener::bind(&socket).expect("bind");
+                Some(std::thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().expect("accept");
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(10)))
+                        .expect("the read timeout");
+                    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                    let mut line = String::new();
+                    let answer = match double {
+                        Double::ReadsWhole(answer) => {
+                            while reader.read_line(&mut line).is_ok_and(|n| n > 0)
+                                && line != "run\n"
+                            {
+                                line.clear();
+                            }
+                            answer
+                        }
+                        Double::LeavesUnread(answer) => {
+                            await_unread_request(&stream);
+                            answer
+                        }
+                        Double::ReadsTheVerb(answer) => {
+                            let _ = reader.read_line(&mut line);
+                            answer
+                        }
+                        Double::StopsReading(answer) => {
+                            let _ = reader.read_line(&mut line);
+                            stream
+                                .shutdown(std::net::Shutdown::Read)
+                                .expect("stop reading");
+                            let _ = io::copy(&mut reader, &mut io::sink());
+                            answer
+                        }
+                        Double::Absent => unreachable!("no plane listens"),
+                    };
+                    let _ = stream.write_all(answer);
+                }))
+            }
+        };
+        let got = client::run(
+            &socket,
+            "probe",
+            &BTreeMap::from([("sql".to_string(), sql)]),
+            &BTreeMap::new(),
+        );
+        if let Some(plane) = plane {
+            plane.join().expect("the plane");
+        }
+        match got {
+            Ok(answer) => wrong.push(format!("{shape}: answered {answer:?}")),
+            Err(e)
+                if e.kind() != kind
+                    || !e.to_string().contains(words)
+                    || client::may_have_run(&e) != may =>
+            {
+                wrong.push(format!(
+                    "{shape}: {:?} `{e}`, may have run: {}",
+                    e.kind(),
+                    client::may_have_run(&e)
+                ));
+            }
+            Err(_) => {}
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Past the concurrency cap, a further detached invocation is refused rather than queued.
 ///
 /// The session's call quota does not cover this: it bounds how many invocations are ever started,

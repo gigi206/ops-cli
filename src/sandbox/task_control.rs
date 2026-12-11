@@ -1952,14 +1952,21 @@ pub(crate) mod client {
     /// Send one invocation request and parse the answer. `RUN` and `DETACH` differ in the verb, in
     /// the socket they are sent to, and in how much of the answer is filled in — not in their framing.
     ///
-    /// A plane that refuses a request before reading all of it (a verb that socket does not serve, a
-    /// request over its ceiling) answers and closes with the rest unread. Its answer is waiting to be
-    /// read by then, and it is the reason the caller needs. The rest of the request can meet the
-    /// closed socket, and the broken pipe alone names no reason: the answer is read, and the write's
-    /// error stands only when there is none. Whether or not the write failed, the read then ends on a
-    /// reset rather than an end of stream (`ECONNRESET`, which the kernel reports when a peer closed
-    /// with part of the request unread), after the answer, which stays read. A reset is read as that
-    /// end: an answer it cut short is still refused by [`parse_run`], which wants its `err` or `ok`.
+    /// A plane that refuses a request before reading all of it (a verb that socket does not serve,
+    /// a request over its ceiling) answers and closes with the rest unread. Its answer is waiting
+    /// to be read by then, and it is the reason the caller needs. The rest of the request can meet
+    /// the closed socket, and the broken pipe alone names no reason: the answer is read, and the
+    /// write's error stands only when there is none. Whether or not the write failed, the read can
+    /// then end on a reset rather than an end of stream (`ECONNRESET`, which the kernel reports
+    /// when the peer closed with part of the request unread), after the answer, which stays read;
+    /// once the write has failed, it can end on an end of stream instead. A reset is read as that
+    /// end: an answer it cut short is still refused by [`parse_run`], which wants its `err` or
+    /// `ok`.
+    ///
+    /// An error once the plane read the whole request is marked as such, and [`may_have_run`] reads
+    /// the mark: the plane starts an invocation as soon as it reads the request's `run` line, so a
+    /// failure after that leaves the operation's fate unknown, where a failed connect, or a request
+    /// part of which never reached the plane, leaves it never started.
     fn invoke(
         socket: &Path,
         verb: &str,
@@ -1975,7 +1982,16 @@ pub(crate) mod client {
         };
         let mut raw = Vec::new();
         let read = BufReader::new(stream).read_to_end(&mut raw);
-        match (read, unsent) {
+        // The `run` line is the request's last, so the plane read it exactly when no part of the
+        // request met a closed socket and the read did not end on a reset, which the kernel reports
+        // when the peer closed with part of the request unread. Neither test stands for the other:
+        // a write that failed can leave the read an end of stream, and a request written whole can
+        // still be left unread.
+        let read_whole = unsent.is_none()
+            && !read
+                .as_ref()
+                .is_err_and(|e| e.kind() == io::ErrorKind::ConnectionReset);
+        let answer = match (read, unsent) {
             (_, Some(unsent)) if raw.is_empty() => Err(unsent),
             (Err(failed), _)
                 if failed.kind() != io::ErrorKind::ConnectionReset || raw.is_empty() =>
@@ -1983,7 +1999,31 @@ pub(crate) mod client {
                 Err(failed)
             }
             _ => parse_run(&raw),
+        };
+        answer.map_err(|e| match read_whole {
+            true => io::Error::new(e.kind(), ReadWhole(e)),
+            false => e,
+        })
+    }
+
+    /// The cause an [`invoke`] error carries when the plane had read the whole request. It keeps
+    /// the kind and the words of the failure it wraps.
+    #[derive(Debug)]
+    struct ReadWhole(io::Error);
+
+    impl std::fmt::Display for ReadWhole {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.0.fmt(f)
         }
+    }
+
+    impl std::error::Error for ReadWhole {}
+
+    /// Whether `e`, an error of [`run`] or [`run_detached`], came once the plane had read the whole
+    /// request: the operation it asked for may have run, and saying the plane could not be reached
+    /// would invite running it again.
+    pub(crate) fn may_have_run(e: &io::Error) -> bool {
+        e.get_ref().is_some_and(|cause| cause.is::<ReadWhole>())
     }
 
     /// Write [`invoke`]'s request: the verb line, each length-prefixed `param` and `env` payload,

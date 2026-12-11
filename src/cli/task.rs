@@ -767,6 +767,9 @@ fn task_run(args: &[OsString]) -> ExitCode {
     // of sbx's own above them would end up in whatever the caller piped this into.
     let result = match client::run(&plane.socket, &name, &params, &env) {
         Ok(r) => r,
+        Err(e) if client::may_have_run(&e) => {
+            return answer_stopped_early("the operation may have run; its result is unknown.");
+        }
         Err(e) => return unreachable_plane(&e),
     };
     render_result("run", Some(&name), &result, json)
@@ -798,6 +801,11 @@ fn run_detached(
     };
     let result = match client::run_detached(&plane.socket, name, params, env) {
         Ok(r) => r,
+        Err(e) if client::may_have_run(&e) => {
+            return answer_stopped_early(
+                "the operation may have started; `sbx task status` lists what is running.",
+            );
+        }
         Err(e) => return unreachable_plane(&e),
     };
     if json {
@@ -1860,6 +1868,16 @@ fn pair(arg: Option<&OsString>, flag: &str) -> Result<(String, String), ExitCode
             Err(ExitCode::from(2))
         }
     }
+}
+
+/// Report an answer that stopped early once the plane had read the whole request, in the words the
+/// cage's own client uses. The operation may have run, so this must not say the plane could not be
+/// reached, which reads as an invitation to run it again; `outcome` is what the caller can still
+/// know of it.
+fn answer_stopped_early(outcome: &str) -> ExitCode {
+    diag::error("sbx: task run: the answer from the task plane stopped early");
+    diag::hint(&format!("       {outcome}"));
+    ExitCode::FAILURE
 }
 
 /// Report a plane that could not be reached. The common causes are a session that has ended and a

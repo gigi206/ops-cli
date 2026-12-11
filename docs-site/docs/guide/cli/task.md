@@ -239,7 +239,10 @@ id
 the program it wraps. A **refusal** is exit **125** and runs nothing: an unknown operation, a value
 outside its declared bound, a variable not in `env_allow`, or an exhausted session quota. 125 rather
 than 2 so it stays distinguishable from the wrapped command exiting 2 itself, the same
-convention `env` and `docker` use for that distinction.
+convention `env` and `docker` use for that distinction. A session that cannot be reached is exit
+**1** and ran nothing. An answer that stops early once the session has read the request is exit
+**1** too, and says `the operation may have run; its result is unknown`: running it again may run
+it twice.
 
 **Output.** stdout and stderr come back only if the declaration shows them, and every credential
 value found in either is replaced by `${NAME}` first. sbx reports, on stderr, when the output was

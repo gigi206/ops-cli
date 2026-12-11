@@ -1927,6 +1927,50 @@ fn what_a_task_verb_names_is_written_out() {
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
 
+/// A `task run` whose answer stopped early once the plane had read the whole request says the
+/// operation may have run, in the words the cage's own client uses, and not that the plane could
+/// not be reached, which reads as an invitation to run it again; a detached one says it may have
+/// started and where to look. The plane here reads the whole request and closes without a word.
+#[test]
+fn a_task_run_cut_short_after_its_request_was_read_says_it_may_have_run() {
+    let dir = TmpDir::new("l");
+    let data = dir.path();
+    let standin = Standin::new();
+    let pid = standin.pid().to_string();
+    let says_nothing: fn(&str) -> String = |_| String::new();
+    serve_task_socket(data, standin.pid(), "log.sock", says_nothing);
+    serve_task_socket(data, standin.pid(), "control.sock", says_nothing);
+
+    let rows: [(&str, Vec<&str>); 2] = [
+        (
+            "the operation may have run; its result is unknown.",
+            vec!["task", "run", "probe", "--session", &pid],
+        ),
+        (
+            "the operation may have started; `sbx task status` lists what is running.",
+            vec!["task", "run", "probe", "--detach", "--session", &pid],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (phrase, args) in &rows {
+        let out = run_view(
+            Command::new(env!("CARGO_BIN_EXE_sbx"))
+                .args(args)
+                .env("XDG_DATA_HOME", data)
+                .env_remove("SBX_TASK_SOCKET"),
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() != Some(1)
+            || !err.contains("sbx: task run: the answer from the task plane stopped early")
+            || !err.contains(phrase)
+            || err.contains("cannot reach")
+        {
+            failures.push(format!("{args:?} exited {:?}: {err}", out.status.code()));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
+
 /// What a task verb writes on stdout about its session and the operation it was asked for is
 /// written out: the project is the directory the session was launched from, and the operation is
 /// the name the caller typed, so a line break in either would start a line of its own that reads
