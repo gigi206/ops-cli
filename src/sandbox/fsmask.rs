@@ -1014,9 +1014,10 @@ fn git_file_repo(reach: &Reach, git_writable: bool) -> Result<Option<GitRepo>, S
 /// through `worktree add`, `move` and `repair`, with absolute and relative paths), and reads the
 /// configuration and the hooks from the directory it names. Any other `commondir` refuses the
 /// launch, since it would have the host's git read them from elsewhere: a link, one that is not
-/// under a `worktrees` directory, one naming another directory, or one that climbs with `..` out
-/// of a directory the cage writes ([`read_held_git_path`]). It is read the way git reads it,
-/// bounded like a `.git` file ([`read_git_value`]).
+/// under a `worktrees` directory, one naming another directory, one that climbs with `..` out of
+/// a directory the cage writes ([`read_held_git_path`]), or one whose path meets a link the cage
+/// writes ([`git_link_on_the_way`]). It is read the way git reads it, bounded like a `.git` file
+/// ([`read_git_value`]).
 fn git_common_dir(reach: &Reach, dir: &Path) -> Result<PathBuf, String> {
     let file = dir.join("commondir");
     let meta = match std::fs::symlink_metadata(&file) {
@@ -1040,6 +1041,19 @@ fn git_common_dir(reach: &Reach, dir: &Path) -> Result<PathBuf, String> {
     } else {
         None
     };
+    if let Some(named) = &named
+        && let Some(reason) = git_link_on_the_way(
+            reach,
+            named,
+            "the configuration and the hooks your git reads",
+            &format!(
+                "Write `../..` to `{}`, the value git writes",
+                file.display()
+            ),
+        )
+    {
+        return Err(reason);
+    }
     let holder = dir
         .parent()
         .filter(|worktrees| worktrees.file_name() == Some(std::ffi::OsStr::new("worktrees")))
@@ -2590,7 +2604,9 @@ fn main_work_tree(repo: &GitRepo) -> Result<Option<GitRepo>, String> {
 /// repository that work tree's `.git` file names, which is `dir` for every worktree git made. Where
 /// the cage writes that `.git`, anything else there refuses the launch: a link on the way to it
 /// ([`git_link_on_the_way`]), a directory, a file naming another repository or none, or one that
-/// cannot be read, since the repository git reads there would not be the one sbx protects. Where
+/// cannot be read, since the repository git reads there would not be the one sbx protects. A path
+/// in it that meets a link the cage writes refuses wherever the `.git` is, as one that climbs out
+/// of such a directory does ([`read_held_git_path`]). Where
 /// the cage does not write it, or where there is no `.git`, git reads no work tree of this
 /// repository there.
 fn linked_work_tree(reach: &Reach, dir: &Path) -> Result<Option<PathBuf>, String> {
@@ -2637,6 +2653,20 @@ fn linked_work_tree(reach: &Reach, dir: &Path) -> Result<Option<PathBuf>, String
         },
         Ok(meta) => (Ok(None), meta.is_dir()),
     };
+    if let Ok(Some(named)) = &named
+        && let Some(reason) = git_link_on_the_way(
+            reach,
+            named,
+            "the repository a worktree's `.git` file names",
+            &format!(
+                "Write `gitdir: {}` to `{}`, the line git writes",
+                dir.display(),
+                dot_git.display()
+            ),
+        )
+    {
+        return Err(reason);
+    }
     if let Ok(Some(named)) = &named
         && named.canonicalize().is_ok_and(|named| named == dir)
     {
@@ -3346,16 +3376,15 @@ impl RepoWatch {
                 let dot_git = work_tree.join(".git");
                 let there = std::fs::symlink_metadata(&dot_git).is_ok();
                 (there && self.reach.holds(&dot_git)).then(|| {
-                    let common = if linked_common_dir_refusal(&self.reach, &self.repo, dir)
-                        .is_some()
-                    {
-                        ". Its `commondir` is missing, names another directory or climbs with `..` \
-                         out of one the cage writes: your git there may read the configuration \
-                         and the hooks of another directory, and the next launch refuses until it \
-                         names this one as git writes it, `../..`"
-                    } else {
-                        ""
-                    };
+                    let common =
+                        if linked_common_dir_refusal(&self.reach, &self.repo, dir).is_some() {
+                            ". Its `commondir` is missing, names another directory, or reaches it \
+                         through a link or a `..` where the cage writes: your git there may read \
+                         the configuration and the hooks of another directory, and the next launch \
+                         refuses until it names this one as git writes it, `../..`"
+                        } else {
+                            ""
+                        };
                     format!(
                         "`{}` became a worktree of this repository during the session (`{}`), and \
                          sbx did not protect it at launch: its `.git` file, its `commondir`, the \
@@ -7238,8 +7267,8 @@ mod tests {
 
     /// The end of a session names a worktree that became one of the repository's where the cage
     /// writes, not one the launch carried, and says so when its `commondir` names another
-    /// repository or climbs with `..` out of a directory the cage writes, and a submodule's
-    /// repository added to the index of a worktree the launch carried.
+    /// repository, or reaches this one through a link or a `..` where the cage writes, and a
+    /// submodule's repository added to the index of a worktree the launch carried.
     #[test]
     fn the_git_watch_names_a_worktree_added_during_the_session() {
         let tmp = TmpDir::new();
@@ -7298,6 +7327,22 @@ mod tests {
             .find(|f| f.contains(".wt/climb` became a worktree"))
             .expect("named");
         assert!(climbed.contains("`commondir` is missing"), "{climbed}");
+        assert!(git(&git_args![
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            ".wt/linked"
+        ]));
+        let linked = root.join(".git/worktrees/linked");
+        std::os::unix::fs::symlink("../..", linked.join("lnk")).unwrap();
+        std::fs::write(linked.join("commondir"), "lnk\n").unwrap();
+        let found = watch.findings();
+        let through = found
+            .iter()
+            .find(|f| f.contains(".wt/linked` became a worktree"))
+            .expect("named");
+        assert!(through.contains("`commondir` is missing"), "{through}");
         assert!(
             named("inner/emb/.git` is a submodule's repository"),
             "{found:#?}"
@@ -8738,6 +8783,119 @@ mod tests {
             why,
             Some(&own.join("x")),
         ));
+        let why = expand(&feat, &FsPolicy::default(), &[], None).refused;
+        wrong.extend(judge(
+            "the project's commondir, not bound".to_string(),
+            why,
+            None,
+        ));
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A path a file the launch holds names, and that meets a symbolic link where the cage writes,
+    /// refuses the launch: a linked worktree's `commondir`, the project's as well as another
+    /// worktree's, and another worktree's `.git` file. The file is held, but the link is a name the
+    /// cage could point at a repository of its own during the session, which the host's git would
+    /// then read. Each refusal names the value git writes there, and writing it admits the launch.
+    /// A link where the cage does not write is followed, and `git_writable` lifts the rest.
+    #[test]
+    fn a_held_git_pointer_through_a_link_the_cage_writes_refuses() {
+        let judge = |row: String, why: Option<String>, link: Option<&Path>| match (why, link) {
+            (None, None) => None,
+            (Some(why), Some(link))
+                if why.contains(&format!(
+                    "`{}` is a symbolic link on the way to",
+                    link.display()
+                )) =>
+            {
+                None
+            }
+            (why, _) => Some(format!("{row}: {why:?}")),
+        };
+        // The way out a refusal names, carried out: the value it says to write, written to the file
+        // it names, after which the launch is admitted.
+        let remedied = |row: String, why: Option<String>, again: &dyn Fn() -> Option<String>| {
+            let named = why.as_deref().and_then(|why| {
+                let (_, rest) = why.split_once("Write `")?;
+                let (value, rest) = rest.split_once("` to `")?;
+                Some((value.to_string(), rest.split_once('`')?.0.to_string()))
+            });
+            let Some((value, file)) = named else {
+                return Some(format!("{row}: no value to write is named: {why:?}"));
+            };
+            std::fs::write(&file, format!("{value}\n")).unwrap();
+            again().map(|still| format!("{row}: `{value}` written to {file}, still: {still}"))
+        };
+        let tmp = TmpDir::new();
+        let Some((main, feat, git)) = linked_worktree(&tmp) else {
+            skip_incapable!("skipping the links in a worktree's pointers: no git, or a cage mount");
+            return;
+        };
+        assert!(git(&git_args![
+            "worktree", "add", "-q", "--detach", ".wt/sib"
+        ]));
+        let sib = main.join(".git/worktrees/sib");
+        let tree = main.join(".wt/sib");
+        let out = tmp.path().canonicalize().unwrap().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let link = |at: &Path, to: &Path| std::os::unix::fs::symlink(to, at).unwrap();
+        link(&sib.join("lnk"), Path::new("../.."));
+        link(&tree.join("lnk"), Path::new("../../.git/worktrees/sib"));
+        link(&out.join("common"), &main.join(".git"));
+        link(&out.join("sib"), &sib);
+        let mut wrong = Vec::new();
+        // Each file in turn, the others as git wrote them.
+        for (file, value, through) in [
+            (
+                sib.join("commondir"),
+                b"lnk\n".to_vec(),
+                Some(sib.join("lnk")),
+            ),
+            (
+                sib.join("commondir"),
+                path_line("", &out.join("common")),
+                None,
+            ),
+            (
+                tree.join(".git"),
+                b"gitdir: lnk\n".to_vec(),
+                Some(tree.join("lnk")),
+            ),
+            (
+                tree.join(".git"),
+                path_line("gitdir: ", &out.join("sib")),
+                None,
+            ),
+        ] {
+            let kept = std::fs::read(&file).unwrap();
+            std::fs::write(&file, &value).unwrap();
+            let row = format!("{}: {:?}", file.display(), String::from_utf8_lossy(&value));
+            let why = expand(&main, &FsPolicy::default(), &[], None).refused;
+            wrong.extend(judge(row.clone(), why.clone(), through.as_deref()));
+            if through.is_some() {
+                wrong.extend(remedied(row, why, &|| {
+                    expand(&main, &FsPolicy::default(), &[], None).refused
+                }));
+            }
+            std::fs::write(&file, kept).unwrap();
+        }
+        let kept = std::fs::read(sib.join("commondir")).unwrap();
+        std::fs::write(sib.join("commondir"), "lnk\n").unwrap();
+        let lifted = FsPolicy {
+            git_writable: Some(true),
+            ..FsPolicy::default()
+        };
+        let why = expand(&main, &lifted, &[], None).refused;
+        wrong.extend(judge("git_writable".to_string(), why, None));
+        std::fs::write(sib.join("commondir"), kept).unwrap();
+        // The project a linked worktree, whose repository the cage writes only through a bind.
+        let own = main.join(".git/worktrees/feat");
+        link(&own.join("lnk"), Path::new("../.."));
+        std::fs::write(own.join("commondir"), "lnk\n").unwrap();
+        let bound = || expand(&feat, &FsPolicy::default(), &[rw_bind(&main)], None).refused;
+        let (row, why) = ("the project's commondir, bound".to_string(), bound());
+        wrong.extend(judge(row.clone(), why.clone(), Some(&own.join("lnk"))));
+        wrong.extend(remedied(row, why, &bound));
         let why = expand(&feat, &FsPolicy::default(), &[], None).refused;
         wrong.extend(judge(
             "the project's commondir, not bound".to_string(),

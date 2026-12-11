@@ -226,7 +226,9 @@ while submodules and worktrees keep working.
 
 A **symbolic link** on the way to any of these refuses the launch, naming the link, wherever it
 leads: `.git` itself, `.git/hooks`, `.git/config`, a directory above the one `core.hooksPath`
-names, or a directory on the way to a file git includes. sbx protects each of these paths by
+names, a directory on the way to a file git includes, or one on the way to what a file git
+reads a repository's place from names: the `gitdir:` of a `.git` file, a linked worktree's
+`commondir` and its `gitdir`. sbx protects each of these paths by
 laying a read-only mount on what it resolves to at launch, and a link where the cage writes, in
 the project or in a read-write bind, is a name the cage could point elsewhere during the
 session, after which your git would read what the link names instead. The refusal names a form
