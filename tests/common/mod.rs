@@ -422,34 +422,51 @@ pub fn sh_word(word: &str) -> String {
     sh(std::path::Path::new(word))
 }
 
+/// Hold an `sbx` a test runs to what the test names, rather than to what the environment of whoever
+/// runs the suite carries. Every shared launcher goes through it: [`sbx`], [`isolated_sbx`] and
+/// [`project::Project::cmd_in`].
+///
+/// The locale is pinned rather than inherited. The cage honors the host's locale, so a provisioned
+/// tool's output is translated on a developer machine that is not set to English, and an assertion
+/// on that output then fails for a reason that has nothing to do with sbx. `C.UTF-8` keeps messages
+/// English while staying UTF-8-clean.
+///
+/// `SBX_DATA_DIR` is removed. It wins over `XDG_DATA_HOME`, so on a machine that exports it
+/// the data home a fixture names is never read, and the test reads and writes that machine's
+/// data directory instead. A test that needs the variable sets it afterwards, since
+/// [`Command::env`] keeps the last value.
+pub fn pin_inherited_environment(cmd: &mut Command) -> &mut Command {
+    cmd.env("LC_ALL", "C.UTF-8")
+        .env_remove("LANG")
+        .env_remove("SBX_DATA_DIR")
+}
+
 /// Run the binary under test with `args`.
 ///
 /// The global config is isolated the way the launching suites isolate theirs: a fixed empty
 /// directory under the test tree. Without it, a verb that reads the global config — the apps a
 /// completion offers, the profiles a listing names — answers out of the developer's own
-/// `~/.config/sbx`, and the assertion then measures that machine. The locale is pinned for the
-/// reason [`project::Project::cmd_in`] gives.
+/// `~/.config/sbx`, and the assertion then measures that machine. The locale and the data directory
+/// are held as [`pin_inherited_environment`] says.
 pub fn sbx(args: &[&str]) -> Output {
     sbx_command(args).output().expect("spawn sbx")
 }
 
 /// The command [`sbx`] runs, for a caller that hands it to [`output_ok`].
-fn sbx_command(args: &[&str]) -> Command {
+pub fn sbx_command(args: &[&str]) -> Command {
     let config = fixture_root().join("isolated-config");
     let _ = std::fs::create_dir_all(&config);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_sbx"));
-    cmd.args(args)
-        .env("XDG_CONFIG_HOME", config)
-        .env("LC_ALL", "C.UTF-8")
-        .env_remove("LANG");
+    cmd.args(args).env("XDG_CONFIG_HOME", config);
+    pin_inherited_environment(&mut cmd);
     cmd
 }
 
 /// The binary under test, its global config and its trust store read from fixed empty directories
 /// under the test tree, `<prefix>isolated-config` and `<prefix>isolated-state`, rather than from the
 /// developer's own. A launch in a project that carries a config otherwise looks its trust marker up
-/// in their `~/.local/state/sbx`, and a cage would answer in their locale, which is pinned for the
-/// reason [`project::Project::cmd_in`] gives.
+/// in their `~/.local/state/sbx`, and a cage would answer in their locale, which is held, with the
+/// data directory, as [`pin_inherited_environment`] says.
 ///
 /// A variable the caller sets again afterwards wins, since [`Command::env`] keeps the last value.
 pub fn isolated_sbx(prefix: &str) -> Command {
@@ -463,7 +480,7 @@ pub fn isolated_sbx(prefix: &str) -> Command {
             .unwrap_or_else(|e| panic!("`{}` cannot be created: {e}", path.display()));
         cmd.env(var, path);
     }
-    cmd.env("LC_ALL", "C.UTF-8").env_remove("LANG");
+    pin_inherited_environment(&mut cmd);
     cmd
 }
 

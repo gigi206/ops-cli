@@ -248,3 +248,29 @@ fn path_fails_when_the_data_directory_was_refused_rather_than_absent() {
         "the refusal says which directory and why:\n{err}"
     );
 }
+
+/// An exported `SBX_DATA_DIR` wins over the `XDG_DATA_HOME` a fixture names, so a suite run on a
+/// machine that exports it reads and writes that machine's data directory. Every shared launcher
+/// removes the variable, as `get_envs` reports it, and a test that wants one sets it afterwards,
+/// as the test above does.
+#[test]
+fn every_shared_launcher_leaves_an_inherited_data_dir_out() {
+    let fx = Project::new("path");
+    let launchers = [
+        ("common::sbx", common::sbx_command(&[])),
+        ("common::isolated_sbx", common::isolated_sbx("")),
+        ("Project::cmd_in", fx.cmd(&[])),
+    ];
+    let through: Vec<&str> = launchers
+        .iter()
+        .filter(|(_, cmd)| {
+            !cmd.get_envs()
+                .any(|(var, value)| var == "SBX_DATA_DIR" && value.is_none())
+        })
+        .map(|(name, _)| *name)
+        .collect();
+    assert!(
+        through.is_empty(),
+        "an inherited SBX_DATA_DIR reaches sbx through {through:?}"
+    );
+}

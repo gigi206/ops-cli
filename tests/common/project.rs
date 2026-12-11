@@ -54,10 +54,7 @@ impl Project {
     /// An `sbx` invocation from `dir`, with the three homes redirected and the host's git held to
     /// the global configuration under the redirected config home.
     ///
-    /// The locale is pinned rather than inherited. The cage honors the host's locale, so a
-    /// provisioned tool's output is translated on a developer machine that is not set to English,
-    /// and an assertion on that output then fails for a reason that has nothing to do with sbx.
-    /// `C.UTF-8` keeps messages English while staying UTF-8-clean.
+    /// The locale and the data directory are held as [`super::pin_inherited_environment`] says.
     ///
     /// `GIT_CONFIG_GLOBAL` names `git/config` under the config home, the file git reads there
     /// anyway, and so leaves out the `~/.gitconfig` of whoever runs the suite. sbx asks the host's
@@ -75,9 +72,8 @@ impl Project {
             .env(
                 "GIT_CONFIG_GLOBAL",
                 self.config_home.path().join("git/config"),
-            )
-            .env("LC_ALL", "C.UTF-8")
-            .env_remove("LANG");
+            );
+        super::pin_inherited_environment(&mut cmd);
         cmd
     }
 
