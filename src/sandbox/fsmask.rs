@@ -1041,7 +1041,14 @@ fn git_common_dir(reach: &Reach, dir: &Path) -> Result<PathBuf, String> {
     } else {
         None
     };
-    if let Some(named) = &named
+    let holder = dir
+        .parent()
+        .filter(|worktrees| worktrees.file_name() == Some(std::ffi::OsStr::new("worktrees")))
+        .and_then(Path::parent);
+    // Out of a `worktrees` directory git writes no `commondir`, which the refusal below says, so
+    // a link there earns no value to write.
+    if holder.is_some()
+        && let Some(named) = &named
         && let Some(reason) = git_link_on_the_way(
             reach,
             named,
@@ -1054,10 +1061,6 @@ fn git_common_dir(reach: &Reach, dir: &Path) -> Result<PathBuf, String> {
     {
         return Err(reason);
     }
-    let holder = dir
-        .parent()
-        .filter(|worktrees| worktrees.file_name() == Some(std::ffi::OsStr::new("worktrees")))
-        .and_then(Path::parent);
     match (holder, named.map(|named| named.canonicalize())) {
         (Some(holder), Some(Ok(common))) if common == holder => Ok(common),
         _ => Err(visible(&format!(
@@ -8955,6 +8958,23 @@ mod tests {
         wrong.extend(judge(row.clone(), why.clone(), Some(&main.join("far"))));
         let remedy = (format!("gitdir: {}", own.display()), far);
         wrong.extend(remedied(row, why, remedy, &again));
+        // A repository out of any `worktrees` directory, whose `commondir` names a link where the
+        // cage writes, in a read-write bind: git writes no `commondir` there, so the refusal says
+        // so rather than name a value to write, which the next launch would refuse as well.
+        let tmp = TmpDir::new();
+        let root = project(&tmp).canonicalize().unwrap();
+        let bound = tmp.path().canonicalize().unwrap().join("bound");
+        let plain = bound.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        link(&plain.join("lnk"), &main.join(".git"));
+        std::fs::write(plain.join("commondir"), "lnk\n").unwrap();
+        std::fs::write(root.join(".git"), path_line("gitdir: ", &plain)).unwrap();
+        let why = expand(&root, &FsPolicy::default(), &[rw_bind(&bound)], None).refused;
+        let says = "does not name the repository whose `worktrees` directory holds it";
+        if !why.as_deref().is_some_and(|why| why.contains(says)) {
+            wrong.push(format!("a repository out of `worktrees`: {why:?}"));
+        }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
