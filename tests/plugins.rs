@@ -1169,7 +1169,9 @@ fn a_collision_with_a_plugin_placed_by_hand_names_a_way_out_that_works() {
                     wrong.push(format!("{row}: the command is not named:\n{err}"));
                 }
                 None => {
-                    let written = dir.display().to_string().replace('\n', "\\x0a");
+                    // What sbx writes of the path past the fixture root, which a test does not
+                    // choose.
+                    let written = format!("sbx/plugins/{}", placed_as.replace('\n', "\\x0a"));
                     if !(err.contains(&written) && err.contains("by hand")) {
                         wrong.push(format!(
                             "{row}: neither the command nor {written} by hand:\n{err}"
@@ -1346,10 +1348,12 @@ fn the_way_to_build_a_configured_program_names_a_way_out_that_works() {
             }
             None if takes => wrong.push(format!("{row}: the command is not named:\n{said}")),
             None => {
-                let written = dir.display().to_string().replace('\n', "\\x0a");
-                if !said.contains(&format!(
-                    "by moving {written} out of the plugins directory by hand"
-                )) {
+                // What sbx writes of the path past the fixture root, which a test does not choose.
+                let name = dir.file_name().unwrap_or_default().to_string_lossy();
+                let written = format!("sbx/plugins/{}", name.replace('\n', "\\x0a"));
+                if !(said.contains("by moving ")
+                    && said.contains(&format!("{written} out of the plugins directory by hand")))
+                {
                     wrong.push(format!(
                         "{row}: neither the command nor {written} to move by hand:\n{said}"
                     ));
