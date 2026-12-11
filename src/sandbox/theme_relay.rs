@@ -1175,9 +1175,8 @@ mod tests {
         );
     }
 
-    /// The gate decides whether an interop process starts, so it is asserted on all four
-    /// combinations rather than the one that happens to hold here: the case that matters is the
-    /// process that must NOT start off WSL, and that is only provable by naming it.
+    /// A bus error is named unless it is the session going away: the shapes a teardown race takes
+    /// are swallowed, and every other failure is a capability this launch lost.
     #[test]
     fn a_bus_error_warns_unless_it_is_the_session_going_away() {
         // The three shapes a teardown race takes, as the bus reports them. Each must stay silent:
@@ -1210,6 +1209,9 @@ mod tests {
         }
     }
 
+    /// The gate decides whether an interop process starts, so it is asserted on all four
+    /// combinations rather than the one that happens to hold here: the case that matters is the
+    /// process that must NOT start off WSL, and that is only provable by naming it.
     #[test]
     fn only_a_wsl_host_whose_portal_stayed_silent_follows_windows() {
         assert!(
