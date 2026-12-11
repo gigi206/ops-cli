@@ -9,8 +9,10 @@
 //!
 //! Kept apart from [`super::launch`] for that reason: the launch pipeline turns a config into a
 //! bwrap invocation and supervises it, and shares no state with this — no `Prepared`, no
-//! `SandboxSpec`, no guard. The two only meet where `sbx gc` sweeps the trees this verb also
-//! removes, which it does by calling in here.
+//! `SandboxSpec`, no guard. The two only meet where this module calls into the launch side: for
+//! the projects a live session holds ([`super::launch::session_housekeeping`]), and for the
+//! shared-store collection `sbx projects rm --gc` chains ([`super::launch::shared_store_gc`]),
+//! the one `sbx gc --all` runs. `sbx gc` removes no tree: that is this verb's.
 
 use std::path::Path;
 use std::process::ExitCode;

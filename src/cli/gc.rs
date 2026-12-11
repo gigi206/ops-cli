@@ -1,5 +1,5 @@
-//! `sbx gc [--prune] [--all]`: reclaim the nix-store side of a project's footprint (the
-//! project-tree lifecycle lives under `sbx projects`).
+//! `sbx gc [--all] [--prune] [--optimise]`: reclaim the nix-store side of a project's footprint
+//! (the project-tree lifecycle lives under `sbx projects`).
 
 use std::ffi::OsString;
 use std::io::IsTerminal;

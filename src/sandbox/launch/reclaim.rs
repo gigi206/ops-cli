@@ -12,14 +12,17 @@
 
 use super::*;
 
-/// `sbx gc [--all] [--prune]`: reclaim sbx's store space.
+/// `sbx gc [--all] [--prune] [--optimise]`: reclaim sbx's store space.
 ///
 /// By default it sweeps the **current** project's store (see [`sweep_current`]). With `--all` it
-/// also, across all projects: reaps whole runtime trees whose project directory is gone (see
-/// `reap_dead_trees` in [`mod@crate::sandbox::projects`]), then garbage-collects the **shared** store — the
-/// channel revisions left
-/// behind by `sbx upgrade` and the tools of reaped projects (see [`shared_store_gc`]). A dry run
-/// by default; `--prune` is the destructive form.
+/// also, across all projects: prunes the dead session records (see [`session_housekeeping`]),
+/// folds the egress counters of finished sessions, and frees the unpacked distribution trees
+/// nothing names any more and the runtime files of launches that are gone (see
+/// [`runtime_housekeeping`]), then garbage-collects the **shared** store: the channel revisions
+/// left behind by `sbx upgrade` and the closures of the trees `sbx projects rm` removed (see
+/// [`shared_store_gc`]). It removes no project tree; that is `sbx projects rm`. A dry run by
+/// default; `--prune` is the destructive form, and `--optimise` deduplicates the stores
+/// afterwards.
 ///
 /// **The current-project sweep runs first, and the shared collection last.** The sweep provisions
 /// this project's declared tools to re-root them, and that provisioning re-materializes the pinned
@@ -38,9 +41,9 @@ pub(crate) fn gc(prune: bool, all: bool, optimise: bool, pal: &crate::style::Pal
     if all {
         match crate::store::Layout::from_env() {
             Some(layout) => {
-                // Prune stale session records, then collect the shared store. Reaping whole
-                // per-project runtime *trees* is `sbx projects rm`; `--all` here is purely the
-                // nix-store side — the shared store's orphaned closures across every project.
+                // Prune stale session records, sweep the runtime side no live launch holds, then
+                // collect the shared store's orphaned closures across every project. Reaping whole
+                // per-project runtime *trees* is `sbx projects rm`, never `--all`.
                 // The shared store is collected either way: it is keyed by what the nix roots
                 // hold, not by which project is live. What the runtime pass needs the registry for
                 // is the opposite — it drops the gcroots of every project it does not find live, so
@@ -167,12 +170,13 @@ fn runtime_housekeeping(
 }
 
 /// Garbage-collect the **shared** store: drop the gc roots of channel revisions no longer locked
-/// and of reaped projects, then `nix-store --gc` the shared store. Runs *after* the dead-tree reap,
-/// so a reaped project's pin no longer keeps its channel revision alive. Held under the exclusive
-/// shared-store lock for the whole prune + collection, so a concurrent seed's reflink copy (which
-/// holds the same lock shared) can never race the deletion. Best-effort: a missing `nix-store`, or
-/// an unlockable store, skips with a note rather than failing the command — like the reap, it is
-/// independent of the current-project sweep.
+/// and of projects whose runtime tree is gone, then `nix-store --gc` the shared store.
+/// `sbx projects rm --gc` runs it after its removal, so a removed project's pin no longer keeps its
+/// channel revision alive. Held under the exclusive shared-store lock for the whole prune +
+/// collection, so a concurrent seed's reflink copy (which holds the same lock shared) can never
+/// race the deletion. Best-effort: a missing `nix-store`, or an unlockable store, skips with a note
+/// rather than failing the command, and under `sbx gc --all` it runs whatever the current-project
+/// sweep did.
 ///
 /// Concurrency scope, precisely: the lock closes the one corruption window — the seeder's direct
 /// copy versus this collector deleting mid-copy. It does **not** cover a launch *provisioning* a
@@ -448,7 +452,7 @@ fn sweep_heading(project: &Path, pal: &crate::style::Palette) -> String {
 /// launch it provisions the current tools and re-seeds first, which re-establishes the base/tool
 /// roots on a store seeded before rooting existed, so a sweep can never delete the unrooted base.
 /// Returns `Err(code)` when it cannot run (not a project, no sandbox capability, a nix failure),
-/// which the caller treats as fatal — except under `--all`, where the reap has already run.
+/// which the caller treats as fatal — except under `--all`, whose cross-project passes run anyway.
 ///
 /// Limitation (a follow-up): a build the agent roots only by an out-link at a path that exists in
 /// its cage alone is not seen, such as a raw `nix build --out-link` into its home or its `/tmp`,

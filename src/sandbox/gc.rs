@@ -661,7 +661,7 @@ pub(crate) fn reap_dead_projects(
             continue;
         }
         // A live session still using this tree: never touch it, whatever its marker says — this
-        // guard also protects the `--unidentified` path below, which reaps without a deadness proof.
+        // guard also protects the `--markerless` path below, which reaps without a deadness proof.
         if let Some(id) = dir.file_name().and_then(|n| n.to_str())
             && live_ids.contains(id)
         {
@@ -4851,7 +4851,7 @@ done"#,
         assert!(victim.is_dir(), "still untouched after an absolute id");
     }
 
-    /// `--unidentified` reaps markerless trees without a deadness proof — but the live-session guard
+    /// `--markerless` reaps markerless trees without a deadness proof — but the live-session guard
     /// still holds (a markerless tree a running session uses is never touched), and a dry run with
     /// the opt-in reports them without removing them.
     #[test]
@@ -4863,7 +4863,7 @@ done"#,
         // a markerless tree nothing holds — ripe for the opt-in reap
         make_tree(&projects, "aaaaaaaaaaaaaaaa", None);
         // a markerless tree a LIVE session still holds — the guard must protect it even under the
-        // opt-in, since `--unidentified` reaps without a deadness proof, not without a liveness one
+        // opt-in, since `--markerless` reaps without a deadness proof, not without a liveness one
         make_tree(&projects, "bbbbbbbbbbbbbbbb", None);
         let live = BTreeSet::from(["bbbbbbbbbbbbbbbb".to_string()]);
 
