@@ -2193,11 +2193,13 @@ fn render_app_show(v: &AppShow, pal: &style::Palette) -> String {
         let _ = writeln!(s, "  disk:     {dim}— (not launched yet){r}");
     } else {
         let _ = writeln!(s, "  disk:     {}", sandbox::human_bytes(v.total_bytes));
+        // Written out: a project is named by its tree id, a directory's name under the data
+        // directory.
         for home in &v.homes {
             let _ = writeln!(
                 s,
                 "    {} · {}",
-                home.location,
+                diag::visible(&home.location),
                 sandbox::human_bytes(home.bytes),
             );
             // Percentages are of the home rather than of the app directory the total covers, so a
@@ -2227,7 +2229,7 @@ fn render_app_show(v: &AppShow, pal: &style::Palette) -> String {
             let _ = writeln!(
                 s,
                 "    project {} {dim}(mise pool){r} · {}",
-                pool.project_id,
+                diag::visible(&pool.project_id),
                 sandbox::human_bytes(pool.bytes),
             );
         }
@@ -2304,7 +2306,8 @@ fn render_app_show(v: &AppShow, pal: &style::Palette) -> String {
                 let _ = writeln!(
                     s,
                     "    {dim}project {}{r}  {n}{}{r}{suffix}",
-                    pool.project_id, t.name
+                    diag::visible(&pool.project_id),
+                    t.name
                 );
             }
         }

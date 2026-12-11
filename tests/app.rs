@@ -3067,6 +3067,50 @@ fn what_app_list_names_is_written_out() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// The project tree id `app show` names on stdout, beside a per-project home's size, a pool's size
+/// and each tool a pool self-equipped, is written out: the id is a directory's name under the data
+/// directory, so a line break in it would start a line that reads as sbx's own and an escape
+/// sequence would reach the terminal. One run carries the three lines, and each is required to be
+/// there, so a line that was not printed cannot pass for one that was written out.
+#[test]
+fn the_project_an_app_show_names_is_written_out() {
+    let fx = Project::new("app");
+    fx.write_profile("demo", "cmd = \"demo\"\n");
+    let forged = "sbx: note: forged";
+    let odd = format!("o\n{forged}\u{1b}[31m");
+    let tree = fx
+        .data_home
+        .path()
+        .join("sbx/projects")
+        .join(&odd)
+        .join("apps/demo");
+    std::fs::create_dir_all(tree.join("home")).unwrap();
+    std::fs::write(tree.join("home/f"), b"x").unwrap();
+    let version = tree.join("mise/installs/t/1.0");
+    std::fs::create_dir_all(&version).unwrap();
+    std::fs::write(version.join("f"), b"x").unwrap();
+    let out = fx.run(&["app", "show", "demo"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let shown = "project o\\x0asbx: note: forged\\x1b[31m";
+    let missing: Vec<&str> = [" · ", " (mise pool) · ", "  mise:t"]
+        .into_iter()
+        .filter(|tail| {
+            !stdout
+                .lines()
+                .any(|l| l.contains(&format!("{shown}{tail}")))
+        })
+        .collect();
+    assert!(
+        out.status.success()
+            && missing.is_empty()
+            && stdout.contains("per-project self-equips:")
+            && !stdout.lines().any(|l| l.starts_with(forged))
+            && !stdout.contains('\x1b'),
+        "missing {missing:?}: {:?}",
+        text(&out)
+    );
+}
+
 /// Run `cmd`, whose refusal is to print `phrase`: what failed, naming the command, when the phrase
 /// is missing or a line starts with `forged`, and nothing otherwise.
 fn forged_or_missing(
