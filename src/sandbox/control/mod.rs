@@ -1183,10 +1183,6 @@ impl LogRing {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let mut guard = locked(&self.inner);
-        let g = &mut *guard;
-        let seq = g.next_seq;
-        g.next_seq += 1;
         // The three free-form values are sanitised **here**, on the way in, for the reason
         // [`super::proc_control::ExecRing::push_verdict`] states for the exec ring: this is the one
         // door every log event enters by, and the alternative is a duty spread over the ~30 call
@@ -1207,17 +1203,30 @@ impl LogRing {
         // What it does **not** close is the wire line's own tokenisation: it maps a control byte to a
         // space, and a space is what the reader splits `key=value` tokens on. That is a second
         // property, settled a second time, where the line is built — see `head_field`.
+        //
+        // And before the lock, like the timestamp: the cut scans the whole value, as long as the
+        // cage made it (the applying side admits 64 KiB a field). The threads that push here, the
+        // one applying each proxy's reports and the one serving the capture tap's, and the reader
+        // of `sbx net logs` wait behind this lock.
+        let host = super::sanitize(host);
+        let method = method.map(super::sanitize);
+        let path = path.map(super::sanitize);
+        // A constant when the proxy is honest, but it arrives from the proxy's process, which is
+        // held to what it reports ([`crate::sandbox::proxy::events`]) like the three above.
+        let reason = super::sanitize(reason);
+        let mut guard = locked(&self.inner);
+        let g = &mut *guard;
+        let seq = g.next_seq;
+        g.next_seq += 1;
         let event = LogEvent {
             seq,
             at_epoch_ms,
-            host: super::sanitize(host),
+            host,
             port,
-            method: method.map(super::sanitize),
-            path: path.map(super::sanitize),
+            method,
+            path,
             verdict,
-            // A constant when the proxy is honest, but it arrives from the proxy's process, which
-            // is held to what it reports ([`crate::sandbox::proxy::events`]) like the three above.
-            reason: super::sanitize(reason),
+            reason,
             proto,
             http_ver,
             rpc,
