@@ -1435,6 +1435,96 @@ fn the_plugin_directory_a_verb_names_is_written_out() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// What `plugins info` writes on stdout about a program or the state directory is written out:
+/// the state directory sits under the data directory, which `XDG_DATA_HOME` spells; a program is
+/// named with the path a `PATH` lookup found it at, or with the target of its out-link under the
+/// data directory; and a program configured but not built names the plugin's directory, held to
+/// UTF-8 and nothing more. A line break in any of them would start a line that reads as sbx's own
+/// and an escape sequence would reach the terminal. One row per site, each against a fresh home.
+/// The program a lookup finds sits outside the working directory, which a lookup leaves out as the
+/// project, and its forged line holds no colon, which would split the `PATH` entry.
+#[test]
+fn what_plugins_info_names_a_program_or_its_state_by_is_written_out() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut failed = Vec::new();
+    for (phrase, site) in [
+        ("state:", "state"),
+        ("programs:", "path"),
+        ("programs:", "provisioned"),
+        ("programs:", "unbuilt"),
+    ] {
+        let forged = if site == "path" {
+            "sbx note forged"
+        } else {
+            "sbx: note: forged"
+        };
+        let odd = format!("o\n{forged}\u{1b}[31m");
+        let home = TmpDir::new("pl");
+        let bin = TmpDir::new("pb");
+        let data = if site == "state" {
+            home.path().join(&odd)
+        } else {
+            home.path().to_path_buf()
+        };
+        let plugins = data.join("sbx/plugins");
+        let source = local_plugin(&plugins, "kp", "kp");
+        let manifest = source.join("plugin.toml");
+        let grant = if site == "state" {
+            "[sandbox]\nstate=true\n"
+        } else {
+            "[sandbox]\nprograms=[\"kprog\"]\n"
+        };
+        let text = std::fs::read_to_string(&manifest).unwrap() + grant;
+        std::fs::write(&manifest, text).unwrap();
+        let mut path = std::ffi::OsString::new();
+        match site {
+            "path" => {
+                let programs = bin.path().join(&odd);
+                std::fs::create_dir_all(&programs).unwrap();
+                let program = programs.join("kprog");
+                std::fs::write(&program, "#!/bin/sh\n").unwrap();
+                std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+                path.push(programs.as_os_str());
+                path.push(":");
+            }
+            "provisioned" => {
+                let root = format!("/nix/store/{odd}");
+                let built = data
+                    .join("sbx/store")
+                    .join(root.trim_start_matches('/'))
+                    .join("bin");
+                std::fs::create_dir_all(&built).unwrap();
+                std::fs::write(built.join("kprog"), "").unwrap();
+                let links = data.join("sbx/gcroots/plugins/kp");
+                std::fs::create_dir_all(&links).unwrap();
+                std::os::unix::fs::symlink(&root, links.join("kprog")).unwrap();
+            }
+            "unbuilt" => {
+                std::fs::rename(&source, plugins.join(&odd)).unwrap();
+                std::fs::write(
+                    home.path().join("sbx/sbx.toml"),
+                    "[plugin.kp]\nprograms = { kprog = \"nix:hello\" }\n",
+                )
+                .unwrap();
+            }
+            _ => {}
+        }
+        path.push("/usr/bin:/bin");
+        let mut cmd = sbx(&["plugins", "info", "kp"], home.path());
+        cmd.env("XDG_DATA_HOME", &data).env("PATH", &path);
+        let (code, out, err) = both(&mut cmd);
+        let escaped = format!("o\\x0a{forged}\\x1b[31m");
+        let line = out.lines().find(|l| l.trim_start().starts_with(phrase));
+        if !line.is_some_and(|l| l.contains(&escaped))
+            || out.lines().any(|l| l.starts_with(forged))
+            || out.contains('\x1b')
+        {
+            failed.push(format!("{site}: exit {code}\n{out}\n{err}"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// A configured store whose configuration cannot be read is said by the JSON listing as by the
 /// human one, rather than left out of the document without a word.
 #[test]

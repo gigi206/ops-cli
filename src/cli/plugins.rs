@@ -2524,9 +2524,10 @@ fn state_grant(p: &plugins::ResolverPlugin) -> String {
         return "no (nothing the plugin writes outlives the run)".to_string();
     }
     match crate::sandbox::resolver::state_dir(p) {
+        // Written out: the directory sits under the data directory, which its variable spells.
         Some(dir) => format!(
             "yes — a private writable directory that survives the run ({})",
-            dir.display()
+            diag::visible_path(&dir)
         ),
         None => format!(
             "yes — but {} gives it no place, so a launch refuses the plugin",
@@ -2736,9 +2737,12 @@ fn print_about(
 /// refusal names, remove and install again, which comes back through
 /// [`provision_configured_programs`].
 fn unbuilt_program_line(program: &str, attr: &str, dir_name: &str, err: &str, r: &str) -> String {
+    // Written out: the plugin's directory name is held to UTF-8 and nothing more. The program and
+    // the attribute are held to a charset where the manifest and the config are read.
     format!(
         "{program} -> {err}nix:{attr} configured but not built{r} (build it with: sbx plugins rm \
-         {dir_name}, then install it again)"
+         {}, then install it again)",
+        diag::visible(dir_name)
     )
 }
 
@@ -2783,15 +2787,17 @@ fn print_grant_programs(
     let shown = programs
         .iter()
         .map(|name| {
+            // Written out: the path is a `PATH` entry's, the environment's.
             if let Some(path) = crate::sandbox::resolver::locate_program(name) {
-                let mut line = format!("{name} -> {}", path.display());
+                let mut line = format!("{name} -> {}", diag::visible_path(&path));
                 if configured.contains_key(name) {
                     line.push_str(" (on PATH, so the configured package is unused)");
                 }
                 return line;
             }
+            // Written out: the path is read off an out-link under the data directory.
             if let Some(path) = plugins::programs::provisioned(layout, dir_name, name) {
-                return format!("{name} -> {} (provisioned)", path.display());
+                return format!("{name} -> {} (provisioned)", diag::visible_path(&path));
             }
             match configured.get(name) {
                 Some(attr) => unbuilt_program_line(name, attr, dir_name, err, r),
