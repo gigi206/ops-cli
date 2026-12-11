@@ -2262,6 +2262,9 @@ fn render_app_show(v: &AppShow, pal: &style::Palette) -> String {
                     ("withheld (untrusted — run `sbx trust`)".to_string(), warn)
                 }
             };
+            // Written out: a prebuilt's pin is read from a lock file under the data directory and
+            // only shortened. The locator is held to an ASCII set where the declaration is read.
+            let tag = diag::visible(&tag);
             let _ = writeln!(s, "    {n}{}:{}{r}  {hue}{tag}{r}", p.backend, p.locator);
         }
     }

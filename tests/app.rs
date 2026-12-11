@@ -3111,6 +3111,29 @@ fn the_project_an_app_show_names_is_written_out() {
     );
 }
 
+/// The pin `app show` names beside a prebuilt package is written out: it is read from a lock file
+/// under the data directory and only shortened, so an escape sequence in it would reach the
+/// terminal. The lock is read line by line, so the pin cannot carry a line break; the locator
+/// beside it is held to an ASCII set when the declaration is read.
+#[test]
+fn the_pin_an_app_show_names_is_written_out() {
+    let fx = Project::new("app");
+    fx.write_profile(
+        "demo",
+        &format!("cmd = \"demo\"\n\n[packages]\ngui = \"deb:{DEB_URL}\"\n"),
+    );
+    fx.pin_deb("aaaaaaaaaaaaaaaa", DEB_URL, "\u{1b}[31mab");
+    let out = fx.run(&["app", "show", "demo"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success()
+            && stdout.contains("pinned in 1 tree (\\x1b[31mab)")
+            && !stdout.contains('\x1b'),
+        "{:?}",
+        text(&out)
+    );
+}
+
 /// Run `cmd`, whose refusal is to print `phrase`: what failed, naming the command, when the phrase
 /// is missing or a line starts with `forged`, and nothing otherwise.
 fn forged_or_missing(
