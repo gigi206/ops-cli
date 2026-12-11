@@ -1134,7 +1134,9 @@ mod tests {
     /// Read from the sources, from each `let` that binds a guard of [`crate::sandbox::locks`]
     /// (`locked`, `read_locked`, `write_locked`) to the close of the block it lives in, or to a
     /// `drop` of it: no line of code there names `sanitize`. A guard taken as a temporary ends with
-    /// its statement and is not read. The population is checked too.
+    /// its statement and is not read, and so is one a `let` takes only to call it, as in
+    /// `let copy = locked(&m).clone();`, which binds what the call returns. The population is
+    /// checked too.
     #[test]
     fn nothing_sanitises_while_holding_a_lock_it_took() {
         let mut guards = 0;
@@ -1146,6 +1148,11 @@ mod tests {
                 let Some(name) = bound_guard(&production[..at]) else {
                     continue;
                 };
+                let open = at + "locked".len();
+                let call_ends = crate::testutil::closing_delimiter(production.as_bytes(), open);
+                if !call_ends.is_some_and(|close| production[close + 1..].starts_with(';')) {
+                    continue;
+                }
                 guards += 1;
                 let rest = &production[at..];
                 let mut depth = 0usize;
