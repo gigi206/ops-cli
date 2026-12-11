@@ -8,7 +8,7 @@
 //!
 //! **Why it cannot live in the ordinary suite.** Every check here is a network call to a third
 //! party. `cargo test` runs offline, on contributors' machines and in a hosted job that has no
-//! business being red because a vendor is having an afternoon. So the module is inert unless
+//! business being red because a vendor is having an afternoon. So the vendor check is inert unless
 //! `SBX_CATALOGUE_CHECK=1` arms it, and a scheduled run is what arms it — the same shape
 //! `test-cage` uses for capability skips, with `skip_unreachable!` because no runner setting makes
 //! a vendor dependable.
@@ -129,31 +129,103 @@ fn shipped_checks() -> Vec<(String, Check)> {
     out
 }
 
-/// Run `argv`, capturing stdout, with a bound so a hung vendor does not hang the run.
-fn run(argv: &[String]) -> Result<String, String> {
+/// What a command that exited 0 printed: its standard output, and the start of its standard error.
+///
+/// The error stream is kept on success too. A resolver piping `curl -fsSL` into `jq` exits 0 when
+/// the download fails, since `jq` reads an empty input and the shell has no `pipefail`: its output
+/// is empty, and the cause is on its error stream alone.
+struct Said {
+    out: String,
+    err: String,
+}
+
+/// Run `argv`, capturing what it prints, with a bound so a hung vendor does not hang the run.
+fn run(argv: &[String]) -> Result<Said, String> {
     run_with(argv, &[])
 }
 
 /// The same, with environment the cage would have set for this call.
-fn run_with(argv: &[String], env: &[(&str, &str)]) -> Result<String, String> {
+fn run_with(argv: &[String], env: &[(&str, &str)]) -> Result<Said, String> {
     let mut cmd = Command::new("timeout");
     cmd.arg("120").args(argv);
     for (k, v) in env {
         cmd.env(k, v);
     }
     let out = cmd.output().map_err(|e| format!("cannot spawn: {e}"))?;
+    let err = String::from_utf8_lossy(&out.stderr)
+        .trim()
+        .chars()
+        .take(160)
+        .collect::<String>();
     if !out.status.success() {
-        return Err(format!(
-            "exit {}: {}",
-            out.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&out.stderr)
-                .trim()
-                .chars()
-                .take(160)
-                .collect::<String>()
+        return Err(format!("exit {}: {err}", out.status.code().unwrap_or(-1)));
+    }
+    Ok(Said {
+        out: String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        err,
+    })
+}
+
+/// What a command's error stream adds to a failure it exited 0 on: nothing when it said nothing.
+fn its_stderr(err: &str) -> String {
+    if err.is_empty() {
+        String::new()
+    } else {
+        format!(" (its stderr: {err})")
+    }
+}
+
+/// Why mise, asked `argv` with the cage's `env`, names no version for `profile`'s `token`, or
+/// `None` when it names one.
+fn mise_failure(
+    profile: &str,
+    token: &str,
+    argv: &[String],
+    env: &[(&str, &str)],
+) -> Option<String> {
+    match run_with(argv, env) {
+        Err(e) => Some(format!("{profile}: mise:{token} did not resolve: {e}")),
+        // The empty answer is the whole reason this arm exists: mise reports success and prints
+        // nothing when no release clears its freshness delay, so a caller reading only the exit
+        // status sees a healthy package that cannot be equipped.
+        Ok(said) if said.out.is_empty() => Some(format!(
+            "{profile}: mise names NO version for mise:{token} (exit 0, empty output) — it can be \
+             neither equipped nor rolled{}",
+            its_stderr(&said.err)
+        )),
+        Ok(_) => None,
+    }
+}
+
+/// Why `profile`'s resolver no longer resolves, or `None` when it prints an https URL that is
+/// still served.
+fn resolver_failure(profile: &str, argv: &[String]) -> Option<String> {
+    let said = match run(argv) {
+        Err(e) => return Some(format!("{profile}: its resolver failed: {e}")),
+        Ok(said) => said,
+    };
+    if !said.out.starts_with("https://") {
+        return Some(format!(
+            "{profile}: its resolver printed something that is not an https URL: {}{}",
+            said.out.chars().take(120).collect::<String>(),
+            its_stderr(&said.err)
         ));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    // Printing a URL is half the contract; the other half is that a vendor still serves it. A
+    // resolver reading a stale manifest passes the first and fails the second, which is the shape a
+    // vendor migration takes.
+    let head = vec![
+        "curl".to_string(),
+        "-fsSIL".to_string(),
+        "--max-time".to_string(),
+        "60".to_string(),
+        "-o".to_string(),
+        "/dev/null".to_string(),
+        said.out,
+    ];
+    run(&head)
+        .err()
+        .map(|e| format!("{profile}: its resolver's URL is not served: {e}"))
 }
 
 /// The latest release of `repo`, as GitHub returns it.
@@ -164,8 +236,9 @@ fn run_with(argv: &[String], env: &[(&str, &str)]) -> Result<String, String> {
 fn latest_release(repo: &str) -> Result<serde_json::Value, String> {
     let api = format!("https://api.github.com/repos/{repo}/releases/latest");
     // `-f` so an HTTP error is an error here rather than a body to misparse. The token, when the
-    // scheduled run provides one, lifts the 60/hour anonymous cap that the shipped catalogue's
-    // GitHub-backed entries and resolvers would otherwise share.
+    // scheduled run provides one, lifts the 60/hour anonymous cap for these GitHub-backed entries.
+    // It does not reach the resolvers: each is its profile's own command, whose `curl` sends no
+    // token, so they stay on the anonymous cap of the runner's address.
     let mut argv = vec![
         "curl".to_string(),
         "-fsS".to_string(),
@@ -177,7 +250,7 @@ fn latest_release(repo: &str) -> Result<serde_json::Value, String> {
         argv.push(format!("Authorization: Bearer {token}"));
     }
     argv.push(api);
-    let body = run(&argv)?;
+    let body = run(&argv)?.out;
     serde_json::from_str(&body).map_err(|e| format!("release JSON does not parse: {e}"))
 }
 
@@ -240,31 +313,7 @@ fn every_shipped_package_still_resolves_at_its_vendor() {
                 if seen.insert(key, ()).is_some() {
                     continue;
                 }
-                match run(argv) {
-                    Err(e) => failed.push(format!("{profile}: its resolver failed: {e}")),
-                    Ok(url) if !url.starts_with("https://") => failed.push(format!(
-                        "{profile}: its resolver printed something that is not an https URL: {}",
-                        url.chars().take(120).collect::<String>()
-                    )),
-                    Ok(url) => {
-                        // Printing a URL is half the contract; the other half is that a vendor still
-                        // serves it. A resolver reading a stale manifest passes the first and fails
-                        // the second, which is the shape a vendor migration takes.
-                        let head = vec![
-                            "curl".to_string(),
-                            "-fsSIL".to_string(),
-                            "--max-time".to_string(),
-                            "60".to_string(),
-                            "-o".to_string(),
-                            "/dev/null".to_string(),
-                            url.clone(),
-                        ];
-                        if let Err(e) = run(&head) {
-                            failed
-                                .push(format!("{profile}: its resolver's URL is not served: {e}"));
-                        }
-                    }
-                }
+                failed.extend(resolver_failure(profile, argv));
             }
             Check::MiseSpec { token, fresh } => {
                 if seen.insert(format!("mise:{token}:{fresh}"), ()).is_some() {
@@ -284,17 +333,7 @@ fn every_shipped_package_still_resolves_at_its_vendor() {
                 } else {
                     vec![]
                 };
-                match run_with(&argv, &env) {
-                    Err(e) => failed.push(format!("{profile}: mise:{token} did not resolve: {e}")),
-                    // The empty answer is the whole reason this arm exists: mise reports success and
-                    // prints nothing when no release clears its freshness delay, so a caller reading
-                    // only the exit status sees a healthy package that cannot be equipped.
-                    Ok(v) if v.is_empty() => failed.push(format!(
-                        "{profile}: mise names NO version for mise:{token} (exit 0, empty output) — \
-                         it can be neither equipped nor rolled"
-                    )),
-                    Ok(_) => {}
-                }
+                failed.extend(mise_failure(profile, token, &argv, &env));
             }
         }
     }
@@ -312,5 +351,33 @@ fn every_shipped_package_still_resolves_at_its_vendor() {
         "{} shipped package(s) can no longer be resolved at their vendor:\n  {}",
         failed.len(),
         failed.join("\n  ")
+    );
+}
+
+/// A resolution that exits 0 with no answer says why on its error stream alone, as a resolver
+/// piping a failed `curl` into `jq` does, and as mise does when no release clears its delay: the
+/// report carries what it said, since its status says nothing. Offline: each command here is a
+/// shell that prints the cause and no answer.
+#[test]
+fn a_resolution_that_exits_0_with_no_answer_is_reported_with_what_it_said() {
+    let saying = |cause: &str| -> Vec<String> {
+        vec!["sh".into(), "-c".into(), format!("echo '{cause}' >&2")]
+    };
+    let resolver = resolver_failure("demo", &saying("curl: (22) returned error: 404"))
+        .expect("printing no URL is a failure");
+    assert!(
+        resolver.contains("not an https URL") && resolver.contains("returned error: 404"),
+        "{resolver}"
+    );
+    let mise = mise_failure("demo", "npm:x", &saying("no release clears the delay"), &[])
+        .expect("naming no version is a failure");
+    assert!(
+        mise.contains("NO version") && mise.contains("no release clears the delay"),
+        "{mise}"
+    );
+    assert_eq!(
+        resolver_failure("demo", &["sh".into(), "-c".into(), "true".into()]),
+        Some("demo: its resolver printed something that is not an https URL: ".to_string()),
+        "a resolver that said nothing adds nothing"
     );
 }

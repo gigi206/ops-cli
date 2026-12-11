@@ -91,7 +91,8 @@ jobs:
         env:
           SBX_CATALOGUE_CHECK: "1"
           SBX_CATALOGUE_MISE: ${{ steps.mise.outputs.path }}
-          # Lifts the 60/hour anonymous cap the GitHub-backed entries and the resolvers share. Read
-          # only: this job publishes nothing.
+          # Lifts the 60/hour anonymous cap for the GitHub-backed entries. The resolvers are the
+          # profiles' own commands, whose curl sends no token, so they stay on the anonymous cap.
+          # Read only: this job publishes nothing.
           GITHUB_TOKEN: ${{ github.token }}
         run: cargo test --bin sbx every_shipped_package_still_resolves_at_its_vendor -- --nocapture
