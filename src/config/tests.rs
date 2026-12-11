@@ -7559,6 +7559,47 @@ fn the_mise_engine_source_accepts_three_spellings_and_refuses_a_movable_name() {
     }
 }
 
+/// A `github:` engine the field admits is one the channel module reads as its own pin. The
+/// reference is handed to nix as written and its revision keys the lock, so a spelling the field
+/// took and the reader did not would go to nix as a nixpkgs channel named after the whole
+/// reference. A revision in capitals, whole or in part, is such a spelling: refused here as the
+/// reader refuses it.
+#[test]
+fn a_github_engine_the_field_admits_is_a_pin_the_channel_reads() {
+    const REV: &str = "3e0ce8c5d4a1b0c2e5f7a9b1d3c5e7f9a1b3c5d7";
+    let mixed: String = REV
+        .char_indices()
+        .map(|(i, c)| {
+            if i % 2 == 0 {
+                c.to_ascii_uppercase()
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut disagree = Vec::new();
+    for rev in [REV.to_string(), REV.to_uppercase(), mixed] {
+        for engine in [
+            format!("github:jdx/mise/{rev}"),
+            format!("github:jdx/mise/{rev}#default"),
+            format!("github:NixOS/nixpkgs/{rev}"),
+        ] {
+            let admitted = is_valid_mise_engine(&engine);
+            let pinned = crate::store::is_pinned_revision(&engine);
+            if admitted != pinned {
+                disagree.push(format!(
+                    "{engine}: admitted {admitted}, read as a pin {pinned}"
+                ));
+            }
+        }
+    }
+    assert!(disagree.is_empty(), "{disagree:#?}");
+    assert!(
+        is_valid_mise_engine(&format!("github:jdx/mise/{REV}")),
+        "the lowercase witness is admitted"
+    );
+}
+
 #[test]
 fn a_global_nixpkgs_override_is_honored_a_trusted_project_overrides_it() {
     // global is trusted by location

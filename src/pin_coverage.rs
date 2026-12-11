@@ -66,12 +66,10 @@ fn revisions_in(text: &str) -> Vec<String> {
     found
 }
 
-/// Whether `rev` is a revision as a pin writes it: forty lowercase hexadecimal digits.
+/// Whether `rev` is a revision as a pin writes it: forty lowercase hexadecimal digits, the form
+/// sbx reads a revision in ([`crate::store::is_revision`]).
 fn is_revision(rev: &str) -> bool {
-    rev.len() == 40
-        && rev
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    crate::store::is_revision(rev)
 }
 
 /// The revisions `relative` pins, in the order they appear.

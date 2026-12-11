@@ -1084,12 +1084,10 @@ fn is_valid_system(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
-/// A git revision: exactly 40 lowercase hex characters, so nixhub-supplied metadata
-/// can never put a malformed value into a `github:NixOS/nixpkgs/<commit>` reference.
+/// A git revision ([`crate::store::is_revision`]), so nixhub-supplied metadata can never put a
+/// malformed value into a `github:NixOS/nixpkgs/<commit>` reference.
 fn is_commit(s: &str) -> bool {
-    s.len() == 40
-        && s.bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    crate::store::is_revision(s)
 }
 
 #[cfg(test)]

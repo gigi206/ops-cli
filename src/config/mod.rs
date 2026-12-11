@@ -4830,8 +4830,9 @@ fn is_valid_distro_source(s: &str) -> bool {
 ///
 /// Deliberately narrower than the `tools::is_valid_flake_ref` gate, and for a different reason
 /// guards. This value selects the program that installs every other program in every cage, so the
-/// shapes it admits are enumerated rather than filtered: `github:<owner>/<repo>/<40-hex>` and
-/// nothing looser. A branch or tag in this position is refused — not because it could not be
+/// shapes it admits are enumerated rather than filtered: `github:<owner>/<repo>/<40-hex>`, the
+/// revision in lowercase as the lock reads one ([`crate::store::is_revision`]), and nothing
+/// looser. A branch or tag in this position is refused — not because it could not be
 /// fetched, but because a name can be moved under you, and the whole point of the engine's lock is
 /// that its revision is fixed until someone changes it on purpose. `nixos-unstable` stays legal in
 /// its own right: it is a *tracked channel*, resolved through the lock and rolled only by
@@ -4862,7 +4863,7 @@ fn is_valid_mise_engine(s: &str) -> bool {
             && p.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
     };
-    ident(owner) && ident(repo) && rev.len() == 40 && rev.chars().all(|c| c.is_ascii_hexdigit())
+    ident(owner) && ident(repo) && crate::store::is_revision(rev)
 }
 
 /// An env key usable with `--setenv`: non-empty, and free of `=` and control

@@ -787,13 +787,19 @@ pub(super) fn revision_from_metadata(stdout: &str) -> Option<String> {
         .find_map(valid_revision)
 }
 
-/// A git revision is exactly 40 lowercase hex characters; reject anything else so
-/// a malformed lock or metadata line can never become a flake reference.
-fn valid_revision(s: &str) -> Option<String> {
-    let ok = s.len() == 40
+/// Whether `s` is a git revision: exactly 40 lowercase hex characters, as git prints one. The
+/// `[mise] engine` grammar of the config and nixhub's commit check read it too, so a revision the
+/// field admits is one this module reads as a pin.
+pub(crate) fn is_revision(s: &str) -> bool {
+    s.len() == 40
         && s.bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
-    ok.then(|| s.to_string())
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// A git revision ([`is_revision`]), or nothing: a malformed lock or metadata line can never
+/// become a flake reference.
+fn valid_revision(s: &str) -> Option<String> {
+    is_revision(s).then(|| s.to_string())
 }
 
 /// The branch a pinned revision must be reachable from for `github:NixOS/nixpkgs/<rev>` to mean
