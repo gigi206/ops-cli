@@ -690,10 +690,32 @@ fn editor_from(var: impl Fn(&str) -> Option<OsString>) -> OsString {
 /// `PATH` its program is looked up in as `$2`. Both are kept in variables nothing may reassign, and
 /// shifted away before the line is read. An empty `$2` searches nothing: a shell reads an empty
 /// `PATH` as the working directory.
+///
+/// The program a failed search refuses is named through `sbx_visible`, which writes printable
+/// ASCII and the space as themselves and every other byte as `\xNN`, so a line break, an escape
+/// or a reordering character in `$VISUAL`/`$EDITOR` cannot start a line or reach the terminal. It
+/// is printed by `printf '%s'`: `dash`'s `echo` turns a written `\n` or `\033` into the control
+/// character it spells. Builtins only, since an external `tr` would be looked up in the very `PATH`
+/// this refuses to search, and `LC_ALL=C` in its subshell, since `bash` under a UTF-8 locale reads
+/// `?` and `printf "'c"` as a character rather than a byte.
 const EDITOR_PRELUDE: &str = r#"sbx_file=$1
 sbx_search=$2
 readonly sbx_file sbx_search
 shift 2
+sbx_visible() (
+    LC_ALL=C
+    sbx_rest=$1 sbx_out=
+    while [ -n "$sbx_rest" ]; do
+        sbx_tail=${sbx_rest#?}
+        sbx_c=${sbx_rest%"$sbx_tail"}
+        sbx_rest=$sbx_tail
+        case $sbx_c in
+            [\ -~]) sbx_out=$sbx_out$sbx_c ;;
+            *) sbx_out=$sbx_out$(printf '\\x%02x' "'$sbx_c") ;;
+        esac
+    done
+    printf '%s' "$sbx_out"
+)
 sbx_editor() {
     sbx_own_path=
     while [ "$#" -gt 0 ]; do
@@ -715,7 +737,9 @@ sbx_editor() {
         *)
             if [ -z "$sbx_own_path" ]; then
                 if [ -z "$sbx_search" ] || ! sbx_program=$(PATH=$sbx_search; command -v "$1"); then
-                    echo "sbx: config: the editor \`$1\` is not on PATH (an entry that is relative or in the project is not searched)" >&2
+                    sbx_shown=$(sbx_visible "$1")
+                    printf 'sbx: config: the editor `%s` is not on PATH %s\n' "$sbx_shown" \
+                        '(an entry that is relative or in the project is not searched)' >&2
                     exit 127
                 fi
                 shift
@@ -1368,6 +1392,60 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    /// The program a failed search refuses is named written out, byte by byte: a line break, an
+    /// escape, a reordering character or a byte no encoding renders in `$VISUAL`/`$EDITOR` neither
+    /// starts a line nor reaches the terminal, and a written `\n` stays two characters rather than
+    /// the line break `dash`'s `echo` makes of it. One row per form, each under `sh` and under
+    /// `bash` where there is one, at a UTF-8 locale, where `bash` reads characters unless told not
+    /// to. A plain name is the witness, written as it is.
+    #[test]
+    fn an_editor_the_search_misses_is_named_written_out() {
+        let tmp = crate::testutil::TmpDir::new();
+        let file = tmp.join("config.toml");
+        std::fs::write(&file, "").unwrap();
+        let forged = "sbx: note: forged";
+        let rows: [(&[u8], &str); 6] = [
+            (b"sbx-missing-plain -w", "sbx-missing-plain"),
+            (b"'a\nsbx: note: forged' -w", "a\\x0asbx: note: forged"),
+            (b"'a\x1b[31mred' -w", "a\\x1b[31mred"),
+            ("'a\u{202e}b' -w".as_bytes(), "a\\xe2\\x80\\xaeb"),
+            (b"'a\\nsbx: note: forged' -w", "a\\nsbx: note: forged"),
+            (b"'a\xffb' -w", "a\\xffb"),
+        ];
+        let shells: Vec<_> = ["sh", "bash"]
+            .into_iter()
+            .filter_map(|name| crate::pathfind::find_on_path(name).map(|path| (name, path)))
+            .collect();
+        assert!(!shells.is_empty(), "no `sh` on PATH");
+        let mut slipped = Vec::new();
+        for (name, shell) in &shells {
+            for (line, shown) in rows {
+                let line = std::os::unix::ffi::OsStrExt::from_bytes(line);
+                let out = std::process::Command::new(shell)
+                    .arg("-c")
+                    .arg(editor_script(line))
+                    .arg("sh")
+                    .arg(&file)
+                    .arg(crate::pathfind::searched_path())
+                    .env("LC_ALL", "C.UTF-8")
+                    .output()
+                    .expect("spawn the shell");
+                let err = String::from_utf8_lossy(&out.stderr);
+                if out.status.code() != Some(127)
+                    || !err.contains(&format!("the editor `{shown}` is not on PATH"))
+                    || err.lines().any(|l| l.starts_with(forged))
+                    || err.contains(['\x1b', '\u{202e}'])
+                {
+                    slipped.push(format!(
+                        "{name} {line:?}: exit {:?}\n{err}",
+                        out.status.code()
+                    ));
+                }
+            }
+        }
+        assert!(slipped.is_empty(), "{}", slipped.join("\n"));
     }
 
     /// The editor's command line reaches `sh` as the bytes it holds, a byte no encoding renders
