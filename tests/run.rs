@@ -211,7 +211,6 @@ fn run_executes_commands_in_a_hermetic_sandbox() {
 #[test]
 fn a_descriptor_the_invoker_leaves_open_does_not_reach_the_cage() {
     use std::os::fd::AsRawFd;
-    use std::os::unix::process::CommandExt;
 
     let project = TmpDir::prefixed("r", "proj");
     let data = TmpDir::prefixed("r", "data");
@@ -223,19 +222,12 @@ fn a_descriptor_the_invoker_leaves_open_does_not_reach_the_cage() {
     let marker = data.path().join("held-by-the-invoker");
     std::fs::write(&marker, b"x").unwrap();
     let held = std::fs::File::open(&marker).unwrap();
-    let from = held.as_raw_fd();
     let mut cmd = sbx();
     cmd.args(["run", "--", "ls", "-l", "/proc/self/fd"])
         .current_dir(project.path())
         .env("XDG_DATA_HOME", data.path());
-    // SAFETY: `dup2` is async-signal-safe and allocates nothing. The copy it makes is descriptor 9
-    // of the child, without close-on-exec, as a shell's `exec 9<file` leaves it.
-    unsafe {
-        cmd.pre_exec(move || match libc::dup2(from, 9) {
-            -1 => Err(std::io::Error::last_os_error()),
-            _ => Ok(()),
-        });
-    }
+    // Descriptor 9 of the child, as a shell's `exec 9<file` leaves it.
+    common::hold_open_at(&mut cmd, held.as_raw_fd(), 9);
     let out = cmd.output().expect("spawn sbx run");
     let listing = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -251,6 +243,37 @@ fn a_descriptor_the_invoker_leaves_open_does_not_reach_the_cage() {
         .filter_map(|(left, _)| left.split_whitespace().last())
         .collect();
     assert_eq!(open, ["0", "1", "2"], "{listing}");
+}
+
+/// The harness of the test above holds what it is asked to: a descriptor already at the number
+/// asked for reaches the program, and one copied there does too. `dup2` onto itself leaves
+/// close-on-exec set, so without the first, the listing above passes whenever the file it holds is
+/// itself descriptor 9: the `exec` closes it, and sbx is handed nothing to close.
+#[test]
+fn a_descriptor_held_open_for_a_program_reaches_it() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = TmpDir::prefixed("r", "held");
+    let marker = dir.path().join("held");
+    std::fs::write(&marker, b"x").unwrap();
+    let marker = marker.canonicalize().unwrap();
+    let held = std::fs::File::open(&marker).unwrap();
+    let from = held.as_raw_fd();
+    for at in [from, if from == 9 { 10 } else { 9 }] {
+        let mut cmd = Command::new("readlink");
+        cmd.arg(format!("/proc/self/fd/{at}"));
+        common::hold_open_at(&mut cmd, from, at);
+        let out = cmd.output().expect("spawn readlink");
+        let named = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
+        assert_eq!(
+            Path::new(std::ffi::OsStr::from_bytes(named)),
+            marker.as_path(),
+            "descriptor {from} held at {at}: readlink {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 #[test]

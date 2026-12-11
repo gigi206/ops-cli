@@ -269,7 +269,6 @@ fn detach_runs_an_agent_in_the_background_then_stop_ends_it() {
 #[test]
 fn a_detached_session_keeps_no_descriptor_of_its_invoker() {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::process::CommandExt;
 
     let project = TmpDir::prefixed("d", "proj");
     let data = TmpDir::prefixed("d", "data");
@@ -306,14 +305,8 @@ fn a_detached_session_keeps_no_descriptor_of_its_invoker() {
         .env("XDG_DATA_HOME", data.path())
         .env("XDG_STATE_HOME", state.path())
         .stdin(Stdio::null());
-    // SAFETY: `dup2` is async-signal-safe and allocates nothing. The copy it makes is descriptor 9
-    // of the child, without close-on-exec.
-    unsafe {
-        cmd.pre_exec(move || match libc::dup2(from, 9) {
-            -1 => Err(std::io::Error::last_os_error()),
-            _ => Ok(()),
-        });
-    }
+    // Descriptor 9 of the child.
+    common::hold_open_at(&mut cmd, from, 9);
     let started = cmd.output().expect("run sbx");
     drop(write);
     assert!(

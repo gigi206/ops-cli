@@ -622,6 +622,31 @@ pub fn json_of(out: &Output) -> serde_json::Value {
     }
 }
 
+/// Leave `from` open in the program `cmd` starts, as its descriptor `at` and without close-on-exec,
+/// the way a shell's `exec 9<file` leaves a file it opened.
+///
+/// `dup2` onto the descriptor it copies does nothing, its close-on-exec flag included, so when
+/// `from` already is `at` the flag is cleared instead. Left to `dup2`, the `exec` would close that
+/// copy, and a test asserting that the program never sees it would pass with nothing to close.
+pub fn hold_open_at(cmd: &mut Command, from: std::os::fd::RawFd, at: std::os::fd::RawFd) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: `fcntl` and `dup2` are async-signal-safe and allocate nothing, which is all a
+    // `pre_exec` closure may do between `fork` and `exec`.
+    unsafe {
+        cmd.pre_exec(move || {
+            let done = if from == at {
+                libc::fcntl(at, libc::F_SETFD, 0)
+            } else {
+                libc::dup2(from, at)
+            };
+            match done {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            }
+        });
+    }
+}
+
 /// Run `cmd` to completion, asserted to have succeeded.
 ///
 /// An assertion on what a verb printed reads its output, not its exit status: a verb that prints the
