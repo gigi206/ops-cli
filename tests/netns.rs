@@ -709,3 +709,28 @@ print("report fd", "held" if held else "closed")
         "the tap must see its cage's mounts, not the holder's: {stdout}"
     );
 }
+
+/// A refused argument list is refused for its own cause, on the holder's stderr: a list that
+/// carries its `--` and names a descriptor the holder will not take is told about that descriptor,
+/// never that its `--` is missing. Refused before anything runs, so no bwrap is needed.
+#[test]
+fn the_holder_names_the_argument_it_refused() {
+    let out = holder_output(Command::new(env!("CARGO_BIN_EXE_sbx")).args([
+        "__netns-holder",
+        "--report-fd",
+        "1",
+        "--",
+        "/nonexistent-by-construction/bwrap",
+    ]));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(125),
+        "a refusal that ran nothing: {stderr}"
+    );
+    assert!(
+        stderr.contains("`--report-fd` 1 is one of the standard three")
+            && !stderr.contains("no `--`"),
+        "{stderr}"
+    );
+}

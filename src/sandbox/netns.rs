@@ -146,31 +146,47 @@ pub(crate) fn holder_wrap(
 /// (`--exe-fd`), once it is proved to be that binary. Its work is done by then: the kernel holds
 /// the image. Left open, it would follow the holder's exec into bwrap and the cage.
 ///
-/// `None` for a descriptor that is one of the standard three, not open, or not the file this
-/// process was executed from, compared by device and inode with [`super::selfcage::RUNNING`]: a
-/// descriptor the holder cannot account for refuses the whole list, as an unaccountable report
-/// descriptor does, rather than being closed blindly.
-fn release_exe_fd(fd: RawFd) -> Option<()> {
+/// Refused, saying why, for a descriptor that is one of the standard three, not open, or not the
+/// file this process was executed from, compared by device and inode with
+/// [`super::selfcage::RUNNING`]: a descriptor the holder cannot account for refuses the whole list,
+/// as an unaccountable report descriptor does, rather than being closed blindly.
+fn release_exe_fd(fd: RawFd) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt as _;
     if fd <= 2 {
-        return None;
+        return Err(format!("`--exe-fd` {fd} is one of the standard three"));
     }
-    let held = std::fs::metadata(format!("/proc/self/fd/{fd}")).ok()?;
-    let running = std::fs::metadata(super::selfcage::RUNNING).ok()?;
+    let held = std::fs::metadata(format!("/proc/self/fd/{fd}"))
+        .map_err(|e| format!("`--exe-fd` {fd} cannot be read: {e}"))?;
+    let running = std::fs::metadata(super::selfcage::RUNNING)
+        .map_err(|e| format!("the binary this holder runs from cannot be read: {e}"))?;
     if !held.is_file() || (held.dev(), held.ino()) != (running.dev(), running.ino()) {
-        return None;
+        return Err(format!(
+            "`--exe-fd` {fd} is not the binary this holder runs from"
+        ));
     }
     // SAFETY: `fd` is open (its link resolved just above) and names the binary this process was
     // executed from; nothing in this process has adopted it, so taking ownership to close it
     // closes nothing another owner holds.
     drop(unsafe { OwnedFd::from_raw_fd(fd) });
-    Some(())
+    Ok(())
+}
+
+/// The descriptor number the option `name` at `opts[i]` carries, or why it carries none.
+fn option_fd(opts: &[OsString], i: usize, name: &str) -> Result<RawFd, String> {
+    let value = opts
+        .get(i + 1)
+        .ok_or_else(|| format!("`{name}` has no value"))?;
+    value
+        .to_str()
+        .and_then(|v| v.parse::<RawFd>().ok())
+        .ok_or_else(|| format!("`{name}` names no descriptor number: {value:?}"))
 }
 
 /// The holder's own options, split from the command it will exec.
 ///
-/// Returns `None` when the argument list has no `--`, which is a caller that did not come through
-/// [`holder_wrap`]; the holder refuses rather than guessing where its options end.
+/// Refuses a list with no `--`, which is a caller that did not come through [`holder_wrap`]: the
+/// holder does not guess where its options end. Every refusal says its own cause, naming the option
+/// and the descriptor it refused, so a launch that fails here points at what was wrong.
 ///
 /// A `--report-fd` descriptor is adopted as soon as its option is parsed
 /// ([`super::nettap::adopt_report_end`]), which marks it close-on-exec, and that is why it is done
@@ -181,8 +197,11 @@ fn release_exe_fd(fd: RawFd) -> Option<()> {
 /// refuses the whole list: the launcher hands over one channel and nothing else, and a descriptor
 /// the holder cannot account for is one it must not leave open for the cage. A refusal ends the
 /// holder, which closes the rest.
-fn split_holder_args(argv: &[OsString]) -> Option<(Option<TapWiring>, &[OsString])> {
-    let sep = argv.iter().position(|a| a == "--")?;
+fn split_holder_args(argv: &[OsString]) -> Result<(Option<TapWiring>, &[OsString]), String> {
+    let sep = argv
+        .iter()
+        .position(|a| a == "--")
+        .ok_or("no `--` before the command")?;
     let (opts, rest) = argv.split_at(sep);
     let rest = &rest[1..];
     let mut uds = None;
@@ -196,21 +215,22 @@ fn split_holder_args(argv: &[OsString]) -> Option<(Option<TapWiring>, &[OsString
             Some("--bwrap") => bwrap = opts.get(i + 1).map(PathBuf::from),
             Some("--nft") => nft = opts.get(i + 1).map(PathBuf::from),
             Some("--report-fd") => {
-                let fd = opts.get(i + 1)?.to_str()?.parse::<RawFd>().ok()?;
+                let fd = option_fd(opts, i, "--report-fd")?;
+                if fd <= 2 {
+                    return Err(format!("`--report-fd` {fd} is one of the standard three"));
+                }
                 // One channel, adopted once: a second adoption of the same number would close it as
                 // it replaced the first, and leave the holder owning a number that is no longer the
                 // channel's.
-                if fd <= 2 || report.is_some() {
-                    return None;
+                if report.is_some() {
+                    return Err("`--report-fd` is given twice".to_string());
                 }
-                let end = super::nettap::adopt_report_end(fd).ok()?;
+                let end = super::nettap::adopt_report_end(fd)
+                    .map_err(|e| format!("`--report-fd` {fd} is refused: {e}"))?;
                 report = Some(super::nettap::ReportChannel::new(end));
             }
-            Some("--exe-fd") => {
-                let fd = opts.get(i + 1)?.to_str()?.parse::<RawFd>().ok()?;
-                release_exe_fd(fd)?;
-            }
-            _ => return None,
+            Some("--exe-fd") => release_exe_fd(option_fd(opts, i, "--exe-fd")?)?,
+            _ => return Err(format!("unknown option {:?}", opts[i])),
         }
         i += 2;
     }
@@ -226,7 +246,7 @@ fn split_holder_args(argv: &[OsString]) -> Option<(Option<TapWiring>, &[OsString
         // channel without a tap is closed here, with nothing to report down it.
         _ => None,
     };
-    Some((tap, rest))
+    Ok((tap, rest))
 }
 
 /// The `__netns-holder` subcommand body. `argv` is `[bwrap, bwrap-args…]`. Forks the configurer
@@ -237,11 +257,12 @@ fn split_holder_args(argv: &[OsString]) -> Option<(Option<TapWiring>, &[OsString
 /// This process becomes bwrap rather than starting it, so the cage keeps the pid, the parent and
 /// the exit status the launch path gave it; the configurer is the one that forks off.
 pub(crate) fn run_holder(argv: &[OsString]) -> ! {
-    let Some((tap, argv)) = split_holder_args(argv) else {
-        die(
+    let (tap, argv) = match split_holder_args(argv) {
+        Ok(split) => split,
+        Err(why) => die(
             NEVER_STARTED,
-            "__netns-holder: malformed arguments (no `--` before the command)",
-        );
+            &format!("__netns-holder: malformed arguments ({why})"),
+        ),
     };
     if argv.is_empty() {
         die(NEVER_STARTED, "__netns-holder: no command to exec");
@@ -2065,8 +2086,9 @@ mod tests {
             "2".to_string(),
         ] {
             assert!(
-                split_holder_args(&with(&fd)).is_none(),
-                "descriptor {fd} is refused"
+                split_holder_args(&with(&fd))
+                    .is_err_and(|why| why.contains(&format!("`--exe-fd` {fd} "))),
+                "descriptor {fd} is refused, and named"
             );
         }
         assert!(
@@ -2113,8 +2135,8 @@ mod tests {
                     OsString::from("--report-fd"),
                     OsString::from(&fd),
                 ]))
-                .is_none(),
-                "descriptor {fd} is refused"
+                .is_err_and(|why| why.contains(&format!("`--report-fd` {fd} "))),
+                "descriptor {fd} is refused, and named"
             );
         }
     }
@@ -2141,8 +2163,9 @@ mod tests {
             "/usr/bin/bwrap",
         ]
         .map(OsString::from);
-        assert!(
-            split_holder_args(&argv).is_none(),
+        assert_eq!(
+            split_holder_args(&argv).err().as_deref(),
+            Some("`--report-fd` is given twice"),
             "a channel named twice is refused"
         );
     }
@@ -2406,17 +2429,75 @@ mod tests {
     #[test]
     fn a_malformed_holder_argv_is_refused_rather_than_guessed() {
         // No separator at all: a caller that did not come through `holder_wrap`.
-        assert!(split_holder_args(&[OsString::from("/usr/bin/bwrap")]).is_none());
+        assert_eq!(
+            split_holder_args(&[OsString::from("/usr/bin/bwrap")])
+                .err()
+                .as_deref(),
+            Some("no `--` before the command")
+        );
         // An option the holder does not know.
-        assert!(
+        assert_eq!(
             split_holder_args(&[
                 OsString::from("--wat"),
                 OsString::from("x"),
                 OsString::from("--"),
                 OsString::from("/usr/bin/bwrap"),
             ])
-            .is_none()
+            .err()
+            .as_deref(),
+            Some("unknown option \"--wat\"")
         );
+    }
+
+    /// Each refusal of the holder's arguments names its own cause. A list that carries its `--` is
+    /// never told it lacks one, which is what a single message for every refusal said, and sent
+    /// whoever read it after the wrong cause.
+    #[test]
+    fn each_refusal_of_the_holders_arguments_names_its_own_cause() {
+        let max = i32::MAX.to_string();
+        let rows: [(&[&str], &str); 7] = [
+            (&["--report-fd"], "`--report-fd` has no value"),
+            (
+                &["--report-fd", "x"],
+                "`--report-fd` names no descriptor number: \"x\"",
+            ),
+            (
+                &["--report-fd", "1"],
+                "`--report-fd` 1 is one of the standard three",
+            ),
+            (
+                &["--report-fd", &max],
+                "`--report-fd` 2147483647 is refused: ",
+            ),
+            (
+                &["--exe-fd", "2"],
+                "`--exe-fd` 2 is one of the standard three",
+            ),
+            (
+                &["--exe-fd", &max],
+                "`--exe-fd` 2147483647 cannot be read: ",
+            ),
+            (
+                &["--exe-fd", "x"],
+                "`--exe-fd` names no descriptor number: \"x\"",
+            ),
+        ];
+        let failures: Vec<String> = rows
+            .iter()
+            .filter_map(|(head, says)| {
+                let argv: Vec<OsString> = head
+                    .iter()
+                    .chain(&["--", "/usr/bin/bwrap"])
+                    .map(OsString::from)
+                    .collect();
+                match split_holder_args(&argv) {
+                    Ok(_) => Some(format!("{head:?}: accepted")),
+                    Err(why) if why.starts_with(says) => None,
+                    Err(why) => Some(format!("{head:?}: {why}")),
+                }
+            })
+            .collect();
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// bwrap's two pipe options go right after the program, and the argv the launch built follows
