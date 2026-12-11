@@ -2717,7 +2717,7 @@ fn app_prune(args: &[OsString]) -> ExitCode {
             // Under `--all` the app has to be named, or a line cannot be attributed; named, the
             // heading would repeat what the command line already said.
             if all {
-                outln!("{n}{app_name}{r} {dim}{location}:{r}");
+                outln!("{n}{shown}{r} {dim}{location}:{r}");
             } else {
                 outln!("{dim}{location}:{r}");
             }
@@ -3045,7 +3045,8 @@ fn report_stale(
     }
     let (n, dim, r) = (pal.name, pal.dim, pal.reset);
     if all {
-        outln!("{n}{app_name}{r} {dim}{location}:{r}");
+        // Under `--all` the name is a directory's under the data directory, so it is written out.
+        outln!("{n}{}{r} {dim}{location}:{r}", diag::visible(app_name));
     } else {
         outln!("{dim}{location}:{r}");
     }

@@ -2976,6 +2976,44 @@ fn what_an_app_verb_removes_is_written_out() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// The app `app prune --all` names above each home or pool it would sweep is written out: under
+/// `--all` the names are the directories found under the data directory, not names a declaration
+/// was held to, so a line break in one would start a line that reads as sbx's own and an escape
+/// sequence would reach the terminal. One row per heading: a home's undeclared tool, and a stale
+/// version, each against a fresh fixture.
+#[test]
+fn the_app_an_all_prune_names_is_written_out() {
+    let forged = "sbx: note: forged";
+    let odd = format!("o\n{forged}\u{1b}[31m");
+    let mut failed = Vec::new();
+    for (phrase, flags) in [
+        ("global home:", &[][..]),
+        ("(no activation asks for it)", &["--stale"][..]),
+    ] {
+        let fx = Project::new("app");
+        let sbx = fx.data_home.path().join("sbx");
+        let version = sbx.join(format!("apps/{odd}/home/.local/share/mise/installs/t/1.0"));
+        std::fs::create_dir_all(&version).unwrap();
+        std::fs::write(version.join("f"), b"x").unwrap();
+        let config = sbx.join(format!("apps/{odd}/home/.config/mise"));
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("config.toml"), "[tools]\nt = \"2.0\"\n").unwrap();
+        let mut args = vec!["app", "prune", "--all"];
+        args.extend_from_slice(flags);
+        let out = fx.run(&args);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success()
+            || !stdout.contains(phrase)
+            || !stdout.contains("o\\x0asbx: note: forged\\x1b[31m")
+            || stdout.lines().any(|l| l.starts_with(forged))
+            || stdout.contains('\x1b')
+        {
+            failed.push(format!("{flags:?}: {:?}", text(&out)));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// Run `cmd`, whose refusal is to print `phrase`: what failed, naming the command, when the phrase
 /// is missing or a line starts with `forged`, and nothing otherwise.
 fn forged_or_missing(
