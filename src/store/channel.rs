@@ -553,6 +553,9 @@ pub(crate) fn revision_of(flake_ref: &str) -> &str {
 /// consulted only when this lock does not already pin this source, and only when the seed pins the
 /// same source. Seeding writes the revision here, so the seed is read once and everything after
 /// reads this lock alone — a later roll of either lock moves only its own target.
+///
+/// A first revision, seeded or resolved, is recorded through [`pin_first`], which keeps a pin
+/// another writer made since this lock was read.
 fn resolve_ref(
     nix: &Path,
     layout: &Layout,
@@ -570,12 +573,31 @@ fn resolve_ref(
         && let Some((seed_source, seed_rev)) = read_lock(seed)?
         && seed_source == source
     {
-        write_lock(lock_path, source, &seed_rev)?;
-        return Ok(flake_ref(source, &seed_rev));
+        return pin_first(lock_path, source, &seed_rev);
     }
     let rev = resolve_source_rev(nix, layout, source, false)?;
-    write_lock(lock_path, source, &rev)?;
-    Ok(flake_ref(source, &rev))
+    pin_first(lock_path, source, &rev)
+}
+
+/// Record `rev` as the first pin of `source` in the lock at `lock_path`, unless the lock pins
+/// `source` by now; the reference the lock then pins.
+///
+/// A launch that found no pin for its source takes one from the seed or from the network. An
+/// `sbx upgrade` that rolled this lock in between has written the revision it resolved, and writing
+/// here put the older one back without a word, so the roll it had announced was undone. The
+/// comparison and the write are made under the lock's writer guard ([`hold_lock_for_write`]),
+/// which [`refresh_ref`] takes for its own write, so a roll cannot land between the two. The
+/// resolution stays outside the guard: it reaches the network, and every writer of this lock would
+/// wait on it.
+fn pin_first(lock_path: &Path, source: &str, rev: &str) -> io::Result<String> {
+    let _writing = hold_lock_for_write(lock_path, &waiting_for_writer("the channel lock"))?;
+    if let Some((locked_source, locked_rev)) = read_lock(lock_path)?
+        && locked_source == source
+    {
+        return Ok(flake_ref(source, &locked_rev));
+    }
+    write_lock(lock_path, source, rev)?;
+    Ok(flake_ref(source, rev))
 }
 
 /// Force a fresh resolution of `source`, ignoring any matching lock, and rewrite
@@ -585,8 +607,12 @@ fn resolve_ref(
 /// the lock with the revision it already carried. Not a no-op end to end: the pinned form is still
 /// witnessed against the repository, which is a nix-driven HTTPS request that degrades silently
 /// when it cannot run.
+///
+/// The write is made under the lock's writer guard, so it waits for a launch recording a first pin
+/// ([`pin_first`]) rather than landing between that launch's reading and its writing.
 fn refresh_ref(nix: &Path, layout: &Layout, source: &str, lock_path: &Path) -> io::Result<Upgrade> {
     let upgrade = peek_ref(nix, layout, source, lock_path)?;
+    let _writing = hold_lock_for_write(lock_path, &waiting_for_writer("the channel lock"))?;
     write_lock(lock_path, source, &upgrade.revision)?;
     Ok(upgrade)
 }
@@ -1168,6 +1194,8 @@ mod tests {
 
     const REV: &str = "9ae611a455b90cf061d8f332b977e387bda8e1ca";
     const BOGUS_NIX: &str = "/nonexistent-nix";
+    /// A second revision, for a lock that moves from [`REV`].
+    const OTHER_REV: &str = "2222222222222222222222222222222222222222";
 
     #[test]
     fn a_seeded_lock_is_reused_without_invoking_nix() {
@@ -1733,6 +1761,122 @@ mod tests {
             "a global roll must not move an app that has its own lock"
         );
         assert_eq!(app.locked_revision().as_deref(), Some(REV));
+    }
+
+    /// A launch recording a first pin waits for the lock's writer guard, then leaves what a roll
+    /// wrote meanwhile, rather than writing the seed's revision over it. The test holds the guard
+    /// as the roll; each side opens the guard itself, as two processes would.
+    #[test]
+    fn a_first_pin_keeps_the_revision_a_roll_wrote_while_it_waited() {
+        let base = TmpDir::new();
+        let data = base.join("sbx");
+        let layout = Layout::under(&data);
+        std::fs::create_dir_all(layout.data_dir()).unwrap();
+        write_lock(&layout.data_dir().join(NIXPKGS_LOCK), "nixos-unstable", REV).unwrap();
+        let app_lock = layout.data_dir().join("apps/demo-app").join(NIXPKGS_LOCK);
+
+        let roll = hold_lock_for_write(&app_lock, &|_| {}).unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let layout = Layout::under(&data);
+            let app = LockTarget::app(&layout, "demo-app", None).expect("a valid app name");
+            let _ = tell.send(app.resolve(Path::new(BOGUS_NIX), &layout));
+        });
+        // Long enough for a launch with no guard to have pinned the seed already.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(
+            read_lock(&app_lock).unwrap(),
+            None,
+            "the launch waits for the guard"
+        );
+        let rolled = "1111111111111111111111111111111111111111";
+        write_lock(&app_lock, "nixos-unstable", rolled).unwrap();
+        drop(roll);
+
+        let got = told
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the launch ends once the guard is let go");
+        assert_eq!(
+            got.unwrap(),
+            format!("{NIXPKGS_FLAKE_PREFIX}{rolled}"),
+            "the launch runs on the roll's revision"
+        );
+        assert_eq!(
+            read_lock(&app_lock).unwrap(),
+            Some(("nixos-unstable".to_string(), rolled.to_string())),
+            "the roll's revision stands"
+        );
+    }
+
+    /// A first pin resolved with no seed is recorded the same way: a 40-hex source resolves to
+    /// itself, so the launch reaches the write with no channel lookup, and waits for the guard.
+    #[test]
+    fn a_first_pin_resolved_without_a_seed_waits_for_the_writer_guard() {
+        let base = TmpDir::new();
+        let data = base.join("sbx");
+        let lock = global_lock_path(&Layout::under(&data));
+
+        let roll = hold_lock_for_write(&lock, &|_| {}).unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let layout = Layout::under(&data);
+            let target = LockTarget::global(&layout, Some(REV));
+            let _ = tell.send(target.resolve(Path::new(BOGUS_NIX), &layout));
+        });
+        // Long enough for a launch with no guard to have pinned already.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(
+            read_lock(&lock).unwrap(),
+            None,
+            "the launch waits for the guard"
+        );
+        drop(roll);
+
+        let got = told
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the launch ends once the guard is let go");
+        assert_eq!(got.unwrap(), format!("{NIXPKGS_FLAKE_PREFIX}{REV}"));
+        assert_eq!(
+            read_lock(&lock).unwrap(),
+            Some((REV.to_string(), REV.to_string()))
+        );
+    }
+
+    /// A roll takes the same writer guard for its write, so a launch recording a first pin holds
+    /// it back. A 40-hex source resolves to itself, so this needs no channel lookup.
+    #[test]
+    fn a_roll_of_the_channel_waits_for_the_writer_guard() {
+        let base = TmpDir::new();
+        let data = base.join("sbx");
+        let layout = Layout::under(&data);
+        std::fs::create_dir_all(layout.data_dir()).unwrap();
+        let lock = global_lock_path(&layout);
+        write_lock(&lock, "nixos-unstable", REV).unwrap();
+        let before = std::fs::read(&lock).unwrap();
+
+        let launch = hold_lock_for_write(&lock, &|_| {}).unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let layout = Layout::under(&data);
+            let target = LockTarget::global(&layout, Some(OTHER_REV));
+            let _ = tell.send(target.refresh(Path::new(BOGUS_NIX), &layout));
+        });
+        // Long enough for a roll with no guard to have written already.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(
+            std::fs::read(&lock).unwrap(),
+            before,
+            "the roll waits for the guard"
+        );
+        drop(launch);
+
+        told.recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the roll ends once the guard is let go")
+            .expect("a revision pin rolls with no channel lookup");
+        assert_eq!(
+            read_lock(&lock).unwrap(),
+            Some((OTHER_REV.to_string(), OTHER_REV.to_string()))
+        );
     }
 
     #[test]

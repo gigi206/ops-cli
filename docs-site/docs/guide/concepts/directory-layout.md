@@ -82,6 +82,11 @@ global app's [per-project mise pool](../apps/home#two-mise-pools-keep-a-global-a
 [`sbx gc`](../cli/gc#a-launch-and-sbx-gc-at-the-same-time) take turns on it. See
 [Provisioning](provisioning) for how the per-project store works.
 
+Beside each resolution lock above, here and at the top of the data directory, sbx keeps an empty
+`<lock>.write-lock` file that the lock's writers take turns on. A launch recording a lock's first
+revision and an `sbx upgrade` rolling it write one at a time, and a writer that has to wait says
+which file it is waiting for.
+
 ## State: the trust records
 
 `$XDG_STATE_HOME/sbx/trusted/` (else `$HOME/.local/state/sbx/trusted/`): one marker
