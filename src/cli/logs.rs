@@ -1080,6 +1080,9 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
     // since part of an answer would pass for all of it. A follow keeps their cursor at the start and
     // asks them again on every poll.
     let mut cut: Vec<(&'static str, std::io::Error)> = Vec::new();
+    // Finished feeds whose record is there and cannot be read, each with why: none of their rows is
+    // shown, and the view exits 1 as the single-feed view does.
+    let mut unreadable: Vec<(&'static str, String)> = Vec::new();
     for feed in &mut feeds {
         // A running session is read from its ring, which holds what its record does and what has
         // not reached the disk yet; a finished one only exists as a file.
@@ -1091,17 +1094,42 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
                 // the directories, so a pid the kernel has reused cannot hand one lens's file from
                 // one session and another lens's from the next.
                 Some((dir, read_record)) => {
-                    match ticks.and_then(|t| {
-                        crate::sandbox::lens::record_of_session(&dir(data_dir), &project, pid, t)
-                    }) {
-                        Some(path) => read_record(&path).map(|(batch, cut)| {
+                    let dir = dir(data_dir);
+                    // The file this lens holds for the session resolved above, read; failing that,
+                    // the file and what failed, when the lookup answered none because the file is
+                    // there and cannot be opened.
+                    let opened = match ticks {
+                        None => Err(None),
+                        Some(t) => {
+                            match crate::sandbox::lens::record_of_session(&dir, &project, pid, t) {
+                                Some(path) => read_record(&path).map_err(|e| Some((path, e))),
+                                None => Err(crate::sandbox::lens::unopenable_record(&dir, pid, t)),
+                            }
+                        }
+                    };
+                    match opened {
+                        Ok((batch, cut)) => {
                             if cut {
                                 truncated.push(feed.name);
                             }
                             // No cursor: a record nobody is writing has nothing to poll for.
-                            (batch, None)
-                        }),
-                        None => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                            Ok((batch, None))
+                        }
+                        // A record that is there and cannot be read is not one the lens never
+                        // wrote: it is named, with what failed, as the single-feed view names it.
+                        // One gone since it was found is absent like any other.
+                        Err(Some((path, e))) if e.kind() != std::io::ErrorKind::NotFound => {
+                            unreadable.push((
+                                feed.name,
+                                format!(
+                                    "cannot read the session record {}: {e}",
+                                    diag::visible_path(&path)
+                                ),
+                            ));
+                            feed.cursor = None;
+                            continue;
+                        }
+                        Err(_) => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
                     }
                 }
                 None => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
@@ -1143,6 +1171,31 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
         }
         return ExitCode::from(2);
     }
+    // A record that cannot be read beside feeds that hold nothing: nothing to show, and the reason
+    // is the record, which is named rather than counted among the lenses that did not run.
+    if !unreadable.is_empty() && absent.len() + unreadable.len() == feeds.len() {
+        diag::error(&format!(
+            "sbx: logs: session {pid}'s record of {} cannot be read, so nothing is shown.",
+            unreadable
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        for (name, why) in &unreadable {
+            diag::hint(&format!("       {name}: {why}"));
+        }
+        for (name, why) in &absent {
+            diag::hint(&format!("       {name}: {why}"));
+        }
+        if only.is_some() {
+            diag::hint(
+                "       `--feed` narrowed the read to those; this session's other feeds were not \
+                 consulted.",
+            );
+        }
+        return ExitCode::FAILURE;
+    }
     // Every feed is there or not, but none answered in full: what could be shown is nothing, and
     // saying so plainly beats a header over an empty column.
     if absent.len() + cut.len() == feeds.len() {
@@ -1182,6 +1235,7 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
                     .iter()
                     .filter(|f| !absent.iter().any(|(name, _)| *name == f.name))
                     .filter(|f| !cut.iter().any(|(name, _)| *name == f.name))
+                    .filter(|f| !unreadable.iter().any(|(name, _)| *name == f.name))
                     .map(|f| f.name)
                     .collect();
                 writeln!(out, "{h}feeds — {header}{r}")?;
@@ -1208,6 +1262,12 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
                         out,
                         "  {d}{name}: this session outran the record's size cap; its last events \
                          are missing{r}"
+                    )?;
+                }
+                for (name, _) in &unreadable {
+                    writeln!(
+                        out,
+                        "  {d}{name}: its record cannot be read, so none of it is shown{r}"
                     )?;
                 }
                 for (name, _) in &cut {
@@ -1263,8 +1323,18 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
         }
     }
 
+    // Named on standard error whatever the format, with the record and what failed: the header says
+    // only that the feed is missing, and `--json` writes no header.
+    for (name, why) in &unreadable {
+        diag::error(&format!("sbx: logs: {name}: {why}"));
+    }
+    let shown = if unreadable.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    };
     if !follow {
-        return ExitCode::SUCCESS;
+        return shown;
     }
 
     // A finished session was read from files nobody is writing, so there is nothing to poll and
@@ -1280,7 +1350,7 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
                  follow){r}"
             );
         }
-        return ExitCode::SUCCESS;
+        return shown;
     }
 
     // Nothing left to poll before the first sleep: every feed either was not there or answered

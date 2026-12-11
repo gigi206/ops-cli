@@ -124,6 +124,13 @@ its ring, showing its events once a poll gets them whole. A view where no feed a
 the first read refuses with exit 2, with or without `--follow`, and so do `sbx proc logs`, `sbx fs
 logs` and `sbx ssh-agent logs` when their one feed did not.
 
+Once a finished session is found, a record of it that is there and cannot be read is not a lens
+that did not run: it is named with its path and what failed, on standard error, and the view exits
+1, as `sbx fs logs` does for its one record. Beside a feed whose events are shown, those are shown
+and the header names the one that cannot be read; with nothing else to show, the view shows
+nothing. A session is found by a record whose `project=` header names this project, so one whose
+only record cannot be opened is not found at all.
+
 ## Ordering
 
 Rows are ordered by when each event **happened**, not by when it was recorded. That distinction

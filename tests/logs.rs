@@ -1633,6 +1633,127 @@ fn the_record_path_a_view_cannot_read_is_written_out() {
     );
 }
 
+/// The merged view of a finished session whose record is there and cannot be read names that
+/// record, written out, rather than reporting a lens that did not run: a reader sent to `--observe`
+/// would look for a cause that is not there. With nothing else to show, alone or narrowed to it by
+/// `--feed`, it shows nothing and says so; beside a feed whose rows are shown, in text, in `--json`
+/// and under `--follow`, it shows them and names the record. Either way it exits 1, as the
+/// single-feed view does. A record whose event is not UTF-8 is read and fails; one this account
+/// cannot open is not even matched to the session, since its `project=` header is out of reach.
+#[test]
+fn the_merged_view_names_a_record_it_cannot_read_rather_than_calling_it_absent() {
+    use std::os::unix::fs::PermissionsExt as _;
+    const FORGED: &str = "sbx: note: forged";
+    let dir = TmpDir::new("l");
+    let data = dir.path().join(format!("o\n{FORGED}"));
+    let project = TmpDir::new("p");
+    let canon = std::fs::canonicalize(project.path()).unwrap();
+    let record = |lens: &str, event: &[u8]| {
+        let lens_dir = data.join("sbx").join(lens);
+        std::fs::create_dir_all(&lens_dir).unwrap();
+        let path = lens_dir.join("record-7-100.log");
+        let mut bytes = format!("project={}\n", canon.display()).into_bytes();
+        bytes.extend_from_slice(event);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sbx"))
+            .args(args)
+            .current_dir(&canon)
+            .env("XDG_DATA_HOME", &data)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the merged view")
+    };
+    let mut wrong = Vec::new();
+    let fs = record("fs", b"event seq=1 at=1700000000100 kind=write path=\xff\n");
+    for args in [&["logs", "7"][..], &["logs", "7", "--feed", "fs"]] {
+        wrong.extend(the_unreadable_record_is_named(
+            &run(args),
+            args,
+            None,
+            FORGED,
+        ));
+    }
+    record(
+        "broker",
+        b"event seq=1 at=1700000000100 kind=forward detail=gpg-agent: still shown\n",
+    );
+    let beside: [&[&str]; 3] = [
+        &["logs", "7"],
+        &["logs", "7", "--json"],
+        &["logs", "7", "--follow"],
+    ];
+    for args in beside {
+        wrong.extend(the_unreadable_record_is_named(
+            &run(args),
+            args,
+            Some("still shown"),
+            FORGED,
+        ));
+    }
+    // A record this account cannot open, beside the same readable feed. An account that opens it
+    // all the same has nothing to show here.
+    record(
+        "fs",
+        b"event seq=1 at=1700000000100 kind=write path=readable.rs\n",
+    );
+    std::fs::set_permissions(&fs, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&fs).is_err() {
+        let args = &["logs", "7"][..];
+        wrong.extend(the_unreadable_record_is_named(
+            &run(args),
+            args,
+            Some("still shown"),
+            FORGED,
+        ));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What is wrong with one run of the merged view over a record it cannot read, if anything. Always:
+/// exit 1, the record named on standard error with no line of it reading as sbx's own, and its lens
+/// not said to have stayed off. With no rows to show: nothing on standard output, the error saying
+/// so, and the narrowing named under `--feed`. With `shown`'s rows: those rows, and in the text
+/// header the record named as missing and left out of the feeds recorded.
+fn the_unreadable_record_is_named(
+    out: &std::process::Output,
+    args: &[&str],
+    shown: Option<&str>,
+    forged: &str,
+) -> Option<String> {
+    let err = String::from_utf8_lossy(&out.stderr);
+    let text = String::from_utf8_lossy(&out.stdout);
+    let header = !args.contains(&"--json");
+    let named = out.status.code() == Some(1)
+        && err.contains("cannot read the session record")
+        && err.contains(forged)
+        && !err.lines().any(|l| l.starts_with(forged))
+        && !err.contains("the file lens did not run");
+    let rest = match shown {
+        None => {
+            text.is_empty()
+                && err.contains("so nothing is shown")
+                && (!args.contains(&"--feed") || err.contains("`--feed` narrowed"))
+        }
+        Some(row) => {
+            text.contains(row)
+                && (!header
+                    || (text.contains("fs: its record cannot be read")
+                        && text
+                            .lines()
+                            .any(|l| l.contains("recorded:") && !l.contains("fs"))))
+        }
+    };
+    (!(named && rest)).then(|| {
+        format!(
+            "{args:?} exit {:?}\nstdout: {text}\nstderr: {err}",
+            out.status.code()
+        )
+    })
+}
+
 /// With no id the scope is this project. Another project's session is live on the same machine in
 /// nearly every real case, and answering with it hides the listing that makes a finished session
 /// nameable: a foreground `sbx run` never printed its pid, and a record is in no other view.

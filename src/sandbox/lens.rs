@@ -865,6 +865,17 @@ pub(crate) fn record_of_session(
     (record_project(&path).as_deref() == Some(project)).then_some(path)
 }
 
+/// The file one lens holds for that session and what failed opening it, when it is there and
+/// cannot be opened: what [`record_of_session`] answers `None` for without the lens having recorded
+/// nothing, since the `project=` header it checks is out of reach.
+pub(crate) fn unopenable_record(dir: &Path, pid: u32, ticks: u64) -> Option<(PathBuf, io::Error)> {
+    let path = record_path(dir, pid, ticks);
+    match std::fs::File::open(&path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Some((path, e)),
+        _ => None,
+    }
+}
+
 /// What a launch resolves once so every lens opens its record the same way.
 ///
 /// One value rather than five arguments, for the reason [`super::notify_sink::NotifyWiring`] is one
