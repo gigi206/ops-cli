@@ -71,26 +71,19 @@ impl Layout {
             match follow_volume(&data_dir) {
                 None => {}
                 Some(Ok(mounted)) => data_dir = mounted,
-                Some(Err(why)) => {
+                Some(Err(miss)) => {
                     // Fail closed. The mount point exists only while mounted, and it lives
                     // under `/run` — a tmpfs. Carrying on with the unmounted path would
                     // provision gigabytes into RAM and present an empty store as the truth.
                     // All three lines are inside the gate: they are one diagnostic, and speaking
                     // the refusal without the consequence or the way out would stop mid-sentence.
-                    // The way out holds wherever the refusal is met: udisks mounts without a
-                    // password in a local active session, which is not always this one.
                     if refusal_unspoken() {
-                        crate::diag::error(&format!(
-                            "sbx: sbx's data is in a volume that could not be mounted: {why}"
-                        ));
+                        let (failure, way_out) = volume_refusal(&miss, &data_dir);
+                        crate::diag::error(&failure);
                         crate::diag::error(
                             "sbx: refusing to continue rather than use an empty data directory",
                         );
-                        crate::diag::hint(
-                            "     run `sbx doctor` from your desktop session to mount it, or \
-                             `sbx storage unuse` to go back to the plain directory, leaving the \
-                             volume's data in it.",
-                        );
+                        crate::diag::hint(&way_out);
                     }
                     return None;
                 }
@@ -248,6 +241,45 @@ impl Layout {
     }
 }
 
+/// Why a volume pointer could not be followed, which decides what its refusal can claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VolumeMiss {
+    /// The pointer could not be read, so whether the data is in a volume at all is unknown.
+    Unreadable(String),
+    /// The pointer names a volume, which could not be mounted.
+    Unmounted(String),
+}
+
+/// The refusal a volume pointer that could not be followed is spoken as: the line naming the
+/// failure, and the way out, for the data directory `default_dir`.
+///
+/// A pointer that cannot be read names no volume, so its refusal claims none and names the pointer
+/// to repair, written out: `sbx storage unuse` removes it where it can, and cannot where the data
+/// directory itself is not a directory. A volume that could not be mounted is named as one, and its
+/// way out holds wherever the refusal is met: udisks mounts without a password in a local active
+/// session, which is not always this one.
+fn volume_refusal(miss: &VolumeMiss, default_dir: &Path) -> (String, String) {
+    match miss {
+        VolumeMiss::Unreadable(why) => (
+            format!(
+                "sbx: cannot read the volume pointer: {why} — whether sbx's data is in a volume \
+                 is unknown"
+            ),
+            format!(
+                "     repair {} so it can be read, or remove it to go back to the plain directory \
+                 (`sbx storage unuse` removes it where it can); a volume it names keeps its data.",
+                crate::diag::visible_path(&default_dir.join(crate::storage::POINTER))
+            ),
+        ),
+        VolumeMiss::Unmounted(why) => (
+            format!("sbx: sbx's data is in a volume that could not be mounted: {why}"),
+            "     run `sbx doctor` from your desktop session to mount it, or `sbx storage unuse` \
+             to go back to the plain directory, leaving the volume's data in it."
+                .to_string(),
+        ),
+    }
+}
+
 /// Follow a volume pointer in `default_dir`, mounting the volume if it is not already.
 ///
 /// `None` when there is no pointer — the ordinary case, and the one that must stay free.
@@ -256,8 +288,8 @@ impl Layout {
 /// of times, and a mount that failed is not attempted again within the command. Keyed by the
 /// directory, so a process whose environment names another one resolves that one afresh rather
 /// than being answered for the first.
-fn follow_volume(default_dir: &Path) -> Option<Result<PathBuf, String>> {
-    type Resolved = Option<(PathBuf, Option<Result<PathBuf, String>>)>;
+fn follow_volume(default_dir: &Path) -> Option<Result<PathBuf, VolumeMiss>> {
+    type Resolved = Option<(PathBuf, Option<Result<PathBuf, VolumeMiss>>)>;
     static RESOLVED: std::sync::Mutex<Resolved> = std::sync::Mutex::new(None);
     let mut resolved = crate::sandbox::locks::locked(&RESOLVED);
     if let Some((dir, answer)) = resolved.as_ref()
@@ -267,12 +299,14 @@ fn follow_volume(default_dir: &Path) -> Option<Result<PathBuf, String>> {
     }
     let answer = match crate::storage::read_pointer(default_dir) {
         Ok(None) => None,
-        Ok(Some(image)) => Some(crate::storage::ensure_mounted(&image)),
+        Ok(Some(image)) => {
+            Some(crate::storage::ensure_mounted(&image).map_err(VolumeMiss::Unmounted))
+        }
         // A pointer that cannot be read is not an absent one. Answering `None` here would send
         // the layout to the default directory and provision a fresh, empty store there while
         // the adopted volume still holds everything — so the failure travels as this
         // resolution's own, which every caller already renders.
-        Err(e) => Some(Err(format!("cannot read the volume pointer: {e}"))),
+        Err(e) => Some(Err(VolumeMiss::Unreadable(e.to_string()))),
     };
     *resolved = Some((default_dir.to_path_buf(), answer.clone()));
     answer
@@ -834,6 +868,34 @@ mod tests {
             "the second directory's own pointer is read"
         );
         assert_eq!(follow_volume(&plain), None);
+    }
+
+    /// The refusal of a volume pointer that could not be followed claims only what is known. A
+    /// pointer that cannot be read names no volume, so its refusal claims none and names the
+    /// pointer to repair, written out; a volume that could not be mounted is named as one, with the
+    /// session that can mount it.
+    #[test]
+    fn a_volume_refusal_claims_a_volume_only_when_the_pointer_named_one() {
+        let dir = Path::new("/d/a\nsbx: note: forged/sbx");
+        let unread = VolumeMiss::Unreadable("Not a directory (os error 20)".to_string());
+        let (failure, way_out) = volume_refusal(&unread, dir);
+        assert!(
+            failure.contains("cannot read the volume pointer: Not a directory")
+                && !failure.contains("is in a volume that could not be mounted"),
+            "{failure}"
+        );
+        assert!(
+            way_out.contains("/d/a\\x0asbx: note: forged/sbx/storage.toml")
+                && !way_out.contains("mount it"),
+            "{way_out}"
+        );
+        let unmounted = VolumeMiss::Unmounted("udisks refused".to_string());
+        let (failure, way_out) = volume_refusal(&unmounted, dir);
+        assert!(
+            failure.contains("is in a volume that could not be mounted: udisks refused"),
+            "{failure}"
+        );
+        assert!(way_out.contains("`sbx doctor`"), "{way_out}");
     }
 
     #[test]

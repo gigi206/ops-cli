@@ -558,6 +558,87 @@ fn the_data_directory_a_storage_refusal_names_is_written_out() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// A volume pointer that cannot be read refuses the command without claiming a volume: whether
+/// sbx's data is in one is what could not be read, so the refusal says so, names the pointer to
+/// repair, written out, and sends no one to mount anything. One row per shape the pointer is
+/// unreadable in: the data directory a file, and a pointer whose value sbx cannot take back, under
+/// a data directory with a line break in its path.
+#[test]
+fn an_unreadable_volume_pointer_is_refused_without_claiming_a_volume() {
+    let root = TmpDir::prefixed("st", "unptr");
+    let forged = "sbx: note: forged";
+    let as_file = root.join("as-file");
+    std::fs::create_dir_all(&as_file).unwrap();
+    std::fs::write(as_file.join("sbx"), b"not a directory\n").unwrap();
+    let malformed = root.join(format!("lf\n{forged}"));
+    std::fs::create_dir_all(malformed.join("sbx")).unwrap();
+    std::fs::write(malformed.join("sbx/storage.toml"), "image = 'x'\n").unwrap();
+    let mut failed = Vec::new();
+    for data_home in [as_file, malformed] {
+        let out = common::isolated_sbx("st-")
+            .arg("store")
+            .env("XDG_DATA_HOME", &data_home)
+            .env_remove("SBX_DATA_DIR")
+            .output()
+            .expect("spawn sbx store");
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        let pointer = data_home
+            .join("sbx/storage.toml")
+            .display()
+            .to_string()
+            .replace('\n', "\\x0a");
+        if out.status.code() != Some(1)
+            || !err.contains("cannot read the volume pointer")
+            || !err.contains(&format!("repair {pointer}"))
+            || err.contains("is in a volume that could not be mounted")
+            || err.contains("mount it")
+            || err.lines().any(|line| line.starts_with(forged))
+        {
+            failed.push((out.status.code(), err));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A volume pointer that names an image which cannot be mounted is refused as that: the refusal
+/// says the data is in a volume, and sends the user to the session that can mount it. The
+/// `udisksctl` here is a stand-in that refuses, so nothing is attached or mounted.
+#[test]
+fn a_volume_that_cannot_be_mounted_is_refused_as_one() {
+    let root = TmpDir::prefixed("st", "nomnt");
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    install_script(
+        &bin.join("udisksctl"),
+        "#!/bin/sh\necho 'udisks: refused' >&2\nexit 1\n",
+    );
+    let image = root.join("vol.btrfs");
+    std::fs::write(&image, b"").unwrap();
+    let data_home = root.join("data");
+    std::fs::create_dir_all(data_home.join("sbx")).unwrap();
+    std::fs::write(
+        data_home.join("sbx/storage.toml"),
+        format!("image = {:?}\n", image.display().to_string()),
+    )
+    .unwrap();
+    let out = common::isolated_sbx("st-")
+        .arg("store")
+        .env("PATH", &bin)
+        .env("XDG_DATA_HOME", &data_home)
+        .env_remove("SBX_DATA_DIR")
+        .output()
+        .expect("spawn sbx store");
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        out.status.code() == Some(1)
+            && err.contains("is in a volume that could not be mounted")
+            && err.contains("`sbx doctor`")
+            && !err.contains("cannot read the volume pointer"),
+        "exit {:?}:\n{err}",
+        out.status.code()
+    );
+}
+
 /// What udisks printed is relayed on one line when sbx cannot read the loop device or the mount
 /// point from it: the output is the daemon's, and a line break in it would start a line of its own
 /// that reads as sbx's.
