@@ -110,7 +110,10 @@ pub(crate) fn run<E: crate::sandbox::lens::Event>(
             Some("-f") | Some("--follow") => follow = true,
             Some(s) if !s.starts_with('-') => {
                 if id.is_some() {
-                    diag::error(&format!("sbx: {}: at most one session id", view.verb));
+                    diag::error(&format!(
+                        "sbx: {}: at most one session id, and {s:?} is a second one",
+                        view.verb
+                    ));
                     return ExitCode::from(2);
                 }
                 id = Some(s);
@@ -1001,7 +1004,9 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
             },
             Some(s) if !s.starts_with('-') => {
                 if id.is_some() {
-                    diag::error("sbx: logs: at most one session id");
+                    diag::error(&format!(
+                        "sbx: logs: at most one session id, and {s:?} is a second one"
+                    ));
                     return ExitCode::from(2);
                 }
                 id = Some(s);

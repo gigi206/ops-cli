@@ -650,7 +650,9 @@ fn proc_ls(args: &[OsString]) -> ExitCode {
             Some("--json") => json = true,
             Some(s) if !s.starts_with('-') => {
                 if id.is_some() {
-                    diag::error("sbx: proc ls: at most one session id");
+                    diag::error(&format!(
+                        "sbx: proc ls: at most one session id, and {s:?} is a second one"
+                    ));
                     return ExitCode::from(2);
                 }
                 id = Some(s);
@@ -742,7 +744,9 @@ fn parse_proc_live_args(args: &[OsString]) -> Result<ProcLiveArgs, String> {
             Some("--json") => json = true,
             Some(s) if !s.starts_with('-') => {
                 if id.is_some() {
-                    return Err("at most one session id".into());
+                    return Err(format!(
+                        "proc live: at most one session id, and {s:?} is a second one"
+                    ));
                 }
                 id = Some(s.to_string());
             }
@@ -1006,9 +1010,10 @@ mod tests {
                 "{said}"
             );
         }
-        assert!(
-            parse_proc_live_args(&osv(&["1", "2"])).is_err(),
-            "at most one id"
+        // A second id is named, under the verb's head, as the one too many.
+        assert_eq!(
+            parse_proc_live_args(&osv(&["1", "2"])).unwrap_err(),
+            r#"proc live: at most one session id, and "2" is a second one"#
         );
     }
 

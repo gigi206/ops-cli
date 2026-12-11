@@ -79,6 +79,13 @@ pub(super) fn config_get(args: &[OsString]) -> ExitCode {
     if let Some(code) = reject_trust("get", trust) {
         return code;
     }
+    if let [_, extra, ..] = positionals.as_slice() {
+        diag::error(&format!(
+            "sbx: config get: {}",
+            crate::cli::unexpected_argument(extra.as_ref(), &["config", "get"])
+        ));
+        return ExitCode::from(2);
+    }
     if positionals.len() != 1 {
         return config_usage("get");
     }
@@ -583,8 +590,12 @@ pub(super) fn config_path_cmd(args: &[OsString]) -> ExitCode {
     if let Some(code) = reject_trust("path", trust) {
         return code;
     }
-    if !positionals.is_empty() {
-        return config_usage("path");
+    if let Some(extra) = positionals.first() {
+        diag::error(&format!(
+            "sbx: config path: {}",
+            crate::cli::unexpected_argument(extra.as_ref(), &["config", "path"])
+        ));
+        return ExitCode::from(2);
     }
     let cwd = match config_cwd() {
         Ok(d) => d,

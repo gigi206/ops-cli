@@ -258,7 +258,7 @@ fn no_read_only_verb_accepts_a_surplus_argument() {
         let mut args = verb.to_vec();
         args.push("zzz-not-an-argument");
         let (code, out) = run(&args, home.path());
-        if !refused(code, &out) {
+        if !(refused(code, &out) && names_on_its_refusal(&out, "zzz-not-an-argument")) {
             accepted.push(format!(
                 "sbx {} zzz-not-an-argument (exit {code})\n{out}",
                 verb.join(" ")
@@ -267,7 +267,7 @@ fn no_read_only_verb_accepts_a_surplus_argument() {
     }
     assert!(
         accepted.is_empty(),
-        "these verbs silently ignored a surplus argument:\n{}",
+        "these verbs ignored a surplus argument, or refused it without naming it:\n{}",
         accepted.join("\n")
     );
 }
