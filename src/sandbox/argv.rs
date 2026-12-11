@@ -1094,15 +1094,6 @@ mod tests {
         assert!(index_of(&argv, "--args").is_none(), "{argv:?}");
     }
 
-    /// NUL is the separator on the descriptor, so a value carrying one ends its own argument and
-    /// everything after it becomes further bwrap arguments — a mount of the author's choosing.
-    ///
-    /// Measured on a live launch: an untrusted `.sbx.toml` bound the host `$HOME` into the cage.
-    ///
-    /// Refused, not stripped. Removing the byte would run the cage with a *different* value than the
-    /// one declared, which for a credential is worse than not running at all. Checked here rather
-    /// than at config load because this is the single choke point every source passes through: a
-    /// project's `[env]`, a resolver plugin's `allow_env` pass-through, and a resolved credential.
     /// A mount destination that is relative, empty or climbs above `/` refuses the launch:
     /// bubblewrap would lay it outside the cage's root, or over all of it, and run the cage anyway.
     #[test]
@@ -1138,6 +1129,15 @@ mod tests {
         }
     }
 
+    /// NUL is the separator on the descriptor, so a value carrying one ends its own argument and
+    /// everything after it becomes further bwrap arguments — a mount of the author's choosing.
+    ///
+    /// Unrefused, an untrusted `.sbx.toml` could bind the host `$HOME` into the cage this way.
+    ///
+    /// Refused, not stripped. Removing the byte would run the cage with a *different* value than the
+    /// one declared, which for a credential is worse than not running at all. Checked here rather
+    /// than at config load because this is the single choke point every source passes through: a
+    /// project's `[env]`, a resolver plugin's `allow_env` pass-through, and a resolved credential.
     #[test]
     fn a_nul_in_the_environment_refuses_the_launch_rather_than_adding_bwrap_arguments() {
         let injected = "a\0--bind\0/home\0/home".to_string();
