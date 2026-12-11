@@ -268,38 +268,30 @@ pub(crate) struct AppHome {
 /// returned, global first then per-project sorted by id. Read-only; a missing tree is simply no
 /// homes.
 ///
-/// A global home, or a projects directory, that cannot be looked at is an error which names it:
-/// the homes there hold the app's tools and login state, and a list without them would say the app
-/// has none.
+/// A global home, the projects directory, or a home in a project tree, that cannot be looked at is
+/// an error which names it: the homes there hold the app's tools and login state, and a list
+/// without them would say the app has none.
 pub(crate) fn app_home_dirs(data_dir: &Path, name: &str) -> io::Result<Vec<AppHome>> {
     let mut homes = Vec::new();
     let global = data_dir.join("apps").join(name).join("home");
-    match std::fs::metadata(&global) {
-        Ok(meta) if meta.is_dir() => homes.push(AppHome {
+    if super::gc::directory_at(&global)? {
+        homes.push(AppHome {
             dir: global,
             global: true,
             project_id: None,
-        }),
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(io::Error::new(
-                e.kind(),
-                format!("cannot read {}: {e}", crate::diag::visible_path(&global)),
-            ));
-        }
+        });
     }
-    let mut per_project: Vec<AppHome> = project_trees(data_dir)?
-        .into_iter()
-        .filter_map(|(id, tree)| {
-            let dir = tree.join("apps").join(name).join("home");
-            dir.is_dir().then_some(AppHome {
+    let mut per_project = Vec::new();
+    for (id, tree) in project_trees(data_dir)? {
+        let dir = tree.join("apps").join(name).join("home");
+        if super::gc::directory_at(&dir)? {
+            per_project.push(AppHome {
                 dir,
                 global: false,
                 project_id: Some(id),
-            })
-        })
-        .collect();
+            });
+        }
+    }
     per_project.sort_by(|a, b| a.project_id.cmp(&b.project_id));
     homes.extend(per_project);
     Ok(homes)
@@ -842,6 +834,7 @@ mod tests {
         let err = |r: io::Result<()>| r.err().map(|e| e.to_string()).unwrap_or_default();
         let said = [
             err(app_home_dirs(&homes, "demo").map(|_| ())),
+            err(app_home_dirs(&apps, "x").map(|_| ())),
             err(project_trees(&trees).map(|_| ())),
             err(project_apps(&apps, "p1", "x").map(|_| ())),
             err(gcroot_names(&roots, "t1").map(|_| ())),
@@ -854,6 +847,38 @@ mod tests {
             .filter(|text| text.is_empty() || text.lines().any(|line| line.starts_with(forged)))
             .collect();
         assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// A home in a project tree that cannot be looked at fails the list by name, as the global home
+    /// and the projects directory do, rather than leave that tree's home out of it. A tree where
+    /// the app never ran, and an entry beside the trees that is not one, hide nothing. The failure
+    /// is a file where a tree's `apps` directory belongs, which holds for every uid.
+    #[test]
+    fn app_home_dirs_is_an_error_over_a_project_tree_it_cannot_read() {
+        let tmp = crate::testutil::TmpDir::new();
+        let d = tmp.path();
+        for home in [
+            "apps/demo/home",
+            "projects/p1/apps/demo/home",
+            "projects/p3/apps/x/home",
+        ] {
+            std::fs::create_dir_all(d.join(home)).unwrap();
+        }
+        std::fs::write(d.join("projects/stray"), b"").unwrap();
+        let found: Vec<Option<String>> = app_home_dirs(d, "demo")
+            .expect("every place is readable")
+            .into_iter()
+            .map(|h| h.project_id)
+            .collect();
+        assert_eq!(found, [None, Some("p1".to_string())]);
+
+        std::fs::create_dir_all(d.join("projects/p2")).unwrap();
+        std::fs::write(d.join("projects/p2/apps"), b"").unwrap();
+        let err = app_home_dirs(d, "demo")
+            .err()
+            .expect("a project tree's home cannot be looked at");
+        let refused = d.join("projects/p2/apps/demo/home").display().to_string();
+        assert!(err.to_string().contains(&refused), "{err}");
     }
 
     /// Write `bytes` bytes at `rel` under `root`, creating the parents.
