@@ -845,7 +845,7 @@ mod tests {
     }
 
     /// A refused cage variable is named with the field that declares it: `cage_env_dir` is held to
-    /// the barriers `cage_env` is, and a refusal that named the other list sent the manifest's
+    /// the barriers `cage_env` is, and a refusal naming the other list would send the manifest's
     /// author to look in it. One row per barrier, in each field.
     #[test]
     fn a_refused_cage_variable_is_named_with_the_field_that_declares_it() {
