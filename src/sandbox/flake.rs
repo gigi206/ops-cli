@@ -231,7 +231,7 @@ fn resolve(nix: &Path, layout: &Layout, reference: &str) -> io::Result<FlakePin>
     // before the `#`: `--impure#x:y` leaves `--impure`, which nix would take as an option with no
     // reference after it, and resolve the flake of the directory sbx runs in instead.
     let out = crate::sandbox::resolver::output_within(
-        store::nix_command(nix, layout)
+        store::flake_ref_command(nix, layout)
             .args(["--extra-experimental-features", "nix-command flakes"])
             .args(["flake", "metadata", "--json", "--"])
             .arg(base),
@@ -519,6 +519,27 @@ mod tests {
             "the flake is last, behind a `--`: {argv:?}"
         );
         assert_eq!(pin.locked_ref, format!("github:o/r/{REV}#x:y"));
+    }
+
+    /// The pin is resolved in `/`, for the reason a flake package is built there
+    /// ([`store::flake_ref_command`]): nix reads a reference it cannot take as a remote one as a
+    /// path under the directory it runs in. The stand-in records where it ran.
+    #[test]
+    fn the_flake_pin_is_resolved_in_the_root_directory() {
+        let data = TmpDir::new();
+        let nix = data.path().join("nix");
+        crate::testutil::write_script(
+            &nix,
+            &format!(
+                "pwd > \"$(dirname \"$0\")/cwd\"\n\
+                 printf '{{\"revision\":\"{REV}\",\"url\":\"github:o/r/{REV}\"}}'"
+            ),
+        );
+        let layout = Layout::under(data.path());
+        crate::testutil::result_past_etxtbsy("nix", || resolve(&nix, &layout, "github:o/r"))
+            .expect("the stand-in answers");
+        let cwd = std::fs::read_to_string(data.path().join("cwd")).unwrap();
+        assert_eq!(cwd.trim_end(), "/");
     }
 
     /// What `resolve` pins is checked whole before it is: a reference whose attribute would break

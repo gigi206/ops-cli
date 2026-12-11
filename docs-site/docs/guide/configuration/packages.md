@@ -314,14 +314,15 @@ agent = "flake:github:owner/repo#default"
 Built **host-side** with `nix build <ref>` into `sbx`'s shared store: built once
 (content-addressed, so a second project is a cache hit) and seeded into each project's
 store, its `bin/` prepended to the cage `PATH`. Durable and offline-reusable, exactly
-like `nix:`. The flake ref must carry an explicit scheme in the flake itself, before any
-`#`, and **every local-source form is rejected** (`path:`/`git+file:`, a leading
-`/`·`.`·`~`, the indirect `nixpkgs` bare or as `flake:nixpkgs`, which your nix registry
-can point anywhere) so a config cannot aim the build at a host path, however its scheme is
-capitalised. A ref starting with `-` is refused too. The build fetches its inputs over the **host**
-network (not the cage allowlist), so a flake whose build self-fetches with its own HTTP
-client (e.g. `bun install`) builds fine: the cage allowlist governs only the app's
-**runtime** egress. Pins advance with
+like `nix:`. The flake ref must lead with an explicit scheme, before any `/` or `#`, and
+**every local-source form is rejected** (`path:`/`git+file:`, a leading `/`·`.`·`~`, a
+`.` or `..` segment, the indirect `nixpkgs` bare or as `flake:nixpkgs`, which your nix
+registry can point anywhere) so a config cannot aim the build at a host path, however its
+scheme is capitalised. A ref starting with `-` is refused too. nix reads a ref it cannot fetch
+as a path under the directory it runs in, so `sbx` builds and resolves these refs from `/`.
+The build fetches its inputs over the **host** network (not the cage allowlist), so a
+flake whose build self-fetches with its own HTTP client (e.g. `bun install`) builds fine:
+the cage allowlist governs only the app's **runtime** egress. Pins advance with
 [`sbx upgrade`](../housekeeping/upgrade).
 
 Resolving a `flake:` ref to its current pin (`nix flake metadata`) is bounded at **five

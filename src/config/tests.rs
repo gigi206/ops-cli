@@ -6063,7 +6063,7 @@ fn a_mise_prefixed_package_parses_as_a_mise_backend() {
 
 #[test]
 fn a_flake_prefixed_package_parses_as_a_flake_backend_and_rejects_local_sources() {
-    // `flake:<ref>` routes to the in-cage `nix build`; a remote ref is kept verbatim, while a
+    // `flake:<ref>` routes to the host-side `nix build`; a remote ref is kept verbatim, while a
     // local source (`path:`/`git+file:`) is refused — a package must never point the build at
     // the host filesystem.
     let r = resolve_no_plugins(
@@ -6117,7 +6117,9 @@ fn a_flake_prefixed_package_parses_as_a_flake_backend_and_rejects_local_sources(
 /// A flake reference takes its scheme from the flake, before the `#`: a `:` in the attribute is not
 /// one, so `nixpkgs#a:b` is still the bare registry-indirect `nixpkgs`, and `--impure#x:y` leaves
 /// nix an option and no flake. The explicit indirect `flake:<id>` is the same registry, and a
-/// leading `-` reads as an option. Every shape is checked before the test fails, beside two remote
+/// leading `-` reads as an option. nix reads a reference it cannot take as a remote one as a path
+/// under the directory it runs in, so the scheme must lead it (`sub/x:y` has a `:` and none) and
+/// no segment may be `.` or `..`. Every shape is checked before the test fails, beside remote
 /// references that must still be admitted.
 #[test]
 fn a_flake_reference_takes_its_scheme_from_the_flake_not_the_attribute() {
@@ -6126,10 +6128,17 @@ fn a_flake_reference_takes_its_scheme_from_the_flake_not_the_attribute() {
         ("option", "flake:--impure#x:y"),
         ("dash", "flake:-x:y#z"),
         ("explicit-indirect", "flake:flake:nixpkgs#hello"),
+        ("no-scheme", "flake:sub/x:y#x"),
+        ("climbs", "flake:a/../../outside/x:y#x"),
+        ("dot-ref", "flake:github:o/r/..#x"),
+        ("dot-dir", "flake:github:o/r?dir=..#x"),
+        ("digit-scheme", "flake:9p:o/r#x"),
     ];
     let admitted = [
         ("github", "flake:github:o/r#attr"),
         ("git-https", "flake:git+https://h/r?ref=main#a"),
+        ("versioned-ref", "flake:github:o/r/v1.2#x"),
+        ("sourcehut", "flake:sourcehut:~o/r#x"),
     ];
     let all: Vec<(&str, &str)> = refused.iter().chain(&admitted).copied().collect();
     let r = resolve_no_plugins(raw_packages(&all), None);

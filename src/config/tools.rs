@@ -1029,18 +1029,36 @@ pub(crate) fn names_a_local_flake_source(reference: &str) -> bool {
         || reference.starts_with('~')
 }
 
+/// Whether `flake` begins with a URI scheme and its `:`, before any `/`: a letter, then letters,
+/// digits, `+`, `-` or `.` (RFC 3986 §3.1). `sub/x:y` carries a `:` and no scheme.
+fn leads_with_a_scheme(flake: &str) -> bool {
+    flake.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
+}
+
 /// A flake reference (the part after `flake:`), e.g. `github:owner/repo#attr`,
 /// `github:owner/repo/rev#attr`, or `git+https://host/repo?ref=main#attr`. It rides the
 /// in-cage build wrapper positionally, so it cannot inject shell whatever it contains; the
 /// charset is still restricted to what a real flake ref uses — the URL-significant
 /// characters (`:` `/` `#` `?` `=` `&` `~`) plus the identifier set — so a malformed or
 /// shell/space-bearing value is refused rather than handed to nix. **Local sources are
-/// rejected** so a package declaration can never point the in-cage build at a filesystem
+/// rejected** so a package declaration can never point the host-side build at a filesystem
 /// path: not only the explicit local schemes (`path:`, and any `file:` or `+file:` scheme —
 /// `file://`, `git+file:`, `tarball+file:`, …) but also a **bare path-flakeref** — nix treats a
 /// ref starting with `/`, `.`, or `~` as a local path — and an ambiguous registry-indirect ref
-/// (`nixpkgs`), by *requiring an explicit scheme* (a `:`). A real remote ref always carries one
-/// (`github:`, `git+https:`, `gitlab:`, …).
+/// (`nixpkgs`), by *requiring an explicit scheme* leading the reference. A real remote ref always
+/// carries one (`github:`, `git+https:`, `gitlab:`, …).
+///
+/// The scheme must lead, and no segment may be `.` or `..`, because nix reads a reference it
+/// cannot take as a remote one as a path under the directory it runs in, and builds the flake it
+/// finds there: `sub/x:y` carries a `:` and no scheme, `github:o/r/x.lock` names a ref git
+/// refuses, and nix built both from its working directory. With the scheme leading, such a
+/// fallback can only name `<scheme>:…` under that directory, which these builds run in `/` for
+/// ([`crate::store::flake_ref_command`]); a `..` would carry it out again.
 ///
 /// The scheme is the flake's own, so the `:` is looked for before the `#`: one in the attribute
 /// names nothing, and `nixpkgs#a:b` is still the bare `nixpkgs`. The explicit indirect form,
@@ -1061,7 +1079,10 @@ fn is_valid_flake_ref(reference: &str, allow_insecure_http: bool) -> bool {
         || reference.starts_with('-')
         || lower.starts_with("flake:")
         || names_a_local_flake_source(&lower)
-        || !flake.contains(':')
+        || !leads_with_a_scheme(flake)
+        || flake
+            .split(['/', '?', '&', '='])
+            .any(|s| s == "." || s == "..")
     {
         return false;
     }

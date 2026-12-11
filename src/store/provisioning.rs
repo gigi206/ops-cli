@@ -35,6 +35,20 @@ pub(crate) fn nix_command(nix: &Path, layout: &Layout) -> Command {
     cmd
 }
 
+/// [`nix_command`], run in `/`, for a command handed a flake reference a config declared.
+///
+/// nix reads a reference it cannot take as a remote one as a path relative to the directory it
+/// runs in, and evaluates the flake it finds there: `github:o/r/x.lock`, whose ref git refuses, is
+/// read as the directory `github:o/r/x.lock` under it. sbx runs where it was invoked, most often a
+/// project's tree, which the repository and the cage both write. A declaration is admitted only
+/// with its scheme leading and no `.` or `..` segment, so such a fallback can only name
+/// `<scheme>:…` under this directory, and under `/` only root can create one.
+pub(crate) fn flake_ref_command(nix: &Path, layout: &Layout) -> Command {
+    let mut cmd = nix_command(nix, layout);
+    cmd.current_dir("/");
+    cmd
+}
+
 /// The nix setting a btrfs-backed store needs, appended to whatever `NIX_CONFIG`
 /// the environment already carries (never replacing it — the caller's own
 /// settings stay in force, ours only extends the list).
@@ -413,7 +427,7 @@ pub(crate) fn provision_flake(
         return Ok(path);
     }
 
-    let mut cmd = nix_command(nix, layout);
+    let mut cmd = flake_ref_command(nix, layout);
     cmd.args(["--extra-experimental-features", "nix-command flakes"])
         // Nix's own progress (the first-run cache fetch / build) streams to the user, as in
         // [`provision`]. This build runs only when the short-circuit above misses — a cold or
@@ -684,6 +698,24 @@ mod tests {
             ["--", "--impure"],
             "the target is last, behind a `--`: {argv:?}"
         );
+    }
+
+    /// A flake package builds in `/` ([`flake_ref_command`]): nix reads a reference it cannot take
+    /// as a remote one as a path under the directory it runs in, and the directory sbx was invoked
+    /// in is most often a project's tree. The stand-in records where it ran and fails.
+    #[test]
+    fn a_flake_build_runs_in_the_root_directory() {
+        let data = TmpDir::new();
+        let nix = data.path().join("nix");
+        crate::testutil::write_script(&nix, "pwd > \"$(dirname \"$0\")/cwd\"\nexit 1");
+        let layout = Layout::under(data.path());
+        let gcroot = data.path().join("roots").join("pkg");
+        let built = crate::testutil::result_past_etxtbsy("nix", || {
+            provision_flake(&nix, &layout, &gcroot, "github:o/r/x.lock", "pkg", "bin")
+        });
+        assert!(built.is_err(), "the stand-in fails the build: {built:?}");
+        let cwd = std::fs::read_to_string(data.path().join("cwd")).unwrap();
+        assert_eq!(cwd.trim_end(), "/");
     }
 
     #[test]
