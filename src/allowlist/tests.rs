@@ -543,6 +543,41 @@ fn a_path_rule_may_not_carry_a_fragment_or_segment_parameters() {
     assert!(a.permits("api.test", 443, "/exec?a=1"));
 }
 
+/// The path a path-rule refusal names is written out. The entry itself cannot carry a control
+/// character past `reject_control_bytes`, but the path it opens is read back from the
+/// canonicalization, which decodes it: `%0a` there is a line break, and `%1b` an escape. A
+/// listing quotes the refusal with its line breaks kept (`sbx net groups`), so a decoded one
+/// would start a line of its own. One row per refusal that names the opened path.
+#[test]
+fn the_path_a_path_rule_refusal_opens_is_written_out() {
+    let forged = "api.test/a%0asbx:%20note:%20forged%1b[31m";
+    let shown = "`/a\\x0asbx: note: forged\\x1b[31m";
+    let rows = [
+        ("writes a query string", format!("{forged}?q=1")),
+        ("writes a fragment", format!("{forged}#f")),
+        ("writes `;parameters`", format!("{forged};x")),
+        ("writes an encoded `/`", format!("{forged}%2fb")),
+        ("writes an encoded `;`", format!("{forged}%3bx")),
+        (
+            "writes an encoded `.` or `..` segment",
+            format!("{forged}/%2e"),
+        ),
+    ];
+    let failed: Vec<_> = rows
+        .iter()
+        .map(|(phrase, entry)| (phrase, classify(entry)))
+        .filter(|(phrase, refusal)| {
+            refusal.as_ref().err().is_none_or(|msg| {
+                !msg.contains(*phrase)
+                    || !msg.contains(shown)
+                    || msg.contains('\n')
+                    || msg.contains('\u{1b}')
+            })
+        })
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 #[test]
 fn rejects_an_unsupported_or_misplaced_scheme() {
     // An arbitrary scheme is rejected with a pointer at the supported schemes rather than

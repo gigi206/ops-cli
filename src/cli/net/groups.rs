@@ -575,6 +575,26 @@ mod tests {
         assert!(stray.is_empty(), "{stray:?} reached the listing:\n{out}");
     }
 
+    /// The listing keeps a refusal's own line breaks, so a value a refusal quotes must not carry
+    /// one. An entry cannot hold a control character, but the path a path-rule refusal names is
+    /// read back decoded, and `%0a` there was a line break of its own in the listing.
+    #[test]
+    fn a_refusal_the_listing_quotes_starts_no_line_of_its_own() {
+        let entry = "api.test/a%0asbx:%20note:%20forged%1b[31m?q=1";
+        let groups =
+            std::collections::BTreeMap::from([("ci".to_string(), vec![entry.to_string()])]);
+        let out = render_net_groups(&groups, &["ci".to_string()], &style::Palette::plain());
+        assert!(
+            out.contains("would open `/a\\x0asbx: note: forged\\x1b[31m` with any query"),
+            "{out:?}"
+        );
+        assert!(
+            !out.lines().any(|l| l.starts_with("sbx: note: forged")),
+            "{out:?}"
+        );
+        assert!(!out.contains('\u{1b}'), "{out:?}");
+    }
+
     /// An exported fragment is an artifact whose whole purpose is to be handed back to `sbx net
     /// groups import`, so it is written on the terms the config itself is written on: a complete
     /// temp file renamed into place, under a destination directory the writer creates. A
