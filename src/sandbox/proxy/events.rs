@@ -46,6 +46,7 @@ use crate::sandbox::control::{
     RpcKind, SecretWay,
 };
 use crate::sandbox::egress_stats::{EgressStats, StatKind};
+use crate::sandbox::locks::locked;
 use crate::sandbox::notify_sink::Notifier;
 use crate::sandbox::signer_control::{SignerKind, SignerRing};
 use std::collections::VecDeque;
@@ -322,6 +323,12 @@ impl Default for Sinks {
 }
 
 /// How far the proxy's report has got, for [`Emitter::flush`] and [`QUEUE_BYTES`].
+///
+/// Its lock and the one over [`Sent`] are taken through [`locked`], which recovers from a panic
+/// that poisoned them, though neither guards a record kept for a reader: they coordinate the queue.
+/// Each mutation under them is one call (a counter raised or saturated, a flag set), so a panic
+/// leaves them valid, and a lock that refused itself afterwards would stop every later report and
+/// every flush, panicking each connection thread that reports a request.
 #[derive(Default)]
 struct Progress {
     state: Mutex<Applied>,
@@ -429,7 +436,7 @@ impl Emitter {
     /// Queue the event `compose` builds, once `weight` bytes of room are free.
     fn queue(&self, weight: usize, compose: impl FnOnce(&mut Sent) -> ProxyEvent) {
         self.reserve(weight);
-        let mut sent = lock(&self.sent);
+        let mut sent = locked(&self.sent);
         let event = compose(&mut sent);
         if self.tx.send(Outgoing::Event { event, weight }).is_err() {
             release(&self.progress, weight);
@@ -439,7 +446,7 @@ impl Emitter {
     /// Wait until `weight` more bytes fit in [`QUEUE_BYTES`], or nothing is waiting, or the channel
     /// has ended, then count them as waiting.
     fn reserve(&self, weight: usize) {
-        let mut applied = lock(&self.progress.state);
+        let mut applied = locked(&self.progress.state);
         while applied.in_flight > 0
             && applied.in_flight.saturating_add(weight) > QUEUE_BYTES
             && !applied.closed
@@ -457,14 +464,14 @@ impl Emitter {
     /// ended.
     pub(crate) fn flush(&self) {
         let barrier = {
-            let mut sent = lock(&self.sent);
+            let mut sent = locked(&self.sent);
             sent.barriers += 1;
             if self.tx.send(Outgoing::Barrier(sent.barriers)).is_err() {
                 return;
             }
             sent.barriers
         };
-        let mut applied = lock(&self.progress.state);
+        let mut applied = locked(&self.progress.state);
         while applied.acked < barrier && !applied.closed {
             applied = self
                 .progress
@@ -558,7 +565,7 @@ fn read_acks(mut channel: UnixStream, progress: &Progress) {
     let mut ack = [0u8; 8];
     while channel.read_exact(&mut ack).is_ok() {
         {
-            let mut applied = lock(&progress.state);
+            let mut applied = locked(&progress.state);
             applied.acked = applied.acked.max(u64::from_le_bytes(ack));
         }
         progress.advanced.notify_all();
@@ -569,7 +576,7 @@ fn read_acks(mut channel: UnixStream, progress: &Progress) {
 /// Count `weight` bytes as no longer waiting.
 fn release(progress: &Progress, weight: usize) {
     {
-        let mut applied = lock(&progress.state);
+        let mut applied = locked(&progress.state);
         applied.in_flight = applied.in_flight.saturating_sub(weight);
     }
     progress.advanced.notify_all();
@@ -577,7 +584,7 @@ fn release(progress: &Progress, weight: usize) {
 
 /// Mark the channel ended, so no sender or `flush` waits on it any more.
 fn close(progress: &Progress) {
-    lock(&progress.state).closed = true;
+    locked(&progress.state).closed = true;
     progress.advanced.notify_all();
 }
 
@@ -884,12 +891,6 @@ fn refusal_detail(reason: &str) -> &'static str {
         "bad-request" => "the request could not be forwarded as it was written",
         _ => "the network policy refused it",
     }
-}
-
-/// A lock that a panicking holder does not take down with it: every value guarded here stays
-/// consistent whatever a panic interrupted.
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// [`spawn`] with the applying thread's handle, for a test that must know the structures it handed
@@ -1354,7 +1355,7 @@ mod tests {
             body: &str,
             _: Option<u32>,
         ) -> Result<Option<u32>, ()> {
-            lock(&self.0).push(format!("{summary}|{body}"));
+            locked(&self.0).push(format!("{summary}|{body}"));
             Ok(None)
         }
     }
@@ -1384,7 +1385,7 @@ mod tests {
                 .map_err(|_| "the notifier is still shared")
                 .unwrap(),
         );
-        lock(&seen).clone()
+        locked(&seen).clone()
     }
 
     /// The proxy's report of an inspected request to `host:port` refused for `reason`.
