@@ -6209,7 +6209,7 @@ mod tests {
             assert!(
                 why.contains(&format!(
                     "{}` is a symbolic link",
-                    root.join(link).display()
+                    crate::diag::visible_path(&root.join(link))
                 )) && why.contains(instead),
                 "{why}"
             );
@@ -6315,7 +6315,10 @@ mod tests {
                 .refused
                 .expect("a link refuses");
             assert!(
-                why.contains(&format!("{}` is a symbolic link", link.display())),
+                why.contains(&format!(
+                    "{}` is a symbolic link",
+                    crate::diag::visible_path(link)
+                )),
                 "{why}"
             );
         };
@@ -6610,7 +6613,10 @@ mod tests {
             .expect("a link in the bind refuses");
         let link = shared.join("tools");
         assert!(
-            why.contains(&format!("{}` is a symbolic link", link.display())),
+            why.contains(&format!(
+                "{}` is a symbolic link",
+                crate::diag::visible_path(&link)
+            )),
             "{why}"
         );
         let e = expand(&root, &FsPolicy::default(), &[], None);
@@ -6637,7 +6643,7 @@ mod tests {
                 .expect("a file git reads in the data directory refuses");
             assert!(
                 why.contains("sbx's data directory")
-                    && why.contains(&path.display().to_string())
+                    && why.contains(&crate::diag::visible_path(path))
                     && why.contains("git_writable"),
                 "{why}"
             );
@@ -6674,7 +6680,7 @@ mod tests {
             .refused
             .expect("a `.git` file naming the data directory refuses");
         assert!(
-            why.contains("sbx's data directory") && why.contains(&repo.display().to_string()),
+            why.contains("sbx's data directory") && why.contains(&crate::diag::visible_path(&repo)),
             "{why}"
         );
     }
@@ -6803,7 +6809,10 @@ mod tests {
             let why = expand(&feat, &FsPolicy::default(), &binds, None)
                 .refused
                 .expect("absent and read by git");
-            assert!(why.contains(&format!("{}`", absent.display())), "{why}");
+            assert!(
+                why.contains(&format!("{}`", crate::diag::visible_path(&absent))),
+                "{why}"
+            );
             std::fs::write(&absent, "").unwrap();
         }
         let e = expand(&feat, &FsPolicy::default(), &binds, None);
@@ -6871,14 +6880,20 @@ mod tests {
             std::fs::write(&commondir, path_line("", &other.join(".git"))).unwrap();
             let why = refused(&main, &[]).expect("another repository");
             assert!(
-                why.contains(&format!("{}` does not name", commondir.display())),
+                why.contains(&format!(
+                    "{}` does not name",
+                    crate::diag::visible_path(&commondir)
+                )),
                 "{why}"
             );
             std::fs::remove_file(&commondir).unwrap();
             let why = refused(&main, &[]).expect("none");
             let dir = commondir.parent().unwrap();
             assert!(
-                why.contains(&format!("{}` holds no `commondir`", dir.display())),
+                why.contains(&format!(
+                    "{}` holds no `commondir`",
+                    crate::diag::visible_path(dir)
+                )),
                 "{why}"
             );
             std::fs::write(&commondir, "../..\n").unwrap();
@@ -6915,13 +6930,14 @@ mod tests {
         assert!(
             findings
                 .iter()
-                .any(|f| f.contains("cannot be read") && f.contains(&gitdir.display().to_string())),
+                .any(|f| f.contains("cannot be read")
+                    && f.contains(&crate::diag::visible_path(&gitdir))),
             "{findings:?}"
         );
         let why = expand(&main, &FsPolicy::default(), &[], None)
             .refused
             .expect("an unreadable listing where the cage writes refuses");
-        assert!(why.contains(&gitdir.display().to_string()), "{why}");
+        assert!(why.contains(&crate::diag::visible_path(&gitdir)), "{why}");
         assert_eq!(
             expand(&feat, &FsPolicy::default(), &[], None).refused,
             None,
@@ -6963,7 +6979,7 @@ mod tests {
         };
         assert!(git_repo_at(&feat.join("emb"), &[]) && in_feat(&git_args!["add", "emb"]));
         let named = |found: &[String], what: &str| found.iter().any(|f| f.contains(what));
-        let appeared = format!("{}` appeared", commondir.display());
+        let appeared = format!("{}` appeared", crate::diag::visible_path(&commondir));
         let found = watch.findings();
         assert!(named(&found, &appeared), "{found:#?}");
         assert!(
@@ -7501,7 +7517,10 @@ mod tests {
             "{why}"
         );
         assert!(
-            why.contains(&format!("{}`", root.join(".git").display())),
+            why.contains(&format!(
+                "{}`",
+                crate::diag::visible_path(&root.join(".git"))
+            )),
             "{why}"
         );
         assert!(
@@ -7550,9 +7569,10 @@ mod tests {
         assert!(read, "git reads a HEAD and a commondir as a repository");
         let found = watch.findings();
         assert!(
-            found
-                .iter()
-                .any(|f| f.contains(&format!("`{}` holds a repository", sub.display()))),
+            found.iter().any(|f| f.contains(&format!(
+                "`{}` holds a repository",
+                crate::diag::visible_path(&sub)
+            ))),
             "{found:#?}"
         );
 
@@ -7564,7 +7584,7 @@ mod tests {
         assert!(
             found
                 .iter()
-                .any(|f| f.contains(&format!("{}", common.join("config").display()))),
+                .any(|f| f.contains(&crate::diag::visible_path(&common.join("config")))),
             "{found:#?}"
         );
     }
@@ -7631,7 +7651,7 @@ mod tests {
             found.iter().find(|f| {
                 f.contains(&format!(
                     "`{}` holds a repository",
-                    root.join(dir).display()
+                    crate::diag::visible_path(&root.join(dir))
                 ))
             })
         };
@@ -7688,7 +7708,10 @@ mod tests {
         }
         let found = watch.findings();
         let holds = |dir: &str| {
-            let at = format!("`{}` holds a repository", root.join(dir).display());
+            let at = format!(
+                "`{}` holds a repository",
+                crate::diag::visible_path(&root.join(dir))
+            );
             found.iter().any(|f| f.contains(&at))
         };
         assert!(holds("b") && !holds("a"), "{found:#?}");
@@ -8253,7 +8276,10 @@ mod tests {
             "{why}"
         );
         assert!(
-            why.contains(&format!("`{}`", root.join("v/0256").display())),
+            why.contains(&format!(
+                "`{}`",
+                crate::diag::visible_path(&root.join("v/0256"))
+            )),
             "{why}"
         );
     }
@@ -8296,7 +8322,10 @@ mod tests {
         let e = expand(&root, &policy(&[], &["v/", "z/n/"]), &[], None);
         let why = e.refused.expect("refused");
         let last = sub.join(format!("n/{:04}", half - 1));
-        assert!(why.contains(&format!("`{}`", last.display())), "{why}");
+        assert!(
+            why.contains(&format!("`{}`", crate::diag::visible_path(&last))),
+            "{why}"
+        );
     }
 
     /// A gitlink is counted once its `.git` is there, before what that names is resolved: one whose
