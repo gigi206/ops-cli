@@ -430,11 +430,11 @@ pub(crate) fn publish(dir: &Path, key_path: &Path, rev: Option<u64>) -> Result<P
         // The catalogue is keyed by the manifest `name`, so two plugins declaring one name would
         // collapse to whichever the iteration reaches last while the confirmation below still
         // listed both — a store that publishes one tree under the name of another, past every
-        // signature and digest check. The loader refuses that *within* a namespace (two brokers,
-        // two signers), but a resolver is indexed by its scheme and a broker or signer by its name,
-        // so a resolver and a signer sharing a name reach here unremarked. The key is formed here,
-        // so it is checked here; and brokers and signers are chained after the resolvers, which
-        // makes which of the two survives the collision the attacker's to choose.
+        // signature and digest check. The registry built above refuses that already: a name is one
+        // namespace across every type, since `[plugin.<name>]` applies to each plugin of that name,
+        // so it disables every claimant and warns, and the publish stops on the warning. The key is
+        // formed here, though, so it is checked here too, and the check would hold if the
+        // registry's rule were ever narrowed.
         if let Some(previous) = entries.get(p.name) {
             return Err(format!(
                 "refusing to publish — `{}` and `{path}` both declare `name = \"{}\"`, and a \
@@ -3909,12 +3909,12 @@ mod tests {
         );
     }
 
-    /// The name collision the loader cannot see. A resolver is indexed by its scheme and a signer
-    /// by its name, so two plugins under one name land in different indexes and nothing warns —
-    /// while the catalogue, keyed by name alone, keeps whichever comes last. Brokers and signers
-    /// are chained after the resolvers, so that is always the one the reviewer did not intend: a
-    /// store publishes the signer's tree under the resolver's trusted name, and every downstream
-    /// signature, revision floor and per-plugin digest checks out.
+    /// A resolver and a signer that share one name. They land in different indexes, a resolver
+    /// filed by its scheme and a signer by its name, but a name is one namespace across every type,
+    /// so the registry disables both and the publish refuses on its warning. The catalogue, keyed
+    /// by name alone, would keep whichever comes last: brokers and signers are chained after the
+    /// resolvers, so a store would publish the signer's tree under the resolver's trusted name, and
+    /// every downstream signature, revision floor and per-plugin digest would check out.
     #[test]
     fn publish_refuses_a_resolver_and_a_signer_that_share_one_name() {
         let repo = crate::testutil::TmpDir::new();
@@ -3942,7 +3942,7 @@ mod tests {
         );
         assert!(
             !err.contains("internal error"),
-            "refused where the key is formed, not by the round-trip guard: {err}"
+            "refused by the registry's warning, not by the round-trip guard: {err}"
         );
         assert!(
             !key.exists(),
