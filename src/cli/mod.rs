@@ -239,11 +239,10 @@ pub(crate) fn reject_option_as_name(
     }
 }
 
-/// The refusal of a token a verb does not take, as every parser of the `net`, `proc`, `config get`
-/// and `config path` verbs words it: `unexpected argument "<token>"`, then the verb's usage line.
-/// The token is named by its debug form, so one that is not UTF-8 is named for what it holds rather
-/// than read as nothing, and a usage line alone, which left the caller re-reading their own command
-/// line for what was wrong, is never the whole answer.
+/// The refusal of a token a verb does not take: `unexpected argument "<token>"`, then the verb's
+/// usage line. The token is named by its debug form, so one that is not UTF-8 is named for what it
+/// holds rather than read as nothing, and a usage line alone, which left the caller re-reading
+/// their own command line for what was wrong, is never the whole answer.
 ///
 /// The caller writes the `sbx: <verb>: ` head before it: a parser that hands its refusal back is
 /// reported under a head its caller words.
