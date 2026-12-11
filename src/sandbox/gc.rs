@@ -873,15 +873,31 @@ impl AppPurgeReport {
     }
 }
 
+/// Whether `path` is a directory, a link followed: `false` when nothing is there or something other
+/// than a directory is, and an error naming the path when it cannot be looked at. What a refused
+/// lookup hides may be an app's home, so a listing or a purge that read it as absent would take
+/// part of the app for all of it.
+pub(crate) fn directory_at(path: &Path) -> io::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(meta.is_dir()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            format!("cannot read {}: {e}", crate::diag::visible_path(path)),
+        )),
+    }
+}
+
 /// The directories [`purge_app_homes`] removes for app `name`, those that exist: the global
 /// `<data>/apps/<name>/` and every `<data>/projects/<id>/apps/<name>/`. One definition, so a report
 /// of what a purge frees measures the very trees the purge deletes.
 ///
 /// `name` must already have passed [`is_safe_tree_id`]: it is joined as given.
 ///
-/// A global home that does not exist, and a data directory with no `projects/` yet, hold nothing.
-/// One that cannot be read is an error, which names it: what is there is the app's too, and a list
-/// without it would measure, or purge, part of the app as if it were all of it.
+/// A global home that does not exist, a data directory with no `projects/` yet, and a project tree
+/// the app has not run in hold nothing. A place that cannot be read, that directory or a tree in
+/// it, is an error which names it: what is there is the app's too, and a list without it would
+/// measure, or purge, part of the app as if it were all of it.
 pub(crate) fn app_trees(data_dir: &Path, name: &str) -> io::Result<Vec<PathBuf>> {
     let (trees, mut unlisted) = app_trees_found(data_dir, name);
     match unlisted.pop() {
@@ -901,27 +917,25 @@ fn app_trees_found(data_dir: &Path, name: &str) -> (Vec<PathBuf>, Vec<io::Error>
     };
     let mut trees = Vec::new();
     let mut unlisted = Vec::new();
-    let global = data_dir.join("apps").join(name);
-    match std::fs::metadata(&global) {
-        Ok(meta) if meta.is_dir() => trees.push(global),
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => unlisted.push(named(&global, e)),
-    }
     let projects = data_dir.join("projects");
-    match std::fs::read_dir(&projects) {
-        Ok(entries) => {
-            for entry in entries.flatten() {
-                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    let tree = entry.path().join("apps").join(name);
-                    if tree.is_dir() {
-                        trees.push(tree);
-                    }
-                }
-            }
+    let per_project: Vec<PathBuf> = match std::fs::read_dir(&projects) {
+        Ok(entries) => entries
+            .flatten()
+            .filter(|entry| entry.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .map(|entry| entry.path().join("apps").join(name))
+            .collect(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            unlisted.push(named(&projects, e));
+            Vec::new()
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => unlisted.push(named(&projects, e)),
+    };
+    for tree in std::iter::once(data_dir.join("apps").join(name)).chain(per_project) {
+        match directory_at(&tree) {
+            Ok(true) => trees.push(tree),
+            Ok(false) => {}
+            Err(e) => unlisted.push(e),
+        }
     }
     (trees, unlisted)
 }
@@ -937,7 +951,8 @@ fn app_trees_found(data_dir: &Path, name: &str) -> (Vec<PathBuf>, Vec<io::Error>
 /// directory in its own right is locked, since taking a lock creates its file and the directories
 /// above it; and in id order, so two purges cannot each hold a lock the other waits for.
 ///
-/// A projects directory that cannot be read yields no lock: the purge reports it itself.
+/// A projects directory, or a project tree, that cannot be read yields no lock: the purge reports
+/// it itself, and removes nothing there.
 pub(crate) fn lock_app_projects(
     layout: &crate::store::Layout,
     name: &str,
@@ -5323,6 +5338,37 @@ done"#,
         }
     }
 
+    /// A project tree that cannot be looked into is a place the purge could not read, as the
+    /// directory holding the trees is: what it holds is left and named, while the trees found
+    /// elsewhere go. A tree the app never ran in, and an entry beside the trees that is not one,
+    /// hide nothing. A file where a tree's `apps` directory belongs is refused for every uid, where
+    /// a stripped mode is not refused to root.
+    #[test]
+    fn purge_app_homes_reports_a_project_tree_it_cannot_read() {
+        let data = TmpDir::new();
+        let d = data.path();
+        mk_home(&d.join("apps/demo-app/home"));
+        mk_home(&d.join("projects/p1/apps/demo-app/home"));
+        std::fs::create_dir_all(d.join("projects/p2")).unwrap();
+        std::fs::write(d.join("projects/p2/apps"), b"").unwrap();
+        mk_home(&d.join("projects/p3/apps/other-app/home"));
+        std::fs::write(d.join("projects/stray"), b"").unwrap();
+
+        let report = purge_app_homes(d, "demo-app");
+        let unlisted: Vec<String> = report.unlisted.iter().map(|e| e.to_string()).collect();
+        let refused = d.join("projects/p2/apps/demo-app").display().to_string();
+        assert!(
+            unlisted.len() == 1 && unlisted[0].contains(&refused),
+            "{unlisted:?}"
+        );
+        assert_eq!(report.removed.len(), 2, "what was found is purged");
+        assert!(
+            !d.join("apps/demo-app").exists() && !d.join("projects/p1/apps/demo-app").exists(),
+            "the global and the readable per-project trees"
+        );
+        assert!(d.join("projects/p3/apps/other-app/home/state").exists());
+    }
+
     #[test]
     fn purge_app_homes_says_which_removed_trees_actually_held_a_home() {
         // An app can have a per-app tree and no home in it: the tree also holds the synthetic
@@ -5889,6 +5935,9 @@ done"#,
         .unwrap();
         let listed = data("listed");
         std::fs::write(listed.join("projects"), b"").unwrap();
+        let trees = data("trees");
+        std::fs::create_dir_all(trees.join("projects/p1")).unwrap();
+        std::fs::write(trees.join("projects/p1/apps"), b"").unwrap();
         let err = |r: io::Result<()>| r.err().map(|e| e.to_string()).unwrap_or_default();
         let mut said = vec![
             err(project_keep_roots(&roots, "id1", &none, &none).map(|_| ())),
@@ -5898,6 +5947,11 @@ done"#,
                 .map(|e| e.to_string())
                 .unwrap_or_default(),
             err(installed_app_homes(&apps).map(|_| ())),
+            app_trees_found(&trees, "demo")
+                .1
+                .first()
+                .map(|e| e.to_string())
+                .unwrap_or_default(),
             err(tool_specs_of(&roots.join("mise.toml"), &[0xff]).map(|_| ())),
             err(locked_distro_digests(&locks).map(|_| ())),
             err(locked_distro_digests(&listed).map(|_| ())),

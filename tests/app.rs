@@ -2413,59 +2413,70 @@ fn sbx_app_rm_purge_removes_the_installed_homes_and_lists_them() {
     );
 }
 
-/// Every per-project home of an app is under `projects/`: a purge that cannot read that directory
-/// has not removed them, and says so rather than announcing the app purged. With no home left
-/// where it can look, it does not say there is nothing to purge, which it could not have found out.
+/// Every per-project home of an app is in a project tree under `projects/`: a purge that cannot
+/// read that directory, or the tree a home is in, has not removed the homes there, and says so
+/// rather than announcing the app purged. With no home left where it can look, it does not say
+/// there is nothing to purge, which it could not have found out.
 #[test]
 fn sbx_app_rm_purge_over_an_unreadable_projects_directory_is_not_clean() {
     use std::os::unix::fs::PermissionsExt as _;
     let fx = Project::new("app");
     let sbx_dir = fx.data_home.path().join("sbx");
-    touch_under(&sbx_dir.join("apps/claude/home/state"));
     touch_under(&sbx_dir.join("projects/testproj/apps/claude/home/state"));
     touch_under(&sbx_dir.join("apps/codex/home/state"));
-    let projects = sbx_dir.join("projects");
-    let mode = |m| std::fs::set_permissions(&projects, std::fs::Permissions::from_mode(m));
-    mode(0o000).unwrap();
-    if std::fs::read_dir(&projects).is_ok() {
+    // The directory of trees refused whole, listed but not entered, and one tree's apps refused.
+    for (hidden, refused) in [
+        ("projects", 0o000),
+        ("projects", 0o444),
+        ("projects/testproj/apps", 0o000),
+    ] {
+        touch_under(&sbx_dir.join("apps/claude/home/state"));
+        let dir = sbx_dir.join(hidden);
+        let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m));
+        mode(refused).unwrap();
+        if std::fs::read_dir(sbx_dir.join("projects/testproj/apps")).is_ok() {
+            mode(0o700).unwrap();
+            skip_incapable!("running as root, which reads a directory its mode refuses");
+            return;
+        }
+        // What an app holds alone counts its per-project trees, which this listing cannot see.
+        let shared = fx.run(&["app", "list", "--shared"]);
+        let purged = fx.run(&["app", "rm", "claude", "--purge"]);
+        let again = fx.run(&["app", "rm", "claude", "--purge"]);
         mode(0o700).unwrap();
-        skip_incapable!("running as root, which reads a directory its mode refuses");
-        return;
+        let shape = format!("{hidden} at {refused:o}");
+
+        assert!(
+            !shared.status.success()
+                && String::from_utf8_lossy(&shared.stderr).contains("cannot read"),
+            "{shape}: --shared measured the apps without their per-project trees: {}",
+            text(&shared)
+        );
+
+        assert_eq!(purged.status.code(), Some(1), "{shape}: {}", text(&purged));
+        assert!(
+            String::from_utf8_lossy(&purged.stdout).contains("purged with errors")
+                && String::from_utf8_lossy(&purged.stderr).contains("could not be found"),
+            "{shape}: the purge read as clean: {}",
+            text(&purged)
+        );
+        assert!(
+            !sbx_dir.join("apps/claude").exists(),
+            "{shape}: the global home is the app's whatever projects/ holds, and is still purged"
+        );
+        assert!(
+            sbx_dir
+                .join("projects/testproj/apps/claude/home/state")
+                .exists(),
+            "{shape}"
+        );
+        assert!(!again.status.success(), "{shape}: {}", text(&again));
+        assert!(
+            !String::from_utf8_lossy(&again.stderr).contains("nothing to purge"),
+            "{shape}: a purge that could not look said there was nothing to purge: {}",
+            text(&again)
+        );
     }
-    // What an app holds alone counts its per-project trees, which this listing cannot see.
-    let shared = fx.run(&["app", "list", "--shared"]);
-    let purged = fx.run(&["app", "rm", "claude", "--purge"]);
-    let again = fx.run(&["app", "rm", "claude", "--purge"]);
-    mode(0o700).unwrap();
-
-    assert!(
-        !shared.status.success() && String::from_utf8_lossy(&shared.stderr).contains("cannot read"),
-        "--shared measured the apps without their per-project trees: {}",
-        text(&shared)
-    );
-
-    assert_eq!(purged.status.code(), Some(1), "{}", text(&purged));
-    assert!(
-        String::from_utf8_lossy(&purged.stdout).contains("purged with errors")
-            && String::from_utf8_lossy(&purged.stderr).contains("could not be found"),
-        "the purge read as clean: {}",
-        text(&purged)
-    );
-    assert!(
-        !sbx_dir.join("apps/claude").exists(),
-        "the global home is the app's whatever projects/ holds, and is still purged"
-    );
-    assert!(
-        sbx_dir
-            .join("projects/testproj/apps/claude/home/state")
-            .exists()
-    );
-    assert!(!again.status.success(), "{}", text(&again));
-    assert!(
-        !String::from_utf8_lossy(&again.stderr).contains("nothing to purge"),
-        "a purge that could not look said there was nothing to purge: {}",
-        text(&again)
-    );
 }
 
 /// An app's homes are found under `projects/` and `apps/`: a listing, or a prune of every
