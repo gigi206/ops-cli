@@ -1635,7 +1635,7 @@ fn app_list(json: bool, shared: bool) -> ExitCode {
         Some(dir) => outln!(
             "{h}apps{r} {dim}({} app(s), {disk} on disk; profiles in {}){r}:",
             names.len(),
-            dir.display()
+            diag::visible_path(dir)
         ),
         None => outln!(
             "{h}apps{r} {dim}({} app(s), {disk} on disk){r}:",
@@ -1643,10 +1643,13 @@ fn app_list(json: bool, shared: bool) -> ExitCode {
         ),
     }
 
+    // Written out: a name is a directory's under the data directory or a profile file's stem, and
+    // neither listing holds it to the app name rule. The column is as wide as the form printed.
+    let shown: Vec<(&str, String)> = names.iter().map(|n| (*n, diag::visible(n))).collect();
     // `NAME` and `PROFILE` are the padded columns; `HOME` is last, so it needs no trailing width.
-    let name_w = names
+    let name_w = shown
         .iter()
-        .map(|s| s.len())
+        .map(|(_, s)| s.len())
         .max()
         .unwrap_or(0)
         .max("NAME".len());
@@ -1657,7 +1660,7 @@ fn app_list(json: bool, shared: bool) -> ExitCode {
         "PROFILE"
     );
 
-    for name in &names {
+    for (name, shown) in &shown {
         let profile_cell = if profiles.contains(*name) {
             "yes"
         } else {
@@ -1677,7 +1680,7 @@ fn app_list(json: bool, shared: bool) -> ExitCode {
             }
             None => "—".to_string(),
         };
-        let name_pad = format!("{name:<name_w$}");
+        let name_pad = format!("{shown:<name_w$}");
         let prof_pad = format!("{profile_cell:<prof_w$}");
         outln!("  {n}{name_pad}{r}  {dim}{prof_pad}  {home_cell}{r}");
     }

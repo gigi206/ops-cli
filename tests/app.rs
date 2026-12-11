@@ -3014,6 +3014,59 @@ fn the_app_an_all_prune_names_is_written_out() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// What `app list` writes on stdout is written out: its rows are named by the directories under
+/// the data directory and the profile files under the config directory, neither of which the
+/// listing holds to the app name rule, and its heading names the profiles directory, which is
+/// `XDG_CONFIG_HOME`'s to spell. A line break in any of them would start a line that reads as
+/// sbx's own and an escape sequence would reach the terminal. One row per source, each against a
+/// fresh fixture: an installed home, an imported profile, and the profiles directory. The profile
+/// row also holds the NAME column to the width of the form printed: its `yes` sits under the
+/// heading's `PROFILE`.
+#[test]
+fn what_app_list_names_is_written_out() {
+    let forged = "sbx: note: forged";
+    let odd = format!("o\n{forged}\u{1b}[31m");
+    let mut failed = Vec::new();
+    for (phrase, row) in [("(global)", 0), ("yes", 1), ("profiles in", 2)] {
+        let fx = Project::new("app");
+        let sbx = fx.data_home.path().join("sbx");
+        let app = if row == 0 { odd.as_str() } else { "demo" };
+        let home = sbx.join("apps").join(app).join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("f"), b"x").unwrap();
+        if row == 1 {
+            let profiles = fx.config_home.path().join("sbx/apps");
+            std::fs::create_dir_all(&profiles).unwrap();
+            std::fs::write(profiles.join(format!("{odd}.toml")), "cmd = \"x\"\n").unwrap();
+        }
+        let mut cmd = fx.cmd(&["app", "list"]);
+        if row == 2 {
+            cmd.env("XDG_CONFIG_HOME", fx.scratch().join(&odd));
+        }
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let column = |line: &str, word: &str| {
+            stdout
+                .lines()
+                .find(|l| l.contains(line))
+                .and_then(|l| l.find(word))
+        };
+        let aligned = row != 1
+            || (column("PROFILE", "PROFILE").is_some()
+                && column("PROFILE", "PROFILE") == column("forged", "yes"));
+        if !out.status.success()
+            || !stdout.contains(phrase)
+            || !stdout.contains("o\\x0asbx: note: forged\\x1b[31m")
+            || stdout.lines().any(|l| l.starts_with(forged))
+            || stdout.contains('\x1b')
+            || !aligned
+        {
+            failed.push(format!("{phrase}: {:?}", text(&out)));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// Run `cmd`, whose refusal is to print `phrase`: what failed, naming the command, when the phrase
 /// is missing or a line starts with `forged`, and nothing otherwise.
 fn forged_or_missing(
