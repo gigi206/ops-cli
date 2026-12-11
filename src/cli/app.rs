@@ -288,6 +288,26 @@ const APP_LAUNCH_VALUELESS_FLAGS: &[&str] = &[
     "-l",
 ];
 
+/// Refuse a token of `sbx app run`'s head, named by its debug form, which writes out what is not
+/// text: a flag whose name is not text is no flag the verb takes, a token after the name is a
+/// second name, and a first one is an app name, which is text. `named` says whether the name was
+/// already read.
+fn refuse_launch_token(token: &std::ffi::OsStr, named: bool) -> ExitCode {
+    use std::os::unix::ffi::OsStrExt as _;
+    let why = if token.as_bytes().starts_with(b"-") {
+        format!("unknown flag {token:?}")
+    } else if named {
+        format!("app run takes a single name, and {token:?} is a second one")
+    } else {
+        format!("app run: an app name must be valid text, and {token:?} is not")
+    };
+    diag::error(&format!(
+        "sbx: {why} — usage: {}",
+        help::synopsis_of(&["app", "run"])
+    ));
+    ExitCode::from(2)
+}
+
 /// Parse the launch form of `sbx app run`: split sbx's own arguments from the app command's trailing
 /// arguments at the first `--`, then read the app name and `--detach` from the head. Tokens after
 /// `--` are appended verbatim to the app's declared `cmd` (e.g. `sbx app run demo-app -- -c` passes
@@ -330,11 +350,7 @@ fn parse_app_launch(args: &[OsString]) -> Result<AppLaunch, ExitCode> {
         // text, and reading the token whole reported it as a malformed app name — naming the
         // wrong mistake, and on the `run` verb dropping the override in silence instead.
         let Some(flag) = flag_name(&head[0]).map(str::to_string) else {
-            diag::error(&format!(
-                "sbx: app name must be valid text — usage: {}",
-                help::synopsis_of(&["app", "run"])
-            ));
-            return Err(ExitCode::from(2));
+            return Err(refuse_launch_token(&head[0], name.is_some()));
         };
         if let Some(code) = refuse_flag_value(&head[0], APP_LAUNCH_VALUELESS_FLAGS, &["app", "run"])
         {
@@ -420,23 +436,13 @@ fn parse_app_launch(args: &[OsString]) -> Result<AppLaunch, ExitCode> {
                         return Err(ExitCode::from(2));
                     }
                     if name.is_some() {
-                        diag::error(&format!(
-                            "sbx: app run takes a single name, and {:?} is a second one — \
-                             usage: {}",
-                            head[0],
-                            help::synopsis_of(&["app", "run"])
-                        ));
-                        return Err(ExitCode::from(2));
+                        return Err(refuse_launch_token(&head[0], true));
                     }
                     // The name is the whole token: nothing was cut from it — a name carrying an
                     // `=` is not a flag — and quoting it back as typed is what makes the
                     // "no app named" report recognizable.
                     let Some(whole) = head[0].to_str().map(str::to_string) else {
-                        diag::error(&format!(
-                            "sbx: app name must be valid text — usage: {}",
-                            help::synopsis_of(&["app", "run"])
-                        ));
-                        return Err(ExitCode::from(2));
+                        return Err(refuse_launch_token(&head[0], false));
                     };
                     name = Some(whole);
                     head.remove(0);

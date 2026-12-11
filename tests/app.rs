@@ -645,20 +645,51 @@ fn a_learning_run_refused_before_its_app_ran_keeps_the_refusals_code() {
     }
 }
 
-/// A second name is refused by name, under the verb's own name: `app run` takes one, and a refusal
-/// that only said so would leave the user to find which token it read as the second. The refusal
-/// comes from the parser, before any app is looked up or launched.
+/// Each token `app run` refuses in its head is named, under the verb's own name: a second name,
+/// text or not, an app name that is not text, whole or after an `=`, and a flag whose name is not
+/// text. A refusal that only said what was wrong would leave the user to find which token it read;
+/// one read through `to_str` named none of these. Each refusal comes from the parser, before any
+/// app is looked up or launched, and every case is checked before the test fails.
 #[test]
-fn app_run_names_the_second_name_it_refuses() {
+fn app_run_names_each_token_it_refuses() {
+    use std::os::unix::ffi::OsStrExt as _;
     let fx = Project::new("app");
-    let out = fx.run(&["app", "run", "nope", "zzz"]);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.code() == Some(2)
-            && stderr.contains("sbx: app run takes a single name, and \"zzz\" is a second one"),
-        "`sbx app run nope zzz` must name the second name it refuses:\n{}",
-        text(&out)
-    );
+    let token = |bytes: &'static [u8]| std::ffi::OsStr::from_bytes(bytes);
+    let rows: [(&[&std::ffi::OsStr], &str); 5] = [
+        (
+            &[token(b"nope"), token(b"zzz")],
+            "sbx: app run takes a single name, and \"zzz\" is a second one",
+        ),
+        (
+            &[token(b"nope"), token(b"caf\xe9")],
+            "sbx: app run takes a single name, and \"caf\\xE9\" is a second one",
+        ),
+        (
+            &[token(b"caf\xe9")],
+            "sbx: app run: an app name must be valid text, and \"caf\\xE9\" is not",
+        ),
+        (
+            &[token(b"a=\xe9")],
+            "sbx: app run: an app name must be valid text, and \"a=\\xE9\" is not",
+        ),
+        (
+            &[token(b"nope"), token(b"--x\xe9")],
+            "sbx: unknown flag \"--x\\xE9\"",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (args, said) in rows {
+        let out = fx
+            .cmd(&["app", "run"])
+            .args(args)
+            .output()
+            .expect("spawn sbx");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() != Some(2) || !stderr.contains(said) {
+            wrong.push(format!("{args:?}: {}", text(&out)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n---\n"));
 }
 
 /// A demo-app fixture with one declared mise tool installed and one undeclared leftover, plus a home
