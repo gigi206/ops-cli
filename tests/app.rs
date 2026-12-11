@@ -2918,6 +2918,27 @@ fn the_config_home_an_app_import_or_show_names_is_written_out() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// The summary line `sbx bundle` prints for a bundle names an unknown section by its key, written
+/// out: the key is the bytes of a file under `bundles/`, held to no charset, so a line break in it
+/// would start a line that reads as sbx's own and an escape sequence would reach the terminal.
+#[test]
+fn the_section_a_bundle_summary_names_is_written_out() {
+    let fx = Project::new("app");
+    fx.write_bundle("x", "\"k\\nsbx: note: forged\\u001b[31m\" = 1\n");
+    let forged = "sbx: note: forged";
+    let out = fx.run(&["bundle"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success()
+            && stdout.contains("section")
+            && stdout.contains("k\\x0asbx: note: forged\\x1b[31m")
+            && !stdout.lines().any(|l| l.starts_with(forged))
+            && !stdout.contains('\x1b'),
+        "{:?}",
+        text(&out)
+    );
+}
+
 /// Run `cmd`, whose refusal is to print `phrase`: what failed, naming the command, when the phrase
 /// is missing or a line starts with `forged`, and nothing otherwise.
 fn forged_or_missing(

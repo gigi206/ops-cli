@@ -346,7 +346,13 @@ fn render_bundles(
             if parts.is_empty() {
                 parts.push("empty".to_string());
             }
-            let _ = writeln!(out, "{n}{name}{r}  {dim}{}{r}", parts.join(", "));
+            // Written out: an unknown section is named by its key, the bytes of a file under
+            // `bundles/`.
+            let _ = writeln!(
+                out,
+                "{n}{name}{r}  {dim}{}{r}",
+                diag::visible(&parts.join(", "))
+            );
             continue;
         }
         let _ = writeln!(out, "{n}{name}{r}");
