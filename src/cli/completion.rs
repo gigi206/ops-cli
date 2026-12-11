@@ -137,13 +137,17 @@ pub(crate) fn complete_cmd(args: &[OsString]) -> ExitCode {
 /// that cannot be offered as a word is one the user can still type in full. The glob, brace and
 /// tilde characters of the rule grammar run nothing and are words people write, so they pass, and
 /// quoting them is the scripts' part.
+///
+/// Nor is a control character offered, a C1 one included, or one that [`diag::reorders`] a line:
+/// the menu shows a candidate and the command line then holds it, and a terminal acts on such a
+/// character wherever it is written instead of showing it.
 fn insertable(name: &str) -> bool {
     name == FILES
         || (!name.is_empty()
             && !name.contains(char::is_whitespace)
             && !name
-                .bytes()
-                .any(|b| b < 0x20 || b == 0x7f || br#""'`$\|&;<>()!#"#.contains(&b)))
+                .chars()
+                .any(|c| c.is_control() || diag::reorders(c) || r#""'`$\|&;<>()!#"#.contains(c)))
 }
 
 /// The candidates for the word under the cursor, sorted, already filtered by the prefix
@@ -2714,6 +2718,32 @@ mod tests {
         ] {
             assert!(insertable(good), "{good:?} must still be offered");
         }
+    }
+
+    /// A candidate is shown in the menu and then held on the command line, and a terminal acts on
+    /// a control character or a character that reorders a line wherever it is written: a C1
+    /// control as much as a C0 one, and a bidi override that would make the line read otherwise
+    /// than it runs. The names a candidate is read from include a rule in the project file and a
+    /// directory entry, neither of which sbx chose.
+    #[test]
+    fn a_candidate_the_terminal_would_act_on_is_never_offered() {
+        let offered: Vec<&str> = [
+            "re:a\u{1b}[31mb",
+            "re:a\u{7f}b",
+            "re:a\u{9b}31mb",
+            "re:a\u{85}b",
+            "re:a\u{202e}b",
+            "re:a\u{2066}b",
+            "re:a\u{200f}b",
+            "re:a\u{2028}b",
+        ]
+        .into_iter()
+        .filter(|bad| insertable(bad))
+        .collect();
+        assert!(
+            offered.is_empty(),
+            "a terminal would act on these as candidates: {offered:?}"
+        );
     }
 
     #[test]
