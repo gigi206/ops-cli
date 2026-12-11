@@ -1017,9 +1017,8 @@ pub(super) fn is_valid_mise_token(token: &str) -> bool {
 }
 
 /// Whether a flake reference names a local source: an explicit local scheme (`path:`, and any
-/// `file:` or `+file:` one) or a bare path nix reads as one (a leading `/`, `.` or `~`). The
-/// declaration is refused on it, and so is the locked url `nix flake metadata` answers for a
-/// declared reference, before it is pinned.
+/// `file:` or `+file:` one) or a bare path nix reads as one (a leading `/`, `.` or `~`). Part of
+/// [`names_a_remote_flake`], which every reference reaching a host-side build passes.
 pub(crate) fn names_a_local_flake_source(reference: &str) -> bool {
     reference.starts_with("path:")
         || reference.starts_with("file:")
@@ -1027,6 +1026,31 @@ pub(crate) fn names_a_local_flake_source(reference: &str) -> bool {
         || reference.starts_with('/')
         || reference.starts_with('.')
         || reference.starts_with('~')
+}
+
+/// Whether `reference` can only name a remote flake: no registry indirection (`flake:<id>`, which
+/// a user's registry can point at a local path), no local source ([`names_a_local_flake_source`]),
+/// both read without regard to case, its scheme leading its flake part, and no `.` or `..`
+/// segment there. nix reads a reference it cannot take as a remote one as a path under the
+/// directory it runs in, and this shape is what bounds that path (see
+/// [`crate::store::flake_ref_command`]).
+///
+/// One predicate for every place a reference reaches a host-side build: the declaration, the locked
+/// url `nix flake metadata` answers before it is pinned, and the lock line read back. It holds the
+/// shape alone, never the declaration's charset: a locked url carries a `%`-encoded `narHash` that
+/// no declaration spells. Plaintext `http://` is not part of it either: the declaration refuses it
+/// unless `allow_insecure_http` admits it, a setting the lock reader does not have.
+pub(crate) fn names_a_remote_flake(reference: &str) -> bool {
+    let flake = reference
+        .split_once('#')
+        .map_or(reference, |(flake, _)| flake);
+    let lower = reference.to_ascii_lowercase();
+    !lower.starts_with("flake:")
+        && !names_a_local_flake_source(&lower)
+        && leads_with_a_scheme(flake)
+        && !flake
+            .split(['/', '?', '&', '='])
+            .any(|s| s == "." || s == "..")
 }
 
 /// Whether `flake` begins with a URI scheme and its `:`, before any `/`: a letter, then letters,
@@ -1071,19 +1095,8 @@ fn leads_with_a_scheme(flake: &str) -> bool {
 /// capitalised spellings on their own, an unsupported input or a git remote helper that does not
 /// exist, and the refusal does not lean on that staying true.
 fn is_valid_flake_ref(reference: &str, allow_insecure_http: bool) -> bool {
-    let flake = reference
-        .split_once('#')
-        .map_or(reference, |(flake, _)| flake);
     let lower = reference.to_ascii_lowercase();
-    if reference.is_empty()
-        || reference.starts_with('-')
-        || lower.starts_with("flake:")
-        || names_a_local_flake_source(&lower)
-        || !leads_with_a_scheme(flake)
-        || flake
-            .split(['/', '?', '&', '='])
-            .any(|s| s == "." || s == "..")
-    {
+    if reference.is_empty() || reference.starts_with('-') || !names_a_remote_flake(reference) {
         return false;
     }
     // Plaintext transport, refused in the same shape the local schemes above are — a bare

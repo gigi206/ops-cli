@@ -93,6 +93,11 @@ fn split_attr(reference: &str) -> (&str, Option<&str>) {
 /// if [`write_pins`] would write it back: every field one, the declared reference included, or a
 /// roll would carry what it read to a write that refuses it.
 ///
+/// A line whose locked reference names no remote flake ([`crate::config::names_a_remote_flake`])
+/// is dropped too, and the declared reference builds in its place: [`resolve`] held what nix
+/// answered to that shape before writing it, so such a line is not one it wrote, and the
+/// declaration was held to the same shape.
+///
 /// Any other failure to read the lock is an error. Read as "nothing pinned", it would have a launch
 /// build every `flake:` package at its latest upstream revision, and `sbx upgrade` rewrite the lock
 /// from what it resolved alone, dropping every pin it did not roll: the unpinning the pin model
@@ -125,6 +130,7 @@ pub(crate) fn pins(layout: &Layout, project_id: &str) -> io::Result<BTreeMap<Str
             && is_locked_ref(declared)
             && is_rev(rev)
             && is_locked_ref(locked)
+            && crate::config::names_a_remote_flake(locked)
         {
             entries.insert(
                 declared.to_string(),
@@ -253,11 +259,12 @@ fn resolve(nix: &Path, layout: &Layout, reference: &str) -> io::Result<FlakePin>
         .and_then(serde_json::Value::as_str)
         .filter(|u| is_locked_ref(u))
         .ok_or_else(|| io::Error::other(format!("{base} resolved to no usable locked url")))?;
-    // The last place a local source can be refused before it is pinned and built host-side: the
-    // declaration was refused on one, and so is what nix answered for it.
-    if crate::config::names_a_local_flake_source(url) {
+    // The last place a reference can be refused before it is pinned and built host-side: the
+    // declaration was held to this shape, and so is what nix answered for it.
+    if !crate::config::names_a_remote_flake(url) {
         return Err(io::Error::other(format!(
-            "{base} resolved to a local source, `{url}`, which a `flake:` package never builds from"
+            "{base} resolved to `{url}`, which names no remote source a `flake:` package \
+             builds from"
         )));
     }
     let locked_ref = match attr {
@@ -542,6 +549,48 @@ mod tests {
         assert_eq!(cwd.trim_end(), "/");
     }
 
+    /// A lock line is read back only when its locked reference names a remote flake, the shape
+    /// `resolve` held it to before writing it: a line naming a local source, a path with no scheme,
+    /// or a `..` segment is dropped, and the declared reference builds in its place. The shape nix
+    /// answers, a `%`-encoded `narHash` and a fragment, is kept. Every line is checked before the
+    /// test fails.
+    #[test]
+    fn a_lock_line_naming_no_remote_flake_is_dropped() {
+        let data = TmpDir::new();
+        let layout = Layout::under(data.path());
+        let id = "0123456789abcdef";
+        let path = lock_path(&layout, id).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let kept = format!(
+            "github:o/r/{REV}?narHash=sha256-t1cU1hUQKunPRSGjTMoygHZmmYOl7IYCU2WGr528/qM%3D#default"
+        );
+        let dropped = [
+            "path:/srv/x#z",
+            "a/b/x:y#z",
+            "github:o/r/../../x#z",
+            "flake:nixpkgs#z",
+        ];
+        let mut body = format!("github:o/kept#default\t{REV}\t{kept}\n");
+        for (i, locked) in dropped.iter().enumerate() {
+            body.push_str(&format!("github:o/d{i}#z\t{REV}\t{locked}\n"));
+        }
+        std::fs::write(&path, body).unwrap();
+        let read = pins(&layout, id).unwrap();
+        let mut wrong = Vec::new();
+        let got = read
+            .get("github:o/kept#default")
+            .map(|pin| pin.locked_ref.clone());
+        if got.as_deref() != Some(kept.as_str()) {
+            wrong.push(format!("the line nix shapes was not kept: {got:?}"));
+        }
+        for (i, locked) in dropped.iter().enumerate() {
+            if read.contains_key(&format!("github:o/d{i}#z")) {
+                wrong.push(format!("`{locked}` was read back"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// What `resolve` pins is checked whole before it is: a reference whose attribute would break
     /// its lock line is refused, and so is a locked url naming a local source, the last place one
     /// can be stopped before a launch builds it host-side. Every shape is checked before the test
@@ -556,6 +605,10 @@ mod tests {
             ("github:o/r#a b", format!("github:o/r/{REV}")),
             ("github:o/r", format!("git+file:///srv/r?rev={REV}")),
             ("github:o/r", format!("path:/srv/r?rev={REV}")),
+            ("github:o/r", format!("PATH:/srv/r?rev={REV}")),
+            ("github:o/r", format!("a/b/x:y?rev={REV}")),
+            ("github:o/r", format!("github:o/r/../../x/{REV}")),
+            ("github:o/r", format!("flake:x?rev={REV}")),
         ] {
             let nix = data.path().join("nix");
             crate::testutil::write_script(
