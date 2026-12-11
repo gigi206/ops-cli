@@ -55,13 +55,14 @@ launch:
   `cage_env` to it. A protocol whose clients compute the path themselves says so
   with `at_host_path`, and the socket is then stood at the address of the resource
   it fences: the one the config named, still never one the manifest chose.
-- **`cage_env` passes the reserved-key barrier** an untrusted project's `[env]`
-  meets. A broker points a client at its socket; names like `LD_PRELOAD` or `PATH`
-  load code in the cage instead. The variables sbx sets itself to point the cage at
-  a channel of its own are refused too (`SSH_AUTH_SOCK`, `PULSE_SERVER`,
-  `DBUS_SESSION_BUS_ADDRESS`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`): a broker that
-  took one would stand in for that channel. Every name must be valid, and each named
-  once across `cage_env` and `cage_env_dir`.
+- **`cage_env` and `cage_env_dir` pass the reserved-key barrier** an untrusted
+  project's `[env]` meets. A broker points a client at its socket; names like
+  `LD_PRELOAD` or `PATH` load code in the cage instead. The variables sbx sets
+  itself to point the cage at a channel of its own are refused too
+  (`SSH_AUTH_SOCK`, `PULSE_SERVER`, `DBUS_SESSION_BUS_ADDRESS`, `WAYLAND_DISPLAY`,
+  `XDG_RUNTIME_DIR`): a broker that took one would stand in for that channel.
+  Every name must be valid, and each named once across `cage_env` and
+  `cage_env_dir`.
   `socket_name` defaults to `<plugin>.sock`: a file name only, never a path (empty,
   `/`, `.`, `..` and control characters refused, the default included), and at most
   100 bytes, so a socket path can still hold a directory. The plugin's own `name` is held

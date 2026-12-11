@@ -66,8 +66,8 @@ pub(crate) const MAX_HOST_DEADLINE_SECS: i64 = 600;
 const MAX_SOCKET_NAME: usize = 100;
 
 /// Cage variables sbx sets itself, to point a client at a channel it stands up. A broker
-/// plugin's `cage_env` may not claim one: it would put its own socket where sbx's channel
-/// belongs, and the client would never know it was talking to something else.
+/// plugin's `cage_env` or `cage_env_dir` may not claim one: it would put its own socket where
+/// sbx's channel belongs, and the client would never know it was talking to something else.
 ///
 /// The list is [`crate::sandbox::CHANNEL_ENV_KEYS`], whose entries are taken from where sbx sets
 /// each one, so the two cannot drift apart silently.
@@ -369,10 +369,17 @@ pub(super) fn validate(
             socket_name.len()
         ));
     }
-    let all_env: Vec<&String> = raw.cage_env.iter().chain(raw.cage_env_dir.iter()).collect();
-    for (i, key) in all_env.iter().enumerate() {
+    // Each variable with the field that declares it, so a refusal sends the manifest's author to
+    // the list the name is in.
+    let all_env: Vec<(&str, &String)> = raw
+        .cage_env
+        .iter()
+        .map(|key| ("cage_env", key))
+        .chain(raw.cage_env_dir.iter().map(|key| ("cage_env_dir", key)))
+        .collect();
+    for (i, &(field, key)) in all_env.iter().enumerate() {
         if !is_valid_env_key(key) {
-            return Err(format!("`cage_env` has an invalid variable name `{key}`"));
+            return Err(format!("`{field}` has an invalid variable name `{key}`"));
         }
         // The same barrier an untrusted project's `[env]` meets. A broker plugin is installed
         // deliberately and is in the trusted computing base, but the variables it sets land in the
@@ -380,7 +387,7 @@ pub(super) fn validate(
         // path in `LD_PRELOAD` or `PATH` is not a broker declaring its endpoint.
         if is_reserved(key) {
             return Err(format!(
-                "`cage_env` names the reserved variable `{key}` — a broker points a client at its \
+                "`{field}` names the reserved variable `{key}` — a broker points a client at its \
                  socket, and these names load code in the cage rather than carry a path"
             ));
         }
@@ -392,11 +399,11 @@ pub(super) fn validate(
         // answering the ssh-agent protocol in place of the broker that was actually granted.
         if SBX_OWNED_CAGE_ENV.contains(&key.as_str()) {
             return Err(format!(
-                "`cage_env` names `{key}`, which sbx sets itself to point the cage at a channel \
+                "`{field}` names `{key}`, which sbx sets itself to point the cage at a channel \
                  of its own — a plugin cannot stand in for one the config granted"
             ));
         }
-        if all_env[..i].contains(key) {
+        if all_env[..i].iter().any(|&(_, earlier)| earlier == key) {
             return Err(format!(
                 "`{key}` is named twice across `cage_env` and `cage_env_dir` — one variable, one \
                  declaration"
@@ -835,6 +842,52 @@ mod tests {
         )
         .expect_err("neither form named");
         assert!(err.contains("cage_env"), "{err}");
+    }
+
+    /// A refused cage variable is named with the field that declares it: `cage_env_dir` is held to
+    /// the barriers `cage_env` is, and a refusal that named the other list sent the manifest's
+    /// author to look in it. One row per barrier, in each field.
+    #[test]
+    fn a_refused_cage_variable_is_named_with_the_field_that_declares_it() {
+        let barriers = [
+            ("an invalid name", "1BAD", "has an invalid variable name"),
+            (
+                "a reserved name",
+                "LD_PRELOAD",
+                "names the reserved variable",
+            ),
+            (
+                "a channel of sbx's",
+                crate::sandbox::sshagent::AUTH_SOCK_ENV,
+                "which sbx sets itself",
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (what, key, says) in barriers {
+            for field in ["cage_env", "cage_env_dir"] {
+                let declared = vec![key.to_string()];
+                let raw = if field == "cage_env" {
+                    RawBroker {
+                        cage_env: declared,
+                        ..raw()
+                    }
+                } else {
+                    RawBroker {
+                        cage_env: Vec::new(),
+                        cage_env_dir: declared,
+                        ..raw()
+                    }
+                };
+                match validate(raw, "fake", valid_key, reserved) {
+                    Ok(_) => wrong.push(format!("{what} in `{field}` was accepted")),
+                    Err(e) if !e.contains(says) || !e.starts_with(&format!("`{field}` ")) => {
+                        wrong.push(format!("{what} in `{field}`: {e}"));
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// The other substitution: taking the name sbx uses for a broker it stood up itself would put
