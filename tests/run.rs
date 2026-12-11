@@ -3968,9 +3968,10 @@ fn a_network_allowlist_filters_egress_through_the_proxy() {
         "net stats failed: {}",
         String::from_utf8_lossy(&stats.stderr)
     );
-    let v: serde_json::Value =
-        serde_json::from_slice(&stats.stdout).expect("net stats --json is valid JSON");
-    let rows = v["stats"].as_array().expect("a stats array");
+    let v = common::json_of(&stats);
+    let Some(rows) = v["stats"].as_array() else {
+        panic!("`sbx net stats --json` printed no `stats` array:\n{v:#}");
+    };
     let count = |host: &str, bucket: &str| -> u64 {
         rows.iter()
             .find(|r| r["host"] == host)
@@ -4309,8 +4310,7 @@ fn a_client_that_ignores_the_proxy_variables_is_judged_by_the_proxy_through_the_
         "net stats failed: {}",
         String::from_utf8_lossy(&stats.stderr)
     );
-    let v: serde_json::Value =
-        serde_json::from_slice(&stats.stdout).expect("net stats --json is valid JSON");
+    let v = common::json_of(&stats);
     assert!(
         v["resolutions"].as_u64().unwrap_or(0) >= 1,
         "the names the tap answered must be counted down its report channel: {}",
