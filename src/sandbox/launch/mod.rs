@@ -1568,7 +1568,7 @@ fn mise_tools(prep: &Prepared) -> Result<super::packages::Provisioned, ExitCode>
         &prep.layout,
         &prep.cwd,
         &mise_cfg.files,
-        mise_cfg.state == crate::trust::TrustState::Trusted,
+        mise_cfg.state,
         &super::nixhub::current_system(),
     )
     .map_err(|e| {

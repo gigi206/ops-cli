@@ -698,7 +698,7 @@ never-trusted one):
 |---|---|---|
 | `Trusted` | the package is honoured (built / installed) | nothing: the pin was recorded |
 | `Changed` (trusted before, edited since) | **the launch stops** until the project is re-approved | ``.sbx.toml, or a file its trust covers, changed since it was trusted, so its security fields are held back: review what changed and re-approve it with `sbx trust` `` |
-| `Untrusted` (never trusted) | the package is dropped, with a warning | ``.sbx.toml: withholding package `<name>` (untrusted — run `sbx trust`)`` |
+| `Untrusted` (never trusted) | the package is dropped, with a warning | ``.sbx.toml: withholding package(s) `<name>`, … (untrusted — run `sbx trust`)`` |
 
 The `Changed` row is the one that surprises operators: a previously-trusted project's security
 fields are held back on the first byte-edit (the gate is the direnv model: the whole file is

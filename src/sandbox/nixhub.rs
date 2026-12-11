@@ -219,6 +219,30 @@ pub(crate) fn current_system() -> String {
     format!("{}-linux", std::env::consts::ARCH)
 }
 
+/// The warning for the `nix:` tools of `tools` withheld for want of trust under `state`, or
+/// `None` when nothing is withheld: one line naming them all and closing on the reason and its
+/// remedy (`crate::config::untrusted_reason`), the close a trust drop is recognised by. One line
+/// rather than one per tool, for the reason [`super::packages::withheld`] gives.
+fn withheld_line(tools: &[NixTool], state: crate::trust::TrustState) -> Option<String> {
+    (state != crate::trust::TrustState::Trusted && !tools.is_empty()).then(|| {
+        let names: Vec<String> = tools.iter().map(|t| format!("`{}`", t.pkg)).collect();
+        format!(
+            "withholding nix tool(s) {} ({})",
+            names.join(", "),
+            crate::config::untrusted_reason(state)
+        )
+    })
+}
+
+/// [`withheld_line`] for the mise files `files`, read the way [`provision`] reads them: what a
+/// launch announces for the `nix:` tools [`provision`] withholds.
+pub(crate) fn withheld(
+    files: &[(String, Vec<u8>)],
+    state: crate::trust::TrustState,
+) -> Option<String> {
+    withheld_line(&parse_nix_tools(files).nix, state)
+}
+
 /// Provision a trusted project's declared `nix:` tools into sbx's store and report the
 /// `bin` directories to prepend to the sandbox PATH, plus a warning for any malformed
 /// `nix:` token. Resolution is cached in a per-project lock so nixhub is queried once
@@ -235,7 +259,7 @@ pub(crate) fn provision(
     layout: &Layout,
     project: &Path,
     files: &[(String, Vec<u8>)],
-    trusted: bool,
+    state: crate::trust::TrustState,
     system: &str,
 ) -> io::Result<Provisioned> {
     let declared = parse_nix_tools(files);
@@ -247,13 +271,8 @@ pub(crate) fn provision(
             "tool `{token}` has a malformed `nix:` name or version and cannot be resolved — fix the declaration or use `[packages]`"
         ));
     }
-    if !trusted {
-        for tool in &declared.nix {
-            warnings.push(format!(
-                "withholding nix tool `{}` (project untrusted — run `sbx trust`)",
-                tool.pkg
-            ));
-        }
+    if state != crate::trust::TrustState::Trusted {
+        warnings.extend(withheld_line(&declared.nix, state));
         return Ok(Provisioned {
             bins: Vec::new(),
             roots: Vec::new(),
@@ -1197,7 +1216,7 @@ mod tests {
             &layout,
             project.path(),
             &files(&[("mise.toml", "[tools]\n")]),
-            true,
+            crate::trust::TrustState::Trusted,
             &current_system(),
         )
         .expect("an empty declaration provisions nothing and fails nothing");
@@ -1242,7 +1261,7 @@ mod tests {
                 &layout,
                 project.path(),
                 &[(name.to_string(), bytes.clone())],
-                true,
+                crate::trust::TrustState::Trusted,
                 &current_system(),
             )
             .expect("a declaration that cannot be read provisions nothing and fails nothing");
@@ -1330,7 +1349,7 @@ mod tests {
             &layout,
             project.path(),
             &files(&[("mise.toml", "[tools]\n")]),
-            false,
+            crate::trust::TrustState::Untrusted,
             &current_system(),
         )
         .expect("an untrusted project provisions nothing and fails nothing");
@@ -1812,8 +1831,15 @@ mod resolve_tests {
         )];
 
         // untrusted: nothing is realised — the nix tool is withheld, the malformed one warned
-        let out = provision(&nix, &layout, proj.path(), &files, false, &current_system())
-            .expect("untrusted provisioning withholds rather than failing");
+        let out = provision(
+            &nix,
+            &layout,
+            proj.path(),
+            &files,
+            crate::trust::TrustState::Untrusted,
+            &current_system(),
+        )
+        .expect("untrusted provisioning withholds rather than failing");
         assert!(
             out.bins.is_empty(),
             "an untrusted project provisions no tools"
@@ -1837,7 +1863,14 @@ mod resolve_tests {
         );
 
         // trusted: jq is resolved via nixhub and realised onto a bin dir (needs the net)
-        let out = match provision(&nix, &layout, proj.path(), &files, true, &current_system()) {
+        let out = match provision(
+            &nix,
+            &layout,
+            proj.path(),
+            &files,
+            crate::trust::TrustState::Trusted,
+            &current_system(),
+        ) {
             Ok(v) => v,
             Err(e) => {
                 skip_unreachable!("skipping nix-tool provisioning: {e}");
@@ -1879,7 +1912,7 @@ mod resolve_tests {
             &layout,
             proj.path(),
             &files,
-            false,
+            crate::trust::TrustState::Untrusted,
             &current_system(),
         )
         .expect("untrusted provisioning withholds rather than failing, touching no nix");

@@ -1941,3 +1941,113 @@ fn the_paths_a_launch_names_in_its_diagnostics_are_written_out() {
         .collect();
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// Every withholding of a launch is announced as a trust drop, and only those: the resolution's own
+/// drops first, then one line for the withheld packages and one for the `nix:` tools of a cage that
+/// equips, each closing on its verdict's reason so the notifier and the detached log both read it
+/// as one. Read off the resolution's warnings alone, an untrusted project's withheld packages and
+/// tools would reach neither. A cage that does not equip withholds no `nix:` tool, a trusted
+/// project withholds nothing, and a mise file held back announces nothing of its own. Every case is
+/// checked before the test fails.
+#[test]
+fn every_withholding_of_a_launch_is_announced_as_a_trust_drop() {
+    use crate::trust::TrustState;
+    let gpu = ".sbx.toml: ignoring `gpu` posture (untrusted — run `sbx trust`)";
+    let cfg_for = |state: TrustState| {
+        let mut cfg = crate::testutil::resolved_channels(None, None);
+        cfg.warnings = vec![
+            "sbx.toml: ignoring unknown notify event `egress`".to_string(),
+            gpu.to_string(),
+        ];
+        for (name, verdict) in [
+            ("hello", state),
+            ("node", TrustState::Trusted),
+            ("figlet", state),
+        ] {
+            cfg.packages.push(crate::config::Package {
+                name: name.into(),
+                backend: crate::config::Backend::Nix(name.into()),
+                state: verdict,
+                libs: Vec::new(),
+                main: String::new(),
+            });
+        }
+        cfg.mise = Some(crate::config::MiseConfig {
+            name: ".mise.toml".into(),
+            state,
+            files: vec![(
+                ".mise.toml".into(),
+                b"[tools]\n\"nix:jq\" = \"1.7\"\n\"nix:ripgrep\" = \"14\"\nnode = \"20\"\n"
+                    .to_vec(),
+            )],
+        });
+        cfg
+    };
+    let mut wrong = Vec::new();
+    for (state, reason) in [
+        (TrustState::Untrusted, "(untrusted — run `sbx trust`)"),
+        (
+            TrustState::Changed,
+            "(changed since it was trusted — re-run `sbx trust`)",
+        ),
+    ] {
+        let want = [
+            gpu.to_string(),
+            format!(".sbx.toml: withholding package(s) `hello`, `figlet` {reason}"),
+            format!("withholding nix tool(s) `jq`, `ripgrep` {reason}"),
+        ];
+        let drops = trust_drops(&cfg_for(state), true);
+        if drops != want {
+            wrong.push(format!("{state:?}, equipped: {drops:#?}"));
+        }
+        if let Some(missed) = drops.iter().find(|w| !crate::config::is_trust_drop(w)) {
+            wrong.push(format!("{state:?}: not read as a trust drop: {missed}"));
+        }
+        let drops = trust_drops(&cfg_for(state), false);
+        if drops != want[..2] {
+            wrong.push(format!("{state:?}, not equipped: {drops:#?}"));
+        }
+    }
+    let trusted = trust_drops(&cfg_for(TrustState::Trusted), true);
+    if trusted != [gpu.to_string()] {
+        wrong.push(format!("trusted: {trusted:#?}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Each trust drop of a launch reaches the notifier as an announcement of its own.
+#[test]
+fn each_trust_drop_of_a_launch_is_announced() {
+    use crate::notify::{NotifyMode, NotifyPolicy};
+    use crate::sandbox::notify_sink::{Notifier, Sink};
+    use std::sync::{Arc, Mutex};
+    struct Seen(Arc<Mutex<Vec<String>>>);
+    impl Sink for Seen {
+        fn deliver(
+            &mut self,
+            summary: &str,
+            body: &str,
+            _: Option<u32>,
+        ) -> Result<Option<u32>, ()> {
+            self.0.lock().unwrap().push(format!("{summary}\n{body}"));
+            Ok(None)
+        }
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let notifier = Notifier::recording(
+        NotifyPolicy::uniform(NotifyMode::Always),
+        Box::new(Seen(Arc::clone(&seen))),
+    );
+    let drops = [
+        ".sbx.toml: withholding package(s) `hello` (untrusted — run `sbx trust`)".to_string(),
+        "withholding nix tool(s) `jq` (untrusted — run `sbx trust`)".to_string(),
+    ];
+    announce_trust_drops(&notifier, &drops);
+    // The notifier's drop delivers what it holds.
+    drop(notifier);
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        seen.len() == 2 && seen[0].contains("`hello`") && seen[1].contains("`jq`"),
+        "{seen:#?}"
+    );
+}

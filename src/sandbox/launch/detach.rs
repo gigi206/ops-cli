@@ -148,12 +148,13 @@ fn detached_child(
         }
     };
 
-    // What the trust gate dropped went to the launching terminal, which this session is about to
-    // lose. Note it in the log while the warnings are still in hand and before the agent's own
-    // output starts, so the record survives the terminal that carried the announcement.
+    // What the launch dropped or withheld for want of trust went to the launching terminal, which
+    // this session is about to lose. Note it in the log while the warnings are still in hand and
+    // before the agent's own output starts, so the record survives the terminal that carried the
+    // announcement.
     note_trust_drops(
         &log,
-        &prep.cfg.warnings,
+        &super::build::trust_drops(&prep.cfg, prep.equips),
         guard.as_ref().and_then(|g| g.notify_sink.as_deref()),
     );
 
@@ -544,13 +545,13 @@ fn note_trust_drops(
 ///
 /// `needles` redacts each note the way [`crate::sandbox::notify_sink`] redacts the very same string
 /// on its way to the desktop. A trust-drop warning quotes what the project file spells: a bind's
-/// path, the name of a bundle, of a package, of a `[broker.*]` or `[plugin.*]` table. The project
-/// tree is writable from the cage, so a note can repeat whatever the cage wrote there, and the
-/// redaction keeps a credential of the needle set out of the log as it keeps it out of the
-/// notification. [`crate::config::is_trust_drop`] matches on the remedy a warning closes on rather
-/// than on any one reason's wording, so a producer added later flows into this writer without
-/// anyone revisiting it. A launch that needs no guard carries no needle set, and then the note goes
-/// out as the terminal already had it.
+/// path, the name of a bundle, of a package, of a `nix:` tool, of a `[broker.*]` or `[plugin.*]`
+/// table. The project tree is writable from the cage, so a note can repeat whatever the cage wrote
+/// there, and the redaction keeps a credential of the needle set out of the log as it keeps it out
+/// of the notification. [`crate::config::is_trust_drop`] matches on the remedy a warning closes on
+/// rather than on any one reason's wording, so a producer added later flows into this writer
+/// without anyone revisiting it. A launch that needs no guard carries no needle set, and then the
+/// note goes out as the terminal already had it.
 ///
 /// The lock is taken through [`crate::sandbox::locks::read_locked`], not `read().ok()`. This is the second
 /// reader of a set whose [`Needles`](crate::sandbox::notify_sink::Needles) doc calls the delivery thread its

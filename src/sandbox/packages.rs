@@ -50,27 +50,46 @@ pub(crate) struct Provisioned {
 }
 
 /// Split declared packages into the ones admitted for provisioning and the warnings
-/// for those withheld. A package is admitted when the layer that supplied its value
-/// is trusted; an untrusted project's tools are held back with an actionable hint.
+/// for those withheld ([`withheld`]). A package is admitted when the layer that supplied its
+/// value is trusted; an untrusted project's tools are held back with an actionable hint.
 ///
 /// Pure, so `sbx config` could show the same verdict without touching nix.
 fn admit(packages: &[Package]) -> (Vec<&Package>, Vec<String>) {
-    let mut admitted = Vec::new();
-    let mut warnings = Vec::new();
-    for p in packages {
-        if p.state == TrustState::Trusted {
-            admitted.push(p);
-        } else {
-            // Only a project can be non-trusted (global is trusted by location), and
-            // the message distinguishes a changed project from a never-trusted one.
-            warnings.push(format!(
-                "{PROJECT_CONFIG}: withholding package `{}` ({})",
-                p.name,
-                untrusted_reason(p.state)
-            ));
+    let admitted = packages
+        .iter()
+        .filter(|p| p.state == TrustState::Trusted)
+        .collect();
+    (admitted, withheld(packages))
+}
+
+/// The warnings for the packages of `packages` withheld for want of trust: one line per verdict
+/// that withheld any, naming each package and closing on the reason and its remedy
+/// ([`untrusted_reason`]), the close a trust drop is recognised by. Only a project can be
+/// non-trusted (global is trusted by location), and the reason tells a changed project from a
+/// never-trusted one.
+///
+/// One line rather than one per package: a launch announces each line as a `Trust` notification,
+/// and the file that declares the packages is one the cage can write. Provisioning prints these
+/// lines and the launch announces the same ones, both from this function.
+pub(crate) fn withheld(packages: &[Package]) -> Vec<String> {
+    let mut by_reason: Vec<(&str, Vec<String>)> = Vec::new();
+    for p in packages.iter().filter(|p| p.state != TrustState::Trusted) {
+        let reason = untrusted_reason(p.state);
+        let name = format!("`{}`", p.name);
+        match by_reason.iter_mut().find(|(r, _)| *r == reason) {
+            Some((_, names)) => names.push(name),
+            None => by_reason.push((reason, vec![name])),
         }
     }
-    (admitted, warnings)
+    by_reason
+        .into_iter()
+        .map(|(reason, names)| {
+            format!(
+                "{PROJECT_CONFIG}: withholding package(s) {} ({reason})",
+                names.join(", ")
+            )
+        })
+        .collect()
 }
 
 /// Provision every admitted package into sbx's store against `nixpkgs`, rooting
@@ -565,7 +584,7 @@ mod tests {
             ["node", "ripgrep"],
             "only trusted tools are admitted"
         );
-        assert_eq!(warnings.len(), 2, "one warning per withheld tool");
+        assert_eq!(warnings.len(), 2, "one warning per verdict");
         // the never-trusted one points at first approval...
         let py = warnings.iter().find(|w| w.contains("python")).unwrap();
         assert!(py.contains("untrusted") && py.contains("sbx trust"));

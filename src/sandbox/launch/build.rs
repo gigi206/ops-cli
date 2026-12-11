@@ -1017,7 +1017,44 @@ fn record_wiring(
     ))
 }
 
-/// Stand up the refusal notifier (`[notify]`) and announce what the trust gate already dropped.
+/// Every warning of a launch configured by `cfg` that drops or withholds something for want of
+/// trust, in the order the launch prints them: the trust drops among the resolution's own warnings,
+/// then the line for the packages provisioning withholds, and the one for the `nix:` tools a cage
+/// that `equips` withholds. Each is the line its producer prints, from the same function and the
+/// same inputs, so what the launch announces is what the terminal read.
+///
+/// What the notifier and a detached session's log both read. The packages and tools the launcher
+/// withholds are not among the resolution's warnings, so a filter on
+/// [`crate::config::is_trust_drop`] over those alone would announce neither.
+pub(super) fn trust_drops(cfg: &crate::config::Resolved, equips: bool) -> Vec<String> {
+    let mut drops: Vec<String> = cfg
+        .warnings
+        .iter()
+        .filter(|w| crate::config::is_trust_drop(w))
+        .cloned()
+        .collect();
+    drops.extend(crate::sandbox::packages::withheld(&cfg.packages));
+    if let Some(mise) = cfg.mise.as_ref().filter(|_| equips) {
+        drops.extend(crate::sandbox::nixhub::withheld(&mise.files, mise.state));
+    }
+    drops
+}
+
+/// Announce each of `drops` on `notifier` as a `Trust` notification.
+fn announce_trust_drops(notifier: &crate::sandbox::notify_sink::Notifier, drops: &[String]) {
+    for warning in drops {
+        notifier.block(crate::notify::Block {
+            event: crate::notify::NotifyEvent::Trust,
+            subject: warning.clone(),
+            reason: "not-trusted".to_string(),
+            detail: String::new(),
+            fix: "sbx trust".to_string(),
+        });
+    }
+}
+
+/// Stand up the refusal notifier (`[notify]`) and announce what this launch drops or withholds for
+/// want of trust ([`trust_drops`]).
 ///
 /// First, because it must exist before the first lens that can refuse anything: the exec
 /// supervisor below takes it, and nothing may be refused in the gap. The credential set it redacts
@@ -1064,20 +1101,10 @@ fn notify_wiring(
     // carrying it is not trusted. Announced here, once the notifier exists, because the symptom
     // otherwise arrives much later and in disguise — a cage that is not shaped the way its config
     // plainly reads, with the explanation buried in the launch's warning list.
-    for warning in prep
-        .cfg
-        .warnings
-        .iter()
-        .filter(|w| crate::config::is_trust_drop(w))
-    {
-        notify_wiring.notifier.block(crate::notify::Block {
-            event: crate::notify::NotifyEvent::Trust,
-            subject: warning.clone(),
-            reason: "not-trusted".to_string(),
-            detail: String::new(),
-            fix: "sbx trust".to_string(),
-        });
-    }
+    announce_trust_drops(
+        &notify_wiring.notifier,
+        &trust_drops(&prep.cfg, prep.equips),
+    );
 
     notify_wiring
 }

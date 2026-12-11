@@ -177,7 +177,8 @@ and both are written before the agent's first byte:
 ```
 
 The first is the session header described above. The second appears once per security field
-[the trust gate](../concepts/trust) dropped from that launch, and it is there because
+[the trust gate](../concepts/trust) dropped from that launch, once for the packages it withheld
+and once for its withheld `nix:` tools. It is there because
 otherwise nothing would keep it: sbx states its dropped fields on the terminal that started the
 session, before redirecting to this file, so a session detached overnight announces them to a
 terminal nobody is watching. This note is the only record that outlives it. A foreground

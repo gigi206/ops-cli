@@ -17,8 +17,9 @@
 //!
 //! The refusal wording lives here for the same reason. A dropped field is visible to a user only as
 //! the sentence that says so, and there is more than one producer of that sentence — the gate's own
-//! refusal, the dropped binds, and the launcher's withheld package — so the close they must all end
-//! on, and [`is_trust_drop`] that reads it, sit beside them instead of hundreds of lines away.
+//! refusal, the dropped binds, and the packages and `nix:` tools the launcher withholds — so the
+//! close they must all end on, and [`is_trust_drop`] that reads it, sit beside them instead of
+//! hundreds of lines away.
 
 use super::*;
 
@@ -195,10 +196,11 @@ const BINDS_CHANGED_REMEDY: &str = "re-run `sbx trust` to review and re-approve"
 /// Whether a resolution warning is a security field dropped for want of trust.
 ///
 /// Read off the warning's close, where every producer puts its remedy: [`refuse_untrusted`] ends on
-/// the reason [`untrusted_reason`] gives, in parentheses, [`dropped_binds_warning`] on a remedy of
-/// its own, and a project table dropped whole on [`TRUSTED_PROJECT_ONLY`]. Each producer writes its
-/// close from the constant read here, so the two cannot drift apart. The remedy and not the wording
-/// of any one reason, because a producer recognised by nothing is a dropped field the launch never
+/// the reason [`untrusted_reason`] gives, in parentheses, and so does the launcher's line for the
+/// packages or `nix:` tools it withholds; [`dropped_binds_warning`] ends on a remedy of its own,
+/// and a project table dropped whole on [`TRUSTED_PROJECT_ONLY`]. Each producer writes its close
+/// from the constant read here, so the two cannot drift apart. The remedy and not the wording of
+/// any one reason, because a producer recognised by nothing is a dropped field the launch never
 /// announces — a failure of **silence**, the one thing nothing else catches. A test pins every
 /// producer against this.
 ///
