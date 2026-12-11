@@ -2327,7 +2327,12 @@ fn hex_digit(c: u8) -> Result<u8, String> {
         // pins it exactly, and a plugin author is told at once instead of on the one input whose
         // round trip differs.
         b'A'..=b'F' => Err(format!("uppercase digit `{}`", c as char)),
-        _ => Err(format!("`{}` is not a hex digit", c as char)),
+        // Written out unless printable ASCII: the field is the plugin's to fill, and the first byte
+        // of a UTF-8 sequence cited as a `char` would show as a letter nobody wrote.
+        _ => Err(format!(
+            "`{}` is not a hex digit",
+            crate::diag::visible_byte(c)
+        )),
     }
 }
 
@@ -3588,6 +3593,17 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
             .unwrap()["dir"],
             "query-reply"
         );
+    }
+
+    /// A refused `data` field names the byte it stopped on, and that byte is the plugin's to
+    /// choose: cited as a `char`, the first byte of a UTF-8 sequence would show as a Latin-1 letter
+    /// nobody wrote, and a line break would end the message. A byte that is not printable ASCII is
+    /// written out.
+    #[test]
+    fn a_non_hex_byte_in_data_is_named_written_out() {
+        assert_eq!(from_hex("abé").unwrap_err(), "`\\xc3` is not a hex digit");
+        assert_eq!(from_hex("a\n").unwrap_err(), "`\\x0a` is not a hex digit");
+        assert_eq!(from_hex("zz").unwrap_err(), "`z` is not a hex digit");
     }
 
     /// A frame is opaque to sbx, so the one thing the encoding must never do is change it.

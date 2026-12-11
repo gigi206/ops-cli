@@ -47,6 +47,18 @@ pub(crate) fn visible_path(path: &std::path::Path) -> String {
     visible(&path.display().to_string())
 }
 
+/// One byte of an input sbx refused, as a message names it: itself when it is printable ASCII,
+/// else `\xNN`, the form [`visible`] gives a control character. A decoder that stops on a byte
+/// does not cite it as a `char`: the first byte of a UTF-8 sequence would show as a Latin-1 letter
+/// nobody wrote, and a line break would end the message.
+pub(crate) fn visible_byte(b: u8) -> String {
+    if b.is_ascii_graphic() {
+        char::from(b).to_string()
+    } else {
+        format!("\\x{b:02x}")
+    }
+}
+
 /// A message as a terminal is to show it: each line written the way [`visible`] writes it, the
 /// line breaks kept. Text whose only control characters are line breaks and tabs, and that holds no
 /// character that reorders a line or separates lines, comes back byte for byte, and escaping twice

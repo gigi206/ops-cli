@@ -534,11 +534,7 @@ pub(crate) fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
             // misname the byte.
             _ => Err(format!(
                 "hex input has a non-hex character `{}`",
-                if b.is_ascii_graphic() {
-                    char::from(b).to_string()
-                } else {
-                    format!("\\x{b:02x}")
-                }
+                crate::diag::visible_byte(b)
             )),
         }
     };
