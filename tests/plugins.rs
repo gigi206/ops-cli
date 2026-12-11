@@ -1453,10 +1453,12 @@ fn what_plugins_info_names_a_program_or_its_state_by_is_written_out() {
         ("programs:", "provisioned"),
         ("programs:", "unbuilt"),
     ] {
-        let forged = if site == "path" {
-            "sbx note forged"
-        } else {
-            "sbx: note: forged"
+        // The state row's data directory carries the forged name, and a data directory is held to
+        // the length a socket path leaves it, so that row's forged line is short.
+        let forged = match site {
+            "path" => "sbx note forged",
+            "state" => "sbx: x",
+            _ => "sbx: note: forged",
         };
         let odd = format!("o\n{forged}\u{1b}[31m");
         let home = TmpDir::new("pl");
