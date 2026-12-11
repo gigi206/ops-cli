@@ -78,24 +78,29 @@ fn say_left_out(name: &str, dirs: impl Iterator<Item = PathBuf>, untrusted: Opti
         if !in_project(tree, &found) {
             continue;
         }
-        let mut said = crate::sandbox::locks::locked(SAID.get_or_init(Mutex::default));
-        if !said.contains(&found) {
-            let target = crate::trust::canonicalize_existing_prefix(&found);
-            let lies = if target == found {
-                String::from("it lies in the project")
-            } else {
-                format!(
-                    "it leads to `{}`, in the project",
-                    crate::sandbox::sanitize(&target.display().to_string())
-                )
-            };
-            crate::diag::warn(&format!(
-                "`{}` on your PATH is not used: {lies}, which the cage writes, so a session could \
-                 have put it there. Install `{name}` outside the project",
-                crate::sandbox::sanitize(&found.display().to_string())
-            ));
-            said.push(found);
+        // Claimed under the lock and said after it: the lock is for the set of programs already
+        // named, and what is said resolves and cleans a path the project chose.
+        {
+            let mut said = crate::sandbox::locks::locked(SAID.get_or_init(Mutex::default));
+            if said.contains(&found) {
+                continue;
+            }
+            said.push(found.clone());
         }
+        let target = crate::trust::canonicalize_existing_prefix(&found);
+        let lies = if target == found {
+            String::from("it lies in the project")
+        } else {
+            format!(
+                "it leads to `{}`, in the project",
+                crate::sandbox::sanitize(&target.display().to_string())
+            )
+        };
+        crate::diag::warn(&format!(
+            "`{}` on your PATH is not used: {lies}, which the cage writes, so a session could have \
+             put it there. Install `{name}` outside the project",
+            crate::sandbox::sanitize(&found.display().to_string())
+        ));
     }
 }
 

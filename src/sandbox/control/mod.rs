@@ -134,13 +134,6 @@ impl PendingState {
     /// `ask_timeout` elapses. Reaping a departed client denies nothing live, so it is compatible with
     /// the indefinite default; a future increment can poll the socket for a half-close while parked.
     pub(crate) fn enqueue(&self, host: &str, port: u16, path: &str, cap: usize) -> Option<Parked> {
-        let mut inner = locked(&self.inner);
-        if inner.entries.len() >= cap {
-            return None;
-        }
-        inner.next_seq += 1;
-        let seq = inner.next_seq;
-        let (tx, rx) = mpsc::channel();
         // The two free-form values are sanitised **here**, on the way in, for the reason
         // [`LogRing::push`] states at length for the log ring: this is the one door every ask
         // enters by, and the alternative is a duty spread over every reader of the queue. Both
@@ -166,7 +159,17 @@ impl PendingState {
         // the raw values would show one line and mean two. Keeping both forms is the alternative,
         // and it puts the unfiltered values back in a struct every reader of this queue reports
         // from, which is the arrangement this door exists to remove.
+        //
+        // And before the lock, as [`LogRing::push`] does: the cut scans the whole value, and the
+        // other asks, the answers and `sbx net pending` wait behind this lock.
         let (host, path) = (super::sanitize(host), super::sanitize(path));
+        let mut inner = locked(&self.inner);
+        if inner.entries.len() >= cap {
+            return None;
+        }
+        inner.next_seq += 1;
+        let seq = inner.next_seq;
+        let (tx, rx) = mpsc::channel();
         inner.entries.insert(
             seq,
             Entry {

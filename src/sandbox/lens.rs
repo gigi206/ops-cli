@@ -1126,6 +1126,83 @@ mod tests {
         assert!(calls >= 5, "the guard found {calls} `push_with` calls");
     }
 
+    /// Nothing sanitises a value while holding a lock it took. The doors into the control plane's
+    /// rings and queues clean what they are handed before they lock, for the reason the guard above
+    /// gives the lenses: the cut scans the whole value, and every producer and reader waits behind
+    /// that lock while it does. The log ring and the pending queue each did it under theirs.
+    ///
+    /// Read from the sources, from each `let` that binds a guard of [`crate::sandbox::locks`]
+    /// (`locked`, `read_locked`, `write_locked`) to the close of the block it lives in, or to a
+    /// `drop` of it: no line of code there names `sanitize`. A guard taken as a temporary ends with
+    /// its statement and is not read. The population is checked too.
+    #[test]
+    fn nothing_sanitises_while_holding_a_lock_it_took() {
+        let mut guards = 0;
+        let mut found = Vec::new();
+        for path in crate::testutil::crate_sources() {
+            let text = std::fs::read_to_string(&path).expect("read a source");
+            let production = crate::testutil::production_half(&text);
+            for (at, _) in production.match_indices("locked(") {
+                let Some(name) = bound_guard(&production[..at]) else {
+                    continue;
+                };
+                guards += 1;
+                let rest = &production[at..];
+                let mut depth = 0usize;
+                let mut end = rest.len();
+                for (i, c) in rest.char_indices() {
+                    match c {
+                        '{' => depth += 1,
+                        '}' if depth == 0 => {
+                            end = i;
+                            break;
+                        }
+                        '}' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                let held = &rest[..end];
+                let held = held
+                    .find(&format!("drop({name})"))
+                    .map_or(held, |dropped| &held[..dropped]);
+                if held
+                    .lines()
+                    .any(|l| !l.trim_start().starts_with("//") && l.contains("sanitize"))
+                {
+                    let line = production[..at].lines().count();
+                    found.push(format!("{}:{line}", path.display()));
+                }
+            }
+        }
+        assert!(
+            guards >= 50,
+            "the guard read only {guards} bound lock guards"
+        );
+        assert!(
+            found.is_empty(),
+            "these sanitise while holding a lock they took: {found:?}"
+        );
+    }
+
+    /// The name a `let` binds the lock guard to, when `before` ends with one: `let [mut] name =`,
+    /// then the path to the helper, which may end in `read_` or `write_`.
+    fn bound_guard(before: &str) -> Option<&str> {
+        let path =
+            before.trim_end_matches(|c: char| c.is_ascii_lowercase() || c == '_' || c == ':');
+        let rest = path.trim_end().strip_suffix('=')?;
+        if !rest.ends_with(char::is_whitespace) {
+            return None;
+        }
+        let rest = rest.trim_end();
+        let name_at = rest
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(0, |i| i + 1);
+        let (head, name) = rest.split_at(name_at);
+        let head = head.trim_end();
+        let head = head.strip_suffix("mut").map_or(head, str::trim_end);
+        (head.ends_with("let") && !name.is_empty()).then_some(name)
+    }
+
     /// A lens's ring wrapper is the one door its events come through: its `push` is where the
     /// free-form fields are sanitised, while [`Ring::push_with`] underneath takes an event as given.
     /// A `Deref` to that ring opens a second door to the whole crate, and nothing would say a new
