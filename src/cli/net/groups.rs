@@ -119,18 +119,22 @@ pub(super) fn net_groups_export(args: &[OsString]) -> ExitCode {
     while let Some(arg) = it.next() {
         match arg.to_str() {
             Some("--out") | Some("-o") => {
-                let Some(v) = it.next() else {
-                    diag::error("sbx: net groups export: `--out` needs a file path");
-                    return ExitCode::from(2);
-                };
-                out = Some(PathBuf::from(v));
+                match crate::cli::option_os(it.next(), "--out", "a file path") {
+                    Ok(v) => out = Some(PathBuf::from(v)),
+                    Err(why) => {
+                        diag::error(&format!("sbx: net groups export: {why}"));
+                        return ExitCode::from(2);
+                    }
+                }
             }
             Some("--out-dir") => {
-                let Some(v) = it.next() else {
-                    diag::error("sbx: net groups export: `--out-dir` needs a directory path");
-                    return ExitCode::from(2);
-                };
-                out_dir = Some(PathBuf::from(v));
+                match crate::cli::option_os(it.next(), "--out-dir", "a directory path") {
+                    Ok(v) => out_dir = Some(PathBuf::from(v)),
+                    Err(why) => {
+                        diag::error(&format!("sbx: net groups export: {why}"));
+                        return ExitCode::from(2);
+                    }
+                }
             }
             Some(s) if s.starts_with('-') => {
                 diag::error(&format!(

@@ -941,14 +941,14 @@ fn render_replaced_profile(dropped: &[String], added: &[String], kept: &Path) ->
 /// <file>` directly. The exported file re-imports identically (the round-trip the feature sells).
 fn app_export(args: &[OsString]) -> ExitCode {
     let mut name: Option<&str> = None;
-    let mut out: Option<&OsString> = None;
+    let mut out: Option<&std::ffi::OsStr> = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.to_str() {
-            Some("--out") => match it.next() {
-                Some(p) => out = Some(p),
-                None => {
-                    diag::error("sbx: --out needs a file");
+            Some("--out") => match crate::cli::option_os(it.next(), "--out", "a file") {
+                Ok(p) => out = Some(p),
+                Err(why) => {
+                    diag::error(&format!("sbx: app export: {why}"));
                     return ExitCode::from(2);
                 }
             },

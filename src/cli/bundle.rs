@@ -686,20 +686,24 @@ fn bundle_export(args: &[OsString]) -> ExitCode {
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.to_str() {
-            Some("--out") | Some("-o") => match it.next() {
-                Some(p) => out_file = Some(PathBuf::from(p)),
-                None => {
-                    diag::error("sbx: bundle export: `--out` needs a file path");
-                    return ExitCode::from(2);
+            Some("--out") | Some("-o") => {
+                match crate::cli::option_os(it.next(), "--out", "a file path") {
+                    Ok(p) => out_file = Some(PathBuf::from(p)),
+                    Err(why) => {
+                        diag::error(&format!("sbx: bundle export: {why}"));
+                        return ExitCode::from(2);
+                    }
                 }
-            },
-            Some("--out-dir") => match it.next() {
-                Some(p) => out_dir = Some(PathBuf::from(p)),
-                None => {
-                    diag::error("sbx: bundle export: `--out-dir` needs a directory path");
-                    return ExitCode::from(2);
+            }
+            Some("--out-dir") => {
+                match crate::cli::option_os(it.next(), "--out-dir", "a directory path") {
+                    Ok(p) => out_dir = Some(PathBuf::from(p)),
+                    Err(why) => {
+                        diag::error(&format!("sbx: bundle export: {why}"));
+                        return ExitCode::from(2);
+                    }
                 }
-            },
+            }
             Some(s) if s.starts_with('-') => {
                 diag::error(&format!(
                     "sbx: bundle export: unknown flag `{}`",

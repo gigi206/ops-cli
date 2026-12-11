@@ -385,6 +385,12 @@ fn an_option_is_never_taken_as_another_options_value() {
         &["app", "import", "p.toml", "--as", "--force"],
         &["bundle", "import", "p.toml", "--as", "--force"],
         &["net", "groups", "import", "p.toml", "--as", "--force"],
+        // An export's destination, which a swallowed flag turned into a file of that name.
+        &["app", "export", "demo", "--out", "--json"],
+        &["bundle", "export", "--out", "--json"],
+        &["bundle", "export", "--out-dir", "--json"],
+        &["net", "groups", "export", "--out", "--json"],
+        &["net", "groups", "export", "--out-dir", "--json"],
         &[
             "plugins", "store", "add", "--url", "u", "--trust", "--name", "--json",
         ],
