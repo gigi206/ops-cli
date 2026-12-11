@@ -828,7 +828,9 @@ fn parse_proc_test_args(args: &[OsString]) -> Result<ProcTestArgs<'_>, Vec<Strin
             Some(value) => {
                 if program.is_some() {
                     return Err(vec![
-                        "sbx: test proc: at most one program".to_string(),
+                        format!(
+                            "sbx: test proc: at most one program, and {value:?} is a second one"
+                        ),
                         format!("sbx: usage: {}", help::synopsis_of(&["test", "proc"])),
                     ]);
                 }
@@ -989,7 +991,13 @@ fn parse_fs_test_args(args: &[OsString]) -> Result<FsTestArgs<'_>, Vec<String>> 
             }
             _ => {
                 if target.is_some() {
-                    return Err(vec!["sbx: test fs: at most one path".to_string(), usage()]);
+                    return Err(vec![
+                        format!(
+                            "sbx: test fs: at most one path, and {:?} is a second one",
+                            args[i]
+                        ),
+                        usage(),
+                    ]);
                 }
                 target = Some(args[i].as_os_str());
                 i += 1;
@@ -1247,7 +1255,10 @@ mod tests {
         assert!(missing[0].contains("a path is required"), "{missing:?}");
 
         let two = parse_fs_test_args(&os(&["a", "b"])).unwrap_err();
-        assert!(two[0].contains("at most one path"), "{two:?}");
+        assert_eq!(
+            two[0],
+            r#"sbx: test fs: at most one path, and "b" is a second one"#
+        );
     }
 
     /// A path argument that is not valid UTF-8 is still asked about.
@@ -1352,8 +1363,11 @@ mod tests {
         let e = refused(&["--nope", "curl"]);
         assert!(e.iter().any(|l| l.contains("--nope")), "{e:?}");
 
-        // A second positional is refused rather than silently ignored.
-        refused(&["curl", "git"]);
+        // A second positional is refused rather than silently ignored, and named.
+        assert_eq!(
+            refused(&["curl", "git"])[0],
+            r#"sbx: test proc: at most one program, and "git" is a second one"#
+        );
         // A flag with no value is refused rather than swallowing the program.
         refused(&["curl", "--caller"]);
         refused(&["curl", "-a"]);

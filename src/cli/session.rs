@@ -366,7 +366,9 @@ fn parse_logs_args(args: &[OsString]) -> Result<LogsArgs, String> {
             // reads one session's output, and silently ignoring the extra could show the wrong one.
             Some(other) if !other.starts_with('-') => {
                 if id.is_some() {
-                    return Err("takes exactly one session id".into());
+                    return Err(format!(
+                        "at most one session id, and {other:?} is a second one"
+                    ));
                 }
                 id = Some(other.parse::<u32>().map_err(|_| {
                     format!(
@@ -375,12 +377,7 @@ fn parse_logs_args(args: &[OsString]) -> Result<LogsArgs, String> {
                     )
                 })?);
             }
-            _ => {
-                return Err(format!(
-                    "usage: {}",
-                    help::synopsis_of(&["session", "logs"])
-                ));
-            }
+            _ => return Err(crate::cli::unexpected_argument(a, &["session", "logs"])),
         }
     }
     let id = id.ok_or_else(|| {
@@ -1249,6 +1246,8 @@ mod tests {
 
     #[test]
     fn logs_args_require_exactly_one_numeric_id() {
+        use std::os::unix::ffi::OsStringExt as _;
+
         let v = |a: &[&str]| -> Vec<OsString> { a.iter().map(OsString::from).collect() };
 
         let a = parse_logs_args(&v(&["1234"])).unwrap();
@@ -1269,10 +1268,33 @@ mod tests {
         assert!(parse_logs_args(&v(&["sbx-myproj"])).is_err());
         // Two ids are an ambiguity, not a second target — showing the wrong session's output
         // silently is worse than a usage error.
-        assert!(parse_logs_args(&v(&["12", "34"])).is_err());
+        assert_eq!(
+            parse_logs_args(&v(&["12", "34"])).err().as_deref(),
+            Some(r#"at most one session id, and "34" is a second one"#)
+        );
         assert!(parse_logs_args(&v(&["12", "-n"])).is_err());
         assert!(parse_logs_args(&v(&["12", "-n", "many"])).is_err());
-        assert!(parse_logs_args(&v(&["12", "--nope"])).is_err());
+        // A token no option and no id reads as is named, a non-UTF-8 one by its debug form, and
+        // the usage follows on a line of its own.
+        for (token, named) in [
+            (OsString::from("--nope"), r#""--nope""#),
+            (OsString::from_vec(b"\xff".to_vec()), r#""\xFF""#),
+        ] {
+            let Err(refusal) = parse_logs_args(&[OsString::from("12"), token]) else {
+                panic!("a token that is neither an option nor an id must be refused");
+            };
+            let mut lines = refusal.lines();
+            assert_eq!(
+                lines.next(),
+                Some(format!("unexpected argument {named}").as_str())
+            );
+            assert!(
+                lines
+                    .next()
+                    .is_some_and(|l| l.starts_with("sbx: usage: sbx session logs")),
+                "{refusal}"
+            );
+        }
     }
 
     /// A follow reads the registry again before each drain. Once the registry cannot be read,
