@@ -1493,6 +1493,7 @@ fn parse_store_install_args(args: &[OsString]) -> Result<Option<(&str, &str)>, S
 /// pins the plugin's content by hash; the install verifies that hash, reconciles the catalogue's
 /// advertised name and scheme against the plugin's manifest, and places it exactly as a local
 /// install would. A deliberate user act. Reads only the owner-only cache — no fetch, no network.
+/// A name that is not a configured store's exits 2; a configured store that refuses exits 1.
 fn plugins_store_install(args: &[OsString]) -> ExitCode {
     let operands = match parse_store_install_args(args) {
         Ok(operands) => operands,
@@ -1536,7 +1537,7 @@ fn plugins_store_install(args: &[OsString]) -> ExitCode {
         }
         Err(why) => {
             diag::error(&format!("sbx: cannot install plugin: {why}"));
-            ExitCode::FAILURE
+            store_failure(&layout, store_name)
         }
     }
 }
@@ -1612,7 +1613,8 @@ fn plugins_store_info(name: Option<&str>) -> ExitCode {
 /// resolved is one a user stops reading.
 ///
 /// It changes no enforcement: the pinned key is untouched, and a fetch verifies the catalogue
-/// against it either way. A mismatch is refused and changes nothing. No fetch, no network.
+/// against it either way. A mismatch is refused and changes nothing, and exits 1; a name that is
+/// not a configured store's exits 2, as an unknown name does everywhere. No fetch, no network.
 fn plugins_store_verify(args: &[OsString]) -> ExitCode {
     let usage = format!(
         "sbx: usage: {}",
@@ -1665,7 +1667,7 @@ fn plugins_store_verify(args: &[OsString]) -> ExitCode {
         }
         Err(why) => {
             diag::error(&format!("sbx: {why}"));
-            ExitCode::FAILURE
+            store_failure(&layout, name)
         }
     }
 }

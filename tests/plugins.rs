@@ -656,6 +656,55 @@ fn a_store_that_changes_its_key_is_named_and_rotated_only_deliberately() {
     run(&["plugins", "store", "update", "mine"], home.path());
 }
 
+/// A name that is not a configured store's is the caller's mistake, and `store verify` and `store
+/// install` exit 2 for it, as every verb does for a name that names nothing; a configured store
+/// whose check or install fails is a run that failed, and exits 1. Given 1 for both, a script could
+/// not tell a mistyped store from a store that refused. Each row is held apart, so one that slips
+/// is named.
+#[test]
+fn a_store_verb_tells_a_store_that_is_not_configured_from_one_that_failed() {
+    let home = TmpDir::new("plugins");
+    let key = "22".repeat(32);
+    let mut slipped = Vec::new();
+    let mut expect = |args: &[&str], code: i32, said: &str| {
+        let (got, _out, err) = run_both(args, home.path());
+        if got != code || !err.contains(said) {
+            slipped.push(format!(
+                "`{}` exited {got}, expected {code} saying {said:?}:\n{err}",
+                args.join(" ")
+            ));
+        }
+    };
+    for name in ["nope", "../x"] {
+        expect(&["plugins", "store", "verify", name, "--key", &key], 2, "");
+        expect(&["plugins", "store", "install", name, "kp"], 2, "");
+    }
+    // Witness: a configured store that refuses exits 1, verify on a key that is not its pinned one
+    // and install on a store with no cached catalogue. Its `store.toml` alone is written straight
+    // into the data directory, no checkout and no git.
+    let store = home.path().join("sbx/stores/mine");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(
+        store.join("store.toml"),
+        format!(
+            "url = \"https://example.invalid/store.git\"\npubkey = \"{}\"\ntrust = \"pinned\"\n",
+            "11".repeat(32)
+        ),
+    )
+    .unwrap();
+    expect(
+        &["plugins", "store", "verify", "mine", "--key", &key],
+        1,
+        "is not the one you supplied",
+    );
+    expect(
+        &["plugins", "store", "install", "mine", "kp"],
+        1,
+        "cannot install plugin",
+    );
+    assert!(slipped.is_empty(), "{}", slipped.join("\n\n"));
+}
+
 /// A store verb's flag whose value is missing or not text is refused naming the flag, never read as
 /// the flag being absent: read that way it fell to a bare usage line that does not say which value
 /// was wrong, `rekey` asked for the very `--key` it was given, and an option in the name slot of
