@@ -20,7 +20,11 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 fn sbx() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_sbx"))
+    // The global config and the trust store come from fixed empty directories under the test tree
+    // ([`common::isolated_sbx`]), so a cage launched here never takes its posture from the
+    // developer's `~/.config/sbx` nor looks its trust marker up in their store. No test here writes
+    // either, so the shared directories are race-free.
+    common::isolated_sbx("")
 }
 
 /// A launch that does nothing, run only to find out whether this host can build a cage at all. On
