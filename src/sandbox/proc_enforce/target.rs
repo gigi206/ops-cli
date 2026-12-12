@@ -28,12 +28,13 @@ pub(super) fn open_target_mem(
     notif: Option<(libc::c_int, u64)>,
 ) -> Option<std::fs::File> {
     let file = std::fs::File::open(format!("/proc/{pid}/mem")).ok()?;
-    if let Some((notif_fd, id)) = notif
-        && !notif_id_valid(notif_fd, id)
-    {
-        return None;
-    }
-    Some(file)
+    still_parked(notif).then_some(file)
+}
+
+/// Whether the target of `notif` is still parked in its call, which a caller with no notification
+/// in hand takes as given ([`open_target_mem`]).
+fn still_parked(notif: Option<(libc::c_int, u64)>) -> bool {
+    notif.is_none_or(|(notif_fd, id)| notif_id_valid(notif_fd, id))
 }
 
 /// Read one `u64` from a target's memory. `openat2` passes its flags behind a pointer rather than in
@@ -196,21 +197,24 @@ pub(super) fn open_resolve(
 /// `CONTINUE`, which is why allowing a named path is TOCTOU-racy while refusing one is not (module
 /// header). Nothing here closes that window.
 ///
-/// `None` is a read that did not work. `Some(Err(errno))` is bytes this supervisor read with no NUL
-/// among them, which are not a path: the kernel's own copy of that pathname fails, with
-/// `ENAMETOOLONG` where the read filled the `PATH_MAX` window and with `EFAULT` where it stopped
-/// short. A caller answers such a call with that errno: deciding it under the bytes read would act
-/// on a name the cage never finished writing, and allowing it unexamined would leave a sibling the
-/// time to write the NUL before the kernel's own read.
+/// `None` is a read that did not work: this supervisor may not open the target's memory, or the
+/// target left its call. `Some(Err(errno))` is a call whose pathname the kernel's own copy fails,
+/// or one this supervisor cannot tell from such a call. Bytes read with no NUL among them are not a
+/// path, failed with `ENAMETOOLONG` where the read filled the `PATH_MAX` window and with `EFAULT`
+/// where it stopped short; memory opened and not read at all is answered `EFAULT` too, while the
+/// target is still parked. A caller answers such a call with that errno: deciding it under the
+/// bytes read would act on a name the cage never finished writing, and allowing it unexamined would
+/// leave a sibling the time to write the NUL before the kernel's own read, or let a cage hide a
+/// name in memory only the kernel's copy reads.
 ///
 /// The read goes through `/proc/<pid>/mem`, which reads past the target's page protections on a
-/// kernel built with the default `CONFIG_PROC_MEM_ALWAYS_FORCE`. It therefore reads at least what
-/// the kernel's copy reads, and stops short where nothing is mapped, where that copy faults too. It
-/// reads more before a page the target cannot read, `PROT_NONE` for one: a name is then read for a
-/// call the kernel refuses with `EFAULT`, which gives the cage nothing. `process_vm_readv` honours
-/// the protections instead, and fails on a page the target can write but not read, whose name the
-/// kernel's copy does read: that call would read as no path at all, an open allowed unexamined and
-/// an exec given the mode's default.
+/// kernel built with the default `CONFIG_PROC_MEM_ALWAYS_FORCE`, and so reads more than the
+/// kernel's copy before a page the target cannot read, `PROT_NONE` for one: a name is then read for
+/// a call the kernel refuses with `EFAULT`, which gives the cage nothing. It reads less where it
+/// cannot reach memory the kernel's copy reads, a `memfd_secret` page for one: such a call is
+/// refused with `EFAULT`, which costs the cage a call the kernel would have run and gives it
+/// nothing either. `process_vm_readv` honours the protections, so it would refuse that way every
+/// name held in a page the target can write but not read.
 pub(super) fn read_path_bytes(
     pid: u32,
     addr: u64,
@@ -218,12 +222,18 @@ pub(super) fn read_path_bytes(
 ) -> Option<Result<Vec<u8>, libc::c_int>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = open_target_mem(pid, notif)?;
-    file.seek(SeekFrom::Start(addr)).ok()?;
     let mut buf = [0u8; libc::PATH_MAX as usize];
-    let n = file.read(&mut buf).ok()?;
-    if n == 0 {
-        return None;
-    }
+    let n = match file
+        .seek(SeekFrom::Start(addr))
+        .and_then(|_| file.read(&mut buf))
+    {
+        Ok(n) if n > 0 => n,
+        // Memory this supervisor may read and could not read here. A target still parked will have
+        // the kernel copy this pathname, from memory that copy reaches and this read may not, so
+        // the call is answered as a pathname the kernel faults on rather than read as no name at
+        // all. A target that left its call is the case the fallback exists for.
+        _ => return still_parked(notif).then_some(Err(libc::EFAULT)),
+    };
     Some(match buf[..n].iter().position(|&b| b == 0) {
         Some(end) => Ok(buf[..end].to_vec()),
         None if n == buf.len() => Err(libc::ENAMETOOLONG),
@@ -273,9 +283,10 @@ pub(super) const ARGV_WORDS_READ: usize = 64;
 /// elements.
 ///
 /// Returns `(words, complete)`, where `complete` says the list's terminating null was reached
-/// inside the bound. The strings are bytes and not names: a Linux `argv` element is bytes like a
-/// path is, and deciding which of them can be carried as a name belongs to whoever reads one (see
-/// [`read_exec_path`] for the same rule on the path beside it).
+/// inside the bound, or `None` where the list or one of its words could not be read to its end. The
+/// strings are bytes and not names: a Linux `argv` element is bytes like a path is, and deciding
+/// which of them can be carried as a name belongs to whoever reads one (see [`read_exec_path`] for
+/// the same rule on the path beside it).
 ///
 /// One handle for the whole list rather than one per element: the ordering that makes the read
 /// safe is [`open_target_mem`]'s, taken once, and reopening `/proc/<pid>/mem` per word would pay
@@ -311,7 +322,15 @@ pub(super) fn read_argv(
         file.seek(SeekFrom::Start(p)).ok()?;
         let mut buf = [0u8; 4096];
         let n = file.read(&mut buf).ok()?;
-        let end = buf[..n].iter().position(|&b| b == 0).unwrap_or(n);
+        // A word the read stopped short of its NUL is not the word the kernel passes on: the
+        // kernel copies the whole string from the target's own memory, which reaches pages this
+        // read may not. Deciding on the prefix would judge a program the loader is not given, so
+        // the list is left unestablished. A full window is a word longer than it, kept as read.
+        let end = match buf[..n].iter().position(|&b| b == 0) {
+            Some(end) => end,
+            None if n == buf.len() => n,
+            None => return None,
+        };
         words.push(buf[..end].to_vec());
     }
     Some((words, complete))

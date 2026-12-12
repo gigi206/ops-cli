@@ -2348,11 +2348,12 @@ impl Drop for UnderProtection {
     }
 }
 
-/// A path the kernel's own copy reads is read whatever the protection of the page holding it: a
-/// read that stopped short of the kernel's would leave a call the kernel goes on to run with no
-/// path, an open allowed unexamined and an exec given the mode's default. The kernel reads a page
-/// the target can write but not read, which is where a read honouring the protections stops; the
-/// premise asserts it does, so the check is not met by every shape being skipped.
+/// A path the kernel's own copy reads is never read as no path at all, whatever the protection of
+/// the page holding it: that would leave a call the kernel goes on to run with no name, an open
+/// allowed unexamined and an exec given the mode's default. Where it is read, it is read whole. The
+/// kernel reads a page the target can write but not read, which is where a read honouring the
+/// protections stops; the premise asserts it does, so the check is not met by every shape being
+/// skipped.
 #[test]
 fn a_path_the_kernels_copy_reads_is_read_whatever_its_pages_protection() {
     let me = std::process::id();
@@ -2375,16 +2376,217 @@ fn a_path_the_kernels_copy_reads_is_read_whatever_its_pages_protection() {
             continue;
         }
         read_by_the_kernel.push(shape);
-        assert_eq!(
-            read_path_bytes(me, page.start() as u64, None),
-            Some(Ok(name.to_vec())),
-            "{shape}: the kernel's copy reads this name, so the supervisor's must"
-        );
+        match read_path_bytes(me, page.start() as u64, None) {
+            Some(Ok(read)) => assert_eq!(read, name.to_vec(), "{shape}: read whole"),
+            Some(Err(_)) => {}
+            None => panic!("{shape}: the kernel's copy reads this name, and it read as none"),
+        }
     }
     assert!(
         read_by_the_kernel.contains(&"PROT_WRITE"),
         "the kernel reads a name from a page the target can write but not read: \
          {read_by_the_kernel:?}"
+    );
+}
+
+/// A target whose memory this supervisor opened and could not read at the address is answered as
+/// the kernel answers a pathname it faults on, rather than read as no path at all: the open is
+/// refused with `EFAULT` and not allowed unexamined, and the exec is refused rather than given the
+/// mode's default. The address is 0, mapped in no process, so the premise is the kernel's own
+/// `EFAULT` on the same pointer.
+#[test]
+fn memory_opened_and_not_read_at_the_address_is_answered_as_the_kernel_faults() {
+    let me = std::process::id();
+    assert_eq!(kernel_open_errno(std::ptr::null()), libc::EFAULT);
+    assert_eq!(read_path_bytes(me, 0, None), Some(Err(libc::EFAULT)));
+
+    let armed = DecidingParts::with_lens();
+    assert!(
+        matches!(
+            open_name(true, &armed.undecidable, me, 0, None),
+            OpenName::Unterminated(libc::EFAULT)
+        ),
+        "the open is answered with the kernel's errno, not allowed unexamined"
+    );
+    assert_eq!(armed.undecidable.open.load(Ordering::Relaxed), 0);
+
+    let policy = ProcPolicy::new(ProcMode::Enforce, &[], &[]);
+    let parts = DecidingParts::new();
+    assert_eq!(
+        decided(exec_verdict(
+            &parts.cx(&policy),
+            &[],
+            me,
+            libc::AT_FDCWD,
+            0,
+            0,
+            None
+        )),
+        (Verdict::Deny, "<unterminated>".to_string()),
+        "the exec is refused, not given the mode's default"
+    );
+    assert_eq!(parts.undecidable.exec.load(Ordering::Relaxed), 0);
+}
+
+/// An `argv` word the read stops short of its NUL is not decided as the prefix it read: the kernel
+/// copies the whole word from the target's memory, which reaches pages this read may not, and a
+/// loader run on that word runs a program the prefix does not name. The list is left unestablished
+/// instead, which a loader's exec is refused on.
+#[test]
+fn an_argv_word_read_short_of_its_nul_leaves_the_list_unestablished() {
+    let me = std::process::id();
+    let word = AtTheEdge::new(b"/usr/bin/tru");
+    let argv: [u64; 2] = [word.start() as u64, 0];
+    assert_eq!(read_argv(me, argv.as_ptr() as u64, None), None);
+
+    // The control: the same list with the word whole is read.
+    let whole = b"/usr/bin/true\0";
+    let argv: [u64; 2] = [whole.as_ptr() as u64, 0];
+    assert_eq!(
+        read_argv(me, argv.as_ptr() as u64, None),
+        Some((vec![b"/usr/bin/true".to_vec()], true))
+    );
+}
+
+/// A `memfd_secret` page holding `bytes` from its start, or from `at` bytes before its start where
+/// an ordinary page comes first. Unmapped and closed when this drops.
+struct SecretPage {
+    base: *mut libc::c_void,
+    len: usize,
+    start: *mut u8,
+    fd: libc::c_int,
+}
+
+impl SecretPage {
+    /// `None` where this host gives no secret memory, which leaves nothing to test.
+    fn new(bytes: &[u8], at: usize) -> Option<SecretPage> {
+        // SAFETY: `sysconf` reads a constant of the system and has no precondition.
+        let size =
+            usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).expect("page size");
+        assert!(at <= size && bytes.len() <= size);
+        // SAFETY: `memfd_secret` takes one flags word and returns a descriptor or -1.
+        let fd = unsafe { libc::syscall(libc::SYS_memfd_secret, 0) };
+        let fd = libc::c_int::try_from(fd).ok().filter(|fd| *fd >= 0)?;
+        // SAFETY: the descriptor just returned, sized once.
+        let sized = unsafe { libc::ftruncate(fd, size as libc::off_t) };
+        let len = if at == 0 { size } else { 2 * size };
+        // SAFETY: a fresh mapping of `len` bytes, which nothing else refers to.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED, "map the pages");
+        // SAFETY: the last page of the mapping just made, replaced by the secret memory.
+        let secret = unsafe {
+            libc::mmap(
+                base.cast::<u8>().add(len - size).cast(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                fd,
+                0,
+            )
+        };
+        if sized != 0 || secret == libc::MAP_FAILED {
+            // SAFETY: the mapping and the descriptor made above, released once.
+            unsafe {
+                libc::munmap(base, len);
+                libc::close(fd);
+            }
+            return None;
+        }
+        // SAFETY: `at` bytes before the secret page lie in the ordinary page before it, and the
+        // page after holds the rest; both are mapped and writable.
+        let start = unsafe { base.cast::<u8>().add(len - size - at) };
+        // SAFETY: `start` has `bytes.len()` writable bytes behind it, and the source is a distinct
+        // slice.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), start, bytes.len()) };
+        Some(SecretPage {
+            base,
+            len,
+            start,
+            fd,
+        })
+    }
+}
+
+impl Drop for SecretPage {
+    fn drop(&mut self) {
+        // SAFETY: the mapping and the descriptor `new` made, released once.
+        unsafe {
+            libc::munmap(self.base, self.len);
+            libc::close(self.fd);
+        }
+    }
+}
+
+/// A name a cage keeps in `memfd_secret` memory is read by the kernel's copy and not by this
+/// supervisor's, so the call is refused rather than read as no name: an open allowed unexamined and
+/// an exec given the mode's default would let a cage run, under `enforce`, a program a rule denies.
+/// An `argv` word that runs into such memory is not decided on the part before it. The premise is
+/// the kernel's own lookup of the name, which a missing file answers with `ENOENT`.
+#[test]
+fn a_name_held_in_secret_memory_is_refused_rather_than_read_as_none() {
+    let me = std::process::id();
+    let named = b"/nonexistent/sbx-held-in-secret-memory\0";
+    let Some(secret) = SecretPage::new(named, 0) else {
+        skip_incapable!("skipping: this host gives no memfd_secret memory");
+        return;
+    };
+    assert_eq!(
+        kernel_open_errno(secret.start),
+        libc::ENOENT,
+        "the kernel's copy reads the name"
+    );
+    assert_eq!(
+        read_path_bytes(me, secret.start as u64, None),
+        Some(Err(libc::EFAULT))
+    );
+
+    let armed = DecidingParts::with_lens();
+    assert!(
+        matches!(
+            open_name(true, &armed.undecidable, me, secret.start as u64, None),
+            OpenName::Unterminated(libc::EFAULT)
+        ),
+        "the open is refused, not allowed unexamined"
+    );
+
+    let denied = "/nonexistent/sbx-held-in-secret-memory".to_string();
+    let policy = ProcPolicy::new(ProcMode::Enforce, &[], &[denied]);
+    let parts = DecidingParts::new();
+    assert_eq!(
+        decided(exec_verdict(
+            &parts.cx(&policy),
+            &[],
+            me,
+            libc::AT_FDCWD,
+            secret.start as u64,
+            0,
+            None
+        ))
+        .0,
+        Verdict::Deny,
+        "a program a rule denies is refused, not allowed as unmatched"
+    );
+
+    let straddling = SecretPage::new(b"/nonexistent/sbx-straddling\0", 5).expect("as above");
+    assert_eq!(
+        kernel_open_errno(straddling.start),
+        libc::ENOENT,
+        "the kernel's copy reads the word across the boundary"
+    );
+    let argv: [u64; 2] = [straddling.start as u64, 0];
+    assert_eq!(
+        read_argv(me, argv.as_ptr() as u64, None),
+        None,
+        "a word cut where secret memory starts is not decided as `/none`"
     );
 }
 
@@ -3566,6 +3768,55 @@ fn a_denied_execve_returns_eperm_and_the_payload_never_runs() {
     );
 }
 
+/// A name kept in `memfd_secret` memory, end to end: a payload keeps the name of a program a rule
+/// denies there and executes it. The kernel's copy reads that name and this supervisor's read does
+/// not; taken as no name at all, the exec would get the mode's default, which runs it under
+/// `enforce`. It is refused instead, so the payload is handed `EFAULT` and exits with 100 plus the
+/// errno it saw. Driven through `python3`, because the payload has to place the name there itself;
+/// skipped where the interpreter, `/bin/true` or secret memory is missing here.
+#[test]
+fn an_execve_naming_a_denied_program_from_secret_memory_is_refused() {
+    need_host_programs!("/bin/true");
+    let Some(python) = ["/usr/bin/python3", "/bin/python3"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+    else {
+        skip_incapable!("skipping: no python3 on this host to place the name in secret memory");
+        return;
+    };
+    if SecretPage::new(b"\0", 0).is_none() {
+        skip_incapable!("skipping: this host gives no memfd_secret memory");
+        return;
+    }
+    let payload = format!(
+        "import ctypes,os,sys\n\
+         libc=ctypes.CDLL(None,use_errno=True)\n\
+         libc.syscall.restype=ctypes.c_long\n\
+         libc.mmap.restype=ctypes.c_void_p\n\
+         libc.mmap.argtypes=[ctypes.c_void_p,ctypes.c_size_t,ctypes.c_int,ctypes.c_int,\
+         ctypes.c_int,ctypes.c_long]\n\
+         fd=libc.syscall({},0)\n\
+         fd>=0 or sys.exit(97)\n\
+         os.ftruncate(fd,4096)\n\
+         p=libc.mmap(None,4096,3,1,fd,0)\n\
+         ctypes.memmove(p,b'/bin/true\\0',10)\n\
+         argv=(ctypes.c_void_p*2)(p,None)\n\
+         libc.execve(ctypes.c_void_p(p),argv,None)\n\
+         sys.exit(100+ctypes.get_errno())\n",
+        libc::SYS_memfd_secret
+    );
+    let policy = ProcPolicy::new(ProcMode::Enforce, &[], &["/bin/true".to_string()]);
+    let (code, ring) =
+        run_under_supervisor_n(&[python, "-c", &payload], &policy, &ProcOverlay::new(), 2);
+    assert_ne!(code, Some(97), "the payload was given no secret memory");
+    assert_eq!(
+        code,
+        Some(100 + libc::EFAULT),
+        "the denied program ran, or the payload failed elsewhere: {:?}",
+        ring.snapshot(None).events
+    );
+}
+
 /// The dynamic loader this test binary was itself started by, as the kernel maps it.
 ///
 /// Read from `/proc/self/maps` rather than guessed from a list of well-known paths: the loader is
@@ -4410,10 +4661,11 @@ fn decided(d: Decided) -> (Verdict, String) {
     (d.verdict, d.shown)
 }
 
-/// An address mapped in no process, in a process this one is not the ancestor of: between them
-/// they refuse both halves of the read, whichever the host's `ptrace_scope` allows. This is how
-/// the tests below reach the branch a hardened host would reach for every decision.
-const UNREADABLE: (u32, u64) = (1, 0);
+/// A pid no process holds, since pids are handed out below `pid_max` and `pid_max` cannot be raised
+/// past `PID_MAX_LIMIT`, at most this number on a 64-bit kernel. Opening its memory fails as it
+/// does for a target reaped mid-decision, or for every target on a host that refuses this
+/// supervisor the read, so the tests below reach that branch on any host and as any user.
+const UNREADABLE: (u32, u64) = (1 << 22, 0);
 
 /// A poisoned overlay still decides, and still takes a rule.
 ///
@@ -5352,10 +5604,9 @@ fn the_teardown_report_names_a_kind_that_happened_more_than_once_and_not_one_tha
 #[test]
 fn a_parked_target_this_supervisor_cannot_read_reads_as_no_path_at_all() {
     // The branch guarded above is only worth guarding if production can reach it. It can: the
-    // read is an ordinary open-and-read of another process's memory, and both halves refuse
-    // here — the open because pid 1 is not this process's descendant, or, where it opens at all,
-    // the read because address 0 is mapped in no process. Both `/proc/<pid>/mem` readers are
-    // held, since the flag word is read the same careful way the path is.
+    // read opens another process's memory, which the host refuses for a target this supervisor is
+    // not the ancestor of, and which fails for one already reaped. Both `/proc/<pid>/mem` readers
+    // are held, since the flag word is read the same careful way the path is.
     //
     // What this cannot show is how OFTEN production reaches it. That depends on the host's
     // `ptrace_scope`, a machine-wide setting no test may raise on its way past.

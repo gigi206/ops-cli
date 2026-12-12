@@ -122,7 +122,9 @@ guardrail rather than a full containment boundary:
   and every decision falls to the mode's default, which under the denylist posture is an allow. sbx
   does not go quiet about it: the first such decision warns, and the total is reported when the run
   ends, so a policy that decided nothing by name says so instead of reading like a run in which
-  nothing needed refusing.
+  nothing needed refusing. Where sbx is allowed to read the process but the name sits in memory
+  its read does not reach, `memfd_secret` memory for instance, the call is refused with `EFAULT`
+  instead of given the default, because the kernel itself reads that name.
 
 So the cage's real confidentiality/integrity boundaries stay what they always were: confinement by
 absence (a secret that isn't mounted can't be read) and the [network allowlist](network). The store

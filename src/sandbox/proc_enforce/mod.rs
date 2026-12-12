@@ -533,14 +533,18 @@ fn shebang_chain(path: &str, chain: &[String]) -> String {
 /// Decide one notified `execve` by the name written at `addr` in the target's memory, and say what
 /// to record for it.
 ///
-/// The verdict and the record travel together because one read produces both: a target that could
-/// not be read is decided by the mode's default and recorded as `<unreadable>`, and splitting them
-/// across two reads would let a supervisor record a decision it did not take.
+/// The verdict and the record travel together because one read produces both: a target this
+/// supervisor may not read, one that left its call, or one whose name it cannot carry
+/// ([`read_exec_path`]) is decided by the mode's default and recorded as `<unreadable>`, and
+/// splitting them across two reads would let a supervisor record a decision it did not take.
 ///
 /// The fallback is deliberate and stays: one that refused every target it could not read would
-/// brick a whole cage on a single process reaped mid-decision. What it must not be is unremarked,
-/// so the read that did not work is counted here — at the read, where the failure is known — and
-/// the first of them is said out loud.
+/// brick a whole cage on a single process reaped mid-decision. It does not reach memory this
+/// supervisor opened and could not read while the target is still parked, which [`read_exec_path`]
+/// answers as a pathname the kernel faults on: taking the default there would let a cage hide the
+/// name it executes in memory only the kernel's copy reads. What the fallback must not be is
+/// unremarked, so the read that did not work is counted here — at the read, where the failure is
+/// known — and the first of them is said out loud.
 fn exec_verdict(
     cx: &Deciding<'_>,
     caller: &[String],
@@ -551,8 +555,9 @@ fn exec_verdict(
     notif: Option<(libc::c_int, u64)>,
 ) -> Decided {
     let read = match read_exec_path(pid, addr, notif) {
-        // Not a path: refused with the errno the kernel fails it with, rather than decided under
-        // bytes that name nothing or taken to the mode's default like a read that did not work.
+        // Not a path, or not one this supervisor could read from a target still parked: refused
+        // with the errno the kernel fails it with, rather than decided under bytes that name
+        // nothing or taken to the mode's default like a read that did not work.
         Some(Err(errno)) => {
             return Decided {
                 verdict: Verdict::Deny,
@@ -1390,9 +1395,10 @@ fn recv_ends_supervision(e: libc::c_int) -> bool {
     !matches!(e, libc::EINTR | libc::ENOENT)
 }
 
-/// Decide one notified `execve` and answer it. The path is read from the parked target's memory; an
-/// unreadable path (an anomaly under the ancestor invariant) is treated as unmatched — never a
-/// silent deny that could brick the whole cage, and never a silent allow of a named `deny`.
+/// Decide one notified `execve` and answer it. The path is read from the parked target's memory; a
+/// path this supervisor may not read (an anomaly under the ancestor invariant) is treated as
+/// unmatched — never a silent deny that could brick the whole cage, and never a silent allow of a
+/// named `deny` — while one in memory it opened and could not read is refused ([`exec_verdict`]).
 fn handle_notif(notif_fd: libc::c_int, req: &libc::seccomp_notif, cx: &Deciding<'_>) {
     // A live notification, asked before any of the target's `/proc` is read. This one is an
     // early-out — it saves the work when the target is already gone. The *guard* against reading a

@@ -27,8 +27,9 @@ use super::target::read_path_bytes;
 pub(super) enum OpenName {
     /// A name this supervisor can carry, and so can resolve, scan and serve.
     Named(String),
-    /// Nothing was read at all, so there is nothing to decide about. The lens allows these: it
-    /// takes away what it can prove, and a cage whose undecidable opens all failed would not run.
+    /// This supervisor may not read the target's memory, or the target left its call, so there is
+    /// nothing to decide about. The lens allows these: it takes away what it can prove, and a cage
+    /// whose undecidable opens all failed would not run.
     Unreadable,
     /// The path was read but is not a name this supervisor can carry (see
     /// [`super::target::read_exec_path`]), so it is refused rather than allowed — the one place the
@@ -39,8 +40,9 @@ pub(super) enum OpenName {
     /// already met — the substituted name resolved to nothing and the open was answered `ENOENT` —
     /// with the errno now saying which side refused it.
     Unusable,
-    /// Bytes with no NUL in reach, which are not a path ([`super::target::read_path_bytes`]), and
-    /// the errno the kernel fails such an open with. Answered with it, as the kernel would have:
+    /// Bytes with no NUL in reach, which are not a path, or memory this supervisor opened and
+    /// could not read at all ([`super::target::read_path_bytes`]), and the errno the kernel fails
+    /// such an open with. Answered with it, as the kernel would have:
     /// neither decided under the bytes read, which name a file the cage never finished naming, nor
     /// allowed unexamined like a read that did not work, where a sibling writing the NUL before the
     /// kernel's own read would have it open a file the lens never scanned.
