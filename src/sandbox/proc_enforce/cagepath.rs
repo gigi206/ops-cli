@@ -123,6 +123,34 @@ pub(super) fn innermost_ids(status: &str) -> Option<(u32, u32)> {
     Some((innermost("NStgid:")?, innermost("NSpid:")?))
 }
 
+/// `path` as an absolute path in the cage's own view: itself where it is absolute, and otherwise
+/// joined to the directory it is walked from — the caller's working directory, or the directory
+/// `dirfd` holds — as the kernel renders that directory's link.
+///
+/// That rendering is the cage's own: read from outside a cage that pivoted into a root of its own,
+/// the link of its working directory names the directory as the cage names it. `None` for a base
+/// that is no directory the cage can name: one the kernel marks `(deleted)`, or a rendering that
+/// is not absolute.
+pub(super) fn cage_absolute(pid: u32, dirfd: libc::c_int, path: &str) -> Option<Cow<'_, str>> {
+    if path.starts_with('/') {
+        return Some(Cow::Borrowed(path));
+    }
+    let base = if dirfd == libc::AT_FDCWD {
+        format!("/proc/{pid}/cwd")
+    } else {
+        format!("/proc/{pid}/fd/{dirfd}")
+    };
+    let base = std::fs::read_link(base)
+        .ok()?
+        .into_os_string()
+        .into_string()
+        .ok()?;
+    if !base.starts_with('/') || base.ends_with(" (deleted)") {
+        return None;
+    }
+    Some(Cow::Owned(format!("{}/{path}", base.trim_end_matches('/'))))
+}
+
 /// Rewrite a path that names `self` or `thread-self` into one that names the caller.
 ///
 /// Those two are not ordinary entries: the kernel answers them with the number of whoever is

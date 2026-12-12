@@ -4861,6 +4861,28 @@ fn run_in_cage(
     policy: &ProcPolicy,
     plant: impl FnOnce(&std::path::Path),
 ) -> Option<(Option<i32>, Arc<ExecRing>)> {
+    run_in_cage_as(Pids::Shared, setup, target, policy, plant)
+}
+
+/// Whose pid namespace a [`run_in_cage_as`] cage runs in.
+#[derive(Clone, Copy, Debug)]
+enum Pids {
+    /// This process's: `self` in the cage's `/proc` names whoever looks it up, this supervisor
+    /// included.
+    Shared,
+    /// One of its own, with a `/proc` mounted for it: the shape of a real launch, where `self`
+    /// in the cage's `/proc` names nothing at all for this supervisor.
+    Own,
+}
+
+/// [`run_in_cage`], in the pid namespace `pids` says.
+fn run_in_cage_as(
+    pids: Pids,
+    setup: &str,
+    target: &str,
+    policy: &ProcPolicy,
+    plant: impl FnOnce(&std::path::Path),
+) -> Option<(Option<i32>, Arc<ExecRing>)> {
     let unshare = crate::pathfind::find_on_path("unshare")?;
     if !matches!(crate::probe_userns(), crate::Userns::Ok) {
         return None;
@@ -4889,10 +4911,11 @@ fn run_in_cage(
         target.replace("{cage}", &in_quotes),
     );
     let mut cmd = std::process::Command::new(unshare);
-    cmd.args(["--user", "--map-root-user", "--mount"])
-        .arg("sh")
-        .arg("-c")
-        .arg(script);
+    cmd.args(["--user", "--map-root-user", "--mount"]);
+    if matches!(pids, Pids::Own) {
+        cmd.args(["--pid", "--fork", "--mount-proc"]);
+    }
+    cmd.arg("sh").arg("-c").arg(script);
     Some(serve_under_supervisor(
         &mut cmd,
         &listener,
@@ -4953,11 +4976,11 @@ fn a_head_behind_an_absolute_link_is_asked_of_the_cage_before_it_is_given_up_on(
 /// A script run through a `self` reached from the `/proc` root has its head read, and its
 /// interpreter decided.
 ///
-/// `cd /proc; self/root/<path>` names the caller's own root without leading with `/proc/self`.
-/// Walked as written from here, that `self` is this process's entry, and the name behind it leads
-/// to a file that is not there: the head read finds nothing, and the target runs with its `#!`
-/// line undecided. Nothing is planted on the host side, which is what a supervisor outside the
-/// cage's pid namespace meets too.
+/// `cd /proc; self/root/<path>` names the caller's own root without leading with `/proc/self`, and
+/// walked as written from here, that `self` is this process's entry: the name behind it leads to a
+/// file that is not there, the head read finds nothing, and the target runs with its `#!` line
+/// undecided. Nothing is planted on the host side, which is what a supervisor outside the cage's
+/// pid namespace meets too.
 #[test]
 fn a_head_reached_through_a_relative_self_is_read_and_its_interpreter_decided() {
     need_host_programs!("/bin/sh");
@@ -4989,6 +5012,181 @@ fn a_head_reached_through_a_relative_self_is_read_and_its_interpreter_decided() 
         events.iter().any(|e| e.verdict == "deny"),
         "and the refusal is recorded: {events:?}"
     );
+}
+
+/// A relative open through a link with an absolute target is walked from where the cage stands.
+///
+/// The supervisor's walk starts at the caller's working directory, and the link restarts it at
+/// this process's root, where the file the cage put under a mount of its own is not. The cage's
+/// own walk is tried before that absence is believed, and a relative path is joined to the
+/// directory it is walked from — the working directory, or the one a descriptor holds — as the
+/// cage names it first. The control is the same file named outright.
+#[test]
+fn a_relative_open_through_an_absolute_link_is_walked_from_where_the_cage_stands() {
+    use std::os::unix::fs::MetadataExt as _;
+    let dir = TmpDir::new();
+    let canonical = std::fs::canonicalize(dir.path()).expect("canonical fixture root");
+    let mount = canonical.join("m");
+    std::fs::create_dir(&mount).expect("the directory the tmpfs goes over");
+    let m = sh_word(&mount);
+    let setup = format!(
+        "mount -t tmpfs tmpfs {m} || exit 1\necho hi > {m}/f\nln -s {m}/f {m}/l\n\
+         mkdir {m}/d\nln -s {m}/f {m}/d/k\ncd {m}\nexec 3< {m}/d\n"
+    );
+    let (cage, pid) = match cage_with_its_own_pids(dir.path(), &setup) {
+        Ok(cage) => cage,
+        Err(why) => {
+            skip_incapable!("skipping the cage walk: {why}");
+            return;
+        }
+    };
+    let lens = reaching_lens(dir.path());
+    let id = |meta: std::fs::Metadata| (meta.dev(), meta.ino());
+    let file = std::fs::metadata(format!("/proc/{pid}/root{}/f", mount.display()))
+        .map(id)
+        .ok();
+    let served_at = |dirfd: libc::c_int, name: &str| {
+        let outcome = open_is_refused(&lens, pid, dirfd, name);
+        let what = outcome
+            .probe
+            .as_ref()
+            .and_then(|probe| probe.metadata().ok())
+            .map(id);
+        (
+            (outcome.refused, outcome.errno, outcome.report.is_some()),
+            what,
+        )
+    };
+    let named = served_at(libc::AT_FDCWD, &format!("{}/l", mount.display()));
+    let (relative, at_three) = (served_at(libc::AT_FDCWD, "./l"), served_at(3, "k"));
+    drop(cage);
+    assert!(
+        file.is_some(),
+        "the premise: the cage holds the file under its own mount"
+    );
+    assert_eq!(
+        named,
+        ((false, None, false), file),
+        "the control: named outright, it is served"
+    );
+    assert_eq!(
+        relative, named,
+        "named from the working directory, it is the same file"
+    );
+    assert_eq!(
+        at_three, named,
+        "named from a descriptor on another directory, the same file again"
+    );
+}
+
+/// A denied interpreter does not run behind a link this supervisor's walk follows to its own root.
+///
+/// A link whose target begins with `/` restarts a walk at the walker's root. The cage's own
+/// `execve` resolves it in the cage's root; this supervisor's walk, in its own, where the target is
+/// usually absent or another file. Each form below ran its `#!/bin/sh` line with `sh` refused:
+/// - an interpreter named by a `#!` line and reached through such a link, whose head the chain
+///   never read and whose absence nothing questioned;
+/// - `/dev/stdin` and `/dev/fd/<n>`, links into `/proc/self/fd`, read as this process's own
+///   descriptor — the head of a file the exec does not run — or, in a pid namespace of the cage's
+///   own, as an absence;
+/// - a link to `/proc/self/root/<path>`, which in that namespace no walk from here resolves;
+/// - a relative path through such a link, whose absence was believed without the cage being asked.
+///
+/// `./a`, a relative link to a link into `/proc/self/root`, is read by no chase, and in this
+/// process's pid namespace the cage's own walk cannot be asked about it either: a scoped lookup
+/// refuses the magic link it meets. A head that cannot be read is refused whatever the rule, which
+/// is what that form is held to here.
+///
+/// Each form has its witness under a rule about another program, where it must run, so the refusal
+/// is the rule's and not a path that leads nowhere. The controls are real misses, which keep their
+/// exit and are refused by nothing.
+#[test]
+fn a_denied_interpreter_does_not_run_behind_a_link_this_supervisor_follows_to_its_own_root() {
+    need_host_programs!("/bin/sh");
+    let script = "printf '#!/bin/sh\\nexit 7\\n' > '{cage}/payload'\n\
+                  chmod 755 '{cage}/payload'\n";
+    let chain = "printf '#!/bin/sh\\nexit 7\\n' > '{cage}/real'\n\
+                 chmod 755 '{cage}/real'\n\
+                 ln -s '{cage}/real' '{cage}/i'\n\
+                 printf '#!{cage}/i\\n' > '{cage}/payload'\n\
+                 chmod 755 '{cage}/payload'\n";
+    let on_stdin = format!("{script}exec < '{{cage}}/payload'\n");
+    let on_five = format!("{script}exec 5< '{{cage}}/payload'\n");
+    let to_root = format!("{script}ln -s '/proc/self/root{{cage}}/payload' '{{cage}}/l'\n");
+    let relative = format!("{script}ln -s '{{cage}}/payload' '{{cage}}/l'\ncd '{{cage}}'\n");
+    let relative_chain = format!(
+        "{script}ln -s b '{{cage}}/a'\nln -s '/proc/self/root{{cage}}/payload' '{{cage}}/b'\n\
+         cd '{{cage}}'\n"
+    );
+    let forms = [
+        (Pids::Shared, chain, "{cage}/payload"),
+        (Pids::Own, chain, "{cage}/payload"),
+        (Pids::Shared, on_stdin.as_str(), "/dev/stdin"),
+        (Pids::Own, on_stdin.as_str(), "/dev/stdin"),
+        (Pids::Shared, on_five.as_str(), "/dev/fd/5"),
+        (Pids::Own, on_five.as_str(), "/dev/fd/5"),
+        (Pids::Own, to_root.as_str(), "{cage}/l"),
+        (Pids::Shared, relative.as_str(), "./l"),
+        (Pids::Own, relative.as_str(), "./l"),
+    ];
+    let elsewhere = ProcPolicy::new(ProcMode::Enforce, &[], &["/bin/nonexistent".to_string()]);
+    let denied = ProcPolicy::new(ProcMode::Enforce, &[], &["sh".to_string()]);
+    let verdicts = |ring: Arc<ExecRing>| {
+        ring.snapshot(None)
+            .events
+            .into_iter()
+            .map(|e| e.verdict)
+            .collect::<Vec<_>>()
+    };
+    for (pids, setup, target) in forms {
+        let Some((code, _)) = run_in_cage_as(pids, setup, target, &elsewhere, |_| {}) else {
+            skip_incapable!("skipping the link walks: need `unshare` and a usable userns");
+            return;
+        };
+        assert_eq!(
+            code,
+            Some(7),
+            "`{target}` ({pids:?}) must really run the cage's script, or nothing is measured"
+        );
+        let (code, ring) = run_in_cage_as(pids, setup, target, &denied, |_| {})
+            .expect("the cage stood up a moment ago");
+        let decided = verdicts(ring);
+        assert_ne!(
+            code,
+            Some(7),
+            "`{target}` ({pids:?}) ran a denied interpreter: {decided:?}"
+        );
+        assert!(
+            decided.iter().any(|v| v == "deny"),
+            "`{target}` ({pids:?}): and the refusal is recorded: {decided:?}"
+        );
+    }
+    for policy in [&elsewhere, &denied] {
+        let (code, ring) = run_in_cage_as(Pids::Shared, &relative_chain, "./a", policy, |_| {})
+            .expect("the cage stood up a moment ago");
+        let decided = verdicts(ring);
+        assert_ne!(code, Some(7), "`./a` ran with its head unread: {decided:?}");
+        assert!(
+            decided.iter().any(|v| v == "deny"),
+            "`./a` is refused: {decided:?}"
+        );
+    }
+    for pids in [Pids::Shared, Pids::Own] {
+        for policy in [&elsewhere, &denied] {
+            let (code, ring) = run_in_cage_as(pids, script, "{cage}/nope", policy, |_| {})
+                .expect("the cage stood up a moment ago");
+            let decided = verdicts(ring);
+            assert_eq!(
+                code,
+                Some(127),
+                "a miss ({pids:?}) keeps the shell's own exit"
+            );
+            assert!(
+                decided.iter().all(|v| v != "deny"),
+                "a miss ({pids:?}) is refused by nothing: {decided:?}"
+            );
+        }
+    }
 }
 
 /// A target spelled under `/proc/self` has its head read from the **cage's** file, or not at all.
@@ -5844,6 +6042,10 @@ fn an_exec_head_behind_the_callers_root_is_not_read_from_this_process() {
     let (ours, _peer) = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
     let n = ours.as_raw_fd();
     let dir = TmpDir::new();
+    let canonical = std::fs::canonicalize(dir.path()).expect("canonical fixture root");
+    std::os::unix::fs::symlink("b", canonical.join("a")).expect("plant the relative link");
+    std::os::unix::fs::symlink(format!("/proc/self/fd/{n}"), canonical.join("b"))
+        .expect("plant the link into the caller's entry");
     let (cage, pid) = match cage_with_its_own_pids(dir.path(), "") {
         Ok(cage) => cage,
         Err(why) => {
@@ -5857,15 +6059,19 @@ fn an_exec_head_behind_the_callers_root_is_not_read_from_this_process() {
         "the premise: the cage does not hold descriptor {n}"
     );
     let mounts = CageMounts::default();
+    // Spelled outright, and behind a relative link no chase reads through, which leaves the
+    // rewritten path to the walk and its waiver.
     let outside = format!("/proc/self/root/dev/fd/{n}");
-    let head = exec_head(&mounts, pid, libc::AT_FDCWD, &outside, false, None);
-    // The arms `exec_verdict` takes on the read: an absence the cage shares, or a target gone,
-    // leaves the path's own verdict standing; anything else refuses.
-    let refused = match head {
-        Ok(_) | Err(libc::ESRCH | libc::ENOSYS) => false,
-        Err(libc::ENOENT | libc::ENOTDIR) => reached_in_cage(pid, &outside),
-        Err(_) => true,
-    };
+    let behind = format!("/proc/self/root{}/a", canonical.display());
+    let heads: Vec<_> = [outside.as_str(), behind.as_str()]
+        .into_iter()
+        .map(|name| {
+            (
+                name,
+                exec_head(&mounts, pid, libc::AT_FDCWD, name, false, None),
+            )
+        })
+        .collect();
     let own = exec_head(
         &mounts,
         pid,
@@ -5876,10 +6082,18 @@ fn an_exec_head_behind_the_callers_root_is_not_read_from_this_process() {
     );
     assert!(caller_lacks_n(), "the premise still holds after the reads");
     drop(cage);
-    assert!(
-        refused,
-        "`{outside}` must not be decided on this process's descriptor {n}: {head:?}"
-    );
+    for (name, head) in heads {
+        // The arms `exec_verdict` takes on the read: an absence, or a target gone, leaves the
+        // path's own verdict standing; anything else refuses.
+        let refused = !matches!(
+            head,
+            Ok(_) | Err(libc::ESRCH | libc::ENOSYS | libc::ENOENT | libc::ENOTDIR)
+        );
+        assert!(
+            refused,
+            "`{name}` must not be decided on this process's descriptor {n}: {head:?}"
+        );
+    }
     assert_eq!(
         own,
         Ok(Vec::new()),

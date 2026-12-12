@@ -178,7 +178,7 @@ pub(crate) use pending::{ASK_PENDING_CAP, PendingExec};
 // each request: whether anything is there to read, and whether the other end has hung up.
 pub(crate) use notify::poll_events;
 
-use cagepath::{cage_spelling, cage_target};
+use cagepath::{cage_absolute, cage_spelling, cage_target, proc_self_behind_a_link};
 use notify::{
     notif_id_valid, notif_of, notif_recv_code, poll_readable, recv_fd, respond_continue,
     respond_errno,
@@ -760,22 +760,14 @@ fn exec_verdict(
                 // The target is already gone, or this kernel has no scoped resolution to reach it
                 // with -- and `probe_in_cage_root` has already said that last one out loud.
                 Err(libc::ESRCH) | Err(libc::ENOSYS) => {}
-                // A name this supervisor's own walk did not reach. Ordinarily there was nothing to
-                // read and so nothing to refuse: the target was never there, or it sits behind a
-                // path component that is not a directory, both of which make the `execve` fail on
-                // its own. Keeping that off the refusing arm is also what keeps a name lookup
-                // walking, for the reason [`refusal_errno`] gives.
-                //
-                // Ordinarily -- but the walk is this process's, and prefixing `/proc/<pid>/root`
-                // holds it on the cage's mounts only until it meets a symlink whose target begins
-                // with `/`: such a target restarts the resolution at the resolving process's root,
-                // which is this one's, and lands on a host path that is usually absent. The cage's
-                // own `execve` resolves that very link against the *cage's* root and runs what it
-                // finds there, `#!` line and all. So the cage is asked before an absence is
-                // believed, with the walk a refusal's errno is chosen by, and a target the cage
-                // holds -- or one that walk cannot answer about -- falls through to the refusing
-                // arm below rather than running with its head unread.
-                Err(libc::ENOENT) | Err(libc::ENOTDIR) if !reached_in_cage(pid, &path) => {}
+                // A name the cage's own walk does not reach either: nothing to read and so
+                // nothing to refuse. The target was never there, or it sits behind a path
+                // component that is not a directory, both of which make the `execve` fail on its
+                // own. Keeping that off the refusing arm is also what keeps a name lookup walking,
+                // for the reason [`refusal_errno`] gives. [`exec_head`] answers an absence only
+                // once the cage has been asked, so a target the cage holds arrives at the refusing
+                // arm below.
+                Err(libc::ENOENT) | Err(libc::ENOTDIR) => {}
                 // Reached and not read, which is the one arm that must refuse. Measured: a script
                 // in mode `0111` cannot be read by a same-uid supervisor, yet `execve` on it
                 // succeeds and the interpreter runs -- with `#!/usr/bin/perl -esystem(...)` the
@@ -859,10 +851,11 @@ fn decide_target(cx: &Deciding<'_>, caller: &[String], pid: u32, target: &str) -
 /// about the cage instead, and this is the second question put to it; [`refusal_errno`] chooses an
 /// errno with the same walk and spells out at length why it is the walk to use.
 ///
-/// `false` for what this walk cannot start from: a relative path, resolved against a working
-/// directory this process does not have, and a name the kernel marked `(deleted)`, which is what a
-/// descriptor's own `/proc` link reads for an object no link is left to -- there is nothing there
-/// for any walk to reach, and the object is the caller's own already.
+/// A relative path is joined to the directory it is walked from first, named as the cage names it
+/// ([`cage_absolute`]). `false` for what this walk cannot start from: a base the cage cannot name,
+/// and a name the kernel marked `(deleted)`, which is what a descriptor's own `/proc` link reads
+/// for an object no link is left to -- there is nothing there for any walk to reach, and the object
+/// is the caller's own already.
 ///
 /// `true` for an answer that is neither a find nor an absence. A scoped lookup refuses a magic link
 /// with `EXDEV`, and that is exactly the walk a name spelled under `/proc/self/root` needs: the
@@ -870,13 +863,16 @@ fn decide_target(cx: &Deciding<'_>, caller: &[String], pid: u32, target: &str) -
 /// cannot be put at all. Counting it as absent let a link with an absolute target, reached through
 /// that prefix, run its `#!` line undecided. `ENOSYS` stays an absence: a kernel without `openat2`
 /// can ask nothing, and refusing on it would refuse every miss of every `PATH` walk.
-fn reached_in_cage(pid: u32, path: &str) -> bool {
-    if !path.starts_with('/') || path.ends_with(" (deleted)") {
+fn reached_in_cage(pid: u32, dirfd: libc::c_int, path: &str) -> bool {
+    if path.ends_with(" (deleted)") {
         return false;
     }
+    let Some(absolute) = cage_absolute(pid, dirfd, path) else {
+        return false;
+    };
     // `self` names whoever resolves it, and that is this process rather than the cage's task, so it
     // is spelled out first -- the same rewrite the read of an exec target and a refusal both make.
-    let Some(named) = cage_spelling(pid, libc::AT_FDCWD, path) else {
+    let Some(named) = cage_spelling(pid, libc::AT_FDCWD, &absolute) else {
         return false;
     };
     match probe_in_cage_root(pid, Path::new(named.as_ref())) {
@@ -1002,18 +998,21 @@ fn read_binfmt_rules() -> Vec<crate::proc_policy::BinfmtRule> {
 /// mounts only until it meets a symlink whose target begins with `/`, and such a target restarts
 /// resolution at this process's root. A walk that left is either vouched for by a second resolution
 /// inside the cage's root or it is an error here, because reading the *wrong* file is how a script
-/// gets its interpreter decided as something the cage chose.
+/// gets its interpreter decided as something the cage chose. A walk that reached nothing there is
+/// taken again from the cage's root ([`open_lens::probe_from_the_cage_root`]), relative paths
+/// included, and a link into the caller's own `/proc` entry is read before any of it.
 ///
 /// Read through [`script_head`], which opens nothing but a regular file and answers an empty head
 /// for anything else. This runs on the thread every notified open and `execve` of the cage waits
 /// behind, and that the teardown joins: a FIFO with no writer, named here and opened to read, would
 /// hold all three until a writer came.
 ///
-/// The errno distinguishes two things for the caller. `ENOENT`/`ESRCH` mean this walk reached
-/// nothing -- the target is already gone, or the exec will fail on its own -- and the path's own
-/// verdict stands, once the caller has asked the cage whether the absence is the cage's too
-/// ([`reached_in_cage`]). Anything else, `EACCES` first among them, means a file that is *there* and
-/// whose first bytes this supervisor cannot see, and the caller refuses on it.
+/// The errno distinguishes two things for the caller. `ENOENT`/`ESRCH` mean nothing was reached --
+/// the target is already gone, or the exec will fail on its own -- and the path's own verdict
+/// stands: an absence is answered only once the cage has been asked whether it is the cage's too
+/// ([`reached_in_cage`]), here rather than by each caller, so the interpreters of a `#!` chain are
+/// asked as the notified path is. Anything else, `EACCES` first among them, means a file that is
+/// *there* and whose first bytes this supervisor cannot see, and the caller refuses on it.
 fn exec_head(
     mounts: &CageMounts,
     pid: u32,
@@ -1039,16 +1038,47 @@ fn exec_head(
     // walk at this process's root. Such a path holds no object the caller already holds, so it is
     // vouched for like any other ([`cagepath::CageTarget::descriptor`]). One rewrite says which
     // of the two a path is and builds the path walked, so the answer is about the path opened.
-    let target = (!by_descriptor).then(|| cage_target(pid, dirfd, path));
+    //
+    // A link into that entry is read for what it means to the cage before any walk follows it:
+    // `/dev/stdin` is `/proc/self/fd/0`, and a walk from here would follow it to this process's own
+    // descriptor 0 and read the head of a file the exec does not run ([`proc_self_behind_a_link`]).
+    let target = (!by_descriptor).then(|| {
+        proc_self_behind_a_link(pid, dirfd, path).unwrap_or_else(|| cage_target(pid, dirfd, path))
+    });
     // A probe on either side, never a plain open: what the caller holds can be a FIFO or a device as
     // easily as what a path names, and [`script_head`] asks its type before anything opens it.
     let probe = match &target {
-        None => open_probe(Path::new(&format!("/proc/{pid}/fd/{dirfd}")))?,
-        Some(target) if target.descriptor => open_probe(&target.path)?,
-        // `own` is the open lens's own question, asked the same way: a path that names the caller's
-        // entry may land on an anonymous inode no mount can vouch for, and one the caller holds
-        // grants nothing. It waives the mount check for such an inode only, never for a path.
-        Some(target) => probe_and_vouch(mounts, pid, &target.path, target.held)?,
+        None => open_probe(Path::new(&format!("/proc/{pid}/fd/{dirfd}"))),
+        Some(target) if target.descriptor => open_probe(&target.path),
+        // `held` is the open lens's own question, asked the same way: a path that names the
+        // caller's entry may land on an anonymous inode no mount can vouch for, and one the caller
+        // holds grants nothing. It waives the mount check for such an inode only, never for a path.
+        Some(target) => probe_and_vouch(mounts, pid, &target.path, target.held).or_else(|e| {
+            // A name this walk did not reach. A link with an absolute target takes it to this
+            // process's root, where the cage's target usually is not -- from the cage's root and
+            // from its working directory alike -- so the cage's own walk is taken before the
+            // absence is believed.
+            match e {
+                libc::ENOENT | libc::ENOTDIR => {
+                    open_lens::probe_from_the_cage_root(pid, dirfd, path).ok_or(e)
+                }
+                e => Err(e),
+            }
+        }),
+    };
+    let probe = match probe {
+        Ok(probe) => probe,
+        // An absence is answered as one only where the cage's own walk finds nothing either. One it
+        // reaches, or one it cannot be asked about, is a file there whose first bytes this
+        // supervisor cannot see.
+        Err(e @ (libc::ENOENT | libc::ENOTDIR)) => {
+            return Err(if reached_in_cage(pid, dirfd, path) {
+                libc::EACCES
+            } else {
+                e
+            });
+        }
+        Err(e) => return Err(e),
     };
     let head = script_head(&probe)?;
     // Every path above named a pid, and a target reaped mid-decision can have its number reissued
@@ -1620,6 +1650,15 @@ fn refusal_errno(pid: u32, path: &str) -> libc::c_int {
     // announced nor read.
     if path.ends_with(" (deleted)") {
         return libc::EPERM;
+    }
+    // A link into the caller's own `/proc` entry is read for what it means to the cage first, as
+    // the read of the target's head reads it: `/dev/stdin` walked from the cage's root still meets
+    // `self`, which names nothing for this process when the cage has a pid namespace of its own.
+    if let Some(target) = proc_self_behind_a_link(pid, libc::AT_FDCWD, path) {
+        return match open_probe(&target.path) {
+            Err(libc::ENOENT) => libc::ENOENT,
+            _ => libc::EPERM,
+        };
     }
     // A caller whose ids cannot be read leaves nothing to ask about, which takes the stricter answer.
     let Some(path) = cage_spelling(pid, libc::AT_FDCWD, path) else {

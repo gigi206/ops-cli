@@ -170,12 +170,17 @@ Three more things follow, and all are deliberate:
   its owner, yet the kernel still runs its interpreter, and a payload spelled in the interpreter's
   argument never needs the script at all. Since what the `#!` line would have said is exactly what
   could not be established, the answer is a refusal. The same holds for a target the cage reaches
-  and sbx cannot: a symlink inside the cage whose target starts with `/` is resolved against the
-  cage's root by the kernel and against the host's by a supervisor following it, so sbx asks the
-  cage whether the name is there and refuses the ones that are. A name the cage cannot be asked
-  about is refused too: one spelled under `/proc/self/root` crosses a link the confined lookup will
-  not follow. The cost: an execute-only file does not run under an exec policy, however it is
-  spelled, and neither does a script reached through `/proc/self/root` and an absolute symlink.
+  and sbx cannot read. A symlink inside the cage whose target starts with `/` is resolved against
+  the cage's root by the kernel and against the host's by a supervisor following it, so sbx walks
+  such a name again from the cage's root, a relative one from the directory the cage stands in, and
+  asks the cage whether a name it still cannot reach is there, refusing the ones that are. A link
+  into the cage's own `/proc` entry, such as `/dev/stdin`, `/dev/fd/<n>` or a link to
+  `/proc/self/root/<path>`, is read from that entry, so the script behind it is decided like any
+  other. A name the cage cannot be asked about is refused: one that crosses a link the confined
+  lookup will not follow. The cost: an execute-only file does not run under an exec policy, however
+  it is spelled. One shape is not caught: a relative symlink leading to one into `/proc/self` is
+  answered as absent in a cage with a pid namespace of its own, and the script behind it runs with
+  its `#!` line undecided.
 - **A `binfmt_misc` handler.** A handler registered for `.jar`, `.py`, a wine binary or a
   foreign-architecture executable makes the kernel run an interpreter that nothing in the file
   names. sbx reads the registered handlers instead of the file, once per launch, and decides the

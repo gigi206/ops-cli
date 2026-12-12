@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::cagepath::{cage_spelling, cage_target, proc_self_behind_a_link};
+use super::cagepath::{cage_absolute, cage_spelling, cage_target, proc_self_behind_a_link};
 use super::notify::{notif_of, respond_continue, respond_errno};
 use super::open_serve::{Creation, serve_creation, serve_open};
 use super::report::Undecidable;
@@ -686,17 +686,21 @@ pub(crate) fn open_probe(target: &Path) -> Result<std::fs::File, libc::c_int> {
 /// resolution [`vouched_probe`] already trusts for a walk that left, so what it reaches is vouched
 /// for by the walk itself and no mount is asked about it.
 ///
-/// Only for an absolute path. A relative one is walked from a descriptor rather than from a root,
-/// and the cage's absolute spelling of it is not this one's to reconstruct, so those keep the first
-/// answer.
-fn probe_from_the_cage_root(pid: u32, path: &str) -> Option<std::fs::File> {
+/// A relative path is first joined to the directory it is walked from, named as the cage names it
+/// ([`cage_absolute`]): a link with an absolute target misleads a walk that starts at the caller's
+/// working directory exactly as one that starts at its root. A base the cage cannot name keeps the
+/// first answer.
+pub(super) fn probe_from_the_cage_root(
+    pid: u32,
+    dirfd: libc::c_int,
+    path: &str,
+) -> Option<std::fs::File> {
     use std::os::unix::io::FromRawFd;
-    if !path.starts_with('/') {
-        return None;
-    }
+    // A relative path is walked from where the cage stands, named as the cage names it.
+    let absolute = cage_absolute(pid, dirfd, path)?;
     // `self` and `thread-self` are answered with whoever performs the lookup, so they are named
     // outright here as they are everywhere else a cage's spelling is walked from outside it.
-    let named = cage_spelling(pid, libc::AT_FDCWD, path)?;
+    let named = cage_spelling(pid, libc::AT_FDCWD, &absolute)?;
     let fd = probe_in_cage_root(pid, Path::new(named.as_ref())).ok()?;
     // SAFETY: fd is a fresh owned descriptor; the File takes sole ownership and closes it.
     Some(unsafe { std::fs::File::from_raw_fd(fd) })
@@ -739,7 +743,7 @@ pub(super) fn open_is_refused(
             });
             // And, failing that, the walk the cage's own kernel takes: a name this process could
             // not reach is not yet a name the cage cannot open.
-            match behind_a_link.or_else(|| probe_from_the_cage_root(pid, path)) {
+            match behind_a_link.or_else(|| probe_from_the_cage_root(pid, dirfd, path)) {
                 Some(probe) => probe,
                 // The first answer, not a later one: each of those was a guess at what the path
                 // meant, and a guess that led nowhere says nothing about the open.
