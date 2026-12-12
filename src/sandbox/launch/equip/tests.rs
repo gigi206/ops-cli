@@ -688,7 +688,7 @@ fn running_the_equip_script_repairs_a_pipx_tool_whose_directory_mise_named_from_
 /// mise takes a token's `[options]` off before it names the tool's directory, so a `pipx:` token
 /// that sets options is installed under its tool's name alone. Its broken install is found by that
 /// name and reinstalled with the options it declares, including one whose value holds the `@` a
-/// version is read by.
+/// version is read by, and the notice names the tool without them.
 #[test]
 fn running_the_equip_script_repairs_a_pipx_tool_declared_with_options() {
     let bash = std::path::PathBuf::from("/bin/bash");
@@ -732,6 +732,21 @@ fn running_the_equip_script_repairs_a_pipx_tool_declared_with_options() {
         out.status.success(),
         "the equip script failed: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    // The notice reaches the launching terminal, so it names each tool alone: an option's value
+    // may carry a credential, as an index URL does here.
+    let notices = String::from_utf8_lossy(&out.stderr);
+    for tool in ["pipx:opt-tool", "pipx:at-tool"] {
+        assert!(
+            notices.contains(&format!(
+                "sbx: {tool}: the Python its environment was built on is no longer in the cage"
+            )),
+            "no notice names {tool} alone: {notices}"
+        );
+    }
+    assert!(
+        !notices.contains("token@"),
+        "the notice shows an option's value: {notices}"
     );
     assert_eq!(
         std::fs::read_to_string(&record).expect("the stub recorded its calls"),

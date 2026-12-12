@@ -359,7 +359,8 @@ pub(super) fn wrap_mise_equip(
     // token without its version, its options kept. The key is the `mise_key` of its tool, options
     // and version off, which the directory mise installs it under reduces to as well: mise names
     // that directory after the tool alone and splits and lowercases a word in capitals, so its name
-    // cannot be derived from the token.
+    // cannot be derived from the token. The display name is the tool alone, since the notice
+    // reaches the launching terminal and an option's value may carry a credential.
     let repairs: Vec<[String; 3]> = tokens
         .iter()
         .filter_map(|token| {
@@ -369,7 +370,7 @@ pub(super) fn wrap_mise_equip(
                 [
                     locator.clone(),
                     crate::sandbox::inspect::mise_key(&tool),
-                    crate::sandbox::sanitize(&locator),
+                    crate::sandbox::sanitize(&tool),
                 ]
             })
         })
