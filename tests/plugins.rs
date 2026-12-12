@@ -185,7 +185,7 @@ fn run_failing(args: &[&str], home: &Path) -> (i32, String) {
 /// Whether a working `git` is on `PATH`: one that runs and answers `--version`. A git that is
 /// there but fails would otherwise fail a test at its first `git_run`, as though the test had.
 fn git_works() -> bool {
-    Command::new("git")
+    common::git()
         .arg("--version")
         .output()
         .is_ok_and(|out| out.status.success())
@@ -194,7 +194,7 @@ fn git_works() -> bool {
 /// Run `git <args>` in `dir`, asserted to have succeeded. A failure shows both streams: git says
 /// why on either, `nothing to commit` on stdout and most errors on stderr.
 fn git_run(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
+    let out = common::git()
         .args(args)
         .current_dir(dir)
         .env("GIT_AUTHOR_NAME", "t")

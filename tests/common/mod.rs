@@ -459,6 +459,17 @@ pub fn pin_host_git_over(
         .env("GIT_CONFIG_NOSYSTEM", "1")
 }
 
+/// The `git` a fixture builds its repository with, held as [`pin_host_git`] says.
+///
+/// A fixture that commits names its identity on the command line or in the environment, since the
+/// configuration it is held from supplies none. Even `git --version` reads that configuration, and
+/// one git cannot parse would answer that git is absent.
+pub fn git() -> Command {
+    let mut cmd = Command::new("git");
+    pin_host_git(&mut cmd);
+    cmd
+}
+
 /// Hold an `sbx` a test runs to what the test names, rather than to what the environment of whoever
 /// runs the suite carries. Every shared launcher goes through it: [`sbx`], [`isolated_sbx`] and
 /// [`project::Project::cmd_in`].

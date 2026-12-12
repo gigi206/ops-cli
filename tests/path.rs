@@ -361,3 +361,15 @@ fn the_host_git_pin_drops_every_inherited_git_variable() {
     .collect();
     assert_eq!(envs, expected);
 }
+
+/// A fixture builds its repository with `common::git`, which holds that git as the shared launchers
+/// hold the one sbx asks.
+#[test]
+fn the_fixture_git_is_held_as_the_launchers_are() {
+    let cmd = common::git();
+    let global = cmd
+        .get_envs()
+        .find(|(key, _)| *key == "GIT_CONFIG_GLOBAL")
+        .and_then(|(_, value)| value);
+    assert_eq!(global, Some(std::ffi::OsStr::new("/dev/null")));
+}

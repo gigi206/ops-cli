@@ -637,7 +637,7 @@ fn a_hook_cannot_be_planted_through_an_absent_hooks_dir_or_core_hooks_path() {
         sandbox_probe(project.path(), data.path())
     );
     let root = project.path();
-    let git = |args: &[&str]| Command::new("git").args(args).current_dir(root).output();
+    let git = |args: &[&str]| common::git().args(args).current_dir(root).output();
     let Ok(init) = git(&["init", "-q"]) else {
         skip_incapable!("git is not installed on this host");
         return;
@@ -717,7 +717,7 @@ fn what_the_projects_git_reads_in_a_read_write_bind_is_read_only_in_a_real_cage(
         sandbox_probe(project.path(), data.path())
     );
     let root = project.path();
-    let git = |args: &[&str]| Command::new("git").args(args).current_dir(root).output();
+    let git = |args: &[&str]| common::git().args(args).current_dir(root).output();
     let Ok(init) = git(&["init", "-q"]) else {
         skip_incapable!("git is not installed on this host");
         return;
@@ -818,7 +818,7 @@ fn a_linked_worktrees_repository_is_held_in_a_real_cage() {
         return;
     }
     let git = |args: &[&str]| {
-        Command::new("git")
+        common::git()
             .args(["-c", "user.name=t", "-c", "user.email=t@t"])
             .args(args)
             .current_dir(&main)
@@ -953,7 +953,7 @@ fn a_worktree_kept_inside_the_project_is_held_in_a_real_cage() {
     );
     let root = project.path().canonicalize().unwrap();
     let git = |args: &[&str]| {
-        Command::new("git")
+        common::git()
             .args(["-c", "user.name=t", "-c", "user.email=t@t"])
             .args(args)
             .current_dir(&root)
@@ -1028,7 +1028,7 @@ fn the_worktree_configuration_files_are_read_only_and_a_main_commondir_refuses()
     );
     let root = project.path();
     let git = |args: &[&str]| {
-        Command::new("git")
+        common::git()
             .args(["-c", "user.name=t", "-c", "user.email=t@t"])
             .args(args)
             .current_dir(root)
@@ -1120,7 +1120,7 @@ fn a_linked_hooks_directory_refuses_and_the_hooks_path_it_names_is_held() {
     );
     let root = project.path();
     let git = |args: &[&str]| {
-        Command::new("git")
+        common::git()
             .args(["-c", "user.name=t", "-c", "user.email=t@t"])
             .args(args)
             .current_dir(root)
@@ -1182,7 +1182,7 @@ fn a_linked_worktrees_git_file_is_read_only_and_keeps_its_path() {
         sandbox_probe(main.path(), data.path())
     );
     let git = |args: &[&str]| {
-        Command::new("git")
+        common::git()
             .args(["-c", "user.name=t", "-c", "user.email=t@t"])
             .args(args)
             .current_dir(main.path())
@@ -1231,7 +1231,7 @@ fn a_submodules_repository_is_read_only_in_a_superprojects_cage() {
     );
     let root = project.path();
     let git = |dir: &Path, args: &[&str]| {
-        Command::new("git")
+        common::git()
             .args(["-c", "user.name=t", "-c", "user.email=t@t"])
             .args(["-c", "protocol.file.allow=always"])
             .args(args)
@@ -1377,7 +1377,7 @@ fn a_submodule_repository_added_in_the_session_is_named_after_it() {
     );
     let root = project.path();
     let git = |args: &[&str]| {
-        Command::new("git")
+        common::git()
             .args(["-c", "user.name=t", "-c", "user.email=t@t"])
             .args(args)
             .current_dir(root)
@@ -1435,7 +1435,7 @@ fn a_bare_git_push_works_in_a_cage_whose_git_config_is_read_only() {
     );
     let root = project.path();
     let git = |args: &[&str]| {
-        Command::new("git")
+        common::git()
             .args(args)
             .current_dir(root)
             .env("GIT_AUTHOR_NAME", "t")
@@ -1764,7 +1764,7 @@ fn test_fs_answers_for_what_git_reads_in_a_read_write_bind() {
     let p = Project::new("tfs");
     let root = p.proj.path();
     let git = |args: &[&str]| {
-        Command::new("git")
+        common::git()
             .args(args)
             .current_dir(root)
             .output()
@@ -1840,7 +1840,7 @@ fn test_fs_holds_nothing_in_a_bind_that_holds_the_global_git_configuration() {
         cmd.env("HOME", &home).env_remove("GIT_CONFIG_GLOBAL");
         cmd.output().expect("spawn sbx")
     };
-    let git = Command::new("git")
+    let git = common::git()
         .args(["init", "-q"])
         .current_dir(root)
         .env("HOME", &home)
@@ -1882,7 +1882,7 @@ fn test_fs_reads_no_global_git_configuration_from_the_runners_home() {
     let root = p.proj.path();
     let home = p.scratch().join("home");
     std::fs::create_dir_all(&home).unwrap();
-    let git = Command::new("git")
+    let git = common::git()
         .args(["init", "-q"])
         .current_dir(root)
         .env("HOME", &home)
@@ -1927,6 +1927,84 @@ fn test_fs_reads_no_global_git_configuration_from_the_runners_home() {
         word.as_deref(),
         Some("OPEN"),
         "the fixture's run reads no `.gitconfig` from the home:\n{stdout}"
+    );
+}
+
+/// A fixture builds its repository with the host's git, which reads the configuration of whoever
+/// runs the suite unless it is held: a `commit.gpgSign` there fails every commit a fixture makes,
+/// `--no-verify` or not. `common::git` holds it, so a commit succeeds under a home that signs.
+#[test]
+fn a_fixture_commits_under_a_home_that_signs_every_commit() {
+    let (repo, home) = (TmpDir::new("f"), TmpDir::new("f"));
+    std::fs::write(
+        home.path().join(".gitconfig"),
+        "[commit]\n\tgpgSign = true\n[gpg]\n\tprogram = false\n",
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        common::git()
+            .args(args)
+            .current_dir(repo.path())
+            .env("HOME", home.path())
+            .output()
+    };
+    let Ok(init) = git(&["init", "-q"]) else {
+        skip_incapable!("git is not installed on this host");
+        return;
+    };
+    assert!(init.status.success(), "{init:?}");
+    let commit = git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-q",
+        "--no-verify",
+        "--allow-empty",
+        "-m",
+        "i",
+    ])
+    .unwrap();
+    assert!(commit.status.success(), "{commit:?}");
+}
+
+/// A git hook exports `GIT_DIR` to what it runs, so a suite started from one hands it to every
+/// fixture, and a fixture's `git init` and `git config` then write to the repository it names. The
+/// pin removes it: the fixture's repository is made where the fixture is, and the other one keeps
+/// its configuration.
+#[test]
+fn a_fixture_leaves_alone_the_repository_an_inherited_git_dir_names() {
+    let (other, fixture) = (TmpDir::new("f"), TmpDir::new("f"));
+    let made = common::git()
+        .args(["init", "-q"])
+        .current_dir(other.path())
+        .output();
+    let Ok(made) = made else {
+        skip_incapable!("git is not installed on this host");
+        return;
+    };
+    assert!(made.status.success(), "{made:?}");
+    let other_git = other.path().join(".git");
+    let before = std::fs::read(other_git.join("config")).unwrap();
+    for args in [&["init", "-q"][..], &["config", "core.hooksPath", "hooks"]] {
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_DIR", &other_git);
+        common::pin_host_git_over(
+            &mut cmd,
+            [("GIT_DIR".into(), other_git.clone().into_os_string())],
+        );
+        let out = cmd.args(args).current_dir(fixture.path()).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+    assert_eq!(
+        std::fs::read(other_git.join("config")).unwrap(),
+        before,
+        "the repository `GIT_DIR` names was written"
+    );
+    assert!(
+        fixture.path().join(".git/config").exists(),
+        "the fixture's repository was not made where the fixture is"
     );
 }
 
