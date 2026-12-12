@@ -2476,6 +2476,41 @@ mod helper_tests {
         lines
     }
 
+    /// The `time_t` alias of the `libc` crate is named only on a line that allows its deprecation.
+    ///
+    /// musl's bindings deprecate the alias while its width changes, so naming it warns in the musl
+    /// build, which the glibc lint never compiles: no local gate sees that warning. A use that
+    /// needs the exact FFI type allows the notice on its own line, as `format_log_time` does in
+    /// `main`; any other converts by inference.
+    #[test]
+    fn the_deprecated_time_t_alias_is_named_only_where_its_notice_is_allowed() {
+        // Built at runtime, so this file does not match its own needle.
+        let needle = format!("libc::{}", "time_t");
+        let root = format!("{}/", env!("CARGO_MANIFEST_DIR"));
+        let mut offenders = Vec::new();
+        for file in crate_sources() {
+            let Some(text) = read_listed(&file) else {
+                continue;
+            };
+            let lines: Vec<&str> = text.lines().collect();
+            for (n, line) in lines.iter().enumerate() {
+                if line.trim_start().starts_with("//") || !line.contains(&needle) {
+                    continue;
+                }
+                let above = lines[..n].iter().map(|l| l.trim()).rfind(|l| !l.is_empty());
+                if above != Some("#[allow(deprecated)]") {
+                    let name = file.display().to_string();
+                    offenders.push(format!("{}:{}", name.trim_start_matches(&root), n + 1));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "the deprecated `time_t` alias is named where the musl build warns on it: convert by \
+             inference (`as _`), or allow the notice on that line: {offenders:?}"
+        );
+    }
+
     /// A guard that walks the tree reads each file the walk listed through [`read_listed`], so a
     /// file it cannot read fails it by name.
     ///

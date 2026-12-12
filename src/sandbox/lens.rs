@@ -2238,14 +2238,16 @@ mod tests {
         let secs = at
             .duration_since(std::time::SystemTime::UNIX_EPOCH)
             .unwrap()
-            .as_secs() as libc::time_t;
+            .as_secs();
+        // Converted by inference rather than through the `time_t` alias, which musl's bindings
+        // deprecate while its width changes.
         let times = [
             libc::timeval {
-                tv_sec: secs,
+                tv_sec: secs as _,
                 tv_usec: 0,
             },
             libc::timeval {
-                tv_sec: secs,
+                tv_sec: secs as _,
                 tv_usec: 0,
             },
         ];
