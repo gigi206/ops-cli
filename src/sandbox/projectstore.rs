@@ -436,13 +436,19 @@ pub(crate) fn lock_project_store(
     project_id: &str,
     waiting: &dyn Fn(&Path),
 ) -> io::Result<Option<ProjectStoreLock>> {
-    let lock = flock_in(
-        &project_store_lock_path(layout, project_id),
-        true,
-        Some(waiting),
-        Parent::Existing,
-    )?;
+    let lock = flock_existing_at(&project_store_lock_path(layout, project_id), true, waiting)?;
     Ok(lock.map(ProjectStoreLock))
+}
+
+/// [`flock_at`] on a lock file whose directory has to be there already: `None` when it is not, or
+/// is gone once the wait is over. For a verb that takes the lock of a tree to act on that tree, and
+/// must not make the tree again to hold a lock on.
+pub(crate) fn flock_existing_at(
+    path: &Path,
+    exclusive: bool,
+    waiting: &dyn Fn(&Path),
+) -> io::Result<Option<fs::File>> {
+    flock_in(path, exclusive, Some(waiting), Parent::Existing)
 }
 
 /// [`lock_project_store`] without the wait, on the project tree `tree`, for a sweep over the trees

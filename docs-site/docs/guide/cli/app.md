@@ -394,7 +394,9 @@ session of the app is a hard stop (stop it first with [`sbx session stop`](sessi
 
 A launch of the app still setting up has no session yet, and holds its project's store lock
 until it has one. The purge waits for every project the app has run in, then refuses if a
-session started meanwhile. A first launch of the app in a project where it has never run is
+session started meanwhile. It also waits for a write of the app's channel lock under way, a
+launch recording its first pin or an `sbx upgrade` rolling it, and a writer that comes later
+waits for the purge. A first launch of the app in a project where it has never run is
 not covered: what it is creating can be removed under it, and it fails or runs on a removed
 home. Launching again recreates it; what is lost is the state the purge was asked to remove.
 

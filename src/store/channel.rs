@@ -749,9 +749,21 @@ pub(crate) fn hold_lock_for_write(
     lock_path: &Path,
     waiting: &dyn Fn(&Path),
 ) -> io::Result<LockWriter> {
+    crate::sandbox::flock_at(&writer_guard_path(lock_path), true, Some(waiting)).map(LockWriter)
+}
+
+/// The writer guard of the lock file at `lock_path`: `<lock>.write-lock` beside it
+/// ([`hold_lock_for_write`]).
+fn writer_guard_path(lock_path: &Path) -> PathBuf {
     let mut name = lock_path.file_name().unwrap_or_default().to_os_string();
     name.push(".write-lock");
-    crate::sandbox::flock_at(&lock_path.with_file_name(name), true, Some(waiting)).map(LockWriter)
+    lock_path.with_file_name(name)
+}
+
+/// The writer guard of the channel lock an app's own tree `app_tree` holds: what a removal of the
+/// tree takes, so that a writer of the lock already holding it finishes first.
+pub(crate) fn app_channel_guard(app_tree: &Path) -> PathBuf {
+    writer_guard_path(&app_tree.join(NIXPKGS_LOCK))
 }
 
 /// What a writer of the lock `lock` names (`the image lock`, `the tools lock`) says when its guard is

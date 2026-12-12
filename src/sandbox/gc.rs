@@ -1089,7 +1089,19 @@ pub(crate) fn lock_app_projects(
 /// sink applies ([`is_safe_tree_id`]) is re-applied here before any `join`: a separator, a `..`, or
 /// an absolute form would turn the join into a delete outside the data directory. The CLI validates
 /// the name too (with a clearer message); this is defense at the sink. Best-effort per directory.
-pub(crate) fn purge_app_homes(data_dir: &Path, name: &str) -> AppPurgeReport {
+///
+/// The app's global tree also holds its channel lock, which a launch pins a first revision into and
+/// `sbx upgrade` rolls, each under the lock's writer guard ([`crate::store::hold_lock_for_write`]),
+/// neither under a project's store lock. Its removal holds that guard, after `waiting` is given the
+/// guard's file when another writer has it, and unlinks it last: a writer that opens it meanwhile
+/// waits for the removal, where one that found it unlinked would create it again and be granted it
+/// beside the writer still holding the one removed. A home gone while this waited is passed over,
+/// and one that is a link is removed as the link, its guard left where the link points.
+pub(crate) fn purge_app_homes(
+    data_dir: &Path,
+    name: &str,
+    waiting: &dyn Fn(&Path),
+) -> AppPurgeReport {
     let mut removed = Vec::new();
     let mut failed = Vec::new();
     // Defense at the sink: `name` is about to be joined onto a path that reaches a recursive delete.
@@ -1104,10 +1116,26 @@ pub(crate) fn purge_app_homes(data_dir: &Path, name: &str) -> AppPurgeReport {
     // every other failure here: a place that cannot be read leaves what was found elsewhere the
     // app's to purge, and the report says what could not be found.
     let (trees, unlisted) = app_trees_found(data_dir, name);
+    let global = data_dir.join("apps").join(name);
     for dir in trees {
+        // Only in a home that is a directory in its own right: a link is removed as itself, and the
+        // guard taken through it would be created in the directory it names.
+        let own = std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir());
+        let guard = (dir == global && own).then(|| crate::store::app_channel_guard(&dir));
+        let _writing = match &guard {
+            Some(guard) => match super::projectstore::flock_existing_at(guard, true, waiting) {
+                Ok(Some(held)) => Some(held),
+                Ok(None) => continue,
+                Err(e) => {
+                    failed.push((dir, e));
+                    continue;
+                }
+            },
+            None => None,
+        };
         let bytes = tree_size(&dir);
         let carried_home = dir.join("home").is_dir();
-        match force_remove_dir_all(&dir) {
+        match force_remove_dir_all_ending_with(&dir, guard.as_deref().and_then(Path::file_name)) {
             Ok(()) => removed.push(PurgedHome {
                 path: dir,
                 bytes,
@@ -5697,6 +5725,160 @@ done"#,
         std::fs::write(dir.join("state"), b"x").unwrap();
     }
 
+    /// A purge takes the app's channel guard last out of its global home, for a writer that opens
+    /// it meanwhile to wait for the removal.
+    #[test]
+    fn a_purge_removes_the_channel_guard_last() {
+        let data = TmpDir::new();
+        let tree = data.path().join("apps").join("demo-app");
+        for name in [
+            "home/.profile",
+            "etc/passwd",
+            "nixpkgs.lock",
+            "nixpkgs.lock.write-lock",
+        ] {
+            std::fs::create_dir_all(tree.join(name).parent().unwrap()).unwrap();
+            std::fs::write(tree.join(name), b"").unwrap();
+        }
+        // The removal takes a directory's entries from the end of its listing, so the entry listed
+        // first goes last when nothing reorders them: entries are added until another one is.
+        let listed_first = || {
+            std::fs::read_dir(&tree)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .file_name()
+        };
+        let mut fillers = 0;
+        while listed_first() == "nixpkgs.lock.write-lock" {
+            std::fs::write(tree.join(format!("state-{fillers}")), b"").unwrap();
+            fillers += 1;
+        }
+        let unlinked = unlinked_in_order(&tree, || {
+            let report = purge_app_homes(data.path(), "demo-app", &|_| {});
+            assert_eq!(report.removed.len(), 1, "the app's home was not removed");
+        });
+        assert!(!tree.exists(), "the app's home is still there");
+        assert_eq!(
+            unlinked.last().map(std::ffi::OsString::as_os_str),
+            Some(std::ffi::OsStr::new("nixpkgs.lock.write-lock")),
+            "the channel guard was unlinked before the rest of the home: {unlinked:?}"
+        );
+    }
+
+    /// A global home that is a link is removed as the link alone, and its channel guard is not
+    /// taken through it: taking it would create the guard's file in the directory the link names.
+    #[test]
+    fn a_purge_of_a_linked_home_takes_no_guard_through_the_link() {
+        let data = TmpDir::new();
+        let elsewhere = data.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("home")).unwrap();
+        std::fs::create_dir_all(data.path().join("apps")).unwrap();
+        let link = data.path().join("apps").join("demo-app");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        let report = purge_app_homes(data.path(), "demo-app", &|_| {});
+        assert!(
+            report.failed.is_empty(),
+            "the purge failed: {:?}",
+            report.failed
+        );
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "the link is still there"
+        );
+        let left: Vec<_> = std::fs::read_dir(&elsewhere)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            left,
+            ["home"],
+            "the purge wrote into the directory the link names"
+        );
+    }
+
+    /// A home another removal took while the purge waited for its channel guard is passed over:
+    /// neither made again to take the guard in, nor reported removed by this purge.
+    #[test]
+    fn a_home_gone_while_the_purge_waited_for_its_guard_is_passed_over() {
+        use std::time::Duration;
+        let data = TmpDir::new();
+        let tree = data.path().join("apps").join("demo-app");
+        std::fs::create_dir_all(tree.join("home")).unwrap();
+        let first = crate::store::hold_lock_for_write(&tree.join("nixpkgs.lock"), &|_| {}).unwrap();
+        let root = data.path().to_path_buf();
+        let (said, waiting) = std::sync::mpsc::channel();
+        let purge = std::thread::spawn(move || {
+            purge_app_homes(&root, "demo-app", &|_| said.send(()).unwrap())
+        });
+        assert!(
+            waiting.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "the purge did not wait for the writer"
+        );
+        // Given the time to block in `flock` on the guard about to be removed.
+        std::thread::sleep(Duration::from_millis(200));
+        std::fs::remove_dir_all(&tree).unwrap();
+        drop(first);
+        let report = purge.join().unwrap();
+        assert!(
+            !tree.exists(),
+            "the purge made the home again to take its guard"
+        );
+        assert!(
+            report.removed.is_empty() && report.failed.is_empty(),
+            "a home another removal took was reported by this purge: {:?}",
+            report.failed
+        );
+    }
+
+    /// A writer of an app's channel lock holds the lock's writer guard while a purge removes the
+    /// app's tree, which holds the guard's file: the next writer still waits for the first, rather
+    /// than be granted a guard made anew at that name while the first holds the one removed.
+    #[test]
+    fn a_purge_leaves_the_channel_lock_writers_taking_turns() {
+        use std::time::Duration;
+        let data = TmpDir::new();
+        let tree = data.path().join("apps").join("demo-app");
+        std::fs::create_dir_all(tree.join("home")).unwrap();
+        let lock = tree.join("nixpkgs.lock");
+        let first = crate::store::hold_lock_for_write(&lock, &|_| {}).unwrap();
+        let root = data.path().to_path_buf();
+        let (said, waiting) = std::sync::mpsc::channel();
+        let purge = std::thread::spawn(move || {
+            purge_app_homes(&root, "demo-app", &|held| {
+                said.send(held.to_path_buf()).unwrap()
+            })
+        });
+        let guard = tree.join("nixpkgs.lock.write-lock");
+        assert_eq!(
+            waiting.recv_timeout(Duration::from_secs(2)).ok(),
+            Some(guard.clone()),
+            "the purge did not wait for the writer, naming its guard"
+        );
+        assert!(
+            tree.join("home").is_dir(),
+            "the purge removed the tree under the writer"
+        );
+        assert!(
+            super::super::projectstore::try_flock_at(&guard, true)
+                .unwrap()
+                .is_none(),
+            "a second writer was granted the guard while the first held it"
+        );
+        drop(first);
+        let report = purge.join().unwrap();
+        assert!(
+            !tree.exists(),
+            "the purge did not go on once the writer let go"
+        );
+        assert_eq!(
+            report.removed.len(),
+            1,
+            "the app's tree was not reported removed"
+        );
+    }
+
     #[test]
     fn purge_app_homes_removes_the_global_and_per_project_homes_only() {
         let data = TmpDir::new();
@@ -5710,7 +5892,7 @@ done"#,
         mk_home(&d.join("projects/p1/apps/other/home"));
         mk_home(&d.join("projects/p1/store/nix"));
 
-        let report = purge_app_homes(d, "demo-app");
+        let report = purge_app_homes(d, "demo-app", &|_| {});
 
         // both of demo-app's homes removed, nothing failed
         assert_eq!(
@@ -5748,7 +5930,7 @@ done"#,
         mk_home(&d.join("projects/p1/store/nix"));
         mk_home(&d.join("projects/p1/apps/other/home"));
 
-        let report = purge_app_homes(d, "ag");
+        let report = purge_app_homes(d, "ag", &|_| {});
 
         // the app-global home plus both per-project pools were reclaimed
         assert_eq!(
@@ -5771,7 +5953,7 @@ done"#,
     fn purge_app_homes_reports_nothing_for_an_unknown_app() {
         let data = TmpDir::new();
         mk_home(&data.path().join("apps/demo-app/home"));
-        let report = purge_app_homes(data.path(), "ghost");
+        let report = purge_app_homes(data.path(), "ghost", &|_| {});
         assert!(report.found_nothing());
         assert!(data.path().join("apps/demo-app").is_dir()); // the real app is untouched
     }
@@ -5784,7 +5966,11 @@ done"#,
         use std::os::unix::fs::PermissionsExt as _;
         let data = TmpDir::new();
         mk_home(&data.path().join("apps/demo-app/home"));
-        assert!(purge_app_homes(data.path(), "demo-app").unlisted.is_empty());
+        assert!(
+            purge_app_homes(data.path(), "demo-app", &|_| {})
+                .unlisted
+                .is_empty()
+        );
 
         for (hidden, found) in [
             ("projects", "apps/demo-app"),
@@ -5800,7 +5986,7 @@ done"#,
                 skip_incapable!("running as root, which reads a directory its mode refuses");
                 return;
             }
-            let report = purge_app_homes(data.path(), "demo-app");
+            let report = purge_app_homes(data.path(), "demo-app", &|_| {});
             mode(0o700).unwrap();
             assert!(
                 report
@@ -5842,7 +6028,7 @@ done"#,
         mk_home(&d.join("projects/p3/apps/other-app/home"));
         std::fs::write(d.join("projects/stray"), b"").unwrap();
 
-        let report = purge_app_homes(d, "demo-app");
+        let report = purge_app_homes(d, "demo-app", &|_| {});
         let unlisted: Vec<String> = report.unlisted.iter().map(|e| e.to_string()).collect();
         let refused = d.join("projects/p2/apps/demo-app").display().to_string();
         assert!(
@@ -5873,7 +6059,7 @@ done"#,
         .unwrap();
         mk_home(&d.join("projects/p1/apps/pinned-only/home"));
 
-        let report = purge_app_homes(d, "pinned-only");
+        let report = purge_app_homes(d, "pinned-only", &|_| {});
         assert!(!report.found_nothing());
         assert!(!d.join("apps/pinned-only").exists(), "the lock goes too");
         let (with_home, without): (Vec<_>, Vec<_>) =
@@ -5889,7 +6075,7 @@ done"#,
         mk_home(&data.path().join("victim"));
         // names that are not a single ordinary component must be refused before any join
         for name in ["../victim", "a/b", "/etc", ".", ".."] {
-            let report = purge_app_homes(data.path(), name);
+            let report = purge_app_homes(data.path(), name, &|_| {});
             assert!(report.found_nothing(), "removed something for {name:?}");
         }
         assert!(data.path().join("victim").is_dir());

@@ -1428,7 +1428,11 @@ fn app_rm_purge_one(
     // 2. The isolated home(s): mise tools + config + login state, freed immediately. A per-app
     //    tree that carried no home is removed too (it holds the app's channel lock), and named for
     //    what it is rather than as a home the app never had.
-    let report = sandbox::purge_app_homes(layout.data_dir(), name);
+    let report = sandbox::purge_app_homes(
+        layout.data_dir(),
+        name,
+        &crate::store::waiting_for_writer("the channel lock"),
+    );
     for home in &report.removed {
         outln!(
             "{ok}removed{r} {} {n}{}{r} {dim}({}){r}",
