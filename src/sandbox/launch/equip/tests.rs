@@ -685,6 +685,64 @@ fn running_the_equip_script_repairs_a_pipx_tool_whose_directory_mise_named_from_
     );
 }
 
+/// mise takes a token's `[options]` off before it names the tool's directory, so a `pipx:` token
+/// that sets options is installed under its tool's name alone. Its broken install is found by that
+/// name and reinstalled with the options it declares, including one whose value holds the `@` a
+/// version is read by.
+#[test]
+fn running_the_equip_script_repairs_a_pipx_tool_declared_with_options() {
+    let bash = std::path::PathBuf::from("/bin/bash");
+    if !bash.is_file() {
+        skip_incapable!("skipping equip-script run: no /bin/bash on this host");
+        return;
+    }
+    let dir = crate::testutil::TmpDir::new();
+    argv_recording_stub(&dir.path().join("mise"));
+    let pool = dir.path().join("pool");
+    for install in ["pipx-opt-tool/2.0", "pipx-at-tool/1.0"] {
+        let bin = pool.join("installs").join(install).join("env/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(
+            "/nix/store/00000000000000000000000000000000-python3/bin/python",
+            bin.join("python"),
+        )
+        .unwrap();
+    }
+    let record = dir.path().join("record");
+    let argv = wrap_mise_equip(
+        Path::new("./mise"),
+        &bash,
+        EquipVerb::PinGlobally,
+        &[
+            "pipx:opt-tool[extras=cli]".to_string(),
+            "pipx:at-tool[pipx_args=--index-url=https://token@pypi.example]@1.0".to_string(),
+        ],
+        None,
+        true,
+        vec![OsString::from("true")],
+    );
+    let out = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(dir.path())
+        .env("SBX_TEST_RECORD", &record)
+        .env("MISE_DATA_DIR", &pool)
+        .output()
+        .expect("run the generated equip script");
+    assert!(
+        out.status.success(),
+        "the equip script failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&record).expect("the stub recorded its calls"),
+        "mise -C / install --force pipx:opt-tool[extras=cli]@2.0\n\
+         mise -C / install --force \
+         pipx:at-tool[pipx_args=--index-url=https://token@pypi.example]@1.0\n\
+         mise -C / use -g --pin -- pipx:opt-tool[extras=cli] \
+         pipx:at-tool[pipx_args=--index-url=https://token@pypi.example]@1.0\n"
+    );
+}
+
 /// Every script that hands mise a token ends mise's options before it, so a token is read as a
 /// tool and never as an option. The project's lane takes its tokens from the project's own
 /// `.mise.toml`, which no declaration check has seen, and a word starting with `-` there would

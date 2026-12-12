@@ -221,6 +221,19 @@ pub(crate) fn split_options(token: &str) -> (String, Option<&str>) {
     }
 }
 
+/// A declared token without its explicit `@version`, its `[options]` kept: the spec a reinstall
+/// names at a version of its own. `github:example/tool[version_prefix=v]@1.2` is
+/// `github:example/tool[version_prefix=v]`. The options come off before the version is read and go
+/// back on after it, for the reason [`split_options`] gives.
+pub(crate) fn without_version(token: &str) -> String {
+    let (bare, options) = split_options(token);
+    let tool = crate::sandbox::taskpool::split_version(&bare).0;
+    match options {
+        Some(options) => format!("{tool}[{options}]"),
+        None => tool.to_string(),
+    }
+}
+
 /// The keys mise exempts from its release-age delay for the packages a trusted layer named in
 /// `accepts_fresh_releases`.
 ///
@@ -446,6 +459,27 @@ pub(crate) fn count_in_roll_layers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The version comes off and the options stay, whatever an option's value holds; an npm scope
+    /// is not a version.
+    #[test]
+    fn a_token_without_its_version_keeps_its_options() {
+        for (token, want) in [
+            (
+                "github:example/tool[version_prefix=v]@1.2",
+                "github:example/tool[version_prefix=v]",
+            ),
+            (
+                "pipx:tool[pipx_args=--index-url=https://t@h]@1.0",
+                "pipx:tool[pipx_args=--index-url=https://t@h]",
+            ),
+            ("pipx:tool[extras=cli]", "pipx:tool[extras=cli]"),
+            ("npm:@example/tool@1.2", "npm:@example/tool"),
+            ("node@22", "node"),
+        ] {
+            assert_eq!(without_version(token), want, "{token}");
+        }
+    }
 
     fn package(name: &str, attr: &str, state: TrustState) -> Package {
         Package {

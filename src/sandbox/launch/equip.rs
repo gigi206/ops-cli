@@ -323,11 +323,14 @@ fn disabled_mise_tools(env: &[(String, String)]) -> Vec<&str> {
 /// a roll with no newer upstream release does nothing, and the app no longer starts. So each
 /// installed version whose `bin/python` link dangles is reinstalled with `mise install --force` at
 /// the same version, in the same data dir the equip uses, with a notice naming the tool. Only the
-/// tokens handed in here are repaired: an install directory is examined when its name reduces to a
-/// handed token's [`mise_key`](crate::sandbox::inspect::mise_key), since mise splits and lowercases
-/// a word in capitals and the name cannot be spelled from the token. The version alias links mise
-/// keeps beside the real directories are skipped, and the check is bash tests and globs only, so a
-/// launch where nothing is broken runs no extra process.
+/// tokens handed in here are repaired: an install directory is examined when its name reduces to
+/// the [`mise_key`](crate::sandbox::inspect::mise_key) of a handed token's tool, without its
+/// `[options]` or version ([`crate::sandbox::packages::mise_tool_key`]), since mise names the
+/// directory after the tool alone, splitting and lowercasing a word in capitals, and the name
+/// cannot be spelled from the token. The reinstall keeps the options the token declares
+/// ([`crate::sandbox::packages::without_version`]). The version alias links mise keeps beside the
+/// real directories are skipped, and the check is bash tests and globs only, so a launch where
+/// nothing is broken runs no extra process.
 ///
 /// The version is the one value the cage chooses: it is the name of a directory in the cage's
 /// writable pool, and it reaches both mise's version spec and the launching terminal, where mise
@@ -352,18 +355,21 @@ pub(super) fn wrap_mise_equip(
         true => mise_outside_project(mise),
         false => shell_quote(&mise.to_string_lossy()),
     };
-    // `(locator, key, display name)` per `pipx:` token, all three riding `"$@"`. The key is the
-    // token's `mise_key`, which the directory mise installs it under reduces to as well: mise splits
-    // and lowercases a word in capitals, so that directory's name cannot be derived from the token.
+    // `(locator, key, display name)` per `pipx:` token, all three riding `"$@"`. The locator is the
+    // token without its version, its options kept. The key is the `mise_key` of its tool, options
+    // and version off, which the directory mise installs it under reduces to as well: mise names
+    // that directory after the tool alone and splits and lowercases a word in capitals, so its name
+    // cannot be derived from the token.
     let repairs: Vec<[String; 3]> = tokens
         .iter()
         .filter_map(|token| {
-            let (locator, _) = crate::sandbox::taskpool::split_version(token);
-            locator.starts_with("pipx:").then(|| {
+            let tool = crate::sandbox::packages::mise_tool_key(token);
+            tool.starts_with("pipx:").then(|| {
+                let locator = crate::sandbox::packages::without_version(token);
                 [
-                    locator.to_string(),
-                    crate::sandbox::inspect::mise_key(locator),
-                    crate::sandbox::sanitize(locator),
+                    locator.clone(),
+                    crate::sandbox::inspect::mise_key(&tool),
+                    crate::sandbox::sanitize(&locator),
                 ]
             })
         })
