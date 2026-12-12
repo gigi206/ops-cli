@@ -235,8 +235,9 @@ enum Parent {
 }
 
 /// One attempt at a lock that does not wait.
-enum Attempt {
-    Held(fs::File),
+pub(crate) enum Attempt<T> {
+    /// The lock, held.
+    Held(T),
     /// Another open of the file holds it.
     Busy,
     /// The directory of the lock file is not there ([`Parent::Existing`]).
@@ -244,7 +245,7 @@ enum Attempt {
 }
 
 /// [`try_flock_at`] with what a missing directory means given as `parent`.
-fn try_flock_in(path: &Path, exclusive: bool, parent: Parent) -> io::Result<Attempt> {
+fn try_flock_in(path: &Path, exclusive: bool, parent: Parent) -> io::Result<Attempt<fs::File>> {
     use std::os::unix::io::AsRawFd;
     loop {
         let Some(file) = open_lock_file(path, parent)? else {
@@ -442,6 +443,20 @@ pub(crate) fn lock_project_store(
         Parent::Existing,
     )?;
     Ok(lock.map(ProjectStoreLock))
+}
+
+/// [`lock_project_store`] without the wait, on the project tree `tree`, for a sweep over the trees
+/// that leaves one in use where it is rather than wait for it: [`Attempt::Busy`] when a launch of
+/// the project, or a cage shown the lock file, holds it, [`Attempt::Gone`] when the tree is not
+/// there.
+pub(crate) fn try_lock_tree_store(tree: &Path) -> io::Result<Attempt<ProjectStoreLock>> {
+    Ok(
+        match try_flock_in(&tree.join(STORE_LOCK), true, Parent::Existing)? {
+            Attempt::Held(file) => Attempt::Held(ProjectStoreLock(file)),
+            Attempt::Busy => Attempt::Busy,
+            Attempt::Gone => Attempt::Gone,
+        },
+    )
 }
 
 /// [`lock_project_store`] for a verb that goes on only while the project still has a store (`sbx gc`

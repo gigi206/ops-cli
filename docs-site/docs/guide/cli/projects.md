@@ -130,6 +130,11 @@ launch is provisioning, and once it has the lock it sees that launch's session, 
 A launch of the project that starts during the removal waits for it to end, then sets the
 project up anew.
 
+An applied sweep does not wait. A tree whose store lock is held when the sweep comes to it, by a
+launch setting the project up or by a cage shown the lock file, is kept and named, and the next
+sweep looks at it again. A tree whose lock the sweep takes is judged again under it, from the
+session registry and the tree's marker, before it goes.
+
 Which trees a session holds is read from the session registry. When it cannot be read, a removal
 and an applied sweep refuse, since a live session cannot be ruled out. A preview still names the
 trees, each one removable *unless a session holds it*.

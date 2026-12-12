@@ -65,6 +65,7 @@ fn reap_dead_trees(
         prune,
         prune_unidentified,
         &|dir| reclaim.bytes(dir),
+        &|dir| sweep_hold(layout, dir),
     );
     let report = match report {
         Ok(report) => report,
@@ -81,6 +82,9 @@ fn reap_dead_trees(
         && report.reaped_unidentified.is_empty()
         && report.failed.is_empty()
         && report.unreadable.is_empty()
+        && report.busy.is_empty()
+        && report.unlocked.is_empty()
+        && report.stopped.is_none()
     {
         outln!("{h}sbx projects rm:{r} {dim}no dead project trees to reclaim.{r}");
         return true;
@@ -180,6 +184,16 @@ fn reap_dead_trees(
         );
     }
 
+    // A tree in use when the sweep came to remove it. Kept without failing the verb, and named by
+    // its lock file rather than by a guess at what holds it: the next sweep looks at it again.
+    for lock in &report.busy {
+        outln!(
+            "  {warn}kept{r} (in use): {n}{}{r} is held, by a launch setting the project up or \
+             by a cage shown the file",
+            crate::diag::visible_path(lock)
+        );
+    }
+
     // A tree the recursive delete could not get past. Named rather than folded into the reclaimed
     // count, and its bytes deliberately excluded from `freed`: a removal can fail part-way, so what
     // is left is neither the whole tree nor nothing, and a figure either way would be wrong.
@@ -200,7 +214,49 @@ fn reap_dead_trees(
             crate::diag::visible_path(dir)
         ));
     }
-    report.failed.is_empty() && report.unreadable.is_empty()
+    // A tree left as it was because its lock could not be taken, or because the registry could not
+    // be read once it was: nothing was removed there, which the lines say rather than the one for a
+    // removal that failed part-way.
+    for (lock, error) in &report.unlocked {
+        crate::diag::error(&format!(
+            "sbx projects rm: cannot take the store lock {} ({error}), so its tree was left as it \
+             was.",
+            crate::diag::visible_path(lock)
+        ));
+    }
+    if let Some((dir, error)) = &report.stopped {
+        crate::diag::error(&format!(
+            "sbx projects rm: cannot read the session registry ({error}) once {} was locked: the \
+             sweep stopped there, and left it and the trees it had not come to as they were.",
+            crate::diag::visible_path(dir)
+        ));
+    }
+    report.failed.is_empty()
+        && report.unreadable.is_empty()
+        && report.unlocked.is_empty()
+        && report.stopped.is_none()
+}
+
+/// How the sweep of `sbx projects rm` holds a tree it comes to remove
+/// ([`super::gc::reap_dead_projects`]): its store lock, taken without waiting, and the sessions
+/// live once it is held, read from the registry again, since a launch records its session before
+/// it lets that lock go.
+fn sweep_hold(
+    layout: &crate::store::Layout,
+    dir: &std::path::Path,
+) -> Result<super::gc::TreeHold, super::gc::HoldError> {
+    use super::projectstore::{Attempt, STORE_LOCK, try_lock_tree_store};
+    let lock = try_lock_tree_store(dir)
+        .map_err(|e| super::gc::HoldError::Lock(dir.join(STORE_LOCK), e))?;
+    Ok(match lock {
+        Attempt::Held(lock) => {
+            let live = super::launch::session_housekeeping(layout)
+                .map_err(super::gc::HoldError::Registry)?;
+            Attempt::Held((lock, live))
+        }
+        Attempt::Busy => Attempt::Busy,
+        Attempt::Gone => Attempt::Gone,
+    })
 }
 
 /// One per-project runtime tree, classified and sized, for `sbx projects [list]`.
@@ -1180,6 +1236,80 @@ mod projects_rm_tests {
         assert!(
             !tree.exists(),
             "the removal went ahead once the launch let go"
+        );
+    }
+
+    /// The sweep's hold on a tree: in use while another holder has its store lock, gone with the
+    /// tree, and once held, the sessions read from the registry then, a session recorded since the
+    /// sweep's first look among them.
+    #[test]
+    fn the_sweep_holds_a_tree_by_its_lock_and_the_sessions_read_under_it() {
+        use crate::sandbox::projectstore::{Attempt, hold_project_store};
+        use crate::testutil::TmpDir;
+        let data = TmpDir::new();
+        let layout = crate::store::Layout::under(data.path());
+        let project = data.path().join("project");
+        let id = crate::sandbox::binds::project_id(&project);
+        let tree = layout.data_dir().join("projects").join(&id);
+        let launch = hold_project_store(&layout, &id, &|_| {}).unwrap();
+        assert!(matches!(
+            super::sweep_hold(&layout, &tree),
+            Ok(Attempt::Busy)
+        ));
+        drop(launch);
+        let session = crate::session::Session::current(
+            project,
+            crate::session::Kind::Run,
+            crate::session::SessionRuntime::Project,
+        )
+        .unwrap();
+        crate::session::Registry::at(layout.data_dir())
+            .register(&session)
+            .unwrap();
+        match super::sweep_hold(&layout, &tree) {
+            Ok(Attempt::Held((_, live))) => assert!(
+                live.contains(&id),
+                "the session recorded before the lock was taken was not read: {live:?}"
+            ),
+            _ => panic!("the tree's lock, free, was not held"),
+        }
+        let elsewhere = layout.data_dir().join("projects").join("0123456789abcdef");
+        assert!(matches!(
+            super::sweep_hold(&layout, &elsewhere),
+            Ok(Attempt::Gone)
+        ));
+        assert!(
+            !elsewhere.exists(),
+            "holding a tree that is not there made one"
+        );
+    }
+
+    /// An applied markerless sweep keeps the tree a launch is setting up, without failing, and
+    /// removes it once the launch has let its store lock go.
+    #[test]
+    fn the_markerless_sweep_keeps_a_tree_a_launch_is_setting_up_until_it_lets_go() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let data = TmpDir::new();
+        let _lock = env_lock();
+        let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+        let layout = crate::store::Layout::from_env().expect("a layout under the fixture root");
+        let pal = crate::style::Palette::plain();
+        let sweep = || super::projects_rm(&[], false, true, true, false, false, &pal);
+        let id = "0123456789abcdef";
+        let tree = layout.data_dir().join("projects").join(id);
+        let launch =
+            crate::sandbox::projectstore::hold_project_store(&layout, id, &|_| {}).unwrap();
+        std::fs::create_dir_all(tree.join("home")).unwrap();
+        assert_eq!(sweep(), std::process::ExitCode::SUCCESS);
+        assert!(
+            tree.join("home").is_dir(),
+            "the sweep removed a tree a launch held"
+        );
+        drop(launch);
+        assert_eq!(sweep(), std::process::ExitCode::SUCCESS);
+        assert!(
+            !tree.exists(),
+            "the sweep kept the tree once the launch let go"
         );
     }
 
