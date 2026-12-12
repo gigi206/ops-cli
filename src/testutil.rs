@@ -1236,6 +1236,97 @@ mod fixture_root_tests {
         );
     }
 
+    /// Every reference to the binary under test outside `tests/common`, counted by file, with what
+    /// keeps that file's launches from the developer's own configuration.
+    ///
+    /// A launch that does not go through `common::sbx` or `common::isolated_sbx` inherits the
+    /// global config and the trust store of whoever runs the suite, unless its site redirects them:
+    /// a cage it starts takes its posture from their `~/.config/sbx`, and a config there that
+    /// cannot be read refuses the launch. A new reference is classified here before it lands, and
+    /// an entry whose count the tree no longer holds is stale.
+    #[test]
+    fn every_reference_to_the_binary_outside_the_common_launchers_is_accounted_for() {
+        const NEITHER: &str =
+            "the verbs launched read neither the global config nor the trust store";
+        const SET_BY_SITE: &str = "the site sets the global config and the trust store itself";
+        // (file under `tests/`, references, what keeps them from the developer's configuration)
+        let accounted: &[(&str, usize, &str)] = &[
+            ("argv.rs", 1, SET_BY_SITE),
+            ("color.rs", 1, SET_BY_SITE),
+            (
+                "completion.rs",
+                3,
+                "the oracle's two launches set the global config, one completing a session pid, \
+                 which reads no trust marker, the other where no project config is; the third puts \
+                 the binary first on the `PATH` of the shells the suite drives, which inherit the \
+                 rest of the environment",
+            ),
+            (
+                "config.rs",
+                1,
+                "launched from the crate root with the trust store left as it is; its \
+                 assertions do not depend on whether that store trusts the root",
+            ),
+            (
+                "fs.rs",
+                6,
+                "four sites, the suite's own `sbx()` among them, run verbs that read neither the \
+                 global config nor the trust store; two set the config and run where no project \
+                 config is",
+            ),
+            (
+                "help.rs",
+                1,
+                "launched without `HOME` or a data directory, where the launch stops before any \
+                 config is read",
+            ),
+            ("logs.rs", 31, NEITHER),
+            ("netns.rs", 7, NEITHER),
+            (
+                "plugins.rs",
+                2,
+                "the suite's own `sbx()` sets the global config and the trust store; the other \
+                 hands the binary to `sh` with that launcher's environment",
+            ),
+            (
+                "proc.rs",
+                9,
+                "seven sites, the suite's own `sbx()` among them, run verbs that read neither the \
+                 global config nor the trust store; `sbx_config_write` sets both; the last hands \
+                 the binary to `sh` for `proc rules`, which reads neither",
+            ),
+            ("session_logs.rs", 1, NEITHER),
+        ];
+        let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+        let common = tests.join("common");
+        let found: std::collections::BTreeMap<String, usize> = super::files_under(&tests, &["rs"])
+            .into_iter()
+            .filter(|file| !file.starts_with(&common))
+            .filter_map(|file| {
+                let count = super::read_listed(&file)?
+                    .matches("CARGO_BIN_EXE_sbx")
+                    .count();
+                let name = file
+                    .strip_prefix(&tests)
+                    .expect("a file listed under `tests/`")
+                    .display()
+                    .to_string();
+                (count > 0).then_some((name, count))
+            })
+            .collect();
+        let table: std::collections::BTreeMap<String, usize> = accounted
+            .iter()
+            .map(|&(file, count, _)| (file.to_string(), count))
+            .collect();
+        assert_eq!(
+            found, table,
+            "a reference to the binary under test outside `tests/common` may launch it with the \
+             developer's own config and trust store: launch it through `common::isolated_sbx`, or \
+             account for the file in this table with what keeps it from them (left: the tree, \
+             right: the table)"
+        );
+    }
+
     #[test]
     fn a_fixture_name_yields_its_owner_pid_and_nothing_else_does() {
         // Both spellings, and a tag carrying its own dashes and digits.
