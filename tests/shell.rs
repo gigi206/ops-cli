@@ -405,11 +405,22 @@ fn an_interactive_app_gets_a_controlling_terminal_and_live_resize() {
             continue;
         }
 
-        // After the controlling terminal is confirmed and the initial 24x80 is seen, resize the
-        // *outer* pty. Because sbx holds it as its ctty (the pre_exec above), the kernel delivers
-        // SIGWINCH to sbx naturally — the exact production trigger of dragging Warp to fullscreen,
-        // not a simulated signal. No explicit `kill`.
-        if sent_setup && !resized && text.contains("CTTY=YES") && text.contains("24 80") {
+        // After the controlling terminal is confirmed and the initial 24x80 is seen, and once the
+        // shell is back at its prompt, resize the *outer* pty. Because sbx holds it as its ctty
+        // (the pre_exec above), the kernel delivers SIGWINCH to sbx naturally — the exact
+        // production trigger of dragging Warp to fullscreen, not a simulated signal. No explicit
+        // `kill`.
+        //
+        // The prompt is waited for because readline, each time it prepares the terminal for a
+        // prompt, reads the window size and writes it back unchanged: a resize that lands between
+        // the two is overwritten by the size it read, and the shell is notified yet keeps reporting
+        // the old size. By the time the prompt is shown, that preparation is over.
+        if sent_setup
+            && !resized
+            && text.contains("CTTY=YES")
+            && text.contains("24 80")
+            && common::shell_prompt_seen(&out)
+        {
             pty.resize(50, 200);
             resized = true;
             last_probe = Instant::now();
@@ -461,6 +472,11 @@ fn an_interactive_app_gets_a_controlling_terminal_and_live_resize() {
     assert!(
         text.contains("24 80"),
         "the initial 24x80 window size was not observed:\n{text}"
+    );
+    assert!(
+        resized,
+        "the shell never came back to its prompt after its initial size, so the terminal was never \
+         resized:\n{text}"
     );
     assert!(
         text.contains("50 200"),
