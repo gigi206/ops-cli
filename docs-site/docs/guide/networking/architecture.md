@@ -607,7 +607,11 @@ benchmarking range `198.18.0.0/15`, the reserved `240.0.0.0/4`, "this network"
 `0.0.0.0/8`, the IETF protocol assignments `192.0.0.0/24` (save the two anycast
 addresses `192.0.0.9` and `192.0.0.10`, which are public), ULA `fc00::/7`, the
 deprecated site-local `fec0::/10`, documentation `2001:db8::/32` and `3fff::/20`,
-benchmarking `2001:2::/48`, and the local-use NAT64 prefix `64:ff9b:1::/48`; link-local,
+the IETF protocol assignments `2001::/23` (benchmarking `2001:2::/48` among them, save the
+blocks IANA marks globally reachable inside them: the anycast addresses `2001:1::1` to
+`2001:1::3`, `2001:3::/32`, `2001:4:112::/48`, `2001:20::/28` and `2001:30::/28`), the
+discard-only `100::/64`, the dummy prefix `100:0:0:1::/64`, the SRv6 SIDs `5f00::/16`, and
+the local-use NAT64 prefix `64:ff9b:1::/48`; link-local,
 multicast, unspecified and broadcast are blocked
 outright and never reachable. A dial is bounded by the socket timeout, trying
 the permitted addresses in order and reporting the last error; a connection whose TLS

@@ -100,23 +100,41 @@ fn classify_v6(v6: Ipv6Addr) -> IpClass {
         return IpClass::Blocked;
     }
     // loopback ::1, unique-local fc00::/7, the site-local fec0::/10 that unique-local replaced
-    // (RFC 3879), the documentation prefixes 2001:db8::/32 and 3fff::/20 (RFC 9637), and the
-    // benchmarking prefix 2001:2::/48 (RFC 5180): the v6 half of the same rule the v4 classifier
-    // applies to TEST-NET and to 198.18.0.0/15. The local-use NAT64 prefix 64:ff9b:1::/48 (RFC 8215)
-    // is not globally reachable either, and where it carries a v4 depends on a length the address
-    // does not tell, so it is set aside whole rather than unwrapped: a public host a network reaches
-    // only through it is reached by a rule naming that host.
+    // (RFC 3879), the documentation prefixes 2001:db8::/32 and 3fff::/20 (RFC 9637), and the IETF
+    // protocol assignments 2001::/23 (RFC 2928), the benchmarking prefix 2001:2::/48 among them,
+    // save the blocks IANA marks globally reachable inside them (`ietf_assignment_reachable`): the
+    // v6 half of the same rule the v4 classifier applies to TEST-NET, to 198.18.0.0/15 and to
+    // 192.0.0.0/24. Teredo, 2001::/32, never reaches here: it is unwrapped to its v4 first. The
+    // discard-only 100::/64 (RFC 6666), the dummy prefix 100:0:0:1::/64 (RFC 9780) and the SRv6
+    // SIDs 5f00::/16 (RFC 9602) are not globally reachable either. The local-use NAT64 prefix
+    // 64:ff9b:1::/48 (RFC 8215) is not, and where it carries a v4 depends on a length the address
+    // does not tell, so it is set aside whole rather than unwrapped: a public host a network
+    // reaches only through it is reached by a rule naming that host.
     if v6.is_loopback()
         || (s[0] & 0xfe00) == 0xfc00
         || (s[0] & 0xffc0) == 0xfec0
         || (s[0] == 0x2001 && s[1] == 0x0db8)
         || (s[0] == 0x3fff && (s[1] & 0xf000) == 0)
-        || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0)
+        || (s[0] == 0x2001 && s[1] < 0x0200 && !ietf_assignment_reachable(s))
+        || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] <= 1)
+        || s[0] == 0x5f00
         || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
     {
         return IpClass::Private;
     }
     IpClass::Public
+}
+
+/// Whether `s`, the segments of an address inside the IETF protocol assignments `2001::/23`, falls
+/// in one of the blocks IANA marks globally reachable there: the anycast addresses `2001:1::1` to
+/// `2001:1::3` (Port Control Protocol, TURN, DNS-SD's registration protocol), AMT's `2001:3::/32`,
+/// AS112-v6's `2001:4:112::/48`, ORCHIDv2's `2001:20::/28` and the drone entity tags'
+/// `2001:30::/28`.
+fn ietf_assignment_reachable(s: [u16; 8]) -> bool {
+    (s[1] == 0x0001 && s[2..7] == [0; 5] && (1..=3).contains(&s[7]))
+        || s[1] == 0x0003
+        || (s[1] == 0x0004 && s[2] == 0x0112)
+        || matches!(s[1] & 0xfff0, 0x0020 | 0x0030)
 }
 
 /// Why the post-resolution guard refuses an address the policy permitted. Carried out of
@@ -372,6 +390,62 @@ mod tests {
             ("64:ff9b::101:101", "public"),
             ("64:ff9b::7f00:1", "private"),
             ("64:ff9b::a9fe:a9fe", "blocked"),
+        ] {
+            let got = name(classify_ip(addr.parse().unwrap()));
+            if got != want {
+                wrong.push(format!("{addr}: {got}, wants {want}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// The other v6 blocks IANA marks not globally reachable are set aside too: the IETF protocol
+    /// assignments `2001::/23`, save the blocks it marks reachable inside them, the discard-only
+    /// `100::/64`, the dummy prefix `100:0:0:1::/64` and the SRv6 SIDs `5f00::/16`. Their
+    /// reachable members and their neighbours stay public. Each address is checked on its own, and
+    /// every one classified another way is named.
+    #[test]
+    fn the_other_v6_blocks_iana_marks_unreachable_are_set_aside() {
+        let name = |class: IpClass| match class {
+            IpClass::Public => "public",
+            IpClass::Private => "private",
+            IpClass::Blocked => "blocked",
+        };
+        let mut wrong = Vec::new();
+        for (addr, want) in [
+            ("2001:1::", "private"),
+            ("2001:1::4", "private"),
+            ("2001:1::1:0:1", "private"),
+            ("2001:1::1", "public"),
+            ("2001:1::2", "public"),
+            ("2001:1::3", "public"),
+            ("2001:2:1::1", "private"),
+            ("2001:3::1", "public"),
+            ("2001:3:ffff:ffff::1", "public"),
+            ("2001:4::1", "private"),
+            ("2001:4:112::1", "public"),
+            ("2001:4:112:ffff::1", "public"),
+            ("2001:4:113::1", "private"),
+            ("2001:5:112::1", "private"),
+            ("2001:10::1", "private"),
+            ("2001:20::1", "public"),
+            ("2001:2f:ffff::1", "public"),
+            ("2001:30::1", "public"),
+            ("2001:3f:ffff::1", "public"),
+            ("2001:40::1", "private"),
+            ("2001:1ff:ffff::1", "private"),
+            ("2001:200::1", "public"),
+            ("100::", "private"),
+            ("100::ffff:ffff:ffff:ffff", "private"),
+            ("100:0:0:1::1", "private"),
+            ("100:0:0:1:ffff:ffff:ffff:ffff", "private"),
+            ("100:0:0:2::1", "public"),
+            ("100:0:1::1", "public"),
+            ("100:1::1", "public"),
+            ("5f00::1", "private"),
+            ("5f00:ffff:ffff::1", "private"),
+            ("5eff:ffff::1", "public"),
+            ("5f01::1", "public"),
         ] {
             let got = name(classify_ip(addr.parse().unwrap()));
             if got != want {
@@ -770,7 +844,6 @@ mod tests {
             "3ffe:ffff::1",
             "3fff:1000::1",
             "4000::1",
-            "2001:2:1::1",
             "2001:3::1",
             "192.0.1.1",
             "191.255.255.255",
