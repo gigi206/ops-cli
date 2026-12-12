@@ -13,9 +13,12 @@ use std::path::PathBuf;
 /// `/dev/fd/1` is not one, `/dev/fd` is. Reading the whole path would leave that intermediate link
 /// to the kernel, which resolves what it points at against *this* process.
 ///
-/// Only an absolute target ends the search with an answer. A relative one names something the
-/// ordinary walk already reaches correctly, and stopping there keeps this from turning into a
-/// resolution of its own.
+/// An absolute target ends the search with an answer. A relative one names something the ordinary
+/// walk already reaches correctly, and stopping there keeps this from turning into a resolution of
+/// its own — except where it passes through `self` or `thread-self`, which that walk resolves for
+/// this process. The kernel keeps such links at the `/proc` root (`mounts` is `self/mounts`,
+/// `net` is `self/net`), and a distribution's `/etc/mtab` is `../proc/self/mounts`. Those are
+/// spliced in where the link stood, after the directory that holds it, as the kernel splices them.
 pub(super) fn splice_first_link(pid: u32, dirfd: libc::c_int, path: &str) -> Option<String> {
     let cuts = path
         .match_indices('/')
@@ -27,10 +30,17 @@ pub(super) fn splice_first_link(pid: u32, dirfd: libc::c_int, path: &str) -> Opt
             continue;
         };
         let target = target.to_str()?;
-        if !target.starts_with('/') {
+        if target.starts_with('/') {
+            return Some(format!("{target}{}", &path[cut..]));
+        }
+        if !target
+            .split('/')
+            .any(|component| matches!(component, "self" | "thread-self"))
+        {
             return None;
         }
-        return Some(format!("{target}{}", &path[cut..]));
+        let holder = &path[..path[..cut].rfind('/').map_or(0, |at| at + 1)];
+        return Some(format!("{holder}{target}{}", &path[cut..]));
     }
     None
 }
@@ -122,9 +132,9 @@ pub(super) fn innermost_ids(status: &str) -> Option<(u32, u32)> {
 /// relative path, and `/proc/sys/../self` with an absolute one that does not lead with it. So each
 /// such component is asked where it stands ([`entry_at`]).
 ///
-/// Only a path that names them is rewritten. A link the cage plants to one of them is followed by
-/// the kernel against this process's root instead, and is refused rather than served — the same
-/// answer, reached by [`super::open_lens::vouched_probe`] rather than here.
+/// Only a path that names them is rewritten. A link to one of them is not: the kernel follows it
+/// against this process's root, where [`super::open_lens::vouched_probe`] refuses what it reaches,
+/// and the open lens then reads the link itself instead ([`proc_self_behind_a_link`]).
 ///
 /// `dirfd` is the base a relative path is walked from, as in [`open_target_path`].
 pub(super) fn caller_proc_path(pid: u32, dirfd: libc::c_int, path: &str) -> Option<String> {

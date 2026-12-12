@@ -348,10 +348,12 @@ fn fs_scan_leaves_the_cage_its_own_proc_self() {
             "sh",
             "-c",
             // Named outright, and reached through the links `/dev` carries — `/dev/stdout` and
-            // `/dev/fd` point into `/proc/self/fd`, so nothing in those names says `self` at all —
-            // and last relative to `/proc`, where nothing ahead of `self` says `/proc`.
+            // `/dev/fd` point into `/proc/self/fd`, so nothing in those names says `self` at all;
+            // through `/proc/mounts`, the kernel's link into `self` with a relative target; and
+            // last relative to `/proc`, where nothing ahead of `self` says `/proc`.
             "cat /proc/self/comm; head -1 /proc/thread-self/comm; echo viadev > /dev/stdout; \
-             echo viafd > /dev/fd/1; cd /proc && cat self/comm",
+             echo viafd > /dev/fd/1; read line < /proc/mounts && echo mounts; \
+             cd /proc && cat self/comm",
         ])
         .current_dir(project.path())
         .env("XDG_DATA_HOME", data.path())
@@ -362,11 +364,11 @@ fn fs_scan_leaves_the_cage_its_own_proc_self() {
 
     assert_eq!(
         stdout.lines().collect::<Vec<_>>(),
-        vec!["cat", "head", "viadev", "viafd", "cat"],
+        vec!["cat", "head", "viadev", "viafd", "mounts", "cat"],
         "each program must read its own name under every spelling — `cat` for the ones that named \
-         `self` and `head` for the one that named `thread-self` — and a write aimed at the cage's \
-         own output through `/dev` has to land in it rather than anywhere else.\nstdout: {stdout}\n\
-         stderr: {stderr}"
+         `self` and `head` for the one that named `thread-self` — a write aimed at the cage's own \
+         output through `/dev` has to land in it rather than anywhere else, and `/proc/mounts` \
+         must open.\nstdout: {stdout}\nstderr: {stderr}"
     );
 }
 

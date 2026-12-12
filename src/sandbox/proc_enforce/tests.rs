@@ -705,6 +705,28 @@ fn a_link_is_spliced_where_it_sits_and_not_only_at_the_end() {
         None,
         "a relative target is left to the ordinary walk"
     );
+    // Except through `self`, which that walk resolves for this process: spliced after the
+    // directory holding the link, with what follows the link kept.
+    std::fs::create_dir(dir.join("sub")).expect("a directory to hold the link");
+    std::os::unix::fs::symlink("../x/self/net", dir.join("sub/net")).expect("plant the link");
+    let holder = dir.join("sub");
+    let holder = holder.to_str().expect("utf-8");
+    assert_eq!(
+        splice_first_link(me, at, &format!("{holder}/net/dev")),
+        Some(format!("{holder}/../x/self/net/dev")),
+        "a relative target into `self` is spliced where the link stood"
+    );
+    std::os::unix::fs::symlink("thread-self/comm", dir.join("sub/own")).expect("plant the link");
+    assert_eq!(
+        splice_first_link(me, at, &format!("{holder}/own")),
+        Some(format!("{holder}/thread-self/comm")),
+        "a relative target into `thread-self` is spliced too"
+    );
+    assert_eq!(
+        splice_first_link(me, at, "/proc/mounts").as_deref(),
+        Some("/proc/self/mounts"),
+        "the kernel's own link at the `/proc` root"
+    );
 }
 
 #[test]
@@ -5554,6 +5576,97 @@ fn a_proc_self_reached_without_spelling_it_is_found_in_the_cages_own_pid_namespa
             "`{name}` against {dirfd} names nothing the cage has, and stays absent: {answers:?}"
         );
     }
+}
+
+/// The links the kernel keeps at the `/proc` root with a relative target into `self` reach the
+/// caller's own entry, and the lens finds it there.
+///
+/// `/proc/mounts` is `self/mounts` and `/proc/net` is `self/net`, and a distribution's
+/// `/etc/mtab` is `../proc/self/mounts`: every program that lists its mounts or its sockets opens
+/// one of them. Nothing in those names says `self`, and a relative target was left to the ordinary
+/// walk — which, taken from outside the cage's pid namespace, resolves that `self` to nothing, so
+/// the cage was told the file was not there. The `mtab`-shaped link is planted here, with a target
+/// that climbs to the root and back down, so the case does not depend on the host's `/etc`.
+///
+/// The spelled-out `/proc/self/mounts` is the witness, and a link into `self` naming an entry
+/// that is not there stays absent.
+#[test]
+fn the_relative_links_into_self_reach_the_callers_entry_from_outside_its_pid_namespace() {
+    let dir = TmpDir::new();
+    let canonical = std::fs::canonicalize(dir.path()).expect("canonical fixture root");
+    let up = "../".repeat(canonical.components().count() - 1);
+    for (link, entry) in [("mtab", "mounts"), ("gone", "no-such-entry")] {
+        std::os::unix::fs::symlink(format!("{up}proc/self/{entry}"), canonical.join(link))
+            .expect("plant a relative link into `self`");
+    }
+    let mtab = format!("{}/mtab", canonical.display());
+    let gone = format!("{}/gone", canonical.display());
+    let (cage, pid) = match cage_with_its_own_pids(dir.path(), "") {
+        Ok(cage) => cage,
+        Err(why) => {
+            skip_incapable!("skipping the cage walk: {why}");
+            return;
+        }
+    };
+    let lens = reaching_lens(dir.path());
+    let at = libc::AT_FDCWD;
+    let names = [
+        "/proc/self/mounts",
+        "/proc/mounts",
+        "/proc/net/dev",
+        "mounts",
+        "net/dev",
+        mtab.as_str(),
+        gone.as_str(),
+    ];
+    let answers: Vec<_> = names
+        .iter()
+        .map(|&name| {
+            let outcome = open_is_refused(&lens, pid, at, name);
+            (
+                name.to_string(),
+                outcome.refused,
+                outcome.errno,
+                outcome.report.is_some(),
+            )
+        })
+        .collect();
+    drop(cage);
+    assert!(
+        gone_within_a_second(pid),
+        "the cage's `sleep` outlived its teardown"
+    );
+    let answer = |name: &str| {
+        answers
+            .iter()
+            .find(|(n, ..)| n == name)
+            .map(|&(_, refused, errno, reported)| (refused, errno, reported))
+    };
+    assert_eq!(
+        answer("/proc/self/mounts"),
+        Some((false, None, false)),
+        "the spelled-out entry must be servable, or the cage holds nothing to ask about: \
+         {answers:?}"
+    );
+    for name in [
+        "/proc/mounts",
+        "/proc/net/dev",
+        "mounts",
+        "net/dev",
+        mtab.as_str(),
+    ] {
+        assert_eq!(
+            answer(name),
+            Some((false, None, false)),
+            "`{name}` reaches the cage's own `/proc` entry through a relative link, which the \
+             cage opens: {answers:?}"
+        );
+    }
+    assert_eq!(
+        answer(&gone),
+        Some((false, Some(libc::ENOENT), false)),
+        "a link into `self` naming nothing the entry holds stays absent: {answers:?}"
+    );
 }
 
 /// A descriptor the caller really holds is a refusal of something real, not a `PATH` walk's miss.
