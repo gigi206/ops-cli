@@ -127,6 +127,8 @@ Two trees are always protected:
 A named removal first waits for any launch of that project still setting up. Such a launch holds
 the project's store lock until its session is recorded, so the removal never deletes a tree a
 launch is provisioning, and once it has the lock it sees that launch's session, if one started.
+A launch of the project that starts during the removal waits for it to end, then sets the
+project up anew.
 
 Which trees a session holds is read from the session registry. When it cannot be read, a removal
 and an applied sweep refuse, since a live session cannot be ruled out. A preview still names the

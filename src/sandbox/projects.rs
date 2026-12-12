@@ -953,6 +953,13 @@ pub(crate) fn projects_rm(
     let reclaim = super::gc::Reclaim::for_layout(&layout);
     let mut had_error = false;
     let mut absent = false;
+    let no_tree = |id: &str| {
+        crate::diag::error(&format!(
+            "sbx projects rm: no project tree for id `{}` under {}.",
+            crate::diag::visible(id),
+            crate::diag::visible_path(&projects_dir)
+        ))
+    };
 
     for id in ids {
         // Guard the tree you are standing in: an idle current project is not `Live`, so naming its
@@ -966,7 +973,9 @@ pub(crate) fn projects_rm(
         // the registry only once it holds it: a launch still provisioning holds that lock shared
         // until its session is recorded, so a registry read before it cannot see that launch, and a
         // launch that comes later waits for the removal. Taken only on a tree that is a directory
-        // in its own right, since taking it creates the lock file and the directories above it.
+        // in its own right, since taking it creates the lock file in it. A tree another removal
+        // took while this waited is gone, and is reported so without being looked at unlocked: a
+        // launch can have set it up again since.
         let mut held = None;
         if apply && is_runtime_tree(&projects_dir.join(id)) {
             let locked = crate::sandbox::projectstore::lock_project_store(&layout, id, &|lock| {
@@ -976,13 +985,20 @@ pub(crate) fn projects_rm(
                     crate::diag::visible_path(lock)
                 ))
             });
-            match locked
-                .map_err(|e| format!("cannot lock its store: {e}"))
-                .and_then(|lock| {
-                    super::launch::session_housekeeping(&layout)
-                        .map(|ids| (lock, ids))
-                        .map_err(|e| format!("cannot read the session registry: {e}"))
-                }) {
+            let locked = match locked {
+                Ok(Some(lock)) => Ok(lock),
+                Ok(None) => {
+                    no_tree(id);
+                    absent = true;
+                    continue;
+                }
+                Err(e) => Err(format!("cannot lock its store: {e}")),
+            };
+            match locked.and_then(|lock| {
+                super::launch::session_housekeeping(&layout)
+                    .map(|ids| (lock, ids))
+                    .map_err(|e| format!("cannot read the session registry: {e}"))
+            }) {
                 Ok(both) => held = Some(both),
                 Err(e) => {
                     crate::diag::error(&format!(
@@ -999,11 +1015,7 @@ pub(crate) fn projects_rm(
             .map_or(live_ids.as_ref().unwrap_or(&unread), |(_, ids)| ids);
         match super::gc::reap_one(&projects_dir, id, live, apply, &|dir| reclaim.bytes(dir)) {
             super::gc::ReapOneOutcome::NotFound => {
-                crate::diag::error(&format!(
-                    "sbx projects rm: no project tree for id `{}` under {}.",
-                    crate::diag::visible(id),
-                    crate::diag::visible_path(&projects_dir)
-                ));
+                no_tree(id);
                 absent = true;
             }
             super::gc::ReapOneOutcome::Live => {
@@ -1162,6 +1174,53 @@ mod projects_rm_tests {
         assert!(
             tree.join("home").is_dir(),
             "the tree was removed under a launch still holding its store lock"
+        );
+        drop(launch);
+        let _ = removal.join().unwrap();
+        assert!(
+            !tree.exists(),
+            "the removal went ahead once the launch let go"
+        );
+    }
+
+    /// A removal that waited for the store lock behind another removal of the project, while a
+    /// launch set the tree up again in between, waits for that launch rather than deleting the tree
+    /// under it: the lock the first removal held went with the tree it removed, and is not the one
+    /// the launch holds.
+    #[test]
+    fn a_removal_queued_behind_another_waits_for_the_launch_that_came_between() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let data = TmpDir::new();
+        let _lock = env_lock();
+        let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+        let layout = crate::store::Layout::from_env().expect("a layout under the fixture root");
+        let id = "0123456789abcdef";
+        let tree = layout.data_dir().join("projects").join(id);
+        std::fs::create_dir_all(tree.join("home")).unwrap();
+        let first =
+            crate::sandbox::projectstore::flock_at(&tree.join("store.lock"), true, None).unwrap();
+        let removal = std::thread::spawn(move || {
+            super::projects_rm(
+                &[id.to_string()],
+                false,
+                false,
+                true,
+                false,
+                true,
+                &crate::style::Palette::plain(),
+            )
+        });
+        // The second removal is then blocked on the lock file the first one holds.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::fs::remove_dir_all(&tree).unwrap();
+        let launch =
+            crate::sandbox::projectstore::hold_project_store(&layout, id, &|_| {}).unwrap();
+        std::fs::create_dir_all(tree.join("home")).unwrap();
+        drop(first);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(
+            tree.join("home").is_dir(),
+            "the tree a launch set up after the first removal was removed under that launch"
         );
         drop(launch);
         let _ = removal.join().unwrap();

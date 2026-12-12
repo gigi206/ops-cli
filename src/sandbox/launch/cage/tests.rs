@@ -158,7 +158,9 @@ fn recording_the_session_lets_the_project_store_lock_go() {
     // on the lock, and the assertion below must still be reached.
     std::thread::spawn(move || {
         let layout = crate::store::Layout::under(&path);
-        let gc = crate::sandbox::projectstore::lock_project_store(&layout, "p", &|_| {}).unwrap();
+        let gc = crate::sandbox::projectstore::lock_project_store(&layout, "p", &|_| {})
+            .unwrap()
+            .expect("the launch set the tree up");
         let _ = got.send(gc);
     });
     let gc = granted

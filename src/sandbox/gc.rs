@@ -807,6 +807,11 @@ pub(crate) fn is_safe_tree_id(id: &str) -> bool {
 /// live-session one — a tree a running session holds is refused, the same guard [`reap_dead_projects`]
 /// applies. Destructive only when `prune`, and a removal that fails is reported as
 /// [`ReapOneOutcome::Failed`] rather than as a removal.
+///
+/// The tree's store lock ([`super::projectstore::STORE_LOCK`]), which the caller holds for the
+/// removal, is the last entry removed: a launch that opens it meanwhile waits for the removal,
+/// where one that found it already unlinked would create it again and set its project up in a
+/// tree being removed.
 pub(crate) fn reap_one(
     projects_dir: &Path,
     id: &str,
@@ -830,7 +835,8 @@ pub(crate) fn reap_one(
         return ReapOneOutcome::Live;
     }
     let bytes = measure(&dir);
-    if prune && let Err(error) = force_remove_dir_all(&dir) {
+    let lock = std::ffi::OsStr::new(super::projectstore::STORE_LOCK);
+    if prune && let Err(error) = force_remove_dir_all_ending_with(&dir, Some(lock)) {
         return ReapOneOutcome::Failed { dir, error };
     }
     ReapOneOutcome::Tree { dir, bytes }
@@ -948,8 +954,9 @@ fn app_trees_found(data_dir: &Path, name: &str) -> (Vec<PathBuf>, Vec<io::Error>
 /// launch creates the app's tree in the project it runs in, so these locks cover a relaunch in any
 /// project the app has run in, and the global home it writes as well. A first launch of the app in
 /// a project where it has no tree yet takes a lock this does not hold. Only a tree that is a
-/// directory in its own right is locked, since taking a lock creates its file and the directories
-/// above it; and in id order, so two purges cannot each hold a lock the other waits for.
+/// directory in its own right is locked, since taking a lock creates its file in it, and a tree
+/// gone by the time its lock is granted yields none; and in id order, so two purges cannot each
+/// hold a lock the other waits for.
 ///
 /// A projects directory, or a project tree, that cannot be read yields no lock: the purge reports
 /// it itself, and removes nothing there.
@@ -971,7 +978,7 @@ pub(crate) fn lock_app_projects(
     };
     ids.sort();
     ids.iter()
-        .map(|id| super::projectstore::lock_project_store(layout, id, waiting))
+        .filter_map(|id| super::projectstore::lock_project_store(layout, id, waiting).transpose())
         .collect()
 }
 
@@ -1291,7 +1298,7 @@ pub(super) fn remove_child(dir: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<
     let is_dir = is_dir_at(dir, &c)?;
     if is_dir {
         // A link swapped in since the `fstatat` fails this open rather than being followed.
-        empty_dir(&open_dir_handle(Some(dir), &c)?)?;
+        empty_dir(&open_dir_handle(Some(dir), &c)?, None)?;
     }
     unlink_at(dir, &c, is_dir)
 }
@@ -1965,6 +1972,16 @@ fn project_is_gone(path: &Path) -> bool {
 /// A symlink root is therefore *unlinked*, which is what "never followed" means for an entry, and
 /// reported as done: what the caller asked to remove is gone, and nothing outside was touched.
 pub(crate) fn force_remove_dir_all(path: &Path) -> io::Result<()> {
+    force_remove_dir_all_ending_with(path, None)
+}
+
+/// [`force_remove_dir_all`] that unlinks the root's entry `last`, when it is given and there, after
+/// every other entry of the tree. A lock file the caller holds for the removal stays at its name,
+/// where whoever opens it meets that hold and waits, until nothing else is left to remove.
+pub(crate) fn force_remove_dir_all_ending_with(
+    path: &Path,
+    last: Option<&std::ffi::OsStr>,
+) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
 
     // `symlink_metadata` is the lstat: it reads the link itself where `metadata` would read its
@@ -1977,7 +1994,7 @@ pub(crate) fn force_remove_dir_all(path: &Path) -> io::Result<()> {
         return std::fs::remove_file(path);
     }
     let root = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
-    empty_dir(&open_dir_handle(None, &root)?)?;
+    empty_dir(&open_dir_handle(None, &root)?, last)?;
     std::fs::remove_dir(path)
 }
 
@@ -1993,7 +2010,9 @@ pub(crate) fn force_remove_dir_all(path: &Path) -> io::Result<()> {
 /// aborts the process on a stack overflow, which nothing can report. Each level holds its handle
 /// open, and its entries are read before the walk goes down, so a tree deeper than the process's
 /// descriptor limit stops with `EMFILE` and is left in place.
-fn empty_dir(dir: &OwnedFd) -> io::Result<()> {
+///
+/// `last`, when given, names an entry of `dir` itself that is removed after every other one.
+fn empty_dir(dir: &OwnedFd, last: Option<&std::ffi::OsStr>) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
 
@@ -2019,7 +2038,13 @@ fn empty_dir(dir: &OwnedFd) -> io::Result<()> {
         })
     };
 
-    let mut stack = vec![read(dir.try_clone()?, None)?];
+    let mut root = read(dir.try_clone()?, None)?;
+    // Entries are taken from the end of `pending`, so the one to remove last goes to its front.
+    if let Some(at) = last.and_then(|last| root.pending.iter().position(|e| e == last)) {
+        let entry = root.pending.remove(at);
+        root.pending.insert(0, entry);
+    }
+    let mut stack = vec![root];
     while let Some(mut level) = stack.pop() {
         let Some(entry) = level.pending.pop() else {
             // Emptied: unlinked from the level above, the root left to its caller.
@@ -4752,6 +4777,92 @@ done"#,
         assert!(
             projects.join("5555555555555555").is_dir(),
             "an unidentified (markerless) tree was reclaimed"
+        );
+    }
+
+    /// The names unlinked from the directory `dir` while `remove` runs, in the order the kernel
+    /// reported them.
+    fn unlinked_in_order(dir: &Path, remove: impl FnOnce()) -> Vec<std::ffi::OsString> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        // SAFETY: `inotify_init1` with valid flags returns a new fd or -1.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(fd >= 0, "an inotify instance could be created");
+        // SAFETY: the descriptor just returned, owned here and closed once, on drop.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a live inotify descriptor and a NUL-terminated path valid for the call.
+        let wd = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), path.as_ptr(), libc::IN_DELETE) };
+        assert!(wd >= 0, "the directory could be watched");
+        remove();
+        let mut names = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            // SAFETY: `buf` is writable for its whole length, which is what the read is given.
+            let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            let Ok(n) = usize::try_from(n) else { break };
+            if n == 0 {
+                break;
+            }
+            let mut at = 0;
+            while at < n {
+                // SAFETY: the kernel wrote whole events, each a header and then `len` name bytes.
+                let event: libc::inotify_event =
+                    unsafe { std::ptr::read_unaligned(buf[at..].as_ptr().cast()) };
+                let name = at + std::mem::size_of::<libc::inotify_event>();
+                let bytes = &buf[name..name + event.len as usize];
+                if event.mask & libc::IN_DELETE != 0 {
+                    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                    names.push(std::ffi::OsStr::from_bytes(&bytes[..end]).to_os_string());
+                }
+                at = name + event.len as usize;
+            }
+        }
+        names
+    }
+
+    /// A named tree's store lock is the last entry its removal takes. A launch that opens the lock
+    /// file while the rest of the tree goes meets the removal's hold on it and waits, where a lock
+    /// file already unlinked would be created afresh at its name and granted at once, to a launch
+    /// that would then set its project up in a tree being removed.
+    #[test]
+    fn reap_one_removes_the_store_lock_after_everything_else_in_the_tree() {
+        let base = TmpDir::new();
+        let projects = base.path().join("projects");
+        let tree = projects.join("aaaaaaaaaaaaaaaa");
+        for dir in ["store/nix", "home", "apps/demo", "etc", "mise-config"] {
+            std::fs::create_dir_all(tree.join(dir)).unwrap();
+        }
+        for name in [
+            "project",
+            "store.lock",
+            "tools.lock",
+            "tools.lock.write-lock",
+        ] {
+            std::fs::write(tree.join(name), b"").unwrap();
+        }
+        let unlinked = unlinked_in_order(&tree, || {
+            let out = reap_one(
+                &projects,
+                "aaaaaaaaaaaaaaaa",
+                &BTreeSet::new(),
+                true,
+                &tree_size,
+            );
+            assert!(
+                matches!(out, ReapOneOutcome::Tree { .. }),
+                "the named tree is removed, got {out:?}"
+            );
+        });
+        assert_eq!(
+            unlinked.len(),
+            9,
+            "every entry of the tree is reported: {unlinked:?}"
+        );
+        assert_eq!(
+            unlinked.last().map(std::ffi::OsString::as_os_str),
+            Some(std::ffi::OsStr::new("store.lock")),
+            "the store lock was unlinked before the rest of the tree: {unlinked:?}"
         );
     }
 

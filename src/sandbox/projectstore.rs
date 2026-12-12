@@ -201,58 +201,137 @@ fn acquire_shared_gc_lock(
 /// Open the lock file `path`, creating it owner-only and its parent with it, and `flock` it shared
 /// or exclusive, blocking until the lock is granted. When it is busy and `waiting` is given, that
 /// is called once with `path` before the wait, for the caller to say what it waits for.
+///
+/// The lock handed back is the one on the file at `path` when it was granted. A file unlinked while
+/// this waited on it, with the tree that held it, carries a lock nobody else meets: whoever opens
+/// `path` next creates a new file there and is granted its lock at once. So a grant on a file no
+/// longer at `path` is let go, and the file now there is taken instead.
 pub(crate) fn flock_at(
     path: &Path,
     exclusive: bool,
     waiting: Option<&dyn Fn(&Path)>,
 ) -> io::Result<fs::File> {
-    use std::os::unix::io::AsRawFd;
-    if let Some(waiting) = waiting {
-        if let Some(file) = try_flock_at(path, exclusive)? {
-            return Ok(file);
-        }
-        waiting(path);
-    }
-    let file = open_lock_file(path)?;
-    // SAFETY: `flock` on a valid owned fd; it blocks until the lock is granted and returns 0 on
-    // success. The fd lives in the returned file, so the lock is held until the file is dropped.
-    if unsafe { libc::flock(file.as_raw_fd(), lock_op(exclusive)) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(file)
+    flock_in(path, exclusive, waiting, Parent::Create)?
+        .ok_or_else(|| io::ErrorKind::NotFound.into())
 }
 
 /// [`flock_at`] without the wait: the lock held, or `None` when another open of the file holds it.
 /// For a claim that refuses rather than queues.
 pub(crate) fn try_flock_at(path: &Path, exclusive: bool) -> io::Result<Option<fs::File>> {
-    use std::os::unix::io::AsRawFd;
-    let file = open_lock_file(path)?;
-    // SAFETY: `flock` on a valid owned fd; with `LOCK_NB` it returns at once, 0 when granted.
-    if unsafe { libc::flock(file.as_raw_fd(), lock_op(exclusive) | libc::LOCK_NB) } == 0 {
-        return Ok(Some(file));
-    }
-    let busy = io::Error::last_os_error();
-    match busy.raw_os_error() {
-        Some(libc::EWOULDBLOCK) => Ok(None),
-        _ => Err(busy),
+    match try_flock_in(path, exclusive, Parent::Create)? {
+        Attempt::Held(file) => Ok(Some(file)),
+        Attempt::Busy => Ok(None),
+        Attempt::Gone => Err(io::ErrorKind::NotFound.into()),
     }
 }
 
-/// The lock file at `path`, created owner-only with its parent if absent.
-fn open_lock_file(path: &Path) -> io::Result<fs::File> {
+/// What taking a lock does when the directory its file goes in is not there.
+#[derive(Clone, Copy)]
+enum Parent {
+    /// Creates it, with the directories above it.
+    Create,
+    /// Takes no lock: the tree the lock belongs to is gone, and is not made again to hold one.
+    Existing,
+}
+
+/// One attempt at a lock that does not wait.
+enum Attempt {
+    Held(fs::File),
+    /// Another open of the file holds it.
+    Busy,
+    /// The directory of the lock file is not there ([`Parent::Existing`]).
+    Gone,
+}
+
+/// [`try_flock_at`] with what a missing directory means given as `parent`.
+fn try_flock_in(path: &Path, exclusive: bool, parent: Parent) -> io::Result<Attempt> {
+    use std::os::unix::io::AsRawFd;
+    loop {
+        let Some(file) = open_lock_file(path, parent)? else {
+            return Ok(Attempt::Gone);
+        };
+        // SAFETY: `flock` on a valid owned fd; with `LOCK_NB` it returns at once, 0 when granted.
+        if unsafe { libc::flock(file.as_raw_fd(), lock_op(exclusive) | libc::LOCK_NB) } != 0 {
+            let busy = io::Error::last_os_error();
+            return match busy.raw_os_error() {
+                Some(libc::EWOULDBLOCK) => Ok(Attempt::Busy),
+                _ => Err(busy),
+            };
+        }
+        if lock_is_at(&file, path)? {
+            return Ok(Attempt::Held(file));
+        }
+    }
+}
+
+/// [`flock_at`] with what a missing directory means given as `parent`: `None` when the lock's
+/// directory is not there, or no longer is once the wait is over, under [`Parent::Existing`].
+fn flock_in(
+    path: &Path,
+    exclusive: bool,
+    waiting: Option<&dyn Fn(&Path)>,
+    parent: Parent,
+) -> io::Result<Option<fs::File>> {
+    use std::os::unix::io::AsRawFd;
+    if let Some(waiting) = waiting {
+        match try_flock_in(path, exclusive, parent)? {
+            Attempt::Held(file) => return Ok(Some(file)),
+            Attempt::Gone => return Ok(None),
+            Attempt::Busy => waiting(path),
+        }
+    }
+    loop {
+        let Some(file) = open_lock_file(path, parent)? else {
+            return Ok(None);
+        };
+        // SAFETY: `flock` on a valid owned fd; it blocks until the lock is granted and returns 0
+        // on success. The fd lives in the returned file, so the lock is held until the file is
+        // dropped.
+        if unsafe { libc::flock(file.as_raw_fd(), lock_op(exclusive)) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if lock_is_at(&file, path)? {
+            return Ok(Some(file));
+        }
+    }
+}
+
+/// Whether the open lock file `file` is the one at `path`, rather than one unlinked since it was
+/// opened, whose lock no later opener of `path` meets. The two are told apart by device and inode
+/// number, which the unlinked file keeps for as long as `file` holds it open.
+fn lock_is_at(file: &fs::File, path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let held = file.metadata()?;
+    match fs::metadata(path) {
+        Ok(now) => Ok(now.dev() == held.dev() && now.ino() == held.ino()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The lock file at `path`, created owner-only if absent, its parent with it under
+/// [`Parent::Create`]; `None` under [`Parent::Existing`] when the parent is not there.
+fn open_lock_file(path: &Path, parent: Parent) -> io::Result<Option<fs::File>> {
     use std::os::unix::fs::OpenOptionsExt;
-    if let Some(parent) = path.parent() {
+    if let (Parent::Create, Some(dir)) = (parent, path.parent()) {
         DirBuilder::new()
             .recursive(true)
             .mode(DIR_MODE)
-            .create(parent)?;
+            .create(dir)?;
     }
-    fs::OpenOptions::new()
+    let opened = fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
         .mode(0o600)
-        .open(path)
+        .open(path);
+    match opened {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if matches!(parent, Parent::Existing) && e.kind() == io::ErrorKind::NotFound => {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// The `flock` operation for a shared or an exclusive hold.
@@ -314,15 +393,20 @@ pub(crate) struct ProjectStoreLock(
     #[allow(dead_code)] fs::File,
 );
 
+/// The name of a project's store lock file in its runtime tree, the entry a removal of the tree
+/// takes last ([`super::gc::reap_one`]).
+pub(crate) const STORE_LOCK: &str = "store.lock";
+
 /// The project store lock file of `project_id`.
 fn project_store_lock_path(layout: &Layout, project_id: &str) -> PathBuf {
-    project_dir(layout, project_id).join("store.lock")
+    project_dir(layout, project_id).join(STORE_LOCK)
 }
 
 /// Take `project_id`'s store lock **shared**, for a launch: from before it provisions until its
 /// session is recorded, or for the whole run of a cage no session records. Launches of one project
 /// hold it together; a verb holding it exclusive ([`lock_project_store`]) makes this wait, after
-/// `waiting` is given the lock file.
+/// `waiting` is given the lock file. A launch that waited for a removal of the project's tree
+/// takes the lock of the tree it sets up again ([`flock_at`]).
 pub(crate) fn hold_project_store(
     layout: &Layout,
     project_id: &str,
@@ -341,17 +425,23 @@ pub(crate) fn hold_project_store(
 /// on an app's trees in it): from before it looks for a live session until its removal is done.
 /// It waits, after `waiting` is given the lock file, for every launch still holding the lock
 /// shared, and every launch that comes after waits for it.
+///
+/// `None` when the project's tree is not there, or is gone once the lock is granted: a removal of
+/// the tree that ran while this waited took the lock file with it. The tree is not made again to
+/// hold a lock on, so a verb that waited behind a removal of the project finds nothing to act on,
+/// and one that finds the tree set up again since then by a launch waits for that launch.
 pub(crate) fn lock_project_store(
     layout: &Layout,
     project_id: &str,
     waiting: &dyn Fn(&Path),
-) -> io::Result<ProjectStoreLock> {
-    flock_at(
+) -> io::Result<Option<ProjectStoreLock>> {
+    let lock = flock_in(
         &project_store_lock_path(layout, project_id),
         true,
         Some(waiting),
-    )
-    .map(ProjectStoreLock)
+        Parent::Existing,
+    )?;
+    Ok(lock.map(ProjectStoreLock))
 }
 
 /// [`lock_project_store`] for a verb that goes on only while the project still has a store (`sbx gc`
@@ -365,7 +455,9 @@ pub(crate) fn lock_existing_project_store(
     project_id: &str,
     waiting: &dyn Fn(&Path),
 ) -> io::Result<Option<ProjectStoreLock>> {
-    let lock = lock_project_store(layout, project_id, waiting)?;
+    let Some(lock) = lock_project_store(layout, project_id, waiting)? else {
+        return Ok(None);
+    };
     Ok(store_exists(layout, project_id).then_some(lock))
 }
 
@@ -1949,8 +2041,10 @@ mod tests {
         let second =
             hold_project_store(&layout, "p", &|_| panic!("a launch waited on a launch")).unwrap();
         // Another project's lock is its own.
+        std::fs::create_dir_all(project_dir(&layout, "q")).unwrap();
         let other =
             lock_project_store(&layout, "q", &|_| panic!("gc waited on another project")).unwrap();
+        assert!(other.is_some(), "another project's lock was taken");
         drop(other);
 
         let (said, waiting) = mpsc::channel();
@@ -1959,6 +2053,7 @@ mod tests {
         let gc = std::thread::spawn(move || {
             let layout = Layout::under(&path);
             let lock = lock_project_store(&layout, "p", &|_| said.send(()).unwrap()).unwrap();
+            assert!(lock.is_some(), "the launches' tree is there");
             got.send(()).unwrap();
             drop(lock);
         });
@@ -2001,7 +2096,9 @@ mod tests {
         );
 
         // The removal holds the lock while the verb waits for it, and removes the store meanwhile.
-        let removal = lock_project_store(&layout, "p", &|_| panic!("nothing holds it")).unwrap();
+        let removal = lock_project_store(&layout, "p", &|_| panic!("nothing holds it"))
+            .unwrap()
+            .expect("the tree is there");
         let (said, waiting) = mpsc::channel();
         let path = data.path().to_path_buf();
         let verb = std::thread::spawn(move || {
@@ -2022,13 +2119,135 @@ mod tests {
         );
     }
 
+    /// A launch that waited for the store lock while `sbx projects rm` removed the project's tree
+    /// holds a lock the next taker meets. The lock file it waited on went with the tree, and a lock
+    /// on that unlinked file excludes nobody who opens the path afresh: a `sbx gc` taking it
+    /// exclusive would then collect the store under the launch provisioning it.
+    #[test]
+    fn a_lock_awaited_while_its_tree_was_removed_still_excludes_the_next_taker() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let data = TmpDir::new();
+        let layout = Layout::under(data.path());
+        let removal = flock_at(&project_store_lock_path(&layout, "p"), true, None).unwrap();
+
+        let (said, waiting) = mpsc::channel();
+        let (got, granted) = mpsc::channel();
+        let (done, release) = mpsc::channel::<()>();
+        let path = data.path().to_path_buf();
+        let launch = std::thread::spawn(move || {
+            let layout = Layout::under(&path);
+            let lock = hold_project_store(&layout, "p", &|_| said.send(()).unwrap()).unwrap();
+            got.send(()).unwrap();
+            let _ = release.recv();
+            drop(lock);
+        });
+        assert!(
+            waiting.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "the launch did not wait for the removal"
+        );
+        // It says so just before it blocks in `flock`, on the file the removal is about to take.
+        std::thread::sleep(Duration::from_millis(200));
+        std::fs::remove_dir_all(project_dir(&layout, "p")).unwrap();
+        drop(removal);
+        assert!(
+            granted.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "the launch did not go on once the removal let go"
+        );
+        assert!(
+            try_flock_at(&project_store_lock_path(&layout, "p"), true)
+                .unwrap()
+                .is_none(),
+            "an exclusive lock was granted while a launch held the store lock shared"
+        );
+        done.send(()).unwrap();
+        launch.join().unwrap();
+    }
+
+    /// A lock file is told apart from the one at its name once that name was unlinked, and once
+    /// another file was created at it.
+    #[test]
+    fn a_lock_file_unlinked_since_it_was_opened_is_not_the_one_at_its_path() {
+        let data = TmpDir::new();
+        let path = data.path().join("dir").join("x.lock");
+        let file = open_lock_file(&path, Parent::Create).unwrap().unwrap();
+        assert!(
+            lock_is_at(&file, &path).unwrap(),
+            "the file just opened is at its path"
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            !lock_is_at(&file, &path).unwrap(),
+            "an unlinked file is at no path"
+        );
+        let other = open_lock_file(&path, Parent::Create).unwrap().unwrap();
+        assert!(
+            !lock_is_at(&file, &path).unwrap(),
+            "the unlinked file was taken for the one created at its name since"
+        );
+        assert!(
+            lock_is_at(&other, &path).unwrap(),
+            "the new file is at its path"
+        );
+    }
+
+    /// A verb that waited for the store lock while a removal took the project's tree is told the
+    /// tree is gone, and the lock file is not made again in a tree of its own; a project with no
+    /// tree is told so at once.
+    #[test]
+    fn a_tree_removed_while_its_lock_was_awaited_yields_no_lock_and_is_not_made_again() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let data = TmpDir::new();
+        let layout = Layout::under(data.path());
+        assert!(
+            lock_project_store(&layout, "none", &|_| panic!("nothing holds it"))
+                .unwrap()
+                .is_none(),
+            "a project with no tree was locked"
+        );
+        assert!(
+            !project_dir(&layout, "none").exists(),
+            "locking a project with no tree made one"
+        );
+
+        let removal = flock_at(&project_store_lock_path(&layout, "p"), true, None).unwrap();
+        let (said, waiting) = mpsc::channel();
+        let path = data.path().to_path_buf();
+        let verb = std::thread::spawn(move || {
+            let layout = Layout::under(&path);
+            lock_project_store(&layout, "p", &|_| said.send(()).unwrap())
+                .unwrap()
+                .is_some()
+        });
+        assert!(
+            waiting.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "the verb did not wait for the removal"
+        );
+        // It says so just before it blocks in `flock`, on the file the removal is about to take.
+        std::thread::sleep(Duration::from_millis(200));
+        std::fs::remove_dir_all(project_dir(&layout, "p")).unwrap();
+        drop(removal);
+        assert!(
+            !verb.join().unwrap(),
+            "a lock was handed over on a tree removed while the verb waited for it"
+        );
+        assert!(
+            !project_dir(&layout, "p").exists(),
+            "the removed tree was made again to hold a lock on"
+        );
+    }
+
     #[test]
     fn a_launch_waits_for_gc_on_the_project_store_and_says_so() {
         use std::sync::mpsc;
         use std::time::Duration;
         let data = TmpDir::new();
         let layout = Layout::under(data.path());
-        let gc = lock_project_store(&layout, "p", &|_| panic!("nothing else holds it")).unwrap();
+        std::fs::create_dir_all(project_dir(&layout, "p")).unwrap();
+        let gc = lock_project_store(&layout, "p", &|_| panic!("nothing else holds it"))
+            .unwrap()
+            .expect("the tree is there");
 
         let (said, waiting) = mpsc::channel();
         let (got, granted) = mpsc::channel();
