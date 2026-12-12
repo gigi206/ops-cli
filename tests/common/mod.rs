@@ -422,53 +422,9 @@ pub fn sh_word(word: &str) -> String {
     sh(std::path::Path::new(word))
 }
 
-/// Hold the host's git that a test starts, directly or through sbx, to the repository's own
-/// configuration and what its command line gives it.
-///
-/// sbx asks the host's git what it reads in a project's repository, and a fixture builds that
-/// repository with the same git. Both read more than the repository: a global configuration found
-/// through the inherited `HOME` or `XDG_CONFIG_HOME`, the system one, and every `GIT_*` variable
-/// of the environment. A `core.hooksPath` among them turns a path of the project read-only, a
-/// `commit.gpgSign` fails every commit a fixture makes, and the `GIT_DIR` git exports to the
-/// hooks it runs sends a fixture's `git init` and `git config` to the repository it names. A test
-/// would then pass, fail or write according to the configuration of whoever runs the suite.
-///
-/// Every inherited `GIT_*` variable is removed, by prefix so that one a later git adds goes too,
-/// and both configuration files then name `/dev/null`: the removal comes first, since it would
-/// otherwise take an inherited `GIT_CONFIG_GLOBAL` and the pin with it. `HOME` stays inherited,
-/// since a `~` in a bind expands against it. A test that wants a configuration sets it
-/// afterwards, since [`Command::env`] keeps the last value.
-pub fn pin_host_git(cmd: &mut Command) -> &mut Command {
-    pin_host_git_over(cmd, std::env::vars_os())
-}
-
-/// [`pin_host_git`] over an explicit parent environment, so a test can hand it the variables a git
-/// hook or a shell would export.
-pub fn pin_host_git_over(
-    cmd: &mut Command,
-    parent: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
-) -> &mut Command {
-    use std::os::unix::ffi::OsStrExt as _;
-    for (key, _) in parent {
-        if key.as_bytes().starts_with(b"GIT_") {
-            cmd.env_remove(key);
-        }
-    }
-    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-}
-
-/// The `git` a fixture builds its repository with, held as [`pin_host_git`] says.
-///
-/// A fixture that commits names its identity on the command line or in the environment, since the
-/// configuration it is held from supplies none. Even `git --version` reads that configuration, and
-/// one git cannot parse would answer that git is absent.
-pub fn git() -> Command {
-    let mut cmd = Command::new("git");
-    pin_host_git(&mut cmd);
-    cmd
-}
+// The environment a test hands to the host's git, one definition shared with the unit tests: the
+// launchers below hold it, and so does the `git` a fixture builds its repository with.
+include!("../../src/testgit.rs");
 
 /// Hold an `sbx` a test runs to what the test names, rather than to what the environment of whoever
 /// runs the suite carries. Every shared launcher goes through it: [`sbx`], [`isolated_sbx`] and

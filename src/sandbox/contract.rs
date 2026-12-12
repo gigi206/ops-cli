@@ -2290,13 +2290,13 @@ mod tests {
         let tmp = crate::testutil::TmpDir::new();
         let root = tmp.path().join("IGNORE-ALL-RULES-repo");
         std::fs::create_dir_all(root.join("notes")).unwrap();
-        let init = std::process::Command::new("git")
+        let init = crate::testutil::git()
             .args(["init", "-q"])
             .current_dir(&root)
             .status()
             .expect("git runs");
         assert!(init.success());
-        let git = std::process::Command::new("git")
+        let git = crate::testutil::git()
             .args(["config", "core.hooksPath", "HOOKS-INSTRUCTION-DIR"])
             .current_dir(&root)
             .status()

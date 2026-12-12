@@ -5377,7 +5377,7 @@ mod tests {
         let tmp = TmpDir::new();
         let root = project(&tmp);
         let git = |args: &[&OsStr]| {
-            std::process::Command::new("git")
+            crate::testutil::git()
                 .args(args)
                 .current_dir(&root)
                 .output()
@@ -5509,7 +5509,7 @@ mod tests {
             let tmp = TmpDir::new();
             let root = project(&tmp).canonicalize().unwrap();
             let git = |args: &[&OsStr]| {
-                std::process::Command::new("git")
+                crate::testutil::git()
                     .args(args)
                     .current_dir(&root)
                     .output()
@@ -5575,7 +5575,7 @@ mod tests {
         let tmp = TmpDir::new();
         let root = project(&tmp);
         let git = |args: &[&OsStr]| {
-            std::process::Command::new("git")
+            crate::testutil::git()
                 .args(args)
                 .current_dir(&root)
                 .output()
@@ -5683,7 +5683,7 @@ mod tests {
         let root = project(tmp);
         let dir = root.clone();
         let git = move |args: &[&OsStr]| {
-            std::process::Command::new("git")
+            crate::testutil::git()
                 .args(["-c", "user.name=t", "-c", "user.email=t@t"])
                 .args(["-c", "maintenance.auto=false"])
                 .args(args)
@@ -6728,7 +6728,7 @@ mod tests {
         let watch = GitWatch::start(&root, false, &binds, None).expect("a protected `.git`");
         assert!(watch.findings().is_empty(), "{:#?}", watch.findings());
         let in_sub = |args: &[&OsStr]| {
-            std::process::Command::new("git")
+            crate::testutil::git()
                 .args(git_args!["-C", root.join("sub").as_os_str()])
                 .args(args)
                 .output()
@@ -6974,7 +6974,7 @@ mod tests {
         assert!(refused(&binds).is_some_and(|why| why.contains(".git/commondir` is present")));
         assert_eq!(refused(&[]), None, "not the cage's to write");
         let in_feat = |args: &[&OsStr]| {
-            std::process::Command::new("git")
+            crate::testutil::git()
                 .args(git_args!["-C", feat.as_os_str()])
                 .args(args)
                 .output()
@@ -7563,7 +7563,7 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(sub.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::write(sub.join("commondir"), "../.cache/repo\n").unwrap();
-        let read = std::process::Command::new("git")
+        let read = crate::testutil::git()
             .arg("--git-dir")
             .arg(&sub)
             .args(["rev-parse", "--git-dir"])
@@ -7615,7 +7615,7 @@ mod tests {
 
         let worked = root.join("worked");
         let in_worked = |args: &[&OsStr]| {
-            std::process::Command::new("git")
+            crate::testutil::git()
                 .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
                 .arg(&worked)
                 .args(args)
@@ -7800,7 +7800,7 @@ mod tests {
     /// not there to make it.
     fn git_repo_at(dir: &Path, args: &[&OsStr]) -> bool {
         let git = |extra: &[&OsStr]| {
-            std::process::Command::new("git")
+            crate::testutil::git()
                 .args(["-c", "user.name=t", "-c", "user.email=t@t"])
                 .args(extra)
                 .output()
@@ -7834,7 +7834,7 @@ mod tests {
         assert!(git_repo_at(&inner, &[]) && git_repo_at(&mid, &[]));
         let file = git_args!["-c", "protocol.file.allow=always"];
         let in_mid = |args: &[&OsStr]| {
-            std::process::Command::new("git")
+            crate::testutil::git()
                 .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
                 .arg(&mid)
                 .args(args)
@@ -7988,9 +7988,7 @@ mod tests {
         ];
         for case in cases {
             std::fs::write(&file, case).unwrap();
-            let Ok(out) = std::process::Command::new("git")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
+            let Ok(out) = crate::testutil::git()
                 .args(["config", "-f"])
                 .arg(&file)
                 .args(["--get", "extensions.objectformat"])
@@ -8187,7 +8185,7 @@ mod tests {
             skip_incapable!("skipping submodule refusals: no git on this host");
             return;
         };
-        let head = std::process::Command::new("git")
+        let head = crate::testutil::git()
             .args(["rev-parse", "HEAD"])
             .current_dir(&root)
             .output()
@@ -8235,7 +8233,7 @@ mod tests {
 
     /// Gitlinks at each of `paths`, on the project's current commit, written into its index.
     fn add_gitlinks(root: &Path, git: impl Fn(&[&OsStr]) -> bool, paths: &[String]) {
-        let head = std::process::Command::new("git")
+        let head = crate::testutil::git()
             .args(["rev-parse", "HEAD"])
             .current_dir(root)
             .output()
@@ -8303,7 +8301,7 @@ mod tests {
         assert!(git_repo_at(&sub, &[]));
         let below: Vec<String> = (0..half).map(|i| format!("n/{i:04}")).collect();
         let in_sub = |args: &[&OsStr]| {
-            std::process::Command::new("git")
+            crate::testutil::git()
                 .args(args)
                 .current_dir(&sub)
                 .output()
@@ -8405,7 +8403,7 @@ mod tests {
             &sha.join("emb"),
             &git_args!["--object-format=sha256"]
         ));
-        let add = std::process::Command::new("git")
+        let add = crate::testutil::git()
             .args(git_args!["-C", sha.as_os_str(), "add", "emb"])
             .output()
             .unwrap();
@@ -8477,7 +8475,7 @@ mod tests {
 
         // A gitlink added inside a submodule held at launch is followed there too.
         let in_kept = |args: &[&OsStr]| {
-            std::process::Command::new("git")
+            crate::testutil::git()
                 .args(git_args!["-C", root.join("kept").as_os_str()])
                 .args(args)
                 .output()
@@ -9285,7 +9283,7 @@ mod tests {
         let root = root.canonicalize().unwrap();
         std::fs::write(root.join("inc.cfg"), "[include]\n\tpath = nested.cfg\n").unwrap();
         std::fs::write(root.join("nested.cfg"), "").unwrap();
-        let set = std::process::Command::new("git")
+        let set = crate::testutil::git()
             .arg("-C")
             .arg(&root)
             .args([

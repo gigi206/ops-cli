@@ -109,6 +109,10 @@ include!("testroot.rs");
 // A fixture path as a `file://` URL, one definition shared with the integration suites.
 include!("testurl.rs");
 
+// The environment a test hands to the host's git, one definition shared with the integration
+// suites.
+include!("testgit.rs");
+
 /// A unique temp directory that removes itself on drop, so tests leave nothing
 /// behind (cleanup runs on panic-unwind too, not just on success).
 pub(crate) struct TmpDir(PathBuf);
@@ -1311,19 +1315,21 @@ mod fixture_root_tests {
         );
     }
 
-    /// How many times `needle` appears in each file under `tests/` outside `tests/common`, for the
-    /// files where it appears at all.
-    fn counted_outside_common(needle: &str) -> std::collections::BTreeMap<String, usize> {
-        let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-        let common = tests.join("common");
-        super::files_under(&tests, &["rs"])
+    /// How many times `needle` appears in each Rust file under `root` outside `outside`, named from
+    /// `root`, for the files where it appears at all.
+    fn counted_under(
+        root: &Path,
+        outside: &Path,
+        needle: &str,
+    ) -> std::collections::BTreeMap<String, usize> {
+        super::files_under(root, &["rs"])
             .into_iter()
-            .filter(|file| !file.starts_with(&common))
+            .filter(|file| !file.starts_with(outside))
             .filter_map(|file| {
                 let count = super::read_listed(&file)?.matches(needle).count();
                 let name = file
-                    .strip_prefix(&tests)
-                    .expect("a file listed under `tests/`")
+                    .strip_prefix(root)
+                    .expect("a file listed under its root")
                     .display()
                     .to_string();
                 (count > 0).then_some((name, count))
@@ -1331,13 +1337,21 @@ mod fixture_root_tests {
             .collect()
     }
 
+    /// [`counted_under`] `tests/`, outside `tests/common`.
+    fn counted_outside_common(needle: &str) -> std::collections::BTreeMap<String, usize> {
+        let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+        counted_under(&tests, &tests.join("common"), needle)
+    }
+
     /// Every `git` a suite starts outside `tests/common`, counted by file, with what keeps it from
-    /// the configuration of whoever runs the suite.
+    /// the configuration of whoever runs the suite, and none started by a unit test outside
+    /// `src/testgit.rs`.
     ///
     /// A fixture's git reads that configuration unless it is held: a `commit.gpgSign` there fails
     /// its commits, a `core.hooksPath` runs a hook on them, and an inherited `GIT_DIR` sends its
-    /// writes to another repository. `common::git` holds it. A new site is classified here before
-    /// it lands, and an entry whose count the tree no longer holds is stale.
+    /// writes to another repository. `git` in `src/testgit.rs` holds it, reached as
+    /// `crate::testutil::git` and `common::git`. A new site is classified here before it lands, and
+    /// an entry whose count the tree no longer holds is stale.
     #[test]
     fn every_git_a_suite_starts_outside_the_common_helper_is_accounted_for() {
         // (file under `tests/`, sites, what keeps them from the configuration)
@@ -1370,6 +1384,13 @@ mod fixture_root_tests {
             "a `git` a suite starts outside `tests/common` reads the configuration of whoever runs \
              the suite: start it through `common::git`, or account for the file in this table with \
              what keeps it from that configuration (left: the tree, right: the table)"
+        );
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let in_src = counted_under(&src, &src.join("testgit.rs"), "Command::new(\"git\")");
+        assert!(
+            in_src.is_empty(),
+            "a unit test starts a `git` that reads the configuration of whoever runs the suite: \
+             start it through `crate::testutil::git`: {in_src:?}"
         );
     }
 
