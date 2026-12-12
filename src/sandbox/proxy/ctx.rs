@@ -285,16 +285,19 @@ impl ProxyCtx {
     /// Attach where this proxy reports what it did: the decisions it counts and logs, the refusals it
     /// announces, the credentials its signers form, the tunnels it has open. Left unset (tests, and
     /// any path that keeps none of them) nothing is reported and the decision path is unchanged.
-    pub(crate) fn with_events(mut self, events: super::events::Emitter) -> Self {
+    /// A reporting thread the host refuses is an error, so the proxy's start fails as for any other
+    /// thread it is refused.
+    pub(crate) fn with_events(mut self, events: super::events::Emitter) -> io::Result<Self> {
         // The live view's table and its reporting thread, when the reports have a registry to
         // reach. Started here, with the proxy, rather than on the first tunnel: a connection
-        // thread is the one place a refused `spawn` must not end up.
-        self.flows = events
-            .keeps()
-            .flows
-            .then(|| super::flows::LiveFlows::start(events.clone()));
+        // thread is the one place a refused `spawn` must not end up, and a refusal here is
+        // returned to the proxy's start.
+        self.flows = match events.keeps().flows {
+            true => Some(super::flows::LiveFlows::start(events.clone())?),
+            false => None,
+        };
         self.events = Some(events);
-        self
+        Ok(self)
     }
 
     /// Name the `sbx app <name>` this launch runs, so the `sbx net allow` a refusal body suggests
@@ -1039,7 +1042,8 @@ mod wiring_tests {
                 EgressPolicy::default(),
             )
             .unwrap()
-            .with_events(events);
+            .with_events(events)
+            .unwrap();
 
             ctx.outcome(
                 crate::sandbox::control::Proto::Https,
@@ -1105,7 +1109,8 @@ mod wiring_tests {
                     EgressPolicy::default(),
                 )
                 .unwrap()
-                .with_events(events);
+                .with_events(events)
+                .unwrap();
                 ctx.outcome(
                     proto,
                     "api.test",

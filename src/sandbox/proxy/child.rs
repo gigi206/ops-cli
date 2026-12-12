@@ -273,7 +273,7 @@ fn stand_up(
         ProxyCtx::linked(Arc::new(Ca::ephemeral()?), policy, link, start.ram)?
             .with_shared_credentials(Arc::new(credentials))
             .with_app(start.app)
-            .with_events(events),
+            .with_events(events)?,
     );
     Ok((ctx, UnixListener::from(listener), reader))
 }

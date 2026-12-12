@@ -760,6 +760,7 @@ fn websocket_throughput() {
                     CaptureLevel::Bodies,
                     64,
                 ))))
+                .unwrap()
                 .with_redactions(needles.clone());
         }
         let (_dir, path) = serve_on_uds(Arc::new(ctx));
@@ -1034,10 +1035,12 @@ fn bulk_throughput() {
                 .with_redactions(needles.clone());
         }
         if label == "with capture = bodies" {
-            ctx = ctx.with_events(capturing(CaptureRing::new(CaptureCaps::new(
-                CaptureLevel::Bodies,
-                64,
-            ))));
+            ctx = ctx
+                .with_events(capturing(CaptureRing::new(CaptureCaps::new(
+                    CaptureLevel::Bodies,
+                    64,
+                ))))
+                .unwrap();
         }
         let (_dir, path) = serve_on_uds(Arc::new(ctx));
         let cfg = client_config(proxy_ca_der);
@@ -1377,6 +1380,7 @@ fn refusal_cost() {
                 ProxyCtx::new(Arc::new(Ca::ephemeral().unwrap()), policy(&[]))
                     .unwrap()
                     .with_events(reported.clone())
+                    .unwrap()
                     .with_resolver(Box::new(|_| {
                         panic!("a default-deny refusal must not reach a name lookup")
                     })),

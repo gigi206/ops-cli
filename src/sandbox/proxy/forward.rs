@@ -951,6 +951,7 @@ mod tests {
             Arc::clone(&log),
             Some(Arc::clone(&stats)),
         ))
+        .unwrap()
         // loopback, permitted only because the deciding rule names this exact host
         .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])])));
 

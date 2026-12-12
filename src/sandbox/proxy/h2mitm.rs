@@ -1907,7 +1907,8 @@ mod tests {
                 )
                 .unwrap()
                 .with_timeout(std::time::Duration::from_millis(300))
-                .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None)),
+                .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+                .unwrap(),
             );
             let (mut test_end, cage_end) = std::os::unix::net::UnixStream::pair().unwrap();
             test_end
@@ -2371,6 +2372,7 @@ mod tests {
                 Arc::clone(&log),
                 None,
             ))
+            .unwrap()
             .with_shared_credentials(Arc::new(Credentials::new(
                 Vec::new(),
                 vec![SecretNeedle::named("token", SECRET.as_bytes().to_vec())],
@@ -2486,6 +2488,7 @@ mod tests {
         )
         .unwrap()
         .with_events(events.clone())
+        .unwrap()
         // the cloud-metadata address: refused whatever the rule, this exact-host one included
         .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([169, 254, 169, 254])])));
 
@@ -2599,6 +2602,7 @@ mod tests {
         let ctx = ProxyCtx::new(Arc::new(super::super::Ca::ephemeral().unwrap()), policy)
             .unwrap()
             .with_events(events.clone())
+            .unwrap()
             .with_resolver(Box::new(|_| {
                 panic!("a verdict refusal must be decided before any name is resolved")
             }));
@@ -3121,6 +3125,7 @@ mod tests {
                 Arc::clone(&log),
                 Some(Arc::clone(&stats)),
             ))
+            .unwrap()
             // loopback, permitted only because the deciding rule names this exact host
             .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])])));
         ctx.upstream_h2 = trusting_h2(upstream_ca);
@@ -4782,6 +4787,7 @@ mod tests {
                 Arc::new(LogRing::new(LOG_RING_CAP)),
                 None,
             ))
+            .unwrap()
             // the cloud-metadata address: refused by the address guard whatever the rule says
             .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([169, 254, 169, 254])])));
 
@@ -4882,6 +4888,7 @@ mod tests {
                     Arc::clone(&log),
                     None,
                 ))
+                .unwrap()
                 // the cloud-metadata address: refused by the address guard whatever the rule says
                 .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([169, 254, 169, 254])]))),
             );
@@ -5011,7 +5018,7 @@ mod tests {
             ..crate::sandbox::proxy::events::Sinks::default()
         })
         .unwrap();
-        let ctx = ctx.with_events(events.clone());
+        let ctx = ctx.with_events(events.clone()).unwrap();
         let live = Arc::clone(ctx.flows.as_ref().expect("a live view"));
         let registry = Arc::clone(&flows);
         *trace.flows.lock().unwrap() = Some(Box::new(move || {

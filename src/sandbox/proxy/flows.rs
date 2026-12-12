@@ -10,6 +10,7 @@ use super::events::{Emitter, MAX_FLOW_COUNTS, ProxyEvent};
 use crate::sandbox::control::Proto;
 use crate::sandbox::locks::locked;
 use std::collections::BTreeMap;
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -41,8 +42,21 @@ struct Tracked {
 impl LiveFlows {
     /// Track the flows of the proxy reporting through `events`, and report their counts every
     /// [`TICK`] for as long as the returned table is held. The reporting thread holds the table
-    /// only while it reports, so it ends, and lets go of `events`, once the proxy has.
-    pub(super) fn start(events: Emitter) -> Arc<Self> {
+    /// only while it reports, so it ends, and lets go of `events`, once the proxy has. A reporting
+    /// thread the host refuses is an error, returned to the proxy's start rather than a panic.
+    pub(super) fn start(events: Emitter) -> io::Result<Arc<Self>> {
+        Self::start_with(
+            std::thread::Builder::new().name("sbx-proxy-flows".into()),
+            events,
+        )
+    }
+
+    /// [`Self::start`], with the builder of the reporting thread passed in, so a test can ask for
+    /// one the host is certain to refuse.
+    pub(super) fn start_with(
+        builder: std::thread::Builder,
+        events: Emitter,
+    ) -> io::Result<Arc<Self>> {
         let flows = Arc::new(LiveFlows {
             events,
             inner: Mutex::new(Inner {
@@ -51,7 +65,7 @@ impl LiveFlows {
             }),
         });
         let table: Weak<LiveFlows> = Arc::downgrade(&flows);
-        std::thread::spawn(move || {
+        builder.spawn(move || {
             loop {
                 std::thread::sleep(TICK);
                 let Some(flows) = table.upgrade() else {
@@ -59,8 +73,8 @@ impl LiveFlows {
                 };
                 flows.report();
             }
-        });
-        flows
+        })?;
+        Ok(flows)
     }
 
     /// Open a flow for a permitted tunnel, returning the guard that closes it when dropped. The
@@ -180,7 +194,7 @@ mod tests {
             ..events::Sinks::default()
         })
         .unwrap();
-        (LiveFlows::start(emitter.clone()), emitter)
+        (LiveFlows::start(emitter.clone()).unwrap(), emitter)
     }
 
     /// A flow is listed from its opening, carries the totals its relay counted once they are
@@ -313,9 +327,19 @@ mod tests {
             flows: Some(Arc::new(FlowRegistry::new())),
             ..events::Sinks::default()
         });
-        let flows = LiveFlows::start(emitter);
+        let flows = LiveFlows::start(emitter).unwrap();
         drop(flows);
         applier.join().unwrap();
+    }
+
+    /// A reporting thread the host refuses is an error the proxy's start returns, not a panic: the
+    /// builder asks for a stack larger than any address space, refused the way `RLIMIT_NPROC`
+    /// refuses a thread.
+    #[test]
+    fn a_reporting_thread_the_host_refuses_is_an_error_rather_than_a_panic() {
+        let emitter = events::spawn(events::Sinks::default()).unwrap();
+        let refused = std::thread::Builder::new().stack_size(usize::MAX / 8);
+        assert!(LiveFlows::start_with(refused, emitter).is_err());
     }
 
     #[test]

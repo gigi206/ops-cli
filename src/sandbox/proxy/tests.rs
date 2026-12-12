@@ -886,6 +886,7 @@ fn an_allowed_request_is_proxied_to_a_validated_upstream() {
                 log.clone(),
                 Some(stats.clone()),
             ))
+            .unwrap()
             .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
     );
 
@@ -966,7 +967,8 @@ fn a_muted_deny_is_kept_out_of_the_default_log_yet_still_counted() {
         .with_events(crate::sandbox::proxy::events::for_log(
             log.clone(),
             Some(stats.clone()),
-        ));
+        ))
+        .unwrap();
 
     // One refusal to the muted host, one to an unmuted host.
     ctx.outcome(
@@ -1043,6 +1045,7 @@ fn a_session_mute_overlay_suppresses_a_deny_like_a_config_mute() {
         log.clone(),
         Some(stats.clone()),
     ))
+    .unwrap()
     .with_manual(manual.clone());
     // Load a live session mute — exactly what `REMEMBER MUTE` does on the control socket.
     manual
@@ -1388,6 +1391,7 @@ fn an_upgrade_the_upstream_never_answers_is_refused_rather_than_dropped() {
                 .unwrap()
                 .with_upstream(upstream_cfg)
                 .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+                .unwrap()
                 .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
         );
         let transcript =
@@ -2007,6 +2011,7 @@ fn a_cleartext_http_request_is_forwarded_in_origin_form_when_allowed() {
                 log.clone(),
                 Some(stats.clone()),
             ))
+            .unwrap()
             .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
     );
     let request = format!(
@@ -2196,6 +2201,7 @@ fn the_cleartext_path_blocks_ssrf_to_private_and_metadata_addresses() {
             Arc::clone(&log),
             Some(Arc::clone(&stats)),
         ))
+        .unwrap()
         .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
     );
     let resp = through_cleartext(
@@ -3585,6 +3591,7 @@ fn an_allowed_request_records_the_upstream_status_code() {
                 .unwrap()
                 .with_upstream(upstream_cfg)
                 .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+                .unwrap()
                 .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
         );
         let _ = through_proxy(
@@ -3649,6 +3656,7 @@ fn a_large_response_body_relays_intact_past_the_head_read() {
             .unwrap()
             .with_upstream(upstream_cfg)
             .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+            .unwrap()
             .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
     );
     let got = through_proxy(
@@ -4514,7 +4522,8 @@ fn a_request_no_address_serves_leaves_one_line_naming_the_last_failure() {
                 .with_events(crate::sandbox::proxy::events::for_log(
                     Arc::clone(&log),
                     None,
-                )),
+                ))
+                .unwrap(),
         );
         let got = through_proxy(
             ctx,
@@ -4605,7 +4614,8 @@ fn a_request_the_supervisors_copy_refuses_is_refused_under_its_own_reason() {
         .with_events(crate::sandbox::proxy::events::for_log(
             Arc::clone(&log),
             Some(Arc::clone(&stats)),
-        ));
+        ))
+        .unwrap();
     ctx.link.judge().unwrap().sent(
         1,
         &super::link::Overlay {
@@ -5405,7 +5415,8 @@ fn a_connection_over_the_cap_is_told_why() {
         .unwrap()
         .with_upstream(upstream_cfg)
         .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])])))
-        .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None)),
+        .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+        .unwrap(),
     );
     let dir = TmpDir::new();
     let path = dir.join("proxy.sock");
@@ -6274,6 +6285,7 @@ fn a_logged_path_has_its_secret_query_redacted_at_push() {
         ProxyCtx::new(ca, policy(&["host.test:*"]))
             .unwrap()
             .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+            .unwrap()
             .with_redactions(vec![SecretNeedle::named(
                 "test-secret",
                 b"s3cret-token-value".to_vec(),
@@ -6568,7 +6580,8 @@ fn a_first_head_that_never_finished_is_logged_and_answered() {
     let ctx = Arc::new(
         ProxyCtx::new(Arc::new(Ca::ephemeral().unwrap()), policy(&[]))
             .unwrap()
-            .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None)),
+            .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+            .unwrap(),
     );
 
     // A head that starts and stops: no blank line ever arrives, and the client keeps the connection
@@ -6636,7 +6649,8 @@ fn a_connect_host_the_supervisor_refuses_is_a_bad_request() {
             policy(&["tcp://*.allowed.test:22"]),
         )
         .unwrap()
-        .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None)),
+        .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+        .unwrap(),
     );
     let requests = [
         ("CONNECT x/.allowed.test:22", "x/.allowed.test:22"),
@@ -6828,6 +6842,7 @@ fn a_tunneled_head_that_never_finished_is_logged_against_its_host() {
                 .unwrap()
                 .with_upstream(upstream_cfg)
                 .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+                .unwrap()
                 .with_timeout(Duration::from_millis(200))
                 .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
         );
@@ -6941,6 +6956,7 @@ fn a_tunneled_head_that_never_finished_is_logged_against_its_host() {
                     .with_no_client_auth(),
             ))
             .with_events(crate::sandbox::proxy::events::for_log(quiet.clone(), None))
+            .unwrap()
             .with_timeout(Duration::from_millis(200))
             .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
     );
@@ -7030,7 +7046,8 @@ fn a_client_that_refuses_the_minted_leaf_is_logged_rather_than_read_as_a_finishe
             policy(&["upstream.test:*"]),
         )
         .unwrap()
-        .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None)),
+        .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+        .unwrap(),
     );
 
     let (mut test_end, cage_end) = UnixStream::pair().unwrap();
@@ -7123,7 +7140,8 @@ fn tunnel_ended_as(
     let ctx = Arc::new(
         ProxyCtx::new(ca, policy(&["upstream.test:*"]))
             .unwrap()
-            .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None)),
+            .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+            .unwrap(),
     );
     let (mut test_end, cage_end) = UnixStream::pair().unwrap();
     // The timeout the accept loop gives every client socket, shrunk so a silent client costs this
@@ -8429,6 +8447,7 @@ fn an_asked_request_is_refused_when_denied() {
             panic!("resolve must not run for a denied ask")
         }))
         .with_events(crate::sandbox::proxy::events::for_stats(stats.clone()))
+        .unwrap()
         .with_pending_silent(state.clone()),
     );
     let answerer = {
@@ -8962,6 +8981,7 @@ fn a_forged_upstream_is_refused_with_502() {
         ProxyCtx::new(proxy_ca, policy(&["host.test:*"]))
             .unwrap()
             .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+            .unwrap()
             .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
     );
     let resp = through_proxy(
@@ -9005,6 +9025,7 @@ fn a_dns_failure_for_an_allowed_host_is_a_clean_502_not_a_dropped_connection() {
         ProxyCtx::new(proxy_ca, policy(&["allowed.test:*"]))
             .unwrap()
             .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+            .unwrap()
             .with_resolver(Box::new(|_| {
                 Err(io::Error::other("name resolution failed"))
             })),
@@ -9970,6 +9991,7 @@ fn each_refusal_site_records_its_stat_bucket_and_emits_a_log_event() {
                     log.clone(),
                     Some(s.clone()),
                 ))
+                .unwrap()
                 .with_resolver(Box::new(|_| {
                     panic!("resolve must not run for a denied host")
                 })),
@@ -10007,6 +10029,7 @@ fn each_refusal_site_records_its_stat_bucket_and_emits_a_log_event() {
                     log.clone(),
                     Some(s.clone()),
                 ))
+                .unwrap()
                 .with_resolver(Box::new(|_| {
                     panic!("resolve must not run for a deny-rule host")
                 })),
@@ -10050,6 +10073,7 @@ fn each_refusal_site_records_its_stat_bucket_and_emits_a_log_event() {
                 log.clone(),
                 Some(s.clone()),
             ))
+            .unwrap()
             .with_resolver(Box::new(|_| {
                 panic!("resolve must not run for a timed-out ask")
             }))
@@ -10086,6 +10110,7 @@ fn each_refusal_site_records_its_stat_bucket_and_emits_a_log_event() {
                     log.clone(),
                     Some(s.clone()),
                 ))
+                .unwrap()
                 .with_resolver(Box::new(|_| {
                     panic!("resolve must not run on a fronting attempt")
                 })),
@@ -10121,6 +10146,7 @@ fn each_refusal_site_records_its_stat_bucket_and_emits_a_log_event() {
                     log.clone(),
                     Some(s.clone()),
                 ))
+                .unwrap()
                 .with_resolver(Box::new(|_| {
                     panic!("resolve must not run on a host mismatch")
                 })),
@@ -10156,6 +10182,7 @@ fn each_refusal_site_records_its_stat_bucket_and_emits_a_log_event() {
                     log.clone(),
                     Some(s.clone()),
                 ))
+                .unwrap()
                 .with_redactions(vec![SecretNeedle::named(
                     "test-secret",
                     b"s3cret-reflected-value".to_vec(),
@@ -10195,6 +10222,7 @@ fn each_refusal_site_records_its_stat_bucket_and_emits_a_log_event() {
                     log.clone(),
                     Some(s.clone()),
                 ))
+                .unwrap()
                 // the cloud metadata address — always refused, even for an exact-host rule
                 .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([169, 254, 169, 254])]))),
         );
@@ -10231,6 +10259,7 @@ fn each_refusal_site_records_its_stat_bucket_and_emits_a_log_event() {
                     log.clone(),
                     Some(s.clone()),
                 ))
+                .unwrap()
                 .with_injections(vec![digesting_injection()])
                 .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
         );
@@ -10274,6 +10303,7 @@ fn each_refusal_site_records_its_stat_bucket_and_emits_a_log_event() {
                     log.clone(),
                     Some(s.clone()),
                 ))
+                .unwrap()
                 .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
         );
         ctx.held_bodies
@@ -11712,7 +11742,8 @@ fn an_ip_literal_target_without_a_tcp_rule_is_refused_and_logged_blocked() {
     let ctx = Arc::new(
         ProxyCtx::new(Arc::new(Ca::ephemeral().unwrap()), policy(&["host.test:*"]))
             .unwrap()
-            .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None)),
+            .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+            .unwrap(),
     );
     let reply = splice_connect_reply(ctx, "127.0.0.1", 443);
     assert!(reply.contains("ip-literal"), "{reply:?}");
@@ -11737,7 +11768,8 @@ fn an_unroutable_non_connect_request_is_refused_and_logged() {
     let ctx = Arc::new(
         ProxyCtx::new(Arc::new(Ca::ephemeral().unwrap()), policy(&["host.test:*"]))
             .unwrap()
-            .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None)),
+            .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+            .unwrap(),
     );
     let dir = TmpDir::new();
     let path = dir.join("proxy.sock");
@@ -11825,6 +11857,7 @@ fn capturing_ctx(
                 log,
                 Arc::clone(&store),
             ))
+            .unwrap()
             .with_injections(injections)
             .with_redactions(redactions)
             .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
@@ -11908,6 +11941,7 @@ fn a_secret_leaving_through_a_websocket_crosses_or_not_by_the_configured_posture
                 Arc::new(LogRing::new(LOG_RING_CAP)),
                 None,
             ))
+            .unwrap()
             .with_redactions(vec![SecretNeedle::named(
                 "demo-token",
                 b"SECRET-VALUE-0123456789".to_vec(),
@@ -11963,6 +11997,7 @@ fn a_secret_reflected_into_a_websocket_frame_is_reported_on_its_event() {
             .unwrap()
             .with_upstream(upstream_cfg)
             .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+            .unwrap()
             .with_redactions(vec![SecretNeedle::named(
                 "demo-token",
                 b"SECRET-VALUE-0123456789".to_vec(),
@@ -12306,6 +12341,7 @@ fn a_cleartext_exchange_is_captured_in_both_directions() {
                 log.clone(),
                 Arc::clone(&store),
             ))
+            .unwrap()
             .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
     );
     let request = format!(
@@ -12416,6 +12452,7 @@ fn a_non_capturing_launch_files_nothing() {
             .unwrap()
             .with_upstream(upstream_cfg)
             .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+            .unwrap()
             .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
     );
     let _ = through_proxy(
@@ -12456,6 +12493,7 @@ fn capturing_ws_ctx(
                 log,
                 Arc::clone(&store),
             ))
+            .unwrap()
             .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
     );
     (ctx, store)
@@ -12676,6 +12714,7 @@ fn a_credential_learned_after_a_tunnel_opens_is_scanned(declared_at_open: bool) 
             Arc::new(LogRing::new(LOG_RING_CAP)),
             None,
         ))
+        .unwrap()
         .with_redactions(declared)
         .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
     );
@@ -12788,6 +12827,7 @@ fn a_learned_credential_crosses_its_own_services_websocket_when_the_host_writes_
             Arc::new(LogRing::new(LOG_RING_CAP)),
             None,
         ))
+        .unwrap()
         .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
     );
     assert!(
@@ -13768,6 +13808,7 @@ fn a_splice_whose_client_left_before_its_200_is_still_logged_as_allowed() {
         )
         .unwrap()
         .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+        .unwrap()
         .with_resolver(Box::new(move |_h| {
             let _ = gone_rx
                 .lock()
@@ -14001,6 +14042,7 @@ fn the_signer_feed_carries_the_masking_history_of_the_proxys_credentials() {
     let ctx = ProxyCtx::new(Arc::new(Ca::ephemeral().unwrap()), policy(&["api.test:*"]))
         .unwrap()
         .with_events(events)
+        .unwrap()
         .with_shared_credentials(credentials);
     let feed = ctx
         .signer_feed()
