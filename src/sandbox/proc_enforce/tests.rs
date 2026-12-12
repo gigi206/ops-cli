@@ -2301,6 +2301,93 @@ fn kernel_open_errno(path: *const u8) -> libc::c_int {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
+/// One page holding `bytes` from its start, then given the protection `prot`. The page is unmapped
+/// when this drops.
+struct UnderProtection {
+    page: *mut libc::c_void,
+    size: usize,
+}
+
+impl UnderProtection {
+    fn new(bytes: &[u8], prot: libc::c_int) -> UnderProtection {
+        // SAFETY: `sysconf` reads a constant of the system and has no precondition.
+        let size =
+            usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).expect("page size");
+        assert!(bytes.len() <= size);
+        // SAFETY: a fresh anonymous mapping, which nothing else refers to.
+        let page = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(page, libc::MAP_FAILED, "map a page");
+        let held = UnderProtection { page, size };
+        // SAFETY: the destination is the start of the page just mapped, writable and at least
+        // `bytes.len()` long, and the source is a distinct slice.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), held.start(), bytes.len()) };
+        // SAFETY: the page just mapped, which nothing else points into.
+        let protected = unsafe { libc::mprotect(page, size, prot) };
+        assert_eq!(protected, 0, "protect the page");
+        held
+    }
+
+    fn start(&self) -> *mut u8 {
+        self.page.cast()
+    }
+}
+
+impl Drop for UnderProtection {
+    fn drop(&mut self) {
+        // SAFETY: the mapping `new` made, whole.
+        unsafe { libc::munmap(self.page, self.size) };
+    }
+}
+
+/// A path the kernel's own copy reads is read whatever the protection of the page holding it: a
+/// read that stopped short of the kernel's would leave a call the kernel goes on to run with no
+/// path, an open allowed unexamined and an exec given the mode's default. The kernel reads a page
+/// the target can write but not read, which is where a read honouring the protections stops; the
+/// premise asserts it does, so the check is not met by every shape being skipped.
+#[test]
+fn a_path_the_kernels_copy_reads_is_read_whatever_its_pages_protection() {
+    let me = std::process::id();
+    let name = b"/nonexistent/sbx-a-path-the-kernel-reads";
+    let mut held = name.to_vec();
+    held.push(0);
+    let shapes = [
+        ("PROT_READ", libc::PROT_READ),
+        ("PROT_WRITE", libc::PROT_WRITE),
+        ("PROT_EXEC", libc::PROT_EXEC),
+        ("PROT_WRITE | PROT_EXEC", libc::PROT_WRITE | libc::PROT_EXEC),
+        ("PROT_NONE", libc::PROT_NONE),
+    ];
+    let mut read_by_the_kernel = Vec::new();
+    for (shape, prot) in shapes {
+        let page = UnderProtection::new(&held, prot);
+        // ENOENT says the kernel read the whole name and looked it up; a fault says it read
+        // nothing, and what this supervisor reads there is not held against it.
+        if kernel_open_errno(page.start()) != libc::ENOENT {
+            continue;
+        }
+        read_by_the_kernel.push(shape);
+        assert_eq!(
+            read_path_bytes(me, page.start() as u64, None),
+            Some(Ok(name.to_vec())),
+            "{shape}: the kernel's copy reads this name, so the supervisor's must"
+        );
+    }
+    assert!(
+        read_by_the_kernel.contains(&"PROT_WRITE"),
+        "the kernel reads a name from a page the target can write but not read: \
+         {read_by_the_kernel:?}"
+    );
+}
+
 /// Bytes with no NUL in reach are not a path, and are read as the errno the kernel fails the call
 /// with rather than as a name made of what was there: `EFAULT` where they stop at memory nothing
 /// can read, `ENAMETOOLONG` where they fill `PATH_MAX`. Each premise is the kernel's own answer,

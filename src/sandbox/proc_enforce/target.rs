@@ -199,11 +199,18 @@ pub(super) fn open_resolve(
 /// `None` is a read that did not work. `Some(Err(errno))` is bytes this supervisor read with no NUL
 /// among them, which are not a path: the kernel's own copy of that pathname fails, with
 /// `ENAMETOOLONG` where the read filled the `PATH_MAX` window and with `EFAULT` where it stopped
-/// short. A read of `/proc/<pid>/mem` crosses from one mapped page to the next and stops short only
-/// at memory it cannot read, where the kernel's copy faults too. A caller answers such a call with
-/// that errno: deciding it under the bytes read would act on a name the cage never finished
-/// writing, and allowing it unexamined would leave a sibling the time to write the NUL before the
-/// kernel's own read.
+/// short. A caller answers such a call with that errno: deciding it under the bytes read would act
+/// on a name the cage never finished writing, and allowing it unexamined would leave a sibling the
+/// time to write the NUL before the kernel's own read.
+///
+/// The read goes through `/proc/<pid>/mem`, which reads past the target's page protections on a
+/// kernel built with the default `CONFIG_PROC_MEM_ALWAYS_FORCE`. It therefore reads at least what
+/// the kernel's copy reads, and stops short where nothing is mapped, where that copy faults too. It
+/// reads more before a page the target cannot read, `PROT_NONE` for one: a name is then read for a
+/// call the kernel refuses with `EFAULT`, which gives the cage nothing. `process_vm_readv` honours
+/// the protections instead, and fails on a page the target can write but not read, whose name the
+/// kernel's copy does read: that call would read as no path at all, an open allowed unexamined and
+/// an exec given the mode's default.
 pub(super) fn read_path_bytes(
     pid: u32,
     addr: u64,
