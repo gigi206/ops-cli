@@ -1149,7 +1149,7 @@ fn serve_park(side: &Arc<SupervisorSide>, id: u64, host: &str, port: u16, path: 
 }
 
 /// Answer the request the proxy parked for `host:port` as `id` with `verdict`. An allow is noted
-/// first, for the check that request makes next: an operator's one-shot allow is a connection the
+/// first, for the check that request makes next: an operator's allow is a connection the
 /// supervisor's own copy of the policy would refuse.
 fn answer_park(side: &SupervisorSide, id: u64, host: &str, port: u16, verdict: Verdict) {
     if verdict == Verdict::Allow {

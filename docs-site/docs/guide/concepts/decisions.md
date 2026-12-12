@@ -249,10 +249,16 @@ cage is listed in [the trusted computing base](architecture#the-trusted-computin
 It still holds the credentials it injects and the session CA's key, so a subverted proxy can
 send a credential to any host the policy allows, not only the one it is for. The layer-7
 decisions (method, path, WebSocket, HTTP/2) stay its own, since the supervisor sees a host and
-a port. Every launch that filters its egress starts one, and so does every invocation of a
-declared operation with a `network` list, and every `distro` build that runs commands under a
-filtering posture. And each channel between the two is now a protocol with bounds, which is
-code the supervisor parses.
+a port; nor does it count connections. An allow you give a parked request goes to the next check
+the proxy makes for that host and port, and the supervisor honours it for every connection that
+check names while it keeps what the check found, since an honest proxy dials again when a
+handshake fails or a reused connection turns out dead: a subverted proxy can open more
+connections to that host and port in that time, and to no other. Counting them would bound
+little, since the supervisor hands the proxy the socket and one connection carries whatever the
+proxy sends over it. Every launch that filters its egress starts one, and so does every
+invocation of a declared operation with a `network` list, and every `distro` build that runs
+commands under a filtering posture. And each channel between the two is now a protocol with
+bounds, which is code the supervisor parses.
 
 **What would reopen it**: a delegated connection whose cost approaches a TLS handshake, which
 would argue for giving the proxy a filtered network of its own; operations whose invocation

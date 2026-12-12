@@ -6,13 +6,18 @@
 //! answers from the supervisor's own copy of everything that decision reads, through the same
 //! functions the proxy decided with: the policy, decoded from the same bytes the proxy's is and
 //! unioned with the built-in rules the same way; the `--session` overlay as the supervisor sent it;
-//! the one-shot allows an operator gave to parked requests. An honest proxy therefore hears
-//! the verdict it reached itself, and a compromised one gets no connection its policy would not
-//! give. The bound is the host and port the policy admits, not the method or the path: those are
-//! the proxy's to report, and a proxy that lies about them reaches only a host and port some request
-//! to them could have reached. The host is taken only as the proxy's planes spell one
-//! ([`is_request_host`]): no byte of it ends the host where a `re:` rule reads it while the
-//! resolver reads on.
+//! the allows an operator gave to parked requests, each one request's. An honest proxy therefore
+//! hears the verdict it reached itself, and a compromised one gets no connection its policy would
+//! not give. The bound is the host and port the policy admits, not the method or the path: those
+//! are the proxy's to report, and a proxy that lies about them reaches only a host and port some
+//! request to them could have reached. Nor is it the number of connections: an operator's allow is
+//! taken by the next check for the host and port it was given for, the parked request's own when
+//! the proxy is honest, and lasts for every connection that check names while the check is kept
+//! ([`GRANT_TTL`]), since an honest proxy dials again when a handshake fails or a reused connection
+//! turns out dead. A proxy that lies there opens more connections to the host and port the operator
+//! allowed, and to nothing else; one connection already carries whatever it sends over the socket
+//! it is handed. The host is taken only as the proxy's planes spell one ([`is_request_host`]): no
+//! byte of it ends the host where a `re:` rule reads it while the resolver reads on.
 //!
 //! Two questions, asked where the proxy used to do the work itself. A **check** replaces the
 //! resolution and the address guard: it answers whether the request may connect, and keeps the
@@ -35,10 +40,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-/// How long an operator's one-shot allow waits to be taken by the request it was given for, and
-/// how long a check keeps what it found for the connects that follow it. Between the answer and the
-/// dial a proxy may read a whole request body, which a slow client can take minutes to send; a
-/// request that outlives this is refused rather than let through on an allow nobody is holding.
+/// How long an operator's allow for a parked request waits to be taken by a check for its host and
+/// port, and how long a check keeps what it found for the connects that follow it. Between the
+/// answer and the dial a proxy may read a whole request body, which a slow client can take minutes
+/// to send; a request that outlives this is refused rather than let through on an allow nobody is
+/// holding.
 const GRANT_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// What the proxy asks about: the destination, and the request its decision was made for.
@@ -133,7 +139,8 @@ pub(crate) struct Judge {
     /// The `--session` overlay as last sent to the proxy, and the version it was sent as. Noted
     /// before it is sent, so this copy may be ahead of the proxy's and never behind it.
     overlay: RwLock<(u64, Arc<Overlay>)>,
-    /// The one-shot allows an operator gave to requests the proxy parked, not yet taken by a check.
+    /// The allows an operator gave to requests the proxy parked, one per request, not yet taken
+    /// by a check.
     grants: Mutex<VecDeque<Grant>>,
     /// What each recent check found, for the connects that name it. Past [`Self::cap`] records
     /// the oldest one that holds no operator's allow is let go; one that holds an allow stays until
