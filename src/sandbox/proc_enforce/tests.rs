@@ -794,8 +794,10 @@ fn a_chain_of_links_is_followed_as_far_as_the_kernel_would() {
 ///
 /// `/proc/<pid>/fd/<n>` reads as `<name> (deleted)` once the file's name is gone, and that is a
 /// name anyone may create: read as text, it led the chase to a link planted under it, and on to
-/// whatever that link named — `/proc/self/fd/1` here. A procfs link with more path after it is
-/// still spliced: `/proc/self/root` reads `/`, and `/dev/fd` after it is a link of its own.
+/// whatever that link named — `/proc/self/fd/1` here. A directory's link reads the same way with
+/// more path after it, and `..` then climbed from the planted name rather than from the directory.
+/// A procfs link is stepped over instead, and the components after it are read where its jump
+/// lands: `/proc/self/root`, then `/dev/fd`, a link of its own.
 ///
 /// The control is the planted name itself, a link off procfs, spliced as ever.
 #[test]
@@ -830,7 +832,25 @@ fn a_descriptor_named_outright_is_not_read_for_the_name_its_link_shows() {
     assert_eq!(
         proc_self_behind_a_link(me, at, "/proc/self/root/dev/fd/1").map(|target| target.path),
         Some(PathBuf::from(format!("/proc/{me}/root/proc/{tgid}/fd/1"))),
-        "a procfs link with more path after it is still spliced"
+        "a procfs link is stepped over, and the link after it spliced"
+    );
+    let gone_dir = canonical.join("d");
+    std::fs::create_dir(&gone_dir).expect("make the directory");
+    std::fs::create_dir_all(canonical.join("o/sub")).expect("make the planted tree");
+    let in_it = std::fs::File::open(&gone_dir).expect("open the directory");
+    std::fs::remove_dir(&gone_dir).expect("remove its name");
+    std::os::unix::fs::symlink(
+        canonical.join("o/sub"),
+        format!("{} (deleted)", gone_dir.display()),
+    )
+    .expect("plant the shown name");
+    std::os::unix::fs::symlink("/proc/self/fd/1", canonical.join("o/y")).expect("plant the link");
+    std::fs::write(canonical.join("y"), "beside the directory\n").expect("write the file");
+    assert_eq!(
+        proc_self_behind_a_link(me, at, &format!("/proc/self/fd/{}/../y", in_it.as_raw_fd()))
+            .map(|target| target.path),
+        None,
+        "`..` climbs from the directory, to a file and no link"
     );
     assert_eq!(
         splice_first_link(me, at, &shown).as_deref(),
@@ -6133,7 +6153,8 @@ fn a_path_under_the_callers_entry_that_leaves_procfs_gets_no_waiver() {
 /// The cage holds a file at 5 and removes its name, so the link at `fd/5` reads as
 /// `<name> (deleted)`, and it plants a link under that name to its descriptor 6. Read as text, the
 /// name would hand over 6. Each spelling is checked to be served the very object 5 holds; the
-/// control is 6 named outright.
+/// control is 6 named outright. A directory held at 7 whose name is gone reads the same way, and
+/// `fd/7/../t` is the file beside it, never what a link planted under its name would climb to.
 #[test]
 fn a_descriptor_whose_name_is_gone_opens_as_the_object_it_holds() {
     use std::os::unix::fs::MetadataExt as _;
@@ -6141,11 +6162,19 @@ fn a_descriptor_whose_name_is_gone_opens_as_the_object_it_holds() {
     let canonical = std::fs::canonicalize(dir.path()).expect("canonical fixture root");
     let (s, t) = (canonical.join("s"), canonical.join("t"));
     let shown = canonical.join("s (deleted)");
+    let (d, sub) = (canonical.join("d"), canonical.join("o/sub"));
     let setup = format!(
-        "echo one > {s}\necho two > {t}\nexec 5< {s} 6< {t}\nrm {s}\nln -s /proc/self/fd/6 {shown}",
+        "echo one > {s}\necho two > {t}\nexec 5< {s} 6< {t}\nrm {s}\n\
+         ln -s /proc/self/fd/6 {shown}\nmkdir -p {d} {sub}\nexec 7< {d}\nrmdir {d}\n\
+         ln -s {sub} {d_shown}\n\
+         ln -s /proc/self/fd/5 {o_t}",
         s = sh_word(&s),
         t = sh_word(&t),
         shown = sh_word(&shown),
+        d = sh_word(&d),
+        sub = sh_word(&sub),
+        d_shown = sh_word(&canonical.join("d (deleted)")),
+        o_t = sh_word(&canonical.join("o/t")),
     );
     let (cage, pid) = match cage_with_its_own_pids(dir.path(), &setup) {
         Ok(cage) => cage,
@@ -6177,6 +6206,7 @@ fn a_descriptor_whose_name_is_gone_opens_as_the_object_it_holds() {
         .map(|name| (name, answer(name)))
         .collect();
     let control = answer("/proc/self/fd/6");
+    let climbed = answer("/proc/self/fd/7/../t");
     drop(cage);
     assert!(
         five.is_some() && six.is_some() && five != six,
@@ -6191,6 +6221,11 @@ fn a_descriptor_whose_name_is_gone_opens_as_the_object_it_holds() {
         assert_eq!(got, (false, None, five), "`{name}` is the object 5 holds");
     }
     assert_eq!(control, (false, None, six), "the control: 6 named outright");
+    assert_eq!(
+        climbed,
+        (false, None, six),
+        "`..` climbs from the directory 7 holds, whose name is gone, to the file beside it"
+    );
 }
 
 /// A link into `/proc/self` opens the cage's own descriptor, never this process's.

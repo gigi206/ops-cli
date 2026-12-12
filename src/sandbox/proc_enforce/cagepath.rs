@@ -20,9 +20,10 @@ use std::path::{Path, PathBuf};
 /// `net` is `self/net`), and a distribution's `/etc/mtab` is `../proc/self/mounts`. Those are
 /// spliced in where the link stood, after the directory that holds it, as the kernel splices them.
 ///
-/// A link with an absolute target that ends the path names the object the walk lands on, and its
-/// text is spliced only off a procfs ([`link_text_off_procfs`]). With more path after it, a procfs
-/// link is spliced as text: `/proc/self/root` reads `/`, and what follows is walked from there.
+/// A link with an absolute target is spliced only off a procfs ([`link_text_off_procfs`]). A procfs
+/// link jumps to the object it holds, which its text only describes, so the search steps over it to
+/// the components after it, read where the jump lands: `/proc/self/root` is stepped over, and
+/// `/dev/fd` after it is a link of its own.
 pub(super) fn splice_first_link(pid: u32, dirfd: libc::c_int, path: &str) -> Option<String> {
     let cuts = path
         .match_indices('/')
@@ -35,8 +36,11 @@ pub(super) fn splice_first_link(pid: u32, dirfd: libc::c_int, path: &str) -> Opt
             continue;
         };
         let mut target = target.into_os_string().into_string().ok()?;
-        if cut == path.len() && target.starts_with('/') {
-            target = link_text_off_procfs(&spelled)?;
+        if target.starts_with('/') {
+            let Some(text) = link_text_off_procfs(&spelled) else {
+                continue;
+            };
+            target = text;
         }
         if target.starts_with('/') {
             return Some(format!("{target}{}", &path[cut..]));
@@ -57,7 +61,7 @@ pub(super) fn splice_first_link(pid: u32, dirfd: libc::c_int, path: &str) -> Opt
 const PROC_SUPER_MAGIC: u32 = 0x9fa0;
 
 /// The text of the link `spelled` names, read from a descriptor that holds the link itself, or
-/// `None` when that link belongs to a procfs or cannot be read.
+/// `None` when that link belongs to a procfs or cannot be read, and is left to the walk.
 ///
 /// A procfs link to a descriptor, a mapping or an executable is no text the kernel follows: it
 /// jumps to the object, and its text only renders where that object was found — `<name> (deleted)`
