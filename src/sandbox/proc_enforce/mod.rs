@@ -178,7 +178,7 @@ pub(crate) use pending::{ASK_PENDING_CAP, PendingExec};
 // each request: whether anything is there to read, and whether the other end has hung up.
 pub(crate) use notify::poll_events;
 
-use cagepath::{cage_spelling, caller_proc_path, names_caller_descriptor, open_target_path};
+use cagepath::{cage_spelling, cage_target};
 use notify::{
     notif_id_valid, notif_of, notif_recv_code, poll_readable, recv_fd, respond_continue,
     respond_errno,
@@ -876,7 +876,7 @@ fn reached_in_cage(pid: u32, path: &str) -> bool {
     }
     // `self` names whoever resolves it, and that is this process rather than the cage's task, so it
     // is spelled out first -- the same rewrite the read of an exec target and a refusal both make.
-    let Some(named) = cage_spelling(pid, path) else {
+    let Some(named) = cage_spelling(pid, libc::AT_FDCWD, path) else {
         return false;
     };
     match probe_in_cage_root(pid, Path::new(named.as_ref())) {
@@ -1027,37 +1027,28 @@ fn exec_head(
     // inode reached that way, and for the same reason: what `/proc/<pid>/fd/<n>` holds is what the
     // caller holds already, so reading it grants nothing. Two spellings reach it, and both were
     // measured to run a `#!` line from memory: `execveat(fd, "", …, AT_EMPTY_PATH)`, which is what
-    // `fexecve` issues, and a plain `execve("/proc/self/fd/<n>")`. It is also the only way to reach
-    // such an object at all: a `memfd` links to `/memfd:<name> (deleted)` and a file unlinked since
-    // to `<path> (deleted)`, neither of which any walk resolves, so vouching would answer `ENOENT`
-    // about the very file the kernel is about to run.
+    // `fexecve` issues, and a plain `execve("/proc/self/fd/<n>")` — or a path reaching the same
+    // entry without leading with it, such as `self/fd/<n>` from `/proc`. It is also the only way
+    // to reach such an object at all: a `memfd` links to `/memfd:<name> (deleted)` and a file
+    // unlinked since to `<path> (deleted)`, neither of which any walk resolves, so vouching would
+    // answer `ENOENT` about the very file the kernel is about to run.
     //
     // Those two spellings and nothing else. A path that merely *begins* with `/proc/self` carries
     // an arbitrary remainder the cage chose -- `/proc/self/root/<anything>` names the cage's whole
     // filesystem -- and a component of it that is a symlink with an absolute target re-roots the
     // walk at this process's root. Such a path holds no object the caller already holds, so it is
-    // vouched for like any other ([`names_caller_descriptor`]).
-    let held = by_descriptor
-        .then(|| format!("/proc/{pid}/fd/{dirfd}"))
-        .or_else(|| {
-            caller_proc_path(pid, path)
-                .filter(|_| names_caller_descriptor(path))
-                .map(|_| {
-                    open_target_path(pid, dirfd, path)
-                        .to_string_lossy()
-                        .into_owned()
-                })
-        });
+    // vouched for like any other ([`cagepath::CageTarget::descriptor`]). One rewrite says which
+    // of the two a path is and builds the path walked, so the answer is about the path opened.
+    let target = (!by_descriptor).then(|| cage_target(pid, dirfd, path));
     // A probe on either side, never a plain open: what the caller holds can be a FIFO or a device as
     // easily as what a path names, and [`script_head`] asks its type before anything opens it.
-    let probe = if let Some(target) = held {
-        open_probe(Path::new(&target))?
-    } else {
+    let probe = match &target {
+        None => open_probe(Path::new(&format!("/proc/{pid}/fd/{dirfd}")))?,
+        Some(target) if target.descriptor => open_probe(&target.path)?,
         // `own` is the open lens's own question, asked the same way: a path that names the caller's
         // entry may land on an anonymous inode no mount can vouch for, and one the caller holds
         // grants nothing. It waives the mount check for such an inode only, never for a path.
-        let own = caller_proc_path(pid, path).is_some();
-        probe_and_vouch(mounts, pid, &open_target_path(pid, dirfd, path), own)?
+        Some(target) => probe_and_vouch(mounts, pid, &target.path, target.own)?,
     };
     let head = script_head(&probe)?;
     // Every path above named a pid, and a target reaped mid-decision can have its number reissued
@@ -1609,11 +1600,11 @@ fn caller_chain(cx: &Deciding<'_>, pid: u32) -> Vec<String> {
 /// lookup refuses a magic link outright, so nothing further is asked for once the path names a
 /// process outright — see [`probe_in_cage_root`].
 ///
-/// Which is why `self` is spelled out first, with [`caller_proc_path`], exactly as the read of an
-/// exec target does. The kernel answers `self` with the number of whoever performs the lookup, in
-/// the pid namespace of the `/proc` being walked, and this walk is performed from outside the
-/// cage's: the component names a process that is not there, or -- worse, because it is silent --
-/// the supervisor's own entry, so `/proc/self/fd/<n>` is answered about a descriptor the
+/// Which is why `self` is spelled out first, with [`cagepath::caller_proc_path`], exactly as the
+/// read of an exec target does. The kernel answers `self` with the number of whoever performs the
+/// lookup, in the pid namespace of the `/proc` being walked, and this walk is performed from
+/// outside the cage's: the component names a process that is not there, or -- worse, because it is
+/// silent -- the supervisor's own entry, so `/proc/self/fd/<n>` is answered about a descriptor the
 /// supervisor holds rather than the one the cage is executing. Either way the answer is about the
 /// wrong process, and an `ENOENT` from it files a refusal of something real under the heading this
 /// function keeps for a `PATH` walk's misses, where it is neither announced nor read.
@@ -1631,7 +1622,7 @@ fn refusal_errno(pid: u32, path: &str) -> libc::c_int {
         return libc::EPERM;
     }
     // A caller whose ids cannot be read leaves nothing to ask about, which takes the stricter answer.
-    let Some(path) = cage_spelling(pid, path) else {
+    let Some(path) = cage_spelling(pid, libc::AT_FDCWD, path) else {
         return libc::EPERM;
     };
     match probe_in_cage_root(pid, Path::new(path.as_ref())) {

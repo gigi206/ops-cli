@@ -627,17 +627,17 @@ fn self_and_thread_self_are_rewritten_to_the_caller_and_nothing_else_is() {
     let me = std::process::id();
     let (tgid, tid) = caller_ids_in_cage(me).expect("this process has its own ids");
     assert_eq!(
-        caller_proc_path(me, "/proc/self/maps").as_deref(),
+        caller_proc_path(me, libc::AT_FDCWD, "/proc/self/maps").as_deref(),
         Some(format!("/proc/{tgid}/maps").as_str()),
         "`self` names the caller's thread group"
     );
     assert_eq!(
-        caller_proc_path(me, "/proc/thread-self/status").as_deref(),
+        caller_proc_path(me, libc::AT_FDCWD, "/proc/thread-self/status").as_deref(),
         Some(format!("/proc/{tgid}/task/{tid}/status").as_str()),
         "`thread-self` names the thread inside that group"
     );
     assert_eq!(
-        caller_proc_path(me, "/proc/self").as_deref(),
+        caller_proc_path(me, libc::AT_FDCWD, "/proc/self").as_deref(),
         Some(format!("/proc/{tgid}").as_str()),
         "the directory itself is named too, not only what is under it"
     );
@@ -645,7 +645,7 @@ fn self_and_thread_self_are_rewritten_to_the_caller_and_nothing_else_is() {
     // own `/proc` entry through these spellings too.
     for spelled in ["/proc//self/maps", "/proc/./self/maps", "//proc/self/maps"] {
         assert_eq!(
-            caller_proc_path(me, spelled).as_deref(),
+            caller_proc_path(me, libc::AT_FDCWD, spelled).as_deref(),
             Some(format!("/proc/{tgid}/maps").as_str()),
             "`{spelled}` names the caller's thread group"
         );
@@ -659,14 +659,17 @@ fn self_and_thread_self_are_rewritten_to_the_caller_and_nothing_else_is() {
         "/etc/passwd",
     ] {
         assert_eq!(
-            caller_proc_path(me, untouched),
+            caller_proc_path(me, libc::AT_FDCWD, untouched),
             None,
             "`{untouched}` does not name the caller"
         );
     }
     // A caller whose ids cannot be read leaves the path as it was, rather than being rewritten
     // against a number guessed for it.
-    assert_eq!(caller_proc_path(u32::MAX, "/proc/self/maps"), None);
+    assert_eq!(
+        caller_proc_path(u32::MAX, libc::AT_FDCWD, "/proc/self/maps"),
+        None
+    );
 }
 
 #[test]
@@ -707,18 +710,20 @@ fn a_link_is_spliced_where_it_sits_and_not_only_at_the_end() {
 #[test]
 fn the_dev_links_arrive_at_the_callers_own_entry() {
     // What the chase exists for: none of these names says `self`, so the rewriting that handles
-    // the spelled-out form cannot see them, and every one of them ends at `/proc/self/fd`.
+    // the spelled-out form cannot see them, and every one of them ends at `/proc/self/fd` — handed
+    // back with the caller named outright, which is the spelling the walk after it takes.
     let me = std::process::id();
+    let (tgid, _) = caller_ids_in_cage(me).expect("this process has its own ids");
     let at = libc::AT_FDCWD;
-    for (named, wanted) in [
-        ("/dev/stdout", "/proc/self/fd/1"),
-        ("/dev/stderr", "/proc/self/fd/2"),
-        ("/dev/stdin", "/proc/self/fd/0"),
-        ("/dev/fd/1", "/proc/self/fd/1"),
+    for (named, fd) in [
+        ("/dev/stdout", 1),
+        ("/dev/stderr", 2),
+        ("/dev/stdin", 0),
+        ("/dev/fd/1", 1),
     ] {
         assert_eq!(
-            proc_self_behind_a_link(me, at, named).as_deref(),
-            Some(wanted),
+            proc_self_behind_a_link(me, at, named),
+            Some(format!("/proc/{tgid}/fd/{fd}")),
             "`{named}` names the caller's own descriptor"
         );
     }
@@ -734,6 +739,7 @@ fn a_chain_of_links_is_followed_as_far_as_the_kernel_would() {
     // The cage's own open follows a chain up to the kernel's limit, so a chain shorter than that
     // which ends at `self` has to end there here too.
     let me = std::process::id();
+    let (tgid, _) = caller_ids_in_cage(me).expect("this process has its own ids");
     let dir = TmpDir::new();
     let mut previous = std::path::PathBuf::from("/dev/stdout");
     for hop in 0..20 {
@@ -742,8 +748,8 @@ fn a_chain_of_links_is_followed_as_far_as_the_kernel_would() {
         previous = link;
     }
     assert_eq!(
-        proc_self_behind_a_link(me, libc::AT_FDCWD, previous.to_str().expect("utf-8")).as_deref(),
-        Some("/proc/self/fd/1"),
+        proc_self_behind_a_link(me, libc::AT_FDCWD, previous.to_str().expect("utf-8")),
+        Some(format!("/proc/{tgid}/fd/1")),
         "twenty hops are within what the kernel follows"
     );
 }
@@ -4909,6 +4915,47 @@ fn a_head_behind_an_absolute_link_is_asked_of_the_cage_before_it_is_given_up_on(
     );
 }
 
+/// A script run through a `self` reached from the `/proc` root has its head read, and its
+/// interpreter decided.
+///
+/// `cd /proc; self/root/<path>` names the caller's own root without leading with `/proc/self`.
+/// Walked as written from here, that `self` is this process's entry, and the name behind it leads
+/// to a file that is not there: the head read finds nothing, and the target runs with its `#!`
+/// line undecided. Nothing is planted on the host side, which is what a supervisor outside the
+/// cage's pid namespace meets too.
+#[test]
+fn a_head_reached_through_a_relative_self_is_read_and_its_interpreter_decided() {
+    need_host_programs!("/bin/sh");
+    let setup = "printf '#!/bin/sh\\nexit 7\\n' > '{cage}/payload'\n\
+                 chmod 755 '{cage}/payload'\n\
+                 cd /proc\n";
+    let target = "self/root{cage}/payload";
+    // The witness: the spelling really runs the cage's script.
+    let elsewhere = ProcPolicy::new(ProcMode::Enforce, &[], &["/bin/nonexistent".to_string()]);
+    let Some((code, _)) = run_in_cage(setup, target, &elsewhere, |_| {}) else {
+        skip_incapable!("skipping the relative `self` walk: need `unshare` and a usable userns");
+        return;
+    };
+    assert_eq!(
+        code,
+        Some(7),
+        "the cage's own script must really run through this spelling, or nothing is measured"
+    );
+    let denied = ProcPolicy::new(ProcMode::Enforce, &[], &["sh".to_string()]);
+    let (code, ring) =
+        run_in_cage(setup, target, &denied, |_| {}).expect("the cage stood up a moment ago");
+    assert_ne!(
+        code,
+        Some(7),
+        "a denied interpreter must not run because the script was named through a relative `self`"
+    );
+    let events = ring.snapshot(None).events;
+    assert!(
+        events.iter().any(|e| e.verdict == "deny"),
+        "and the refusal is recorded: {events:?}"
+    );
+}
+
 /// A target spelled under `/proc/self` has its head read from the **cage's** file, or not at all.
 ///
 /// `/proc/self/fd/<n>` names an object the caller already holds, so its head is read through the
@@ -5300,6 +5347,213 @@ fn an_open_behind_an_absolute_link_is_asked_of_the_cage_before_it_is_refused() {
         !refused && errno == Some(libc::ENOENT),
         "a name the cage does not hold behind the same link is still absent: {answers:?}"
     );
+}
+
+/// A process in a pid namespace of its own under a `/proc` of that namespace, which is the shape
+/// of every cage: this process is outside the namespace, as the supervisor is outside a cage's.
+///
+/// `setup` runs in the cage's shell, whose working directory is its `/proc`, before it becomes a
+/// `sleep`. Returns the cage and the number this process knows it by — inside its own namespace it
+/// is 1, which is no number this process can walk — or why this host cannot build one, which is
+/// the caller's skip.
+fn cage_with_its_own_pids(dir: &std::path::Path, setup: &str) -> Result<(Reaped, u32), String> {
+    use std::os::unix::process::CommandExt;
+    let (Some(unshare), Some(_sh), crate::Userns::Ok) = (
+        crate::pathfind::find_on_path("unshare"),
+        crate::pathfind::find_on_path("sh"),
+        crate::probe_userns(),
+    ) else {
+        return Err("need `unshare`, `sh` and a usable userns".to_string());
+    };
+    let ready = dir.join("ready");
+    let script = format!(
+        "cd /proc || exit 1\n{setup}\necho up > {}\nexec sleep 30\n",
+        sh_word(&ready)
+    );
+    let mut cage = std::process::Command::new(unshare)
+        .args([
+            "--user",
+            "--map-root-user",
+            "--pid",
+            "--fork",
+            "--mount",
+            "--mount-proc",
+        ])
+        .arg("sh")
+        .arg("-c")
+        .arg(&script)
+        // A pipe on its standard input, held open by the handle kept here: an object with no mount
+        // that could vouch for it, which only the caller's own entry may hand over.
+        .stdin(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map(Reaped)
+        .map_err(|e| format!("could not start `unshare`: {e}"))?;
+    // The process the cage runs is `unshare`'s child.
+    let outer = cage.0.id();
+    let children = format!("/proc/{outer}/task/{outer}/children");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let kids = match std::fs::read_to_string(&children) {
+            Ok(kids) => kids,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("this kernel lists no children in `{children}`"));
+            }
+            Err(e) => panic!("reading {children}: {e}"),
+        };
+        if let Some(pid) = kids
+            .split_whitespace()
+            .next()
+            .and_then(|n| n.parse::<u32>().ok())
+            && ready.exists()
+            && std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .ok()
+                .as_deref()
+                == Some("sleep\n")
+        {
+            return Ok((cage, pid));
+        }
+        if matches!(cage.0.try_wait(), Ok(Some(_))) {
+            return Err("the cage exited before it came up, so this host cannot host one".into());
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the cage never came up"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// A content lens whose project root is `root`, with a pattern nothing under test carries: every
+/// answer it gives is then about reaching a file, never about what the file holds.
+fn reaching_lens(root: &std::path::Path) -> OpenLens {
+    OpenLens::new(
+        crate::open_policy::OpenPolicy::compile(
+            &[r"sk-[A-Za-z0-9]{12,}".to_string()],
+            crate::open_policy::MAX_SCAN_DEFAULT,
+        )
+        .expect("the test pattern compiles")
+        .expect("a non-empty list yields a policy"),
+        std::fs::canonicalize(root).expect("canonical fixture root"),
+    )
+}
+
+/// What [`open_is_refused`] answered for each `(dirfd, name)`: refused, the errno, reported.
+type Answers = Vec<((libc::c_int, &'static str), bool, Option<libc::c_int>, bool)>;
+
+/// Whether `name`, opened against `dirfd`, was answered the way an open the lens serves is: not
+/// refused, no errno, nothing reported.
+fn served(answers: &Answers, dirfd: libc::c_int, name: &str) -> bool {
+    answers.iter().any(|&((d, n), refused, errno, reported)| {
+        (d, n) == (dirfd, name) && !refused && errno.is_none() && !reported
+    })
+}
+
+/// A cage's `/proc` names its `self` however the walk arrives there, and the lens finds it too.
+///
+/// A cage runs in a pid namespace of its own, which this supervisor is not in, so the cage's
+/// `/proc` answers `self` and `thread-self` with nothing at all when this process looks them up.
+/// The spelled-out `/proc/self/…` is named outright for that reason. A path that reaches the same
+/// entry without leading with it — relative to the `/proc` root, from the working directory
+/// (`cd /proc; cat self/comm`) or from a descriptor held on it, or through a `..` — was walked as
+/// written, and the cage was told that a file it opens was not there.
+///
+/// The spelled-out form is the witness: served, or the cage holds nothing this test can ask about.
+/// The controls: a name under the caller's entry that is not there stays absent, and a `self`
+/// walked from a directory that is not the `/proc` root (descriptor 4, on `/proc/1/task`) is no
+/// entry and stays absent too.
+#[test]
+fn a_proc_self_reached_without_spelling_it_is_found_in_the_cages_own_pid_namespace() {
+    let dir = TmpDir::new();
+    let (cage, pid) = match cage_with_its_own_pids(dir.path(), "exec 3</proc 4</proc/1/task") {
+        Ok(cage) => cage,
+        Err(why) => {
+            skip_incapable!("skipping the cage walk: {why}");
+            return;
+        }
+    };
+    let lens = reaching_lens(dir.path());
+    let at = libc::AT_FDCWD;
+    let asked = [
+        (at, "/proc/self/comm"),
+        (at, "self/comm"),
+        (at, "thread-self/comm"),
+        (at, "sys/../self/comm"),
+        (at, "/proc/sys/../self/comm"),
+        (3, "self/comm"),
+        (4, "self/comm"),
+        (at, "/proc/self/no-such-entry"),
+        (at, "/proc/self/fd/0"),
+        (at, "self/fd/0"),
+        (3, "self/fd/0"),
+        (at, "self/root/proc/self/fd/0"),
+    ];
+    let answers: Answers = asked
+        .iter()
+        .map(|&(dirfd, name)| {
+            let outcome = open_is_refused(&lens, pid, dirfd, name);
+            (
+                (dirfd, name),
+                outcome.refused,
+                outcome.errno,
+                outcome.report.is_some(),
+            )
+        })
+        .collect();
+    drop(cage);
+    assert!(
+        gone_within_a_second(pid),
+        "the cage's `sleep` outlived its teardown"
+    );
+    assert!(
+        served(&answers, at, "/proc/self/comm"),
+        "the spelled-out entry must be servable, or the cage holds nothing to ask about: \
+         {answers:?}"
+    );
+    for (dirfd, name) in [
+        (at, "self/comm"),
+        (at, "thread-self/comm"),
+        (at, "sys/../self/comm"),
+        (at, "/proc/sys/../self/comm"),
+        (3, "self/comm"),
+    ] {
+        assert!(
+            served(&answers, dirfd, name),
+            "`{name}` against {dirfd} reaches the cage's own `/proc` entry, which the cage opens: \
+             {answers:?}"
+        );
+    }
+    // The caller's own descriptor is the one object reached through its entry that no mount vouches
+    // for, so it is answered the same however the entry was reached.
+    let answer = |dirfd: libc::c_int, name: &str| {
+        answers
+            .iter()
+            .find(|((d, n), ..)| (*d, *n) == (dirfd, name))
+            .map(|&(_, refused, errno, reported)| (refused, errno, reported))
+    };
+    assert!(
+        served(&answers, at, "/proc/self/fd/0"),
+        "the caller's own pipe is served through its entry: {answers:?}"
+    );
+    for (dirfd, name) in [
+        (at, "self/fd/0"),
+        (3, "self/fd/0"),
+        (at, "self/root/proc/self/fd/0"),
+    ] {
+        assert_eq!(
+            answer(dirfd, name),
+            answer(at, "/proc/self/fd/0"),
+            "`{name}` against {dirfd} is the caller's own pipe too: {answers:?}"
+        );
+    }
+    for (dirfd, name) in [(at, "/proc/self/no-such-entry"), (4, "self/comm")] {
+        assert!(
+            answers.iter().any(|&((d, n), refused, errno, _)| {
+                (d, n) == (dirfd, name) && !refused && errno == Some(libc::ENOENT)
+            }),
+            "`{name}` against {dirfd} names nothing the cage has, and stays absent: {answers:?}"
+        );
+    }
 }
 
 /// A descriptor the caller really holds is a refusal of something real, not a `PATH` walk's miss.

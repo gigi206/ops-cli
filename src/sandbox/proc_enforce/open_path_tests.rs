@@ -1,4 +1,4 @@
-use super::cagepath::caller_ids_in_cage;
+use super::cagepath::{caller_ids_in_cage, open_target_path};
 use super::*;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd};
 
@@ -257,14 +257,17 @@ fn an_absolute_path_is_read_through_the_targets_own_root() {
 fn a_self_path_for_a_caller_whose_ids_cannot_be_read_names_nothing() {
     // Left as written, `/proc/self` would be resolved against whoever walks it — the supervisor —
     // and a host `/proc` would hand over the supervisor's own entry.
-    assert_eq!(cage_spelling(u32::MAX, "/proc/self/environ"), None);
+    assert_eq!(
+        cage_spelling(u32::MAX, libc::AT_FDCWD, "/proc/self/environ"),
+        None
+    );
     assert_eq!(
         open_target_path(u32::MAX, libc::AT_FDCWD, "/proc/self/environ"),
         PathBuf::new(),
         "a path that names nothing opens nothing"
     );
     assert_eq!(
-        cage_spelling(u32::MAX, "/etc/passwd").as_deref(),
+        cage_spelling(u32::MAX, libc::AT_FDCWD, "/etc/passwd").as_deref(),
         Some("/etc/passwd"),
         "a path that does not name `self` needs no ids"
     );
@@ -315,6 +318,124 @@ fn a_self_path_names_the_calling_thread_and_its_group_under_its_own_root() {
     );
     drop(release);
     caller.join().expect("the caller ends once released");
+}
+
+/// `self` and `thread-self` name the caller wherever the walk stands at its `/proc` when it meets
+/// them, not only at the head of an absolute path. Walked from outside as written, either is the
+/// walker's own entry — or nothing at all, from outside a cage's pid namespace.
+///
+/// The caller is a child whose working directory is `/proc`, so its relative names start there.
+/// Its command is `sleep` and this process's is not, which is what tells the two entries apart.
+#[test]
+fn a_self_the_walk_reaches_without_leading_with_it_names_the_caller() {
+    /// The child, ended however the test ends.
+    struct Child(std::process::Child);
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let Some(sleep) = crate::pathfind::find_on_path("sleep") else {
+        skip_incapable!("skipping: no `sleep` on this host to stand in for the caller");
+        return;
+    };
+    let child = Child(
+        std::process::Command::new(sleep)
+            .arg("30")
+            .current_dir("/proc")
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .expect("a process to name"),
+    );
+    let pid = child.0.id();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .as_deref()
+        != Some("sleep\n")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the child never became `sleep`"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let read = |path: &str| std::fs::read_to_string(open_target_path(pid, libc::AT_FDCWD, path));
+    for path in [
+        "self/comm",
+        "thread-self/comm",
+        "sys/../self/comm",
+        "/proc/sys/../self/comm",
+        "/proc/self/root/proc/self/comm",
+    ] {
+        assert_eq!(
+            read(path).ok().as_deref(),
+            Some("sleep\n"),
+            "`{path}` stands at the caller's `/proc`, so its `self` is the caller"
+        );
+    }
+    // A directory called `self` anywhere else is an ordinary name, kept as the cage wrote it.
+    let dir = crate::testutil::TmpDir::new();
+    std::fs::create_dir(dir.path().join("self")).expect("a directory named `self`");
+    std::fs::write(dir.path().join("self/comm"), "not proc\n").expect("a file under it");
+    let elsewhere = format!("{}/self/comm", dir.path().display());
+    assert_eq!(
+        open_target_path(pid, libc::AT_FDCWD, &elsewhere),
+        PathBuf::from(format!("/proc/{pid}/root{elsewhere}")),
+        "a `self` that is not the caller's `/proc` entry is left as written"
+    );
+    assert_eq!(read(&elsewhere).ok().as_deref(), Some("not proc\n"));
+    // And one ahead of the real entry does not hide it: past an ordinary `self`, a link leads back
+    // to `/proc`, relative so that the walk from here and the caller's walk take it alike.
+    let canonical = std::fs::canonicalize(dir.path().join("self")).expect("the directory resolves");
+    let up = "../".repeat(canonical.components().count() - 1);
+    std::os::unix::fs::symlink(format!("{up}proc"), canonical.join("p")).expect("a link to /proc");
+    let past = format!("{}/self/p/self/comm", dir.path().display());
+    assert_eq!(
+        read(&past).ok().as_deref(),
+        Some("sleep\n"),
+        "`{past}` reaches the caller's `/proc` past a `self` that is not its entry"
+    );
+    // A root of another filesystem shares the inode number of the `/proc` root, and is no `/proc`.
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(
+        std::fs::metadata("/sys").map(|m| m.ino()).ok(),
+        Some(1),
+        "the premise: `/sys` is the root of its filesystem, numbered like `/proc`'s"
+    );
+    let in_sys = Child(
+        std::process::Command::new(crate::pathfind::find_on_path("sleep").expect("found above"))
+            .arg("30")
+            .current_dir("/sys")
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .expect("a process to name"),
+    );
+    let other = in_sys.0.id();
+    assert_eq!(
+        open_target_path(other, libc::AT_FDCWD, "self/comm"),
+        PathBuf::from(format!("/proc/{other}/cwd/self/comm")),
+        "`self` under `/sys` is an ordinary name"
+    );
+    // A descriptor in the caller's own table is named by what follows its entry, however the entry
+    // was reached, and by nothing past it.
+    for (path, own) in [
+        ("/proc/self/fd/0", true),
+        ("/proc/thread-self/fd/0", true),
+        ("self/fd/0", true),
+        ("/proc/self/fd/0/x", false),
+        ("/proc/self/fdinfo/0", false),
+        ("/proc/self/fd/", false),
+    ] {
+        assert_eq!(
+            cage_target(pid, libc::AT_FDCWD, path).descriptor,
+            own,
+            "whether `{path}` names one of the caller's descriptors"
+        );
+    }
+    let elsewhere = format!("{}/self/fd/0", dir.path().display());
+    assert!(!cage_target(pid, libc::AT_FDCWD, &elsewhere).descriptor);
 }
 
 #[test]
