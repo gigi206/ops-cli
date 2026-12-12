@@ -66,7 +66,8 @@
 //!
 //! Between a launch and `sbx gc` there is one ([`ProjectStoreLock`]): a collection deletes what a
 //! seed has copied and not yet registered, so a launch holds it shared until its session is
-//! recorded, and the collection holds it exclusive.
+//! recorded, and the collection holds it exclusive. A writer of one of the tree's locks holds it
+//! shared while it writes ([`hold_store_of_lock`]), so a removal of the tree waits for it too.
 //!
 //! This module owns the per-project store's layout and its seed. The launcher seeds
 //! it with the closure of the base userland and the project's tools, then binds it
@@ -389,10 +390,40 @@ pub(crate) fn lock_exclusive(layout: &Layout, waiting: &dyn Fn(&Path)) -> io::Re
 /// access: a cage shown the file can hold the lock and keep the project's launches and its
 /// collection waiting, as it can the shared store's. So the side that waits names the file rather
 /// than guessing who holds it. Dropping the guard closes the file, releasing the lock.
-pub(crate) struct ProjectStoreLock(
+pub(crate) struct ProjectStoreLock {
     // Held only for its `Drop`: closing the fd is what releases the `flock`. Never read.
-    #[allow(dead_code)] fs::File,
-);
+    #[allow(dead_code)]
+    file: fs::File,
+    /// Its entry in [`HELD`], taken out when it is let go.
+    held: (std::thread::ThreadId, PathBuf),
+}
+
+/// The store locks held, each by the thread that took it and its lock file: what a writer of one
+/// of a tree's locks, on a thread that holds the tree's store lock already, does not ask for again
+/// ([`hold_store_of_lock`]). It must not: under that thread's own exclusive hold, which `sbx gc`
+/// keeps while it provisions what it keeps and pins a package found unpinned, a shared request on
+/// another descriptor would wait on it for ever. By thread rather than by process, since the hold
+/// that answers is in the asking thread's own calls; another thread's is a hold to wait for.
+static HELD: std::sync::Mutex<Vec<(std::thread::ThreadId, PathBuf)>> =
+    std::sync::Mutex::new(Vec::new());
+
+impl ProjectStoreLock {
+    /// `file`, holding the store lock at `path`, entered in [`HELD`] for the calling thread.
+    fn held(file: fs::File, path: &Path) -> Self {
+        let held = (std::thread::current().id(), path.to_path_buf());
+        super::locks::locked(&HELD).push(held.clone());
+        Self { file, held }
+    }
+}
+
+impl Drop for ProjectStoreLock {
+    fn drop(&mut self) {
+        let mut held = super::locks::locked(&HELD);
+        if let Some(at) = held.iter().position(|entry| *entry == self.held) {
+            held.swap_remove(at);
+        }
+    }
+}
 
 /// The name of a project's store lock file in its runtime tree, the entry a removal of the tree
 /// takes last ([`super::gc::reap_one`]).
@@ -401,6 +432,47 @@ pub(crate) const STORE_LOCK: &str = "store.lock";
 /// The project store lock file of `project_id`.
 fn project_store_lock_path(layout: &Layout, project_id: &str) -> PathBuf {
     project_dir(layout, project_id).join(STORE_LOCK)
+}
+
+/// The store lock, shared, of the project tree the lock file `lock_path` sits in, for a writer of
+/// that lock ([`crate::store::hold_lock_for_write`]); `None` for a lock in no project's tree. A
+/// removal of the tree holds it exclusive ([`lock_project_store`], [`try_lock_tree_store`]), so
+/// the writer and the removal take turns, as a launch and the removal do ([`hold_project_store`]).
+/// The tree is read off the lock's own path, so the two cannot name different trees; one removed
+/// while this waited is set up again ([`flock_at`]), as the writer is about to write in it. `None`
+/// as well on a thread that holds the tree's store lock already, in either mode ([`HELD`]): the
+/// write is made under that hold.
+pub(crate) fn hold_store_of_lock(
+    layout: &Layout,
+    lock_path: &Path,
+) -> io::Result<Option<ProjectStoreLock>> {
+    let projects = layout.data_dir().join("projects");
+    let Some(tree) = lock_path
+        .parent()
+        .filter(|tree| tree.parent() == Some(projects.as_path()))
+    else {
+        return Ok(None);
+    };
+    let lock = tree.join(STORE_LOCK);
+    let ours = (std::thread::current().id(), lock.clone());
+    if super::locks::locked(&HELD).contains(&ours) {
+        return Ok(None);
+    }
+    let waiting = |lock: &Path| crate::diag::note(&store_lock_wait_note(lock));
+    flock_at(&lock, false, Some(&waiting)).map(|file| Some(ProjectStoreLock::held(file, &lock)))
+}
+
+/// What a taker of a project's store lock **shared**, a launch or a writer of one of the tree's
+/// locks, says while it waits: the verbs that take it exclusive are the ones that remove from the
+/// tree. The lock is a path under the data directory, which the environment places, and
+/// `diag::note` keeps line breaks, so it is written the way [`crate::diag::visible_path`] writes
+/// it.
+pub(crate) fn store_lock_wait_note(lock: &Path) -> String {
+    format!(
+        "waiting for the project's store lock `{}`, which `sbx gc`, `sbx projects rm` \
+         and `sbx app rm --purge` take while they remove what a launch provisions",
+        crate::diag::visible_path(lock)
+    )
 }
 
 /// Take `project_id`'s store lock **shared**, for a launch: from before it provisions until its
@@ -413,12 +485,8 @@ pub(crate) fn hold_project_store(
     project_id: &str,
     waiting: &dyn Fn(&Path),
 ) -> io::Result<ProjectStoreLock> {
-    flock_at(
-        &project_store_lock_path(layout, project_id),
-        false,
-        Some(waiting),
-    )
-    .map(ProjectStoreLock)
+    let path = project_store_lock_path(layout, project_id);
+    flock_at(&path, false, Some(waiting)).map(|file| ProjectStoreLock::held(file, &path))
 }
 
 /// Take `project_id`'s store lock **exclusive**, for a verb that removes what a launch of the
@@ -436,8 +504,9 @@ pub(crate) fn lock_project_store(
     project_id: &str,
     waiting: &dyn Fn(&Path),
 ) -> io::Result<Option<ProjectStoreLock>> {
-    let lock = flock_existing_at(&project_store_lock_path(layout, project_id), true, waiting)?;
-    Ok(lock.map(ProjectStoreLock))
+    let path = project_store_lock_path(layout, project_id);
+    let lock = flock_existing_at(&path, true, waiting)?;
+    Ok(lock.map(|file| ProjectStoreLock::held(file, &path)))
 }
 
 /// [`flock_at`] on a lock file whose directory has to be there already: `None` when it is not, or
@@ -458,7 +527,9 @@ pub(crate) fn flock_existing_at(
 pub(crate) fn try_lock_tree_store(tree: &Path) -> io::Result<Attempt<ProjectStoreLock>> {
     Ok(
         match try_flock_in(&tree.join(STORE_LOCK), true, Parent::Existing)? {
-            Attempt::Held(file) => Attempt::Held(ProjectStoreLock(file)),
+            Attempt::Held(file) => {
+                Attempt::Held(ProjectStoreLock::held(file, &tree.join(STORE_LOCK)))
+            }
             Attempt::Busy => Attempt::Busy,
             Attempt::Gone => Attempt::Gone,
         },
@@ -2047,6 +2118,102 @@ mod tests {
             "the seed did not go on once the collection let go"
         );
         seed.join().unwrap();
+    }
+
+    /// The holding thread's own writes skip the store lock, and only its own: a writer on another
+    /// thread still waits for a removal's hold, and goes on once it is let go.
+    #[test]
+    fn a_writer_on_another_thread_still_waits_for_a_removal() {
+        let data = TmpDir::new();
+        let layout = Layout::under(data.path());
+        let id = "0123456789abcdef";
+        let tree = project_dir(&layout, id);
+        fs::create_dir_all(&tree).unwrap();
+        let removal = lock_project_store(&layout, id, &|_| {})
+            .unwrap()
+            .expect("the tree is there");
+        let (done, finished) = std::sync::mpsc::channel();
+        let writer = {
+            let (layout, lock) = (layout.clone(), tree.join("tools.lock"));
+            std::thread::spawn(move || {
+                let writing = crate::store::hold_lock_for_write(&layout, &lock, &|_| {});
+                done.send(writing.is_ok()).unwrap();
+            })
+        };
+        let wait = std::time::Duration::from_millis(300);
+        assert!(
+            finished.recv_timeout(wait).is_err(),
+            "a writer on another thread did not wait for the removal"
+        );
+        assert!(
+            try_flock_at(&tree.join("tools.lock.write-lock"), true)
+                .unwrap()
+                .is_some(),
+            "the writer took the lock's guard before the tree's store lock, so the removal takes \
+             a guard held"
+        );
+        drop(removal);
+        assert_eq!(
+            finished
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .ok(),
+            Some(true),
+            "the writer did not go on once the removal let go"
+        );
+        writer.join().unwrap();
+    }
+
+    /// A store lock let go is no longer the thread's: a write it makes afterwards takes the lock
+    /// again, and a removal finds the tree in use while it does.
+    #[test]
+    fn a_store_lock_let_go_is_taken_again_by_the_next_write() {
+        let data = TmpDir::new();
+        let layout = Layout::under(data.path());
+        let id = "0123456789abcdef";
+        let tree = project_dir(&layout, id);
+        fs::create_dir_all(&tree).unwrap();
+        drop(hold_project_store(&layout, id, &|_| {}).unwrap());
+        let writing =
+            crate::store::hold_lock_for_write(&layout, &tree.join("tools.lock"), &|_| {}).unwrap();
+        let removal = {
+            let tree = tree.clone();
+            std::thread::spawn(move || matches!(try_lock_tree_store(&tree), Ok(Attempt::Busy)))
+        };
+        assert!(
+            removal.join().unwrap(),
+            "the write skipped the store lock its thread had let go"
+        );
+        drop(writing);
+    }
+
+    /// A writer of a lock in a project's tree holds the tree's store lock shared while it writes: a
+    /// removal finds the tree in use, a launch is not held back, and a lock in no project's tree
+    /// takes no store lock.
+    #[test]
+    fn a_writer_of_a_project_lock_holds_the_trees_store_lock_shared() {
+        let data = TmpDir::new();
+        let layout = Layout::under(data.path());
+        let tree = layout.data_dir().join("projects").join("0123456789abcdef");
+        fs::create_dir_all(&tree).unwrap();
+        let writing =
+            crate::store::hold_lock_for_write(&layout, &tree.join("tools.lock"), &|_| {}).unwrap();
+        assert!(
+            matches!(try_lock_tree_store(&tree).unwrap(), Attempt::Busy),
+            "a removal found the tree free while a writer held one of its locks"
+        );
+        assert!(
+            try_flock_at(&tree.join(STORE_LOCK), false)
+                .unwrap()
+                .is_some(),
+            "a launch was held back by a writer of one of the tree's locks"
+        );
+        drop(writing);
+        let shared = layout.data_dir().join("nixpkgs.lock");
+        drop(crate::store::hold_lock_for_write(&layout, &shared, &|_| {}).unwrap());
+        assert!(
+            !layout.data_dir().join(STORE_LOCK).exists(),
+            "a lock in no project's tree took a store lock"
+        );
     }
 
     #[test]

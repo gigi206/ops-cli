@@ -220,6 +220,9 @@ pub(crate) use projectstore::flock_at;
 #[cfg(test)]
 pub(crate) use projectstore::hold_project_store;
 pub(crate) use projectstore::reflink_verdict;
+/// The store lock a writer of a lock in a project's tree holds, shared, and its type
+/// ([`crate::store::hold_lock_for_write`]).
+pub(crate) use projectstore::{ProjectStoreLock, hold_store_of_lock};
 pub(crate) use proxy::child::main as run_proxy;
 pub(crate) use proxy::{
     AddrRefusal, builtin_allow_rules, header_name_eq, ip_refusal, names_exact_host,

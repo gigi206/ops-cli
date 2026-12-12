@@ -1210,6 +1210,7 @@ where
     let ((url, hash), minted) = pinned_or_mint(&mut lock, key, mint)?;
     if minted {
         let _writing = crate::store::hold_lock_for_write(
+            layout,
             &path,
             &crate::store::waiting_for_writer("the package lock"),
         )?;
@@ -1521,6 +1522,7 @@ pub(crate) fn upgrade(
     // Under the lock's writer guard: the compare and swap below holds against a writer that has
     // finished, and the guard against one that would write between this re-read and the write.
     let _writing = crate::store::hold_lock_for_write(
+        layout,
         &lock_path(layout, project_id, &lock_file),
         &crate::store::waiting_for_writer("the package lock"),
     )?;
@@ -1634,6 +1636,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A collection holds the project's store lock exclusive while it provisions what it keeps, and
+    /// a package it finds unpinned is minted and pinned there: the pin's write does not wait on
+    /// that hold, which is the collection's own and would never be let go.
+    #[test]
+    fn a_mint_under_the_projects_own_exclusive_hold_does_not_wait_on_it() {
+        let tmp = TmpDir::new();
+        let data = tmp.path().to_path_buf();
+        let id = "0123456789abcdef";
+        std::fs::create_dir_all(data.join("projects").join(id)).unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let layout = Layout::under(&data);
+            let _collecting =
+                crate::sandbox::projectstore::lock_project_store(&layout, id, &|_| {}).unwrap();
+            let pin = pin_or_mint(&layout, id, "deb-packages.lock", "deb:demo", || {
+                Ok(("https://mirror.test/demo.deb".into(), "sha256-1".into()))
+            });
+            done.send(pin.is_ok()).unwrap();
+        });
+        assert_eq!(
+            finished
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .ok(),
+            Some(true),
+            "the pin waited on the collection's own hold of the store lock"
+        );
     }
 
     /// Two cold launches of one project that need the same unpinned package mint it once: the

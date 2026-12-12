@@ -31,6 +31,7 @@ use super::equip::{
 };
 use super::startup::compose_startup_cmd;
 use super::*;
+use crate::sandbox::projectstore::store_lock_wait_note;
 
 /// The programs the in-cage task client is written against: the **cage's** shell, its `socat`, and
 /// coreutils' `head`.
@@ -3422,18 +3423,6 @@ pub(super) fn build(
     #[cfg(debug_assertions)]
     debug_dump_spec(&spec, guard.as_ref());
     Ok((spec, guard, record, store_lock))
-}
-
-/// The note a launch prints while it waits for the project's store lock, which `sbx gc`,
-/// `sbx projects rm` and `sbx app rm --purge` take while they remove what a launch provisions. The
-/// lock is a path under the data directory, which the environment places, and `diag::note` keeps
-/// line breaks, so it is written the way [`crate::diag::visible_path`] writes it.
-fn store_lock_wait_note(lock: &Path) -> String {
-    format!(
-        "waiting for the project's store lock `{}`, which `sbx gc`, `sbx projects rm` \
-         and `sbx app rm --purge` take while they remove what a launch provisions",
-        crate::diag::visible_path(lock)
-    )
 }
 
 /// The refusal a launch prints when control-plane pins have no host mount to land on. Each pin is

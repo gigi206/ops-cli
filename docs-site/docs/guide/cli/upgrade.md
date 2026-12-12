@@ -46,7 +46,9 @@ See also: [Upgrading toolchains](../housekeeping/upgrade) · [Provisioning](../c
 `sbx upgrade` is **context-aware**: it re-resolves the source the target directory
 tracks and rewrites *that* lock (a trusted project pin → the per-project lock, else the
 global one). This is the only way a *channel* pin (`nixos-23.11`) advances within
-itself. Lock writes are atomic (a reader sees old-or-new, never torn).
+itself. Lock writes are atomic (a reader sees old-or-new, never torn). A write to one of the
+project's own locks waits for an [`sbx gc`](gc), an [`sbx projects rm`](projects) or an app
+purge working on the project's tree, and says which file it waits for.
 
 - `sbx upgrade nix` rolls the base channel, leaving the mise engine lock untouched.
 - `sbx upgrade mise` rolls the mise engine + the project's `nix:` tools + `mise:`

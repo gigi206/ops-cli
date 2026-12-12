@@ -393,7 +393,8 @@ global one and any per-project ones: which hold the tools installed by the app's
 session of the app is a hard stop (stop it first with [`sbx session stop`](session#stop)).
 
 A launch of the app still setting up has no session yet, and holds its project's store lock
-until it has one. The purge waits for every project the app has run in, then refuses if a
+until it has one; an `sbx upgrade` writing one of the project's locks holds it for the write.
+The purge waits for every project the app has run in, then refuses if a
 session started meanwhile. It also waits for a write of the app's channel lock under way, a
 launch recording its first pin or an `sbx upgrade` rolling it, and a writer that comes later
 waits for the purge. A first launch of the app in a project where it has never run is
@@ -525,7 +526,8 @@ happened. Stop it with `sbx session stop` and retry. The preview deletes nothing
 it stays available either way.
 
 A launch of the app still setting up has no session yet, and holds its project's store lock
-until it has one. The applying run waits for every project the app has run in, then refuses,
+until it has one; an `sbx upgrade` writing one of the project's locks holds it for the write.
+The applying run waits for every project the app has run in, then refuses,
 or skips the app under `--all`, if a session started meanwhile. As with `sbx app rm --purge`,
 a first launch of the app in a project where it has never run is not covered.
 

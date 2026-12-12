@@ -453,6 +453,7 @@ pub(crate) fn upgrade(
     // resolution just made lands over whatever its key holds, every other key is left as found, and
     // a roll that changed nothing leaves the file as it was.
     let _writing = store::hold_lock_for_write(
+        layout,
         &lock_path(layout, project_id)?,
         &store::waiting_for_writer("the flake lock"),
     )?;
@@ -941,7 +942,7 @@ mod tests {
             &format!("printf '{{\"revision\":\"{REV}\",\"url\":\"github:o/app/{REV}\"}}'"),
         );
         let lock = lock_path(&layout, &id).unwrap();
-        let guard = store::hold_lock_for_write(&lock, &|_| {}).expect("the guard");
+        let guard = store::hold_lock_for_write(&layout, &lock, &|_| {}).expect("the guard");
 
         let roll = {
             let (layout, project, nix) =

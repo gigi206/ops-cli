@@ -5806,7 +5806,9 @@ done"#,
         let data = TmpDir::new();
         let tree = data.path().join("apps").join("demo-app");
         std::fs::create_dir_all(tree.join("home")).unwrap();
-        let first = crate::store::hold_lock_for_write(&tree.join("nixpkgs.lock"), &|_| {}).unwrap();
+        let layout = crate::store::Layout::under(data.path());
+        let first = crate::store::hold_lock_for_write(&layout, &tree.join("nixpkgs.lock"), &|_| {})
+            .unwrap();
         let root = data.path().to_path_buf();
         let (said, waiting) = std::sync::mpsc::channel();
         let purge = std::thread::spawn(move || {
@@ -5842,7 +5844,8 @@ done"#,
         let tree = data.path().join("apps").join("demo-app");
         std::fs::create_dir_all(tree.join("home")).unwrap();
         let lock = tree.join("nixpkgs.lock");
-        let first = crate::store::hold_lock_for_write(&lock, &|_| {}).unwrap();
+        let layout = crate::store::Layout::under(data.path());
+        let first = crate::store::hold_lock_for_write(&layout, &lock, &|_| {}).unwrap();
         let root = data.path().to_path_buf();
         let (said, waiting) = std::sync::mpsc::channel();
         let purge = std::thread::spawn(move || {

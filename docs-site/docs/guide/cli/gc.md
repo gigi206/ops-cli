@@ -73,8 +73,9 @@ yet registered, and the cage it then starts would run on a store being collected
 launch that starts while `sbx gc` works on its project waits for it to finish, and says so.
 The other way round, `sbx gc` waits for a launch that is still preparing the store, then
 finds its session and refuses, as above. It also waits for an [`sbx upgrade`](upgrade)
-step running in a cage of the project, which records no session. Launches of one project
-do not wait for each other. The side that waits names the lock file,
+step running in a cage of the project, which records no session, and for one writing one of
+the project's locks; such a write that starts during the collection waits for it. Launches of
+one project do not wait for each other. The side that waits names the lock file,
 `<data>/projects/<id>/store.lock`: a cage whose project or a configured bind lies at or under
 sbx's data directory sees read-only what that shows of it, which is enough to hold the file
 when it is shown, and would keep both sides waiting while it runs. A project that only

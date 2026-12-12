@@ -128,10 +128,13 @@ A named removal first waits for any launch of that project still setting up. Suc
 the project's store lock until its session is recorded, so the removal never deletes a tree a
 launch is provisioning, and once it has the lock it sees that launch's session, if one started.
 A launch of the project that starts during the removal waits for it to end, then sets the
-project up anew.
+project up anew. An `sbx upgrade` writing one of the project's locks, its channel pin, tools,
+image or package locks, holds the same lock while it writes: the removal waits for that write,
+and a write that comes during the removal waits for it, then writes into the tree set up anew.
 
 An applied sweep does not wait. A tree whose store lock is held when the sweep comes to it, by a
-launch setting the project up or by a cage shown the lock file, is kept and named, and the next
+launch setting the project up, by `sbx upgrade` writing one of its locks, or by a cage shown the
+lock file, is kept and named, and the next
 sweep looks at it again. A tree whose lock the sweep takes is judged again under it, from the
 session registry and the tree's marker, before it goes.
 

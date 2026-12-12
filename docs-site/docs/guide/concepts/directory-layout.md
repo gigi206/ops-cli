@@ -85,7 +85,9 @@ global app's [per-project mise pool](../apps/home#two-mise-pools-keep-a-global-a
 Beside each resolution lock above, here and at the top of the data directory, sbx keeps an empty
 `<lock>.write-lock` file that the lock's writers take turns on. A launch recording a lock's first
 revision and an `sbx upgrade` rolling it write one at a time, and a writer that has to wait says
-which file it is waiting for.
+which file it is waiting for. A writer of a lock in `projects/<id>/` also holds that tree's
+`store.lock`, shared as a launch does, so `sbx gc`, `sbx projects rm` and an app purge working
+on the tree wait for the write, and a write waits for them.
 
 ## State: the trust records
 

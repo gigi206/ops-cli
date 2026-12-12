@@ -188,8 +188,8 @@ fn reap_dead_trees(
     // its lock file rather than by a guess at what holds it: the next sweep looks at it again.
     for lock in &report.busy {
         outln!(
-            "  {warn}kept{r} (in use): {n}{}{r} is held, by a launch setting the project up or \
-             by a cage shown the file",
+            "  {warn}kept{r} (in use): {n}{}{r} is held, by a launch setting the project up, by \
+             `sbx upgrade` writing one of its locks, or by a cage shown the file",
             crate::diag::visible_path(lock)
         );
     }
@@ -1037,7 +1037,8 @@ pub(crate) fn projects_rm(
             let locked = crate::sandbox::projectstore::lock_project_store(&layout, id, &|lock| {
                 crate::diag::note(&format!(
                     "waiting for the project's store lock `{}`, which a launch of the project \
-                     holds until its session is recorded",
+                     holds until its session is recorded, and `sbx upgrade` while it writes one \
+                     of the project's locks",
                     crate::diag::visible_path(lock)
                 ))
             });
@@ -1198,6 +1199,43 @@ mod projects_rm_tests {
             "{refusal}"
         );
         assert!(rm_refuses_current("abc", &unknown, true).is_none());
+    }
+
+    /// A removal of a project's tree waits for a writer of one of the tree's locks, which
+    /// `sbx upgrade` writes under the lock's writer guard alone, rather than take the guard's file
+    /// from under it and leave the next writer to be granted one made anew.
+    #[test]
+    fn a_removal_leaves_a_lock_writer_in_the_tree_to_finish() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let data = TmpDir::new();
+        let _lock = env_lock();
+        let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+        let layout = crate::store::Layout::from_env().expect("a layout under the fixture root");
+        let id = "0123456789abcdef";
+        let tree = layout.data_dir().join("projects").join(id);
+        std::fs::create_dir_all(tree.join("home")).unwrap();
+        let first =
+            crate::store::hold_lock_for_write(&layout, &tree.join("tools.lock"), &|_| {}).unwrap();
+        let removal = std::thread::spawn(move || {
+            super::projects_rm(
+                &[id.to_string()],
+                false,
+                false,
+                true,
+                false,
+                true,
+                &crate::style::Palette::plain(),
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let guard = tree.join("tools.lock.write-lock");
+        let second = crate::sandbox::projectstore::try_flock_at(&guard, true).unwrap();
+        drop(first);
+        let _ = removal.join().unwrap();
+        assert!(
+            second.is_none(),
+            "a second writer was granted the guard while the first held it"
+        );
     }
 
     /// A removal waits for a launch of the project that still holds its store lock shared — one

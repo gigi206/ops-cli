@@ -198,19 +198,20 @@ fn a_provisioned_image_lands_with_its_lock_and_its_mountpoints() {
 #[test]
 fn a_launch_leaves_a_lock_that_moved_while_it_provisioned() {
     let tmp = crate::testutil::TmpDir::new();
+    let layout = layout_under(&tmp.join("data"));
     let lock = tmp.join("distro.lock");
     let locator = "oci:docker.io/library/debian:12";
     let older = format!("sha256:{}", "a".repeat(64));
     let newer = format!("sha256:{}", "b".repeat(64));
 
     // Nothing pinned before, nothing since: the launch pins what it provisioned.
-    assert!(pin_unless_moved(&lock, locator, &older, &None).unwrap());
+    assert!(pin_unless_moved(&layout, &lock, locator, &older, &None).unwrap());
     let read = crate::store::read_lock_lines(&lock).unwrap();
     assert_eq!(read, Some((locator.to_string(), Some(older.clone()))));
 
     // An upgrade rolls the image while the launch provisions what it read.
     crate::store::write_lock(&lock, locator, &newer).unwrap();
-    assert!(!pin_unless_moved(&lock, locator, &older, &read).unwrap());
+    assert!(!pin_unless_moved(&layout, &lock, locator, &older, &read).unwrap());
     assert_eq!(
         crate::store::read_lock_lines(&lock).unwrap(),
         Some((locator.to_string(), Some(newer.clone()))),
@@ -220,7 +221,7 @@ fn a_launch_leaves_a_lock_that_moved_while_it_provisioned() {
     // Unmoved since the read: the launch writes what it resolved, a re-pin included.
     let read = crate::store::read_lock_lines(&lock).unwrap();
     let newest = format!("sha256:{}", "c".repeat(64));
-    assert!(pin_unless_moved(&lock, locator, &newest, &read).unwrap());
+    assert!(pin_unless_moved(&layout, &lock, locator, &newest, &read).unwrap());
     assert_eq!(
         crate::store::read_lock_lines(&lock).unwrap(),
         Some((locator.to_string(), Some(newest)))
@@ -234,6 +235,7 @@ fn a_launch_leaves_a_lock_that_moved_while_it_provisioned() {
 #[test]
 fn a_lock_already_on_what_was_provisioned_is_kept_and_one_for_another_image_is_rewritten() {
     let tmp = crate::testutil::TmpDir::new();
+    let layout = layout_under(&tmp.join("data"));
     let lock = tmp.join("distro.lock");
     let locator = "oci:docker.io/library/debian:12";
     let older = format!("sha256:{}", "a".repeat(64));
@@ -245,7 +247,7 @@ fn a_lock_already_on_what_was_provisioned_is_kept_and_one_for_another_image_is_r
     crate::store::write_lock(&lock, locator, &newer).unwrap();
     let written = std::fs::read(&lock).unwrap();
     assert!(
-        pin_unless_moved(&lock, locator, &newer, &read).unwrap(),
+        pin_unless_moved(&layout, &lock, locator, &newer, &read).unwrap(),
         "the lock already holds this launch's pin"
     );
     assert_eq!(
@@ -257,7 +259,7 @@ fn a_lock_already_on_what_was_provisioned_is_kept_and_one_for_another_image_is_r
     // The lock names another image and nothing moved since the read: the launch pins its own.
     crate::store::write_lock(&lock, "oci:docker.io/library/debian:11", &older).unwrap();
     let read = crate::store::read_lock_lines(&lock).unwrap();
-    assert!(pin_unless_moved(&lock, locator, &newer, &read).unwrap());
+    assert!(pin_unless_moved(&layout, &lock, locator, &newer, &read).unwrap());
     assert_eq!(
         crate::store::read_lock_lines(&lock).unwrap(),
         Some((locator.to_string(), Some(newer)))
@@ -532,16 +534,17 @@ fn an_images_links_are_followed_inside_the_image_not_on_the_host() {
 #[test]
 fn a_roll_cannot_land_between_a_launchs_comparison_and_its_pin() {
     let tmp = crate::testutil::TmpDir::new();
+    let layout = layout_under(&tmp.join("data"));
     let lock = tmp.join("distro.lock");
     let locator = "oci:example.com/x/y:1";
     let digest = |c: char| format!("sha256:{}", c.to_string().repeat(64));
     crate::store::write_lock(&lock, locator, &digest('a')).unwrap();
     let read = crate::store::read_lock_lines(&lock).unwrap();
 
-    let roll = crate::store::hold_lock_for_write(&lock, &|_| {}).unwrap();
+    let roll = crate::store::hold_lock_for_write(&layout, &lock, &|_| {}).unwrap();
     let launch = {
-        let (lock, key) = (lock.clone(), digest('c'));
-        std::thread::spawn(move || super::pin_unless_moved(&lock, locator, &key, &read))
+        let (layout, lock, key) = (layout.clone(), lock.clone(), digest('c'));
+        std::thread::spawn(move || super::pin_unless_moved(&layout, &lock, locator, &key, &read))
     };
     // Long enough for a launch with no guard to have compared and pinned already.
     std::thread::sleep(std::time::Duration::from_millis(300));
@@ -571,7 +574,7 @@ fn a_roll_waits_for_the_writer_guard_before_it_writes() {
     crate::store::write_lock(&lock, "oci:docker.io/library/debian:10", &old).unwrap();
     let seeded = std::fs::read(&lock).unwrap();
 
-    let launch = crate::store::hold_lock_for_write(&lock, &|_| {}).unwrap();
+    let launch = crate::store::hold_lock_for_write(&layout, &lock, &|_| {}).unwrap();
     let roll = {
         let (lock, locator) = (lock.clone(), locator.clone());
         std::thread::spawn(move || {

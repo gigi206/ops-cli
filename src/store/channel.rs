@@ -573,10 +573,10 @@ fn resolve_ref(
         && let Some((seed_source, seed_rev)) = read_lock(seed)?
         && seed_source == source
     {
-        return pin_first(lock_path, source, &seed_rev);
+        return pin_first(layout, lock_path, source, &seed_rev);
     }
     let rev = resolve_source_rev(nix, layout, source, false)?;
-    pin_first(lock_path, source, &rev)
+    pin_first(layout, lock_path, source, &rev)
 }
 
 /// Record `rev` as the first pin of `source` in the lock at `lock_path`, unless the lock pins
@@ -589,8 +589,8 @@ fn resolve_ref(
 /// which [`refresh_ref`] takes for its own write, so a roll cannot land between the two. The
 /// resolution stays outside the guard: it reaches the network, and every writer of this lock would
 /// wait on it.
-fn pin_first(lock_path: &Path, source: &str, rev: &str) -> io::Result<String> {
-    let _writing = hold_lock_for_write(lock_path, &waiting_for_writer("the channel lock"))?;
+fn pin_first(layout: &Layout, lock_path: &Path, source: &str, rev: &str) -> io::Result<String> {
+    let _writing = hold_lock_for_write(layout, lock_path, &waiting_for_writer("the channel lock"))?;
     if let Some((locked_source, locked_rev)) = read_lock(lock_path)?
         && locked_source == source
     {
@@ -612,7 +612,7 @@ fn pin_first(lock_path: &Path, source: &str, rev: &str) -> io::Result<String> {
 /// ([`pin_first`]) rather than landing between that launch's reading and its writing.
 fn refresh_ref(nix: &Path, layout: &Layout, source: &str, lock_path: &Path) -> io::Result<Upgrade> {
     let upgrade = peek_ref(nix, layout, source, lock_path)?;
-    let _writing = hold_lock_for_write(lock_path, &waiting_for_writer("the channel lock"))?;
+    let _writing = hold_lock_for_write(layout, lock_path, &waiting_for_writer("the channel lock"))?;
     write_lock(lock_path, source, &upgrade.revision)?;
     Ok(upgrade)
 }
@@ -745,11 +745,20 @@ pub(crate) fn write_lock(lock_path: &Path, source: &str, rev: &str) -> io::Resul
 /// created owner-only, closed on exec, and when it is busy `waiting` is told the file before the
 /// wait, since a cage that sees sbx's data directory read-only can hold it as well and keep this
 /// writer waiting. Dropping the guard releases it.
+///
+/// A lock in a project's tree, `<data>/projects/<id>/`, is written under that tree's store lock as
+/// well, taken shared before the guard ([`crate::sandbox::hold_store_of_lock`]). A removal of the
+/// tree holds it exclusive, so it waits for a writer under way rather than take the guard's file
+/// from under it, which left the next writer to make one anew and be granted it beside the first;
+/// and a writer that comes later waits for the removal, then writes into the tree it sets up again.
 pub(crate) fn hold_lock_for_write(
+    layout: &Layout,
     lock_path: &Path,
     waiting: &dyn Fn(&Path),
 ) -> io::Result<LockWriter> {
-    crate::sandbox::flock_at(&writer_guard_path(lock_path), true, Some(waiting)).map(LockWriter)
+    let tree = crate::sandbox::hold_store_of_lock(layout, lock_path)?;
+    let guard = crate::sandbox::flock_at(&writer_guard_path(lock_path), true, Some(waiting))?;
+    Ok(LockWriter { guard, tree })
 }
 
 /// The writer guard of the lock file at `lock_path`: `<lock>.write-lock` beside it
@@ -807,11 +816,15 @@ pub(crate) fn prune_unchanged<K: Ord, V: PartialEq>(
     kept
 }
 
-/// What [`hold_lock_for_write`] hands back: the lock's writers take turns while it lives.
-pub(crate) struct LockWriter(
-    // Held only for its `Drop`: closing the fd is what releases the `flock`. Never read.
-    #[allow(dead_code)] std::fs::File,
-);
+/// What [`hold_lock_for_write`] hands back: the lock's writers take turns while it lives, and a
+/// removal of the project tree the lock is in waits for it.
+pub(crate) struct LockWriter {
+    // Each held only for its `Drop`: closing the fd is what releases its `flock`. Never read.
+    #[allow(dead_code)]
+    guard: std::fs::File,
+    #[allow(dead_code)]
+    tree: Option<crate::sandbox::ProjectStoreLock>,
+}
 
 /// Resolve a channel reference to its current locked revision via
 /// `nix flake metadata`, so provisioning can pin that exact revision.
@@ -1813,7 +1826,7 @@ mod tests {
         write_lock(&layout.data_dir().join(NIXPKGS_LOCK), "nixos-unstable", REV).unwrap();
         let app_lock = layout.data_dir().join("apps/demo-app").join(NIXPKGS_LOCK);
 
-        let roll = hold_lock_for_write(&app_lock, &|_| {}).unwrap();
+        let roll = hold_lock_for_write(&layout, &app_lock, &|_| {}).unwrap();
         let (tell, told) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let layout = Layout::under(&data);
@@ -1862,9 +1875,10 @@ mod tests {
     fn a_first_pin_resolved_without_a_seed_waits_for_the_writer_guard() {
         let base = TmpDir::new();
         let data = base.join("sbx");
-        let lock = global_lock_path(&Layout::under(&data));
+        let layout = Layout::under(&data);
+        let lock = global_lock_path(&layout);
 
-        let roll = hold_lock_for_write(&lock, &|_| {}).unwrap();
+        let roll = hold_lock_for_write(&layout, &lock, &|_| {}).unwrap();
         let (tell, told) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let layout = Layout::under(&data);
@@ -1902,7 +1916,7 @@ mod tests {
         write_lock(&lock, "nixos-unstable", REV).unwrap();
         let before = std::fs::read(&lock).unwrap();
 
-        let launch = hold_lock_for_write(&lock, &|_| {}).unwrap();
+        let launch = hold_lock_for_write(&layout, &lock, &|_| {}).unwrap();
         let (tell, told) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let layout = Layout::under(&data);

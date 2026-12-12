@@ -1343,7 +1343,7 @@ fn refuse_live_app(name: &str, sessions: &[session::Session]) -> bool {
 fn note_app_launch_lock(lock: &Path, name: &str) {
     diag::note(&format!(
         "waiting for the project's store lock `{}`, which a launch of '{}' holds until its \
-         session is recorded",
+         session is recorded, and `sbx upgrade` while it writes one of the project's locks",
         diag::visible_path(lock),
         diag::visible(name)
     ));

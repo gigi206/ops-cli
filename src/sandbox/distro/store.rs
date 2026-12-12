@@ -166,7 +166,7 @@ pub(crate) fn provision(
     let roots = dir.join(ROOTS_DIR);
     std::fs::create_dir_all(&roots)?;
     std::fs::File::create(roots.join(holder))?;
-    pin_unless_moved(lock_path, locator, &key, &read)?;
+    pin_unless_moved(layout, lock_path, locator, &key, &read)?;
     Ok(rootfs)
 }
 
@@ -202,12 +202,14 @@ fn moved_lock_note(lock_path: &Path, locator: &str) -> String {
 /// lock's writer guard ([`crate::store::hold_lock_for_write`]), which [`refresh`] takes for its own
 /// write, so a roll cannot land between the two.
 fn pin_unless_moved(
+    layout: &Layout,
     lock_path: &Path,
     locator: &str,
     key: &str,
     read: &LockRead,
 ) -> io::Result<bool> {
     let _writing = crate::store::hold_lock_for_write(
+        layout,
         lock_path,
         &crate::store::waiting_for_writer("the image lock"),
     )?;
@@ -311,6 +313,7 @@ pub(crate) fn refresh(
     };
     if mode.applies() {
         let _writing = crate::store::hold_lock_for_write(
+            layout,
             lock_path,
             &crate::store::waiting_for_writer("the image lock"),
         )?;

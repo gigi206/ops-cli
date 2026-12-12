@@ -346,6 +346,7 @@ pub(crate) fn provision(
                 // Under the lock's writer guard, so a roll's write cannot land between the re-read
                 // and this write.
                 let _writing = store::hold_lock_for_write(
+                    layout,
                     &lock_path,
                     &crate::store::waiting_for_writer("the tools lock"),
                 )?;
@@ -589,6 +590,7 @@ pub(crate) fn upgrade_tools(
         // dropped it, and the next launch went back to the network for it. A stale entry is
         // pruned only while it holds what the snapshot read (`store::prune_unchanged`).
         let _writing = store::hold_lock_for_write(
+            layout,
             &lock_path,
             &crate::store::waiting_for_writer("the tools lock"),
         )?;
@@ -2122,7 +2124,8 @@ mod resolve_tests {
         // While the roll resolves, a launch pins a tool of its own, the way `provision` does.
         std::thread::sleep(std::time::Duration::from_millis(300));
         {
-            let _writing = store::hold_lock_for_write(&lock_path, &|_| {}).expect("the guard");
+            let _writing =
+                store::hold_lock_for_write(&layout, &lock_path, &|_| {}).expect("the guard");
             let mut theirs = ResolutionLock::read(&lock_path);
             theirs.insert("jq", "1.7.1", &system, &pin("1.7.1"));
             theirs.write(&lock_path).expect("the launch's write");
@@ -2190,7 +2193,8 @@ mod resolve_tests {
         // While the roll resolves, a launch whose config declares `oldtool` again pins it anew.
         std::thread::sleep(std::time::Duration::from_millis(300));
         {
-            let _writing = store::hold_lock_for_write(&lock_path, &|_| {}).expect("the guard");
+            let _writing =
+                store::hold_lock_for_write(&layout, &lock_path, &|_| {}).expect("the guard");
             let mut theirs = ResolutionLock::read(&lock_path);
             theirs.insert("oldtool", "1.0", &system, &pin('b'));
             theirs.write(&lock_path).expect("the launch's write");
