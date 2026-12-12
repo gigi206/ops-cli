@@ -550,10 +550,13 @@ pub(crate) fn upgrade(
 }
 
 /// The roll command: `mise upgrade <tokens>`, the same verb the agent's own `mise:` packages roll
-/// with. Each token is stripped of its `@version` — mise upgrades a *tool* within the spec its
+/// with. Each token is named by its key ([`super::packages::mise_tool_key`]), without its
+/// `[options]` and its `@version` — mise upgrades a *tool* within the spec and the options its
 /// config records, and passing `jq@1.8.2` would ask it to move to the version it is already on.
+/// The options come off first, since an option's value may hold the `@` a version is read by:
+/// cut there, the argument names no tool mise has, and mise reports every tool up to date.
 ///
-/// Stripping is also what the dedup runs on, and that is wider than dropping repeats of one spec:
+/// The key is also what the dedup runs on, and that is wider than dropping repeats of one spec:
 /// [`super::task::TaskEngine::declared_packages`] dedups by the whole token, so two tasks naming
 /// the same tool at different versions both reach here. The pool holds one entry for that tool,
 /// the one the fill kept ([`one_spec_per_tool`]), and the roll names the tool once: mise moves
@@ -565,12 +568,12 @@ fn upgrade_argv(mise_bin: &Path, tokens: &[String]) -> Vec<OsString> {
         OsString::from("upgrade"),
         OsString::from("--"),
     ];
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
     for token in tokens {
-        let (locator, _) = split_version(token);
-        if !seen.contains(&locator) {
-            seen.push(locator);
-            argv.push(OsString::from(locator));
+        let key = super::packages::mise_tool_key(token);
+        if !seen.contains(&key) {
+            argv.push(OsString::from(&key));
+            seen.push(key);
         }
     }
     argv
@@ -1362,6 +1365,26 @@ mod tests {
                 "aqua:cli/gh".to_string(),
             ]
         );
+    }
+
+    /// A token's options come off before its version is read. An option's value may hold an `@`
+    /// (`version_prefix=pkg@` for a repository tagging `pkg@1.0`), and read in place it cuts the
+    /// token inside its brackets, into a name that selects no tool: mise then reports every tool up
+    /// to date and rolls none. Named by its key, the tool is also named once whichever options and
+    /// version each task spelled it with.
+    #[test]
+    fn the_roll_names_a_tool_whose_options_hold_an_at_by_its_key() {
+        let argv: Vec<String> = upgrade_argv(
+            Path::new("/nix/store/abc-mise/bin/mise"),
+            &[
+                "github:o/repo[version_prefix=pkg@]@1.0".to_string(),
+                "github:o/repo@2.0".to_string(),
+            ],
+        )
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+        assert_eq!(argv[3..], ["github:o/repo".to_string()]);
     }
 
     /// A pool that was never filled has nothing to roll, and the roll must not create one — an
