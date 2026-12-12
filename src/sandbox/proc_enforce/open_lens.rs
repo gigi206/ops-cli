@@ -616,6 +616,36 @@ impl OpenLens {
     }
 }
 
+/// [`probe_and_vouch`] for the path a cage wrote, `path` against `dirfd`.
+///
+/// A probe on a mount the cage holds is the cage's own object. One that is not left the cage's
+/// mounts on the way, and the usual cause is a link with an absolute target, which restarts the
+/// walk at this process's root. A link into the caller's own `/proc` entry is then read for what
+/// it means to the cage before the name the walk landed on is looked up in the cage's root
+/// ([`proc_self_behind_a_link`]): `/dev/stdin` is `/proc/self/fd/0`, and the walk from here ends
+/// on this process's own descriptor 0, whose name the cage's root may well hold too — a different
+/// object, handed over in place of the cage's own. An open that resolved on the cage's mounts pays
+/// nothing for the question.
+pub(super) fn probe_cage_path(
+    mounts: &CageMounts,
+    pid: u32,
+    dirfd: libc::c_int,
+    path: &str,
+) -> Result<std::fs::File, libc::c_int> {
+    use std::os::unix::io::AsRawFd;
+    let target = cage_target(pid, dirfd, path);
+    let probe = open_probe(&target.path)?;
+    if let Some(id) = mount_id(probe.as_raw_fd())
+        && mounts.holds(pid, id)
+    {
+        return Ok(probe);
+    }
+    if let Some(reached) = proc_self_behind_a_link(pid, dirfd, path) {
+        return probe_and_vouch(mounts, pid, &reached.path, reached.held);
+    }
+    vouched_probe(mounts, pid, probe, target.held)
+}
+
 /// Take the `O_PATH` probe for `target` and confirm it describes what the cage's own walk reaches.
 ///
 /// Opened `O_PATH`, which never blocks whatever sits at the path. Opening for reading straight away
@@ -725,11 +755,11 @@ pub(super) fn open_is_refused(
 ) -> OpenOutcome {
     let (policy, cache) = (&lens.policy, &lens.cache);
     use std::io::Read;
-    // A path that names the caller's own `/proc` entry is one whose object the caller already holds,
-    // which is what lets an anonymous inode behind it be accepted where no mount could vouch for it.
-    // Both answers come from one rewrite ([`super::cagepath::CageTarget`]).
-    let target = cage_target(pid, dirfd, path);
-    let probe = match probe_and_vouch(&lens.mounts, pid, &target.path, target.held) {
+    // A path that names the caller's own `/proc` entry is one whose object the caller already
+    // holds, which is what lets an anonymous inode behind it be accepted where no mount could vouch
+    // for it; a walk that left the cage's mounts has a link into that entry read first
+    // ([`probe_cage_path`]).
+    let probe = match probe_cage_path(&lens.mounts, pid, dirfd, path) {
         Ok(probe) => probe,
         // Nothing was reached, or what was reached is not what the cage's walk would have found.
         // Before answering with that, one more question: does the path arrive at the caller's own

@@ -6017,6 +6017,103 @@ fn a_path_under_the_callers_entry_that_leaves_procfs_gets_no_waiver() {
     }
 }
 
+/// A link into `/proc/self` opens the cage's own descriptor, never this process's.
+///
+/// `/dev/stdin` and `/dev/fd/<n>` are links to `/proc/self/fd`, which this process's walk follows
+/// at its own root, to its own descriptor. Where that descriptor is a name the cage's root holds as
+/// well — `/dev/null`, a file under a directory both sides see — the name was looked up in the
+/// cage's root and that file served: `cat /dev/stdin` read `/dev/null` while the cage's standard
+/// input was a pipe. The descriptors `/dev/null` and a file are held by this test and not by the
+/// cage, so the cage's answer for them is an absence, measured before and after.
+///
+/// The control is that file named outright, which the cage opens as itself.
+#[test]
+fn a_link_into_proc_self_opens_the_cages_own_descriptor_and_never_this_processs() {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let dir = TmpDir::new();
+    let canonical = std::fs::canonicalize(dir.path()).expect("canonical fixture root");
+    let named = canonical.join("held");
+    std::fs::write(&named, "this process's own\n").expect("write the held file");
+    let (null, file) = (
+        std::fs::File::open("/dev/null").expect("open /dev/null"),
+        std::fs::File::open(&named).expect("open the held file"),
+    );
+    let (k1, k2) = (null.as_raw_fd(), file.as_raw_fd());
+    let (cage, pid) = match cage_with_its_own_pids(dir.path(), "") {
+        Ok(cage) => cage,
+        Err(why) => {
+            skip_incapable!("skipping the cage walk: {why}");
+            return;
+        }
+    };
+    let id = |meta: std::fs::Metadata| (meta.dev(), meta.ino());
+    let lacks = |n: i32| std::fs::symlink_metadata(format!("/proc/{pid}/fd/{n}")).is_err();
+    assert!(
+        lacks(k1) && lacks(k2),
+        "the premise: the cage holds neither {k1} nor {k2}"
+    );
+    let its_pipe = std::fs::metadata(format!("/proc/{pid}/fd/0")).map(id).ok();
+    let lens = reaching_lens(dir.path());
+    let answer = |name: &str| {
+        let outcome = open_is_refused(&lens, pid, libc::AT_FDCWD, name);
+        let what = outcome
+            .probe
+            .as_ref()
+            .and_then(|probe| probe.metadata().ok())
+            .map(id);
+        (
+            (outcome.refused, outcome.errno, outcome.report.is_some()),
+            what,
+        )
+    };
+    let own: Vec<_> = ["/dev/stdin", "/dev/fd/0", "/proc/self/root/dev/fd/0"]
+        .into_iter()
+        .map(|name| (name, answer(name)))
+        .collect();
+    let others: Vec<_> = [
+        format!("/dev/fd/{k1}"),
+        format!("/dev/fd/{k2}"),
+        format!("/proc/self/root/dev/fd/{k2}"),
+    ]
+    .into_iter()
+    .map(|name| {
+        let got = answer(&name);
+        (name, got)
+    })
+    .collect();
+    let outright = answer(&named.display().to_string());
+    assert!(
+        lacks(k1) && lacks(k2),
+        "the premise still holds after the answers"
+    );
+    drop(cage);
+    assert!(
+        its_pipe.is_some(),
+        "the premise: the cage's standard input is there to compare"
+    );
+    for (name, got) in own {
+        assert_eq!(
+            got,
+            ((false, None, false), its_pipe),
+            "`{name}` is the cage's own pipe"
+        );
+    }
+    for (name, got) in others {
+        assert_eq!(
+            got,
+            ((false, Some(libc::ENOENT), false), None),
+            "`{name}` names a descriptor the cage does not hold"
+        );
+    }
+    let file = std::fs::metadata(&named).map(id).ok();
+    assert_eq!(
+        outright,
+        ((false, None, false), file),
+        "the control: the file named outright"
+    );
+}
+
 /// The head of an exec target behind the caller's root is not read from this process either.
 ///
 /// An exec target's head is reached the way an open is, with the same waiver for an object the
