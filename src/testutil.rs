@@ -1394,6 +1394,57 @@ mod fixture_root_tests {
         );
     }
 
+    /// Every capability probe that starts `sbx run` through a launcher naming no directory names
+    /// one of its own.
+    ///
+    /// `sbx run` reads the configuration of the directory it starts in, and refuses before it
+    /// launches anything when that file cannot be read. A launch with no directory of its own
+    /// starts where the suite runs, the crate's root, and reads the crate's own `.sbx.toml` and
+    /// repository: a file being edited there turns the probe into a skip, and the test into one
+    /// that did not run. The probes that go through a helper taking a project directory are left
+    /// alone.
+    #[test]
+    fn a_launch_probe_runs_in_a_directory_of_its_own() {
+        const BARE: [&str; 5] = [
+            "sbx()",
+            "isolated_sbx(",
+            "sbx_command(",
+            "common::sbx(",
+            "sbx_isolated(",
+        ];
+        let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+        // Built at runtime, so a file that quotes this guard does not match its needle.
+        let needle = format!("probe_{}!(", "or_skip");
+        let mut offenders = Vec::new();
+        for file in super::files_under(&tests, &["rs"]) {
+            let Some(text) = super::read_listed(&file) else {
+                continue;
+            };
+            for (at, _) in text.match_indices(&needle) {
+                let open = at + needle.len() - 1;
+                let Some(close) = super::closing_delimiter(text.as_bytes(), open) else {
+                    continue;
+                };
+                let probe = &text[open..=close];
+                if probe.contains("\"run\"")
+                    && BARE.iter().any(|launcher| probe.contains(launcher))
+                    && !probe.contains(".current_dir(")
+                {
+                    let name = file
+                        .strip_prefix(&tests)
+                        .expect("a file listed under `tests/`");
+                    let line = text[..at].matches('\n').count() + 1;
+                    offenders.push(format!("{}:{line}", name.display()));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "a probe starts `sbx run` where the suite runs, so the crate's own configuration \
+             decides whether the test runs: give it a directory with `current_dir`: {offenders:?}"
+        );
+    }
+
     #[test]
     fn a_fixture_name_yields_its_owner_pid_and_nothing_else_does() {
         // Both spellings, and a tag carrying its own dashes and digits.

@@ -171,10 +171,14 @@ fn doctor_proves_the_boundary_by_a_real_launch_where_supported() {
     // are all present, so doctor must be fully green. Skipped, not failed,
     // elsewhere.
     let data = TmpDir::new("dr");
+    // The probe launches in a directory of its own: where the suite runs, it would read the crate's
+    // own configuration and repository, and a file being edited there would turn it into a skip.
+    let project = TmpDir::new("dr-proj");
     probe_or_skip!(
         "doctor launch-proof",
         sbx()
             .args(["run", "--", "true"])
+            .current_dir(project.path())
             .env("XDG_DATA_HOME", data.path())
             .output()
             .expect("spawn sbx run")
@@ -498,10 +502,14 @@ fn a_failed_launch_with_a_working_namespace_blames_bubblewrap() {
     // namespace is refused to it as it is to sbx's own probe. There the verdict to pin is the
     // other one: the namespace, and what lifts the restriction.
     let data = TmpDir::new("dr");
+    // The probe launches in a directory of its own: where the suite runs, it would read the crate's
+    // own configuration and repository, and a file being edited there would turn it into a skip.
+    let project = TmpDir::new("dr-proj");
     probe_or_skip!(
         "bubblewrap-fault attribution",
         sbx()
             .args(["run", "--", "true"])
+            .current_dir(project.path())
             .env("XDG_DATA_HOME", data.path())
             .output()
             .expect("spawn sbx run")
