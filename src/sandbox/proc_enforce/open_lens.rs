@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::cagepath::{cage_spelling, cage_target, open_target_path, proc_self_behind_a_link};
+use super::cagepath::{cage_spelling, cage_target, proc_self_behind_a_link};
 use super::notify::{notif_of, respond_continue, respond_errno};
 use super::open_serve::{Creation, serve_creation, serve_open};
 use super::report::Undecidable;
@@ -544,7 +544,7 @@ pub(super) fn vouched_probe(
     mounts: &CageMounts,
     pid: u32,
     probe: std::fs::File,
-    own: bool,
+    held: bool,
 ) -> Result<std::fs::File, libc::c_int> {
     use std::os::unix::io::{AsRawFd, FromRawFd};
     if let Some(id) = mount_id(probe.as_raw_fd())
@@ -557,10 +557,11 @@ pub(super) fn vouched_probe(
     };
     // A pipe, a socket or an anonymous inode sits on no mount any `mountinfo` lists, and the kernel
     // names it `pipe:[…]` rather than with a path — so no mount can ever vouch for one. Reached
-    // through the caller's **own** `/proc` entry it needs none: what `/proc/self/fd` holds is what
-    // the caller already holds, and handing a copy back grants nothing. Reached any other way it is
-    // refused below, which is what keeps `/dev/stdout` from arriving as this process's descriptor.
-    if own && landed.to_str().is_some_and(|named| !named.starts_with('/')) {
+    // through one of the kernel's own links under the caller's `/proc` entry it needs none
+    // ([`super::cagepath::CageTarget::held`]): what `/proc/self/fd` holds is what the caller
+    // already holds, and handing a copy back grants nothing. Reached any other way it is refused
+    // below, which is what keeps `/dev/stdout` from arriving as this process's descriptor.
+    if held && landed.to_str().is_some_and(|named| !named.starts_with('/')) {
         return Ok(probe);
     }
     let fd = probe_in_cage_root(pid, &landed)?;
@@ -634,13 +635,13 @@ pub(super) fn probe_and_vouch(
     mounts: &CageMounts,
     pid: u32,
     target: &Path,
-    own: bool,
+    held: bool,
 ) -> Result<std::fs::File, libc::c_int> {
     let probe = open_probe(target)?;
     // Before a byte is read from it or it is handed over: is this what the *cage's* walk would have
     // reached? Asked before the type test below, because a device and a FIFO are served from the
     // probe without ever being scanned — and `/dev/stdout` is exactly such a device.
-    vouched_probe(mounts, pid, probe, own)
+    vouched_probe(mounts, pid, probe, held)
 }
 
 /// An `O_PATH` descriptor for whatever `target` names, its symlinks followed as an open would follow
@@ -724,7 +725,7 @@ pub(super) fn open_is_refused(
     // which is what lets an anonymous inode behind it be accepted where no mount could vouch for it.
     // Both answers come from one rewrite ([`super::cagepath::CageTarget`]).
     let target = cage_target(pid, dirfd, path);
-    let probe = match probe_and_vouch(&lens.mounts, pid, &target.path, target.own) {
+    let probe = match probe_and_vouch(&lens.mounts, pid, &target.path, target.held) {
         Ok(probe) => probe,
         // Nothing was reached, or what was reached is not what the cage's walk would have found.
         // Before answering with that, one more question: does the path arrive at the caller's own
@@ -734,13 +735,7 @@ pub(super) fn open_is_refused(
         // this process. Asked only here, so an open that resolved normally pays nothing for it.
         Err(e) => {
             let behind_a_link = proc_self_behind_a_link(pid, dirfd, path).and_then(|reached| {
-                probe_and_vouch(
-                    &lens.mounts,
-                    pid,
-                    &open_target_path(pid, dirfd, &reached),
-                    true,
-                )
-                .ok()
+                probe_and_vouch(&lens.mounts, pid, &reached.path, reached.held).ok()
             });
             // And, failing that, the walk the cage's own kernel takes: a name this process could
             // not reach is not yet a name the cage cannot open.
@@ -890,7 +885,7 @@ pub(super) struct OpenOutcome {
     /// so there is no moment at which a sibling thread's rewrite could redirect the open. Absent
     /// when there is nothing to serve from: a refusal, which is answered with an errno of its own,
     /// or a probe that could not be taken at all.
-    probe: Option<std::fs::File>,
+    pub(super) probe: Option<std::fs::File>,
     /// The errno the supervisor's own probe met, when it met one.
     ///
     /// Carried rather than discarded because it *is* the answer: a path the probe could not open is

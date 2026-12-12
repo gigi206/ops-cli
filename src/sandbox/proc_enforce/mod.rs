@@ -1048,7 +1048,7 @@ fn exec_head(
         // `own` is the open lens's own question, asked the same way: a path that names the caller's
         // entry may land on an anonymous inode no mount can vouch for, and one the caller holds
         // grants nothing. It waives the mount check for such an inode only, never for a path.
-        Some(target) => probe_and_vouch(mounts, pid, &target.path, target.own)?,
+        Some(target) => probe_and_vouch(mounts, pid, &target.path, target.held)?,
     };
     let head = script_head(&probe)?;
     // Every path above named a pid, and a target reaped mid-decision can have its number reissued
@@ -1600,8 +1600,8 @@ fn caller_chain(cx: &Deciding<'_>, pid: u32) -> Vec<String> {
 /// lookup refuses a magic link outright, so nothing further is asked for once the path names a
 /// process outright — see [`probe_in_cage_root`].
 ///
-/// Which is why `self` is spelled out first, with [`cagepath::caller_proc_path`], exactly as the
-/// read of an exec target does. The kernel answers `self` with the number of whoever performs the
+/// Which is why `self` is spelled out first, with [`cage_spelling`], exactly as the read of an
+/// exec target does. The kernel answers `self` with the number of whoever performs the
 /// lookup, in the pid namespace of the `/proc` being walked, and this walk is performed from
 /// outside the cage's: the component names a process that is not there, or -- worse, because it is
 /// silent -- the supervisor's own entry, so `/proc/self/fd/<n>` is answered about a descriptor the

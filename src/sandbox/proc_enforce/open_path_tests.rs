@@ -436,6 +436,32 @@ fn a_self_the_walk_reaches_without_leading_with_it_names_the_caller() {
     }
     let elsewhere = format!("{}/self/fd/0", dir.path().display());
     assert!(!cage_target(pid, libc::AT_FDCWD, &elsewhere).descriptor);
+    // An object the caller holds is reached through the kernel's own links and nothing else: the
+    // waiver for an object no mount holds stops where a name the cage chose begins.
+    for (path, held) in [
+        ("/proc/self/fd/0", true),
+        ("/proc/self/fd//0", true),
+        ("self/fd/0", true),
+        ("/proc/self/ns/net", true),
+        ("/proc/thread-self/fd/0", true),
+        (&*format!("/proc/self/task/{pid}/fd/0"), true),
+        (&*format!("/proc/self/task/{pid}/ns/net"), true),
+        ("/proc/self/fd/0/x", false),
+        ("/proc/self/root/dev/fd/0", false),
+        ("/proc/self/cwd/x", false),
+        ("/proc/self/fd", false),
+        ("/proc/self/ns", false),
+        ("/proc/self/fd/a", false),
+        ("/proc/self/fdinfo/0", false),
+        ("/proc/self/task/x/fd/0", false),
+        ("/proc/self/task/1/root/x", false),
+    ] {
+        assert_eq!(
+            cage_target(pid, libc::AT_FDCWD, path).held,
+            held,
+            "whether `{path}` reaches an object the caller holds through the kernel's links alone"
+        );
+    }
 }
 
 #[test]

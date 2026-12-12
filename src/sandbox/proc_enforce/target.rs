@@ -256,7 +256,7 @@ pub(super) fn read_path_bytes(
 ///
 /// Carrying the bytes end to end would be better still — such a path would then be scanned like any
 /// other rather than refused — but it is the whole resolution chain (`open_target_path`,
-/// `caller_proc_path`, `splice_first_link`, `serve_creation`) plus the `String` keys
+/// `cage_spelling`, `splice_first_link`, `serve_creation`) plus the `String` keys
 /// [`crate::proc_policy::ProcPolicy`] matches on, and this is the half that stops a wrong file
 /// being acted on.
 pub(super) fn read_exec_path(

@@ -55,13 +55,20 @@ pub(super) fn splice_first_link(pid: u32, dirfd: libc::c_int, path: &str) -> Opt
 /// The hop count is the kernel's own (`MAXSYMLINKS`), so a chain the cage's open would follow to
 /// the end is followed to the end here too.
 ///
-/// Returned with the caller named outright ([`caller_proc_path`]): the spelling a walk takes
-/// without passing through the text the cage chose a second time.
-pub(super) fn proc_self_behind_a_link(pid: u32, dirfd: libc::c_int, path: &str) -> Option<String> {
+/// Returned as the [`CageTarget`] of the path the chase arrived at, from the rewrite that found
+/// the caller's entry in it: the spelling a walk takes without passing through the text the cage
+/// chose a second time, and the facts that rewrite established about it, which the rewritten path
+/// no longer carries in its text.
+pub(super) fn proc_self_behind_a_link(
+    pid: u32,
+    dirfd: libc::c_int,
+    path: &str,
+) -> Option<CageTarget> {
     let mut here = splice_first_link(pid, dirfd, path)?;
     for _ in 0..40 {
-        if let Some(named) = caller_proc_path(pid, dirfd, &here) {
-            return Some(named);
+        let target = cage_target(pid, dirfd, &here);
+        if target.own {
+            return Some(target);
         }
         here = splice_first_link(pid, dirfd, &here)?;
     }
@@ -136,19 +143,10 @@ pub(super) fn innermost_ids(status: &str) -> Option<(u32, u32)> {
 /// against this process's root, where [`super::open_lens::vouched_probe`] refuses what it reaches,
 /// and the open lens then reads the link itself instead ([`proc_self_behind_a_link`]).
 ///
-/// `dirfd` is the base a relative path is walked from, as in [`open_target_path`].
-pub(super) fn caller_proc_path(pid: u32, dirfd: libc::c_int, path: &str) -> Option<String> {
-    match spelled(pid, dirfd, path) {
-        Spelled::Caller { path, .. } => Some(path),
-        Spelled::Untouched | Spelled::Unnamed => None,
-    }
-}
-
-/// `path` as a walk from outside the cage has to spell it: [`caller_proc_path`]'s rewrite where it
-/// names `self` or `thread-self`, and the path itself otherwise.
-///
-/// `None` where it names one of them but the caller's ids cannot be read. Left as written, such a
-/// path would be resolved against whoever walks it — the supervisor — so it names nothing instead.
+/// `dirfd` is the base a relative path is walked from, as in [`open_target_path`]. The path itself
+/// comes back where it names neither, and `None` where it names one of them but the caller's ids
+/// cannot be read: left as written, such a path would be resolved against whoever walks it — the
+/// supervisor — so it names nothing instead.
 pub(super) fn cage_spelling(pid: u32, dirfd: libc::c_int, path: &str) -> Option<Cow<'_, str>> {
     match spelled(pid, dirfd, path) {
         Spelled::Untouched => Some(Cow::Borrowed(path)),
@@ -168,7 +166,7 @@ enum Spelled {
     Unnamed,
 }
 
-/// The rewrite [`caller_proc_path`] and [`cage_spelling`] share: each `self` or `thread-self`
+/// The rewrite [`cage_spelling`] and [`cage_target`] share: each `self` or `thread-self`
 /// component that stands at the cage's `/proc` replaced by the caller's own entry.
 ///
 /// A replacement restarts the path at `/proc/<tgid>`, and the text before it is dropped. That text
@@ -267,10 +265,21 @@ fn next_component(mut path: &str) -> (&str, &str) {
 pub(super) struct CageTarget {
     /// The host-side path; see [`open_target_path`].
     pub(super) path: PathBuf,
-    /// Whether it names the caller's own `/proc` entry, rewritten by [`caller_proc_path`].
+    /// Whether it names the caller's own `/proc` entry, rewritten by [`cage_spelling`].
     pub(super) own: bool,
+    /// Whether it reaches an object the caller holds through the kernel's own links alone: one of
+    /// its descriptors (`fd/<n>`) or namespaces (`ns/<name>`), of the caller or of one of its
+    /// threads (`task/<tid>/…`).
+    ///
+    /// What lets an object no mount holds — a pipe, a socket, a namespace — be served with no mount
+    /// asked to vouch for it ([`super::open_lens::vouched_probe`]): the caller holds it already.
+    /// Narrower than [`Self::own`] on purpose. Every other remainder behind the entry (`root/…`,
+    /// `cwd/…`, `fd/<n>/…`) carries names the cage chose, and one of them that is a symlink with an
+    /// absolute target takes this process's walk to its own root — `/proc/self/root/dev/fd/<n>`
+    /// reaches this process's descriptor `n` through `/dev/fd`, which is `/proc/self/fd`.
+    pub(super) held: bool,
     /// Whether it names a descriptor in the caller's **own** table: `/proc/self/fd/<n>`, the
-    /// `thread-self` spelling of it, or any path [`caller_proc_path`] rewrites to one of those.
+    /// `thread-self` spelling of it, or any path [`cage_spelling`] rewrites to one of those.
     ///
     /// The one shape whose object the caller holds already, which is what lets it be opened with no
     /// mount asked to vouch for it — see [`super::exec_head`]. Every *other* remainder behind the
@@ -286,21 +295,49 @@ pub(super) fn cage_target(pid: u32, dirfd: libc::c_int, path: &str) -> CageTarge
         Spelled::Untouched => CageTarget {
             path: walked_from(pid, dirfd, path),
             own: false,
+            held: false,
             descriptor: false,
         },
         Spelled::Caller { path: named, rest } => CageTarget {
             descriptor: named[rest..]
                 .strip_prefix("/fd/")
                 .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+            held: names_a_held_object(&named[rest..]),
             path: walked_from(pid, dirfd, &named),
             own: true,
         },
         Spelled::Unnamed => CageTarget {
             path: PathBuf::new(),
             own: false,
+            held: false,
             descriptor: false,
         },
     }
+}
+
+/// Whether `rest`, what follows the caller's entry, is one of the kernel's own links to an object
+/// the caller holds and nothing more: `fd/<n>` or `ns/<name>`, optionally under `task/<tid>`.
+///
+/// Read component by component ([`next_component`]), as the kernel walks it, so `fd//0` is `fd/0`.
+/// `ns/..` fits the shape and names the entry itself, a directory on the cage's own `/proc`
+/// mount, which the waiver changes nothing for.
+fn names_a_held_object(rest: &str) -> bool {
+    let numbered = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    let (mut first, mut after) = next_component(rest);
+    if first == "task" {
+        let (tid, past) = next_component(after);
+        if !numbered(tid) {
+            return false;
+        }
+        (first, after) = next_component(past);
+    }
+    let (name, past) = next_component(after);
+    let fits = match first {
+        "fd" => numbered(name),
+        "ns" => !name.is_empty(),
+        _ => false,
+    };
+    fits && next_component(past).0.is_empty()
 }
 
 /// The host-side path naming what a cage's `openat(dirfd, path, …)` is about to open.

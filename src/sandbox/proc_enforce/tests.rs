@@ -626,6 +626,12 @@ fn self_and_thread_self_are_rewritten_to_the_caller_and_nothing_else_is() {
     // forms differ — `self` names the group, `thread-self` the thread inside it.
     let me = std::process::id();
     let (tgid, tid) = caller_ids_in_cage(me).expect("this process has its own ids");
+    // The rewrite, or `None` where the path was left as written or names nothing.
+    let caller_proc_path =
+        |pid: u32, dirfd: libc::c_int, path: &str| match cage_spelling(pid, dirfd, path) {
+            Some(std::borrow::Cow::Owned(named)) => Some(named),
+            _ => None,
+        };
     assert_eq!(
         caller_proc_path(me, libc::AT_FDCWD, "/proc/self/maps").as_deref(),
         Some(format!("/proc/{tgid}/maps").as_str()),
@@ -743,15 +749,21 @@ fn the_dev_links_arrive_at_the_callers_own_entry() {
         ("/dev/stdin", 0),
         ("/dev/fd/1", 1),
     ] {
+        let reached = proc_self_behind_a_link(me, at, named);
         assert_eq!(
-            proc_self_behind_a_link(me, at, named),
-            Some(format!("/proc/{tgid}/fd/{fd}")),
+            reached.as_ref().map(|target| &target.path),
+            Some(&PathBuf::from(format!(
+                "/proc/{me}/root/proc/{tgid}/fd/{fd}"
+            ))),
             "`{named}` names the caller's own descriptor"
         );
+        assert!(
+            reached.is_some_and(|target| target.held),
+            "and one the caller holds, which no mount has to vouch for"
+        );
     }
-    assert_eq!(
-        proc_self_behind_a_link(me, at, "/dev/null"),
-        None,
+    assert!(
+        proc_self_behind_a_link(me, at, "/dev/null").is_none(),
         "a device that is not a link to `self` is left where it is"
     );
 }
@@ -770,8 +782,9 @@ fn a_chain_of_links_is_followed_as_far_as_the_kernel_would() {
         previous = link;
     }
     assert_eq!(
-        proc_self_behind_a_link(me, libc::AT_FDCWD, previous.to_str().expect("utf-8")),
-        Some(format!("/proc/{tgid}/fd/1")),
+        proc_self_behind_a_link(me, libc::AT_FDCWD, previous.to_str().expect("utf-8"))
+            .map(|target| target.path),
+        Some(PathBuf::from(format!("/proc/{me}/root/proc/{tgid}/fd/1"))),
         "twenty hops are within what the kernel follows"
     );
 }
@@ -5666,6 +5679,211 @@ fn the_relative_links_into_self_reach_the_callers_entry_from_outside_its_pid_nam
         answer(&gone),
         Some((false, Some(libc::ENOENT), false)),
         "a link into `self` naming nothing the entry holds stays absent: {answers:?}"
+    );
+}
+
+/// A path under the caller's entry that leaves procfs is vouched for like any other path.
+///
+/// An object no mount holds — a pipe, a socket, a namespace — is served without a mount to vouch
+/// for it when the caller holds it already, reached through the kernel's own links under its
+/// entry: `fd/<n>`, `ns/<name>`. `/proc/self/root/dev/fd/<n>` leads with the caller's entry
+/// too, but `/dev/fd` is `/proc/self/fd`, an absolute link that this process's walk takes to its
+/// own root, and so to its own descriptor `n`: a pipe there was served to the cage, named
+/// outright or through a link the cage planted. The descriptor is one this test holds and the cage
+/// does not, which is measured before the answers and after them.
+///
+/// The controls are the objects the caller does hold, each checked to be the very object served
+/// and not only an open that succeeded: its pipe under every spelling of its own entry, and its
+/// namespaces. Among them is `/proc/self/root/dev/fd/<m>`, where the cage holds its pipe and this
+/// test a pipe of its own: the cage is handed its own.
+#[test]
+fn a_path_under_the_callers_entry_that_leaves_procfs_gets_no_waiver() {
+    need_host_programs!("/bin/bash");
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::fs::MetadataExt as _;
+    let pipe = || {
+        let mut ends = [0 as libc::c_int; 2];
+        // SAFETY: `ends` is a live two-element array, which is what `pipe2` fills.
+        assert_eq!(
+            unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) },
+            0,
+            "pipe opens"
+        );
+        // SAFETY: both descriptors were just created by `pipe2` and are owned by nothing else.
+        unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) }
+    };
+    let (ours, _peer) = pipe();
+    let (also_ours, _also_peer) = pipe();
+    let (n, m) = (ours.as_raw_fd(), also_ours.as_raw_fd());
+    let dir = TmpDir::new();
+    let canonical = std::fs::canonicalize(dir.path()).expect("canonical fixture root");
+    std::os::unix::fs::symlink(format!("/proc/self/root/dev/fd/{n}"), canonical.join("x"))
+        .expect("plant the link");
+    // The cage holds its standard input at `m` too, which only a shell taking any number can
+    // write; the readiness file is the one the fixture waits on.
+    let ready = sh_word(&dir.path().join("ready"));
+    let setup = format!("exec bash -c \"exec {m}<&0; echo up > {ready}; exec sleep 30\"");
+    let (cage, pid) = match cage_with_its_own_pids(dir.path(), &setup) {
+        Ok(cage) => cage,
+        Err(why) => {
+            skip_incapable!("skipping the cage walk: {why}");
+            return;
+        }
+    };
+    let id = |meta: std::fs::Metadata| (meta.dev(), meta.ino());
+    let of_cage = |name: &str| {
+        std::fs::metadata(format!("/proc/{pid}/{name}"))
+            .map(id)
+            .ok()
+    };
+    let caller_lacks_n = || std::fs::symlink_metadata(format!("/proc/{pid}/fd/{n}")).is_err();
+    assert!(
+        caller_lacks_n(),
+        "the premise: the cage does not hold descriptor {n}"
+    );
+    let its_pipe = of_cage("fd/0").expect("the cage's standard input");
+    assert_eq!(
+        of_cage(&format!("fd/{m}")),
+        Some(its_pipe),
+        "the premise: {m} is that pipe"
+    );
+    let lens = reaching_lens(dir.path());
+    let planted = format!("{}/x", canonical.display());
+    let outside = format!("/proc/self/root/dev/fd/{n}");
+    let names = [
+        outside.clone(),
+        planted.clone(),
+        "/proc/self/fd/0".to_string(),
+        "/proc/self/fd//0".to_string(),
+        "/proc/self/task/1/fd/0".to_string(),
+        format!("/proc/self/fd/{m}"),
+        format!("/proc/self/root/dev/fd/{m}"),
+        "/proc/self/ns/net".to_string(),
+        "/proc/self/ns/user".to_string(),
+    ];
+    let answers: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let outcome = open_is_refused(&lens, pid, libc::AT_FDCWD, name);
+            let served = outcome
+                .probe
+                .as_ref()
+                .and_then(|probe| probe.metadata().ok())
+                .map(id);
+            (
+                name.as_str(),
+                (outcome.refused, outcome.errno, outcome.report.is_some()),
+                served,
+            )
+        })
+        .collect();
+    assert!(
+        caller_lacks_n(),
+        "the premise still holds after the answers"
+    );
+    let (net, user) = (of_cage("ns/net"), of_cage("ns/user"));
+    drop(cage);
+    let answer = |name: &str| {
+        answers
+            .iter()
+            .find(|(n, ..)| *n == name)
+            .map(|(_, a, s)| (*a, *s))
+    };
+    for name in [outside.as_str(), planted.as_str()] {
+        assert_eq!(
+            answer(name),
+            Some(((false, Some(libc::ENOENT), false), None)),
+            "`{name}` must not hand the cage this process's descriptor {n}: {answers:?}"
+        );
+    }
+    let held = [
+        ("/proc/self/fd/0", Some(its_pipe)),
+        ("/proc/self/fd//0", Some(its_pipe)),
+        ("/proc/self/task/1/fd/0", Some(its_pipe)),
+        (&*format!("/proc/self/fd/{m}"), Some(its_pipe)),
+        (&*format!("/proc/self/root/dev/fd/{m}"), Some(its_pipe)),
+        ("/proc/self/ns/net", net),
+        ("/proc/self/ns/user", user),
+    ];
+    for (name, object) in held {
+        assert!(
+            object.is_some(),
+            "the premise: the cage holds what `{name}` names"
+        );
+        assert_eq!(
+            answer(name),
+            Some(((false, None, false), object)),
+            "`{name}` is an object the caller holds, and that object is what is served: \
+             {answers:?}"
+        );
+    }
+}
+
+/// The head of an exec target behind the caller's root is not read from this process either.
+///
+/// An exec target's head is reached the way an open is, with the same waiver for an object the
+/// caller holds. `/proc/self/root/dev/fd/<n>` ends on this process's own descriptor `n` (see
+/// `a_path_under_the_callers_entry_that_leaves_procfs_gets_no_waiver`). Read with the waiver, a
+/// pipe there gave an empty head, which is no script, and the path's own verdict let the exec
+/// through while the kernel ran the cage's own descriptor `n`, `#!` line and all. Read without
+/// it, the read fails on a target the cage reaches, which is the arm that refuses.
+///
+/// The control is a spelling of the caller's own pipe that only the waiver reads: it is read, and
+/// comes back as the empty head of a file that is no script.
+#[test]
+fn an_exec_head_behind_the_callers_root_is_not_read_from_this_process() {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    let mut ends = [0 as libc::c_int; 2];
+    // SAFETY: `ends` is a live two-element array, which is what `pipe2` fills.
+    assert_eq!(
+        unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) },
+        0,
+        "pipe opens"
+    );
+    // SAFETY: both descriptors were just created by `pipe2` and are owned by nothing else.
+    let (ours, _peer) = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+    let n = ours.as_raw_fd();
+    let dir = TmpDir::new();
+    let (cage, pid) = match cage_with_its_own_pids(dir.path(), "") {
+        Ok(cage) => cage,
+        Err(why) => {
+            skip_incapable!("skipping the cage walk: {why}");
+            return;
+        }
+    };
+    let caller_lacks_n = || std::fs::symlink_metadata(format!("/proc/{pid}/fd/{n}")).is_err();
+    assert!(
+        caller_lacks_n(),
+        "the premise: the cage does not hold descriptor {n}"
+    );
+    let mounts = CageMounts::default();
+    let outside = format!("/proc/self/root/dev/fd/{n}");
+    let head = exec_head(&mounts, pid, libc::AT_FDCWD, &outside, false, None);
+    // The arms `exec_verdict` takes on the read: an absence the cage shares, or a target gone,
+    // leaves the path's own verdict standing; anything else refuses.
+    let refused = match head {
+        Ok(_) | Err(libc::ESRCH | libc::ENOSYS) => false,
+        Err(libc::ENOENT | libc::ENOTDIR) => reached_in_cage(pid, &outside),
+        Err(_) => true,
+    };
+    let own = exec_head(
+        &mounts,
+        pid,
+        libc::AT_FDCWD,
+        "/proc/self/task/1/fd/0",
+        false,
+        None,
+    );
+    assert!(caller_lacks_n(), "the premise still holds after the reads");
+    drop(cage);
+    assert!(
+        refused,
+        "`{outside}` must not be decided on this process's descriptor {n}: {head:?}"
+    );
+    assert_eq!(
+        own,
+        Ok(Vec::new()),
+        "the cage's own pipe is read, as no script"
     );
 }
 
