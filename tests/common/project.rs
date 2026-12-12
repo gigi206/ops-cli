@@ -51,28 +51,17 @@ impl Project {
         }
     }
 
-    /// An `sbx` invocation from `dir`, with the three homes redirected and the host's git held to
-    /// the global configuration under the redirected config home.
+    /// An `sbx` invocation from `dir`, with the three homes redirected.
     ///
-    /// The locale and the data directory are held as [`super::pin_inherited_environment`] says.
-    ///
-    /// `GIT_CONFIG_GLOBAL` names `git/config` under the config home, the file git reads there
-    /// anyway, and so leaves out the `~/.gitconfig` of whoever runs the suite. sbx asks the host's
-    /// git what it reads in a project's repository, and that git finds `~/.gitconfig` through the
-    /// inherited `HOME`: a global `core.hooksPath` there turns a path of the project read-only,
-    /// and a test of the mask would then pass or fail on that machine's configuration. `HOME`
-    /// itself stays inherited, since a `~` in a bind expands against it.
+    /// The locale, the data directory and the host's git are held as
+    /// [`super::pin_inherited_environment`] says.
     pub fn cmd_in(&self, dir: &Path, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_sbx"));
         cmd.args(args)
             .current_dir(dir)
             .env("XDG_CONFIG_HOME", self.config_home.path())
             .env("XDG_STATE_HOME", self.state_home.path())
-            .env("XDG_DATA_HOME", self.data_home.path())
-            .env(
-                "GIT_CONFIG_GLOBAL",
-                self.config_home.path().join("git/config"),
-            );
+            .env("XDG_DATA_HOME", self.data_home.path());
         super::pin_inherited_environment(&mut cmd);
         cmd
     }

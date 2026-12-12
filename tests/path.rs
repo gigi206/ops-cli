@@ -274,3 +274,90 @@ fn every_shared_launcher_leaves_an_inherited_data_dir_out() {
         "an inherited SBX_DATA_DIR reaches sbx through {through:?}"
     );
 }
+
+/// The host's git that sbx asks what a project's repository reads finds a global configuration
+/// through the inherited `HOME`, and a `core.hooksPath` there turns a path of the project
+/// read-only: a test of the mask would pass or fail on the configuration of whoever runs the suite.
+/// Every shared launcher holds that git to none, so a home whose `.gitconfig` names `.githooks`
+/// leaves that directory open. The repository is laid out by hand, so the test runs no git of its
+/// own.
+#[test]
+fn every_shared_launcher_holds_the_hosts_git_to_no_global_configuration() {
+    let fx = Project::new("path");
+    let root = fx.proj.path();
+    for dir in [".git/hooks", ".git/objects", ".git/refs"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    std::fs::write(root.join(".git/config"), "[core]\n").unwrap();
+    std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let home = fx.scratch();
+    std::fs::write(home.join(".gitconfig"), "[core]\n\thooksPath = .githooks\n").unwrap();
+    let args = ["test", "fs", ".githooks"];
+    let mut isolated = common::isolated_sbx("");
+    isolated.args(args);
+    let launchers = [
+        ("common::sbx", common::sbx_command(&args)),
+        ("common::isolated_sbx", isolated),
+        ("Project::cmd_in", fx.cmd(&args)),
+    ];
+    let mut held = Vec::new();
+    for (name, mut cmd) in launchers {
+        let out = cmd
+            .current_dir(root)
+            .env("HOME", home)
+            .output()
+            .expect("spawn sbx");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let open = stdout
+            .lines()
+            .any(|line| line.trim_start().starts_with("OPEN") && line.ends_with(".githooks"));
+        if !out.status.success() || !open {
+            held.push(format!(
+                "{name}:\n{stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+    assert!(
+        held.is_empty(),
+        "a `.gitconfig` in the home reaches the host's git through {held:#?}"
+    );
+}
+
+/// A git hook exports `GIT_DIR` to what it runs, and a shell may export any other `GIT_*`
+/// variable. The pin removes each one by its prefix, whatever its name, and sets both configuration
+/// files after the removal, so an inherited `GIT_CONFIG_GLOBAL` does not take the pin with it.
+#[test]
+fn the_host_git_pin_drops_every_inherited_git_variable() {
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+    let parent = [
+        ("GIT_DIR", "/elsewhere/.git"),
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_GLOBAL", "/home/someone/.gitconfig"),
+        ("GIT_SOMETHING_LATER", "x"),
+        ("HOME", "/home/someone"),
+    ]
+    .map(|(key, value)| (OsString::from(key), OsString::from(value)));
+    let mut cmd = std::process::Command::new("git");
+    common::pin_host_git_over(&mut cmd, parent);
+    let envs: BTreeMap<String, Option<String>> = cmd
+        .get_envs()
+        .map(|(key, value)| {
+            let text = |s: &std::ffi::OsStr| s.to_string_lossy().into_owned();
+            (text(key), value.map(text))
+        })
+        .collect();
+    let expected: BTreeMap<String, Option<String>> = [
+        ("GIT_CONFIG_COUNT", None),
+        ("GIT_CONFIG_GLOBAL", Some("/dev/null")),
+        ("GIT_CONFIG_NOSYSTEM", Some("1")),
+        ("GIT_CONFIG_SYSTEM", Some("/dev/null")),
+        ("GIT_DIR", None),
+        ("GIT_SOMETHING_LATER", None),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value.map(str::to_owned)))
+    .collect();
+    assert_eq!(envs, expected);
+}

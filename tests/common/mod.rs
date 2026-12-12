@@ -422,6 +422,43 @@ pub fn sh_word(word: &str) -> String {
     sh(std::path::Path::new(word))
 }
 
+/// Hold the host's git that a test starts, directly or through sbx, to the repository's own
+/// configuration and what its command line gives it.
+///
+/// sbx asks the host's git what it reads in a project's repository, and a fixture builds that
+/// repository with the same git. Both read more than the repository: a global configuration found
+/// through the inherited `HOME` or `XDG_CONFIG_HOME`, the system one, and every `GIT_*` variable
+/// of the environment. A `core.hooksPath` among them turns a path of the project read-only, a
+/// `commit.gpgSign` fails every commit a fixture makes, and the `GIT_DIR` git exports to the
+/// hooks it runs sends a fixture's `git init` and `git config` to the repository it names. A test
+/// would then pass, fail or write according to the configuration of whoever runs the suite.
+///
+/// Every inherited `GIT_*` variable is removed, by prefix so that one a later git adds goes too,
+/// and both configuration files then name `/dev/null`: the removal comes first, since it would
+/// otherwise take an inherited `GIT_CONFIG_GLOBAL` and the pin with it. `HOME` stays inherited,
+/// since a `~` in a bind expands against it. A test that wants a configuration sets it
+/// afterwards, since [`Command::env`] keeps the last value.
+pub fn pin_host_git(cmd: &mut Command) -> &mut Command {
+    pin_host_git_over(cmd, std::env::vars_os())
+}
+
+/// [`pin_host_git`] over an explicit parent environment, so a test can hand it the variables a git
+/// hook or a shell would export.
+pub fn pin_host_git_over(
+    cmd: &mut Command,
+    parent: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> &mut Command {
+    use std::os::unix::ffi::OsStrExt as _;
+    for (key, _) in parent {
+        if key.as_bytes().starts_with(b"GIT_") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+}
+
 /// Hold an `sbx` a test runs to what the test names, rather than to what the environment of whoever
 /// runs the suite carries. Every shared launcher goes through it: [`sbx`], [`isolated_sbx`] and
 /// [`project::Project::cmd_in`].
@@ -435,8 +472,11 @@ pub fn sh_word(word: &str) -> String {
 /// the data home a fixture names is never read, and the test reads and writes that machine's
 /// data directory instead. A test that needs the variable sets it afterwards, since
 /// [`Command::env`] keeps the last value.
+///
+/// The host's git is held as [`pin_host_git`] says.
 pub fn pin_inherited_environment(cmd: &mut Command) -> &mut Command {
-    cmd.env("LC_ALL", "C.UTF-8")
+    pin_host_git(cmd)
+        .env("LC_ALL", "C.UTF-8")
         .env_remove("LANG")
         .env_remove("SBX_DATA_DIR")
 }
@@ -446,8 +486,8 @@ pub fn pin_inherited_environment(cmd: &mut Command) -> &mut Command {
 /// The global config is isolated the way the launching suites isolate theirs: a fixed empty
 /// directory under the test tree. Without it, a verb that reads the global config — the apps a
 /// completion offers, the profiles a listing names — answers out of the developer's own
-/// `~/.config/sbx`, and the assertion then measures that machine. The locale and the data directory
-/// are held as [`pin_inherited_environment`] says.
+/// `~/.config/sbx`, and the assertion then measures that machine. The locale, the data directory
+/// and the host's git are held as [`pin_inherited_environment`] says.
 pub fn sbx(args: &[&str]) -> Output {
     sbx_command(args).output().expect("spawn sbx")
 }
@@ -466,7 +506,7 @@ pub fn sbx_command(args: &[&str]) -> Command {
 /// under the test tree, `<prefix>isolated-config` and `<prefix>isolated-state`, rather than from the
 /// developer's own. A launch in a project that carries a config otherwise looks its trust marker up
 /// in their `~/.local/state/sbx`, and a cage would answer in their locale, which is held, with the
-/// data directory, as [`pin_inherited_environment`] says.
+/// data directory and the host's git, as [`pin_inherited_environment`] says.
 ///
 /// A variable the caller sets again afterwards wins, since [`Command::env`] keeps the last value.
 pub fn isolated_sbx(prefix: &str) -> Command {

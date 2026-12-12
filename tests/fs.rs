@@ -1333,7 +1333,7 @@ fn what_appeared_in_the_projects_git_is_named_after_the_session() {
     )
     .unwrap();
     let run = |script: &str| {
-        Command::new(env!("CARGO_BIN_EXE_sbx"))
+        common::pin_host_git(&mut Command::new(env!("CARGO_BIN_EXE_sbx")))
             .args(["run", "--", "sh", "-c", script])
             .current_dir(root)
             .env("XDG_DATA_HOME", data.path())
@@ -1404,7 +1404,7 @@ fn a_submodule_repository_added_in_the_session_is_named_after_it() {
     let script = "git init -q emb \
         && git -c user.name=t -c user.email=t@t -C emb commit -q --allow-empty -m e \
         && git add emb 2>/dev/null && echo ADDED";
-    let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+    let out = common::pin_host_git(&mut Command::new(env!("CARGO_BIN_EXE_sbx")))
         .args(["run", "--", "sh", "-c", script])
         .current_dir(root)
         .env("XDG_DATA_HOME", data.path())
@@ -1871,7 +1871,7 @@ fn test_fs_holds_nothing_in_a_bind_that_holds_the_global_git_configuration() {
 }
 
 /// What the mask holds in a project does not depend on the `~/.gitconfig` of whoever runs the
-/// suite: the fixture holds the host's git to the global configuration under its config home.
+/// suite: the fixture holds the host's git to no global configuration.
 ///
 /// A home whose `.gitconfig` points `core.hooksPath` at a directory of the project makes the
 /// host's git name that directory, and sbx holds it read-only: the run that lets git read that
