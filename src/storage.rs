@@ -2011,10 +2011,7 @@ pub(crate) fn fs_kind(path: &Path) -> Option<FsKind> {
     if unsafe { libc::statfs(c_path.as_ptr(), &mut st) } != 0 {
         return None;
     }
-    // The magic is a 32-bit constant; masking to 32 bits makes the comparison identical whether
-    // `f_type` is signed (glibc) or unsigned (musl).
-    let magic = (st.f_type as u64 & 0xffff_ffff) as u32;
-    Some(match magic {
+    Some(match superblock_magic(&st) {
         0x9123_683E => FsKind::Btrfs,
         0x2FC1_2FC1 => FsKind::Zfs,
         0xCA45_1A4E => FsKind::Bcachefs,
@@ -2023,6 +2020,26 @@ pub(crate) fn fs_kind(path: &Path) -> Option<FsKind> {
         0x0102_1994 => FsKind::Tmpfs,
         other => FsKind::Other(other),
     })
+}
+
+/// The superblock magic of the filesystem that holds the open file `fd`, read as [`fs_kind`] reads
+/// it for a path. `None` when the call fails.
+pub(crate) fn fs_magic_of(fd: std::os::fd::BorrowedFd<'_>) -> Option<u32> {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: `statfs` is integer counters and an `fsid_t` of integers, so all-zero is a valid
+    // value; the call below overwrites it before `f_type` is read.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a live descriptor and a zeroed struct the call fills in.
+    if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut st) } != 0 {
+        return None;
+    }
+    Some(superblock_magic(&st))
+}
+
+/// The magic in `st`, a 32-bit constant: masking to 32 bits makes the comparison identical whether
+/// `f_type` is signed (glibc) or unsigned (musl).
+fn superblock_magic(st: &libc::statfs) -> u32 {
+    (st.f_type as u64 & 0xffff_ffff) as u32
 }
 
 /// The filesystem holding `path`, or — if it does not exist yet — the nearest ancestor that

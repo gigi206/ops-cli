@@ -5,7 +5,7 @@
 //! need. One question answered in one place, touching neither policy nor the content lens.
 
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Replace the shortest prefix of `path` that is a symlink with what it points at.
 ///
@@ -19,6 +19,10 @@ use std::path::PathBuf;
 /// this process. The kernel keeps such links at the `/proc` root (`mounts` is `self/mounts`,
 /// `net` is `self/net`), and a distribution's `/etc/mtab` is `../proc/self/mounts`. Those are
 /// spliced in where the link stood, after the directory that holds it, as the kernel splices them.
+///
+/// A link with an absolute target that ends the path names the object the walk lands on, and its
+/// text is spliced only off a procfs ([`link_text_off_procfs`]). With more path after it, a procfs
+/// link is spliced as text: `/proc/self/root` reads `/`, and what follows is walked from there.
 pub(super) fn splice_first_link(pid: u32, dirfd: libc::c_int, path: &str) -> Option<String> {
     let cuts = path
         .match_indices('/')
@@ -26,10 +30,14 @@ pub(super) fn splice_first_link(pid: u32, dirfd: libc::c_int, path: &str) -> Opt
         .filter(|&at| at > 0)
         .chain(std::iter::once(path.len()));
     for cut in cuts {
-        let Ok(target) = std::fs::read_link(open_target_path(pid, dirfd, &path[..cut])) else {
+        let spelled = open_target_path(pid, dirfd, &path[..cut]);
+        let Ok(target) = std::fs::read_link(&spelled) else {
             continue;
         };
-        let target = target.to_str()?;
+        let mut target = target.into_os_string().into_string().ok()?;
+        if cut == path.len() && target.starts_with('/') {
+            target = link_text_off_procfs(&spelled)?;
+        }
         if target.starts_with('/') {
             return Some(format!("{target}{}", &path[cut..]));
         }
@@ -43,6 +51,49 @@ pub(super) fn splice_first_link(pid: u32, dirfd: libc::c_int, path: &str) -> Opt
         return Some(format!("{holder}{target}{}", &path[cut..]));
     }
     None
+}
+
+/// The superblock magic of a procfs.
+const PROC_SUPER_MAGIC: u32 = 0x9fa0;
+
+/// The text of the link `spelled` names, read from a descriptor that holds the link itself, or
+/// `None` when that link belongs to a procfs or cannot be read.
+///
+/// A procfs link to a descriptor, a mapping or an executable is no text the kernel follows: it
+/// jumps to the object, and its text only renders where that object was found — `<name> (deleted)`
+/// once the name is gone, a name the cage is free to create and point anywhere. The filesystem is
+/// asked of the descriptor the text is then read from, so the answer and the text are about one
+/// inode.
+fn link_text_off_procfs(spelled: &Path) -> Option<String> {
+    use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
+    let cpath = std::ffi::CString::new(spelled.as_os_str().as_encoded_bytes()).ok()?;
+    // SAFETY: `cpath` is a live NUL-terminated path for the duration of the call.
+    let raw = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return None;
+    }
+    // SAFETY: `raw` is a fresh descriptor owned by nothing else; `link` closes it.
+    let link = unsafe { OwnedFd::from_raw_fd(raw) };
+    if crate::storage::fs_magic_of(link.as_fd())? == PROC_SUPER_MAGIC {
+        return None;
+    }
+    let mut text = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: an empty path reads the link `link` holds, into `text`, live for its whole length.
+    let len = unsafe {
+        libc::readlinkat(
+            link.as_raw_fd(),
+            c"".as_ptr(),
+            text.as_mut_ptr().cast(),
+            text.len(),
+        )
+    };
+    text.truncate(usize::try_from(len).ok().filter(|&len| len < text.len())?);
+    String::from_utf8(text).ok()
 }
 
 /// The caller's own `/proc` entry, when a path arrives there through a link rather than naming it.

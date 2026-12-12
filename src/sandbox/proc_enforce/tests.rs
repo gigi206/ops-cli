@@ -789,6 +789,56 @@ fn a_chain_of_links_is_followed_as_far_as_the_kernel_would() {
     );
 }
 
+/// A descriptor named outright is left to the walk, which lands on the object it holds, and is
+/// never read for the name its link shows.
+///
+/// `/proc/<pid>/fd/<n>` reads as `<name> (deleted)` once the file's name is gone, and that is a
+/// name anyone may create: read as text, it led the chase to a link planted under it, and on to
+/// whatever that link named — `/proc/self/fd/1` here. A procfs link with more path after it is
+/// still spliced: `/proc/self/root` reads `/`, and `/dev/fd` after it is a link of its own.
+///
+/// The control is the planted name itself, a link off procfs, spliced as ever.
+#[test]
+fn a_descriptor_named_outright_is_not_read_for_the_name_its_link_shows() {
+    use std::os::fd::AsRawFd as _;
+    let me = std::process::id();
+    let (tgid, _) = caller_ids_in_cage(me).expect("this process has its own ids");
+    let at = libc::AT_FDCWD;
+    let dir = TmpDir::new();
+    let canonical = std::fs::canonicalize(dir.path()).expect("canonical fixture root");
+    let gone = canonical.join("x");
+    std::fs::write(&gone, "#!/bin/sh\n").expect("write the file");
+    let held = std::fs::File::open(&gone).expect("open the file");
+    std::fs::remove_file(&gone).expect("remove its name");
+    let named = format!("/proc/self/fd/{}", held.as_raw_fd());
+    let shown = format!("{} (deleted)", gone.display());
+    assert_eq!(
+        std::fs::read_link(&named).ok(),
+        Some(PathBuf::from(&shown)),
+        "the premise: the link shows a name that is gone"
+    );
+    std::os::unix::fs::symlink("/proc/self/fd/1", &shown).expect("plant the shown name");
+    assert_eq!(
+        splice_first_link(me, at, &named),
+        None,
+        "the descriptor is not spliced as the name it shows"
+    );
+    assert!(
+        proc_self_behind_a_link(me, at, &named).is_none(),
+        "and nothing is reached through that name"
+    );
+    assert_eq!(
+        proc_self_behind_a_link(me, at, "/proc/self/root/dev/fd/1").map(|target| target.path),
+        Some(PathBuf::from(format!("/proc/{me}/root/proc/{tgid}/fd/1"))),
+        "a procfs link with more path after it is still spliced"
+    );
+    assert_eq!(
+        splice_first_link(me, at, &shown).as_deref(),
+        Some("/proc/self/fd/1"),
+        "the control: a link off procfs that ends the path is spliced"
+    );
+}
+
 #[test]
 fn the_umask_line_is_read_as_the_octal_it_is_written_in() {
     // `status` writes the mask in octal without a prefix, so reading it as decimal turns `0022`
@@ -5171,21 +5221,82 @@ fn a_denied_interpreter_does_not_run_behind_a_link_this_supervisor_follows_to_it
             "`./a` is refused: {decided:?}"
         );
     }
+    let beside = format!("{script}cd '{{cage}}'\n");
     for pids in [Pids::Shared, Pids::Own] {
-        for policy in [&elsewhere, &denied] {
-            let (code, ring) = run_in_cage_as(pids, script, "{cage}/nope", policy, |_| {})
-                .expect("the cage stood up a moment ago");
-            let decided = verdicts(ring);
-            assert_eq!(
-                code,
-                Some(127),
-                "a miss ({pids:?}) keeps the shell's own exit"
-            );
-            assert!(
-                decided.iter().all(|v| v != "deny"),
-                "a miss ({pids:?}) is refused by nothing: {decided:?}"
-            );
+        for (setup, missing) in [(script, "{cage}/nope"), (beside.as_str(), "./nope")] {
+            for policy in [&elsewhere, &denied] {
+                let (code, ring) = run_in_cage_as(pids, setup, missing, policy, |_| {})
+                    .expect("the cage stood up a moment ago");
+                let decided = verdicts(ring);
+                assert_eq!(
+                    code,
+                    Some(127),
+                    "a miss `{missing}` ({pids:?}) keeps the shell's own exit"
+                );
+                assert!(
+                    decided.iter().all(|v| v != "deny"),
+                    "a miss `{missing}` ({pids:?}) is refused by nothing: {decided:?}"
+                );
+            }
         }
+    }
+}
+
+/// A denied interpreter does not run behind a descriptor whose name is gone, whatever that name
+/// now leads to.
+///
+/// The script is held open at 5 and its name removed, so the link at `fd/5` reads as
+/// `<name> (deleted)`; a link planted under that name leads to a file with no `#!` line, held at 6.
+/// Read as text, the descriptor led the head read to 6 and the script ran with `sh` denied:
+/// through `self` in either pid namespace, as `/proc/1/fd/5` from a pid namespace of the cage's
+/// own, and relative to `/proc`. The kernel jumps to the object 5 holds, and the head read lands
+/// there too.
+#[test]
+fn a_denied_interpreter_does_not_run_behind_a_descriptor_whose_name_is_gone() {
+    need_host_programs!("/bin/sh");
+    let held = "printf '#!/bin/sh\\nexit 7\\n' > '{cage}/s'\n\
+                chmod 755 '{cage}/s'\n\
+                echo x > '{cage}/t'\n\
+                exec 5< '{cage}/s' 6< '{cage}/t'\n\
+                rm '{cage}/s'\n\
+                ln -s /proc/self/fd/6 '{cage}/s (deleted)'\n";
+    let from_proc = format!("{held}cd /proc\n");
+    let forms = [
+        (Pids::Shared, held, "/proc/self/fd/5"),
+        (Pids::Own, held, "/proc/self/fd/5"),
+        (Pids::Own, held, "/proc/1/fd/5"),
+        (Pids::Shared, from_proc.as_str(), "self/fd/5"),
+        (Pids::Own, from_proc.as_str(), "self/fd/5"),
+    ];
+    let elsewhere = ProcPolicy::new(ProcMode::Enforce, &[], &["/bin/nonexistent".to_string()]);
+    let denied = ProcPolicy::new(ProcMode::Enforce, &[], &["sh".to_string()]);
+    for (pids, setup, target) in forms {
+        let Some((code, _)) = run_in_cage_as(pids, setup, target, &elsewhere, |_| {}) else {
+            skip_incapable!("skipping the descriptor walks: need `unshare` and a usable userns");
+            return;
+        };
+        assert_eq!(
+            code,
+            Some(7),
+            "`{target}` ({pids:?}) must really run the held script, or nothing is measured"
+        );
+        let (code, ring) = run_in_cage_as(pids, setup, target, &denied, |_| {})
+            .expect("the cage stood up a moment ago");
+        let decided: Vec<_> = ring
+            .snapshot(None)
+            .events
+            .into_iter()
+            .map(|e| e.verdict)
+            .collect();
+        assert_ne!(
+            code,
+            Some(7),
+            "`{target}` ({pids:?}) ran a denied interpreter: {decided:?}"
+        );
+        assert!(
+            decided.iter().any(|v| v == "deny"),
+            "`{target}` ({pids:?}): and the refusal is recorded: {decided:?}"
+        );
     }
 }
 
@@ -6015,6 +6126,71 @@ fn a_path_under_the_callers_entry_that_leaves_procfs_gets_no_waiver() {
              {answers:?}"
         );
     }
+}
+
+/// A descriptor whose name is gone opens as the object it holds, never as the name its link shows.
+///
+/// The cage holds a file at 5 and removes its name, so the link at `fd/5` reads as
+/// `<name> (deleted)`, and it plants a link under that name to its descriptor 6. Read as text, the
+/// name would hand over 6. Each spelling is checked to be served the very object 5 holds; the
+/// control is 6 named outright.
+#[test]
+fn a_descriptor_whose_name_is_gone_opens_as_the_object_it_holds() {
+    use std::os::unix::fs::MetadataExt as _;
+    let dir = TmpDir::new();
+    let canonical = std::fs::canonicalize(dir.path()).expect("canonical fixture root");
+    let (s, t) = (canonical.join("s"), canonical.join("t"));
+    let shown = canonical.join("s (deleted)");
+    let setup = format!(
+        "echo one > {s}\necho two > {t}\nexec 5< {s} 6< {t}\nrm {s}\nln -s /proc/self/fd/6 {shown}",
+        s = sh_word(&s),
+        t = sh_word(&t),
+        shown = sh_word(&shown),
+    );
+    let (cage, pid) = match cage_with_its_own_pids(dir.path(), &setup) {
+        Ok(cage) => cage,
+        Err(why) => {
+            skip_incapable!("skipping the cage walk: {why}");
+            return;
+        }
+    };
+    let id = |meta: std::fs::Metadata| (meta.dev(), meta.ino());
+    let of_cage = |n: i32| {
+        std::fs::metadata(format!("/proc/{pid}/fd/{n}"))
+            .map(id)
+            .ok()
+    };
+    let (five, six) = (of_cage(5), of_cage(6));
+    let shows = std::fs::read_link(format!("/proc/{pid}/fd/5")).ok();
+    let lens = reaching_lens(dir.path());
+    let answer = |name: &str| {
+        let outcome = open_is_refused(&lens, pid, libc::AT_FDCWD, name);
+        let what = outcome
+            .probe
+            .as_ref()
+            .and_then(|probe| probe.metadata().ok())
+            .map(id);
+        (outcome.refused, outcome.errno, what)
+    };
+    let held: Vec<_> = ["/proc/self/fd/5", "/proc/1/fd/5", "self/fd/5"]
+        .into_iter()
+        .map(|name| (name, answer(name)))
+        .collect();
+    let control = answer("/proc/self/fd/6");
+    drop(cage);
+    assert!(
+        five.is_some() && six.is_some() && five != six,
+        "the premise: the cage holds two files"
+    );
+    assert_eq!(
+        shows,
+        Some(shown),
+        "the premise: 5 shows a name that is gone"
+    );
+    for (name, got) in held {
+        assert_eq!(got, (false, None, five), "`{name}` is the object 5 holds");
+    }
+    assert_eq!(control, (false, None, six), "the control: 6 named outright");
 }
 
 /// A link into `/proc/self` opens the cage's own descriptor, never this process's.
