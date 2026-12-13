@@ -1651,9 +1651,10 @@ fn connect_bounded(socket: &Path) -> io::Result<UnixStream> {
 /// Every verb sent there is asked from the host, where its server is sbx's own supervisor, which
 /// refuses a client outside its namespace in turn; the command line refuses those verbs inside a
 /// cage. A socket a cage could put where a session's belongs, should a view of it ever be writable,
-/// would otherwise be believed about what runs and what ran, and be handed the stop. The cage's own
-/// socket takes no such check ([`client`]): its client runs in the cage, whose namespace its
-/// server is outside of by design.
+/// would otherwise be believed about what runs and what ran, and be handed the stop. The cage's
+/// socket is checked the same way when it is reached from the host ([`client::Reach`]); reached
+/// from inside the cage, through the socket the environment names, its server is outside the
+/// cage's namespace by design.
 fn connect_host(socket: &Path) -> io::Result<UnixStream> {
     let stream = connect_bounded(socket)?;
     super::peer::check_server(&stream)?;
@@ -1916,9 +1917,33 @@ pub(crate) mod client {
         pub(crate) fields: Vec<String>,
     }
 
+    /// Where a client reaches the plane from, which decides whether it asks where the plane's
+    /// server runs.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Reach {
+        /// A session resolved on this host. Its server is sbx's own supervisor, in this PID
+        /// namespace, and one outside it is refused ([`super::super::peer::check_server`]), as on
+        /// the host-only socket ([`super::connect_host`]): a socket a cage could put where a
+        /// session's belongs would otherwise be handed the parameters and environment of a run.
+        Host,
+        /// The plane `$SBX_TASK_SOCKET` names, from inside a cage. Its server is the supervisor,
+        /// outside the cage's namespace by design, so nothing is asked of it.
+        Environment,
+    }
+
+    impl Reach {
+        /// Refuse `stream` when this reach expects its server in this PID namespace and it is not.
+        fn check(self, stream: &UnixStream) -> io::Result<()> {
+            match self {
+                Reach::Host => super::super::peer::check_server(stream),
+                Reach::Environment => Ok(()),
+            }
+        }
+    }
+
     /// Ask the plane for its task inventory.
-    pub(crate) fn list(socket: &Path) -> io::Result<Vec<TaskRow>> {
-        let lines = exchange(socket, "LIST", &[])?;
+    pub(crate) fn list(socket: &Path, reach: Reach) -> io::Result<Vec<TaskRow>> {
+        let lines = exchange(socket, reach, "LIST", &[])?;
         Ok(lines
             .iter()
             .filter_map(|l| l.strip_prefix("task "))
@@ -1933,8 +1958,8 @@ pub(crate) mod client {
     }
 
     /// Ask the plane for the credential inventory — names and descriptions, never values.
-    pub(crate) fn secrets(socket: &Path) -> io::Result<Vec<String>> {
-        let lines = exchange(socket, "SECRETS", &[])?;
+    pub(crate) fn secrets(socket: &Path, reach: Reach) -> io::Result<Vec<String>> {
+        let lines = exchange(socket, reach, "SECRETS", &[])?;
         Ok(lines
             .iter()
             .filter_map(|l| l.strip_prefix("secret ").map(str::to_string))
@@ -1944,11 +1969,14 @@ pub(crate) mod client {
     /// Invoke a task and parse the structured result.
     pub(crate) fn run(
         socket: &Path,
+        reach: Reach,
         name: &str,
         params: &BTreeMap<String, String>,
         env: &BTreeMap<String, String>,
     ) -> io::Result<RunResult> {
-        invoke(UnixStream::connect(socket)?, "RUN", name, params, env)
+        let stream = UnixStream::connect(socket)?;
+        reach.check(&stream)?;
+        invoke(stream, "RUN", name, params, env)
     }
 
     /// Start a task without waiting for it: the answer carries the invocation's id and nothing else.
@@ -2215,8 +2243,14 @@ pub(crate) mod client {
 
     /// Send a payload-free command and return its response lines (without the trailing `ok`), an
     /// answer cut before that `ok` being an error ([`crate::sandbox::reply`]).
-    fn exchange(socket: &Path, command: &str, payload: &[String]) -> io::Result<Vec<String>> {
+    fn exchange(
+        socket: &Path,
+        reach: Reach,
+        command: &str,
+        payload: &[String],
+    ) -> io::Result<Vec<String>> {
         let mut stream = connect_bounded(socket)?;
+        reach.check(&stream)?;
         writeln!(stream, "{command}")?;
         for line in payload {
             writeln!(stream, "{line}")?;

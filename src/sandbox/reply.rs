@@ -299,9 +299,11 @@ mod tests {
             ("task INFO", |s| {
                 task_control::read_info(s, "sync").map(drop)
             }),
-            ("task LIST", |s| task_control::client::list(s).map(drop)),
+            ("task LIST", |s| {
+                task_control::client::list(s, task_control::client::Reach::Host).map(drop)
+            }),
             ("task SECRETS", |s| {
-                task_control::client::secrets(s).map(drop)
+                task_control::client::secrets(s, task_control::client::Reach::Host).map(drop)
             }),
         ];
         // What each shape must give: `Some(true)` a whole answer, `Some(false)` a cut one, `None`

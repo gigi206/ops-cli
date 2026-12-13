@@ -495,7 +495,7 @@ fn a_reader_gives_up_on_a_plane_that_never_answers() {
         ("stop", |s| stop_invocation(s, 1).map(drop)),
         ("status", |s| read_status(s).map(drop)),
         ("result", |s| client::result(s, 1).map(drop)),
-        ("list", |s| client::list(s).map(drop)),
+        ("list", |s| client::list(s, client::Reach::Host).map(drop)),
     ];
     let (done, finished) = std::sync::mpsc::channel();
     for (name, read) in readers {
@@ -1296,6 +1296,7 @@ fn a_finishing_foreground_invocation_is_never_reported_as_one_that_never_ran() {
         let caller = std::thread::spawn(move || {
             client::run(
                 &cage,
+                client::Reach::Host,
                 "probe",
                 &BTreeMap::from([("sql".to_string(), AWKWARD.to_string())]),
                 &BTreeMap::new(),
@@ -1645,6 +1646,7 @@ fn an_invocation_error_says_it_may_have_run_once_the_plane_read_the_whole_reques
         };
         let got = client::run(
             &socket,
+            client::Reach::Host,
             "probe",
             &BTreeMap::from([("sql".to_string(), sql)]),
             &BTreeMap::new(),
@@ -1755,6 +1757,7 @@ fn a_result_tells_running_from_foreground_from_unknown() {
     let attached = std::thread::spawn(move || {
         client::run(
             &cage,
+            client::Reach::Host,
             "probe",
             &BTreeMap::from([("sql".to_string(), AWKWARD.to_string())]),
             &BTreeMap::new(),
@@ -1829,6 +1832,7 @@ fn a_running_invocation_is_stopped_by_the_id_status_shows() {
     let caller = std::thread::spawn(move || {
         client::run(
             &cage,
+            client::Reach::Host,
             "probe",
             &BTreeMap::from([("sql".to_string(), AWKWARD.to_string())]),
             &BTreeMap::new(),
@@ -1900,6 +1904,7 @@ fn info_shows_what_an_invocation_runs_and_never_what_it_carries() {
     let caller = std::thread::spawn(move || {
         client::run(
             &cage,
+            client::Reach::Host,
             "probe",
             &BTreeMap::from([("sql".to_string(), AWKWARD.to_string())]),
             &BTreeMap::new(),
@@ -1995,6 +2000,7 @@ fn a_stop_tells_a_finished_invocation_from_an_unknown_one() {
     // and is recorded either way.
     let _ = client::run(
         &plane.cage_socket,
+        client::Reach::Host,
         "probe",
         &BTreeMap::from([("sql".to_string(), AWKWARD.to_string())]),
         &BTreeMap::new(),
@@ -3092,14 +3098,14 @@ fn a_status_answered_with_an_error_is_reported_and_not_read_as_idle() {
     assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
 }
 
-/// A host-only socket served from another PID namespace, as a cage would serve one it put where a
-/// session's belongs, is refused before anything is written to it, by every verb asked from the
-/// host. The cage's side is not checked: its client runs in the cage, whose namespace its server is
-/// outside of by design.
+/// A plane socket served from another PID namespace, as a cage would serve one it put where a
+/// session's belongs, is refused before anything is written to it by every verb asked from the
+/// host, on the host-only socket and on the cage's alike. The plane the environment names, reached
+/// from inside a cage, is not checked: its server is outside the cage's namespace by design.
 #[test]
-fn a_host_socket_served_from_another_pid_namespace_is_refused() {
+fn a_task_socket_served_from_another_pid_namespace_is_refused_from_the_host() {
     let data = TmpDir::new();
-    let socket = data.join("log.sock");
+    let socket = data.join("plane.sock");
     let _server = match crate::testutil::served_from_another_pid_namespace(&socket) {
         Ok(server) => server,
         Err(why) => {
@@ -3112,7 +3118,8 @@ fn a_host_socket_served_from_another_pid_namespace_is_refused() {
             && e.to_string().contains("outside this PID namespace")
     };
     let none = BTreeMap::new();
-    let host: [(&str, io::Result<()>); 7] = [
+    let host = client::Reach::Host;
+    let asked: [(&str, io::Result<()>); 10] = [
         ("log", read_log(&socket).map(drop)),
         ("entries", read_entries(&socket, None).map(drop)),
         ("status", read_status(&socket).map(drop)),
@@ -3123,13 +3130,19 @@ fn a_host_socket_served_from_another_pid_namespace_is_refused() {
             "detach",
             client::run_detached(&socket, "x", &none, &none).map(drop),
         ),
+        ("list", client::list(&socket, host).map(drop)),
+        ("secrets", client::secrets(&socket, host).map(drop)),
+        (
+            "run",
+            client::run(&socket, host, "x", &none, &none).map(drop),
+        ),
     ];
-    for (verb, answer) in host {
+    for (verb, answer) in asked {
         assert!(answer.as_ref().is_err_and(refused), "{verb}: {answer:?}");
     }
-    let listed = client::list(&socket);
+    let listed = client::list(&socket, client::Reach::Environment);
     assert!(
         !listed.as_ref().is_err_and(refused),
-        "the cage's side is not checked: {listed:?}"
+        "the plane the environment names is not checked: {listed:?}"
     );
 }

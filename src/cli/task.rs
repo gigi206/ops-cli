@@ -73,6 +73,15 @@ struct Plane {
 }
 
 impl Plane {
+    /// Where this plane is reached from: a session resolved on this host, which has a host-only
+    /// socket, or the one plane the environment names inside a cage, which has none.
+    fn reach(&self) -> client::Reach {
+        match self.host {
+            Some(_) => client::Reach::Host,
+            None => client::Reach::Environment,
+        }
+    }
+
     /// Print which session answered, above the listing it answered with.
     fn announce(&self) {
         let Some((pid, project)) = &self.session else {
@@ -367,7 +376,7 @@ fn task_list(args: &[OsString]) -> ExitCode {
         Ok(p) => p,
         Err(code) => return code,
     };
-    let all = match gather(&planes, "list", |p| client::list(&p.socket)) {
+    let all = match gather(&planes, "list", |p| client::list(&p.socket, p.reach())) {
         Ok(rows) => rows,
         Err(code) => return code,
     };
@@ -619,7 +628,9 @@ fn task_secrets(args: &[OsString]) -> ExitCode {
         Ok(p) => p,
         Err(code) => return code,
     };
-    let all = match gather(&planes, "secrets", |p| client::secrets(&p.socket)) {
+    let all = match gather(&planes, "secrets", |p| {
+        client::secrets(&p.socket, p.reach())
+    }) {
         Ok(rows) => rows,
         Err(code) => return code,
     };
@@ -765,7 +776,7 @@ fn task_run(args: &[OsString]) -> ExitCode {
     };
     // No announcement here, unlike the listings: `run` returns the command's own streams, and a line
     // of sbx's own above them would end up in whatever the caller piped this into.
-    let result = match client::run(&plane.socket, &name, &params, &env) {
+    let result = match client::run(&plane.socket, plane.reach(), &name, &params, &env) {
         Ok(r) => r,
         Err(e) if client::may_have_run(&e) => {
             return answer_stopped_early("the operation may have run; its result is unknown.");
@@ -1822,7 +1833,7 @@ fn refuse_undeclared(planes: &[Plane], verb: &str, operation: &str) -> Option<Ex
     let mut known: Vec<String> = Vec::new();
     let mut unread: Vec<(&Plane, std::io::Error)> = Vec::new();
     for plane in planes {
-        match client::list(&plane.inventory) {
+        match client::list(&plane.inventory, plane.reach()) {
             Ok(rows) => known.extend(rows.into_iter().map(|r| r.name)),
             Err(e) if sandbox::control::session_gone(&e) => {}
             Err(e) => unread.push((plane, e)),
@@ -2108,6 +2119,26 @@ mod tests {
         // The crossing side is what a cage may reach, and both entry points still give it.
         assert!(plane_for(None, "run", Side::Cage).is_ok());
         assert!(planes_for(None, "ls", Side::Cage).is_ok());
+    }
+
+    /// A plane resolved on this host asks where its server runs, on the cage's socket as on the
+    /// host-only one; the plane the environment names, from inside a cage, does not, its server
+    /// being outside the cage's namespace by design ([`client::Reach`]).
+    #[test]
+    fn a_plane_resolved_on_the_host_checks_its_server_and_the_named_one_does_not() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let data = TmpDir::new();
+        let layout = store::Layout::under(data.path());
+        for side in [Side::Cage, Side::Host] {
+            assert_eq!(one_plane(&layout, 7, side).reach(), client::Reach::Host);
+        }
+        let _lock = env_lock();
+        let _sock = EnvVar::set(TASK_SOCKET_ENV, "/run/sbx-task/control.sock");
+        let named = env_plane(None, "ls").ok().flatten();
+        assert_eq!(
+            named.map(|plane| plane.reach()),
+            Some(client::Reach::Environment)
+        );
     }
 
     /// A name the task plane does not know is a usage error (2), the exit every verb gives a name
