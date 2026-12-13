@@ -602,10 +602,10 @@ fn exec_verdict(
                 .filter(|p| !p.is_empty())
         });
     if let Some(written) = named {
-        // Folded to the spelling the kernel will resolve before either the decision or the record is
-        // taken from it: the policy's own gate folds what it matches, and this is what keeps the
-        // ring — the run's account of what was decided — showing the same path the rules were read
-        // against, rather than the one a cage chose to write.
+        // Folded before either the decision or the record is taken from it: the policy's own gate
+        // folds what it matches, and this is what keeps the ring — the run's account of what was
+        // decided — showing the same path the rules were read against, rather than the one a cage
+        // chose to write.
         //
         // The file itself is read by the spelling written, which is the one the kernel opens: it
         // follows a link before the `..` after it climbs, and the folded spelling then names
@@ -692,8 +692,7 @@ fn exec_verdict(
                         let mut chain = vec![interp];
                         let mut stricter = verdict;
                         while let Some(cur) = chain.last().cloned() {
-                            let named = crate::proc_policy::lexical_path(&cur);
-                            stricter = stricter.stricter(decide_target(cx, caller, pid, &named));
+                            stricter = stricter.stricter(decide_target(cx, caller, pid, &cur));
                             // Read the way the notified path's own head was read, by the spelling
                             // written rather than the folded one a rule reads. An interpreter is
                             // absolute by construction ([`crate::proc_policy::shebang_interpreter`]),

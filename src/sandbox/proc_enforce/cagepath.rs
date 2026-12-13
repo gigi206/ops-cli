@@ -37,10 +37,12 @@ pub(super) fn splice_first_link(pid: u32, dirfd: libc::c_int, path: &str) -> Opt
         };
         let mut target = target.into_os_string().into_string().ok()?;
         if target.starts_with('/') {
-            let Some(text) = link_text_off_procfs(&spelled) else {
-                continue;
-            };
-            target = text;
+            // A link that read a moment ago and not now is one the search cannot vouch for, so it
+            // gives up rather than step over a link it knows nothing about.
+            match link_text_off_procfs(&spelled)? {
+                LinkText::Procfs => continue,
+                LinkText::Text(text) => target = text,
+            }
         }
         if target.starts_with('/') {
             return Some(format!("{target}{}", &path[cut..]));
@@ -60,15 +62,23 @@ pub(super) fn splice_first_link(pid: u32, dirfd: libc::c_int, path: &str) -> Opt
 /// The superblock magic of a procfs.
 const PROC_SUPER_MAGIC: u32 = 0x9fa0;
 
+/// What the link `spelled` names reads as, from a descriptor that holds the link itself.
+enum LinkText {
+    /// The link's target, off a procfs.
+    Text(String),
+    /// A procfs link, which the walk takes to its object rather than to its text.
+    Procfs,
+}
+
 /// The text of the link `spelled` names, read from a descriptor that holds the link itself, or
-/// `None` when that link belongs to a procfs or cannot be read, and is left to the walk.
+/// [`LinkText::Procfs`] when that link belongs to a procfs; `None` when it cannot be read.
 ///
 /// A procfs link to a descriptor, a mapping or an executable is no text the kernel follows: it
 /// jumps to the object, and its text only renders where that object was found — `<name> (deleted)`
 /// once the name is gone, a name the cage is free to create and point anywhere. The filesystem is
 /// asked of the descriptor the text is then read from, so the answer and the text are about one
 /// inode.
-fn link_text_off_procfs(spelled: &Path) -> Option<String> {
+fn link_text_off_procfs(spelled: &Path) -> Option<LinkText> {
     use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
     let cpath = std::ffi::CString::new(spelled.as_os_str().as_encoded_bytes()).ok()?;
     // SAFETY: `cpath` is a live NUL-terminated path for the duration of the call.
@@ -84,7 +94,7 @@ fn link_text_off_procfs(spelled: &Path) -> Option<String> {
     // SAFETY: `raw` is a fresh descriptor owned by nothing else; `link` closes it.
     let link = unsafe { OwnedFd::from_raw_fd(raw) };
     if crate::storage::fs_magic_of(link.as_fd())? == PROC_SUPER_MAGIC {
-        return None;
+        return Some(LinkText::Procfs);
     }
     let mut text = vec![0u8; libc::PATH_MAX as usize];
     // SAFETY: an empty path reads the link `link` holds, into `text`, live for its whole length.
@@ -97,7 +107,7 @@ fn link_text_off_procfs(spelled: &Path) -> Option<String> {
         )
     };
     text.truncate(usize::try_from(len).ok().filter(|&len| len < text.len())?);
-    String::from_utf8(text).ok()
+    String::from_utf8(text).ok().map(LinkText::Text)
 }
 
 /// The caller's own `/proc` entry, when a path arrives there through a link rather than naming it.

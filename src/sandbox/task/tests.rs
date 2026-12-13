@@ -1119,6 +1119,37 @@ fn a_script_commands_node_is_keyed_on_its_interpreter_folded() {
     );
 }
 
+/// A script whose `#!` line climbs with a `..` keys no node.
+///
+/// The line's word comes back as written, and a node key where a `..` remains is left to match
+/// nothing: folding it past a component that is a link would key a program other than the one the
+/// kernel runs, and grant it the node's list. Nor is the next link of the chain read through it, a
+/// `..` being no path a mapping of the cage can carry.
+#[test]
+fn a_script_whose_line_climbs_keys_no_node() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = crate::testutil::TmpDir::new();
+    let mut task = task();
+    task.cmd = vec!["/nix/store/demo/bin/report.sh".to_string()];
+    task.spawn = Some(vec!["less".to_string()]);
+    let engine = engine_with_store(root.path(), &["sh", "less"], vec![task.clone()]);
+    let script = root.path().join("nix/store/demo/bin/report.sh");
+    std::fs::write(&script, b"#!/nix/store/demo/bin/../bin/sh -e\nless\n").expect("the script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+
+    let policy = engine
+        .spawn_policy(&task, task.spawn.as_ref().unwrap(), &engine.base_env)
+        .expect("a policy");
+    assert_eq!(
+        policy.decide(
+            &["/nix/store/demo/bin/sh".to_string()],
+            "/nix/store/demo/bin/less"
+        ),
+        crate::proc_policy::Verdict::Deny,
+        "a key that kept its `..` matches no caller"
+    );
+}
+
 /// The same rule, for the nodes `[exec.<program>]` declares — which skipped it.
 ///
 /// `a_script_commands_node_is_keyed_on_the_interpreter_that_runs_it` holds the property for the
@@ -1177,6 +1208,35 @@ fn a_declared_scripts_node_is_keyed_on_its_interpreter_too() {
         Verdict::Allow,
         "and the interpreter it is entered as, or the declaration reads as a grant and behaves as \
          a denial"
+    );
+}
+
+/// A declared script's node is keyed on its interpreter folded, however the `#!` line spells it.
+#[test]
+fn a_declared_scripts_node_is_keyed_on_its_interpreter_folded() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = crate::testutil::TmpDir::new();
+    let mut task = task();
+    task.cmd = vec!["/bin/sh".to_string()];
+    task.spawn = Some(vec!["build.sh".to_string()]);
+    task.exec = [("build.sh".to_string(), vec!["psql".to_string()])]
+        .into_iter()
+        .collect();
+    let engine = engine_with_store(root.path(), &["sh", "psql", "build.sh"], vec![task.clone()]);
+    let script = root.path().join("nix/store/demo/bin/build.sh");
+    std::fs::write(&script, b"#!/nix/store/demo/bin//./sh\npsql\n").expect("the script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+
+    let policy = engine
+        .spawn_policy(&task, task.spawn.as_ref().unwrap(), &engine.base_env)
+        .expect("a policy");
+    assert_eq!(
+        policy.decide(
+            &["/nix/store/demo/bin/sh".to_string()],
+            "/nix/store/demo/bin/psql"
+        ),
+        crate::proc_policy::Verdict::Allow,
+        "the declared node governs the interpreter as the kernel reports it"
     );
 }
 
