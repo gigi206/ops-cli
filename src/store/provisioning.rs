@@ -408,7 +408,8 @@ fn is_store_path(s: &str) -> bool {
 /// nix entirely, so it works offline.
 ///
 /// The stamp records the out-link's target beside the digest, and [`reuse_built_expr`] requires both:
-/// this gcroot is shared with the `nix:` path, which writes the out-link and stamps nothing.
+/// this gcroot is shared with the `nix:` path, which writes the out-link too and stamps a pinned
+/// build under a key of its own ([`attr_build_key`]).
 pub(crate) fn provision_flake(
     nix: &Path,
     layout: &Layout,

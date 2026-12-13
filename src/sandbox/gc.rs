@@ -161,9 +161,12 @@ fn prune_gcroots(
 /// **Multi-output.** `nix build --out-link <name>` links *every* output of a derivation, so one
 /// `nix:` package roots `<name>` **and** siblings like `<name>-man`/`<name>-dev`. A sibling shares
 /// the `<name>-` prefix, so it is kept whenever its base package is declared — otherwise a live
-/// package's man/dev output would be deleted on every gc. A pruned prebuilt root's sibling `.expr`
-/// stamp (a plain file [`provision_expr`](crate::store::provision_expr) writes beside it) is removed with it; the
-/// stamp of a *kept* root is a non-symlink and is never touched. Destructive only when `prune`.
+/// package's man/dev output would be deleted on every gc. A pruned root's sibling `.expr` stamp is
+/// removed with it: a plain file the provisioners write beside a prebuilt root
+/// ([`provision_expr`](crate::store::provision_expr)) and beside a `nix:` or `flake:` one built
+/// from a pinned revision. Only a plain file is taken for it: a link of that name is the out-link
+/// of another package, one named `<name>.expr`. The stamp of a *kept* root is never touched, and
+/// nothing is removed unless `prune`.
 pub(crate) fn prune_project_package_roots(
     data_gcroots: &Path,
     id: &str,
@@ -198,12 +201,18 @@ pub(crate) fn prune_project_package_roots(
         let path = entry.path();
         if prune {
             if std::fs::remove_file(&path).is_ok() {
-                // Drop the sibling `.expr` stamp of a pruned prebuilt root so a re-add rebuilds clean
-                // rather than short-circuiting on a stamp whose out-link is gone. A `nix:` root has no
-                // such stamp, so this is a harmless no-op there.
+                // Drop the sibling `.expr` stamp of a pruned root so a re-add rebuilds clean rather
+                // than short-circuiting on a stamp whose out-link is gone. A link of that name is
+                // another package's out-link, which this walk judges on its own turn.
                 let mut stamp = path.clone().into_os_string();
                 stamp.push(".expr");
-                let _ = std::fs::remove_file(PathBuf::from(stamp));
+                let stamp = PathBuf::from(stamp);
+                if stamp
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.file_type().is_file())
+                {
+                    let _ = std::fs::remove_file(stamp);
+                }
                 removed.push(path);
             }
         } else {
@@ -4382,6 +4391,31 @@ mod tests {
 
         // An absent project directory is a clean no-op, never an error.
         assert!(prune_project_package_roots(&gcroots, "nope", &current, true).is_empty());
+    }
+
+    /// A pruned root's stamp is a plain file. A link named like it is the out-link of another
+    /// package, one named `<name>.expr`, and a prune of `<name>` that took it for the stamp deleted
+    /// the root of a package still declared.
+    #[test]
+    fn pruning_a_root_keeps_the_out_link_of_a_package_named_like_its_stamp() {
+        let data = TmpDir::new();
+        let gcroots = data.path().join("gcroots");
+        let id = "proj1";
+        let proj = gcroots.join("projects").join(id);
+        std::fs::create_dir_all(&proj).unwrap();
+        std::os::unix::fs::symlink("/nix/store/h-jq", proj.join("jq")).unwrap();
+        // The output it roots is a single file, as a derivation may build: the link resolves to a
+        // plain file, and only the link itself says it is no stamp.
+        let output = data.path().join("h-jq.expr");
+        std::fs::write(&output, b"#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink(&output, proj.join("jq.expr")).unwrap();
+        let current = BTreeSet::from(["jq.expr".to_string()]);
+        let removed = prune_project_package_roots(&gcroots, id, &current, true);
+        assert_eq!(removed, [proj.join("jq")]);
+        assert!(
+            proj.join("jq.expr").symlink_metadata().is_ok(),
+            "the declared package `jq.expr` keeps its out-link"
+        );
     }
 
     #[test]
