@@ -114,8 +114,63 @@ fn exec_refuses_a_private_tty_spec() {
     );
 }
 
-/// A launch lets the project's store lock go when it records its session, and the record is
-/// there by then: an `sbx gc` of the project that waited on the lock finds the session.
+/// The record is written before the store lock goes: what `register` lets go finds the session
+/// already in the registry. Observed at the drop itself rather than by a thread waiting on the
+/// lock, so the order is seen whatever the scheduler does.
+#[test]
+fn the_session_is_recorded_before_the_store_lock_goes() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    /// Stands in for the store lock, and reads the registry when it is let go.
+    struct SeesTheRecord {
+        data_dir: std::path::PathBuf,
+        seen: Rc<Cell<Option<bool>>>,
+    }
+    impl Drop for SeesTheRecord {
+        fn drop(&mut self) {
+            let live = crate::session::Registry::at(&self.data_dir)
+                .live()
+                .unwrap_or_default();
+            self.seen
+                .set(Some(live.iter().any(|s| s.pid == std::process::id())));
+        }
+    }
+    let data = crate::testutil::TmpDir::new();
+    let layout = crate::store::Layout::under(data.path());
+    let spec = SandboxSpec::new(
+        data.path().to_path_buf(),
+        vec![],
+        vec![],
+        NetPolicy::Isolated,
+        vec![std::ffi::OsString::from("true")],
+    )
+    .expect("a valid spec");
+    let seen = Rc::new(Cell::new(None));
+
+    let recorded = register(
+        layout.data_dir(),
+        &spec,
+        Kind::Run,
+        binds::Runtime::ProjectDefault,
+        false,
+        Some(SeesTheRecord {
+            data_dir: layout.data_dir().to_path_buf(),
+            seen: Rc::clone(&seen),
+        }),
+    );
+
+    assert!(recorded.is_some(), "the session was recorded");
+    assert_eq!(
+        seen.get(),
+        Some(true),
+        "what register holds goes once the session is recorded, and not before"
+    );
+}
+
+/// A launch lets the project's store lock go once it has recorded its session: an `sbx gc` of the
+/// project then gets the lock and finds the session. The gc asks for the lock only once `register`
+/// has returned, so it cannot see in which order the two happened inside; that order is
+/// `the_session_is_recorded_before_the_store_lock_goes`'s.
 ///
 /// The gc is allowed to wait a moment, not to wait for good. A `flock` belongs to the open file,
 /// and a process that another test's thread forks in that instant holds a copy of the descriptor

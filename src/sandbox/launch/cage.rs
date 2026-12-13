@@ -45,14 +45,16 @@ use crate::sandbox::cagewait::drain_capped;
 /// `store_lock` is the project's store lock [`super::build()`] took: let go once the record is
 /// written, and not before, so an `sbx gc` of the project that waited on it finds this session and
 /// refuses rather than collecting a store this cage is about to use. A record that could not be
-/// written lets it go all the same.
-pub(super) fn register(
+/// written lets it go all the same. Every launch passes a
+/// [`ProjectStoreLock`](crate::sandbox::projectstore::ProjectStoreLock); `register` only drops
+/// it, so it takes any value, which lets a test observe the moment it goes.
+pub(super) fn register<L>(
     data_dir: &Path,
     spec: &SandboxSpec,
     kind: Kind,
     runtime: binds::Runtime,
     detached: bool,
-    store_lock: Option<crate::sandbox::projectstore::ProjectStoreLock>,
+    store_lock: Option<L>,
 ) -> Option<PathBuf> {
     let recorded = match record_or_warning(data_dir, spec.workdir.clone(), kind, runtime, detached)
     {
