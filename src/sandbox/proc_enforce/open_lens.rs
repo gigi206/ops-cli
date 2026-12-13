@@ -529,8 +529,9 @@ pub(super) fn probe_in_cage_root(pid: u32, absolute: &Path) -> Result<libc::c_in
             "this kernel does not offer `openat2` (it landed in 5.6), which is what lets the \
              supervisor resolve a path the way the cage would; without it an open whose walk leaves \
              the cage's own mounts is refused rather than answered from a resolution this process's \
-             root steered, and a refused `execve` is answered with the stricter errno rather than \
-             one that says whether the name is there",
+             root steered, a path through the cage's `/proc/self` is refused, its entry not told \
+             from one the cage covered, and a refused `execve` is answered with the stricter errno \
+             rather than one that says whether the name is there",
         );
     }
     Err(err)

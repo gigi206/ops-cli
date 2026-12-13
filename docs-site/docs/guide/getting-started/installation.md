@@ -99,6 +99,11 @@ A [`distro`](../configuration/distro) image needs **Linux 5.6 or later**, also u
 `doctor`: the paths an image has to supply are looked up beneath the image's own root
 (`openat2`), and an older kernel has the image refused with that reason.
 
+A [`[proc]`](../configuration/proc) policy decides a path through the cage's `/proc/self`,
+such as `/dev/stdin`, only on **Linux 5.6 or later**, also unchecked by `doctor`: the entry it
+names is told from one the cage covered by a lookup that crosses no mount (`openat2`), and on an
+older kernel such a path is refused.
+
 ## Running under WSL2
 
 `sbx` runs inside a WSL2 distribution without adaptation. The shipping binary is
