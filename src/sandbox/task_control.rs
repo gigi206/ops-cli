@@ -1645,9 +1645,24 @@ fn connect_bounded(socket: &Path) -> io::Result<UnixStream> {
     Ok(stream)
 }
 
+/// Connect to a session's host-only socket ([`connect_bounded`]), refusing one whose server runs
+/// outside this PID namespace ([`super::peer::check_server`]).
+///
+/// Every verb sent there is asked from the host, where its server is sbx's own supervisor, which
+/// refuses a client outside its namespace in turn; the command line refuses those verbs inside a
+/// cage. A socket a cage could put where a session's belongs, should a view of it ever be writable,
+/// would otherwise be believed about what runs and what ran, and be handed the stop. The cage's own
+/// socket takes no such check ([`client`]): its client runs in the cage, whose namespace its
+/// server is outside of by design.
+fn connect_host(socket: &Path) -> io::Result<UnixStream> {
+    let stream = connect_bounded(socket)?;
+    super::peer::check_server(&stream)?;
+    Ok(stream)
+}
+
 /// Ask a session's host-only socket one thing and read the whole answer.
 fn ask_host(socket: &Path, command: &str) -> io::Result<Vec<String>> {
-    let mut stream = connect_bounded(socket)?;
+    let mut stream = connect_host(socket)?;
     writeln!(stream, "{command}")?;
     stream.flush()?;
     let mut text = String::new();
@@ -1658,7 +1673,7 @@ fn ask_host(socket: &Path, command: &str) -> io::Result<Vec<String>> {
 /// Ask a session's host-only socket a verb that only reads, and take its answer only once it is
 /// whole ([`super::reply`]): the lines before the closing `ok`, or a cut answer as an error.
 fn read_host(socket: &Path, command: &str) -> io::Result<Vec<String>> {
-    let mut stream = connect_bounded(socket)?;
+    let mut stream = connect_host(socket)?;
     writeln!(stream, "{command}")?;
     stream.flush()?;
     super::reply::answer(BufReader::new(stream)).collect()
@@ -1933,24 +1948,28 @@ pub(crate) mod client {
         params: &BTreeMap<String, String>,
         env: &BTreeMap<String, String>,
     ) -> io::Result<RunResult> {
-        invoke(socket, "RUN", name, params, env)
+        invoke(UnixStream::connect(socket)?, "RUN", name, params, env)
     }
 
     /// Start a task without waiting for it: the answer carries the invocation's id and nothing else.
     ///
     /// A different socket from [`run`] — the session's host-only one — which is what keeps a cage from
-    /// starting an invocation it could then neither watch nor stop.
+    /// starting an invocation it could then neither watch nor stop. Its server is checked, as every
+    /// host-only one is ([`super::connect_host`]).
     pub(crate) fn run_detached(
         socket: &Path,
         name: &str,
         params: &BTreeMap<String, String>,
         env: &BTreeMap<String, String>,
     ) -> io::Result<RunResult> {
-        invoke(socket, "DETACH", name, params, env)
+        let stream = UnixStream::connect(socket)?;
+        super::super::peer::check_server(&stream)?;
+        invoke(stream, "DETACH", name, params, env)
     }
 
-    /// Send one invocation request and parse the answer. `RUN` and `DETACH` differ in the verb, in
-    /// the socket they are sent to, and in how much of the answer is filled in — not in their framing.
+    /// Send one invocation request over `stream`, which the caller connected, and parse the answer.
+    /// `RUN` and `DETACH` differ in the verb, in the socket they are sent to, and in how much of
+    /// the answer is filled in — not in their framing.
     ///
     /// A plane that refuses a request before reading all of it (a verb that socket does not serve,
     /// a request over its ceiling) answers and closes with the rest unread. Its answer is waiting
@@ -1968,13 +1987,12 @@ pub(crate) mod client {
     /// failure after that leaves the operation's fate unknown, where a failed connect, or a request
     /// part of which never reached the plane, leaves it never started.
     fn invoke(
-        socket: &Path,
+        mut stream: UnixStream,
         verb: &str,
         name: &str,
         params: &BTreeMap<String, String>,
         env: &BTreeMap<String, String>,
     ) -> io::Result<RunResult> {
-        let mut stream = UnixStream::connect(socket)?;
         let unsent = match send_invocation(&mut stream, verb, name, params, env) {
             Ok(()) => None,
             Err(unsent) if unsent.kind() == io::ErrorKind::BrokenPipe => Some(unsent),
@@ -2049,7 +2067,7 @@ pub(crate) mod client {
 
     /// Collect what a detached invocation produced, in the same shape [`run`] returns.
     pub(crate) fn result(socket: &Path, id: u64) -> io::Result<RunResult> {
-        let mut stream = connect_bounded(socket)?;
+        let mut stream = connect_host(socket)?;
         writeln!(stream, "RESULT {id}")?;
         stream.flush()?;
         let mut raw = Vec::new();

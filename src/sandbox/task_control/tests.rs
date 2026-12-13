@@ -3091,3 +3091,45 @@ fn a_status_answered_with_an_error_is_reported_and_not_read_as_idle() {
     server.join().unwrap();
     assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
 }
+
+/// A host-only socket served from another PID namespace, as a cage would serve one it put where a
+/// session's belongs, is refused before anything is written to it, by every verb asked from the
+/// host. The cage's side is not checked: its client runs in the cage, whose namespace its server is
+/// outside of by design.
+#[test]
+fn a_host_socket_served_from_another_pid_namespace_is_refused() {
+    let data = TmpDir::new();
+    let socket = data.join("log.sock");
+    let _server = match crate::testutil::served_from_another_pid_namespace(&socket) {
+        Ok(server) => server,
+        Err(why) => {
+            skip_incapable!("skipping the foreign-namespace plane test: {why}");
+            return;
+        }
+    };
+    let refused = |e: &io::Error| {
+        e.kind() == io::ErrorKind::PermissionDenied
+            && e.to_string().contains("outside this PID namespace")
+    };
+    let none = BTreeMap::new();
+    let host: [(&str, io::Result<()>); 7] = [
+        ("log", read_log(&socket).map(drop)),
+        ("entries", read_entries(&socket, None).map(drop)),
+        ("status", read_status(&socket).map(drop)),
+        ("info", read_info(&socket, "x").map(drop)),
+        ("stop", stop_invocation(&socket, 1).map(drop)),
+        ("result", client::result(&socket, 1).map(drop)),
+        (
+            "detach",
+            client::run_detached(&socket, "x", &none, &none).map(drop),
+        ),
+    ];
+    for (verb, answer) in host {
+        assert!(answer.as_ref().is_err_and(refused), "{verb}: {answer:?}");
+    }
+    let listed = client::list(&socket);
+    assert!(
+        !listed.as_ref().is_err_and(refused),
+        "the cage's side is not checked: {listed:?}"
+    );
+}
