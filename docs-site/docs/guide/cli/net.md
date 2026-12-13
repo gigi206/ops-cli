@@ -74,7 +74,9 @@ sbx net deny <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all
 Validates the rule, then persists it to a config file. `allow` on a fresh config
 **bootstraps a deny-by-default allowlist**; `deny` needs an existing filtering posture
 (it will not open one). Writing the project config re-trusts it; the global config and
-`-a <name>` app profile are trusted by location. See the [rule grammar](../networking/rules).
+`-a <name>` app profile are trusted by location. A project whose path is not UTF-8 text can
+record no trust, so a write to its config is refused before anything is written, with exit
+code 1 and `--global` named instead. See the [rule grammar](../networking/rules).
 
 The validation is the same one the config resolver applies, and it knows which verb you
 typed: a bare `*` is [rejected in every list](../networking/rules#no-catch-all), and the

@@ -1761,6 +1761,107 @@ fn an_untrusted_project_config_a_local_save_refuses_is_written_out() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// A project whose path is not valid UTF-8 can hold no trust, so a `--local` save there would write
+/// a rule no launch honours. The bulk save refuses before its drain, which cannot be taken back,
+/// and the single-rule write before it writes, whether a config is there yet or not; each refusal
+/// names `--global` rather than `sbx trust`, which refuses that path too.
+#[test]
+fn a_local_save_in_a_project_whose_path_is_not_text_refuses_before_it_answers_or_writes() {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    let fx = Project::new("net");
+    let fresh = fx.proj.path().join(std::ffi::OsStr::from_bytes(b"p\xff"));
+    let configured = fx.proj.path().join(std::ffi::OsStr::from_bytes(b"p\xfe"));
+    std::fs::create_dir(&fresh).unwrap();
+    std::fs::create_dir(&configured).unwrap();
+    let config = "[network]\nmode = \"ask\"\n";
+    std::fs::write(configured.join(".sbx.toml"), config).unwrap();
+
+    // A live session of the fresh project with one request parked: a drain there answers it.
+    let pid = std::process::id();
+    common::write_session_record(
+        fx.data_home.path(),
+        pid,
+        "project",
+        &fresh.canonicalize().unwrap(),
+    );
+    let session = StandIn::serve(&fx, pid, &["answered host=blocked.example\nok\n"]);
+    let drain = ["net", "pending", "allow", "--all", "--save", "--local"];
+    let single = ["net", "allow", "b.com", "--local"];
+    let proc = ["proc", "deny", "/bin/false", "--local"];
+    let mut outs = vec![(
+        format!("{drain:?} in a fresh project"),
+        fx.run_in(&fresh, &drain),
+    )];
+    // When the drain did not connect, a probe takes the stand-in's one reply, so the first thing
+    // it was asked is what reached it.
+    let socket = fx
+        .data_home
+        .path()
+        .join("sbx")
+        .join("egress")
+        .join(format!("control-{pid}.sock"));
+    if let Ok(mut probe) = std::os::unix::net::UnixStream::connect(&socket) {
+        let _ = probe.write_all(b"PROBE\n");
+        let _ = probe.read_to_end(&mut Vec::new());
+    }
+    let asked = session.asked();
+    for args in [&single[..], &proc[..]] {
+        outs.push((
+            format!("{args:?} in a fresh project"),
+            fx.run_in(&fresh, args),
+        ));
+    }
+    for args in [&drain[..], &single[..], &proc[..]] {
+        outs.push((
+            format!("{args:?} beside a config"),
+            fx.run_in(&configured, args),
+        ));
+    }
+
+    assert_eq!(
+        asked,
+        ["PROBE"],
+        "the drain answered the session: {}",
+        String::from_utf8_lossy(&outs[0].1.stderr)
+    );
+    let failed: Vec<String> = outs
+        .iter()
+        .filter_map(|(what, out)| {
+            let err = String::from_utf8_lossy(&out.stderr);
+            (out.status.code() != Some(1)
+                || !err.contains("not valid UTF-8")
+                || !err.contains("--global")
+                || err.contains("sbx trust"))
+            .then(|| format!("{what}: exit {:?}\n{err}", out.status.code()))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert!(
+        !fresh.join(".sbx.toml").exists(),
+        "a rule was written where no trust can be recorded"
+    );
+    assert_eq!(
+        std::fs::read_to_string(configured.join(".sbx.toml")).unwrap(),
+        config
+    );
+
+    // What takes effect without trust is not refused: a removal adds nothing, and is a no-op where
+    // there is no config, and an `[fs]` mask is honoured from an untrusted project too.
+    let removed = fx.run_in(&fresh, &["net", "unallow", "b.com", "--local"]);
+    assert!(
+        removed.status.success() && !fresh.join(".sbx.toml").exists(),
+        "a removal with nothing to remove: {removed:?}"
+    );
+    let masked = fx.run_in(&fresh, &["fs", "deny", "secret", "--local"]);
+    let err = String::from_utf8_lossy(&masked.stderr);
+    assert!(!err.contains("never take effect"), "{err}");
+    assert!(
+        std::fs::read_to_string(fresh.join(".sbx.toml")).is_ok_and(|c| c.contains("secret")),
+        "the mask was not written: {err}"
+    );
+}
+
 /// A `--local` bulk save drains only this project's sessions, and which sessions run in it is read
 /// from the session registry. A registry that cannot be read refuses the drain, which cannot be
 /// taken back, rather than draining no session and reporting that this project had nothing parked.

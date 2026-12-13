@@ -112,7 +112,9 @@ If the request times out while its rule is being confirmed, the rule is still
 remembered, and the command says the request was no longer waiting. The unblock
 **sticks even if a save fails** (the network decision is not held hostage to a config
 write). A `--save` to the project config **re-trusts** it (a save must find the file
-absent or already trusted first); the global config is trusted by location. A saved
+absent or already trusted first); the global config is trusted by location. A project
+whose path is not UTF-8 text can record no trust, so its `--save --local` is refused with
+exit code 1, and `--all --save --local` refuses before it answers anything. A saved
 rule is scoped to a host; the id addresses one live session's destination.
 
 A saved rule goes through the same grammar as one you type at

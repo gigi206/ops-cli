@@ -251,6 +251,8 @@ app once, records every program it execs, and writes the list together with the
 
 Writing the project `.sbx.toml` **re-trusts** it (it must be absent or already trusted first), so the
 rule takes effect on the next launch; the global config and app profiles are trusted by location.
+A project whose path is not UTF-8 text can record no trust, so a rule write to its config is
+refused before anything is written, with exit code 1 and `--global` named instead.
 Removing a rule is done with [`unallow` / `undeny`](#unallow--undeny) (or, generically,
 [`sbx config rm` / `edit`](config)).
 

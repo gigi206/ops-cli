@@ -1223,11 +1223,31 @@ pub(crate) fn local_save_permitted(exists: bool, state: trust::TrustState, has_m
     }
 }
 
+/// Refuse a `--local` write to the project config at `path` when sbx records no trust for that path
+/// (one that is not valid UTF-8, see [`trust::marker_path`]): the write would land, the re-trust
+/// that must follow it would fail, and what it added would never take effect. Checked before the
+/// trust gate, whose refusal of such a config would send the user to `sbx trust`, which refuses the
+/// path too. Operational, code `1`, as an unresolvable trust store is, and it names the scope that
+/// works.
+fn refuse_an_untrustable_local_config(store: &Path, path: &Path) -> Result<(), (u8, String)> {
+    if trust::marker_path(store, path).is_some() {
+        return Ok(());
+    }
+    Err((
+        1,
+        format!(
+            "{}: sbx records no trust for a path that is not valid UTF-8, so what a `--local` \
+             write adds there would never take effect — use --global instead",
+            diag::visible_path(path)
+        ),
+    ))
+}
+
 /// Pre-flight the trust gate for a `--local` save at `cwd`, *before* any irreversible action (a bulk
 /// drain unblocks agents and cannot be undone). Mirrors [`persist_egress_rule`]'s gate exactly — same
-/// `scope_path`, same trust-store, same "existing config must be trusted" rule — so a save that would
-/// later refuse refuses here instead, with nothing answered. Absent or already-trusted is fine (sbx's
-/// append is then the sole delta).
+/// `scope_path`, same trust-store, same refusal of a path no trust can be recorded for, same
+/// "existing config must be trusted" rule — so a save that would later refuse refuses here instead,
+/// with nothing answered. Absent or already-trusted is fine (sbx's append is then the sole delta).
 fn precheck_local_save(cwd: &Path) -> Result<(), (u8, String)> {
     use config::manage::{self, Scope};
     let store = trust::default_store_dir().ok_or((
@@ -1237,6 +1257,7 @@ fn precheck_local_save(cwd: &Path) -> Result<(), (u8, String)> {
             .to_string(),
     ))?;
     let path = manage::scope_path(&Scope::Local, cwd).map_err(|e| (1, e.to_string()))?;
+    refuse_an_untrustable_local_config(&store, &path)?;
     // Read once and handed to both. The gate decides on whether the file is there and the refusal
     // names why, so two reads straddling a file being created or removed would print a reason for a
     // state other than the one that was judged — "there is no config yet" against a path that now
@@ -1356,9 +1377,11 @@ fn ensure_admitted(path: &Path) -> Result<(), (u8, String)> {
 /// anything is written — the shared preamble behind `sbx net allow|deny|mute`, `sbx net unmute` and
 /// `sbx proc allow|deny`. `command` and `verb` name the invocation in a refusal (`sbx net allow`),
 /// and `no_store` is the sentence for an unresolvable trust store, which the three paths phrase
-/// differently and visibly.
+/// differently and visibly. `needs_trust` says whether what the write adds takes effect only once
+/// the project config is trusted: an egress or proc rule does; an `[fs]` mask, honoured from an
+/// untrusted project too, and a removal, which adds nothing, do not.
 ///
-/// Four refusals, in the order a write meets them:
+/// Five refusals, in the order a write meets them:
 /// - a `Scope::File` — the vocabulary is local/global/app, and a `-c` write would be silently
 ///   dropped at launch (neither trusted by location nor on the gated project path), code `2`;
 /// - an invalid or reserved app name — it keys a table `resolve_apps` drops at load, so the rule
@@ -1368,6 +1391,9 @@ fn ensure_admitted(path: &Path) -> Result<(), (u8, String)> {
 ///   passes its parsed app straight through;
 /// - no resolvable trust store for a gated write — the rule would be written but could not be
 ///   trusted, so it would not take effect; operational, code `1`;
+/// - a project config whose path sbx records no trust for, one that is not valid UTF-8, when
+///   `needs_trust` — the same outcome for the same reason, code `1`
+///   ([`refuse_an_untrustable_local_config`]);
 /// - an existing-but-untrusted project config — an appended rule must not silently bless it, so the
 ///   user reviews and trusts it first, code `2`. Absent or already-trusted is fine: sbx's edit is
 ///   then the sole delta from the trusted bytes.
@@ -1379,6 +1405,7 @@ fn open_rule_write<'a>(
     command: &str,
     verb: &str,
     no_store: &str,
+    needs_trust: bool,
     scope: &config::manage::Scope,
     app: Option<&'a str>,
     base: &Path,
@@ -1409,6 +1436,9 @@ fn open_rule_write<'a>(
     // under `apps/` are trusted by location.
     let store = if matches!(scope, Scope::Local) {
         let store = trust::default_store_dir().ok_or((1, no_store.to_string()))?;
+        if needs_trust {
+            refuse_an_untrustable_local_config(&store, &path)?;
+        }
         // One read for the gate, the refusal and the write's admission: whether the file exists is
         // answered by the read the verdict was computed over, and the write is held to it. The mise
         // files the verdict was computed over are kept for the re-trust: the two must attest to the
@@ -1566,7 +1596,7 @@ fn persist_egress_rule(
         app_key,
         target,
         store,
-    } = open_rule_write("net", verb, NO_TRUST_STORE_ON_ADD, scope, app, base)?;
+    } = open_rule_write("net", verb, NO_TRUST_STORE_ON_ADD, true, scope, app, base)?;
     let gated = store.is_some();
 
     let written = manage::add_egress_rule(&path, app_key, list, rule, inherited_posture(app, base))
@@ -1644,7 +1674,7 @@ fn persist_proc_rule(
         app_key,
         target,
         store,
-    } = open_rule_write("proc", verb, NO_TRUST_STORE_ON_ADD, scope, app, base)?;
+    } = open_rule_write("proc", verb, NO_TRUST_STORE_ON_ADD, true, scope, app, base)?;
     let gated = store.is_some();
 
     let written =
@@ -1719,7 +1749,7 @@ fn persist_fs_mask(
         app_key,
         target,
         store,
-    } = open_rule_write("fs", verb, NO_TRUST_STORE_ON_ADD, scope, app, base)?;
+    } = open_rule_write("fs", verb, NO_TRUST_STORE_ON_ADD, false, scope, app, base)?;
     let gated = store.is_some();
 
     let written =
@@ -1776,7 +1806,15 @@ fn persist_learned_proc_rules(
         app_key,
         target,
         store,
-    } = open_rule_write("proc", "learn", NO_TRUST_STORE_ON_ADD, scope, app, base)?;
+    } = open_rule_write(
+        "proc",
+        "learn",
+        NO_TRUST_STORE_ON_ADD,
+        true,
+        scope,
+        app,
+        base,
+    )?;
     let gated = store.is_some();
 
     let written =
@@ -1880,6 +1918,7 @@ fn persist_removal<E: std::fmt::Display>(
         family,
         verb,
         "cannot determine the trust store (set XDG_STATE_HOME or HOME)",
+        false,
         scope,
         app,
         base,
@@ -2910,6 +2949,36 @@ mod tests {
         assert_eq!(previous_posture(None), "no declared posture");
     }
 
+    /// A project config whose path is not valid UTF-8 is refused for a `--local` write, naming the
+    /// scope that works rather than `sbx trust`, which refuses that path too; one that is text
+    /// passes.
+    #[test]
+    fn a_local_config_no_trust_can_be_recorded_for_is_refused_naming_global() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let store = crate::testutil::TmpDir::new();
+        let project = crate::testutil::TmpDir::new();
+        let text = project.path().join(".sbx.toml");
+        assert_eq!(
+            refuse_an_untrustable_local_config(store.path(), &text),
+            Ok(())
+        );
+        let not_text = project
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"p\xff"))
+            .join(".sbx.toml");
+        let Err((code, message)) = refuse_an_untrustable_local_config(store.path(), &not_text)
+        else {
+            panic!("a path that is not text is refused");
+        };
+        assert_eq!(code, 1);
+        assert!(
+            message.contains("not valid UTF-8")
+                && message.contains("--global")
+                && !message.contains("sbx trust"),
+            "{message}"
+        );
+    }
+
     /// An app name a rule write refuses is written out in the refusal: `net pending <id> --save -a`
     /// hands it on unchecked for a session that runs no app, and a line break in it would start a
     /// line that reads as sbx's.
@@ -2923,6 +2992,7 @@ mod tests {
             "net",
             "allow",
             "no store",
+            true,
             &Scope::Global,
             Some(&name),
             base.path(),
