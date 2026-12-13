@@ -5320,6 +5320,52 @@ fn a_denied_interpreter_does_not_run_behind_a_descriptor_whose_name_is_gone() {
     }
 }
 
+/// A scoped walk through a `..` is made again while the host renames, and answers as the cage's
+/// own walk would.
+///
+/// `openat2` checks a scoped walk's `..` against every rename and mount the host made while the
+/// walk ran, and answers `EAGAIN` for the walk to be made again. Taken as the answer, a path with a
+/// `..` in it was refused whenever anything on the host was renamed at that moment — an editor
+/// saving a file is enough. The renames here are of a file beside the walk, which nothing it
+/// reaches depends on.
+#[test]
+fn a_scoped_walk_through_a_dot_dot_is_made_again_while_the_host_renames() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = TmpDir::new();
+    let canonical = std::fs::canonicalize(dir.path()).expect("canonical fixture root");
+    std::fs::create_dir_all(canonical.join("a/b")).expect("make the tree");
+    std::fs::write(canonical.join("x"), "x\n").expect("write the file");
+    std::fs::write(canonical.join("r1"), "r\n").expect("write the renamed file");
+    let stop = Arc::new(AtomicBool::new(false));
+    let renamer = {
+        let (stop, from, to) = (stop.clone(), canonical.join("r1"), canonical.join("r2"));
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                std::fs::rename(&from, &to).expect("rename one way");
+                std::fs::rename(&to, &from).expect("rename back");
+            }
+        })
+    };
+    let me = std::process::id();
+    let climbed = canonical.join("a/b/../../x");
+    let mut answers = std::collections::BTreeMap::new();
+    for _ in 0..3000 {
+        let answer = open_lens::probe_in_cage_root(me, &climbed);
+        if let Ok(fd) = answer {
+            // SAFETY: the probe's own descriptor, closed once.
+            unsafe { libc::close(fd) };
+        }
+        *answers.entry(answer.map(|_| ())).or_insert(0u32) += 1;
+    }
+    stop.store(true, Ordering::Relaxed);
+    renamer.join().expect("the renamer ends");
+    assert_eq!(
+        answers.keys().collect::<Vec<_>>(),
+        [&Ok(())],
+        "every walk reaches the file: {answers:?}"
+    );
+}
+
 /// A target spelled under `/proc/self` has its head read from the **cage's** file, or not at all.
 ///
 /// `/proc/self/fd/<n>` names an object the caller already holds, so its head is read through the
