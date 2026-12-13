@@ -507,6 +507,44 @@ fn a_project_wide_roll_covers_the_tools_of_an_apps_tasks() {
     assert!(pool_roll_tasks(&cfg, None).is_none());
 }
 
+/// A pool no launch here has filled holds nothing to roll, and preparing a cage to find that out
+/// would seed the store of a project never launched: the step says so before any cage. A data
+/// directory that cannot be resolved is left to the roll, whose preparation says why.
+#[test]
+fn a_task_pool_no_launch_filled_is_not_rolled_through_a_cage() {
+    let mut task = crate::testutil::task_spec();
+    task.packages = vec!["jq".to_string()];
+    let data = crate::testutil::TmpDir::new();
+    let project = crate::testutil::TmpDir::new();
+    let step = |data_dir: Option<&std::path::Path>| {
+        pool_step(vec![task.clone()], data_dir, project.path())
+    };
+
+    assert!(
+        matches!(step(Some(data.path())), PoolStep::NeverFilled),
+        "no pool under the data directory: nothing to roll, and no cage"
+    );
+    assert!(
+        matches!(step(None), PoolStep::Roll(_)),
+        "an unresolved data directory is left to the roll"
+    );
+    let gone = project.path().join("gone");
+    assert!(
+        matches!(
+            pool_step(vec![task.clone()], Some(data.path()), &gone),
+            PoolStep::Roll(_)
+        ),
+        "a project whose identity cannot be read is left to the roll"
+    );
+
+    let id = crate::sandbox::binds::project_runtime_id(project.path()).unwrap();
+    std::fs::create_dir_all(crate::sandbox::taskpool::pool_dir(data.path(), &id)).unwrap();
+    assert!(
+        matches!(step(Some(data.path())), PoolStep::Roll(tasks) if tasks.len() == 1),
+        "a filled pool rolls the tasks it was given"
+    );
+}
+
 /// The task pool's line lands on the groups' column even when every group is named shorter than
 /// it: the column is the widest name's, the pool's counted among them whenever it has a line.
 #[test]

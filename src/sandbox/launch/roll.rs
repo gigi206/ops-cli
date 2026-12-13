@@ -526,9 +526,13 @@ pub(crate) fn upgrade_mise_packages(
     if let Some(tasks) = pool_tasks {
         // Counted into the same tallies the apps use, so the closing recap can never read
         // "nothing to roll" one line under a pool that rolled.
-        let outcome = match prepared(&mut shared, cwd, only) {
-            Some(prep) => roll_task_pool(cwd, prep, cfg, tasks),
-            None => Err("failed to prepare".to_string()),
+        let layout = crate::store::Layout::from_env();
+        let outcome = match pool_step(tasks, layout.as_ref().map(|l| l.data_dir()), cwd) {
+            PoolStep::NeverFilled => Ok(false),
+            PoolStep::Roll(tasks) => match prepared(&mut shared, cwd, only) {
+                Some(prep) => roll_task_pool(cwd, prep, cfg, tasks),
+                None => Err("failed to prepare".to_string()),
+            },
         };
         match outcome {
             Ok(true) => {
@@ -1195,6 +1199,34 @@ fn pool_roll_tasks(
         .iter()
         .any(|task| !task.packages.is_empty())
         .then_some(tasks)
+}
+
+/// What a roll does with the declared operations' tool pool once [`pool_roll_tasks`] has said it
+/// covers it ([`pool_step`]).
+enum PoolStep {
+    /// Roll the pool, listing its tools from these tasks.
+    Roll(Vec<crate::config::TaskSpec>),
+    /// No launch here has filled the pool, so it holds nothing to move. Reported as an empty roll
+    /// is, without the cage: preparing and building one first would seed the store of a project
+    /// never launched ([`super::would_seed_project_store`]), only for the roll to find no pool.
+    NeverFilled,
+}
+
+/// The [`PoolStep`] for `tasks` in the project at `cwd`: [`PoolStep::NeverFilled`] when the
+/// project's pool is not under `data_dir`, the directory [`roll_task_pool`] rolls (the data
+/// directory its preparation resolves the same way). A data directory that cannot be resolved
+/// (`None`), or a project whose identity cannot be read, is left to the roll, which says why it
+/// cannot go on.
+fn pool_step(tasks: Vec<crate::config::TaskSpec>, data_dir: Option<&Path>, cwd: &Path) -> PoolStep {
+    let never_filled = data_dir.is_some_and(|data| {
+        crate::sandbox::binds::project_runtime_id(cwd)
+            .is_ok_and(|id| !crate::sandbox::taskpool::pool_dir(data, &id).is_dir())
+    });
+    if never_filled {
+        PoolStep::NeverFilled
+    } else {
+        PoolStep::Roll(tasks)
+    }
 }
 
 /// Roll the declared operations' tool pool forward, listing its tools from `tasks`
