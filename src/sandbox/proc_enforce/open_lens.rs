@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::cagepath::{cage_absolute, cage_spelling, cage_target, proc_self_behind_a_link};
+use super::cagepath::{
+    CageTarget, cage_absolute, cage_spelling, cage_target, open_held, proc_self_behind_a_link,
+};
 use super::notify::{notif_of, respond_continue, respond_errno};
 use super::open_serve::{Creation, serve_creation, serve_open};
 use super::report::Undecidable;
@@ -657,9 +659,23 @@ pub(super) fn probe_cage_path(
         return Ok(probe);
     }
     if let Some(reached) = proc_self_behind_a_link(pid, dirfd, path) {
-        return probe_and_vouch(mounts, pid, &reached.path, reached.held);
+        return probe_and_vouch(mounts, pid, &reached);
     }
-    vouched_probe(mounts, pid, probe, target.held)
+    vouch_target(mounts, pid, probe, &target)
+}
+
+/// [`vouched_probe`] for `probe`, taken on `target`'s path, with the waiver for a held object
+/// given only where [`open_held`] finds that object, which is then the probe vouched for.
+fn vouch_target(
+    mounts: &CageMounts,
+    pid: u32,
+    probe: std::fs::File,
+    target: &CageTarget,
+) -> Result<std::fs::File, libc::c_int> {
+    match open_held(pid, target) {
+        Some(held) => vouched_probe(mounts, pid, held, true),
+        None => vouched_probe(mounts, pid, probe, false),
+    }
 }
 
 /// Take the `O_PATH` probe for `target` and confirm it describes what the cage's own walk reaches.
@@ -680,14 +696,13 @@ pub(super) fn probe_cage_path(
 pub(super) fn probe_and_vouch(
     mounts: &CageMounts,
     pid: u32,
-    target: &Path,
-    held: bool,
+    target: &CageTarget,
 ) -> Result<std::fs::File, libc::c_int> {
-    let probe = open_probe(target)?;
+    let probe = open_probe(&target.path)?;
     // Before a byte is read from it or it is handed over: is this what the *cage's* walk would have
     // reached? Asked before the type test below, because a device and a FIFO are served from the
     // probe without ever being scanned — and `/dev/stdout` is exactly such a device.
-    vouched_probe(mounts, pid, probe, held)
+    vouch_target(mounts, pid, probe, target)
 }
 
 /// An `O_PATH` descriptor for whatever `target` names, its symlinks followed as an open would follow
@@ -784,9 +799,8 @@ pub(super) fn open_is_refused(
         // spelled-out form cannot see them, while the kernel following them resolves `self` against
         // this process. Asked only here, so an open that resolved normally pays nothing for it.
         Err(e) => {
-            let behind_a_link = proc_self_behind_a_link(pid, dirfd, path).and_then(|reached| {
-                probe_and_vouch(&lens.mounts, pid, &reached.path, reached.held).ok()
-            });
+            let behind_a_link = proc_self_behind_a_link(pid, dirfd, path)
+                .and_then(|reached| probe_and_vouch(&lens.mounts, pid, &reached).ok());
             // And, failing that, the walk the cage's own kernel takes: a name this process could
             // not reach is not yet a name the cage cannot open.
             match behind_a_link.or_else(|| probe_from_the_cage_root(pid, dirfd, path)) {

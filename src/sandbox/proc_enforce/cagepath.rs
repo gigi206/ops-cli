@@ -230,7 +230,8 @@ pub(super) fn cage_absolute(pid: u32, dirfd: libc::c_int, path: &str) -> Option<
 /// The component names the caller wherever the walk stands at the cage's `/proc` when it meets
 /// it, which the text alone does not always say: `cd /proc; cat self/comm` names the entry with a
 /// relative path, and `/proc/sys/../self` with an absolute one that does not lead with it. So each
-/// such component is asked where it stands ([`entry_at`]).
+/// such component is asked where it stands ([`standing`]), and names the caller only where that
+/// `/proc` is a procfs.
 ///
 /// Only a path that names them is rewritten. A link to one of them is not: the kernel follows it
 /// against this process's root, where [`super::open_lens::vouched_probe`] refuses what it reaches,
@@ -239,12 +240,17 @@ pub(super) fn cage_absolute(pid: u32, dirfd: libc::c_int, path: &str) -> Option<
 /// `dirfd` is the base a relative path is walked from, as in [`open_target_path`]. The path itself
 /// comes back where it names neither, and `None` where it names one of them but the caller's ids
 /// cannot be read: left as written, such a path would be resolved against whoever walks it — the
-/// supervisor — so it names nothing instead.
+/// supervisor — so it names nothing instead. It comes back as written, too, where the `/proc` it
+/// names one in is not a procfs: the walk it is spelled for is confined to the cage's root, which
+/// resolves whatever the cage put there as its own kernel does.
 pub(super) fn cage_spelling(pid: u32, dirfd: libc::c_int, path: &str) -> Option<Cow<'_, str>> {
     match spelled(pid, dirfd, path) {
         Spelled::Untouched => Some(Cow::Borrowed(path)),
         Spelled::Caller { path, .. } => Some(Cow::Owned(path)),
         Spelled::Unnamed => None,
+        // As written: the walk this spelling is for is confined to the cage's root, which resolves
+        // whatever the cage put at `/proc` as its own kernel does.
+        Spelled::Covered => Some(Cow::Borrowed(path)),
     }
 }
 
@@ -257,6 +263,10 @@ enum Spelled {
     Caller { path: String, rest: usize },
     /// One does, and the caller's ids could not be read to name it with.
     Unnamed,
+    /// One stands where the cage's `/proc` is, and that `/proc` is not a procfs: the component is
+    /// whatever the cage put there under that name, which only a walk confined to the cage's root
+    /// resolves as its own kernel does.
+    Covered,
 }
 
 /// The rewrite [`cage_spelling`] and [`cage_target`] share: each `self` or `thread-self`
@@ -270,14 +280,19 @@ fn spelled(pid: u32, dirfd: libc::c_int, path: &str) -> Spelled {
     let mut here = Cow::Borrowed(path);
     let (mut from, mut rest_at) = (0, 0);
     let mut ids = None;
+    let mut proc_dir = None;
     while let Some((start, end, thread)) = next_entry_component(&here, from) {
-        if !entry_at(pid, dirfd, &here[..start]) {
+        let standing = standing(pid, dirfd, &here[..start], &mut proc_dir);
+        if matches!(standing, Standing::Elsewhere) {
             from = end;
             continue;
         }
         let Some((tgid, tid)) = ids.or_else(|| caller_ids_in_cage(pid)) else {
             return Spelled::Unnamed;
         };
+        if matches!(standing, Standing::Covered) {
+            return Spelled::Covered;
+        }
         ids = Some((tgid, tid));
         let rest = &here[end..];
         let named = if thread {
@@ -313,27 +328,82 @@ fn next_entry_component(path: &str, from: usize) -> Option<(usize, usize, bool)>
     None
 }
 
-/// Whether a walk of `before` from the base its path is walked from stands at the cage's `/proc`,
-/// the one place a `self` or `thread-self` component names the caller.
+/// Where a walk of `before`, from the base its path is walked from, stands when it meets a `self`
+/// or `thread-self` component.
+enum Standing {
+    /// Anywhere but the cage's `/proc`: the component is an ordinary name.
+    Elsewhere,
+    /// At the cage's `/proc`, a procfs, where the component names the caller's entry.
+    Entry,
+    /// At the cage's `/proc`, which is not a procfs ([`Spelled::Covered`]).
+    Covered,
+}
+
+/// The cage's `/proc` as a walk confined to its root reaches it: device, inode, and whether it is
+/// a procfs.
+#[derive(Clone, Copy)]
+struct ProcDir {
+    dev: u64,
+    ino: u64,
+    procfs: bool,
+}
+
+/// [`ProcDir`] for the caller, or `None` where its root holds no `/proc` that walk reaches.
 ///
-/// Read from the text where the text says it: an absolute path whose components up to there are
-/// `proc` alone, read the way the kernel walks them ([`next_component`]), which asks nothing of the
-/// filesystem. Otherwise asked of the walk: the directory `before` reaches has to be the one
-/// `/proc` names in the caller's root, by device and inode. That directory rather than any root of
-/// a procfs, because a component the cage chose can be a link with an absolute target, which takes
-/// this process's walk to its own root, and from there to the host's `/proc` — a place the cage's
-/// own walk of the same text does not reach.
-fn entry_at(pid: u32, dirfd: libc::c_int, before: &str) -> bool {
+/// Confined to the cage's root, because a `/proc` that is a link with an absolute target would take
+/// this process's own walk to the host's `/proc` — a procfs, which the cage's own walk of the same
+/// name never reaches. Asked of one descriptor, so the identity and the kind are of one directory.
+fn cage_proc(pid: u32) -> Option<ProcDir> {
+    use std::os::fd::{AsFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::MetadataExt;
-    if before.starts_with('/') {
+    let fd = super::open_lens::probe_in_cage_root(pid, Path::new("/proc")).ok()?;
+    // SAFETY: fd is a fresh owned descriptor; the OwnedFd takes sole ownership and closes it.
+    let dir = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    let meta = dir.metadata().ok()?;
+    Some(ProcDir {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        procfs: crate::storage::fs_magic_of(dir.as_fd())? == PROC_SUPER_MAGIC,
+    })
+}
+
+/// Where a walk of `before` stands ([`Standing`]), with the cage's `/proc` read at most once per
+/// path into `proc_dir`.
+///
+/// At the cage's `/proc` where the text says it: an absolute path whose components up to there are
+/// `proc` alone, read the way the kernel walks them ([`next_component`]). Otherwise asked of the
+/// walk: the directory `before` reaches has to be the cage's `/proc`, by device and inode. That
+/// directory rather than any root of a procfs, because a component the cage chose can be a link
+/// with an absolute target, which takes this process's walk to its own root, and from there to the
+/// host's `/proc` — a place the cage's own walk of the same text does not reach.
+///
+/// Either way the component names the caller only where that `/proc` is a procfs. A cage able to
+/// mount can cover it with a filesystem of its own, where `self` is any name the cage chose and
+/// `<pid>/fd/<n>` any link: read as the caller's entry, the path would be walked by this process
+/// through links the cage planted, while the cage's own kernel walks the text as written. A
+/// `/proc` its root does not reach answers the same: `self` names nothing there either.
+fn standing(
+    pid: u32,
+    dirfd: libc::c_int,
+    before: &str,
+    proc_dir: &mut Option<Option<ProcDir>>,
+) -> Standing {
+    use std::os::unix::fs::MetadataExt;
+    let proc_dir = *proc_dir.get_or_insert_with(|| cage_proc(pid));
+    let spelled_at_proc = before.starts_with('/') && {
         let (first, after) = next_component(before);
-        if first == "proc" && next_component(after).0.is_empty() {
-            return true;
-        }
+        first == "proc" && next_component(after).0.is_empty()
+    };
+    let at_proc = spelled_at_proc
+        || proc_dir.is_some_and(|proc_dir| {
+            std::fs::metadata(walked_from(pid, dirfd, before))
+                .is_ok_and(|m| (m.dev(), m.ino()) == (proc_dir.dev, proc_dir.ino))
+        });
+    match proc_dir {
+        _ if !at_proc => Standing::Elsewhere,
+        Some(ProcDir { procfs: true, .. }) => Standing::Entry,
+        _ => Standing::Covered,
     }
-    let at = |path: PathBuf| std::fs::metadata(path).map(|m| (m.dev(), m.ino())).ok();
-    at(walked_from(pid, dirfd, before))
-        .is_some_and(|reached| at(PathBuf::from(format!("/proc/{pid}/root/proc"))) == Some(reached))
 }
 
 /// The first component of `path` and what follows it, past any empty or `.` components ahead of it.
@@ -358,7 +428,12 @@ fn next_component(mut path: &str) -> (&str, &str) {
 pub(super) struct CageTarget {
     /// The host-side path; see [`open_target_path`].
     pub(super) path: PathBuf,
-    /// Whether it names the caller's own `/proc` entry, rewritten by [`cage_spelling`].
+    /// The path the caller's entry was spelled out in, as the cage's root names it: what a walk
+    /// confined to that root takes. Empty where no entry was spelled out.
+    in_cage: String,
+    /// Whether it names the caller's own `/proc` entry, rewritten by [`cage_spelling`] — or names
+    /// a `self` in a `/proc` that is not a procfs ([`Spelled::Covered`]), which this process has no
+    /// walk for: `path` is then empty, and only a walk confined to the cage's root reaches it.
     pub(super) own: bool,
     /// Whether it reaches an object the caller holds through the kernel's own links alone: one of
     /// its descriptors (`fd/<n>`) or namespaces (`ns/<name>`), of the caller or of one of its
@@ -370,6 +445,9 @@ pub(super) struct CageTarget {
     /// `cwd/…`, `fd/<n>/…`) carries names the cage chose, and one of them that is a symlink with an
     /// absolute target takes this process's walk to its own root — `/proc/self/root/dev/fd/<n>`
     /// reaches this process's descriptor `n` through `/dev/fd`, which is `/proc/self/fd`.
+    ///
+    /// Read off the text, it is the shape a waiver needs, never the waiver itself: [`open_held`]
+    /// has to find the kernel's own link where the text says one is.
     pub(super) held: bool,
     /// Whether it names a descriptor in the caller's **own** table: `/proc/self/fd/<n>`, the
     /// `thread-self` spelling of it, or any path [`cage_spelling`] rewrites to one of those.
@@ -387,6 +465,7 @@ pub(super) fn cage_target(pid: u32, dirfd: libc::c_int, path: &str) -> CageTarge
     match spelled(pid, dirfd, path) {
         Spelled::Untouched => CageTarget {
             path: walked_from(pid, dirfd, path),
+            in_cage: String::new(),
             own: false,
             held: false,
             descriptor: false,
@@ -397,15 +476,59 @@ pub(super) fn cage_target(pid: u32, dirfd: libc::c_int, path: &str) -> CageTarge
                 .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
             held: names_a_held_object(&named[rest..]),
             path: walked_from(pid, dirfd, &named),
+            in_cage: named,
             own: true,
         },
         Spelled::Unnamed => CageTarget {
             path: PathBuf::new(),
+            in_cage: String::new(),
             own: false,
             held: false,
             descriptor: false,
         },
+        Spelled::Covered => CageTarget {
+            path: PathBuf::new(),
+            in_cage: String::new(),
+            own: true,
+            held: false,
+            descriptor: false,
+        },
     }
+}
+
+/// The object a [`CageTarget::held`] target names, opened through the cage's own walk, or `None`
+/// where that walk does not end on one of the kernel's own links.
+///
+/// The text says `fd/<n>`; what stands there is the cage's to choose wherever a filesystem of its
+/// own covers the entry or its `fd` directory, and a link it planted there with an absolute target
+/// would take this process's walk to its own root — to one of this process's descriptors, handed
+/// over as if the caller held it. So the directory holding the last component is reached by the
+/// walk confined to the cage's root, the link in it has to be an inode of a procfs, and it is
+/// followed from that directory, never walked again from the top. Where `openat2` is missing the
+/// walk cannot be confined, and no waiver is given.
+pub(super) fn open_held(pid: u32, target: &CageTarget) -> Option<std::fs::File> {
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+    if !target.held {
+        return None;
+    }
+    let named = target.in_cage.as_str();
+    let at = named.trim_end_matches('/').rfind('/')?;
+    let (parent, last) = (&named[..at.max(1)], &named[at + 1..]);
+    let fd = super::open_lens::probe_in_cage_root(pid, Path::new(parent)).ok()?;
+    // SAFETY: fd is a fresh owned descriptor; the OwnedFd takes sole ownership and closes it.
+    let dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    let last = std::ffi::CString::new(last).ok()?;
+    let open = |flags: libc::c_int| {
+        // SAFETY: dir is a live descriptor and last a live NUL-terminated name.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), last.as_ptr(), flags | libc::O_CLOEXEC) };
+        // SAFETY: fd, when not negative, is a fresh descriptor the OwnedFd takes sole ownership of.
+        (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+    };
+    let link = open(libc::O_PATH | libc::O_NOFOLLOW)?;
+    if crate::storage::fs_magic_of(link.as_fd())? != PROC_SUPER_MAGIC {
+        return None;
+    }
+    open(libc::O_PATH).map(std::fs::File::from)
 }
 
 /// Whether `rest`, what follows the caller's entry, is one of the kernel's own links to an object

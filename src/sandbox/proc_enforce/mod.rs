@@ -178,7 +178,7 @@ pub(crate) use pending::{ASK_PENDING_CAP, PendingExec};
 // each request: whether anything is there to read, and whether the other end has hung up.
 pub(crate) use notify::poll_events;
 
-use cagepath::{cage_absolute, cage_spelling, cage_target, proc_self_behind_a_link};
+use cagepath::{cage_absolute, cage_spelling, cage_target, open_held, proc_self_behind_a_link};
 use notify::{
     notif_id_valid, notif_of, notif_recv_code, poll_readable, recv_fd, respond_continue,
     respond_errno,
@@ -1059,11 +1059,18 @@ fn exec_head(
     // easily as what a path names, and [`script_head`] asks its type before anything opens it.
     let probe = match &target {
         None => open_probe(Path::new(&format!("/proc/{pid}/fd/{dirfd}"))),
-        Some(target) if target.descriptor => open_probe(&target.path),
+        // Only where the kernel's own link is found where the text names it ([`open_held`]): a
+        // `/proc` the cage covered holds a link of its choosing there, which this process would
+        // follow from its own root to a file other than the one the exec runs.
+        Some(target)
+            if let Some(held) = target.descriptor.then(|| open_held(pid, target)).flatten() =>
+        {
+            Ok(held)
+        }
         // `held` is the open lens's own question, asked the same way: a path that names the
         // caller's entry may land on an anonymous inode no mount can vouch for, and one the caller
         // holds grants nothing. It waives the mount check for such an inode only, never for a path.
-        Some(target) => probe_and_vouch(mounts, pid, &target.path, target.held).or_else(|e| {
+        Some(target) => probe_and_vouch(mounts, pid, target).or_else(|e| {
             // A name this walk did not reach. A link with an absolute target takes it to this
             // process's root, where the cage's target usually is not -- from the cage's root and
             // from its working directory alike -- so the cage's own walk is taken before the
@@ -1664,7 +1671,11 @@ fn refusal_errno(pid: u32, path: &str) -> libc::c_int {
     // A link into the caller's own `/proc` entry is read for what it means to the cage first, as
     // the read of the target's head reads it: `/dev/stdin` walked from the cage's root still meets
     // `self`, which names nothing for this process when the cage has a pid namespace of its own.
-    if let Some(target) = proc_self_behind_a_link(pid, libc::AT_FDCWD, path) {
+    // A `self` in a `/proc` the cage covered names nothing this process walks, and is left to the
+    // cage's own walk below.
+    if let Some(target) = proc_self_behind_a_link(pid, libc::AT_FDCWD, path)
+        && !target.path.as_os_str().is_empty()
+    {
         return match open_probe(&target.path) {
             Err(libc::ENOENT) => libc::ENOENT,
             _ => libc::EPERM,

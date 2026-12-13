@@ -176,11 +176,12 @@ Three more things follow, and all are deliberate:
   asks the cage whether a name it still cannot reach is there, refusing the ones that are. A link
   into the cage's own `/proc` entry, such as `/dev/stdin`, `/dev/fd/<n>` or a link to
   `/proc/self/root/<path>`, is read from that entry, so the script behind it is decided like any
-  other. A name the cage cannot be asked about is refused: one that crosses a link the confined
-  lookup will not follow. The cost: an execute-only file does not run under an exec policy, however
-  it is spelled. One shape is not caught: a relative symlink leading to one into `/proc/self` is
-  answered as absent in a cage with a pid namespace of its own, and the script behind it runs with
-  its `#!` line undecided.
+  other. A `/proc` the cage covered with a filesystem of its own is not read as that entry: a path
+  into it is walked from the cage's root, the way its kernel walks it. A name the cage cannot be
+  asked about is refused: one that crosses a link the confined lookup will not follow. The cost: an
+  execute-only file does not run under an exec policy, however it is spelled. One shape is not
+  caught: a relative symlink leading to one into `/proc/self` is answered as absent in a cage with a
+  pid namespace of its own, and the script behind it runs with its `#!` line undecided.
 - **A `binfmt_misc` handler.** A handler registered for `.jar`, `.py`, a wine binary or a
   foreign-architecture executable makes the kernel run an interpreter that nothing in the file
   names. sbx reads the registered handlers instead of the file, once per launch, and decides the

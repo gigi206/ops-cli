@@ -5366,6 +5366,105 @@ fn a_scoped_walk_through_a_dot_dot_is_made_again_while_the_host_renames() {
     );
 }
 
+/// A denied interpreter does not run through a `/proc` the cage covered with a filesystem of its
+/// own.
+///
+/// A cage able to mount can cover its `/proc`, its own entry there, or that entry's `fd` directory,
+/// and plant links in what it put there: `self` is then a name it chose, and `fd/<n>` a link of its
+/// choosing, which its kernel walks as written. Read as the caller's entry, the path was walked by
+/// this process instead, and a link with an absolute target took that walk to its own root: the
+/// head read there was a file with no `#!` line, planted on the host under the name the cage
+/// covered, or a decoy both sides share, while the kernel ran a `#!/bin/sh` script with `sh`
+/// denied. Spelled from the cage's root, from its working directory, and through a link into
+/// `/proc/self` naming a descriptor only this test holds, which was refused already but filed as a
+/// miss.
+#[test]
+fn a_denied_interpreter_does_not_run_through_a_proc_the_cage_covered() {
+    need_host_programs!("/bin/sh");
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    let harmless = |path: &std::path::Path| {
+        std::fs::write(path, b"exit 3\n").expect("a file with no #! line");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("its mode");
+    };
+    let ours = TmpDir::new();
+    harmless(&ours.join("held"));
+    let held = std::fs::File::open(ours.join("held")).expect("a descriptor the cage lacks");
+    let n = held.as_raw_fd();
+    let script = "printf '#!/bin/sh\\nexit 7\\n' > '{cage}/payload'\n\
+                  chmod 755 '{cage}/payload'\n";
+    let cover = "mount -t tmpfs tmpfs /proc || exit 1\n";
+    let renumbered = format!(
+        "{script}{cover}mkdir -p /proc/1/fd\nln -s 1 /proc/self\n\
+         ln -s '{{cage}}/payload' /proc/1/fd/5\n"
+    );
+    let from_root = format!("{renumbered}cd /\n");
+    let decoyed = format!(
+        "{script}printf 'exit 3\\n' > '{{cage}}/../decoy'\nchmod 755 '{{cage}}/../decoy'\n\
+         {cover}mkdir -p /proc/self/fd /proc/1/fd\nln -s '{{cage}}/payload' /proc/self/fd/9\n\
+         ln -s '{{cage}}/../decoy' /proc/1/fd/9\n"
+    );
+    let decoyed_from_root = format!("{decoyed}cd /\n");
+    let linked = format!(
+        "{script}ln -s /proc/self/fd/{n} '{{cage}}/x'\n{cover}mkdir -p /proc/self/fd\n\
+         ln -s '{{cage}}/payload' /proc/self/fd/{n}\n"
+    );
+    let fd_dir = format!(
+        "{script}mount -t tmpfs tmpfs /proc/1/fd || exit 1\n\
+         ln -s '{{cage}}/payload' /proc/1/fd/5\n"
+    );
+    let entry = format!(
+        "{script}mount -t tmpfs tmpfs /proc/1 || exit 1\nmkdir -p /proc/1/fd\n\
+         ln -s '{{cage}}/payload' /proc/1/fd/5\n"
+    );
+    // Whether the host holds a harmless file under the name the cage's tmpfs covers.
+    let forms = [
+        (renumbered.as_str(), "/proc/self/fd/5", true),
+        (from_root.as_str(), "proc/self/fd/5", true),
+        (decoyed.as_str(), "/proc/self/fd/9", false),
+        (decoyed_from_root.as_str(), "proc/self/fd/9", false),
+        (linked.as_str(), "{cage}/x", false),
+        (fd_dir.as_str(), "/proc/self/fd/5", true),
+        (entry.as_str(), "/proc/self/fd/5", true),
+    ];
+    let elsewhere = ProcPolicy::new(ProcMode::Enforce, &[], &["/bin/nonexistent".to_string()]);
+    let denied = ProcPolicy::new(ProcMode::Enforce, &[], &["sh".to_string()]);
+    for (setup, target, shadowed) in forms {
+        let plant = |cage: &std::path::Path| {
+            if shadowed {
+                harmless(&cage.join("payload"));
+            }
+        };
+        let Some((code, _)) = run_in_cage_as(Pids::Own, setup, target, &elsewhere, plant) else {
+            skip_incapable!("skipping the covered /proc: need `unshare` and a usable userns");
+            return;
+        };
+        assert_eq!(
+            code,
+            Some(7),
+            "`{target}` must really run the script, or nothing is measured"
+        );
+        let (code, ring) = run_in_cage_as(Pids::Own, setup, target, &denied, plant)
+            .expect("the cage stood up a moment ago");
+        let decided: Vec<_> = ring
+            .snapshot(None)
+            .events
+            .into_iter()
+            .map(|e| e.verdict)
+            .collect();
+        assert_ne!(
+            code,
+            Some(7),
+            "`{target}` ran a denied interpreter: {decided:?}"
+        );
+        assert!(
+            decided.iter().any(|v| v == "deny"),
+            "`{target}`: and the refusal is recorded as one: {decided:?}"
+        );
+    }
+    drop(held);
+}
+
 /// A denied interpreter does not run behind a link that a `..` climbs from.
 ///
 /// The kernel follows each link before the `..` after it climbs, so `l/../payload` with `l` a link
@@ -6158,6 +6257,70 @@ fn the_relative_links_into_self_reach_the_callers_entry_from_outside_its_pid_nam
         Some((false, Some(libc::ENOENT), false)),
         "a link into `self` naming nothing the entry holds stays absent: {answers:?}"
     );
+}
+
+/// An object behind the caller's entry is not served through a `/proc` the cage covered.
+///
+/// The waiver for a pipe or a socket reached under the caller's entry was read off the text. With a
+/// tmpfs over the cage's `/proc`, or over its entry's `fd` directory alone, `fd/<n>` is a link the
+/// cage planted, and one leading to `/proc/self/fd/<n>` took this process's walk to its own
+/// descriptor `n`, served as if the caller held it. Here `n` is a pipe this test holds and the cage
+/// does not; the objects the caller does hold are served by the test above.
+#[test]
+fn an_object_is_not_served_through_a_proc_the_cage_covered() {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::fs::MetadataExt as _;
+    let mut ends = [0 as libc::c_int; 2];
+    // SAFETY: `ends` is a live two-element array, which is what `pipe2` fills.
+    assert_eq!(
+        unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) },
+        0,
+        "pipe opens"
+    );
+    // SAFETY: both descriptors were just created by `pipe2` and are owned by nothing else.
+    let (ours, _peer) = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+    let n = ours.as_raw_fd();
+    let id = |meta: std::fs::Metadata| (meta.dev(), meta.ino());
+    let our_pipe = std::fs::metadata(format!("/proc/self/fd/{n}"))
+        .map(id)
+        .expect("this test's pipe");
+    let planted = format!("ln -s /proc/self/fd/{n} /proc/1/fd/{n}\n");
+    let covers = [
+        format!(
+            "mount -t tmpfs tmpfs /proc || exit 1\nmkdir -p /proc/1/fd\n\
+             ln -s 1 /proc/self\n{planted}"
+        ),
+        format!("mount -t tmpfs tmpfs /proc/1/fd || exit 1\n{planted}"),
+    ];
+    for setup in &covers {
+        let dir = TmpDir::new();
+        let (cage, pid) = match cage_with_its_own_pids(dir.path(), setup) {
+            Ok(cage) => cage,
+            Err(why) => {
+                skip_incapable!("skipping the covered /proc: {why}");
+                return;
+            }
+        };
+        assert!(
+            std::fs::symlink_metadata(format!("/proc/{pid}/fd/{n}")).is_err(),
+            "the premise: the cage does not hold descriptor {n}"
+        );
+        let lens = reaching_lens(dir.path());
+        for name in [format!("/proc/self/fd/{n}"), format!("/proc/1/fd/{n}")] {
+            let outcome = open_is_refused(&lens, pid, libc::AT_FDCWD, &name);
+            let served = outcome
+                .probe
+                .as_ref()
+                .and_then(|probe| probe.metadata().ok())
+                .map(id);
+            assert_ne!(
+                served,
+                Some(our_pipe),
+                "`{name}` under {setup:?} served this test's own pipe"
+            );
+        }
+        drop(cage);
+    }
 }
 
 /// A path under the caller's entry that leaves procfs is vouched for like any other path.
