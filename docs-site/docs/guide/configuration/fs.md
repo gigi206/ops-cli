@@ -160,6 +160,12 @@ repository set nothing, so `core.hooksPath` and the includes it names would go u
 `.git/HEAD` is the cage's to write, so one session could leave the next one in that state and
 mend it from inside. Repair the repository or move it aside, or set `git_writable`.
 
+A configuration your `git` cannot read refuses the launch under its own cause, whether or not
+the cage writes the repository: a global or system file, the repository's own `config`, or a
+file they include, that it cannot parse. git then fails every question about the repository,
+so what it would read there is not known. `git config --list --show-origin`, run in the
+project, names the file to fix.
+
 The files git reads **beside** `.git/config` are configuration as well.
 `.git/config.worktree` is read-only whenever it is there. git reads it when `.git/config`
 sets `extensions.worktreeConfig` (git honors that setting from `.git/config` alone, not from

@@ -1734,11 +1734,12 @@ fn git_hook_dirs(
 
 /// Ask the host's own git a `config` question about `repo`, returning its standard output, or
 /// `Ok(None)` when there is no trusted git on the host, when nothing matches (git's exit status
-/// 1), or when git does not read the directory as a repository and so reads nothing of it; `Err`
-/// with the refusal when git cannot be started or waited for, does not answer in time, or fails
-/// the question in a repository it reads: a configuration it cannot parse, a path it cannot expand
-/// (`~user/` naming no user), or an option it is too old to know, git 2.18 being the first with
-/// `--type`. What it reads is then not known.
+/// 1), or when git sets the directory aside ([`GitReads::SetAside`]) and so reads nothing of it;
+/// `Err` with the refusal when git cannot be started or waited for, does not answer in time, or
+/// fails the question in a directory it does not set aside: a configuration it cannot read or
+/// parse ([`GitReads::ConfigUnreadable`]), a path it cannot expand (`~user/` naming no user), or
+/// an option it is too old to know, git 2.18 being the first with `--type`. What it reads is then
+/// not known.
 ///
 /// `--git-dir` rather than `-C`, so a `.git` git does not recognise is not answered by a repository
 /// discovered above it. The answer is the one the host's git acts on — the global and system files
@@ -1771,7 +1772,7 @@ fn host_git_config(repo: &GitRepo, args: &[&str]) -> Result<Option<Vec<u8>>, Str
     if status.success() {
         return Ok(Some(answer));
     }
-    if status.code() == Some(1) || !git_reads_repository(&git, repo)? {
+    if status.code() == Some(1) || git_reads_repository(&git, repo)? == GitReads::SetAside {
         return Ok(None);
     }
     Err(visible(&format!(
@@ -1785,7 +1786,8 @@ fn host_git_config(repo: &GitRepo, args: &[&str]) -> Result<Option<Vec<u8>>, Str
 }
 
 /// The refusal a repository earns when the cage writes its git directory ([`Reach`]) and the host's
-/// git does not read that directory as a repository, or `None`.
+/// git does not read that directory as a repository, or cannot read the configuration it reads
+/// there ([`GitReads`]), or `None`.
 ///
 /// git sets aside a git directory whose `HEAD` it cannot parse, that has no `objects` or `refs`, or
 /// that names an extension it does not know, and answers a question about it from the global and
@@ -1796,34 +1798,70 @@ fn host_git_config(repo: &GitRepo, args: &[&str]) -> Result<Option<Vec<u8>>, Str
 /// directory the cage does not write stays as it is for the session, and is left to the checks that
 /// hold what git reads. What is left is a concurrent session in the same project changing `HEAD`
 /// between this check and the questions after it.
+///
+/// A configuration git cannot read there earns a refusal of its own, naming that cause: `rev-parse`
+/// fails on it as on a directory git sets aside, and the repository a refusal sent the user to
+/// repair would be a sound one.
 fn unread_repository_refusal(reach: &Reach, repo: &GitRepo) -> Option<String> {
     if !(reach.writes(&repo.dir) || reach.writes(&repo.common)) {
         return None;
     }
     let git = crate::store::resolve_git()?;
     match git_reads_repository(&git, repo) {
-        Ok(true) => None,
-        Ok(false) => Some(visible(&format!(
+        Ok(GitReads::Repository) => None,
+        Ok(GitReads::SetAside) => Some(visible(&format!(
             "the host's git does not read `{}` as a repository: its `HEAD`, `objects` or `refs` \
              is missing or unreadable, or it names an extension this git does not know. What git \
              would read there is not known, so nothing of it can be protected, and the cage writes \
              it. Repair it or move it aside, then launch again. {GIT_WRITABLE_HINT}",
             repo.dir.display()
         ))),
+        Ok(GitReads::ConfigUnreadable) => Some(visible(&format!(
+            "the host's git cannot read the configuration it reads with `{}`: a file among the \
+             system and global ones, the repository's own and those they include cannot be read \
+             or parsed, so git answers nothing there. What git would read there is not known, so \
+             nothing of it can be protected, and the cage writes it. Run `git -C {} config --list \
+             --show-origin` to see which file, fix it, then launch again. {GIT_WRITABLE_HINT}",
+            repo.dir.display(),
+            repo.work_tree.display()
+        ))),
         Err(reason) => Some(reason),
     }
 }
 
-/// Whether the host's git reads `repo`'s git directory as a repository: `git rev-parse --git-dir`
-/// run on it, which fails exactly where git sets the directory aside, within the span's budget.
-fn git_reads_repository(git: &Path, repo: &GitRepo) -> Result<bool, String> {
-    let mut command = std::process::Command::new(git);
-    command
-        .arg("--git-dir")
-        .arg(&repo.dir)
-        .args(["rev-parse", "--git-dir"]);
-    let (status, _) = ask_host_git(command, repo, "git rev-parse --git-dir")?;
-    Ok(status.success())
+/// How the host's git takes a repository's git directory ([`git_reads_repository`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitReads {
+    /// As a repository.
+    Repository,
+    /// Set aside: its `HEAD` cannot be parsed, it has no `objects` or `refs`, or it names an
+    /// extension this git does not know. git answers a question about it from the global and
+    /// system files alone.
+    SetAside,
+    /// Not at all: a configuration file git reads there (a system or global one, the repository's
+    /// own, or one they include) cannot be read or parsed, and git fails every question about it.
+    ConfigUnreadable,
+}
+
+/// How the host's git takes `repo`'s git directory, within the span's budget. `git rev-parse
+/// --git-dir` run on it succeeds only where git reads it as a repository, and fails alike where git
+/// sets it aside and where it cannot read its configuration. Only then is git asked for the
+/// configuration (`git config --list`): it answers a directory it sets aside from the global and
+/// system files, and fails where a configuration it reads cannot be read.
+fn git_reads_repository(git: &Path, repo: &GitRepo) -> Result<GitReads, String> {
+    let ask = |args: &[&str], question: &str| {
+        let mut command = std::process::Command::new(git);
+        command.arg("--git-dir").arg(&repo.dir).args(args);
+        ask_host_git(command, repo, question).map(|(status, _)| status.success())
+    };
+    if ask(&["rev-parse", "--git-dir"], "git rev-parse --git-dir")? {
+        return Ok(GitReads::Repository);
+    }
+    Ok(if ask(&["config", "--list"], "git config --list")? {
+        GitReads::SetAside
+    } else {
+        GitReads::ConfigUnreadable
+    })
 }
 
 /// Run one question to the host's git about `repo` within the span's budget, returning its exit
@@ -5852,26 +5890,45 @@ mod tests {
 
         let dot_git = root.join(".git");
         let head = std::fs::read(dot_git.join("HEAD")).unwrap();
+        let config = std::fs::read(dot_git.join("config")).unwrap();
         let lifted = FsPolicy {
             git_writable: Some(true),
             ..FsPolicy::default()
         };
-        for (what, break_it, mend) in [
+        // The configuration git cannot parse is refused too, under its own cause: `rev-parse` fails
+        // on it as on a directory git sets aside, and naming the repository would send the user to
+        // repair what is sound.
+        const SET_ASIDE: &str = "does not read";
+        const UNREADABLE: &str = "cannot read the configuration";
+        for (what, break_it, mend, cause) in [
             (
                 "HEAD",
                 Box::new(|| std::fs::write(dot_git.join("HEAD"), "garbage\n").unwrap())
                     as Box<dyn Fn()>,
                 Box::new(|| std::fs::write(dot_git.join("HEAD"), &head).unwrap()) as Box<dyn Fn()>,
+                SET_ASIDE,
             ),
             (
                 "objects",
                 Box::new(|| std::fs::rename(dot_git.join("objects"), root.join("o")).unwrap()),
                 Box::new(|| std::fs::rename(root.join("o"), dot_git.join("objects")).unwrap()),
+                SET_ASIDE,
             ),
             (
                 "refs",
                 Box::new(|| std::fs::rename(dot_git.join("refs"), root.join("r")).unwrap()),
                 Box::new(|| std::fs::rename(root.join("r"), dot_git.join("refs")).unwrap()),
+                SET_ASIDE,
+            ),
+            (
+                "config",
+                Box::new(|| {
+                    let mut broken = config.clone();
+                    broken.extend_from_slice(b"[broken\n");
+                    std::fs::write(dot_git.join("config"), broken).unwrap();
+                }),
+                Box::new(|| std::fs::write(dot_git.join("config"), &config).unwrap()),
+                UNREADABLE,
             ),
         ] {
             break_it();
@@ -5879,7 +5936,16 @@ mod tests {
             let why = e.refused.as_deref().unwrap_or_else(|| {
                 panic!("a repository without a readable {what} was read as unconfigured")
             });
-            assert!(why.contains("does not read"), "{what}: {why}");
+            assert!(why.contains(cause), "{what}: {why}");
+            let other = if cause == SET_ASIDE {
+                UNREADABLE
+            } else {
+                SET_ASIDE
+            };
+            assert!(
+                !why.contains(other),
+                "{what}, named under the other cause: {why}"
+            );
             let e = expand(&root, &lifted, &[], None);
             assert!(
                 e.refused.is_none(),
@@ -7282,6 +7348,44 @@ mod tests {
         }
         let e = expand(&project, &FsPolicy::default(), &[], None);
         assert!(!held(&e, &bare.join(".husky/_")), "{:?}", e.readonly);
+    }
+
+    /// A repository the cage does not write, whose configuration the host's git cannot parse,
+    /// refuses the launch rather than reading as one with nothing configured: once the file is
+    /// mended, git would read the `core.hooksPath` in it again, and the hooks there were left
+    /// writable for the session.
+    #[test]
+    fn a_repository_the_cage_does_not_write_whose_configuration_git_cannot_read_refuses() {
+        let tmp = TmpDir::new();
+        let Some((main, _feat, git)) = linked_worktree(&tmp) else {
+            skip_incapable!("skipping an unreadable configuration: no git, or a cage mount");
+            return;
+        };
+        let base = tmp.path().canonicalize().unwrap();
+        let (bare, project) = (base.join("bare.git"), base.join("bw"));
+        let (main, bare_s) = (main.as_os_str(), bare.as_os_str());
+        assert!(git(&git_args!["clone", "-q", "--bare", main, bare_s]));
+        assert!(git(&git_args![
+            "-C",
+            bare_s,
+            "config",
+            "core.hooksPath",
+            ".husky/_"
+        ]));
+        let add = git_args!["worktree", "add", "-q", "--detach", project.as_os_str(),];
+        assert!(git(&[&git_args!["-C", bare_s][..], &add[..]].concat()));
+        let e = expand(&project, &FsPolicy::default(), &[], None);
+        assert!(e.refused.is_none(), "the control: {:?}", e.refused);
+
+        let mut config = std::fs::read(bare.join("config")).unwrap();
+        config.extend_from_slice(b"[broken\n");
+        std::fs::write(bare.join("config"), config).unwrap();
+        let e = expand(&project, &FsPolicy::default(), &[], None);
+        let why = e
+            .refused
+            .as_deref()
+            .expect("an unreadable configuration was read as one with nothing configured");
+        assert!(why.contains("cannot be parsed"), "{why}");
     }
 
     /// The end of a session names a worktree that became one of the repository's where the cage
