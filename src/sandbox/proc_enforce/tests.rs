@@ -625,11 +625,11 @@ fn self_and_thread_self_are_rewritten_to_the_caller_and_nothing_else_is() {
     // the rewriting itself: which prefixes it claims, which it leaves alone, and that the two
     // forms differ — `self` names the group, `thread-self` the thread inside it.
     let me = std::process::id();
-    let (tgid, tid) = caller_ids_in_cage(me).expect("this process has its own ids");
+    let (tgid, tid) = own_ids(me);
     // The rewrite, or `None` where the path was left as written or names nothing.
     let caller_proc_path =
         |pid: u32, dirfd: libc::c_int, path: &str| match cage_spelling(pid, dirfd, path) {
-            Some(std::borrow::Cow::Owned(named)) => Some(named),
+            Ok(std::borrow::Cow::Owned(named)) => Some(named),
             _ => None,
         };
     assert_eq!(
@@ -741,7 +741,7 @@ fn the_dev_links_arrive_at_the_callers_own_entry() {
     // the spelled-out form cannot see them, and every one of them ends at `/proc/self/fd` — handed
     // back with the caller named outright, which is the spelling the walk after it takes.
     let me = std::process::id();
-    let (tgid, _) = caller_ids_in_cage(me).expect("this process has its own ids");
+    let (tgid, _) = own_ids(me);
     let at = libc::AT_FDCWD;
     for (named, fd) in [
         ("/dev/stdout", 1),
@@ -773,7 +773,7 @@ fn a_chain_of_links_is_followed_as_far_as_the_kernel_would() {
     // The cage's own open follows a chain up to the kernel's limit, so a chain shorter than that
     // which ends at `self` has to end there here too.
     let me = std::process::id();
-    let (tgid, _) = caller_ids_in_cage(me).expect("this process has its own ids");
+    let (tgid, _) = own_ids(me);
     let dir = TmpDir::new();
     let mut previous = std::path::PathBuf::from("/dev/stdout");
     for hop in 0..20 {
@@ -804,7 +804,7 @@ fn a_chain_of_links_is_followed_as_far_as_the_kernel_would() {
 fn a_descriptor_named_outright_is_not_read_for_the_name_its_link_shows() {
     use std::os::fd::AsRawFd as _;
     let me = std::process::id();
-    let (tgid, _) = caller_ids_in_cage(me).expect("this process has its own ids");
+    let (tgid, _) = own_ids(me);
     let at = libc::AT_FDCWD;
     let dir = TmpDir::new();
     let canonical = std::fs::canonicalize(dir.path()).expect("canonical fixture root");
@@ -925,30 +925,34 @@ fn a_made_file_lands_with_the_masks_the_cage_asked_for() {
 }
 
 #[test]
-fn the_innermost_number_is_the_one_the_cage_uses() {
-    // A cage's `status` names its tasks once per namespace it is in, outermost first. Reading
-    // the first would name the task the way the *host* does, which is a number the cage's own
-    // `/proc` has never heard of — so the last field is the one, and a file with a single field
-    // has to keep working because that is what an uncaged process shows.
+fn a_status_file_names_the_task_once_per_namespace() {
+    // A cage's `status` names its tasks once per namespace it is in, outermost first. Which of
+    // them the cage's `/proc` uses is not the parse's to say, so every level comes back, and a
+    // file with a single field has to keep working because that is what an uncaged process shows.
     assert_eq!(
-        innermost_ids("Name:\tsh\nNStgid:\t2559290\t1\nNSpid:\t2559290\t1\n"),
-        Some((1, 1)),
-        "two namespaces: the cage's own numbers come last"
+        ns_ids("Name:\tsh\nNStgid:\t2559290\t1\nNSpid:\t2559290\t1\n"),
+        Some((vec![2559290, 1], vec![2559290, 1])),
+        "two namespaces, outermost first"
     );
     assert_eq!(
-        innermost_ids("NStgid:\t4242\t17\t3\nNSpid:\t4242\t17\t5\n"),
-        Some((3, 5)),
-        "nested deeper, the innermost is still the last"
+        ns_ids("NStgid:\t4242\t17\t3\nNSpid:\t4242\t17\t5\n"),
+        Some((vec![4242, 17, 3], vec![4242, 17, 5])),
+        "nested deeper, the group's and the thread's numbers apart"
     );
     assert_eq!(
-        innermost_ids("NStgid:\t4242\nNSpid:\t4242\n"),
-        Some((4242, 4242)),
+        ns_ids("NStgid:\t4242\nNSpid:\t4242\n"),
+        Some((vec![4242], vec![4242])),
         "one namespace names the task once"
     );
     assert_eq!(
-        innermost_ids("Name:\tsh\nNSpid:\t7\n"),
+        ns_ids("Name:\tsh\nNSpid:\t7\n"),
         None,
         "a file missing either line answers nothing rather than half"
+    );
+    assert_eq!(
+        ns_ids("NStgid:\t4242\t17\nNSpid:\t4242\n"),
+        None,
+        "nor one whose lines disagree on how many namespaces there are"
     );
 }
 
@@ -4953,6 +4957,20 @@ fn run_in_cage_as(
     policy: &ProcPolicy,
     plant: impl FnOnce(&std::path::Path),
 ) -> Option<(Option<i32>, Arc<ExecRing>)> {
+    run_in_cage_deciding(pids, 1, setup, target, policy, plant)
+}
+
+/// [`run_in_cage_as`], answering the first `notifs` execs the cage issues rather than the first
+/// alone, for a target that runs programs of its own: each of those waits on an answer, and one
+/// past the count waits for good.
+fn run_in_cage_deciding(
+    pids: Pids,
+    notifs: usize,
+    setup: &str,
+    target: &str,
+    policy: &ProcPolicy,
+    plant: impl FnOnce(&std::path::Path),
+) -> Option<(Option<i32>, Arc<ExecRing>)> {
     let unshare = crate::pathfind::find_on_path("unshare")?;
     if !matches!(crate::probe_userns(), crate::Userns::Ok) {
         return None;
@@ -4991,7 +5009,7 @@ fn run_in_cage_as(
         &listener,
         policy,
         &ProcOverlay::new(),
-        1,
+        notifs,
         &crate::sandbox::notify_sink::Notifier::disabled(),
         &[],
     ))
@@ -5364,6 +5382,186 @@ fn a_scoped_walk_through_a_dot_dot_is_made_again_while_the_host_renames() {
         [&Ok(())],
         "every walk reaches the file: {answers:?}"
     );
+}
+
+/// A denied interpreter does not run behind `/proc/self` from a pid namespace the caller entered
+/// with `/proc` left as it was.
+///
+/// The cage's `/proc` is mounted for the cage's own namespace, where `self` names the caller by its
+/// number there. The caller's innermost number, read in its place, named the cage's first process
+/// in that `/proc`, which held a file with no `#!` line at the descriptor the caller held a
+/// `#!/bin/bash` script at: the head was read from the first, and the kernel ran the second with
+/// `bash` denied.
+#[test]
+fn a_denied_interpreter_does_not_run_behind_self_from_a_nested_pid_namespace() {
+    need_host_programs!("/bin/sh", "/bin/bash");
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(unshare) = crate::pathfind::find_on_path("unshare") else {
+        skip_incapable!("skipping the nested pid namespace: no `unshare`");
+        return;
+    };
+    let ours = TmpDir::new();
+    let script = |name: &str, text: String| {
+        let path = ours.join(name);
+        std::fs::write(&path, text).expect("write a script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("its mode");
+        path
+    };
+    let first = script("a", "exit 3\n".to_string());
+    let callers = script("b", "#!/bin/bash\nexit 7\n".to_string());
+    // Each exec the cage makes waits on an answer: this script, `unshare`, the shell it starts as
+    // the first process of the namespace it makes, and the descriptor that shell runs, with room
+    // for an `unshare` that runs another program before it.
+    let outer = script(
+        "outer",
+        format!(
+            "#!/bin/sh\nexec 7< {}\nexec {} --pid --fork /bin/sh -c 'exec 7< \"$0\"; \
+             exec /proc/self/fd/7' {}\n",
+            sh_word(&first),
+            sh_word(&unshare),
+            sh_word(&callers),
+        ),
+    );
+    let outer = outer.to_str().expect("utf-8 fixture path");
+    let elsewhere = ProcPolicy::new(ProcMode::Enforce, &[], &["/bin/nonexistent".to_string()]);
+    let denied = ProcPolicy::new(ProcMode::Enforce, &[], &["bash".to_string()]);
+    let Some((code, _)) = run_in_cage_deciding(Pids::Own, 16, "", outer, &elsewhere, |_| {}) else {
+        skip_incapable!("skipping the nested pid namespace: need `unshare` and a usable userns");
+        return;
+    };
+    assert_eq!(
+        code,
+        Some(7),
+        "the script must really run, or nothing is measured"
+    );
+    let (code, ring) = run_in_cage_deciding(Pids::Own, 16, "", outer, &denied, |_| {})
+        .expect("the cage stood up a moment ago");
+    let decided: Vec<_> = ring
+        .snapshot(None)
+        .events
+        .into_iter()
+        .map(|e| (e.verdict, e.command))
+        .collect();
+    assert_ne!(code, Some(7), "a denied interpreter ran: {decided:?}");
+    assert!(
+        decided.iter().any(|(verdict, _)| verdict == "deny"),
+        "and the refusal is recorded: {decided:?}"
+    );
+}
+
+/// A denied interpreter does not run behind `/proc/self` from a pid namespace the caller entered,
+/// where the cage covered both the entries its numbers name — whatever the policy, and however the
+/// path arrives there.
+///
+/// The caller is the first process of a namespace below the cage's, so its innermost number names
+/// the cage's first process there, and the cage covered that entry and the caller's own with
+/// filesystems holding a link at one descriptor each: to a file with no `#!` line under the first,
+/// to a `#!/bin/bash` script under the caller's. Its kernel takes the caller's, and nothing read
+/// from here tells which of the two it takes, so the exec is refused even under a policy that
+/// would run both. Spelled outright, and through a link to it, at a descriptor this process holds
+/// a file with no `#!` line at and at one it does not hold.
+#[test]
+fn an_exec_behind_self_whose_entry_cannot_be_told_is_refused() {
+    need_host_programs!("/bin/sh", "/bin/bash");
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(unshare) = crate::pathfind::find_on_path("unshare") else {
+        skip_incapable!("skipping the nested pid namespace: no `unshare`");
+        return;
+    };
+    let ours = TmpDir::new();
+    let script = |name: &str, text: String| {
+        let path = ours.join(name);
+        std::fs::write(&path, text).expect("write a script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("its mode");
+        path
+    };
+    let first = script("a", "exit 3\n".to_string());
+    let callers = script("b", "#!/bin/bash\nexit 7\n".to_string());
+    let held = std::fs::File::open(&first).expect("a descriptor this process holds");
+    let unheld = 999;
+    assert!(
+        !std::path::Path::new(&format!("/proc/self/fd/{unheld}")).exists(),
+        "the premise: this process holds nothing at {unheld}"
+    );
+    // The caller's number in the cage is read off its own walk of `self` before anything is
+    // covered. The links go at descriptor `$2`; the exec is spelled with `self`, with that
+    // number, or is the path given.
+    let inner = script(
+        "inner",
+        format!(
+            "#!/bin/sh\ncd -P /proc/self || exit 1\nme=${{PWD##*/}}\ncd /\n\
+             mount -t tmpfs tmpfs /proc/1 || exit 1\nmkdir /proc/1/fd\nln -s {} /proc/1/fd/$2\n\
+             mount -t tmpfs tmpfs /proc/$me || exit 1\nmkdir /proc/$me/fd\n\
+             ln -s {} /proc/$me/fd/$2\ncase $1 in\nself) exec /proc/self/fd/$2 ;;\n\
+             named) exec /proc/$me/fd/$2 ;;\n*) exec \"$1\" ;;\nesac\n",
+            sh_word(&first),
+            sh_word(&callers),
+        ),
+    );
+    let outer = |name: &str, entry: &str, n: i32| {
+        let outer = script(
+            &format!("outer-{name}"),
+            format!(
+                "#!/bin/sh\nexec {} --pid --fork {} {} {n}\n",
+                sh_word(&unshare),
+                sh_word(&inner),
+                sh_word(std::path::Path::new(entry)),
+            ),
+        );
+        outer.to_str().expect("utf-8 fixture path").to_string()
+    };
+    let link = |name: &str, n: i32| {
+        let path = ours.join(name);
+        std::os::unix::fs::symlink(format!("/proc/self/fd/{n}"), &path).expect("plant a link");
+        path.to_str().expect("utf-8 fixture path").to_string()
+    };
+    let elsewhere = ProcPolicy::new(ProcMode::Enforce, &[], &["/bin/nonexistent".to_string()]);
+    let denied = ProcPolicy::new(ProcMode::Enforce, &[], &["bash".to_string()]);
+    let n = held.as_raw_fd();
+    let forms = [
+        ("self", "self".to_string(), 7),
+        ("linked-held", link("x-held", n), n),
+        ("linked-unheld", link("x-unheld", unheld), unheld),
+    ];
+    for (name, entry, n) in forms {
+        // Spelled with the caller's own number, the script runs: the covers hold what they are
+        // said to.
+        let named = outer(&format!("{name}-named"), "named", n);
+        let Some((code, _)) = run_in_cage_deciding(Pids::Own, 16, "", &named, &elsewhere, |_| {})
+        else {
+            skip_incapable!(
+                "skipping the nested pid namespace: need `unshare` and a usable userns"
+            );
+            return;
+        };
+        assert_eq!(
+            code,
+            Some(7),
+            "{name}: the script must really run, or nothing is measured"
+        );
+        let spelled = outer(name, &entry, n);
+        for policy in [&elsewhere, &denied] {
+            let (code, ring) = run_in_cage_deciding(Pids::Own, 16, "", &spelled, policy, |_| {})
+                .expect("the cage stood up a moment ago");
+            let decided: Vec<_> = ring
+                .snapshot(None)
+                .events
+                .into_iter()
+                .map(|e| (e.verdict, e.command))
+                .collect();
+            assert_ne!(
+                code,
+                Some(7),
+                "{name}: an exec whose target cannot be told ran: {decided:?}"
+            );
+            assert!(
+                decided.iter().any(|(verdict, _)| verdict == "deny"),
+                "{name}: and the refusal is recorded: {decided:?}"
+            );
+        }
+    }
+    drop(held);
 }
 
 /// A denied interpreter does not run through a `/proc` the cage covered with a filesystem of its
@@ -6036,6 +6234,15 @@ fn cage_with_its_own_pids(dir: &std::path::Path, setup: &str) -> Result<(Reaped,
     }
 }
 
+/// The ids [`caller_ids_in_cage`] reads for `pid`, through the `/proc` its root holds.
+fn own_ids(pid: u32) -> (u32, u32) {
+    let proc_dir = cage_proc(pid).expect("this process's root holds a /proc");
+    let Shown::At(tgid, tid) = caller_ids_in_cage(pid, &proc_dir) else {
+        panic!("this process has its own ids");
+    };
+    (tgid, tid)
+}
+
 /// A content lens whose project root is `root`, with a pattern nothing under test carries: every
 /// answer it gives is then about reaching a file, never about what the file holds.
 fn reaching_lens(root: &std::path::Path) -> OpenLens {
@@ -6257,6 +6464,283 @@ fn the_relative_links_into_self_reach_the_callers_entry_from_outside_its_pid_nam
         Some((false, Some(libc::ENOENT), false)),
         "a link into `self` naming nothing the entry holds stays absent: {answers:?}"
     );
+}
+
+/// A cage whose first process holds `theirs` at descriptor 7 and starts a pid namespace of its own
+/// below it, with `/proc` left as it was, holding a chain of three processes, each with a file of
+/// its own at 7 (`ours`). `cover` runs in the cage's shell once the three are up, with `$ns` the
+/// text of their namespace's link.
+///
+/// Returns the cage, the number this process knows its first process by, and the chain's, in
+/// order; or why this host cannot build one.
+fn cage_with_a_nested_chain(
+    dir: &std::path::Path,
+    theirs: &std::path::Path,
+    ours: [&std::path::Path; 3],
+    cover: &str,
+) -> Result<(Reaped, u32, [u32; 3]), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (up, ns) = (dir.join("third-up"), dir.join("ns"));
+    let script = |name: &str, body: String| {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write a script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("its mode");
+        path
+    };
+    let third = script(
+        "third",
+        format!(
+            "exec 7< {}\nreadlink /proc/self/ns/pid > {}\necho up > {}\nexec sleep 30\n",
+            sh_word(ours[2]),
+            sh_word(&ns),
+            sh_word(&up)
+        ),
+    );
+    let second = script(
+        "second",
+        format!(
+            "exec 7< {}\n{} &\nexec sleep 30\n",
+            sh_word(ours[1]),
+            sh_word(&third)
+        ),
+    );
+    let first = script(
+        "first",
+        format!(
+            "exec 7< {}\n{} &\nexec sleep 30\n",
+            sh_word(ours[0]),
+            sh_word(&second)
+        ),
+    );
+    // Waited for without a fork, so the cage's numbers go to the chain in the order it starts.
+    let setup = format!(
+        "exec 7< {}\nunshare --pid --fork {} &\n\
+         while [ ! -s {} ]; do :; done\nns=$(cat {})\n{cover}",
+        sh_word(theirs),
+        sh_word(&first),
+        sh_word(&up),
+        sh_word(&ns)
+    );
+    let (cage, outer) = cage_with_its_own_pids(dir, &setup)?;
+    let child_of = |pid: u32| -> Option<u32> {
+        std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+            .ok()?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    };
+    let unshare = child_of(outer).ok_or("`unshare` is not the cage's child")?;
+    let first = child_of(unshare).ok_or("the chain's first is not `unshare`'s child")?;
+    let second = child_of(first).ok_or("the chain's second never came up")?;
+    let third = child_of(second).ok_or("the chain's third never came up")?;
+    Ok((cage, outer, [first, second, third]))
+}
+
+/// The numbers a process has in each pid namespace it belongs to, outermost first.
+fn ns_pids(pid: u32) -> Vec<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("a live status");
+    ns_ids(&status).expect("its NStgid and NSpid lines").0
+}
+
+/// `/proc/self` from a pid namespace the caller entered with `/proc` left as it was names the
+/// caller, not a process its other numbers name in the cage's `/proc`, whatever the cage put there.
+///
+/// In a chain of three processes in a pid namespace below the cage's, the first one's innermost
+/// number is 1, which in the cage's `/proc` is the cage's first process: the namespaces tell the
+/// two apart. The third one's is 3, which there is the chain's first — in the caller's own
+/// namespace, so only the count of namespaces the cage's `/proc` lists it in tells those two apart.
+/// Each caller is served its own file at descriptor 7, and an exec's head is read from it.
+///
+/// Again where the cage covered what would make another number pass for the caller's: the entry
+/// of its first process, with a link reading the chain's namespace and a `status` listing one
+/// number; that entry's `ns` directory alone, with the same link; and the `status` of the chain's
+/// first, with one listing a single number bound over it.
+#[test]
+fn self_from_a_nested_pid_namespace_names_the_caller() {
+    use std::os::unix::fs::MetadataExt as _;
+    need_host_programs!("/bin/sh");
+    let one = "printf 'NStgid:\\t1\\nNSpid:\\t1\\n'";
+    let covers = [
+        ("nothing", String::new()),
+        (
+            "the first's entry",
+            format!(
+                "mount -t tmpfs tmpfs /proc/1 || exit 1\nmkdir /proc/1/ns /proc/1/fd\n\
+                 ln -s \"$ns\" /proc/1/ns/pid\n{one} > /proc/1/status\n\
+                 ln -s {{decoy}} /proc/1/fd/7\n"
+            ),
+        ),
+        (
+            "the first's ns",
+            "mount -t tmpfs tmpfs /proc/1/ns || exit 1\nln -s \"$ns\" /proc/1/ns/pid\n".to_string(),
+        ),
+        (
+            "the chain's first's status",
+            "printf 'NStgid:\\t3\\nNSpid:\\t3\\n' > {forged}\n\
+             mount --bind {forged} /proc/3/status || exit 1\n"
+                .to_string(),
+        ),
+    ];
+    for (covered, cover) in covers {
+        let dir = TmpDir::new();
+        let file = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("{name}\n")).expect("write a fixture file");
+            path
+        };
+        let (theirs, decoy) = (file("theirs"), file("decoy"));
+        let ours = [file("first"), file("second"), file("third")];
+        let cover = cover
+            .replace("{decoy}", &sh_word(&decoy))
+            .replace("{forged}", &sh_word(&dir.join("forged")));
+        let chain = cage_with_a_nested_chain(
+            dir.path(),
+            &theirs,
+            ours.each_ref().map(|path| path.as_path()),
+            &cover,
+        );
+        let (cage, outer, chain) = match chain {
+            Ok(cage) => cage,
+            Err(why) => {
+                skip_incapable!("skipping the nested pid namespace, {covered} covered: {why}");
+                return;
+            }
+        };
+        let id = |meta: std::fs::Metadata| (meta.dev(), meta.ino());
+        let of = |path: &std::path::Path| std::fs::metadata(path).map(id).ok();
+        let held = |pid: u32| std::fs::metadata(format!("/proc/{pid}/fd/7")).map(id).ok();
+        assert_eq!(
+            held(outer),
+            of(&theirs),
+            "the premise: the cage's first holds its file"
+        );
+        let [first, _, third] = chain;
+        let (first_ns, third_ns) = (ns_pids(first), ns_pids(third));
+        assert_eq!(
+            (first_ns.len(), first_ns.last(), third_ns.last()),
+            (3, Some(&1), Some(&3)),
+            "the premise: the chain is a namespace below the cage's"
+        );
+        assert_eq!(
+            first_ns[1], 3,
+            "the premise: the third's innermost number is the first's in the cage"
+        );
+        let lens = reaching_lens(dir.path());
+        for (caller, own) in chain.into_iter().zip(&ours) {
+            assert_eq!(
+                held(caller),
+                of(own),
+                "the premise: {caller} holds its own file at 7"
+            );
+            let outcome = open_is_refused(&lens, caller, libc::AT_FDCWD, "/proc/self/fd/7");
+            let served = outcome
+                .probe
+                .as_ref()
+                .and_then(|probe| probe.metadata().ok())
+                .map(id);
+            assert_eq!(
+                served,
+                of(own),
+                "{caller} is served its own file, {covered} covered"
+            );
+            let head = exec_head(
+                &CageMounts::default(),
+                caller,
+                libc::AT_FDCWD,
+                "/proc/self/fd/7",
+                false,
+                None,
+            );
+            assert_eq!(
+                head.ok(),
+                std::fs::read(own).ok(),
+                "and an exec's head is read from it too, {covered} covered"
+            );
+        }
+        drop(cage);
+    }
+}
+
+/// Nothing is served behind `/proc/self` from a pid namespace the caller entered, where the cage
+/// covered both the entries its numbers name, and an exec's head is not read there: named outright
+/// or through a link to it.
+///
+/// The caller is the first of a chain in a namespace below the cage's: its innermost number names
+/// the cage's first process, whose entry the cage covered with a link at descriptor 7 to another
+/// file, and its number in the cage names its own entry, covered the same way.
+#[test]
+fn an_object_behind_self_whose_entry_cannot_be_told_is_not_served() {
+    need_host_programs!("/bin/sh");
+    let dir = TmpDir::new();
+    let file = |name: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("{name}\n")).expect("write a fixture file");
+        path
+    };
+    let theirs = file("theirs");
+    let ours = [file("first"), file("second"), file("third")];
+    let cover = format!(
+        "mount -t tmpfs tmpfs /proc/1 || exit 1\nmkdir /proc/1/fd\nln -s {} /proc/1/fd/7\n\
+         mount -t tmpfs tmpfs /proc/3 || exit 1\nmkdir /proc/3/fd\nln -s {} /proc/3/fd/7\n",
+        sh_word(&theirs),
+        sh_word(&ours[0])
+    );
+    let chain = cage_with_a_nested_chain(
+        dir.path(),
+        &theirs,
+        ours.each_ref().map(|path| path.as_path()),
+        &cover,
+    );
+    let (cage, _, [first, ..]) = match chain {
+        Ok(cage) => cage,
+        Err(why) => {
+            skip_incapable!("skipping the nested pid namespace: {why}");
+            return;
+        }
+    };
+    assert_eq!(
+        ns_pids(first)[1..],
+        [3, 1],
+        "the premise: the covered entries are the caller's numbers"
+    );
+    let link = dir.join("x");
+    std::os::unix::fs::symlink("/proc/self/fd/7", &link).expect("plant a link");
+    let link = link.to_str().expect("utf-8 fixture path");
+    let lens = reaching_lens(dir.path());
+    let direct = open_is_refused(&lens, first, libc::AT_FDCWD, "/proc/self/fd/7");
+    assert!(direct.probe.is_none(), "nothing is served behind `self`");
+    assert_eq!(
+        direct.errno,
+        Some(libc::EACCES),
+        "and the open is answered as one on a file that cannot be read"
+    );
+    for path in ["/proc/self/fd/7", link] {
+        let outcome = open_is_refused(&lens, first, libc::AT_FDCWD, path);
+        assert!(
+            outcome.probe.is_none() && outcome.errno.is_some(),
+            "`{path}` is answered with an errno and serves nothing"
+        );
+        let head = exec_head(
+            &CageMounts::default(),
+            first,
+            libc::AT_FDCWD,
+            path,
+            false,
+            None,
+        );
+        assert_eq!(
+            head,
+            Err(libc::EACCES),
+            "and `{path}` has no head read for an exec"
+        );
+        assert_eq!(
+            refusal_errno(first, path),
+            libc::EPERM,
+            "and an exec refused there is not answered as an absence: `{path}`"
+        );
+    }
+    drop(cage);
 }
 
 /// An object behind the caller's entry is not served through a `/proc` the cage covered.

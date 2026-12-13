@@ -881,8 +881,13 @@ fn reached_in_cage(pid: u32, dirfd: libc::c_int, path: &str) -> bool {
     };
     // `self` names whoever resolves it, and that is this process rather than the cage's task, so it
     // is spelled out first -- the same rewrite the read of an exec target and a refusal both make.
-    let Some(named) = cage_spelling(pid, libc::AT_FDCWD, &absolute) else {
-        return false;
+    let named = match cage_spelling(pid, libc::AT_FDCWD, &absolute) {
+        Ok(named) => named,
+        // A caller its `/proc` does not show: `self` names nothing for its kernel either.
+        Err(libc::ENOENT) => return false,
+        // One whose number there cannot be told: a name its kernel walks to something this process
+        // cannot say anything about.
+        Err(_) => return true,
     };
     match probe_in_cage_root(pid, Path::new(named.as_ref())) {
         Ok(fd) => {
@@ -1673,16 +1678,21 @@ fn refusal_errno(pid: u32, path: &str) -> libc::c_int {
     // `self`, which names nothing for this process when the cage has a pid namespace of its own.
     // A `self` in a `/proc` the cage covered names nothing this process walks, and is left to the
     // cage's own walk below.
-    if let Some(target) = proc_self_behind_a_link(pid, libc::AT_FDCWD, path)
-        && !target.path.as_os_str().is_empty()
-    {
-        return match open_probe(&target.path) {
-            Err(libc::ENOENT) => libc::ENOENT,
-            _ => libc::EPERM,
-        };
+    // One whose `self` cannot be told for the caller is no name this process can establish.
+    if let Some(target) = proc_self_behind_a_link(pid, libc::AT_FDCWD, path) {
+        if target.undecided {
+            return libc::EPERM;
+        }
+        if !target.path.as_os_str().is_empty() {
+            return match open_probe(&target.path) {
+                Err(libc::ENOENT) => libc::ENOENT,
+                _ => libc::EPERM,
+            };
+        }
     }
-    // A caller whose ids cannot be read leaves nothing to ask about, which takes the stricter answer.
-    let Some(path) = cage_spelling(pid, libc::AT_FDCWD, path) else {
+    // A caller with no number to name it with, or one whose number cannot be told, leaves nothing
+    // to ask about, which takes the stricter answer.
+    let Ok(path) = cage_spelling(pid, libc::AT_FDCWD, path) else {
         return libc::EPERM;
     };
     match probe_in_cage_root(pid, Path::new(path.as_ref())) {

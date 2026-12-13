@@ -1,4 +1,4 @@
-use super::cagepath::{caller_ids_in_cage, open_target_path};
+use super::cagepath::{Shown, cage_proc, caller_ids_in_cage, open_target_path};
 use super::*;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd};
 
@@ -259,7 +259,7 @@ fn a_self_path_for_a_caller_whose_ids_cannot_be_read_names_nothing() {
     // and a host `/proc` would hand over the supervisor's own entry.
     assert_eq!(
         cage_spelling(u32::MAX, libc::AT_FDCWD, "/proc/self/environ"),
-        None
+        Err(libc::ENOENT)
     );
     assert_eq!(
         open_target_path(u32::MAX, libc::AT_FDCWD, "/proc/self/environ"),
@@ -268,7 +268,7 @@ fn a_self_path_for_a_caller_whose_ids_cannot_be_read_names_nothing() {
     );
     assert_eq!(
         cage_spelling(u32::MAX, libc::AT_FDCWD, "/etc/passwd").as_deref(),
-        Some("/etc/passwd"),
+        Ok("/etc/passwd"),
         "a path that does not name `self` needs no ids"
     );
 }
@@ -294,7 +294,10 @@ fn a_self_path_names_the_calling_thread_and_its_group_under_its_own_root() {
         let _ = released.recv();
     });
     let pid = name.recv().expect("the caller names itself");
-    let (tgid, tid) = caller_ids_in_cage(pid).expect("a live thread has its own ids");
+    let proc_dir = cage_proc(pid).expect("the thread's root holds a /proc");
+    let Shown::At(tgid, tid) = caller_ids_in_cage(pid, &proc_dir) else {
+        panic!("a live thread has its own ids");
+    };
     assert_ne!(
         tgid, tid,
         "a spawned thread is numbered apart from its group"

@@ -177,7 +177,11 @@ Three more things follow, and all are deliberate:
   into the cage's own `/proc` entry, such as `/dev/stdin`, `/dev/fd/<n>` or a link to
   `/proc/self/root/<path>`, is read from that entry, so the script behind it is decided like any
   other. A `/proc` the cage covered with a filesystem of its own is not read as that entry: a path
-  into it is walked from the cage's root, the way its kernel walks it. A name the cage cannot be
+  into it is walked from the cage's root, the way its kernel walks it. A process in a pid namespace
+  of its own below the cage's, with `/proc` left as it was, is read under the number that `/proc`
+  gives it rather than its innermost one, which there names another process; where the cage covered
+  more than one of the entries its numbers name, which one its kernel takes cannot be told, and the
+  exec is refused, whether its path names `self` or a link leads there. A name the cage cannot be
   asked about is refused: one that crosses a link the confined lookup will not follow. The cost: an
   execute-only file does not run under an exec policy, however it is spelled. One shape is not
   caught: a relative symlink leading to one into `/proc/self` is answered as absent in a cage with a

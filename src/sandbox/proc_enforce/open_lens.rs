@@ -652,6 +652,9 @@ pub(super) fn probe_cage_path(
 ) -> Result<std::fs::File, libc::c_int> {
     use std::os::unix::io::AsRawFd;
     let target = cage_target(pid, dirfd, path);
+    if target.undecided {
+        return Err(libc::EACCES);
+    }
     let probe = open_probe(&target.path)?;
     if let Some(id) = mount_id(probe.as_raw_fd())
         && mounts.holds(pid, id)
@@ -698,6 +701,10 @@ pub(super) fn probe_and_vouch(
     pid: u32,
     target: &CageTarget,
 ) -> Result<std::fs::File, libc::c_int> {
+    // A `self` whose number cannot be told names something this process cannot establish.
+    if target.undecided {
+        return Err(libc::EACCES);
+    }
     let probe = open_probe(&target.path)?;
     // Before a byte is read from it or it is handed over: is this what the *cage's* walk would have
     // reached? Asked before the type test below, because a device and a FIFO are served from the
@@ -761,7 +768,7 @@ pub(super) fn probe_from_the_cage_root(
     let absolute = cage_absolute(pid, dirfd, path)?;
     // `self` and `thread-self` are answered with whoever performs the lookup, so they are named
     // outright here as they are everywhere else a cage's spelling is walked from outside it.
-    let named = cage_spelling(pid, libc::AT_FDCWD, &absolute)?;
+    let named = cage_spelling(pid, libc::AT_FDCWD, &absolute).ok()?;
     let fd = probe_in_cage_root(pid, Path::new(named.as_ref())).ok()?;
     // SAFETY: fd is a fresh owned descriptor; the File takes sole ownership and closes it.
     Some(unsafe { std::fs::File::from_raw_fd(fd) })
