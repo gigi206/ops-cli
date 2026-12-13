@@ -266,8 +266,9 @@ nothing would read as success.
 
 By default a roll acts on the project in the current directory. `--project <path>` runs
 the whole command against another project instead: identical to `cd <path> && sbx
-upgrade`, with the same trust gate, pin, and per-project locks. The path must be an
-existing directory. This matters for the per-project backends (`flake:`, `deb:`,
+upgrade`, with the same trust gate, pin, and per-project locks, even where `<path>` writes
+a name in another case in a directory that folds case. The path must be an existing
+directory. This matters for the per-project backends (`flake:`, `deb:`,
 `appimage:`, `tarball:`, the `nix:` tools, and the in-cage `mise:` roll): an app's pins
 and equipped tools live in the store and lock of the project it is launched from, so
 rolling that project is how they advance. The host-global parts (the nixpkgs channel

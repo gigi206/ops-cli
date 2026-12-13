@@ -157,7 +157,7 @@ pub(crate) use binary::{
     withheld as withheld_binary_packages,
 };
 pub(crate) use binds::{
-    DEFAULT_ZONE, project_id, project_identity, structural_nesting_warning,
+    DEFAULT_ZONE, dir_as_entered, project_id, project_identity, structural_nesting_warning,
     unestablishable_bind_warning,
 };
 pub(crate) use cgroup::{LimitReport, probe as resource_limits};

@@ -232,6 +232,40 @@ pub(crate) fn project_identity(cwd: &Path) -> io::Result<(String, PathBuf)> {
     Ok((id, canonical))
 }
 
+/// `path` as a working directory there names it: what [`std::env::current_dir`] answers after a
+/// `cd` to `path`, the path a launch from there keys its project on ([`project_identity`]).
+///
+/// Canonicalizing alone is not that. It resolves the links and keeps each name as written, and in a
+/// directory that folds case a name written in another case reaches the same directory under
+/// another spelling, which is another id and another tree than the launches'. The kernel names a
+/// directory it holds open by its stored name, as it names the working directory, so that name is
+/// read back from the descriptor (`/proc/self/fd`) and kept when it still leads to the directory
+/// held open. Where it cannot be read, or leads elsewhere, the canonical path is the answer.
+pub(crate) fn dir_as_entered(path: &Path) -> io::Result<PathBuf> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let canonical = path.canonicalize()?;
+    let Ok(held) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+        .open(&canonical)
+    else {
+        return Ok(canonical);
+    };
+    let leads_to_held = |named: &Path| {
+        let (Ok(held), Ok(named)) = (held.metadata(), std::fs::metadata(named)) else {
+            return false;
+        };
+        held.dev() == named.dev() && held.ino() == named.ino()
+    };
+    Ok(
+        match std::fs::read_link(format!("/proc/self/fd/{}", held.as_raw_fd())) {
+            Ok(named) if named.is_absolute() && leads_to_held(&named) => named,
+            _ => canonical,
+        },
+    )
+}
+
 /// Resolve `path` to a real, existing directory, following symlinks in the host
 /// namespace. Canonicalising up front *narrows* the project mount's TOCTOU window:
 /// the source is pinned to its real location, so a later project-controlled

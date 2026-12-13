@@ -250,6 +250,35 @@ pub(crate) fn upgrade_cmd(args: &[OsString]) -> ExitCode {
     )
 }
 
+/// The project `sbx upgrade` acts on: the directory `--project` names, or the working directory.
+///
+/// `--project <path>` is exactly `cd <path> && sbx upgrade`: the path is the one a working
+/// directory there names ([`sandbox::dir_as_entered`]), so the per-project id and locks are
+/// those of a launch from there, a name written in another case in a directory that folds case
+/// included. A refusal is printed here, and the caller ends on the code handed back.
+fn upgrade_project(project_arg: Option<&std::ffi::OsStr>) -> Result<std::path::PathBuf, ExitCode> {
+    match project_arg {
+        Some(path) => match sandbox::dir_as_entered(Path::new(path)) {
+            Ok(canon) if canon.is_dir() => Ok(canon),
+            Ok(canon) => {
+                diag::error(&format!(
+                    "sbx: upgrade: --project is not a directory: {}",
+                    diag::visible_path(&canon)
+                ));
+                Err(ExitCode::from(2))
+            }
+            Err(e) => {
+                diag::error(&format!(
+                    "sbx: upgrade: --project {}: {e}",
+                    diag::visible_path(Path::new(path))
+                ));
+                Err(ExitCode::from(2))
+            }
+        },
+        None => crate::config_cwd(),
+    }
+}
+
 /// The roll itself, behind both spellings that reach it: `sbx upgrade [target] [--app <name>]` and
 /// `sbx app upgrade <name>`, which is that command with the target defaulted and the app named.
 ///
@@ -267,32 +296,12 @@ fn run_upgrade(
     app_arg: Option<&str>,
     mode: sandbox::RollMode,
 ) -> ExitCode {
-    // `--project <path>` retargets the whole upgrade at another project — exactly as `cd <path>
-    // && sbx upgrade` would: the path is canonicalized (so the per-project lock derivation matches
-    // a launch from there) and every roll below reads its config and rewrites its locks. Default
-    // is the current directory.
-    let cwd = match project_arg {
-        Some(path) => match std::fs::canonicalize(path) {
-            Ok(canon) if canon.is_dir() => canon,
-            Ok(canon) => {
-                diag::error(&format!(
-                    "sbx: upgrade: --project is not a directory: {}",
-                    diag::visible_path(&canon)
-                ));
-                return ExitCode::from(2);
-            }
-            Err(e) => {
-                diag::error(&format!(
-                    "sbx: upgrade: --project {}: {e}",
-                    diag::visible_path(Path::new(path))
-                ));
-                return ExitCode::from(2);
-            }
-        },
-        None => match crate::config_cwd() {
-            Ok(d) => d,
-            Err(code) => return code,
-        },
+    // `--project <path>` retargets the whole upgrade at another project, and every roll below
+    // reads its config and rewrites its locks ([`upgrade_project`]). Default is the current
+    // directory.
+    let cwd = match upgrade_project(project_arg) {
+        Ok(dir) => dir,
+        Err(code) => return code,
     };
 
     // Load the config so a project pin — and any reason one was dropped — is honored
@@ -3803,5 +3812,133 @@ mod tests {
         let one = provision_dry_run_summary(&cfg, Some("other-app"), &plain);
         assert_eq!(one.len(), 2, "the selector narrows it: {one:?}");
         assert!(one[1].starts_with("  other-app:"));
+    }
+
+    /// The marker the run alone of [`a_project_named_in_another_case_is_the_one_a_launch_keys_on`]
+    /// writes when this host gives it no directory that folds case, which is a skip and not a pass.
+    const NO_CASEFOLD: &str = "sbx-casefold: none here";
+
+    /// In a directory that folds case, `--project` written in another case than the stored name is
+    /// the project a launch from there keys on: the path `current_dir` answers after a `cd`, and
+    /// its id. Matched on the spelling typed, it was another id, so another tree and other locks.
+    ///
+    /// The directory is a tmpfs mounted with `casefold` in a mount namespace of the test's own, run
+    /// alone under `unshare -rm`: a host without user namespaces, `chattr` or a kernel whose tmpfs
+    /// folds case skips.
+    #[test]
+    fn a_project_named_in_another_case_is_the_one_a_launch_keys_on() {
+        let dir = TmpDir::new();
+        let alone = crate::testutil::alone(
+            concat!(
+                module_path!(),
+                "::upgrade_project_in_a_casefolded_directory"
+            ),
+            dir.path(),
+        );
+        let mut command = std::process::Command::new("unshare");
+        command
+            .arg("-rm")
+            .arg(alone.get_program())
+            .args(alone.get_args())
+            .stdin(std::process::Stdio::null());
+        for (key, value) in alone.get_envs() {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
+        }
+        if crate::pathfind::find_on_path("unshare").is_none() {
+            skip_incapable!("skipping: no `unshare` on this host");
+            return;
+        }
+        let ran = crate::testutil::run_within(&mut command, "--project in a casefolded directory");
+        if ran.ended_well() && ran.stdout.contains(NO_CASEFOLD) {
+            skip_incapable!("skipping: {}", ran.stdout.trim());
+            return;
+        }
+        if !ran.ended_well() && ran.stdout.is_empty() && ran.stderr.contains("unshare") {
+            skip_incapable!("skipping: no user namespace here: {}", ran.stderr.trim());
+            return;
+        }
+        assert!(
+            ran.ended_well(),
+            "the process ended with {}: {}{}",
+            ran.status,
+            ran.stdout,
+            ran.stderr
+        );
+    }
+
+    /// The body [`a_project_named_in_another_case_is_the_one_a_launch_keys_on`] runs alone, in a
+    /// mount namespace of its own; anywhere else it does nothing.
+    #[test]
+    #[ignore = "run alone, in a user and mount namespace of the test that runs it"]
+    fn upgrade_project_in_a_casefolded_directory() {
+        crate::testutil::when_run_alone(|dir| {
+            // What fails is written out, since the run alone ends on a code and says nothing more.
+            let checked = (|| -> std::io::Result<()> {
+                let mount = Path::new(dir).join("cf");
+                std::fs::create_dir(&mount)?;
+                let mounted = std::process::Command::new("mount")
+                    .args(["-t", "tmpfs", "-o", "casefold", "tmpfs"])
+                    .arg(&mount)
+                    .output()?;
+                if !mounted.status.success() {
+                    return crate::testutil::written(&format!(
+                        "{NO_CASEFOLD}: {}\n",
+                        String::from_utf8_lossy(&mounted.stderr).trim()
+                    ));
+                }
+                let folded = mount.join("folded");
+                std::fs::create_dir(&folded)?;
+                let flagged = std::process::Command::new("chattr")
+                    .arg("+F")
+                    .arg(&folded)
+                    .output();
+                if !flagged.as_ref().is_ok_and(|out| out.status.success()) {
+                    return crate::testutil::written(&format!(
+                        "{NO_CASEFOLD}: chattr +F {flagged:?}\n"
+                    ));
+                }
+                std::fs::create_dir(folded.join("proj"))?;
+                let typed = folded.join("Proj");
+                let resolved = upgrade_project(Some(typed.as_os_str()))
+                    .map_err(|code| std::io::Error::other(format!("refused: {code:?}")))?;
+                std::env::set_current_dir(&typed)?;
+                let entered = std::env::current_dir()?;
+                let id = |path: &Path| crate::sandbox::project_identity(path).map(|(id, _)| id);
+                if resolved != entered || id(&resolved)? != id(&entered)? {
+                    return Err(std::io::Error::other(format!(
+                        "--project {} resolved to {}, and a launch from there keys on {}",
+                        typed.display(),
+                        resolved.display(),
+                        entered.display()
+                    )));
+                }
+                Ok(())
+            })();
+            checked.inspect_err(|e| {
+                let _ = crate::testutil::written(&format!("{e}\n"));
+            })
+        });
+    }
+
+    /// `--project` resolves its links as it always has, a link to the project being the project,
+    /// and refuses what is not a directory or not there.
+    #[test]
+    fn a_project_named_through_a_link_is_its_target() {
+        let dir = TmpDir::new();
+        let project = dir.path().join("proj");
+        std::fs::create_dir(&project).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&project, &link).unwrap();
+        assert_eq!(
+            upgrade_project(Some(link.as_os_str())).expect("a link to a directory"),
+            project.canonicalize().unwrap()
+        );
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(upgrade_project(Some(file.as_os_str())).is_err());
+        assert!(upgrade_project(Some(dir.path().join("absent").as_os_str())).is_err());
     }
 }
