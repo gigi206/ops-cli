@@ -1554,6 +1554,11 @@ mod tests {
     /// there is bounded the way a runaway in a session is; a cage running one of sbx's own fixed
     /// probes is named as such and stays outside, and the kind it is listed under says so.
     ///
+    /// No kind that starts a cage, or holds the path to hand on, names the pure list
+    /// ([`to_argv`]): a file that did would honour its kind's own calls and could still start a
+    /// cage from that list, without the filters. Reading the list is left to a file that spawns
+    /// nothing.
+    ///
     /// The lists are this guard's upkeep. A file that starts spawning bubblewrap, or assembling a
     /// list of its own, belongs in one of them the day it is written.
     #[test]
@@ -1698,7 +1703,16 @@ mod tests {
             } else {
                 !spawns
             };
-            if !honoured {
+            // Whatever else a launcher kind owes, it does not name the pure list beside it.
+            let launcher = [
+                RUNS_THE_SHARED_LAUNCH_COMMAND,
+                SPAWNS_THE_COMPOSED_LIST_IN_A_SCOPE,
+                SPAWNS_THE_COMPOSED_LIST,
+                HANDS_THE_PATH_ON,
+            ]
+            .iter()
+            .any(|kind| kind.contains(&relative.as_str()));
+            if !honoured || (launcher && names_the_list) {
                 owes.push(relative.clone());
             }
             population.push(relative);
