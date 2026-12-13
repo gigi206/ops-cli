@@ -5366,6 +5366,109 @@ fn a_scoped_walk_through_a_dot_dot_is_made_again_while_the_host_renames() {
     );
 }
 
+/// A denied interpreter does not run behind a link that a `..` climbs from.
+///
+/// The kernel follows each link before the `..` after it climbs, so `l/../payload` with `l` a link
+/// to `o/sub` runs `o/payload`. Folded as text it is the `payload` beside `l`, and the head read
+/// there found nothing, or a decoy with no `#!` line, while the kernel ran a `#!/bin/sh` script
+/// with `sh` denied: through a relative link or an absolute one, through the cage's working
+/// directory or a descriptor's directory named under `/proc/self`, whether that directory's name is
+/// still there or gone with a link planted under it, and behind a `#!` line naming its interpreter
+/// that way. A miss spelled the same way still misses.
+#[test]
+fn a_denied_interpreter_does_not_run_behind_a_link_a_dot_dot_climbs_from() {
+    need_host_programs!("/bin/sh");
+    let tree = "mkdir -p '{cage}/o/sub'\n\
+                printf '#!/bin/sh\\nexit 7\\n' > '{cage}/o/payload'\n\
+                chmod 755 '{cage}/o/payload'\n";
+    let relative = format!("{tree}ln -s o/sub '{{cage}}/l'\n");
+    let absolute = format!("{tree}ln -s '{{cage}}/o/sub' '{{cage}}/l'\n");
+    let decoy = format!("{relative}printf 'exit 3\\n' > '{{cage}}/payload'\n");
+    let decoy = format!("{decoy}chmod 755 '{{cage}}/payload'\n");
+    let standing = format!("{tree}cd '{{cage}}/o/sub'\n");
+    let holding = format!("{tree}exec 5< '{{cage}}/o/sub'\n");
+    let chained = format!("{relative}printf '#!{{cage}}/l/../payload\\n' > '{{cage}}/s'\n");
+    let chained = format!("{chained}chmod 755 '{{cage}}/s'\n");
+    // A directory whose name is gone: the script sits beside it, and the link planted under the
+    // name it shows leads to `o/sub`, beside `o/payload`, a link to a file with no `#!` line.
+    let gone = "printf '#!/bin/sh\\nexit 7\\n' > '{cage}/payload'\n\
+                chmod 755 '{cage}/payload'\n\
+                mkdir -p '{cage}/d' '{cage}/o/sub'\n\
+                echo x > '{cage}/t'\n\
+                exec 6< '{cage}/t'\n\
+                ln -s /proc/self/fd/6 '{cage}/o/payload'\n";
+    let planted = "rmdir '{cage}/d'\nln -s '{cage}/o/sub' '{cage}/d (deleted)'\n";
+    let gone_cwd = format!("{gone}cd '{{cage}}/d'\n{planted}");
+    let gone_fd = format!("{gone}exec 5< '{{cage}}/d'\n{planted}");
+    let climb = "{cage}/l/../payload";
+    let (from_cwd, from_fd) = ("/proc/self/cwd/../payload", "/proc/self/fd/5/../payload");
+    let forms = [
+        (Pids::Shared, relative.as_str(), climb),
+        (Pids::Own, relative.as_str(), climb),
+        (Pids::Shared, absolute.as_str(), climb),
+        (Pids::Own, absolute.as_str(), climb),
+        (Pids::Own, decoy.as_str(), climb),
+        (Pids::Shared, standing.as_str(), from_cwd),
+        (Pids::Own, standing.as_str(), from_cwd),
+        (Pids::Shared, holding.as_str(), from_fd),
+        (Pids::Own, holding.as_str(), from_fd),
+        (Pids::Shared, chained.as_str(), "{cage}/s"),
+        (Pids::Own, chained.as_str(), "{cage}/s"),
+        (Pids::Shared, gone_cwd.as_str(), from_cwd),
+        (Pids::Own, gone_cwd.as_str(), from_cwd),
+        (Pids::Shared, gone_fd.as_str(), from_fd),
+        (Pids::Own, gone_fd.as_str(), from_fd),
+    ];
+    let elsewhere = ProcPolicy::new(ProcMode::Enforce, &[], &["/bin/nonexistent".to_string()]);
+    let denied = ProcPolicy::new(ProcMode::Enforce, &[], &["sh".to_string()]);
+    let verdicts = |ring: Arc<ExecRing>| -> Vec<_> {
+        ring.snapshot(None)
+            .events
+            .into_iter()
+            .map(|e| e.verdict)
+            .collect()
+    };
+    for (pids, setup, target) in forms {
+        let Some((code, _)) = run_in_cage_as(pids, setup, target, &elsewhere, |_| {}) else {
+            skip_incapable!("skipping the climbs: need `unshare` and a usable userns");
+            return;
+        };
+        assert_eq!(
+            code,
+            Some(7),
+            "`{target}` ({pids:?}) must really run the script, or nothing is measured"
+        );
+        let (code, ring) = run_in_cage_as(pids, setup, target, &denied, |_| {})
+            .expect("the cage stood up a moment ago");
+        let decided = verdicts(ring);
+        assert_ne!(
+            code,
+            Some(7),
+            "`{target}` ({pids:?}) ran a denied interpreter: {decided:?}"
+        );
+        assert!(
+            decided.iter().any(|v| v == "deny"),
+            "`{target}` ({pids:?}): and the refusal is recorded: {decided:?}"
+        );
+    }
+    for pids in [Pids::Shared, Pids::Own] {
+        for policy in [&elsewhere, &denied] {
+            let (code, ring) = run_in_cage_as(pids, &relative, "{cage}/l/../nope", policy, |_| {})
+                .expect("the cage stood up a moment ago");
+            let decided = verdicts(ring);
+            assert_eq!(
+                code,
+                Some(127),
+                "a miss ({pids:?}) keeps the shell's own exit"
+            );
+            assert!(
+                decided.iter().all(|v| v != "deny"),
+                "a miss ({pids:?}) is refused by nothing: {decided:?}"
+            );
+        }
+    }
+}
+
 /// A target spelled under `/proc/self` has its head read from the **cage's** file, or not at all.
 ///
 /// `/proc/self/fd/<n>` names an object the caller already holds, so its head is read through the

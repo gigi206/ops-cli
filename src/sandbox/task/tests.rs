@@ -1089,6 +1089,36 @@ fn a_script_commands_node_is_keyed_on_the_interpreter_that_runs_it() {
     );
 }
 
+/// A script's node is keyed on its interpreter folded, however the `#!` line spells it.
+///
+/// The line's word comes back from the parse as written, the spelling the kernel opens. The caller
+/// the supervisor reads is `/proc/<pid>/exe`, which never carries a `//` or a `.`, so the node is
+/// keyed on the word folded, as any declared caller is.
+#[test]
+fn a_script_commands_node_is_keyed_on_its_interpreter_folded() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = crate::testutil::TmpDir::new();
+    let mut task = task();
+    task.cmd = vec!["/nix/store/demo/bin/report.sh".to_string()];
+    task.spawn = Some(vec!["less".to_string()]);
+    let engine = engine_with_store(root.path(), &["sh", "less"], vec![task.clone()]);
+    let script = root.path().join("nix/store/demo/bin/report.sh");
+    std::fs::write(&script, b"#!/nix/store/demo/bin//./sh -e\nless\n").expect("the script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+
+    let policy = engine
+        .spawn_policy(&task, task.spawn.as_ref().unwrap(), &engine.base_env)
+        .expect("a policy");
+    assert_eq!(
+        policy.decide(
+            &["/nix/store/demo/bin/sh".to_string()],
+            "/nix/store/demo/bin/less"
+        ),
+        crate::proc_policy::Verdict::Allow,
+        "the node governs the interpreter as the kernel reports it"
+    );
+}
+
 /// The same rule, for the nodes `[exec.<program>]` declares — which skipped it.
 ///
 /// `a_script_commands_node_is_keyed_on_the_interpreter_that_runs_it` holds the property for the

@@ -525,9 +525,13 @@ pub(crate) fn wrap_command(cmd: Vec<OsString>, open_lens: bool) -> Vec<OsString>
 const SHEBANG_HOPS: usize = 5;
 
 /// How a `#!` chain is named in the record: the path the syscall carried, then every interpreter the
-/// kernel loads behind it, in the order it loads them.
+/// kernel loads behind it, in the order it loads them, each folded as a rule reads it.
 fn shebang_chain(path: &str, chain: &[String]) -> String {
-    format!("{path} (#! {})", chain.join(" -> "))
+    let named: Vec<_> = chain
+        .iter()
+        .map(|link| crate::proc_policy::lexical_path(link))
+        .collect();
+    format!("{path} (#! {})", named.join(" -> "))
 }
 
 /// Decide one notified `execve` by the name written at `addr` in the target's memory, and say what
@@ -597,12 +601,16 @@ fn exec_verdict(
                 .and_then(|p| p.into_os_string().into_string().ok())
                 .filter(|p| !p.is_empty())
         });
-    if let Some(path) = named {
+    if let Some(written) = named {
         // Folded to the spelling the kernel will resolve before either the decision or the record is
         // taken from it: the policy's own gate folds what it matches, and this is what keeps the
         // ring — the run's account of what was decided — showing the same path the rules were read
         // against, rather than the one a cage chose to write.
-        let path = crate::proc_policy::lexical_path(&path).into_owned();
+        //
+        // The file itself is read by the spelling written, which is the one the kernel opens: it
+        // follows a link before the `..` after it climbs, and the folded spelling then names
+        // another file. The head read and a refusal's errno take `written`.
+        let path = crate::proc_policy::lexical_path(&written).into_owned();
         // Decide against the config policy folded with the live `--session` overlay (deny wins
         // across both). The overlay read-lock is held only for this decision.
         let mut verdict = decide_target(cx, caller, pid, &path);
@@ -621,7 +629,7 @@ fn exec_verdict(
                 return Decided {
                     verdict: Verdict::Deny,
                     shown: path.clone(),
-                    probed: path,
+                    probed: written.clone(),
                     because: Because::UnreadableLoaderArgv,
                 };
             };
@@ -637,7 +645,7 @@ fn exec_verdict(
                 return Decided {
                     verdict,
                     shown,
-                    probed: path,
+                    probed: written.clone(),
                     because: Because::Policy,
                 };
             }
@@ -652,7 +660,7 @@ fn exec_verdict(
         // formed on an unreadable file would stop a program no rule speaks about. Skipped too when
         // the path's own verdict is already `deny`, where no stricter answer exists.
         if verdict != Verdict::Deny && (!cx.policy.governs_nothing() || cx.overlay.has_rules()) {
-            match exec_head(cx.mounts, pid, dirfd, &path, by_descriptor, notif) {
+            match exec_head(cx.mounts, pid, dirfd, &written, by_descriptor, notif) {
                 Ok(head) => match crate::proc_policy::shebang_interpreter(&head) {
                     // Not a script -- but a `binfmt_misc` handler may still run an interpreter
                     // inside this same `execve`, and nothing in the file names it. ELF binaries are
@@ -668,7 +676,7 @@ fn exec_verdict(
                             return Decided {
                                 verdict: with,
                                 shown: format!("{path} (binfmt {})", named.join(" ")),
-                                probed: path,
+                                probed: written.clone(),
                                 because: Because::Policy,
                             };
                         }
@@ -684,8 +692,10 @@ fn exec_verdict(
                         let mut chain = vec![interp];
                         let mut stricter = verdict;
                         while let Some(cur) = chain.last().cloned() {
-                            stricter = stricter.stricter(decide_target(cx, caller, pid, &cur));
-                            // Read the way the notified path's own head was read. An interpreter is
+                            let named = crate::proc_policy::lexical_path(&cur);
+                            stricter = stricter.stricter(decide_target(cx, caller, pid, &named));
+                            // Read the way the notified path's own head was read, by the spelling
+                            // written rather than the folded one a rule reads. An interpreter is
                             // absolute by construction ([`crate::proc_policy::shebang_interpreter`]),
                             // so it names a file rather than the caller's directory or a descriptor.
                             let head =
@@ -702,7 +712,7 @@ fn exec_verdict(
                                         return Decided {
                                             verdict: Verdict::Deny,
                                             shown: shebang_chain(&path, &chain),
-                                            probed: path,
+                                            probed: written.clone(),
                                             because: Because::UnreadableShebang,
                                         };
                                     }
@@ -715,7 +725,7 @@ fn exec_verdict(
                                     return Decided {
                                         verdict: Verdict::Deny,
                                         shown: shebang_chain(&path, &chain),
-                                        probed: path,
+                                        probed: written.clone(),
                                         because: Because::UnreadableShebang,
                                     };
                                 }
@@ -727,7 +737,7 @@ fn exec_verdict(
                                         return Decided {
                                             verdict: Verdict::Deny,
                                             shown: shebang_chain(&path, &chain),
-                                            probed: path,
+                                            probed: written.clone(),
                                             because: Because::ShebangTooDeep,
                                         };
                                     }
@@ -743,7 +753,7 @@ fn exec_verdict(
                             return Decided {
                                 verdict: stricter,
                                 shown: shebang_chain(&path, &chain),
-                                probed: path,
+                                probed: written.clone(),
                                 because: Because::Policy,
                             };
                         }
@@ -752,7 +762,7 @@ fn exec_verdict(
                         return Decided {
                             verdict: Verdict::Deny,
                             shown: path.clone(),
-                            probed: path,
+                            probed: written.clone(),
                             because: Because::UnreadableShebang,
                         };
                     }
@@ -779,7 +789,7 @@ fn exec_verdict(
                     return Decided {
                         verdict: Verdict::Deny,
                         shown: path.clone(),
-                        probed: path,
+                        probed: written.clone(),
                         because: Because::UnreadableShebang,
                     };
                 }
@@ -788,7 +798,7 @@ fn exec_verdict(
         return Decided {
             verdict,
             shown: path.clone(),
-            probed: path,
+            probed: written.clone(),
             because: Because::Policy,
         };
     }
@@ -924,7 +934,8 @@ struct Decided {
     verdict: Verdict,
     /// What the ring records and an announcement names.
     shown: String,
-    /// The file the `execve` itself carried, which is what a refusal's errno is chosen from.
+    /// The file the `execve` itself carried, spelled as it wrote it, which is what a refusal's
+    /// errno is chosen from.
     probed: String,
     /// What refused, for the announcement that has to say so.
     because: Because,

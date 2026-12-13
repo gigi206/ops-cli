@@ -487,7 +487,9 @@ pub(crate) const SCRIPT_HEAD: usize = 256;
 pub(crate) enum ScriptHead {
     /// The first two bytes are not `#!`, so the kernel runs the file itself and nothing else.
     NotScript,
-    /// The absolute path of the interpreter the kernel will run instead of the named file.
+    /// The absolute path of the interpreter the kernel will run instead of the named file, as the
+    /// line writes it: the spelling the kernel opens. A rule is matched against it folded
+    /// ([`lexical_path`]).
     Interpreter(String),
     /// A `#!` line that is there and cannot be turned into a name a rule could speak about.
     Unsettled,
@@ -520,6 +522,10 @@ pub(crate) enum ScriptHead {
 /// policy matches `String`s), a **relative** path (the kernel execs it against a working directory
 /// this walk does not resolve), or a word running to the end of a head that was itself cut short --
 /// where the path may continue in bytes neither the kernel nor this read has.
+///
+/// The interpreter comes back as written. The kernel opens that spelling and follows each link in
+/// it before a `..` after the link climbs, which folding does not do: the folded spelling can name
+/// another file, so it is the name a rule is matched against and never the file a caller reads.
 pub(crate) fn shebang_interpreter(head: &[u8]) -> ScriptHead {
     let Some(line) = head.strip_prefix(b"#!") else {
         return ScriptHead::NotScript;
@@ -549,9 +555,7 @@ pub(crate) fn shebang_interpreter(head: &[u8]) -> ScriptHead {
         return ScriptHead::Unsettled;
     }
     match std::str::from_utf8(word) {
-        Ok(path) if path.starts_with('/') => {
-            ScriptHead::Interpreter(lexical_path(path).into_owned())
-        }
+        Ok(path) if path.starts_with('/') => ScriptHead::Interpreter(path.to_string()),
         _ => ScriptHead::Unsettled,
     }
 }
@@ -1159,8 +1163,8 @@ mod tests {
         assert_eq!(shebang_interpreter(b"#!/bin/sh\0-x\n"), interp("/bin/sh"));
         // A last line with no newline at all is still a whole line: the file ended it.
         assert_eq!(shebang_interpreter(b"#!/bin/sh"), interp("/bin/sh"));
-        // Folded like every other path a rule is matched against.
-        assert_eq!(shebang_interpreter(b"#!/bin//./sh\n"), interp("/bin/sh"));
+        // Kept as written, the spelling the kernel opens: folding is the matcher's to do.
+        assert_eq!(shebang_interpreter(b"#!/bin//./sh\n"), interp("/bin//./sh"));
 
         // Not a script: the file's own path is the only thing the exec runs.
         assert_eq!(shebang_interpreter(b"\x7fELF\x02\x01"), NotScript);
