@@ -1,4 +1,6 @@
-use super::cagepath::{Shown, cage_proc, caller_ids_in_cage, open_target_path};
+use super::cagepath::{
+    Shown, Standing, cage_proc, caller_ids_in_cage, open_target_path, standing, unread,
+};
 use super::*;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd};
 
@@ -254,7 +256,7 @@ fn an_absolute_path_is_read_through_the_targets_own_root() {
 }
 
 #[test]
-fn a_self_path_for_a_caller_whose_ids_cannot_be_read_names_nothing() {
+fn a_self_path_for_a_caller_that_is_not_there_names_nothing() {
     // Left as written, `/proc/self` would be resolved against whoever walks it — the supervisor —
     // and a host `/proc` would hand over the supervisor's own entry.
     assert_eq!(
@@ -294,7 +296,10 @@ fn a_self_path_names_the_calling_thread_and_its_group_under_its_own_root() {
         let _ = released.recv();
     });
     let pid = name.recv().expect("the caller names itself");
-    let proc_dir = cage_proc(pid).expect("the thread's root holds a /proc");
+    let proc_dir = cage_proc(pid)
+        .ok()
+        .flatten()
+        .expect("the thread's root holds a /proc");
     let Shown::At(tgid, tid) = caller_ids_in_cage(pid, &proc_dir) else {
         panic!("a live thread has its own ids");
     };
@@ -497,4 +502,234 @@ fn an_absolute_path_never_takes_over_the_prefix() {
         open_target_path(42, libc::AT_FDCWD, "/etc/shadow"),
         PathBuf::from("/proc/42/root/etc/shadow")
     );
+}
+
+/// What makes a failed read of the caller's or of the cage's say nothing of what is there: the
+/// errnos about this process or the moment, never those about the path, nor a caller gone, nor a
+/// kernel without `openat2`, all of which are absences the walks answer as such.
+#[test]
+fn a_read_failed_for_a_reason_of_this_process_is_unread_and_no_other_is() {
+    for e in [
+        libc::EMFILE,
+        libc::ENFILE,
+        libc::ENOMEM,
+        libc::ENAMETOOLONG,
+        libc::EAGAIN,
+    ] {
+        assert!(unread(e), "errno {e} says nothing of what is there");
+    }
+    for e in [
+        libc::ENOENT,
+        libc::ENOTDIR,
+        libc::EACCES,
+        libc::ELOOP,
+        libc::ESRCH,
+        libc::ENOSYS,
+    ] {
+        assert!(!unread(e), "errno {e} is an absence");
+    }
+}
+
+/// A walk this process cannot make leaves `self` undecided, rather than an ordinary name.
+///
+/// A relative path is walked from the caller's working directory, named through this process's
+/// `/proc`, and that prefix can take a path the cage's kernel walks within `PATH_MAX` past it. The
+/// walk then fails here with `ENAMETOOLONG`, which says nothing of where the cage's own walk
+/// stands. A shorter prefix, through names that are not there, is the witness: an ordinary
+/// absence leaves the path as written.
+#[test]
+fn a_walk_this_process_cannot_make_leaves_self_undecided() {
+    let mut caller = std::process::Command::new("sleep")
+        .arg("30")
+        .current_dir("/proc")
+        .spawn()
+        .expect("the caller runs");
+    let pid = caller.id();
+    let limit = libc::PATH_MAX as usize;
+    // `/proc/<pid>/cwd/` is put ahead of the path here, and not by the cage's kernel.
+    let ahead = format!("/proc/{pid}/cwd/").len();
+    let past = "x/".repeat((limit - ahead).div_ceil(2));
+    let within = "x/".repeat(64);
+    let spell = |before: &str| {
+        cage_spelling(pid, libc::AT_FDCWD, &format!("{before}self/fd/0")).map(|p| p.into_owned())
+    };
+    let (past_answer, within_answer) = (spell(&past), spell(&within));
+    let _ = caller.kill();
+    let _ = caller.wait();
+    assert!(
+        past.len() + "self/fd/0".len() < limit && ahead + past.len() >= limit,
+        "the premise: a path the cage can pass, and this process cannot walk"
+    );
+    assert_eq!(past_answer, Err(libc::EACCES), "a walk too long here");
+    assert_eq!(
+        within_answer,
+        Ok(format!("{within}self/fd/0")),
+        "a walk to nothing"
+    );
+}
+
+/// A read this process could not make is not taken for an absence.
+///
+/// The caller is parked in its call, so a read of its numbers or of the cage's `/proc` that failed
+/// for want of a descriptor has not shown either gone. Taken for an absence, `/proc/self/fd/<n>`
+/// was decided as a name that reaches nothing, and an interpreter the policy denies ran behind it
+/// while the caller's kernel walked `self` to its own entry: a supervisor short of descriptors is
+/// all it takes.
+///
+/// Run in a process of its own, whose descriptor table is filled and then given one number back:
+/// one is enough for the read of the caller's `status`, not for the walk to the cage's `/proc`,
+/// which holds two at once. Each read is first made with the table free, where it finds what is
+/// there. And the open of a plain file, made with the table full, is refused with the supervisor's
+/// own `EACCES`, never with the `EMFILE` it met.
+#[test]
+fn a_read_this_process_could_not_make_is_not_taken_for_an_absence() {
+    let ran = crate::testutil::run_alone(concat!(
+        module_path!(),
+        "::the_reads_made_with_no_descriptor_left"
+    ));
+    assert!(
+        ran.ended_well(),
+        "the process ended with {}: {}{}",
+        ran.status,
+        ran.stdout,
+        ran.stderr
+    );
+}
+
+/// The reads run by [`a_read_this_process_could_not_make_is_not_taken_for_an_absence`];
+/// anywhere else it does nothing.
+#[test]
+#[ignore = "run alone, with its descriptor table filled"]
+fn the_reads_made_with_no_descriptor_left() {
+    crate::testutil::when_run_alone(|dir| {
+        let file = Path::new(dir).join("plain");
+        std::fs::write(&file, "nothing a pattern matches\n")?;
+        let file = file.to_str().expect("a UTF-8 path").to_string();
+        let lens = OpenLens::new(
+            crate::open_policy::OpenPolicy::compile(
+                &[r"sk-[A-Za-z0-9]{12,}".to_string()],
+                crate::open_policy::MAX_SCAN_DEFAULT,
+            )
+            .expect("the test pattern compiles")
+            .expect("a non-empty list yields a policy"),
+            std::fs::canonicalize(dir)?,
+        );
+        // Standing in `/proc`, so a relative `self` stands at the cage's `/proc` too.
+        let mut caller = std::process::Command::new("sleep")
+            .arg("30")
+            .current_dir("/proc")
+            .spawn()?;
+        let wrong = wrong_reads(caller.id(), &lens, &file);
+        let _ = caller.kill();
+        let _ = caller.wait();
+        match wrong.is_empty() {
+            true => Ok(()),
+            false => panic!("{}", wrong.join("; ")),
+        }
+    });
+}
+
+/// What the reads of [`the_reads_made_with_no_descriptor_left`] answered that they should not have,
+/// for a caller `pid` whose root is this process's.
+fn wrong_reads(pid: u32, lens: &OpenLens, file: &str) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let mut expect = |what: &str, right: bool| {
+        if !right {
+            wrong.push(what.to_string());
+        }
+    };
+    let Ok(Some(proc_dir)) = cage_proc(pid) else {
+        return vec!["the cage's /proc is not reached with the table free".to_string()];
+    };
+    let shown = || caller_ids_in_cage(pid, &proc_dir);
+    let spelled = || cage_spelling(pid, libc::AT_FDCWD, "/proc/self/fd/0").map(|p| p.into_owned());
+    let stands = || standing(pid, libc::AT_FDCWD, "", "self", Some(&proc_dir));
+    // The arms `exec_verdict` takes on the head read: an absence, or a caller gone, leaves the
+    // path's own verdict standing, and every other answer refuses the exec.
+    let refused = || {
+        let mounts = CageMounts::default();
+        let head = exec_head(&mounts, pid, libc::AT_FDCWD, "/proc/self/fd/0", false, None);
+        let stands = [libc::ENOENT, libc::ENOTDIR, libc::ESRCH, libc::ENOSYS];
+        matches!(head, Err(e) if !stands.contains(&e))
+    };
+    let own = format!("/proc/{pid}/fd/0");
+
+    expect(
+        "free: the caller is shown",
+        matches!(shown(), Shown::At(..)),
+    );
+    expect(
+        "free: self is spelled",
+        spelled().as_deref() == Ok(own.as_str()),
+    );
+    expect(
+        "free: self stands at the entry",
+        matches!(stands(), Standing::Entry),
+    );
+
+    let mut held = match fill_the_descriptor_table() {
+        Ok(held) => held,
+        Err(e) => return vec![format!("the table is not filled: {e}")],
+    };
+    let full = std::fs::File::open("/proc/self/status").map_err(|e| e.raw_os_error());
+    expect(
+        "full: no descriptor is left",
+        full.err() == Some(Some(libc::EMFILE)),
+    );
+    expect(
+        "full: the caller is undecided",
+        matches!(shown(), Shown::Undecided),
+    );
+    expect("full: self is undecided", spelled() == Err(libc::EACCES));
+    expect(
+        "full: the walk is unwalked",
+        matches!(stands(), Standing::Unwalked),
+    );
+    expect("full: an exec through self is refused", refused());
+    let outcome = super::open_lens::open_is_refused(lens, pid, libc::AT_FDCWD, file);
+    expect(
+        "full: an open is answered EACCES",
+        !outcome.refused && outcome.errno == Some(libc::EACCES),
+    );
+
+    drop(held.pop());
+    let one = std::fs::File::open("/proc/self/status");
+    expect("one back: a descriptor is left", one.is_ok());
+    drop(one);
+    expect(
+        "one back: self is undecided",
+        spelled() == Err(libc::EACCES),
+    );
+    expect("one back: an exec through self is refused", refused());
+    drop(held);
+    wrong
+}
+
+/// Every descriptor number below a lowered limit taken, so the next open this process makes fails
+/// with `EMFILE`; the numbers are given back when the list is dropped.
+fn fill_the_descriptor_table() -> std::io::Result<Vec<OwnedFd>> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit` writes the one `rlimit` it is handed.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    limit.rlim_cur = limit.rlim_cur.min(64);
+    // SAFETY: `setrlimit` reads the one `rlimit` it is handed.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut held = Vec::new();
+    loop {
+        // SAFETY: `dup` of the standard input, a descriptor this process holds, returns a fresh
+        // one or -1.
+        let fd = unsafe { libc::dup(0) };
+        if fd < 0 {
+            return Ok(held);
+        }
+        // SAFETY: `fd` was just returned by `dup` and is owned by nothing else.
+        held.push(unsafe { OwnedFd::from_raw_fd(fd) });
+    }
 }

@@ -156,7 +156,7 @@ pub(super) enum Shown {
     /// Nothing: none of its numbers names it there, so `self` names nothing for its kernel either.
     Nowhere,
     /// More than one of its numbers names an entry the cage covered, and the one its kernel walks
-    /// cannot be told from the others.
+    /// cannot be told from the others; or its numbers could not be read from here ([`Unread`]).
     Undecided,
 }
 
@@ -174,9 +174,15 @@ pub(super) enum Shown {
 /// caller's own entry is one that names it or one that is covered, never one that names another
 /// process. A single candidate is therefore the caller's, which its kernel walks through whatever
 /// the cage put there; more than one leaves the choice open ([`Shown::Undecided`]).
+///
+/// Numbers this process could not read leave it open too. The caller is parked in its call, and a
+/// read that failed for want of a descriptor has not shown it gone: taken for an absence, `self`
+/// was decided as a name that reaches nothing, while the caller's kernel walks it to its own entry.
 pub(super) fn caller_ids_in_cage(pid: u32, proc: &ProcDir) -> Shown {
-    let Some((tgids, tids)) = caller_ns_ids(pid) else {
-        return Shown::Nowhere;
+    let (tgids, tids) = match caller_ns_ids(pid) {
+        Ok(Some(ids)) => ids,
+        Ok(None) => return Shown::Nowhere,
+        Err(Unread) => return Shown::Undecided,
     };
     let Some(innermost) = std::fs::read_link(format!("/proc/{pid}/ns/pid"))
         .ok()
@@ -210,9 +216,29 @@ enum Named {
     Covered,
 }
 
-/// [`ns_ids`] of the caller's own `status`, read from this process's `/proc`.
-fn caller_ns_ids(pid: u32) -> Option<(Vec<u32>, Vec<u32>)> {
-    ns_ids(&std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?)
+/// [`ns_ids`] of the caller's own `status`, read from this process's `/proc`: `None` where the
+/// caller is not there, and [`Unread`] where this process could not read it or read no `status`
+/// the kernel writes.
+fn caller_ns_ids(pid: u32) -> Result<Option<NsIds>, Unread> {
+    match std::fs::read_to_string(format!("/proc/{pid}/status")) {
+        Ok(status) => ns_ids(&status).map(Some).ok_or(Unread),
+        Err(e) if e.raw_os_error().is_some_and(|e| !unread(e)) => Ok(None),
+        Err(_) => Err(Unread),
+    }
+}
+
+/// A read of the caller's or of the cage's that failed for a reason about this process or the
+/// moment, out of descriptors or memory above all, rather than about what was read. It says nothing
+/// of what is there, so it is never taken for an absence: what it leaves is undecided.
+pub(super) struct Unread;
+
+/// Whether `e`, the errno such a read failed with, makes it [`Unread`]: one that does not describe
+/// the file ([`errno_describes_the_file`](super::open_lens::errno_describes_the_file)). Two are
+/// apart. `ESRCH` is the caller gone between the open and the read, which leaves nothing to decide.
+/// `ENOSYS` is the answer of a kernel without `openat2`, which asks nothing of any path and which
+/// every walk here answers as an absence.
+pub(super) fn unread(e: libc::c_int) -> bool {
+    !(super::open_lens::errno_describes_the_file(e) || matches!(e, libc::ESRCH | libc::ENOSYS))
 }
 
 /// The umask the caller creates files under, as its own `status` reports it.
@@ -236,6 +262,10 @@ pub(super) fn umask_of(status: &str) -> Option<u32> {
     .filter(|mask| *mask <= 0o777)
 }
 
+/// A task's thread-group ids and its thread ids, one of each per pid namespace it belongs to,
+/// outermost first ([`ns_ids`]).
+type NsIds = (Vec<u32>, Vec<u32>);
+
 /// The `NStgid` and `NSpid` lines of a `status` file: a task's thread-group id and its thread id
 /// in each pid namespace it belongs to, outermost first.
 ///
@@ -243,7 +273,7 @@ pub(super) fn umask_of(status: &str) -> Option<u32> {
 /// produces carries two numbers and the file this process reads carries one, so the case that
 /// matters here is the one a host cannot show by reading its own. Both lines or nothing, with as
 /// many fields in each, a thread being in its group's namespaces.
-pub(super) fn ns_ids(status: &str) -> Option<(Vec<u32>, Vec<u32>)> {
+pub(super) fn ns_ids(status: &str) -> Option<NsIds> {
     let field = |name: &str| -> Option<Vec<u32>> {
         status
             .lines()
@@ -337,11 +367,11 @@ enum Spelled {
     /// One does: the path with the caller named outright, and where what follows the last entry
     /// named begins in it.
     Caller { path: String, rest: usize },
-    /// One does, and the caller has no number to name it with: its ids could not be read, or none
-    /// of them names it in the cage's `/proc` — where `self` names nothing for its kernel either.
+    /// One does, and the caller has no number to name it with: it is not there, or none of its
+    /// numbers names it in the cage's `/proc` — where `self` names nothing for its kernel either.
     Unnamed,
     /// One does, and which of the caller's numbers the cage's kernel takes for it cannot be told
-    /// ([`Shown::Undecided`]).
+    /// ([`Shown::Undecided`]), or what was to be read to tell could not be read ([`Unread`]).
     Undecided,
     /// One stands where the cage's `/proc` is, and that `/proc` is not a procfs: the component is
     /// whatever the cage put there under that name, which only a walk confined to the cage's root
@@ -361,18 +391,26 @@ fn spelled(pid: u32, dirfd: libc::c_int, path: &str) -> Spelled {
     let (mut from, mut rest_at) = (0, 0);
     let mut ids = None;
     // The cage's `/proc`, read at most once per path.
-    let mut proc_dir: Option<Option<ProcDir>> = None;
+    let mut proc_dir: Option<Result<Option<ProcDir>, Unread>> = None;
     while let Some((start, end, thread)) = next_entry_component(&here, from) {
-        let cage = proc_dir.get_or_insert_with(|| cage_proc(pid)).as_ref();
+        let cage = match proc_dir.get_or_insert_with(|| cage_proc(pid)) {
+            Ok(cage) => cage.as_ref(),
+            Err(Unread) => return Spelled::Undecided,
+        };
         match standing(pid, dirfd, &here[..start], &here[start..end], cage) {
             Standing::Elsewhere => {
                 from = end;
                 continue;
             }
             // Left to the cage's own walk, while there is a caller to walk it.
-            Standing::Covered if caller_ns_ids(pid).is_some() => return Spelled::Covered,
-            Standing::Covered => return Spelled::Unnamed,
-            Standing::Mounted => return Spelled::Undecided,
+            Standing::Covered => {
+                return match caller_ns_ids(pid) {
+                    Ok(Some(_)) => Spelled::Covered,
+                    Ok(None) => Spelled::Unnamed,
+                    Err(Unread) => Spelled::Undecided,
+                };
+            }
+            Standing::Mounted | Standing::Unwalked => return Spelled::Undecided,
             Standing::Entry => {}
         }
         let (tgid, tid) = match ids {
@@ -420,7 +458,7 @@ fn next_entry_component(path: &str, from: usize) -> Option<(usize, usize, bool)>
 
 /// Where a walk of `before`, from the base its path is walked from, stands when it meets a `self`
 /// or `thread-self` component.
-enum Standing {
+pub(super) enum Standing {
     /// Anywhere but the cage's `/proc`: the component is an ordinary name.
     Elsewhere,
     /// At the cage's `/proc`, a procfs, where the component names the caller's entry.
@@ -430,6 +468,9 @@ enum Standing {
     /// At the cage's `/proc`, a procfs, where something the cage mounted stands on the component:
     /// its kernel follows that, which nothing read from here vouches for ([`Spelled::Undecided`]).
     Mounted,
+    /// Where this process could not walk to ([`Unread`]), so where the cage's own walk stands is
+    /// not known ([`Spelled::Undecided`]).
+    Unwalked,
 }
 
 /// The cage's `/proc` as a walk confined to its root reaches it: the directory, its device and
@@ -518,25 +559,30 @@ fn on_this_mount(
     }))
 }
 
-/// [`ProcDir`] for the caller, or `None` where its root holds no `/proc` that walk reaches.
+/// [`ProcDir`] for the caller, `None` where its root holds no `/proc` that walk reaches, and
+/// [`Unread`] where this process could not tell.
 ///
 /// Confined to the cage's root, because a `/proc` that is a link with an absolute target would take
 /// this process's own walk to the host's `/proc` — a procfs, which the cage's own walk of the same
 /// name never reaches. Asked of one descriptor, so the identity and the kind are of one directory.
-pub(super) fn cage_proc(pid: u32) -> Option<ProcDir> {
+pub(super) fn cage_proc(pid: u32) -> Result<Option<ProcDir>, Unread> {
     use std::os::fd::{AsFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::MetadataExt;
-    let fd = super::open_lens::probe_in_cage_root(pid, Path::new("/proc")).ok()?;
+    let fd = match super::open_lens::probe_in_cage_root(pid, Path::new("/proc")) {
+        Ok(fd) => fd,
+        Err(e) if unread(e) => return Err(Unread),
+        Err(_) => return Ok(None),
+    };
     // SAFETY: fd is a fresh owned descriptor; the OwnedFd takes sole ownership and closes it.
     let dir = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-    let meta = dir.metadata().ok()?;
-    let procfs = crate::storage::fs_magic_of(dir.as_fd())? == PROC_SUPER_MAGIC;
-    Some(ProcDir {
+    let meta = dir.metadata().map_err(|_| Unread)?;
+    let procfs = crate::storage::fs_magic_of(dir.as_fd()).ok_or(Unread)? == PROC_SUPER_MAGIC;
+    Ok(Some(ProcDir {
         dir,
         dev: meta.dev(),
         ino: meta.ino(),
         procfs,
-    })
+    }))
 }
 
 /// Where a walk of `before` stands ([`Standing`]) when it meets `component`, `proc_dir` being
@@ -558,7 +604,10 @@ pub(super) fn cage_proc(pid: u32) -> Option<ProcDir> {
 /// And only where the component, looked up in the directory the walk stands in, is the procfs's
 /// own link. A mount can stand on a link (`open_tree` and `move_mount` put one there), and the
 /// cage's kernel then follows what the cage mounted, not the link that names the caller.
-fn standing(
+///
+/// A walk of `before` that failed for a reason about this process ([`Unread`]) has not found the
+/// cage's `/proc` absent there, and leaves the component undecided.
+pub(super) fn standing(
     pid: u32,
     dirfd: libc::c_int,
     before: &str,
@@ -572,15 +621,18 @@ fn standing(
         first == "proc" && next_component(after).0.is_empty()
     };
     // The directory the walk stands in, held, so the component is looked up where it was found.
-    let walked = (!spelled_at_proc)
-        .then(|| super::open_lens::open_probe(&walked_from(pid, dirfd, before)).ok())
-        .flatten()
-        .filter(|dir| {
-            proc_dir.is_some_and(|proc_dir| {
-                dir.metadata()
-                    .is_ok_and(|m| (m.dev(), m.ino()) == (proc_dir.dev, proc_dir.ino))
-            })
-        });
+    let walked = match (!spelled_at_proc)
+        .then(|| super::open_lens::open_probe(&walked_from(pid, dirfd, before)))
+    {
+        Some(Err(e)) if unread(e) => return Standing::Unwalked,
+        walked => walked.and_then(Result::ok),
+    };
+    let walked = walked.filter(|dir| {
+        proc_dir.is_some_and(|proc_dir| {
+            dir.metadata()
+                .is_ok_and(|m| (m.dev(), m.ino()) == (proc_dir.dev, proc_dir.ino))
+        })
+    });
     if !spelled_at_proc && walked.is_none() {
         return Standing::Elsewhere;
     }

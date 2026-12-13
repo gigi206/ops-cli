@@ -6353,7 +6353,10 @@ fn cage_with_its_own_pids(dir: &std::path::Path, setup: &str) -> Result<(Reaped,
 
 /// The ids [`caller_ids_in_cage`] reads for `pid`, through the `/proc` its root holds.
 fn own_ids(pid: u32) -> (u32, u32) {
-    let proc_dir = cage_proc(pid).expect("this process's root holds a /proc");
+    let proc_dir = cage_proc(pid)
+        .ok()
+        .flatten()
+        .expect("this process's root holds a /proc");
     let Shown::At(tgid, tid) = caller_ids_in_cage(pid, &proc_dir) else {
         panic!("this process has its own ids");
     };
