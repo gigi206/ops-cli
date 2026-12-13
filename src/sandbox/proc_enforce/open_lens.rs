@@ -431,11 +431,6 @@ pub(super) fn mount_id(fd: libc::c_int) -> Option<u64> {
     (rc == 0 && buf.mask & STATX_MNT_ID != 0).then_some(buf.mnt_id)
 }
 
-/// How many times a scoped walk answered `EAGAIN` is made, after which that answer stands and the
-/// caller refuses: bounded, so a host that never stops renaming costs a refusal rather than a
-/// supervisor that never answers.
-const SCOPED_WALK_TRIES: u32 = 32;
-
 /// Set once the kernel has refused `openat2`, so a host without it pays one failed syscall for the
 /// whole session rather than one per open that has to be resolved again.
 static OPENAT2_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
@@ -496,13 +491,10 @@ pub(super) fn probe_in_cage_root(pid: u32, absolute: &Path) -> Result<libc::c_in
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
     how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
     how.resolve = libc::RESOLVE_IN_ROOT;
-    // A `..` in a scoped walk is checked against every rename and mount the host made while the
-    // walk ran, and one of them is answered `EAGAIN` for the walk to be made again (`openat2(2)`).
-    // Files are renamed all the time — an editor saves by rename — so the walk is made again rather
-    // than that answer taken for what the cage's own walk met.
-    let mut tries = 0;
-    let (fd, err) = loop {
-        tries += 1;
+    // A `..` in a scoped walk is answered `EAGAIN` while renames or mounts land on the host, and
+    // the walk is made again for a while rather than that answer taken for what the cage's own walk
+    // met ([`again_while_the_host_moves`](crate::sandbox::attach::again_while_the_host_moves)).
+    let answer = crate::sandbox::attach::again_while_the_host_moves(|| {
         // SAFETY: start is this call's live descriptor, crest a live NUL-terminated path, and how a
         // live correctly-sized `open_how` for the kernel to read.
         let fd = unsafe {
@@ -514,18 +506,19 @@ pub(super) fn probe_in_cage_root(pid: u32, absolute: &Path) -> Result<libc::c_in
                 std::mem::size_of::<libc::open_how>(),
             )
         };
-        let err = io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::ENOENT);
-        if fd >= 0 || err != libc::EAGAIN || tries == SCOPED_WALK_TRIES {
-            break (fd, err);
+        if fd >= 0 {
+            return Ok(fd as libc::c_int);
         }
-    };
+        Err(io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::ENOENT))
+    });
     // SAFETY: start is this call's owned descriptor, closed exactly once.
     unsafe { libc::close(start) };
-    if fd >= 0 {
-        return Ok(fd as libc::c_int);
-    }
+    let err = match answer {
+        Ok(fd) => return Ok(fd),
+        Err(err) => err,
+    };
     if err == libc::ENOSYS && !OPENAT2_UNAVAILABLE.swap(true, Ordering::Relaxed) {
         // Said at all, because it is the difference between a guard that holds and one that only
         // looks like it does, and nothing else in a launch mentions it. Said once, from whichever

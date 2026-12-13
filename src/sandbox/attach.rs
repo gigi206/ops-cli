@@ -397,12 +397,66 @@ pub(in crate::sandbox) fn lstat_at(
     Ok(unsafe { stat.assume_init() })
 }
 
+/// How long a resolution answered `EAGAIN` is made again before that answer stands
+/// ([`again_while_moving`]).
+pub(in crate::sandbox) const MOVING_BUDGET: std::time::Duration =
+    std::time::Duration::from_millis(20);
+
+/// How many tries [`again_while_moving`] makes at once before it pauses between two.
+const MOVING_AT_ONCE: u32 = 4;
+
+/// The pause between two tries once [`MOVING_AT_ONCE`] have been made.
+const MOVING_PAUSE: std::time::Duration = std::time::Duration::from_micros(50);
+
+/// `resolve` made again while it answers `EAGAIN`, for [`MOVING_BUDGET`] at most.
+///
+/// A resolution confined beneath a root (`RESOLVE_IN_ROOT`) answers `EAGAIN` when a `..` it crossed
+/// may have moved under it: the kernel checks it against every rename and every mount made while
+/// the walk ran, anywhere on the host, both being counted globally rather than per namespace
+/// (`openat2(2)`). A rename settles within a try or two. The teardown of a mount namespace lands
+/// one change per mount it held, back to back, and every such walk meets `EAGAIN` for as long as it
+/// lasts, which grows with the namespace. So the bound is a time rather than a number of tries: a
+/// few tries at once, then one after each pause, until the budget is spent, after which the
+/// `EAGAIN` stands and the caller refuses. The budget outlasts the teardown of a namespace of
+/// several thousand mounts, and a host that never stops moving costs each such resolution that long
+/// before the refusal.
+///
+/// `elapsed` and `pause` are the clock, passed in so the bound is exercised without waiting on it;
+/// [`again_while_the_host_moves`] runs on the real one.
+pub(in crate::sandbox) fn again_while_moving<T>(
+    mut resolve: impl FnMut() -> Result<T, libc::c_int>,
+    mut elapsed: impl FnMut() -> std::time::Duration,
+    mut pause: impl FnMut(std::time::Duration),
+) -> Result<T, libc::c_int> {
+    let mut tries = 0u32;
+    loop {
+        tries += 1;
+        match resolve() {
+            Err(libc::EAGAIN) if elapsed() < MOVING_BUDGET => {
+                if tries >= MOVING_AT_ONCE {
+                    pause(MOVING_PAUSE);
+                }
+            }
+            answer => return answer,
+        }
+    }
+}
+
+/// [`again_while_moving`] on the real clock, counted from the first try.
+pub(in crate::sandbox) fn again_while_the_host_moves<T>(
+    resolve: impl FnMut() -> Result<T, libc::c_int>,
+) -> Result<T, libc::c_int> {
+    let start = std::time::Instant::now();
+    again_while_moving(resolve, || start.elapsed(), std::thread::sleep)
+}
+
 /// Open `relative` beneath the directory `root` as a process whose root `root` is would: `openat2`
 /// with `RESOLVE_IN_ROOT` reads `..` and an absolute link as that root's, never the host's, and
 /// `RESOLVE_NO_MAGICLINKS` refuses the `/proc` links that jump elsewhere. `flags` are the open
 /// flags. The kernel's own error comes back as it is, `ENOSYS` included on a kernel without
 /// `openat2` (before 5.6), so each caller decides what it does without one; an `EAGAIN`, which the
-/// kernel answers when a rename raced the resolution, is asked again a few times first.
+/// kernel answers while renames or mounts land on the host, is asked again for a while first
+/// ([`again_while_the_host_moves`]).
 pub(in crate::sandbox) fn open_in_root(
     root: &OwnedFd,
     relative: &Path,
@@ -417,8 +471,7 @@ pub(in crate::sandbox) fn open_in_root(
         0,
         libc::RESOLVE_IN_ROOT | libc::RESOLVE_NO_MAGICLINKS,
     ];
-    let mut tries = 0;
-    loop {
+    again_while_the_host_moves(|| {
         // SAFETY: `openat2` reads the path and the three-word `open_how` it is handed with that
         // structure's size, and returns a fresh descriptor or -1.
         let fd = unsafe {
@@ -434,12 +487,11 @@ pub(in crate::sandbox) fn open_in_root(
             // SAFETY: the descriptor `openat2` returned, owned from here on.
             return Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) });
         }
-        let e = io::Error::last_os_error();
-        tries += 1;
-        if e.raw_os_error() != Some(libc::EAGAIN) || tries >= 8 {
-            return Err(e);
-        }
-    }
+        Err(io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO))
+    })
+    .map_err(io::Error::from_raw_os_error)
 }
 
 /// The directory `components` name beneath `root`, opened one component at a time with every link
@@ -790,6 +842,121 @@ unsafe fn drop_all_capabilities() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A clock that moves only when [`again_while_moving`] pauses, and the tries made before each
+    /// pause.
+    struct StillClock {
+        now: std::cell::Cell<std::time::Duration>,
+        paused_after: std::cell::RefCell<Vec<u32>>,
+        tries: std::cell::Cell<u32>,
+    }
+
+    impl StillClock {
+        fn new() -> Self {
+            StillClock {
+                now: std::cell::Cell::new(std::time::Duration::ZERO),
+                paused_after: std::cell::RefCell::new(Vec::new()),
+                tries: std::cell::Cell::new(0),
+            }
+        }
+
+        /// `answer` for the try it is given, counted, and refused past a million tries so a loop
+        /// that never ends fails rather than hangs.
+        fn resolve<T>(
+            &self,
+            answer: impl Fn(u32) -> Result<T, libc::c_int>,
+        ) -> Result<T, libc::c_int> {
+            again_while_moving(
+                || {
+                    self.tries.set(self.tries.get() + 1);
+                    assert!(
+                        self.tries.get() < 1_000_000,
+                        "the resolution is never given up"
+                    );
+                    answer(self.tries.get())
+                },
+                || self.now.get(),
+                |pause| {
+                    self.paused_after.borrow_mut().push(self.tries.get());
+                    self.now.set(self.now.get() + pause);
+                },
+            )
+        }
+    }
+
+    /// A resolution answered `EAGAIN` is made again past any number of tries while the budget
+    /// lasts: the teardown of a mount namespace keeps every confined `..` answered so for longer
+    /// than a count of quick tries covers, and those tries are made at once first, then after a
+    /// pause each.
+    #[test]
+    fn a_resolution_answered_eagain_is_made_again_past_any_count_within_the_budget() {
+        let clock = StillClock::new();
+        let answer = clock.resolve(|tries| {
+            if tries <= 40 {
+                Err(libc::EAGAIN)
+            } else {
+                Ok(tries)
+            }
+        });
+        assert_eq!(answer, Ok(41), "the forty-first try reaches the file");
+        let paused_after = clock.paused_after.borrow();
+        assert_eq!(
+            *paused_after,
+            (MOVING_AT_ONCE..=40).collect::<Vec<_>>(),
+            "tries made at once, then one after each pause"
+        );
+        assert!(
+            clock.now.get() < MOVING_BUDGET,
+            "and all of it within the budget"
+        );
+    }
+
+    /// A resolution that keeps answering `EAGAIN` is given up once the budget is spent, and that
+    /// answer is the one returned.
+    #[test]
+    fn a_resolution_answered_eagain_without_end_is_given_up_once_the_budget_is_spent() {
+        let clock = StillClock::new();
+        let answer = clock.resolve(|_| Err::<(), _>(libc::EAGAIN));
+        assert_eq!(answer, Err(libc::EAGAIN));
+        let spent = clock.now.get();
+        assert!(
+            spent >= MOVING_BUDGET && spent < MOVING_BUDGET + MOVING_PAUSE,
+            "given up at the first try past the budget: {spent:?}"
+        );
+    }
+
+    /// Any answer but `EAGAIN` is the resolution's, returned from the try that gave it.
+    #[test]
+    fn a_resolution_answered_otherwise_is_not_made_again() {
+        let clock = StillClock::new();
+        assert_eq!(
+            clock.resolve(|_| Err::<(), _>(libc::ENOENT)),
+            Err(libc::ENOENT)
+        );
+        assert_eq!(clock.tries.get(), 1);
+        assert!(clock.paused_after.borrow().is_empty());
+    }
+
+    /// A resolution beneath a root through a `..` is made again while the host renames, and reaches
+    /// what it names: the lookups a launch makes in an image and under its binds go through it.
+    #[test]
+    fn a_resolution_beneath_a_root_through_a_dot_dot_is_made_again_while_the_host_renames() {
+        let dir = crate::testutil::TmpDir::new();
+        std::fs::create_dir_all(dir.join("a/b")).expect("make the tree");
+        std::fs::write(dir.join("x"), "x\n").expect("write the file");
+        let root = open_dir_path(dir.path()).expect("the root");
+        let climbed = Path::new("a/b/../../x");
+        let refused = crate::testutil::while_renaming_in(dir.path(), || {
+            (0..3000)
+                .filter_map(|_| open_in_root(&root, climbed, libc::O_PATH | libc::O_CLOEXEC).err())
+                .map(|e| e.raw_os_error())
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            refused.is_empty(),
+            "every resolution reaches the file: {refused:?}"
+        );
+    }
 
     /// The walk a kernel without `openat2` takes reaches the directory a real path names, the same
     /// one by device and inode, and refuses a path any of whose components is a link, wherever the

@@ -340,6 +340,37 @@ pub(crate) fn make_fifo(path: &Path) {
     );
 }
 
+/// `during`, run while a thread renames a file in `dir` back and forth as fast as it can: what
+/// makes a resolution confined beneath a root answer `EAGAIN` at a `..` (`openat2(2)`). The file
+/// is `dir`'s `renamed`, written here, and nothing else in `dir` depends on it. The thread is
+/// stopped when `during` returns or panics.
+pub(crate) fn while_renaming_in<T>(dir: &Path, during: impl FnOnce() -> T) -> T {
+    use std::sync::atomic::AtomicBool;
+    /// Stops the renamer when dropped, so a panic in `during` does not leave it running.
+    struct Stop(std::sync::Arc<AtomicBool>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let (from, to) = (dir.join("renamed"), dir.join("renamed-aside"));
+    std::fs::write(&from, "r\n").expect("write the renamed file");
+    let stop = Stop(std::sync::Arc::new(AtomicBool::new(false)));
+    let renamer = {
+        let stop = stop.0.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                std::fs::rename(&from, &to).expect("rename one way");
+                std::fs::rename(&to, &from).expect("rename back");
+            }
+        })
+    };
+    let out = during();
+    drop(stop);
+    renamer.join().expect("the renamer ends");
+    out
+}
+
 /// Run `f` on a thread of its own and hand back what it returned, failing the test when that takes
 /// longer than `limit`. A read that blocks then shows as a red test naming `what`, not as a run
 /// that never ends; the blocked thread is left behind and goes with the test process.
