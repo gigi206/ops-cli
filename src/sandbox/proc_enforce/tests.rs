@@ -5564,6 +5564,134 @@ fn an_exec_behind_self_whose_entry_cannot_be_told_is_refused() {
     drop(held);
 }
 
+/// A `python3 -c` program that mounts the link `argv[1]` names over the name `argv[2]`, following
+/// neither: `open_tree(OPEN_TREE_CLONE | AT_SYMLINK_NOFOLLOW)`, then `move_mount` of that tree.
+/// Exits 8 where the kernel refuses either call.
+const MOUNT_A_LINK: &str = "import ctypes, os, sys\n\
+                            libc = ctypes.CDLL(None, use_errno=True)\n\
+                            src, dst = (name.encode() for name in sys.argv[1:3])\n\
+                            fd = libc.syscall(428, -100, src, 1 | 0x100 | os.O_CLOEXEC)\n\
+                            if fd < 0 or libc.syscall(429, fd, b'', -100, dst, 4) < 0:\n\
+                            \x20   sys.exit(8)\n";
+
+/// A denied interpreter does not run behind a link the cage mounted over `self` or `thread-self`
+/// in a procfs — whatever the policy.
+///
+/// A mount can stand on a link: the cage clones one of its own with `open_tree` and moves it onto
+/// the procfs's `self`, and its kernel then follows the link it mounted, here to a directory whose
+/// `fd/7` is a `#!/bin/bash` script, while the caller holds a file with no `#!` line at its own
+/// descriptor 7. Read as the caller's entry, the head came from that file and `bash` ran denied.
+/// What the mounted link leads to is the cage's to choose, so the exec is refused even under a
+/// policy that would run it. Spelled from the root through `self` and through `thread-self`,
+/// relative to `/proc`, and through a bind of `/proc` elsewhere, whose `self` carries the mount.
+#[test]
+fn a_denied_interpreter_does_not_run_behind_a_link_the_cage_mounted_over_self() {
+    need_host_programs!("/bin/sh", "/bin/bash", "/usr/bin/cmp");
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(python) = ["/usr/bin/python3", "/bin/python3"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+    else {
+        skip_incapable!("skipping the mount over self: no python3 to issue `open_tree` with");
+        return;
+    };
+    let ours = TmpDir::new();
+    let executable = |path: &std::path::Path, text: &str| {
+        std::fs::write(path, text).expect("write a script");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("its mode");
+    };
+    let held = ours.join("held");
+    executable(&held, "exit 3\n");
+    let fake = ours.join("fake");
+    std::fs::create_dir_all(fake.join("fd")).expect("the directory the link leads to");
+    executable(&fake.join("fd/7"), "#!/bin/bash\nexit 7\n");
+    let link = ours.join("link");
+    std::os::unix::fs::symlink(&fake, &link).expect("the link to mount");
+    let elsewhere_proc = ours.join("p2");
+    std::fs::create_dir_all(&elsewhere_proc).expect("where /proc is bound again");
+    let p2 = elsewhere_proc.to_str().expect("utf-8 fixture path");
+    let bind = format!(
+        "mount --bind /proc {} || exit 9\n",
+        sh_word(&elsewhere_proc)
+    );
+    let forms = [
+        (
+            "self",
+            String::new(),
+            "/proc/self".to_string(),
+            "/",
+            "/proc/self/fd/7".to_string(),
+        ),
+        (
+            "thread-self",
+            String::new(),
+            "/proc/thread-self".to_string(),
+            "/",
+            "/proc/thread-self/fd/7".to_string(),
+        ),
+        (
+            "relative",
+            String::new(),
+            "/proc/self".to_string(),
+            "/proc",
+            "self/fd/7".to_string(),
+        ),
+        (
+            "bind",
+            bind,
+            format!("{p2}/self"),
+            "/",
+            format!("{p2}/self/fd/7"),
+        ),
+    ];
+    let elsewhere = ProcPolicy::new(ProcMode::Enforce, &[], &["/bin/nonexistent".to_string()]);
+    let denied = ProcPolicy::new(ProcMode::Enforce, &[], &["bash".to_string()]);
+    let mut ran = Vec::new();
+    for (name, before, over, cwd, target) in forms {
+        let outer = ours.join(&format!("outer-{name}"));
+        // The mounted link is what the kernel follows, checked in the cage before the exec.
+        executable(
+            &outer,
+            &format!(
+                "#!/bin/sh\nexec 7< {}\n{before}{python} -I -c {} {} {} || exit $?\n\
+                 cd {cwd}\ncmp {target} {} || exit 9\nexec {target}\n",
+                sh_word(&held),
+                sh_word(std::path::Path::new(MOUNT_A_LINK)),
+                sh_word(&link),
+                sh_word(std::path::Path::new(&over)),
+                sh_word(&fake.join("fd/7")),
+            ),
+        );
+        let outer = outer.to_str().expect("utf-8 fixture path");
+        for policy in [&elsewhere, &denied] {
+            let Some((code, ring)) = run_in_cage_deciding(Pids::Own, 16, "", outer, policy, |_| {})
+            else {
+                skip_incapable!("skipping the mount over self: need `unshare` and a usable userns");
+                return;
+            };
+            if code == Some(8) {
+                skip_incapable!("skipping the mount over self: this kernel refused `move_mount`");
+                return;
+            }
+            assert_ne!(
+                code,
+                Some(9),
+                "{name}: the mounted link must be what the kernel follows"
+            );
+            let decided: Vec<_> = ring
+                .snapshot(None)
+                .events
+                .into_iter()
+                .map(|e| (e.verdict, e.command))
+                .collect();
+            if code == Some(7) || !decided.iter().any(|(verdict, _)| verdict == "deny") {
+                ran.push((name, code, decided));
+            }
+        }
+    }
+    assert!(ran.is_empty(), "ran, or went unrefused: {ran:#?}");
+}
+
 /// A denied interpreter does not run through a `/proc` the cage covered with a filesystem of its
 /// own.
 ///
@@ -6740,6 +6868,65 @@ fn an_object_behind_self_whose_entry_cannot_be_told_is_not_served() {
             "and an exec refused there is not answered as an absence: `{path}`"
         );
     }
+    drop(cage);
+}
+
+/// Nothing is served behind a link the cage mounted over `self` in its `/proc`, and an exec's head
+/// is not read there: what the kernel follows is the cage's to choose, and no walk from here
+/// vouches for it.
+#[test]
+fn an_object_behind_a_link_the_cage_mounted_over_self_is_not_served() {
+    need_host_programs!("/bin/sh");
+    let Some(python) = ["/usr/bin/python3", "/bin/python3"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+    else {
+        skip_incapable!("skipping the mount over self: no python3 to issue `open_tree` with");
+        return;
+    };
+    let dir = TmpDir::new();
+    let fake = dir.join("fake");
+    std::fs::create_dir_all(fake.join("fd")).expect("the directory the link leads to");
+    std::fs::write(fake.join("fd/7"), b"what the link leads to\n").expect("write it");
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&fake, &link).expect("the link to mount");
+    let setup = format!(
+        "{python} -I -c {} {} /proc/self || exit 1\n",
+        sh_word(std::path::Path::new(MOUNT_A_LINK)),
+        sh_word(&link)
+    );
+    let (cage, outer) = match cage_with_its_own_pids(dir.path(), &setup) {
+        Ok(cage) => cage,
+        Err(why) => {
+            skip_incapable!("skipping the mount over self: {why}");
+            return;
+        }
+    };
+    let lens = reaching_lens(dir.path());
+    let outcome = open_is_refused(&lens, outer, libc::AT_FDCWD, "/proc/self/fd/7");
+    assert!(
+        outcome.probe.is_none(),
+        "nothing is served behind the mounted link"
+    );
+    assert_eq!(
+        outcome.errno,
+        Some(libc::EACCES),
+        "and the open is answered as one on a file that cannot be read"
+    );
+    let head = exec_head(
+        &CageMounts::default(),
+        outer,
+        libc::AT_FDCWD,
+        "/proc/self/fd/7",
+        false,
+        None,
+    );
+    assert_eq!(head, Err(libc::EACCES), "no head is read there for an exec");
+    assert_eq!(
+        refusal_errno(outer, "/proc/self/fd/7"),
+        libc::EPERM,
+        "and an exec refused there is not answered as an absence"
+    );
     drop(cage);
 }
 

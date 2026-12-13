@@ -364,7 +364,7 @@ fn spelled(pid: u32, dirfd: libc::c_int, path: &str) -> Spelled {
     let mut proc_dir: Option<Option<ProcDir>> = None;
     while let Some((start, end, thread)) = next_entry_component(&here, from) {
         let cage = proc_dir.get_or_insert_with(|| cage_proc(pid)).as_ref();
-        match standing(pid, dirfd, &here[..start], cage) {
+        match standing(pid, dirfd, &here[..start], &here[start..end], cage) {
             Standing::Elsewhere => {
                 from = end;
                 continue;
@@ -372,6 +372,7 @@ fn spelled(pid: u32, dirfd: libc::c_int, path: &str) -> Spelled {
             // Left to the cage's own walk, while there is a caller to walk it.
             Standing::Covered if caller_ns_ids(pid).is_some() => return Spelled::Covered,
             Standing::Covered => return Spelled::Unnamed,
+            Standing::Mounted => return Spelled::Undecided,
             Standing::Entry => {}
         }
         let (tgid, tid) = match ids {
@@ -426,6 +427,9 @@ enum Standing {
     Entry,
     /// At the cage's `/proc`, which is not a procfs ([`Spelled::Covered`]).
     Covered,
+    /// At the cage's `/proc`, a procfs, where something the cage mounted stands on the component:
+    /// its kernel follows that, which nothing read from here vouches for ([`Spelled::Undecided`]).
+    Mounted,
 }
 
 /// The cage's `/proc` as a walk confined to its root reaches it: the directory, its device and
@@ -535,7 +539,8 @@ pub(super) fn cage_proc(pid: u32) -> Option<ProcDir> {
     })
 }
 
-/// Where a walk of `before` stands ([`Standing`]), `proc_dir` being the cage's `/proc`.
+/// Where a walk of `before` stands ([`Standing`]) when it meets `component`, `proc_dir` being
+/// the cage's `/proc`.
 ///
 /// At the cage's `/proc` where the text says it: an absolute path whose components up to there are
 /// `proc` alone, read the way the kernel walks them ([`next_component`]). Otherwise asked of the
@@ -549,21 +554,45 @@ pub(super) fn cage_proc(pid: u32) -> Option<ProcDir> {
 /// `<pid>/fd/<n>` any link: read as the caller's entry, the path would be walked by this process
 /// through links the cage planted, while the cage's own kernel walks the text as written. A
 /// `/proc` its root does not reach answers the same: `self` names nothing there either.
-fn standing(pid: u32, dirfd: libc::c_int, before: &str, proc_dir: Option<&ProcDir>) -> Standing {
+///
+/// And only where the component, looked up in the directory the walk stands in, is the procfs's
+/// own link. A mount can stand on a link (`open_tree` and `move_mount` put one there), and the
+/// cage's kernel then follows what the cage mounted, not the link that names the caller.
+fn standing(
+    pid: u32,
+    dirfd: libc::c_int,
+    before: &str,
+    component: &str,
+    proc_dir: Option<&ProcDir>,
+) -> Standing {
+    use std::os::fd::AsFd as _;
     use std::os::unix::fs::MetadataExt;
     let spelled_at_proc = before.starts_with('/') && {
         let (first, after) = next_component(before);
         first == "proc" && next_component(after).0.is_empty()
     };
-    let at_proc = spelled_at_proc
-        || proc_dir.is_some_and(|proc_dir| {
-            std::fs::metadata(walked_from(pid, dirfd, before))
-                .is_ok_and(|m| (m.dev(), m.ino()) == (proc_dir.dev, proc_dir.ino))
+    // The directory the walk stands in, held, so the component is looked up where it was found.
+    let walked = (!spelled_at_proc)
+        .then(|| super::open_lens::open_probe(&walked_from(pid, dirfd, before)).ok())
+        .flatten()
+        .filter(|dir| {
+            proc_dir.is_some_and(|proc_dir| {
+                dir.metadata()
+                    .is_ok_and(|m| (m.dev(), m.ino()) == (proc_dir.dev, proc_dir.ino))
+            })
         });
-    match proc_dir {
-        _ if !at_proc => Standing::Elsewhere,
-        Some(ProcDir { procfs: true, .. }) => Standing::Entry,
-        _ => Standing::Covered,
+    if !spelled_at_proc && walked.is_none() {
+        return Standing::Elsewhere;
+    }
+    let Some(proc_dir) = proc_dir.filter(|proc_dir| proc_dir.procfs) else {
+        return Standing::Covered;
+    };
+    let dir = walked
+        .as_ref()
+        .map_or(proc_dir.dir.as_fd(), |dir| dir.as_fd());
+    match on_this_mount(dir, component, libc::O_PATH | libc::O_NOFOLLOW) {
+        Ok(_) => Standing::Entry,
+        Err(_) => Standing::Mounted,
     }
 }
 

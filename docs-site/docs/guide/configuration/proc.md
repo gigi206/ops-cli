@@ -181,11 +181,15 @@ Three more things follow, and all are deliberate:
   of its own below the cage's, with `/proc` left as it was, is read under the number that `/proc`
   gives it rather than its innermost one, which there names another process; where the cage covered
   more than one of the entries its numbers name, which one its kernel takes cannot be told, and the
-  exec is refused, whether its path names `self` or a link leads there. A name the cage cannot be
-  asked about is refused: one that crosses a link the confined lookup will not follow. The cost: an
-  execute-only file does not run under an exec policy, however it is spelled. One shape is not
-  caught: a relative symlink leading to one into `/proc/self` is answered as absent in a cage with a
-  pid namespace of its own, and the script behind it runs with its `#!` line undecided.
+  exec is refused, whether its path names `self` or a link leads there. Nor is an entry read behind
+  something the cage mounted over `self` or `thread-self` in that `/proc`: its kernel follows what
+  the cage mounted, so the exec is refused whatever the policy, and the open is not served. A name
+  the cage cannot be asked about is refused: one that crosses a link the confined lookup will not
+  follow. The cost: an execute-only file does not run under an exec policy, however it is spelled.
+  Two shapes are not caught in a cage with a pid namespace of its own: a relative symlink leading to
+  one into `/proc/self`, and a `self` met in a procfs other than the cage's `/proc`, whether one the
+  cage mounted again or one that a link from a covered `/proc` leads to. Both are answered as
+  absent, and the script behind them runs with its `#!` line undecided.
 - **A `binfmt_misc` handler.** A handler registered for `.jar`, `.py`, a wine binary or a
   foreign-architecture executable makes the kernel run an interpreter that nothing in the file
   names. sbx reads the registered handlers instead of the file, once per launch, and decides the
