@@ -259,21 +259,26 @@ pub(crate) fn verify_key(
         return Ok(Verified::AlreadyPinned);
     }
 
-    // `store.toml` carries the trust anchor: a partial write would leave the store unreadable
-    // (a missing or malformed one is a hard failure, deliberately). Write a private temp file and
-    // rename over it, so a reader sees the old record or the new one and never a torn file.
-    let dir = layout.store_path(name);
-    let tmp = dir.join(format!(".store-toml-{}-{}", std::process::id(), unique()));
-    let _ = std::fs::remove_file(&tmp);
-    if let Err(e) = write_owner_only(&tmp, store_toml(&cfg.url, &cfg.pubkey, false)?.as_bytes()) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, dir.join(STORE_TOML)) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot record the confirmation: {e}"));
-    }
+    record_confirmation(&layout.store_path(name), &cfg.url, &cfg.pubkey)?;
     Ok(Verified::Confirmed)
+}
+
+/// Rewrite the `store.toml` in the store directory `dir` to record its key, `pubkey`, as confirmed.
+///
+/// The file carries the trust anchor: a partial write would leave the store unreadable (a missing
+/// or malformed one is a hard failure, deliberately). So it is staged owner-only beside the record,
+/// made durable and renamed over it, and a reader sees the old record or the new one and never a
+/// torn file. A name already taken beside it is stepped over, not removed. The directory must still
+/// be there: a store removed since its configuration was read is not brought back holding this one
+/// file.
+fn record_confirmation(dir: &Path, url: &str, pubkey: &[u8; 32]) -> Result<(), String> {
+    let text = store_toml(url, pubkey, false)?;
+    crate::sandbox::atomicfile::write_atomic_into_existing_dir(
+        &dir.join(STORE_TOML),
+        text.as_bytes(),
+        Some(0o600),
+    )
+    .map_err(|e| format!("cannot record the confirmation: {e}"))
 }
 
 /// The public key a store repository ships, fetched and then thrown away — what `store add`
@@ -3066,9 +3071,63 @@ mod tests {
         let leaked: Vec<_> = std::fs::read_dir(layout.store_path("hub"))
             .unwrap()
             .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".store-toml-"))
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
             .collect();
         assert!(leaked.is_empty(), "a temp record leaked: {leaked:?}");
+    }
+
+    /// A confirmation leaves every other name in the store's directory as it was: a name a staging
+    /// of the record could take is stepped over, never removed, whether it is one the record's own
+    /// staging takes or one the plugins tree's counter names. Fewer of the former are planted than
+    /// a staging tries ([`crate::sandbox::atomicfile::TEMP_ATTEMPTS`]).
+    #[test]
+    fn a_confirmation_leaves_every_name_beside_its_record_as_it_was() {
+        let data = crate::testutil::TmpDir::new();
+        let layout = crate::store::Layout::under(data.path());
+        let key = pubkey_of(&keypair());
+        pin_store(&layout, "hub", &key, true);
+        let dir = layout.store_path("hub");
+        let next = unique() + 1;
+        let planted: Vec<std::path::PathBuf> = (next..next + 64)
+            .map(|n| dir.join(format!(".store-toml-{}-{n}", std::process::id())))
+            .chain(crate::testutil::next_temp_names(
+                &dir.join(STORE_TOML),
+                crate::sandbox::atomicfile::TEMP_ATTEMPTS - 1,
+            ))
+            .collect();
+        for at in &planted {
+            std::fs::write(at, b"another's").unwrap();
+        }
+
+        assert_eq!(
+            verify_key(&layout, "hub", key).unwrap(),
+            Verified::Confirmed
+        );
+        assert!(!read_configured(&layout, "hub").unwrap().tofu);
+        for at in &planted {
+            assert_eq!(
+                std::fs::read(at).ok().as_deref(),
+                Some(&b"another's"[..]),
+                "{} was not the confirmation's to touch",
+                at.display()
+            );
+        }
+    }
+
+    /// A store removed between the read of its configuration and the write of its confirmation is
+    /// not brought back: the write fails, and the directory is still absent.
+    #[test]
+    fn a_confirmation_does_not_bring_back_a_store_removed_under_it() {
+        let data = crate::testutil::TmpDir::new();
+        let dir = data.path().join("stores").join("gone");
+        let err =
+            record_confirmation(&dir, "https://example.invalid/store.git", &[7u8; 32]).unwrap_err();
+        assert!(err.contains("cannot record the confirmation"), "{err}");
+        assert!(
+            !dir.exists(),
+            "the removed store came back: {}",
+            dir.display()
+        );
     }
 
     /// Write a configured store's trust anchor straight into the owner-only cache: `store.toml`

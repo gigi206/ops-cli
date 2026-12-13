@@ -19,7 +19,9 @@
 //! and each named its temp from the pid alone. The layer fetch of a distro image
 //! ([`super::distro`]) takes its temp from here ([`create_temp_sibling`]) and nothing else: it
 //! streams the body and checks it as it lands, and the blob does not outlive the provision that
-//! fetched it, which removes it once it is applied, so the flush is no use to it.
+//! fetched it, which removes it once it is applied, so the flush is no use to it. A store's
+//! configuration, rewritten when its key is confirmed ([`crate::plugins::stores`]), is written into
+//! a directory that must already be there ([`write_atomic_into_existing_dir`]).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -75,9 +77,35 @@ pub(crate) fn write_atomic_checked(
     check: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     use std::fs::DirBuilder;
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::DirBuilderExt;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    publish(path, bytes, mode, check)
+}
+
+/// [`write_atomic_mode`] for a file whose directory must already be there: a missing one fails the
+/// write rather than being created. For a file that is one part of a directory another verb may
+/// remove whole, a store's configuration among them: a write that raced that removal would bring
+/// the directory back holding that one file.
+pub(crate) fn write_atomic_into_existing_dir(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+) -> io::Result<()> {
+    publish(path, bytes, mode, |_| Ok(()))
+}
+
+/// The staging every write here shares once the directory is there: the temp
+/// ([`create_temp_sibling`]), the bytes made durable, `check` on the finished temp, the rename,
+/// and the directory's entry flushed. Any failure once the temp exists removes it.
+fn publish(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+    check: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let (tmp, file) = create_temp_sibling(path, mode)?;
     let staged = (|| -> io::Result<()> {
         // Written and flushed to the device before the rename, rather than through `fs::write`.
