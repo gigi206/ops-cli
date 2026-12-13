@@ -3046,6 +3046,9 @@ pub(super) fn build(
     for (key, side, ours) in kept_keys_mise_restates(&layers) {
         crate::diag::note(&mise_restates_note(key, side, ours));
     }
+    for (key, ours) in kept_keys_a_withheld_mise_file_may_restate(&layers, prep.cfg.mise.as_ref()) {
+        crate::diag::note(&withheld_mise_note(key, ours));
+    }
     let extra_env = extra_cage_env(layers);
 
     // The cage's zone, checked against the database that will actually be bound — assembly is pure,
@@ -3977,8 +3980,10 @@ enum SbxSide {
 /// The mise `[env]` value is kept with sbx's in the cage's environment only: a process that mise
 /// itself starts, through a shim or `mise exec`, is handed the project's mise `[env]` again by
 /// mise, whose value then stands alone and leaves sbx's entries out, which the launch says in a
-/// note ([`kept_keys_mise_restates`]). The `.sbx.toml` `[env]` is not one mise reads, so a value
-/// set there keeps sbx's entries for those too.
+/// note ([`kept_keys_mise_restates`]). A withheld mise file is not mapped at all and is still read
+/// by the cage's mise, which the launch says too ([`kept_keys_a_withheld_mise_file_may_restate`]).
+/// The `.sbx.toml` `[env]` is not one mise reads, so a value set there keeps sbx's entries for
+/// those too.
 ///
 /// Every other key is the last writer's, lists among them: a GPU driver path a project sets
 /// replaces sbx's, and `XDG_DATA_DIRS` has to, since the portal relies on it carrying sbx's single
@@ -4023,15 +4028,42 @@ fn kept_keys_mise_restates(
     KEPT_LISTS
         .iter()
         .filter(|(key, _)| mise_sets(key))
-        .filter_map(|(key, side)| {
-            layers
-                .iter()
-                .filter(|(layer, _)| !layer.is_project())
-                .flat_map(|(layer, env)| env.iter().map(move |entry| (*layer, entry)))
-                .filter(|(_, (k, _))| k == key)
-                .max_by_key(|(layer, _)| *layer)
-                .map(|(_, (_, ours))| (*key, *side, ours.as_str()))
-        })
+        .filter_map(|(key, side)| sbx_last_word(layers, key).map(|ours| (*key, *side, ours)))
+        .collect()
+}
+
+/// sbx's last word on `key`: the value the highest of its own layers sets, by [`EnvLayer`]
+/// precedence, the project's layers left out.
+fn sbx_last_word<'a>(
+    layers: &'a [(EnvLayer, Vec<(String, String)>)],
+    key: &str,
+) -> Option<&'a str> {
+    layers
+        .iter()
+        .filter(|(layer, _)| !layer.is_project())
+        .flat_map(|(layer, env)| env.iter().map(move |entry| (*layer, entry)))
+        .filter(|(_, (k, _))| k == key)
+        .max_by_key(|(layer, _)| *layer)
+        .map(|(_, (_, ours))| ours.as_str())
+}
+
+/// The [`KEPT_LISTS`] keys a layer of sbx's own puts an entry on, each with sbx's last word on it,
+/// when the project's mise file is withheld: none for a trusted file, nor for a project with none.
+///
+/// A withheld file's `[env]` is not mapped, so the cage's environment carries sbx's entry alone,
+/// but the cage's own mise still reads the file and hands what it sets to a program it starts;
+/// which keys those are, sbx cannot tell without running the file (a `_.source` sets what the
+/// script it names exports), so every key sbx has an entry on is named as one the file may set.
+fn kept_keys_a_withheld_mise_file_may_restate<'a>(
+    layers: &'a [(EnvLayer, Vec<(String, String)>)],
+    mise: Option<&crate::config::MiseConfig>,
+) -> Vec<(&'static str, &'a str)> {
+    if !mise.is_some_and(|mise| mise.state != crate::trust::TrustState::Trusted) {
+        return Vec::new();
+    }
+    KEPT_LISTS
+        .iter()
+        .filter_map(|(key, _)| sbx_last_word(layers, key).map(|ours| (*key, ours)))
         .collect()
 }
 
@@ -4048,6 +4080,19 @@ fn mise_restates_note(key: &str, side: SbxSide, ours: &str) -> String {
          {place}, but a program mise itself starts, through a shim or `mise exec`, is handed \
          mise's value alone, without it; set `{key}` in `.sbx.toml`'s `[env]` rather than in \
          mise's to keep it there too"
+    )
+}
+
+/// The note a launch prints for a [`kept_keys_a_withheld_mise_file_may_restate`] key: the key and
+/// sbx's entry on it, which a program the cage's mise starts goes without when the withheld file
+/// sets the key, and where to set the key so that program keeps the entry.
+fn withheld_mise_note(key: &str, ours: &str) -> String {
+    format!(
+        "the project's mise file is withheld, but the cage's own mise still reads it: if its \
+         `[env]` sets `{key}`, a program mise itself starts, through a shim or `mise exec`, is \
+         handed that value alone, without sbx's `{ours}` that the cage's environment carries; set \
+         `{key}` in `.sbx.toml`'s `[env]` rather than in mise's, which keeps it there once the \
+         project is trusted (`sbx trust`)"
     )
 }
 

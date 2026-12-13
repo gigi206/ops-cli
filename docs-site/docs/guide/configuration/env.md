@@ -43,8 +43,12 @@ that way the value has no empty element, and one with no directory of its own le
 where sbx put nothing, the value is left as written. A value the project's mise
 `[env]` sets for either key is kept the same way in the cage's environment, but a program mise
 itself starts, through a shim or `mise exec`, is handed mise's value alone, which the launch says
-in a note: set these two in `.sbx.toml` rather than in mise's `[env]`. Every other key a config
-sets replaces sbx's value whole, lists among them: the GPU driver paths (`LIBGL_DRIVERS_PATH`,
+in a note: set these two in `.sbx.toml` rather than in mise's `[env]`. A mise file the launch
+withholds, in a project you have not trusted, is not mapped but is still read by the cage's own
+mise, so the launch notes each of the two that sbx put an entry on as one that file may set;
+`.sbx.toml` keeps them once the project is trusted, since an untrusted one may not set either.
+Every other key a config sets replaces sbx's value whole, lists among them: the GPU driver
+paths (`LIBGL_DRIVERS_PATH`,
 `__EGL_VENDOR_LIBRARY_DIRS`, `VK_DRIVER_FILES` and the rest of that group below) and
 `NIX_LD_LIBRARY_PATH`, the base libraries a foreign binary is offered, become exactly what the
 config says.

@@ -73,7 +73,9 @@ path is shadowed. A `PYTHONPATH` set in the project's mise `[env]` is kept the s
 cage's environment, but a Python that mise itself starts, through a shim or `mise exec`, is handed
 mise's value again, alone, and the shim is not loaded. The launch says so in a note naming the
 shim's directory: under `audio = true`, set `PYTHONPATH` in `.sbx.toml` rather than in mise's
-`[env]`.
+`[env]`. A mise file withheld in a project you have not trusted is still read by the cage's own
+mise, so the launch names the shim's directory then too, as one that file's `PYTHONPATH` may
+leave out; `.sbx.toml` keeps it once the project is trusted.
 
 The base C++ runtime (`libstdc++`) follows these libraries on `LD_LIBRARY_PATH`, so a voice
 engine's `dlopen`ed native library (ctranslate2, onnxruntime) finds it. The base glibc does not:

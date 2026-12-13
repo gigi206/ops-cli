@@ -1398,6 +1398,93 @@ fn a_kept_key_the_mise_env_restates_is_named_with_the_entry_it_leaves_out() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
+/// A withheld project mise file is still read by the cage's own mise, which hands what its `[env]`
+/// sets to a program it starts, so each [`KEPT_LISTS`] key sbx puts an entry on is named with that
+/// entry, the highest of sbx's layers giving it. A trusted file, whose `[env]` the launch maps and
+/// checks key by key, a project with no mise file, and a key sbx puts nothing on name nothing. The
+/// note names the key, sbx's entry, where to set the key instead and `sbx trust`. Each case is
+/// checked on its own, and every one decided another way is named.
+#[test]
+fn a_kept_key_a_withheld_mise_file_may_restate_is_named_with_sbxs_entry() {
+    use crate::trust::TrustState;
+    const SHIM: &str = crate::sandbox::audio::PYSHIM_INCAGE;
+    let mise = |state: TrustState| {
+        Some(crate::config::MiseConfig {
+            name: ".mise.toml".to_string(),
+            state,
+            files: vec![(
+                ".mise.toml".to_string(),
+                b"[env]\n_.source = \"env.sh\"\n".to_vec(),
+            )],
+        })
+    };
+    let set = |key: &str, value: &str| vec![(key.to_string(), value.to_string())];
+    let both = || {
+        vec![
+            (EnvLayer::Gui, set("PYTHONPATH", SHIM)),
+            (EnvLayer::Gui, set("LD_LIBRARY_PATH", "/sbx/lib")),
+        ]
+    };
+    let cases = [
+        (
+            "untrusted",
+            both(),
+            mise(TrustState::Untrusted),
+            vec![("PYTHONPATH", SHIM), ("LD_LIBRARY_PATH", "/sbx/lib")],
+        ),
+        (
+            "changed",
+            vec![(EnvLayer::Gui, set("PYTHONPATH", SHIM))],
+            mise(TrustState::Changed),
+            vec![("PYTHONPATH", SHIM)],
+        ),
+        ("trusted", both(), mise(TrustState::Trusted), vec![]),
+        ("no mise file", both(), None, vec![]),
+        (
+            "the project's value alone",
+            vec![(EnvLayer::Config, set("PYTHONPATH", "src"))],
+            mise(TrustState::Untrusted),
+            vec![],
+        ),
+        (
+            "another key",
+            vec![(EnvLayer::Gui, set("ALSA_CONFIG_DIR", "/sbx"))],
+            mise(TrustState::Untrusted),
+            vec![],
+        ),
+        (
+            "two of sbx's layers",
+            vec![
+                (EnvLayer::Gui, set("PYTHONPATH", SHIM)),
+                (EnvLayer::Cacert, set("PYTHONPATH", "/cacert")),
+            ],
+            mise(TrustState::Untrusted),
+            vec![("PYTHONPATH", SHIM)],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, layers, mise, want) in cases {
+        let got = kept_keys_a_withheld_mise_file_may_restate(&layers, mise.as_ref());
+        if got != want {
+            wrong.push(format!("{what}: {got:?}, wants {want:?}"));
+        }
+    }
+    let note = withheld_mise_note("PYTHONPATH", SHIM);
+    let shim = format!("`{SHIM}`");
+    for word in [
+        "`PYTHONPATH`",
+        shim.as_str(),
+        "`mise exec`",
+        "`.sbx.toml`'s `[env]`",
+        "`sbx trust`",
+    ] {
+        if !note.contains(word) {
+            wrong.push(format!("the note leaves out {word}: {note:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
 /// A project that sets its own `LD_LIBRARY_PATH`, in its mise `[env]` or its `.sbx.toml` `[env]`,
 /// keeps its directories first, and the ones sbx put there (the audio client libraries, a GPU
 /// bridge) follow instead of being dropped: the project's libraries win a soname both carry, and
