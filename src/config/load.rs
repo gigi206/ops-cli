@@ -1386,14 +1386,16 @@ fn describe_app_posture(app: &RawApp) -> Vec<String> {
         }
     }
     // The host-reach switches, each a plain yes/no the reader must see stated. They are cheap to
-    // omit and expensive to be surprised by: `allow_insecure_http` is the one that turns off the
-    // refusal to speak cleartext, and the three below hand the cage a device, the host's audio
-    // server, or a route to its notification daemon.
+    // omit and expensive to be surprised by: `allow_insecure_http` is the one that lifts the
+    // refusal to fetch a package source over cleartext (the cage's own cleartext to a host is an
+    // `http://` rule, shown with the network above), and the three below hand the cage a device,
+    // the host's audio server, or a route to its notification daemon.
     for (name, on, what) in [
         (
             "allow_insecure_http",
             app.allow_insecure_http,
-            "this app may speak plain HTTP, unencrypted, to the hosts its rules allow",
+            "this app's packages may be fetched over plain HTTP, unencrypted, from a source \
+             written `http://`",
         ),
         ("gpu", app.gpu, "the host GPU is bound into the cage"),
         ("audio", app.audio, "the host audio server is reachable"),
@@ -3819,6 +3821,25 @@ mod tests {
             preview.summary.iter().any(|l| l.starts_with("gpu: true")),
             "a real grant must survive the sanitiser: {:?}",
             preview.summary
+        );
+    }
+
+    /// `allow_insecure_http` lifts the refusal of a package source written as `http://`, and
+    /// nothing else: the proxy never reads it, and the cage's cleartext to a host is opened by an
+    /// `http://` rule. The import report says what the switch grants, so a reader neither fears a
+    /// channel it does not open nor takes it for the switch that opens one.
+    #[test]
+    fn the_import_report_says_allow_insecure_http_reaches_package_sources() {
+        let preview = validate_profile(b"cmd = \"demo\"\nallow_insecure_http = true\n")
+            .expect("the fixture profile is importable");
+        let line = preview
+            .summary
+            .iter()
+            .find(|l| l.starts_with("allow_insecure_http: true"))
+            .unwrap_or_else(|| panic!("the switch is stated: {:?}", preview.summary));
+        assert!(
+            line.contains("package") && !line.contains("rules allow"),
+            "the switch reaches package sources, not the hosts a rule allows: {line}"
         );
     }
 
