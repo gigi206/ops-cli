@@ -114,6 +114,7 @@ pub(crate) fn provision(
         });
     }
 
+    refuse_shared_roots(&admitted)?;
     let id = super::binds::project_runtime_id(project)?;
     let gcroots = layout.data_dir().join("gcroots").join("projects").join(&id);
     // A `flake:` package builds host-side into the shared store like a `nix:` one (built once,
@@ -341,29 +342,79 @@ pub(crate) fn flake_packages(packages: &[Package]) -> Vec<(String, String)> {
 /// taken from [`super::prebuilt::Kind::name`], the same source the write sites derive their gcroot
 /// from, so the two cannot drift; `nix:` roots under a bare `<name>` ([`provision`]).
 pub(crate) fn project_gcroot_names(packages: &[Package]) -> Vec<String> {
+    packages.iter().filter_map(gcroot_name).collect()
+}
+
+/// The name of the out-link a host-provisioned package roots its build at, in the project's
+/// `<data>/gcroots/projects/<id>/`, or `None` for a backend that roots nothing there
+/// ([`project_gcroot_names`]).
+fn gcroot_name(p: &Package) -> Option<String> {
     use super::prebuilt::Kind;
-    packages
+    match &p.backend {
+        // `nix:` and a remote `flake:` are both built host-side under a bare `<name>` out-link.
+        Backend::Nix(_) | Backend::Flake(_) => Some(p.name.clone()),
+        Backend::Deb(_) | Backend::DebResolve { .. } => {
+            Some(format!("{}-{}", super::deb::Deb.name(), p.name))
+        }
+        Backend::AppImage(_) | Backend::AppImageResolve { .. } => {
+            Some(format!("{}-{}", super::appimage::AppImage.name(), p.name))
+        }
+        Backend::Tarball(_) | Backend::TarballResolve { .. } => {
+            Some(format!("{}-{}", super::tarball::Tarball.name(), p.name))
+        }
+        Backend::Binary(_) | Backend::BinaryResolve { .. } => {
+            Some(format!("{}-{}", super::binary::Binary.name(), p.name))
+        }
+        // `mise:` is equipped in-cage; an inline `[flakes.<name>]` roots in the project store as
+        // `sbx-flake-<name>` — neither writes a data-dir out-link here.
+        Backend::Mise(_) | Backend::FlakeInline { .. } => None,
+    }
+}
+
+/// Refuse admitted packages two of which would root their builds at one place, naming both.
+///
+/// One directory holds every host-provisioned package's out-link ([`gcroot_name`]), the `.expr`
+/// stamp the provisioners write beside it, and the directory that roots the project's `nix:` mise
+/// tools ([`super::nixhub::TOOL_ROOTS`]). A `nix:` package named `deb-foo` and a `deb:` one named
+/// `foo` would both root at `deb-foo`, so one build is held by nothing once the other replaces its
+/// link. One named `jq.expr` roots where `jq` keeps its stamp, which `jq`'s build writes over
+/// that out-link whenever it comes second. One named `nix-tools` puts a link where the tools'
+/// directory goes, which then cannot be created. Refused before anything is built, so no build of
+/// either is spent on a root that cannot hold.
+fn refuse_shared_roots(admitted: &[&Package]) -> io::Result<()> {
+    let rooted: Vec<(&str, String)> = admitted
         .iter()
-        .filter_map(|p| match &p.backend {
-            // `nix:` and a remote `flake:` are both built host-side under a bare `<name>` out-link.
-            Backend::Nix(_) | Backend::Flake(_) => Some(p.name.clone()),
-            Backend::Deb(_) | Backend::DebResolve { .. } => {
-                Some(format!("{}-{}", super::deb::Deb.name(), p.name))
+        .filter_map(|p| gcroot_name(p).map(|root| (p.name.as_str(), root)))
+        .collect();
+    let refused = |why: String| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+    for (i, (name, root)) in rooted.iter().enumerate() {
+        if root == super::nixhub::TOOL_ROOTS {
+            return refused(format!(
+                "package `{name}` would be rooted at `{root}`, the directory that roots the \
+                 project's `nix:` mise tools: rename it"
+            ));
+        }
+        for (other, other_root) in &rooted[i + 1..] {
+            if root == other_root {
+                return refused(format!(
+                    "packages `{name}` and `{other}` would both be rooted at `{root}`, where \
+                     each build replaces the other's: rename one of them"
+                ));
             }
-            Backend::AppImage(_) | Backend::AppImageResolve { .. } => {
-                Some(format!("{}-{}", super::appimage::AppImage.name(), p.name))
+            for ((first, first_root), (second, second_root)) in [
+                ((name, root), (other, other_root)),
+                ((other, other_root), (name, root)),
+            ] {
+                if first_root.strip_suffix(".expr") == Some(second_root.as_str()) {
+                    return refused(format!(
+                        "package `{first}` would be rooted at `{first_root}`, where package \
+                         `{second}` keeps the stamp of its build: rename one of them"
+                    ));
+                }
             }
-            Backend::Tarball(_) | Backend::TarballResolve { .. } => {
-                Some(format!("{}-{}", super::tarball::Tarball.name(), p.name))
-            }
-            Backend::Binary(_) | Backend::BinaryResolve { .. } => {
-                Some(format!("{}-{}", super::binary::Binary.name(), p.name))
-            }
-            // `mise:` is equipped in-cage; an inline `[flakes.<name>]` roots in the project store as
-            // `sbx-flake-<name>` — neither writes a data-dir out-link here.
-            Backend::Mise(_) | Backend::FlakeInline { .. } => None,
-        })
-        .collect()
+        }
+    }
+    Ok(())
 }
 
 /// The `(name, content, attr)` of the *admitted* inline-flake packages — the ones the launcher
@@ -489,6 +540,66 @@ mod tests {
             libs: Vec::new(),
             main: String::new(),
         }
+    }
+
+    /// Two packages whose builds would be rooted at one place are refused before anything is built,
+    /// naming both: one out-link name reached from two backends, an out-link where another
+    /// package's build stamp goes, and the directory that roots the `nix:` mise tools.
+    #[test]
+    fn packages_rooted_at_one_place_are_refused_before_any_build() {
+        let trusted = TrustState::Trusted;
+        let deb = |name: &str| Package {
+            name: name.to_string(),
+            backend: Backend::Deb("https://example.com/a.deb".to_string()),
+            state: trusted,
+            libs: Vec::new(),
+            main: String::new(),
+        };
+        let tmp = crate::testutil::TmpDir::new();
+        let layout = Layout::under(tmp.path());
+        // No engine at that path: a build fails before it runs, so only the check names a root.
+        let nix = tmp.join("no-engine");
+        let rev = "github:NixOS/nixpkgs/0123456789abcdef0123456789abcdef01234567";
+        let stamp = "`jq.expr` would be rooted at `jq.expr`, where package `jq` keeps";
+        for (packages, says) in [
+            (
+                vec![package("deb-foo", "hello", trusted), deb("foo")],
+                "`deb-foo` and `foo` would both be rooted at `deb-foo`",
+            ),
+            (
+                vec![
+                    package("jq.expr", "jq", trusted),
+                    package("jq", "jq", trusted),
+                ],
+                stamp,
+            ),
+            (
+                vec![
+                    package("jq", "jq", trusted),
+                    package("jq.expr", "jq", trusted),
+                ],
+                stamp,
+            ),
+            (
+                vec![package("nix-tools", "hello", trusted)],
+                "`nix-tools` would be rooted at `nix-tools`, the directory",
+            ),
+        ] {
+            let refused = provision(&nix, &layout, tmp.path(), rev, &packages)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(refused.contains(says), "{refused}");
+        }
+        // Rooted apart: a bare name beside its `deb-` namesake, a name a multi-output sibling could
+        // carry, and a stamp-like name that no declared package stamps.
+        let apart = [
+            package("jq", "jq", trusted),
+            deb("jq"),
+            package("jq-man", "jq", trusted),
+            package("yq.expr", "yq", trusted),
+        ];
+        assert!(refuse_shared_roots(&apart.iter().collect::<Vec<_>>()).is_ok());
     }
 
     fn mise_package(name: &str, token: &str, state: TrustState) -> Package {

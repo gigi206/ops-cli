@@ -307,7 +307,12 @@ pub(crate) fn project_keep_roots(
         Ok(())
     };
     add_targets(data_gcroots.join("projects").join(id))?;
-    add_targets(data_gcroots.join("projects").join(id).join("nix-tools"))?;
+    add_targets(
+        data_gcroots
+            .join("projects")
+            .join(id)
+            .join(super::nixhub::TOOL_ROOTS),
+    )?;
     for family in ["base", "gui", "gpu", "audio"] {
         for rev in base_revs {
             add_targets(data_gcroots.join(family).join(rev))?;

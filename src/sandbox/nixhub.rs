@@ -438,8 +438,12 @@ fn tool_roots_dir(layout: &Layout, id: &str) -> PathBuf {
         .join("gcroots")
         .join("projects")
         .join(id)
-        .join("nix-tools")
+        .join(TOOL_ROOTS)
 }
+
+/// The name of [`tool_roots_dir`] in the project's gcroot directory, which no `[packages]` entry
+/// may root at ([`super::packages`]).
+pub(crate) const TOOL_ROOTS: &str = "nix-tools";
 
 /// Remove the out-links under a project's `nix-tools/` gcroot directory that no longer answer to a
 /// declared tool — the reconciliation [`super::gc::prune_project_package_roots`] performs one level

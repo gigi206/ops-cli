@@ -18,6 +18,14 @@ The **name** is a free label: the merge key across layers and the on-disk root n
 The **value carries a mandatory backend prefix**. `packages` is a **security field**:
 honored only from a trusted source (all three backends).
 
+The name is also where its build is rooted, in the project's directory under the data
+directory's `gcroots/`: a `nix:` or `flake:` entry under the name itself, a prebuilt one under
+`<backend>-<name>` (`deb-foo` for `foo = "deb:…"`), each beside a `<root>.expr` file that
+records its build. A launch refuses two entries that would share one of those names, such as
+a `nix:` entry named `deb-foo` beside a `deb:` one named `foo`, or `jq.expr` beside `jq`, and
+an entry named `nix-tools`, where the project's `nix:` mise tools are rooted. It names them
+before anything is built: rename one.
+
 See also: [Provisioning](../concepts/provisioning) · [`[tools]` (mise)](tools) · [`sbx search`](../cli/search) · [`sbx upgrade`](../housekeeping/upgrade).
 
 ## Why declare tools here
