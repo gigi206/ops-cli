@@ -615,8 +615,9 @@ impl Recorder {
 /// parsing it costs — whoever wrote the file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Record<E> {
-    /// The `project=` header: the canonical path [`super::binds::project_identity`] derives, which
-    /// is what a reader standing in a project compares against.
+    /// The `project=` header: the canonical path [`super::binds::project_identity`] derives, as
+    /// [`super::egress_stats::project_key`] spells it, which is what a reader standing in a project
+    /// compares against.
     pub(crate) project: String,
     /// The `app=` header, for an `sbx app <name>` launch.
     pub(crate) app: Option<String>,
@@ -897,8 +898,9 @@ pub(crate) struct RecordWiring {
     /// keeps a pid the kernel reuses from writing into its predecessor's record.
     pid: u32,
     start_ticks: u64,
-    /// The canonical project path, from [`super::binds::project_identity`] — the same derivation the
-    /// egress counters key on, so a record and a reader cannot drift apart.
+    /// The key of the canonical project path, from [`super::binds::project_identity`] through
+    /// [`super::egress_stats::project_key`]: the one the egress counters are filed under and every
+    /// reader derives, so a record and a reader cannot drift apart.
     project: String,
     /// The app name for an `sbx app <name>` launch, else `None`.
     app: Option<String>,
@@ -920,15 +922,17 @@ impl std::fmt::Debug for RecordWiring {
 }
 
 impl RecordWiring {
-    /// The wiring for this supervisor's session. `needles` is cloned from the launch's set by `Arc`,
-    /// never built here.
+    /// The wiring for this supervisor's session in the project at `project`, its canonical path, or
+    /// `None` when that path has no key ([`super::egress_stats::project_key`]) and the session
+    /// records nothing. `needles` is cloned from the launch's set by `Arc`, never built here.
     pub(crate) fn new(
-        project: String,
+        project: &Path,
         app: Option<String>,
         needles: crate::sandbox::notify_sink::Needles,
-    ) -> Self {
+    ) -> Option<Self> {
+        let project = super::egress_stats::project_key(project)?.to_string();
         let pid = std::process::id();
-        RecordWiring {
+        Some(RecordWiring {
             pid,
             // Zero for a kernel that will not report the incarnation: the name stays unique among
             // live sessions (one pid, one session) and only loses its guard against pid reuse.
@@ -936,7 +940,7 @@ impl RecordWiring {
             project,
             app,
             needles,
-        }
+        })
     }
 
     /// Open this session's record in `dir`, a lens's own control directory. `None` when there is
@@ -1778,6 +1782,19 @@ mod tests {
             !path.exists(),
             "nothing may be written for a refused identity"
         );
+    }
+
+    /// A project whose path is not UTF-8 text has no key
+    /// ([`super::super::egress_stats::project_key`]), so its session keeps no record: the path's
+    /// rendering, which another project's path can share, never becomes a `project=` header.
+    #[test]
+    fn a_project_whose_path_is_not_text_keeps_no_record() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let not_text = Path::new(std::ffi::OsStr::from_bytes(b"/home/u/p\xff"));
+        assert!(RecordWiring::new(not_text, None, needles(&[])).is_none());
+        let wiring = RecordWiring::new(Path::new("/home/u/p"), None, needles(&[]))
+            .expect("a project whose path is text keeps its record");
+        assert_eq!(wiring.project, "/home/u/p");
     }
 
     /// A record is deliberately not swept when its session ends, so the ceiling on the directory has

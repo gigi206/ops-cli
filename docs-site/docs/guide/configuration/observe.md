@@ -62,6 +62,10 @@ Only this project's records are listed or resolved. The data directory holds eve
 the same user owns them all, so this is not a boundary: it is that a view of "this project's
 sessions" has no business naming a neighbouring project's paths.
 
+A project whose path is not UTF-8 text keeps no records. A record names its project as text, and
+two such paths can read alike, so one project's records would be listed and read in the other;
+the listing there says why it is empty. Its live sessions are still found.
+
 The same scope decides which **live** session answers when no PID is given: another project's is not
 it, or the listing above would be out of reach on any machine where something else is running. A PID
 given explicitly is answered whichever project's session it is, because `sbx session ls` shows every

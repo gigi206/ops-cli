@@ -2116,7 +2116,11 @@ mod tests {
         use crate::sandbox::egress_stats::{EgressStats, StatKind};
         use std::os::unix::net::UnixStream;
         let dir = crate::testutil::TmpDir::new();
-        let counts = Arc::new(EgressStats::new(dir.join("stats"), "/t".into(), None));
+        let counts = Arc::new(EgressStats::new(
+            dir.join("stats"),
+            std::path::Path::new("/t"),
+            None,
+        ));
         // The proxy writes to one pair, the applying side reads another, and a relay between them
         // holds the reports back while letting the acknowledgements through at once.
         let (reports, relay_in) = UnixStream::pair().unwrap();

@@ -133,10 +133,11 @@ pub(crate) fn run<E: crate::sandbox::lens::Event>(
     };
     let data_dir = layout.data_dir();
     let dir = (view.dir)(data_dir);
-    // The project this reader stands in, derived exactly as a launch derived the `project=` header
-    // it wrote — one derivation, so a record and a reader never drift apart.
+    // The project this reader stands in: its live sessions are matched on the path, its records on
+    // the key a launch derived from that path for the `project=` header it wrote
+    // ([`resolve_source`]).
     let project = match crate::current_project() {
-        Ok(canon) => canon.display().to_string(),
+        Ok(canon) => canon,
         Err(code) => return code,
     };
     let sessions = match live_sessions(data_dir) {
@@ -192,7 +193,7 @@ fn resolve_source(
     sessions: &[crate::session::Session],
     id: Option<&str>,
     dirs: &[PathBuf],
-    project: &str,
+    project: &Path,
 ) -> Result<Source, ExitCode> {
     if let Some(id) = id {
         // Every live session is weighed, not the first match: a derived cage name is not unique
@@ -236,7 +237,7 @@ fn resolve_source(
         ));
         return Err(ExitCode::from(2));
     }
-    match crate::sessions_of_project(sessions, Path::new(project)).as_slice() {
+    match crate::sessions_of_project(sessions, project).as_slice() {
         [one] => Ok(Source::Live {
             pid: one.pid,
             header: format!(
@@ -263,21 +264,34 @@ fn resolve_source(
 /// The empty case: nothing is running, so say what *was*. Returns the exit code the caller ends on,
 /// which is `2` either way — the invocation named no session and produced no events — but the two
 /// texts differ in the only thing that matters, whether there is anything to ask for.
-fn list_records(verb: &str, dirs: &[PathBuf], project: &str) -> ExitCode {
-    let records = crate::sandbox::lens::records_across(dirs, project);
-    err!("{}", records_listing(verb, &records));
+fn list_records(verb: &str, dirs: &[PathBuf], project: &Path) -> ExitCode {
+    err!("{}", project_listing(verb, dirs, project));
     ExitCode::from(2)
+}
+
+/// The text [`list_records`] prints for the project at `project`: its records in `dirs`, found
+/// under the key a launch filed them under ([`crate::sandbox::egress_stats::project_key`]), or why
+/// there are none when that path has no key.
+fn project_listing(verb: &str, dirs: &[PathBuf], project: &Path) -> String {
+    match crate::sandbox::egress_stats::project_key(project) {
+        Some(key) => records_listing(verb, &crate::sandbox::lens::records_across(dirs, key)),
+        None => format!(
+            "sbx: {verb}: no live session in this project, and no record: a launch keeps none for \
+             a project whose path is not UTF-8 text.\n"
+        ),
+    }
 }
 
 /// The session `pid` names, and the file the first of `dirs` holds for it — the single-lens view
 /// then reads that file, which is the only one it shows. For the merged view the directories are
 /// every lens's, so a session that recorded only a broker is found by its broker record; the merged
 /// reader opens each feed under the incarnation resolved here, never one each lens picks for itself.
-fn first_record(dirs: &[PathBuf], project: &str, pid: u32) -> Option<(PathBuf, u64, bool)> {
-    let (ticks, reused) = crate::sandbox::lens::session_of_pid(dirs, project, pid)?;
+fn first_record(dirs: &[PathBuf], project: &Path, pid: u32) -> Option<(PathBuf, u64, bool)> {
+    let key = crate::sandbox::egress_stats::project_key(project)?;
+    let (ticks, reused) = crate::sandbox::lens::session_of_pid(dirs, key, pid)?;
     let path = dirs
         .iter()
-        .find_map(|dir| crate::sandbox::lens::record_of_session(dir, project, pid, ticks))?;
+        .find_map(|dir| crate::sandbox::lens::record_of_session(dir, key, pid, ticks))?;
     Some((path, ticks, reused))
 }
 
@@ -1026,7 +1040,7 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
     };
     let data_dir = layout.data_dir();
     let project = match crate::current_project() {
-        Ok(canon) => canon.display().to_string(),
+        Ok(canon) => canon,
         Err(code) => return code,
     };
     let sessions = match live_sessions(data_dir) {
@@ -1049,7 +1063,7 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
             }) => (
                 pid,
                 false,
-                format!("session {pid} (ended) {}", diag::visible(&project)),
+                format!("session {pid} (ended) {}", diag::visible_path(&project)),
                 reused,
                 Some(ticks),
             ),
@@ -1106,7 +1120,9 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
                     let opened = match ticks {
                         None => Err(None),
                         Some(t) => {
-                            match crate::sandbox::lens::record_of_session(&dir, &project, pid, t) {
+                            match crate::sandbox::egress_stats::project_key(&project).and_then(
+                                |key| crate::sandbox::lens::record_of_session(&dir, key, pid, t),
+                            ) {
                                 Some(path) => read_record(&path).map_err(|e| Some((path, e))),
                                 None => Err(crate::sandbox::lens::unreadable_record(&dir, pid, t)),
                             }
@@ -1843,6 +1859,59 @@ mod tests {
         );
     }
 
+    /// A project whose path is not UTF-8 text is matched on the path itself for its live sessions,
+    /// and has no key for its records ([`crate::sandbox::egress_stats::project_key`]). Matched on
+    /// the path's rendering, it found no live session of its own, and answered with the record of a
+    /// neighbour whose path renders alike.
+    #[test]
+    fn a_project_whose_path_is_not_text_finds_its_own_session_and_no_neighbours_record() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let here = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/p\xff"));
+        let there = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/p\xfe"));
+        let session = crate::session::Session {
+            project: here.clone(),
+            pid: 4242,
+            start_ticks: 7,
+            kind: crate::session::Kind::Run,
+            runtime: crate::session::SessionRuntime::Project,
+            detached: false,
+        };
+        assert!(
+            matches!(
+                resolve_source("logs", "logs", &[session], None, &[], &here),
+                Ok(Source::Live { pid: 4242, .. })
+            ),
+            "the project's own live session was not found"
+        );
+
+        let dir = crate::testutil::TmpDir::new();
+        let dirs = [dir.path().to_path_buf()];
+        std::fs::write(
+            crate::sandbox::lens::record_path(dir.path(), 7, 100),
+            format!("project={}\n", there.display()),
+        )
+        .unwrap();
+        assert!(
+            resolve_source("logs", "logs", &[], Some("7"), &dirs, &here).is_err(),
+            "a neighbour's record was answered under the path's rendering"
+        );
+        let listing = project_listing("logs", &dirs, &here);
+        assert!(
+            !listing.contains('7') && listing.contains("not UTF-8"),
+            "the listing of this project named a neighbour's record: {listing:?}"
+        );
+        // A project whose path is text still finds its own record by pid.
+        std::fs::write(
+            crate::sandbox::lens::record_path(dir.path(), 8, 100),
+            "project=/tmp/p\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            resolve_source("logs", "logs", &[], Some("8"), &dirs, Path::new("/tmp/p")),
+            Ok(Source::Record { pid: 8, .. })
+        ));
+    }
+
     /// With no id the scope is this project. A neighbouring project's live session is not the
     /// answer, and letting it be one costs more than a surprising header: it takes the record
     /// listing out of reach, because on a machine where any other project has a session running the
@@ -1859,7 +1928,7 @@ mod tests {
             runtime: crate::session::SessionRuntime::Project,
             detached: false,
         };
-        let project = here.display().to_string();
+        let project = here.clone();
 
         // Standing in this project, its own live session answers.
         let mine = [session(&here)];

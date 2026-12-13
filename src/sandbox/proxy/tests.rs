@@ -872,7 +872,7 @@ fn an_allowed_request_is_proxied_to_a_validated_upstream() {
     let sdir = TmpDir::new();
     let stats = Arc::new(crate::sandbox::egress_stats::EgressStats::new(
         sdir.join("stats"),
-        "/t".into(),
+        std::path::Path::new("/t"),
         None,
     ));
     let log = Arc::new(crate::sandbox::control::LogRing::new(
@@ -952,7 +952,7 @@ fn a_muted_deny_is_kept_out_of_the_default_log_yet_still_counted() {
     let sdir = TmpDir::new();
     let stats = Arc::new(crate::sandbox::egress_stats::EgressStats::new(
         sdir.join("stats"),
-        "/t".into(),
+        std::path::Path::new("/t"),
         None,
     ));
     let log = Arc::new(crate::sandbox::control::LogRing::new(
@@ -1028,7 +1028,7 @@ fn a_session_mute_overlay_suppresses_a_deny_like_a_config_mute() {
     let sdir = TmpDir::new();
     let stats = Arc::new(crate::sandbox::egress_stats::EgressStats::new(
         sdir.join("stats"),
-        "/t".into(),
+        std::path::Path::new("/t"),
         None,
     ));
     let log = Arc::new(crate::sandbox::control::LogRing::new(
@@ -1997,7 +1997,7 @@ fn a_cleartext_http_request_is_forwarded_in_origin_form_when_allowed() {
     let sdir = TmpDir::new();
     let stats = Arc::new(crate::sandbox::egress_stats::EgressStats::new(
         sdir.join("stats"),
-        "/t".into(),
+        std::path::Path::new("/t"),
         None,
     ));
     let log = Arc::new(crate::sandbox::control::LogRing::new(
@@ -2189,7 +2189,11 @@ fn the_cleartext_path_blocks_ssrf_to_private_and_metadata_addresses() {
 
     // wildcard match (no exact-named host) → loopback → blocked
     let dir = TmpDir::new();
-    let stats = Arc::new(EgressStats::new(dir.join("stats"), "/t".into(), None));
+    let stats = Arc::new(EgressStats::new(
+        dir.join("stats"),
+        std::path::Path::new("/t"),
+        None,
+    ));
     let log = Arc::new(LogRing::new(LOG_RING_CAP));
     let ctx = Arc::new(
         ProxyCtx::new(
@@ -4606,7 +4610,11 @@ fn a_request_the_supervisors_copy_refuses_is_refused_under_its_own_reason() {
     let (addr, upstream_ca, upstream) =
         spawn_keepalive_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
     let dir = TmpDir::new();
-    let stats = Arc::new(EgressStats::new(dir.join("stats"), "/t".into(), None));
+    let stats = Arc::new(EgressStats::new(
+        dir.join("stats"),
+        std::path::Path::new("/t"),
+        None,
+    ));
     let log = Arc::new(LogRing::new(LOG_RING_CAP));
     let (ctx, proxy_ca_der) = reuse_ctx(upstream_ca, false, vec![]);
     let ctx = Arc::try_unwrap(ctx)
@@ -8434,7 +8442,7 @@ fn an_asked_request_is_refused_when_denied() {
     let sdir = TmpDir::new();
     let stats = Arc::new(crate::sandbox::egress_stats::EgressStats::new(
         sdir.join("stats"),
-        "/t".into(),
+        std::path::Path::new("/t"),
         None,
     ));
     let ctx = Arc::new(
@@ -9971,7 +9979,7 @@ fn each_refusal_site_records_its_stat_bucket_and_emits_a_log_event() {
         // The file lives in the temp dir; the assertions read the in-memory snapshot.
         Arc::new(EgressStats::new(
             dir.join(&format!("stats-{i}")),
-            "/t".into(),
+            std::path::Path::new("/t"),
             None,
         ))
     };

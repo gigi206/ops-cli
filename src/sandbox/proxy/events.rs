@@ -958,7 +958,11 @@ mod tests {
     use proptest::sample::{Index, select};
 
     fn stats(dir: &TmpDir) -> Arc<EgressStats> {
-        Arc::new(EgressStats::new(dir.join("stats"), "/t".into(), None))
+        Arc::new(EgressStats::new(
+            dir.join("stats"),
+            std::path::Path::new("/t"),
+            None,
+        ))
     }
 
     fn entry(host: &str, verdict: LogVerdict, muted: bool) -> LogEntry {

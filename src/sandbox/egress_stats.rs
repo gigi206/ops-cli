@@ -26,8 +26,9 @@
 //!   a later process reusing the pid cannot clobber a prior session's still-wanted file; `sbx net
 //!   stats` sums every session file whose embedded `project=` header matches the project the user
 //!   stands in. The project key
-//!   is the canonical path [`super::binds::project_identity`] derives, the same on the write and
-//!   read sides, so a launch's record and a later read cannot drift apart.
+//!   is the canonical path [`super::binds::project_identity`] derives, spelled by
+//!   [`project_key`] on the write and read sides alike, so a launch's record and a later read
+//!   cannot drift apart, and a project whose path is not text records nothing.
 //! - **Finished sessions are folded together.** One file per session is right while a session runs
 //!   and wrong once it has ended: nothing ever reads a *single* session's counters — every consumer
 //!   sums them — so keeping one file per session forever is an unbounded directory holding data
@@ -237,6 +238,20 @@ pub(crate) struct EgressStats {
     written: Mutex<u64>,
 }
 
+/// The key a session file is filed under for the project at `canonical`, or `None` when its path
+/// is not UTF-8 text.
+///
+/// The `project=` header is text, and every reader reads it as text, so a path that is not text
+/// has no faithful spelling there. Its lossy rendering is not one: two projects whose paths differ
+/// only in such bytes render alike, and a key built on it hands one project the other's counters
+/// and records, and its `--reset` the other's files. Such a project records nothing, the outcome
+/// [`identity_is_recordable`] gives a name the header cannot carry, and a reader standing in it
+/// matches nothing. The one derivation for every writer and reader of the header, the egress
+/// counters and the lens records alike.
+pub(crate) fn project_key(canonical: &Path) -> Option<&str> {
+    canonical.to_str()
+}
+
 /// Whether a session file can carry this identity.
 ///
 /// Shared with [`super::lens::Recorder`], whose record files open with the same two header lines
@@ -263,11 +278,15 @@ pub(crate) fn identity_is_recordable(project: &str, app: Option<&str>) -> bool {
 }
 
 impl EgressStats {
-    pub(crate) fn new(path: PathBuf, project: String, app: Option<String>) -> Self {
+    /// The counters of a session of the project at `project`, its canonical path, filed under that
+    /// path's key ([`project_key`]); a session whose identity the header cannot carry counts in
+    /// memory and writes nothing.
+    pub(crate) fn new(path: PathBuf, project: &Path, app: Option<String>) -> Self {
+        let key = project_key(project);
         EgressStats {
-            recordable: identity_is_recordable(&project, app.as_deref()),
+            recordable: key.is_some_and(|key| identity_is_recordable(key, app.as_deref())),
             path,
-            project,
+            project: key.unwrap_or_default().to_string(),
             app,
             tmp_seq: AtomicU64::new(0),
             started: Instant::now(),
@@ -1200,7 +1219,7 @@ mod tests {
     fn a_hostile_destination_name_cannot_forge_a_row() {
         let dir = TmpDir::new();
         let path = dir.path().join("stats-1");
-        let stats = EgressStats::new(path.clone(), "/p".into(), None);
+        let stats = EgressStats::new(path.clone(), std::path::Path::new("/p"), None);
 
         // Both delimiters at once: the tab would add fields to this row, the newline a row after it.
         stats.record("a.test\t9\t9\t9\nb.test\t7\t7\t7", StatKind::Deny);
@@ -1246,7 +1265,7 @@ mod tests {
         let dir = TmpDir::new();
         let egress = dir.path();
         let path = egress.join("stats-1-11");
-        let stats = EgressStats::new(path.clone(), "/home/u/proj".into(), None);
+        let stats = EgressStats::new(path.clone(), std::path::Path::new("/home/u/proj"), None);
         stats.record("api.example.com", StatKind::Allow);
         stats.record("project=/tmp/x", StatKind::Blocked);
         stats.record("app=other", StatKind::Blocked);
@@ -1287,7 +1306,7 @@ mod tests {
         let egress = dir.path();
         // A directory named to spell a second header line. Legal on Linux, and the whole attack.
         let hostile = "/home/u/proj\nproject=/home/u/victim";
-        let stats = EgressStats::new(egress.join("stats-1"), hostile.into(), None);
+        let stats = EgressStats::new(egress.join("stats-1"), std::path::Path::new(hostile), None);
         stats.record("api.example.com", StatKind::Allow);
         stats.flush_final();
 
@@ -1308,13 +1327,41 @@ mod tests {
 
         // The same session under an ordinary path writes its file as always: the rule refuses what
         // the format cannot carry, not paths that merely look unusual.
-        let ok = EgressStats::new(egress.join("stats-2"), "/home/u/my proj (2)".into(), None);
+        let ok = EgressStats::new(
+            egress.join("stats-2"),
+            std::path::Path::new("/home/u/my proj (2)"),
+            None,
+        );
         ok.record("api.example.com", StatKind::Allow);
         ok.flush_final();
         assert_eq!(
             aggregate(egress, "/home/u/my proj (2)", None).hosts["api.example.com"].allow,
             1
         );
+    }
+
+    /// Two projects whose paths differ only in bytes that are not UTF-8 render to the same text, so
+    /// a key built on that rendering files one project's counters where a reader standing in the
+    /// other finds them. Such a path has no key ([`project_key`]): the session counts and writes
+    /// nothing.
+    #[test]
+    fn a_project_whose_path_is_not_text_records_no_file() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = TmpDir::new();
+        let egress = dir.path();
+        let not_text = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/home/u/p\xff"));
+        let stats = EgressStats::new(egress.join("stats-1"), not_text, None);
+        stats.record("api.example.com", StatKind::Allow);
+        stats.flush_final();
+        assert!(
+            !egress.join("stats-1").exists(),
+            "a file was written under a key that is not the project's path"
+        );
+        assert!(
+            aggregate(egress, &not_text.display().to_string(), None).is_empty(),
+            "the counters were filed under the path's rendering, which another project shares"
+        );
+        assert_eq!(stats.snapshot()["api.example.com"].allow, 1);
     }
 
     /// A dry run reports what it would fold and touches nothing — the same contract the rest of gc
@@ -1359,7 +1406,7 @@ mod tests {
     fn recorded_decisions_round_trip_through_the_session_file() {
         let dir = TmpDir::new();
         let path = dir.path().join("stats-1");
-        let stats = EgressStats::new(path.clone(), "/home/u/proj".into(), None);
+        let stats = EgressStats::new(path.clone(), std::path::Path::new("/home/u/proj"), None);
 
         stats.record("cache.nixos.org", StatKind::Allow);
         stats.record("cache.nixos.org", StatKind::Allow);
@@ -1439,21 +1486,23 @@ mod tests {
     fn aggregate_sums_matching_sessions_and_filters_by_project_and_app() {
         let dir = TmpDir::new();
         // Two sessions of the same project (one an app), one of a different project.
-        EgressStats::new(dir.path().join("stats-1"), "/p".into(), None).record_n(
+        EgressStats::new(dir.path().join("stats-1"), std::path::Path::new("/p"), None).record_n(
             "h.test",
             StatKind::Allow,
             2,
         );
-        EgressStats::new(dir.path().join("stats-2"), "/p".into(), Some("demo".into())).record_n(
-            "h.test",
-            StatKind::Allow,
-            3,
-        );
-        EgressStats::new(dir.path().join("stats-3"), "/other".into(), None).record_n(
-            "h.test",
-            StatKind::Allow,
-            9,
-        );
+        EgressStats::new(
+            dir.path().join("stats-2"),
+            std::path::Path::new("/p"),
+            Some("demo".into()),
+        )
+        .record_n("h.test", StatKind::Allow, 3);
+        EgressStats::new(
+            dir.path().join("stats-3"),
+            std::path::Path::new("/other"),
+            None,
+        )
+        .record_n("h.test", StatKind::Allow, 9);
 
         // Project-wide: both /p sessions sum (2+3), the /other one is excluded.
         let all = aggregate(dir.path(), "/p", None);
@@ -1476,7 +1525,7 @@ mod tests {
     fn a_burst_is_rate_limited_but_never_lost() {
         let dir = TmpDir::new();
         let path = dir.path().join("stats-1");
-        let stats = EgressStats::new(path.clone(), "/p".into(), None);
+        let stats = EgressStats::new(path.clone(), std::path::Path::new("/p"), None);
         let on_disk = || {
             parse(&std::fs::read_to_string(&path).unwrap())
                 .unwrap()
@@ -1718,7 +1767,7 @@ mod tests {
     fn recording_a_resolution_counts_it_and_creates_no_row() {
         let dir = TmpDir::new();
         let path = dir.path().join("stats-1-11");
-        let stats = EgressStats::new(path.clone(), "/home/u/proj".into(), None);
+        let stats = EgressStats::new(path.clone(), std::path::Path::new("/home/u/proj"), None);
         stats.record("api.example.com", StatKind::Allow);
         stats.record_resolution();
         stats.record_resolution();
@@ -1739,7 +1788,11 @@ mod tests {
     #[test]
     fn an_older_snapshot_landing_after_a_newer_one_is_dropped() {
         let dir = TmpDir::new();
-        let stats = EgressStats::new(dir.path().join("stats-1-11"), "/p".into(), None);
+        let stats = EgressStats::new(
+            dir.path().join("stats-1-11"),
+            std::path::Path::new("/p"),
+            None,
+        );
         let tally = |allow| Tally {
             hosts: [(
                 "h.test".to_string(),
@@ -1802,16 +1855,17 @@ mod tests {
     #[test]
     fn reset_removes_only_the_matching_sessions() {
         let dir = TmpDir::new();
-        EgressStats::new(dir.path().join("stats-1"), "/p".into(), None).record_n(
+        EgressStats::new(dir.path().join("stats-1"), std::path::Path::new("/p"), None).record_n(
             "h.test",
             StatKind::Allow,
             1,
         );
-        EgressStats::new(dir.path().join("stats-2"), "/other".into(), None).record_n(
-            "h.test",
-            StatKind::Allow,
-            1,
-        );
+        EgressStats::new(
+            dir.path().join("stats-2"),
+            std::path::Path::new("/other"),
+            None,
+        )
+        .record_n("h.test", StatKind::Allow, 1);
 
         assert_eq!(reset(dir.path(), "/p", None), 1);
         assert!(!dir.path().join("stats-1").exists());

@@ -3008,7 +3008,7 @@ mod tests {
 
         let dir = TmpDir::new();
         let path = dir.path().join("stats-1-11");
-        let stats = EgressStats::new(path.clone(), "/home/u/proj".into(), None);
+        let stats = EgressStats::new(path.clone(), std::path::Path::new("/home/u/proj"), None);
         for host in ["a.test", "b.test"] {
             assert_eq!(
                 report(&format!("RESOLVED {host}"), &log, Some(&stats)),

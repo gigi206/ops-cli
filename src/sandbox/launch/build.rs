@@ -994,8 +994,10 @@ fn gui_store_roots(
 /// launch's secrets. A fresh set would stay empty for the session and every recorded line would go
 /// to disk in the clear.
 ///
-/// The project key is [`binds::project_identity`]'s canonical path, the derivation `sbx net stats`
-/// already keys on, so a record and a reader standing in the same project agree on the name.
+/// The project key is that of [`binds::project_identity`]'s canonical path
+/// ([`crate::sandbox::egress_stats::project_key`]), the derivation every reader of a record keys
+/// on, so a record and a reader standing in the same project agree on the name; a project whose
+/// path is not text records nothing.
 fn record_wiring(
     prep: &Prepared,
     runtime: binds::Runtime,
@@ -1011,11 +1013,7 @@ fn record_wiring(
         }
         binds::Runtime::ProjectDefault => None,
     };
-    Some(crate::sandbox::lens::RecordWiring::new(
-        canonical.display().to_string(),
-        app,
-        Arc::clone(needles),
-    ))
+    crate::sandbox::lens::RecordWiring::new(&canonical, app, Arc::clone(needles))
 }
 
 /// Every warning of a launch configured by `cfg` that drops or withholds something for want of

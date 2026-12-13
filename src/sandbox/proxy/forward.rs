@@ -939,7 +939,11 @@ mod tests {
                 .with_no_client_auth(),
         );
         let dir = TmpDir::new();
-        let stats = Arc::new(EgressStats::new(dir.join("stats"), "/t".into(), None));
+        let stats = Arc::new(EgressStats::new(
+            dir.join("stats"),
+            std::path::Path::new("/t"),
+            None,
+        ));
         let log = Arc::new(LogRing::new(LOG_RING_CAP));
         let ctx = ProxyCtx::new(
             Arc::new(Ca::ephemeral().unwrap()),

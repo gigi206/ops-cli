@@ -2728,6 +2728,50 @@ fn net_stats_aggregates_a_projects_sessions_and_filters_by_app() {
     assert!(said.contains("for app x\\x0ay"), "{said:?}");
 }
 
+/// Two projects whose paths differ only in bytes that are not UTF-8 render to the same text, so a
+/// key built on that rendering hands one project the other's counters, and its `--reset` the
+/// other's files. A project whose path is not text has no key: `sbx net stats` standing in it
+/// reads none of a neighbour's files, removes none, and says why it has nothing.
+#[test]
+fn net_stats_in_a_project_whose_path_is_not_text_reads_and_resets_no_other_projects_file() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let fx = Project::new("net");
+    let egress = fx.data_home.path().join("sbx").join("egress");
+    std::fs::create_dir_all(&egress).unwrap();
+    let here = fx.proj.path().join(std::ffi::OsStr::from_bytes(b"p\xff"));
+    let there = fx.proj.path().join(std::ffi::OsStr::from_bytes(b"p\xfe"));
+    std::fs::create_dir(&here).unwrap();
+    std::fs::create_dir(&there).unwrap();
+    // The file a launch in the neighbour wrote when the key was the path's rendering.
+    let rendered = there.canonicalize().unwrap().display().to_string();
+    let neighbours = egress.join("stats-1");
+    std::fs::write(
+        &neighbours,
+        format!("project={rendered}\nneighbour.test\t7\t0\t0\n"),
+    )
+    .unwrap();
+
+    let failed: Vec<String> = [&["net", "stats"][..], &["net", "stats", "--json"]]
+        .into_iter()
+        .filter_map(|args| {
+            let out = fx.run_in(&here, args);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            (stdout.contains("neighbour.test") || !stderr.contains("not UTF-8"))
+                .then(|| format!("{args:?}: stdout {stdout:?}, stderr {stderr:?}"))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+
+    let out = fx.run_in(&here, &["net", "stats", "--reset"]);
+    assert!(
+        neighbours.exists(),
+        "`--reset` removed another project's file: stdout {:?}, stderr {:?}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn net_pending_all_drains_a_live_session_through_the_socket() {
     // The headline non-empty drain, proven end to end through the real binary — no cage needed, since

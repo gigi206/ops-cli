@@ -1059,10 +1059,11 @@ pub(crate) fn start(
         .unwrap_or_else(|| format!("{pid}-live"));
     let seq = PROXY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    // Per-host decision counters for this session, keyed by the project's canonical path (the same
-    // identity `sbx net stats` derives from a cwd, so a launch's record and a later read agree).
-    // Disabled by `[network] stats = false`; otherwise best-effort — a project that cannot be
-    // canonicalised simply records no stats, never a launch failure. The proxy flushes the file
+    // Per-host decision counters for this session, filed under the key of the project's canonical
+    // path ([`super::egress_stats::project_key`], the one `sbx net stats` derives from a cwd, so a
+    // launch's record and a later read agree). Disabled by `[network] stats = false`; otherwise
+    // best-effort — a project that cannot be canonicalised, or whose path is not text, simply
+    // records no stats, never a launch failure. The proxy flushes the file
     // after each decision (robust to a killed session); it persists after the session for aggregation.
     let stats = if stats_enabled {
         super::binds::project_identity(project_root)
@@ -1070,7 +1071,7 @@ pub(crate) fn start(
             .map(|(_, canon)| {
                 Arc::new(super::egress_stats::EgressStats::new(
                     dir.join(format!("stats-{session_tag}-{seq}")),
-                    canon.display().to_string(),
+                    &canon,
                     app.map(str::to_string),
                 ))
             })

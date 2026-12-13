@@ -2478,7 +2478,11 @@ mod tests {
         use std::time::Duration;
 
         let dir = TmpDir::new();
-        let stats = Arc::new(EgressStats::new(dir.join("stats"), "/t".into(), None));
+        let stats = Arc::new(EgressStats::new(
+            dir.join("stats"),
+            std::path::Path::new("/t"),
+            None,
+        ));
         let log = Arc::new(LogRing::new(LOG_RING_CAP));
         let events =
             crate::sandbox::proxy::events::for_log(Arc::clone(&log), Some(Arc::clone(&stats)));
@@ -2595,7 +2599,11 @@ mod tests {
         use std::time::Duration;
 
         let dir = TmpDir::new();
-        let stats = Arc::new(EgressStats::new(dir.join("stats"), "/t".into(), None));
+        let stats = Arc::new(EgressStats::new(
+            dir.join("stats"),
+            std::path::Path::new("/t"),
+            None,
+        ));
         let log = Arc::new(LogRing::new(LOG_RING_CAP));
         let events =
             crate::sandbox::proxy::events::for_log(Arc::clone(&log), Some(Arc::clone(&stats)));
@@ -3117,7 +3125,11 @@ mod tests {
         use crate::testutil::TmpDir;
 
         let dir = TmpDir::new();
-        let stats = Arc::new(EgressStats::new(dir.join("stats"), "/t".into(), None));
+        let stats = Arc::new(EgressStats::new(
+            dir.join("stats"),
+            std::path::Path::new("/t"),
+            None,
+        ));
         let log = Arc::new(LogRing::new(LOG_RING_CAP));
         let mut ctx = ProxyCtx::new(Arc::new(super::super::Ca::ephemeral().unwrap()), policy)
             .unwrap()

@@ -228,8 +228,9 @@ sbx net stats [-a|--app <name>] [--reset] [--json]
 Per destination host, how many requests this project's launches **allowed**, **denied**
 (by a rule or an `ask` decision), or had **blocked** by a security guard (SSRF, an
 outbound-secret tripwire, a host mismatch). Persist after the session (owner-only);
-recording is on by default (a trusted `[network] stats = false` disables it). See
-[Egress observability](../networking/observability).
+recording is on by default (a trusted `[network] stats = false` disables it). A project
+whose path is not UTF-8 text records none, and the command run there says so and exits 1.
+See [Egress observability](../networking/observability).
 
 ## `sbx net logs`
 

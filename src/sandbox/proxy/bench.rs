@@ -1372,7 +1372,7 @@ fn refusal_cost() {
             let sdir = TmpDir::new();
             let stats = Arc::new(crate::sandbox::egress_stats::EgressStats::new(
                 sdir.join("stats"),
-                "/t".into(),
+                std::path::Path::new("/t"),
                 None,
             ));
             let reported = crate::sandbox::proxy::events::for_stats(Arc::clone(&stats));

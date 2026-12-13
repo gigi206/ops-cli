@@ -156,6 +156,10 @@ Recording is **on by default**; a trusted `[network] stats = false` turns it off
 (`true` re-enables it). `--reset` clears the recorded files of *ended* sessions; a
 live session's counters reappear on its next request.
 
+A project whose path is not UTF-8 text records nothing. A stat file names its project as
+text, and two such paths can read alike, so one project would be shown, and would clear,
+the other's counters: `sbx net stats` run there says why it has nothing and exits 1.
+
 A listing keeps a row for a bounded number of destinations. Past that, further hosts are
 counted together under a single `(other hosts)` row rather than each getting one of their
 own; `--json` carries the same figures under an `overflow` key, which is `null` when

@@ -54,14 +54,23 @@ pub(super) fn net_stats(args: &[OsString]) -> ExitCode {
         Ok(d) => d,
         Err(code) => return code,
     };
-    // The canonical project identity is exactly what `egress::start` writes into each session file's
-    // `project=` header, so a read here matches what a launch recorded — no canonicalization drift.
-    let project = match sandbox::project_identity(&cwd) {
-        Ok((_, canon)) => canon.display().to_string(),
+    // The key of the canonical project path is exactly what `egress::start` writes into each
+    // session file's `project=` header, so a read here matches what a launch recorded, and nothing
+    // a neighbour did: one derivation, [`sandbox::egress_stats::project_key`].
+    let canon = match sandbox::project_identity(&cwd) {
+        Ok((_, canon)) => canon,
         Err(e) => {
             diag::error(&format!("sbx: cannot resolve the project directory: {e}"));
             return ExitCode::FAILURE;
         }
+    };
+    let Some(project) = sandbox::egress_stats::project_key(&canon) else {
+        diag::error(&format!(
+            "sbx: net stats: the path of this project, {}, is not UTF-8 text, which the stats \
+             files cannot carry: no launch here records egress stats.",
+            diag::visible_path(&canon)
+        ));
+        return ExitCode::FAILURE;
     };
     let egress_dir = match egress_dir_or_fail() {
         Ok(d) => d.join("egress"),
@@ -69,7 +78,7 @@ pub(super) fn net_stats(args: &[OsString]) -> ExitCode {
     };
 
     if reset {
-        let n = sandbox::egress_stats::reset(&egress_dir, &project, app.as_deref());
+        let n = sandbox::egress_stats::reset(&egress_dir, project, app.as_deref());
         let scope = app
             .as_ref()
             .map(|a| format!(" for app {}", diag::visible(a)))
@@ -78,7 +87,7 @@ pub(super) fn net_stats(args: &[OsString]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let tally = sandbox::egress_stats::aggregate(&egress_dir, &project, app.as_deref());
+    let tally = sandbox::egress_stats::aggregate(&egress_dir, project, app.as_deref());
     if json {
         let rows: Vec<_> = tally
             .hosts
@@ -117,7 +126,7 @@ pub(super) fn net_stats(args: &[OsString]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
-    crate::cli::print_document(&render_stats(&project, app.as_deref(), &tally, &pal));
+    crate::cli::print_document(&render_stats(project, app.as_deref(), &tally, &pal));
     ExitCode::SUCCESS
 }
 
