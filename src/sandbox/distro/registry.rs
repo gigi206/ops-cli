@@ -682,11 +682,12 @@ fn fetch_layer_with(
     let path = dir.join(layer.digest.replace(':', "-"));
     // The download goes to a temp of this fetch's own, created rather than opened: two fetches of
     // one layer never write into one file, and a symlink left at the name is refused rather than
-    // followed.
-    let partial = crate::sandbox::atomicfile::temp_sibling(&path);
+    // followed. A name something already sits at is stepped over, and it is not this fetch's to
+    // remove.
+    let (partial, file) = crate::sandbox::atomicfile::create_temp_sibling(&path, None)?;
     let landed = (|| -> io::Result<()> {
         let mut sink = HashingWriter {
-            inner: crate::sandbox::atomicfile::create_temp(&partial, None)?,
+            inner: file,
             hasher: Sha256::new(),
         };
         let written = fetch(&mut sink, blob_cap(layer.size))?;
@@ -711,8 +712,8 @@ fn fetch_layer_with(
         std::fs::rename(&partial, &path)
     })();
     // Every failure removes the temp, not only a digest mismatch, and the rename's too: what a
-    // fetch that stopped leaves is not a layer, and the directory holds nothing but the layers this
-    // function returned.
+    // fetch that stopped leaves is not a layer, and what this function leaves in the directory is
+    // the layers it returned.
     landed.inspect_err(|_| {
         let _ = std::fs::remove_file(&partial);
     })?;

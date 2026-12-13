@@ -17,10 +17,9 @@
 //! ([`crate::cli::app`]) and the pointer to a storage volume ([`crate::storage::write_pointer`]).
 //! The last three arrived by deletion rather than by design: each had its own copy of this staging,
 //! and each named its temp from the pid alone. The layer fetch of a distro image
-//! ([`super::distro`]) takes the temp's name and its open from here ([`temp_sibling`],
-//! [`create_temp`]) and nothing else: it streams the body and checks it as it lands, and the blob
-//! does not outlive the provision that fetched it, which removes it once it is applied, so the
-//! flush is no use to it.
+//! ([`super::distro`]) takes its temp from here ([`create_temp_sibling`]) and nothing else: it
+//! streams the body and checks it as it lands, and the blob does not outlive the provision that
+//! fetched it, which removes it once it is applied, so the flush is no use to it.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -42,7 +41,9 @@ use std::path::{Path, PathBuf};
 /// would resolve to nothing.)
 ///
 /// The owner-only parent is created if it is missing, and **on either failure — the write (ENOSPC)
-/// or the rename — the temp is removed**, so a failed write leaves nothing behind.
+/// or the rename — the temp is removed**, so a failed write leaves nothing behind. A name something
+/// already sits at is neither opened nor removed: the staging steps over it
+/// ([`create_temp_sibling`]).
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_atomic_mode(path, bytes, None)
 }
@@ -77,7 +78,7 @@ pub(crate) fn write_atomic_checked(
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    let tmp = temp_sibling(path);
+    let (tmp, file) = create_temp_sibling(path, mode)?;
     let staged = || -> io::Result<()> {
         // Written and flushed to the device before the rename, rather than through `fs::write`.
         // The rename orders itself against the data only if the data is already durable: without
@@ -91,7 +92,6 @@ pub(crate) fn write_atomic_checked(
         // `open` masks its mode with the umask, so a `0755` router under a strict umask still has
         // to be made what it must be, and doing it before the rename keeps the published path
         // finished from its first instant.
-        let file = create_temp(&tmp, mode)?;
         {
             use io::Write as _;
             let mut file = &file;
@@ -139,8 +139,8 @@ const TARGET_PART: usize = 200;
 /// otherwise be followed, and the bytes would land wherever it points, with `mode` set on that file
 /// instead. Planting one takes a process of the same uid, which is inside sbx's trust domain and
 /// outside the callers' assumptions, and the two flags cost nothing to hold, because a temp name is
-/// disposable: the write reports the collision, and the next attempt takes the next sequence
-/// number.
+/// disposable: a staging steps over a name that is taken to the next sequence number
+/// ([`create_temp_sibling`]).
 pub(crate) fn create_temp(tmp: &Path, mode: Option<u32>) -> io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut opts = std::fs::OpenOptions::new();
@@ -150,6 +150,38 @@ pub(crate) fn create_temp(tmp: &Path, mode: Option<u32>) -> io::Result<std::fs::
     match mode {
         Some(mode) => opts.mode(mode).open(tmp),
         None => opts.open(tmp),
+    }
+}
+
+/// The most names a staging tries for its temp before it reports the collision
+/// ([`create_temp_sibling`]).
+pub(crate) const TEMP_ATTEMPTS: u64 = 16;
+
+/// Create a temp sibling of `path` ([`temp_sibling`], [`create_temp`]) and return its name with
+/// the open file. Only a name returned here is the staging's own, and only that one is a name its
+/// failure may remove.
+///
+/// A name something already sits at is not this staging's to open, nor to remove: it may be a temp
+/// another staging is still writing, from a process in another pid namespace with the same pid and
+/// the same sequence number, whose rename would then find nothing. So a taken name is stepped over
+/// to the next sequence number, and the collision is reported only once [`TEMP_ATTEMPTS`] names in
+/// a row are taken. What a killed process left at a name is stepped over the same way, rather than
+/// blocking for good a staging that takes that name again, as a container's pid 1 does on every
+/// run.
+pub(crate) fn create_temp_sibling(
+    path: &Path,
+    mode: Option<u32>,
+) -> io::Result<(PathBuf, std::fs::File)> {
+    let mut attempts = 1;
+    loop {
+        let tmp = temp_sibling(path);
+        match create_temp(&tmp, mode) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempts < TEMP_ATTEMPTS => {
+                attempts += 1;
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -212,9 +244,10 @@ mod tests {
     /// inside its trust domain; the point is that this function no longer *assumes* it, at the cost
     /// of two open flags.
     ///
-    /// The names are planted over a span ([`crate::testutil::next_temp_names`]). A span that the
-    /// run walks past would fail the test loudly rather than pass it on a name nobody used, which
-    /// is the reason for the second assertion.
+    /// The names are planted over a span ([`crate::testutil::next_temp_names`]) longer than a
+    /// staging tries ([`TEMP_ATTEMPTS`]). The refusal has to be the collision itself, which is
+    /// what says a planted name was reached rather than one nobody tried, and every planted name
+    /// is still there after it: a name this write did not create is not one it removes.
     #[test]
     fn a_symlink_left_at_the_temps_name_is_refused_rather_than_written_through() {
         let dir = TmpDir::new();
@@ -223,7 +256,7 @@ mod tests {
 
         let staged = dir.join("pointer.toml");
         let planted: Vec<std::path::PathBuf> =
-            crate::testutil::next_temp_names(&staged, 64).collect();
+            crate::testutil::next_temp_names(&staged, TEMP_ATTEMPTS + 64).collect();
         for tmp in &planted {
             std::os::unix::fs::symlink(&target, tmp).unwrap();
         }
@@ -244,11 +277,62 @@ mod tests {
             !staged.exists(),
             "and nothing was published at the destination either"
         );
-        // Calibration: the name the write reached is one of the planted ones, so the assertions
-        // above were answered by the guard rather than by a name nobody tried.
         assert!(
-            planted.iter().any(|p| !p.exists()),
-            "the write never reached a planted name — the span no longer covers the sequence"
+            planted.iter().all(|p| p
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())),
+            "a planted name was removed by a write that did not create it"
+        );
+    }
+
+    /// A name another staging holds is stepped over rather than refused, and is still there, as it
+    /// was, after the write: it may be a temp another process is still writing, under the same pid
+    /// and sequence number in another pid namespace, or what a killed one left, and neither is this
+    /// write's to remove. Fewer names are planted than a staging tries ([`TEMP_ATTEMPTS`]), so the
+    /// write lands on the first one free.
+    #[test]
+    fn a_name_another_staging_holds_is_stepped_over_and_left_as_it_was() {
+        let dir = TmpDir::new();
+        let staged = dir.join("pointer.toml");
+        let planted: Vec<std::path::PathBuf> =
+            crate::testutil::next_temp_names(&staged, TEMP_ATTEMPTS - 1).collect();
+        for tmp in &planted {
+            std::fs::write(tmp, b"another's").unwrap();
+        }
+
+        write_atomic(&staged, b"mine").expect("a taken name is stepped over");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"mine");
+        for tmp in &planted {
+            assert_eq!(
+                std::fs::read(tmp).ok().as_deref(),
+                Some(&b"another's"[..]),
+                "{} was not this write's to touch",
+                tmp.display()
+            );
+        }
+    }
+
+    /// A staging that fails once its temp exists removes that temp and leaves the target as it
+    /// was: a check that refuses the finished temp is the last failure before the rename, and the
+    /// temp it refused is this staging's own.
+    #[test]
+    fn a_temp_a_failed_check_refused_is_removed_and_the_target_kept() {
+        let dir = TmpDir::new();
+        let staged = dir.join("pointer.toml");
+        std::fs::write(&staged, b"old").unwrap();
+
+        let e = write_atomic_checked(&staged, b"new", None, |_| Err(io::Error::other("refused")))
+            .expect_err("the check refuses the temp");
+        assert_eq!(e.to_string(), "refused");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"old");
+        let left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(
+            left.is_empty(),
+            "the refused temp was left behind: {left:?}"
         );
     }
 

@@ -707,9 +707,10 @@ fn a_file_already_under_the_layers_name_is_not_taken_for_the_layer() {
 /// `<digest>.partial`, a name that is the same for every fetch of the layer, and not at the names a
 /// fetch takes for a temp of its own.
 ///
-/// The names are planted over a span ([`crate::testutil::next_temp_names`]). The refusal has to be
-/// the collision itself, which is what says a planted name was reached rather than one nobody
-/// tried.
+/// The names are planted over a span ([`crate::testutil::next_temp_names`]) longer than a staging
+/// tries ([`crate::sandbox::atomicfile::TEMP_ATTEMPTS`]). The refusal has to be the collision
+/// itself, which is what says a planted name was reached rather than one nobody tried, and every
+/// planted name is still there after it: a name this fetch did not create is not one it removes.
 #[test]
 fn a_link_where_a_layer_downloads_is_refused_rather_than_written_through() {
     let dir = crate::testutil::TmpDir::new();
@@ -727,8 +728,14 @@ fn a_link_where_a_layer_downloads_is_refused_rather_than_written_through() {
     let link = |at: std::path::PathBuf| {
         std::os::unix::fs::symlink(&target, &at).expect("plant a link");
     };
-    link(dir.path().join(format!("{name}.partial")));
-    crate::testutil::next_temp_names(&dir.path().join(&name), 64).for_each(link);
+    let planted: Vec<std::path::PathBuf> =
+        std::iter::once(dir.path().join(format!("{name}.partial")))
+            .chain(crate::testutil::next_temp_names(
+                &dir.path().join(&name),
+                crate::sandbox::atomicfile::TEMP_ATTEMPTS + 64,
+            ))
+            .collect();
+    planted.iter().cloned().for_each(link);
 
     let err = fetch_layer_with(&layer, dir.path(), |sink, _| {
         sink.write_all(body)?;
@@ -749,6 +756,50 @@ fn a_link_where_a_layer_downloads_is_refused_rather_than_written_through() {
         !dir.path().join(&name).exists(),
         "and nothing was published under the layer's name"
     );
+    assert!(
+        planted.iter().all(|p| p
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())),
+        "a planted name was removed by a fetch that did not create it"
+    );
+}
+
+/// A name another fetch holds is stepped over rather than refused, and is still there, as it was,
+/// once the layer has landed: it is not this fetch's to remove. Fewer names are planted than a
+/// staging tries ([`crate::sandbox::atomicfile::TEMP_ATTEMPTS`]).
+#[test]
+fn a_name_another_fetch_holds_is_stepped_over_and_left_as_it_was() {
+    let dir = crate::testutil::TmpDir::new();
+    let body: &[u8] = b"the layer's own bytes";
+    let layer = Layer {
+        digest: digest_of(body),
+        media_type: "application/vnd.oci.image.layer.v1.tar+gzip".to_string(),
+        size: body.len() as u64,
+    };
+    let name = layer.digest.replace(':', "-");
+    let planted: Vec<std::path::PathBuf> = crate::testutil::next_temp_names(
+        &dir.path().join(&name),
+        crate::sandbox::atomicfile::TEMP_ATTEMPTS - 1,
+    )
+    .collect();
+    for at in &planted {
+        std::fs::write(at, b"another's").expect("plant a name");
+    }
+
+    let path = fetch_layer_with(&layer, dir.path(), |sink, _| {
+        sink.write_all(body)?;
+        Ok(body.len() as u64)
+    })
+    .expect("a taken name is stepped over");
+    assert_eq!(std::fs::read(&path).expect("the layer"), body);
+    for at in &planted {
+        assert_eq!(
+            std::fs::read(at).ok().as_deref(),
+            Some(&b"another's"[..]),
+            "{} was not this fetch's to touch",
+            at.display()
+        );
+    }
 }
 
 /// No way a layer fetch fails leaves its download behind: not the transport stopping, not a body
