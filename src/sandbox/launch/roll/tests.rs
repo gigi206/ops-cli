@@ -440,18 +440,71 @@ fn the_task_pool_rolls_only_project_wide_and_only_when_a_task_declares_a_tool() 
     let mut cfg = crate::testutil::resolved_channels(None, None);
     let mut task = crate::testutil::task_spec();
     cfg.tasks = vec![task.clone()];
-    assert!(!rolls_task_pool(&cfg, None), "no task declares a tool");
+    assert!(
+        pool_roll_tasks(&cfg, None).is_none(),
+        "no task declares a tool"
+    );
 
     task.packages = vec!["jq".to_string()];
     cfg.tasks = vec![task];
     assert!(
-        rolls_task_pool(&cfg, None),
+        pool_roll_tasks(&cfg, None).is_some(),
         "a project-wide roll covers the pool"
     );
     assert!(
-        !rolls_task_pool(&cfg, Some("demo-app")),
+        pool_roll_tasks(&cfg, Some("demo-app")).is_none(),
         "a roll narrowed to one app must not roll the project's task pool"
     );
+}
+
+/// An app's launch fills the project's pool with the tools of the app's own tasks, so a
+/// project-wide roll rolls them with the baseline's: an app task that redeclares a baseline one
+/// with other tools is listed beside it. A roll narrowed to one app still leaves the pool alone,
+/// and an app that cannot launch, or whose launch is refused, fills nothing and adds nothing.
+#[test]
+fn a_project_wide_roll_covers_the_tools_of_an_apps_tasks() {
+    use crate::config::AppHomeScope;
+    let mut cfg = crate::testutil::resolved_channels(None, None);
+    let base = crate::testutil::task_spec();
+    cfg.tasks = vec![base.clone()];
+    let mut own = crate::testutil::task_spec();
+    own.name = "alpha-only".to_string();
+    own.packages = vec!["jq".to_string()];
+    let mut redeclared = base;
+    redeclared.packages = vec!["yq".to_string()];
+    let mut app = app_overlay(&["alpha"], AppHomeScope::Global, Vec::new());
+    app.tasks = vec![own, redeclared];
+    cfg.apps.insert("alpha".to_string(), app);
+    let listed = |cfg: &crate::config::Resolved| -> Vec<String> {
+        let mut tools: Vec<String> = pool_roll_tasks(cfg, None)
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|task| task.packages)
+            .collect();
+        tools.sort();
+        tools
+    };
+
+    assert_eq!(listed(&cfg), ["jq", "yq"], "both of the app's tools");
+    assert!(
+        pool_roll_tasks(&cfg, None).is_some(),
+        "a project-wide roll covers the tools of an app's tasks"
+    );
+    assert!(
+        pool_roll_tasks(&cfg, Some("alpha")).is_none(),
+        "a roll narrowed to the app leaves the project's pool alone"
+    );
+
+    cfg.apps.get_mut("alpha").unwrap().refusals = vec!["cannot apply an [fs] deny entry".into()];
+    assert!(listed(&cfg).is_empty(), "a refused app fills nothing");
+    assert!(pool_roll_tasks(&cfg, None).is_none());
+    cfg.apps.get_mut("alpha").unwrap().refusals.clear();
+    cfg.apps.get_mut("alpha").unwrap().cmd.clear();
+    assert!(
+        listed(&cfg).is_empty(),
+        "an app with no command fills nothing"
+    );
+    assert!(pool_roll_tasks(&cfg, None).is_none());
 }
 
 /// The task pool's line lands on the groups' column even when every group is named shorter than

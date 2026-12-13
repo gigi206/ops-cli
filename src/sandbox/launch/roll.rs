@@ -111,6 +111,21 @@ struct MiseGroup {
     tokens: Vec<String>,
 }
 
+/// The apps a roll visits: those `only` selects, that have a command, and whose launch is not
+/// refused. An app with no command never launches, so nothing equips, provisions or fills a pool
+/// for it, and one whose launch is refused would do so in a cage without the restriction that could
+/// not be applied.
+fn launchable_apps<'a>(
+    cfg: &'a crate::config::Resolved,
+    only: Option<&'a str>,
+) -> impl Iterator<Item = (&'a String, &'a crate::config::ResolvedApp)> {
+    cfg.apps.iter().filter(move |(name, app)| {
+        only.is_none_or(|want| want == name.as_str())
+            && !app.cmd.is_empty()
+            && app.refusals.is_empty()
+    })
+}
+
 /// The `mise:` `[packages]` groups to roll forward — generic over every declared group: the
 /// project baseline (equipped in its default home by `sbx run`) and each app
 /// (equipped in its own home, keyed by `home_scope`), each with its merged trusted `mise:`
@@ -134,17 +149,9 @@ fn mise_package_groups(cfg: &crate::config::Resolved, only: Option<&str>) -> Vec
         });
     }
 
-    // Each app, in its own home. Merging folds the baseline packages in (an app's cage equips
-    // both layers), so the token set is exactly the one the app's launch equips.
-    for (name, app) in &cfg.apps {
-        if only.is_some_and(|want| want != name) {
-            continue;
-        }
-        // An unlaunchable app never equips anything, and one whose launch is refused would equip
-        // in a cage without the restriction that could not be applied.
-        if app.cmd.is_empty() || !app.refusals.is_empty() {
-            continue;
-        }
+    // Each app that can launch, in its own home. Merging folds the baseline packages in (an app's
+    // cage equips both layers), so the token set is exactly the one the app's launch equips.
+    for (name, app) in launchable_apps(cfg, only) {
         let home = match app.home_scope {
             crate::config::AppHomeScope::Global => GroupHome::GlobalApp(name.clone()),
             crate::config::AppHomeScope::Project => GroupHome::ProjectApp(name.clone()),
@@ -280,7 +287,8 @@ pub(crate) fn upgrade_mise_packages(
     // The declared operations' own tool pool rolls here too: it is filled by `mise use -g`, which
     // records a spec the launch then short-circuits on, so without this pass a pool tool would be
     // frozen at whatever the first fill resolved.
-    let pool = rolls_task_pool(cfg, only);
+    let pool_tasks = pool_roll_tasks(cfg, only);
+    let pool = pool_tasks.is_some();
 
     if groups.is_empty() && !pool {
         if withheld == 0 {
@@ -515,11 +523,11 @@ pub(crate) fn upgrade_mise_packages(
 
     // The task tool pool, rolled host-side rather than in a cage (that is where it is filled). Its
     // own line, because it belongs to the declared operations, not to any app.
-    if pool {
+    if let Some(tasks) = pool_tasks {
         // Counted into the same tallies the apps use, so the closing recap can never read
         // "nothing to roll" one line under a pool that rolled.
         let outcome = match prepared(&mut shared, cwd, only) {
-            Some(prep) => roll_task_pool(cwd, prep, cfg),
+            Some(prep) => roll_task_pool(cwd, prep, cfg, tasks),
             None => Err("failed to prepare".to_string()),
         };
         match outcome {
@@ -901,11 +909,8 @@ struct ProvisionGroup {
 /// so the grouping is unit-tested without launching a cage.
 fn provision_groups(cfg: &crate::config::Resolved, only: Option<&str>) -> Vec<ProvisionGroup> {
     let mut groups = Vec::new();
-    for (name, app) in &cfg.apps {
-        if only.is_some_and(|want| want != name) {
-            continue;
-        }
-        if app.cmd.is_empty() || app.provisions.is_empty() || !app.refusals.is_empty() {
+    for (name, app) in launchable_apps(cfg, only) {
+        if app.provisions.is_empty() {
             continue;
         }
         let home = match app.home_scope {
@@ -1150,19 +1155,50 @@ fn provision_roll_recap(ran: &[String], skipped: usize, failed: usize, force: bo
     parts.join(" · ")
 }
 
-/// Whether a roll covers the declared operations' tool pool: only one that is project-wide, and
-/// only when a task declares a tool. The pool belongs to the project's declared operations rather
-/// than to any app, so a roll narrowed to one app leaves it alone, as it leaves the project
-/// baseline ([`mise_package_groups`]) and, upstream, the engine and the project's `nix:` tools.
+/// The tasks a roll lists the declared operations' tool pool from, or `None` when it does not
+/// cover the pool: only a project-wide roll does, and only when one of those tasks declares a tool.
+/// The pool belongs to the project's declared operations rather than to any app, so a roll narrowed
+/// to one app leaves it alone, as it leaves the project baseline ([`mise_package_groups`]) and,
+/// upstream, the engine and the project's `nix:` tools.
 ///
-/// Which tools the pool holds is not decided here: the roll asks the task engine, which lists them
-/// the way the launch that filled the pool did.
-fn rolls_task_pool(cfg: &crate::config::Resolved, only: Option<&str>) -> bool {
-    only.is_none() && cfg.tasks.iter().any(|task| !task.packages.is_empty())
+/// The tasks are the baseline's and those of each app that can launch ([`launchable_apps`]), as
+/// its launch merges them over the baseline's. An app's launch fills the same pool, the project's,
+/// so a roll that read the baseline's tasks alone would leave the tools of an app's tasks at
+/// whatever its first launch resolved. A task an app redeclares appears once per declaration whose
+/// tools differ, since what the roll reads from this list is the tools it names. An app never
+/// launched in this project names tools the pool does not hold, and `mise upgrade` passes over a
+/// tool its configuration does not record.
+///
+/// Which of these tools the roll names is the task engine's call, made as the launches that filled
+/// the pool made it ([`crate::sandbox::task::TaskEngine::declared_packages`]).
+fn pool_roll_tasks(
+    cfg: &crate::config::Resolved,
+    only: Option<&str>,
+) -> Option<Vec<crate::config::TaskSpec>> {
+    if only.is_some() {
+        return None;
+    }
+    let mut tasks = cfg.tasks.clone();
+    for (_, app) in launchable_apps(cfg, None) {
+        let mut merged = cfg.clone();
+        merged.merge_app(app.clone());
+        for task in merged.tasks {
+            if !tasks
+                .iter()
+                .any(|t| t.name == task.name && t.packages == task.packages)
+            {
+                tasks.push(task);
+            }
+        }
+    }
+    tasks
+        .iter()
+        .any(|task| !task.packages.is_empty())
+        .then_some(tasks)
 }
 
-/// Roll the declared operations' tool pool forward. Returns whether anything was rolled, or the
-/// reason it could not run.
+/// Roll the declared operations' tool pool forward, listing its tools from `tasks`
+/// ([`pool_roll_tasks`]). Returns whether anything was rolled, or the reason it could not run.
 ///
 /// The pool is filled and rolled **host-side**, so unlike an app's `mise:` packages this needs no
 /// launch — only a spec to derive the task cage's skeleton from, which is what a pool tool runs
@@ -1173,6 +1209,7 @@ fn roll_task_pool(
     cwd: &Path,
     prep: &mut Prepared,
     cfg: &crate::config::Resolved,
+    tasks: Vec<crate::config::TaskSpec>,
 ) -> Result<bool, String> {
     let id = crate::sandbox::binds::project_runtime_id(cwd)
         .map_err(|e| format!("no project tree ({e})"))?;
@@ -1195,7 +1232,7 @@ fn roll_task_pool(
         &prep.layout,
         cwd,
         cwd,
-        cfg.tasks.clone(),
+        tasks,
         cfg.limits.clone(),
         spec.cage_slug(),
         Some(prep.userland.ca_bundle_src.as_path()),

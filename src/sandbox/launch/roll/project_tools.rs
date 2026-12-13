@@ -53,10 +53,7 @@ pub(super) fn project_tools_plan(
             });
         }
     }
-    for (name, app) in &cfg.apps {
-        if only.is_some_and(|want| want != name) || app.cmd.is_empty() || !app.refusals.is_empty() {
-            continue;
-        }
+    for (name, app) in super::launchable_apps(cfg, only) {
         let mut merged = cfg.clone();
         merged.merge_app(app.clone());
         let tokens = super::super::equip::auto_equip_tokens(&merged);

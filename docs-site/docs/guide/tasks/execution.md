@@ -248,7 +248,10 @@ still on disk, so what runs is always what the declaration says. A tool whose ru
 (an `npm:` CLI needs node) means declaring both: the pool holds what you ask for, nothing implicit.
 
 `sbx upgrade mise` rolls the pool forward with everything else, under a `task pool` line. A pinned
-`mise:node@22` stays where you pinned it; a bare `mise:node` moves to the current release.
+`mise:node@22` stays where you pinned it; a bare `mise:node` moves to the current release. An
+app's launch fills the same pool with the tools of the app's own tasks, so the roll covers them
+too, for every app that can launch here; a roll narrowed to one app (`--app`) leaves the pool
+alone.
 
 Two sbx never work on one pool at once. A launch or `sbx upgrade` that finds another one filling or
 rolling the pool says so on stderr, naming the lock file, and waits for it; a launch that waited
