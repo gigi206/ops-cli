@@ -79,7 +79,7 @@ pub(crate) fn write_atomic_checked(
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     let (tmp, file) = create_temp_sibling(path, mode)?;
-    let staged = || -> io::Result<()> {
+    let staged = (|| -> io::Result<()> {
         // Written and flushed to the device before the rename, rather than through `fs::write`.
         // The rename orders itself against the data only if the data is already durable: without
         // this, a machine that loses power just after the rename can come back with the new name
@@ -102,8 +102,11 @@ pub(crate) fn write_atomic_checked(
             std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
         }
         file.sync_all()
-    };
-    staged().and_then(|()| check(&tmp)).inspect_err(|_| {
+    })();
+    // Closed before `check` sees the temp: a file still open for writing cannot be executed
+    // (`ETXTBSY`), and `sbx upgrade self` checks a binary by running it.
+    drop(file);
+    staged.and_then(|()| check(&tmp)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
@@ -334,6 +337,32 @@ mod tests {
             left.is_empty(),
             "the refused temp was left behind: {left:?}"
         );
+    }
+
+    /// The check sees a temp that nothing here holds open for writing, so it can run it: `sbx
+    /// upgrade self` proves a binary by running it, and a file still open for writing cannot be
+    /// executed (`ETXTBSY`). A child another test forks may hold it for the moment before its own
+    /// `exec`, which the run waits out as `sbx upgrade self` does.
+    #[test]
+    fn a_check_can_run_the_finished_temp() {
+        let dir = TmpDir::new();
+        let staged = dir.join("tool");
+        write_atomic_checked(&staged, b"#!/bin/sh\nexit 0\n", Some(0o755), |tmp| {
+            let mut tries = 0;
+            loop {
+                match std::process::Command::new(tmp).status() {
+                    Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 100 => {
+                        tries += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Err(e) => return Err(e),
+                    Ok(status) if status.success() => return Ok(()),
+                    Ok(status) => return Err(io::Error::other(format!("the temp ran: {status}"))),
+                }
+            }
+        })
+        .expect("the check runs the finished temp");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"#!/bin/sh\nexit 0\n");
     }
 
     /// A target whose name is as long as a name may be is staged all the same. The name is cut
