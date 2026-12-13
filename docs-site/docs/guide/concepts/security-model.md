@@ -167,12 +167,12 @@ own PID namespace, and every cage has a PID namespace of its own. The `sbx` comm
 run from another PID namespace, such as from outside a container a session runs in,
 is refused the same way. The check runs from the other end too, as a second barrier:
 `sbx net` and `sbx proc`, reading or answering a session's control socket, the readers
-of its file, SSH agent, signer and broker records, and every `sbx task` verb run on
-the host refuse one whose server runs outside their own PID namespace. A cage
-sees `sbx`'s directories read-only at most, so it cannot put a socket where a session's
-belongs; were it ever able to, that socket would neither receive the verdicts and rules
-sent to it nor have its answers believed. The check needs Linux 5.5 or later; on an
-older kernel those sockets refuse every connection. The sockets a cage is meant to reach, its brokers
+of its file, SSH agent, signer and broker records, and every `sbx task` verb that
+resolves its session on the host refuse one whose server runs outside their own PID
+namespace. A cage sees `sbx`'s directories read-only at most, so it cannot put a socket
+where a session's belongs; were it ever able to, that socket would neither receive the
+verdicts and rules sent to it nor have its answers believed. The check needs Linux 5.5
+or later; on an older kernel those sockets refuse every connection. The sockets a cage is meant to reach, its brokers
 and its task socket, take no such check. The capture tap, whose own peer runs in a
 cage, reports on no socket at all: it is handed one end of a socket pair, which has
 no name to find, and the session reads the other end. A cage that can see the
