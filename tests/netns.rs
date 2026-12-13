@@ -1,4 +1,5 @@
-//! Integration test for the network-namespace holder (`__netns-holder`).
+//! Integration tests for the network-namespace holder (`__netns-holder`) and for its probe
+//! (`__net-probe`).
 //!
 //! Under a filtering network posture the cage runs in an empty network namespace, and the holder
 //! adds a black-hole `dummy0` interface so a graphical agent reads as online — configured over
@@ -854,5 +855,127 @@ fn a_report_that_ends_after_the_configurer_stopped_waiting_is_still_read_to_its_
         String::from_utf8_lossy(&out.stdout).trim(),
         "ran",
         "{stderr}"
+    );
+}
+
+/// Run `__net-probe` against a bwrap stand-in whose `body` follows the check of its first
+/// arguments, with `info` naming its report's descriptor. `None` when the probe did not end within
+/// twenty-five seconds: ten for bwrap's report (`CHILD_PID_TIMEOUT`), and a margin.
+///
+/// Run again when the stand-in could not be executed for being written a moment before
+/// (`ETXTBSY`, a descriptor a parallel fork still held): the stand-in then started nothing.
+fn probe_stand_in(tag: &str, body: &str) -> Option<std::process::Output> {
+    let dir = TmpDir::new(tag);
+    let stand_in = dir.join("bwrap");
+    let script = format!(
+        "#!/bin/bash\n\
+         [ \"$1\" = --info-fd ] && [ \"$3\" = --block-fd ] || exit 99\n\
+         info=$2\n\
+         {body}\n"
+    );
+    std::fs::write(&stand_in, script).expect("write the stand-in");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755))
+            .expect("make the stand-in executable");
+    }
+    for _ in 0..5 {
+        let out = common::procs::output_within(
+            Command::new(env!("CARGO_BIN_EXE_sbx"))
+                .arg("__net-probe")
+                .arg(&stand_in),
+            std::time::Duration::from_secs(25),
+        );
+        let busy = out.as_ref().is_some_and(|out| {
+            String::from_utf8_lossy(&out.stderr).contains(&format!("os error {}", libc::ETXTBSY))
+        });
+        if !busy {
+            return out;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("the stand-in stayed busy to execute (ETXTBSY)");
+}
+
+/// A probe whose bwrap never reports answers within its bound, with bwrap's words, and leaves
+/// nothing behind.
+///
+/// bwrap's child waits for bwrap to finish its report before it ties its life to bwrap's: a bwrap
+/// killed before that leaves the child waiting for good, with bwrap's standard error open, and a
+/// probe that read that error to its end never answered, and left the child running. The stand-in
+/// starts a child that keeps its standard error and never reads the block pipe, says why on its
+/// own, and never reports; every process it starts runs `sleep 31361`, the fingerprint found
+/// after the probe and killed when the test ends.
+#[test]
+fn a_probe_whose_bwrap_never_reports_ends_what_bwrap_started() {
+    let _cleanup = common::procs::FingerprintCleanup(vec!["31361"]);
+    let out = probe_stand_in(
+        "netns-probe-stalled",
+        r#"( eval "exec $info>&-"; exec sleep 31361 ) &
+echo "stand-in bwrap: stalled before its report" >&2
+exec sleep 31361"#,
+    )
+    .expect("the probe answered within its bound");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("stalled before its report"),
+        "bwrap's words are the probe's answer: {stderr}"
+    );
+    assert!(
+        !common::procs::any_sleeping_for("31361"),
+        "what bwrap started outlived the probe: {stderr}"
+    );
+}
+
+/// A probe whose bwrap ends before it reports, leaving the child it started, answers at once, with
+/// bwrap's words, and leaves nothing behind: the child comes back to the probe, which ends it, and
+/// every process the stand-in starts runs `sleep 31362`.
+#[test]
+fn a_probe_whose_bwrap_ends_before_its_report_ends_the_child_it_left() {
+    let _cleanup = common::procs::FingerprintCleanup(vec!["31362"]);
+    let out = probe_stand_in(
+        "netns-probe-ended",
+        r#"( eval "exec $info>&-"; exec sleep 31362 ) &
+echo "stand-in bwrap: ended before its report" >&2
+exit 1"#,
+    )
+    .expect("the probe answered within its bound");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("ended before its report"),
+        "bwrap's words are the probe's answer: {stderr}"
+    );
+    assert!(
+        !common::procs::any_sleeping_for("31362"),
+        "the child bwrap left outlived the probe: {stderr}"
+    );
+}
+
+/// A probe whose join is refused before bwrap released its child leaves nothing behind.
+///
+/// The stand-in names a child of its own, in no namespace of its own, so the join is refused, and
+/// that child, like bwrap's before its release, has not tied its life to bwrap's: a probe that
+/// killed bwrap and exited left it running. Every process the stand-in starts runs `sleep 31363`.
+#[test]
+fn a_probe_whose_join_is_refused_ends_the_child_bwrap_named() {
+    let _cleanup = common::procs::FingerprintCleanup(vec!["31363"]);
+    let out = probe_stand_in(
+        "netns-probe-refused",
+        r#"( eval "exec $info>&-"; exec sleep 31363 ) &
+printf '{\n    "child-pid": %d,\n' "$!" >&"$info"
+exec sleep 31363"#,
+    )
+    .expect("the probe answered within its bound");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("could not be joined"),
+        "the join was refused: {stderr}"
+    );
+    assert!(
+        !common::procs::any_sleeping_for("31363"),
+        "the child bwrap named outlived the probe: {stderr}"
     );
 }

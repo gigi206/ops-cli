@@ -138,8 +138,8 @@ pub(crate) fn blanked(c: char) -> bool {
 ///   the confirmation prompt;
 /// - `crate::observe`, outside this module through the [`super::sanitize`] re-export, for the
 ///   `sbx proc ls` tree;
-/// - `netns::tap_said`, for what the capture tap's cage wrote to its standard error, quoted in the
-///   warning that the tap did not come up;
+/// - `netns::stopped_said`, for what the capture tap's cage or a throwaway bwrap wrote to its
+///   standard error, quoted in the warning that the tap did not come up and in the probe's answer;
 /// - and [`relay_lines`], for the caged egress proxy's standard error (`proxy::child`) and the task
 ///   tool pool's install cage (`taskpool`), which write to the supervisor's terminal or session log
 ///   without a parser in between.

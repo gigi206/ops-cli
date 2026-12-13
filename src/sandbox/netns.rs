@@ -945,6 +945,10 @@ pub(crate) fn run_probe(argv: &[OsString]) -> ! {
         refused(&format!("__net-probe: {e}"));
     }
     let _ = unprivileged_for(Path::new(bwrap));
+    // What bwrap starts and leaves behind then comes back to this process rather than to the
+    // subreaper above it, and is ended before the probe answers ([`put_down`]).
+    // SAFETY: `prctl` with `PR_SET_CHILD_SUBREAPER` takes a flag and touches no memory.
+    unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) };
     let (mut cage, pid, block, info) = match throwaway_cage(Path::new(bwrap)) {
         Ok(started) => started,
         Err(e) => refused(&format!(
@@ -963,11 +967,11 @@ pub(crate) fn run_probe(argv: &[OsString]) -> ! {
             }
         },
     };
-    // Killed while it still waits on the block pipe, which is closed only after: the command it was
-    // given never runs. The info pipe is held as long, so bwrap never writes its report to a pipe
-    // with no reader ([`finish_report`]).
-    let _ = cage.kill();
-    let _ = cage.wait();
+    // Put down while its child still waits, on the block pipe or, when the join was refused before
+    // bwrap released it, on bwrap itself ([`put_down`]). The block pipe is closed only after, so
+    // the command it was given never runs, and the info pipe is held as long, so bwrap never writes
+    // its report to a pipe with no reader ([`finish_report`]).
+    put_down(&mut cage);
     drop(block);
     drop(info);
     match verdict {
@@ -1014,16 +1018,12 @@ fn throwaway_cage(
     match read_child_pid(&info_r, CHILD_PID_TIMEOUT) {
         Ok(pid) => Ok((cage, pid, block_w, info_r)),
         Err(e) => {
-            // Released before the wait below: a child bwrap started is held on the block pipe with
-            // bwrap's standard error open, and a wait with the write end still open here would
-            // last as long as that child.
+            // Released first: a child bwrap released is held on the block pipe with bwrap's
+            // standard error open, and ends at that pipe's end even where nothing adopts it.
             drop(block_w);
             drop(info_r);
-            let _ = cage.kill();
-            let said = cage
-                .wait_with_output()
-                .map(|out| String::from_utf8_lossy(&out.stderr).trim().to_string())
-                .unwrap_or_default();
+            put_down(&mut cage);
+            let said = stopped_said(&mut cage);
             if said.is_empty() {
                 Err(e)
             } else {
@@ -1032,6 +1032,68 @@ fn throwaway_cage(
         }
     }
 }
+
+/// Kill a throwaway bwrap and everything it started.
+///
+/// bwrap's child waits for bwrap to finish its `--info-fd` report, then on the block pipe, and
+/// only after both ties its life to bwrap's (`--die-with-parent`): a bwrap killed before that
+/// leaves its child waiting, for good when the report was not finished, with bwrap's standard error
+/// open. [`run_probe`] makes this process the subreaper of what it starts, so what bwrap leaves is
+/// this process's child once bwrap is reaped, and is ended ([`end_adopted`]); bwrap's error, read
+/// only when it says why no sandbox started ([`stopped_said`]), is read after.
+fn put_down(cage: &mut std::process::Child) {
+    let _ = cage.kill();
+    let _ = cage.wait();
+    end_adopted();
+}
+
+/// Kill and reap what this process adopted, when it is a subreaper: once bwrap is reaped, every
+/// process left below the probe is one bwrap started and left behind. A process that is not a
+/// subreaper adopts nothing, and none of its children is ended here.
+///
+/// In passes, because a process killed in a pass may have started others, which come to this
+/// process once their parent is reaped; for [`ADOPTED_WAIT`] at most, since the kill goes through a
+/// pidfd ([`crate::session::kill_cage`]), which a kernel without one cannot open, and a process
+/// the kill does not reach is left rather than waited on.
+fn end_adopted() {
+    let mut subreaper: libc::c_int = 0;
+    // SAFETY: `PR_GET_CHILD_SUBREAPER` writes one `int` through the pointer it is given, which
+    // points at a live one.
+    let asked = unsafe {
+        libc::prctl(
+            libc::PR_GET_CHILD_SUBREAPER,
+            std::ptr::from_mut(&mut subreaper),
+        )
+    };
+    if asked != 0 || subreaper == 0 {
+        return;
+    }
+    let deadline = std::time::Instant::now() + ADOPTED_WAIT;
+    loop {
+        let left = crate::session::descendants(std::process::id());
+        if left.is_empty() || std::time::Instant::now() >= deadline {
+            return;
+        }
+        crate::session::kill_cage(&left);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        loop {
+            // SAFETY: `waitpid` with a null status pointer writes nothing, and with `WNOHANG` it
+            // returns at once.
+            match unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } {
+                reaped if reaped > 0 => {}
+                // Children left, none ended yet: the next pass lists them again.
+                0 => break,
+                // No child at all: nothing is left below this process.
+                _ => return,
+            }
+        }
+    }
+}
+
+/// How long [`end_adopted`] tries to end what the probe adopted. A killed process ends at once, so
+/// this bounds only one the kill did not reach, which would otherwise hold the probe's answer until
+/// [`probe_within`] gives up on it.
+const ADOPTED_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// What a throwaway `__net-probe` found.
 pub(super) enum Probe {
@@ -1170,7 +1232,7 @@ fn wire_tap(tap: &TapWiring) -> Option<std::process::Child> {
     if let Err(e) = tap_is_ready(&mut child) {
         let _ = child.kill();
         let _ = child.wait();
-        let said = match tap_said(&mut child) {
+        let said = match stopped_said(&mut child) {
             said if said.is_empty() => said,
             said => format!("; it said: {said}"),
         };
@@ -1237,7 +1299,7 @@ fn start_tap(tap: &TapWiring) -> io::Result<std::process::Child> {
 /// standard error is the cage's terminal, which the tap has no business reading or writing. Its
 /// standard input is empty, standard output is the pipe it says it serves on, and standard error is
 /// a pipe whose words reach the person only when the tap does not come up, inside the warning that
-/// says so ([`tap_said`]). Once the tap is up the configurer drops the pipe's reading end, and
+/// says so ([`stopped_said`]). Once the tap is up the configurer drops the pipe's reading end, and
 /// anything the tap writes there later is dropped.
 fn tap_stdio(cmd: &mut std::process::Command) -> &mut std::process::Command {
     cmd.stdin(std::process::Stdio::null())
@@ -1321,12 +1383,13 @@ fn tap_is_ready(child: &mut std::process::Child) -> std::io::Result<()> {
     }
 }
 
-/// What the tap wrote to its standard error, for the warning that says it did not come up: its own
-/// reason, such as a port already taken or a filter that did not install, or its cage's. Read once
-/// the tap has been stopped, and for [`TAP_SAID_WAIT`] at most, since a process of its cage that
-/// outlived it would hold the pipe open; whatever arrived by then is what is said, one line after
-/// another with the characters that could rewrite the warning taken out.
-fn tap_said(child: &mut std::process::Child) -> String {
+/// What a child this module started, then stopped, wrote to its standard error, for the message
+/// that says it failed: the tap's own reason, such as a port already taken or a filter that did
+/// not install, or its cage's, and a throwaway bwrap's reason for starting no sandbox
+/// ([`put_down`]). Read once the child has been stopped, and for [`SAID_WAIT`] at most, since a
+/// process it started that outlived it would hold the pipe open; whatever arrived by then is what
+/// is said, one line after another with the characters that could rewrite the message taken out.
+fn stopped_said(child: &mut std::process::Child) -> String {
     use std::io::Read;
     use std::sync::{Arc, Mutex};
     let Some(mut stderr) = child.stderr.take() else {
@@ -1346,7 +1409,7 @@ fn tap_said(child: &mut std::process::Child) -> String {
                     Err(_) => break,
                 };
                 let mut heard = super::locks::locked(&heard);
-                let room = TAP_SAID_MAX.saturating_sub(heard.len());
+                let room = SAID_MAX.saturating_sub(heard.len());
                 heard.extend_from_slice(&chunk[..n.min(room)]);
                 if n >= room {
                     break;
@@ -1355,7 +1418,7 @@ fn tap_said(child: &mut std::process::Child) -> String {
             drop(done);
         });
     }
-    let _ = finished.recv_timeout(TAP_SAID_WAIT);
+    let _ = finished.recv_timeout(SAID_WAIT);
     let heard = super::locks::locked(&heard).clone();
     String::from_utf8_lossy(&heard)
         .lines()
@@ -1365,11 +1428,11 @@ fn tap_said(child: &mut std::process::Child) -> String {
         .join("; ")
 }
 
-/// How much of the tap's standard error [`tap_said`] keeps: a reason, not a transcript.
-const TAP_SAID_MAX: usize = 4096;
+/// How much of a child's standard error [`stopped_said`] keeps: a reason, not a transcript.
+const SAID_MAX: usize = 4096;
 
-/// How long [`tap_said`] waits for the tap's standard error to close.
-const TAP_SAID_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long [`stopped_said`] waits for a child's standard error to close.
+const SAID_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// How long the configurer waits for the tap to report it serves: its cage started, its three loopback
 /// sockets bound and its filter installed. Far above what that costs; it bounds a tap that hangs on
@@ -1746,7 +1809,7 @@ mod tests {
         );
         let _ = child.wait();
         assert_eq!(
-            tap_said(&mut child),
+            stopped_said(&mut child),
             "bwrap:  [2Jcleared; __net-tap: Address already in use"
         );
     }
@@ -1760,10 +1823,10 @@ mod tests {
         let mut child = tap_stdio(&mut cmd).spawn().expect("spawn a stand-in tap");
         let _ = child.wait();
         let started = std::time::Instant::now();
-        assert_eq!(tap_said(&mut child), "said before it went");
+        assert_eq!(stopped_said(&mut child), "said before it went");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
-            "bounded by TAP_SAID_WAIT, not by the survivor: {:?}",
+            "bounded by SAID_WAIT, not by the survivor: {:?}",
             started.elapsed()
         );
     }
@@ -2274,6 +2337,26 @@ mod tests {
         // Ended without a report, not refused before it started: the path that waits was taken.
         let e = started.expect_err("no report, no cage");
         assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof, "{e}");
+    }
+
+    /// A process that is not a subreaper ends none of its children: what [`put_down`] ends is what
+    /// the probe adopted, and a test binary, whose other tests have children of their own, adopts
+    /// nothing.
+    #[test]
+    fn a_process_that_adopts_nothing_ends_none_of_its_children() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        end_adopted();
+        let still = child.try_wait();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            matches!(still, Ok(None)),
+            "a child this process started was ended: {still:?}"
+        );
     }
 
     /// A probe that hangs is killed at its budget and read as a refusal; one ended by a signal is

@@ -547,10 +547,10 @@ fn stop_pinned(pidfd: libc::c_int, cage: &[(u32, u64)], grace: Duration) -> Stop
     }
 }
 
-/// SIGKILL every still-present member of a cage subtree (reuse-guarded by start time), tearing the
-/// namespace down: killing bubblewrap (pid 1 of the cage's pid namespace) makes the kernel reap
-/// everything left inside it.
-fn kill_cage(cage: &[(u32, u64)]) {
+/// SIGKILL every still-present member of a subtree [`descendants`] listed (reuse-guarded by start
+/// time). For a cage's subtree this tears the namespace down: killing bubblewrap (pid 1 of the
+/// cage's pid namespace) makes the kernel reap everything left inside it.
+pub(crate) fn kill_cage(cage: &[(u32, u64)]) {
     for &(pid, start) in cage {
         signal_if_match(pid, start, libc::SIGKILL);
     }
@@ -584,7 +584,7 @@ fn signal_if_match(pid: u32, start_ticks: u64, signal: libc::c_int) {
 /// as a snapshot of `/proc` at this instant. Built from one pass over `/proc`: a `parent -> children`
 /// map, then a walk down from `root`. The start times let a later kill skip a pid the kernel has
 /// since reused.
-fn descendants(root: u32) -> Vec<(u32, u64)> {
+pub(crate) fn descendants(root: u32) -> Vec<(u32, u64)> {
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut start_of: HashMap<u32, u64> = HashMap::new();
     if let Ok(entries) = std::fs::read_dir("/proc") {
