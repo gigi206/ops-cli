@@ -1026,6 +1026,23 @@ pub(crate) fn bind_and_serve(
     Ok(())
 }
 
+/// Connect to a session's control socket, with `timeout` on the connect and on each read and write,
+/// refusing one whose server runs outside this PID namespace ([`super::peer::check_server`]).
+///
+/// Bounded because a plain connect to a listener whose backlog is full sleeps until the backlog
+/// drains ([`super::broker::connect_unix_within`]), and a supervisor that stopped accepting never
+/// lets it. Checked because every reader and every answer sent through here acts on the session or
+/// reports what it says: a socket a cage could put where a session's belongs, should a view of it
+/// ever be writable, would otherwise receive the one and write the other. The server this reaches
+/// asks the same of its clients ([`serve`]), so a client it would admit is never refused here.
+pub(super) fn connect(socket: &Path, timeout: Duration) -> io::Result<UnixStream> {
+    let stream = super::broker::connect_unix_within(socket, timeout)?;
+    super::peer::check_server(&stream)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    Ok(stream)
+}
+
 /// Read one session's lens over its control socket (`LOG`, or `LOG after=<seq>` for a follow read
 /// past a cursor). A session whose socket is absent — the lens was never stood up, or the launch is
 /// dead — fails the connect, which the caller distinguishes from an empty feed. An answer cut before
@@ -1035,13 +1052,9 @@ pub(crate) fn bind_and_serve(
 /// A line the reader does not recognise is skipped rather than failing the read, so a session
 /// serving a field this reader has never heard of is still readable.
 ///
-/// The connect is bounded like every read after it: a plain one to a listener whose backlog is full
-/// sleeps until the backlog drains ([`super::broker::connect_unix_within`]), and a supervisor that
-/// stopped accepting never lets it.
+/// The connect is bounded like every read after it ([`connect`]).
 pub(crate) fn read_log<E: Event>(socket: &Path, after: Option<u64>) -> io::Result<Snapshot<E>> {
-    let stream = super::broker::connect_unix_within(socket, IO_TIMEOUT)?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    let stream = connect(socket, IO_TIMEOUT)?;
     let mut cmd = String::from("LOG");
     if let Some(seq) = after {
         cmd.push_str(&format!(" after={seq}"));

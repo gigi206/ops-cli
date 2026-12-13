@@ -439,6 +439,61 @@ pub(crate) fn alone(entry: &str, with: impl AsRef<OsStr>) -> std::process::Comma
     command
 }
 
+/// A listener on `socket` served from a PID namespace of its own (`unshare -Urp`), as a cage would
+/// serve one it put where a session's socket belongs, writing `ok` to each connection; it goes down
+/// when the value is dropped. `Err` says why none came up on this host.
+///
+/// The socket's path reaches the listener as bytes in its environment: the host's `unshare` may
+/// refuse an argument that is not UTF-8, which the fixture root can make it, and a working
+/// directory under that root can stop the `python3` a host resolves. A client that left before its
+/// answer, as the readiness probe does, is passed over: the write to it would raise, and end the
+/// listener.
+pub(crate) fn served_from_another_pid_namespace(
+    socket: &Path,
+) -> Result<ForeignServer, &'static str> {
+    const SERVE: &str = "import os,socket\n\
+        s=socket.socket(socket.AF_UNIX); s.bind(os.environb[b'SBX_TEST_SOCKET']); s.listen(4)\n\
+        while True:\n    c,_=s.accept()\n    try: c.sendall(b'ok\\n')\n    \
+        except OSError: pass\n    c.close()\n";
+    let child = std::process::Command::new("unshare")
+        .args([
+            "-Urp",
+            "--kill-child",
+            "--mount-proc",
+            "python3",
+            "-I",
+            "-c",
+            SERVE,
+        ])
+        .env("SBX_TEST_SOCKET", socket)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| "`unshare` cannot run")?;
+    let mut server = ForeignServer(child);
+    let serving = accepts_within(socket, std::time::Duration::from_secs(5), || {
+        !server.0.try_wait().is_ok_and(|s| s.is_some())
+    });
+    match serving {
+        true => Ok(server),
+        false => {
+            Err("no listener came up under `unshare -Urp` (no user namespaces, or no python3)")
+        }
+    }
+}
+
+/// A listener [`served_from_another_pid_namespace`] started. Dropped, it is killed and reaped, and
+/// `unshare --kill-child` takes the listener down with it.
+pub(crate) struct ForeignServer(std::process::Child);
+
+impl Drop for ForeignServer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// How a process [`run_within`] ran ended, and what it wrote.
 pub(crate) struct Ran {
     pub(crate) status: std::process::ExitStatus,

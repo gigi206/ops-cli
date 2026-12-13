@@ -1185,55 +1185,15 @@ mod tests {
     /// one, where a session's belongs — is refused before anything is written to it.
     #[test]
     fn a_control_socket_served_from_another_pid_namespace_is_refused() {
-        // The socket's path reaches the listener as bytes in its environment: the host's `unshare`
-        // may refuse an argument that is not UTF-8, which the fixture root can make it, and a
-        // working directory under that root can stop the `python3` a host resolves. A client that
-        // left before its answer, as the readiness probe does, is passed over: the write to it
-        // would raise, and end the listener the test then dials.
-        const SERVE: &str = "import os,socket\n\
-            s=socket.socket(socket.AF_UNIX); s.bind(os.environb[b'SBX_TEST_SOCKET']); s.listen(4)\n\
-            while True:\n    c,_=s.accept()\n    try: c.sendall(b'ok\\n')\n    \
-            except OSError: pass\n    c.close()\n";
         let data = crate::testutil::TmpDir::new();
         let socket = data.path().join("control-1.sock");
-        let child = std::process::Command::new("unshare")
-            .args([
-                "-Urp",
-                "--kill-child",
-                "--mount-proc",
-                "python3",
-                "-I",
-                "-c",
-                SERVE,
-            ])
-            .env("SBX_TEST_SOCKET", &socket)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        let Ok(child) = child else {
-            skip_incapable!("skipping the foreign-namespace server test: `unshare` cannot run");
-            return;
-        };
-        /// `unshare --kill-child` takes the listener down with it.
-        struct Reap(std::process::Child);
-        impl Drop for Reap {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
+        let _server = match crate::testutil::served_from_another_pid_namespace(&socket) {
+            Ok(server) => server,
+            Err(why) => {
+                skip_incapable!("skipping the foreign-namespace server test: {why}");
+                return;
             }
-        }
-        let mut child = Reap(child);
-        let serving = crate::testutil::accepts_within(&socket, Duration::from_secs(5), || {
-            !child.0.try_wait().is_ok_and(|s| s.is_some())
-        });
-        if !serving {
-            skip_incapable!(
-                "skipping the foreign-namespace server test: no listener came up under `unshare \
-                 -Urp` (no user namespaces, or no python3)"
-            );
-            return;
-        }
+        };
         let Err(err) = connect(&socket, Duration::from_secs(2)) else {
             panic!("a server outside this PID namespace is refused");
         };

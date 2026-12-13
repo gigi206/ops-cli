@@ -571,9 +571,8 @@ fn read_within(socket: &Path, cmd: &str, timeout: Duration, most: u64) -> io::Re
 }
 
 /// Connect to a session's control socket and send it one command line, the connect and the write
-/// both under `timeout`. A plain `UnixStream::connect` cannot be bounded, and one to a listener whose
-/// backlog is full sleeps until the backlog drains ([`super::broker::connect_unix_within`]), which a
-/// supervisor that stopped accepting never lets happen.
+/// both under `timeout` ([`super::lens::connect`], which also refuses a server outside this PID
+/// namespace).
 ///
 /// A command carrying a control character is refused before anything is sent. The server reads one
 /// line, so a newline in a `REMEMBER` rule would end the command early, load the part before it as
@@ -587,9 +586,7 @@ fn send(socket: &Path, cmd: &str, timeout: Duration) -> io::Result<UnixStream> {
             "a control command must not contain control characters",
         ));
     }
-    let stream = super::broker::connect_unix_within(socket, timeout)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
+    let stream = super::lens::connect(socket, timeout)?;
     (&stream).write_all(format!("{cmd}\n").as_bytes())?;
     (&stream).flush()?;
     Ok(stream)
@@ -906,6 +903,41 @@ mod tests {
             );
         }
         drop(listener);
+    }
+
+    /// A session socket served from another PID namespace, as a cage would serve one it put where a
+    /// session's belongs, is refused before anything is written to it: by the reader every lens
+    /// shares and by the client that answers a parked `execve`. The same readers reach a session
+    /// served in this namespace.
+    #[test]
+    fn a_session_socket_served_from_another_pid_namespace_is_refused() {
+        let data = crate::testutil::TmpDir::new();
+        let socket = data.path().join("control-1.sock");
+        let _server = match crate::testutil::served_from_another_pid_namespace(&socket) {
+            Ok(server) => server,
+            Err(why) => {
+                skip_incapable!("skipping the foreign-namespace session test: {why}");
+                return;
+            }
+        };
+        let refused = |e: io::Error| {
+            e.kind() == io::ErrorKind::PermissionDenied
+                && e.to_string().contains("outside this PID namespace")
+        };
+        let read = read_exec_log(&socket, None).map(drop);
+        assert!(read.is_err_and(refused), "the log reader is refused");
+        let answered = answer_pending(&socket, 1, true).map(drop);
+        assert!(
+            answered.is_err_and(refused),
+            "the answer to a parked exec is refused"
+        );
+
+        let own = data.path().join("control-2.sock");
+        let read = ask_once(&own, b"head=0\nok\n", |s| read_exec_log(s, None));
+        assert!(
+            read.is_ok(),
+            "a session in this namespace is read: {read:?}"
+        );
     }
 
     /// Bind `socket`, take one connection, read its command line, write `wire` and close: a session
