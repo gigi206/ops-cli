@@ -243,12 +243,10 @@ pub(crate) fn project_identity(cwd: &Path) -> io::Result<(String, PathBuf)> {
 /// held open. Where it cannot be read, or leads elsewhere, the canonical path is the answer.
 pub(crate) fn dir_as_entered(path: &Path) -> io::Result<PathBuf> {
     use std::os::fd::AsRawFd as _;
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::os::unix::fs::MetadataExt as _;
     let canonical = path.canonicalize()?;
-    let Ok(held) = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
-        .open(&canonical)
+    // Opened by the syscall: `OpenOptions` masks `O_PATH` out on musl, the target sbx ships as.
+    let Ok(held) = crate::sandbox::attach::open_dir_path(&canonical).map(std::fs::File::from)
     else {
         return Ok(canonical);
     };
