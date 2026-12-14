@@ -298,25 +298,30 @@ pub(crate) fn app_home_dirs(data_dir: &Path, name: &str) -> io::Result<Vec<AppHo
 }
 
 /// The project trees under `<data>/projects/`, as `(id, path)`. None when the directory does not
-/// exist yet; an error naming it when it, or an entry of it, cannot be read, since every caller
-/// looks for an app's state in those trees and a short list would say the app has none there.
+/// exist yet; an error naming it when it cannot be read or listed whole, and one naming an entry of
+/// it whose type cannot be read, since every caller looks for an app's state in those trees and a
+/// short list would say the app has none there.
 fn project_trees(data_dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
-    let projects = data_dir.join("projects");
-    let unread = |e: io::Error| {
-        io::Error::new(
-            e.kind(),
-            format!("cannot read {}: {e}", crate::diag::visible_path(&projects)),
-        )
-    };
-    let entries = match std::fs::read_dir(&projects) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(unread(e)),
-    };
+    project_trees_read_by(data_dir, |dir| std::fs::read_dir(dir))
+}
+
+/// [`project_trees`], with `read_dir` listing `projects/`: where a test makes the type of an entry
+/// fail to be read, which std reads from the listing itself on every filesystem a test can set up.
+fn project_trees_read_by<I, E>(
+    data_dir: &Path,
+    read_dir: impl Fn(&Path) -> io::Result<I>,
+) -> io::Result<Vec<(String, PathBuf)>>
+where
+    I: Iterator<Item = io::Result<E>>,
+    E: super::gc::ListedEntry,
+{
     let mut trees = Vec::new();
+    let Some(entries) = super::gc::listed(&read_dir, data_dir.join("projects"))? else {
+        return Ok(trees);
+    };
     for entry in entries {
-        let entry = entry.map_err(unread)?;
-        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+        let entry = entry?;
+        if super::gc::entry_is_dir(&entry)? {
             trees.push((
                 entry.file_name().to_string_lossy().into_owned(),
                 entry.path(),
@@ -800,6 +805,32 @@ pub(crate) fn nixpkgs_pin(tree_dir: &Path, data_dir: &Path) -> Option<(String, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An entry of `projects/` whose type cannot be read is named, and one gone since it was
+    /// listed is passed over: the homes and pools looked for there may be behind it.
+    #[test]
+    fn the_project_trees_name_an_entry_whose_type_cannot_be_read() {
+        use crate::sandbox::gc::listing_doubles::listing_untyped_at;
+        let data = crate::testutil::TmpDir::new();
+        let d = data.path();
+        for id in ["p1", "p2"] {
+            std::fs::create_dir_all(d.join("projects").join(id)).unwrap();
+        }
+        std::fs::write(d.join("projects/stray"), "").unwrap();
+        let p1 = d.join("projects/p1");
+        let denied = listing_untyped_at(p1.clone(), io::ErrorKind::PermissionDenied);
+        let read = project_trees_read_by(d, denied);
+        let place = format!("cannot read {}", crate::diag::visible_path(&p1));
+        assert!(
+            read.as_ref().is_err_and(|e| e.to_string().contains(&place)),
+            "{:?}",
+            read.err()
+        );
+        let gone = listing_untyped_at(p1, io::ErrorKind::NotFound);
+        let trees = project_trees_read_by(d, gone).unwrap();
+        let ids: Vec<&str> = trees.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["p2"]);
+    }
 
     /// What an app's on-disk state cannot be read from is named written out: the data directory is
     /// `$XDG_DATA_HOME`'s or `$SBX_DATA_DIR`'s to spell and a home's files are a cage's, so a line

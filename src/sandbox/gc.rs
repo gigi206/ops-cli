@@ -967,8 +967,9 @@ pub(crate) struct AppPurgeReport {
     /// was not taken (path and the reason), reported not swallowed.
     pub(crate) failed: Vec<(PathBuf, io::Error)>,
     /// The places a home of the app could be and that could not be read, each named in its error:
-    /// the global home, or `<data>/projects/`, which holds every per-project one. What is there
-    /// was neither found nor removed, so the purge is not complete.
+    /// the global home, `<data>/projects/`, which holds every per-project one, or an entry of it
+    /// whose type could not be read. What is there was neither found nor removed, so the purge is
+    /// not complete.
     pub(crate) unlisted: Vec<io::Error>,
 }
 
@@ -1008,16 +1009,106 @@ fn unreadable(dir: &Path, e: io::Error) -> io::Error {
     )
 }
 
+/// An entry of a listing of the data directory, as its readers use it: what
+/// [`std::fs::DirEntry`] gives, and what a test stands in for where std has no way to make it fail,
+/// its type, which std reads from the listing or, when the listing does not say, by an `lstat`.
+pub(super) trait ListedEntry {
+    /// The entry's path: the listed directory joined with its name.
+    fn path(&self) -> PathBuf;
+    /// The entry's name.
+    fn file_name(&self) -> std::ffi::OsString;
+    /// The entry's type, a link not followed.
+    fn file_type(&self) -> io::Result<std::fs::FileType>;
+}
+
+impl ListedEntry for std::fs::DirEntry {
+    fn path(&self) -> PathBuf {
+        std::fs::DirEntry::path(self)
+    }
+
+    fn file_name(&self) -> std::ffi::OsString {
+        std::fs::DirEntry::file_name(self)
+    }
+
+    fn file_type(&self) -> io::Result<std::fs::FileType> {
+        std::fs::DirEntry::file_type(self)
+    }
+}
+
+/// Whether the listed `entry` is a directory, a link not followed: `false` for one gone since it
+/// was listed, and an error naming it when its type cannot be read, since what it hides may be an
+/// app's home or a project's tree.
+pub(super) fn entry_is_dir(entry: &impl ListedEntry) -> io::Result<bool> {
+    match entry.file_type() {
+        Ok(kind) => Ok(kind.is_dir()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(unreadable(&entry.path(), e)),
+    }
+}
+
+/// What the readers' tests list with: an entry whose type cannot be read, which std reads from
+/// the listing itself on every filesystem a test can set up.
+#[cfg(test)]
+pub(super) mod listing_doubles {
+    use super::ListedEntry;
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    /// A listed entry, its type failing with `fails` when that is set.
+    pub(in crate::sandbox) struct Untyped {
+        /// The entry as std listed it.
+        entry: std::fs::DirEntry,
+        /// The error its type fails with, if any.
+        fails: Option<io::ErrorKind>,
+    }
+
+    impl ListedEntry for Untyped {
+        fn path(&self) -> PathBuf {
+            self.entry.path()
+        }
+
+        fn file_name(&self) -> std::ffi::OsString {
+            self.entry.file_name()
+        }
+
+        fn file_type(&self) -> io::Result<std::fs::FileType> {
+            match self.fails {
+                Some(kind) => Err(io::Error::from(kind)),
+                None => self.entry.file_type(),
+            }
+        }
+    }
+
+    /// A `read_dir` that lists each directory as it is, the entry at `at` with a type that fails
+    /// with `kind`.
+    pub(in crate::sandbox) fn listing_untyped_at(
+        at: PathBuf,
+        kind: io::ErrorKind,
+    ) -> impl Fn(&Path) -> io::Result<std::vec::IntoIter<io::Result<Untyped>>> {
+        move |dir: &Path| {
+            let entries: Vec<_> = std::fs::read_dir(dir)?
+                .map(|entry| {
+                    entry.map(|entry| {
+                        let fails = (entry.path() == at).then_some(kind);
+                        Untyped { entry, fails }
+                    })
+                })
+                .collect();
+            Ok(entries.into_iter())
+        }
+    }
+}
+
 /// The entries `read_dir` lists in `dir`, with an entry it could not read as an error naming `dir`,
 /// as `dir` itself is ([`unreadable`]): a listing that fails part of the way through is one that
 /// could not be read whole, and std's `ReadDir` lists nothing after such an error. `None` when
 /// `dir` does not exist.
-fn listed<I>(
+pub(super) fn listed<I, E>(
     read_dir: &impl Fn(&Path) -> io::Result<I>,
     dir: PathBuf,
-) -> io::Result<Option<impl Iterator<Item = io::Result<std::fs::DirEntry>>>>
+) -> io::Result<Option<impl Iterator<Item = io::Result<E>>>>
 where
-    I: Iterator<Item = io::Result<std::fs::DirEntry>>,
+    I: Iterator<Item = io::Result<E>>,
 {
     match read_dir(&dir) {
         Ok(entries) => Ok(Some(
@@ -1054,13 +1145,14 @@ fn app_trees_found(data_dir: &Path, name: &str) -> (Vec<PathBuf>, Vec<io::Error>
 
 /// [`app_trees_found`], with `read_dir` listing `projects/`: where a test stands an entry that
 /// cannot be read among real ones, which no filesystem a test can set up yields.
-fn app_trees_found_read_by<I>(
+fn app_trees_found_read_by<I, E>(
     data_dir: &Path,
     name: &str,
     read_dir: impl Fn(&Path) -> io::Result<I>,
 ) -> (Vec<PathBuf>, Vec<io::Error>)
 where
-    I: Iterator<Item = io::Result<std::fs::DirEntry>>,
+    I: Iterator<Item = io::Result<E>>,
+    E: ListedEntry,
 {
     let mut trees = Vec::new();
     let mut unlisted = Vec::new();
@@ -1068,11 +1160,9 @@ where
     match listed(&read_dir, data_dir.join("projects")) {
         Ok(Some(entries)) => {
             for entry in entries {
-                match entry {
-                    Ok(entry) if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) => {
-                        per_project.push(entry.path().join("apps").join(name));
-                    }
-                    Ok(_) => {}
+                match entry.and_then(|entry| entry_is_dir(&entry).map(|dir| (dir, entry))) {
+                    Ok((true, entry)) => per_project.push(entry.path().join("apps").join(name)),
+                    Ok((false, _)) => {}
                     Err(e) => unlisted.push(e),
                 }
             }
@@ -1119,14 +1209,15 @@ pub(crate) fn lock_app_projects(
 
 /// [`lock_app_projects`], with `read_dir` listing `projects/`: where a test cuts the listing
 /// short, as std's `ReadDir` does on an error, which no filesystem a test can set up yields.
-fn lock_app_projects_read_by<I>(
+fn lock_app_projects_read_by<I, E>(
     layout: &crate::store::Layout,
     name: &str,
     waiting: &dyn Fn(&Path),
     read_dir: impl Fn(&Path) -> io::Result<I>,
 ) -> io::Result<AppProjectLocks>
 where
-    I: Iterator<Item = io::Result<std::fs::DirEntry>>,
+    I: Iterator<Item = io::Result<E>>,
+    E: ListedEntry,
 {
     let mut unlisted = Vec::new();
     let mut ids = Vec::new();
@@ -1140,11 +1231,15 @@ where
                         continue;
                     }
                 };
-                // A link or a file under `projects/` is no launch's tree; an entry whose type
-                // cannot be read is judged by its tree of the app, which names it if it cannot be
-                // looked at either.
-                if entry.file_type().is_ok_and(|t| !t.is_dir()) {
-                    continue;
+                // A link or a file under `projects/` is no launch's tree, and an entry whose type
+                // cannot be read may be a link, its lock then created through it.
+                match entry_is_dir(&entry) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(e) => {
+                        unlisted.push(e);
+                        continue;
+                    }
                 }
                 match directory_at(&entry.path().join("apps").join(name)) {
                     Ok(true) => {}
@@ -1259,7 +1354,7 @@ pub(crate) fn purge_app_homes(
 }
 
 /// [`purge_app_homes`], finding the trees by [`app_trees_found_read_by`] with `read_dir`.
-fn purge_app_homes_read_by<I>(
+fn purge_app_homes_read_by<I, E>(
     data_dir: &Path,
     name: &str,
     waiting: &dyn Fn(&Path),
@@ -1267,7 +1362,8 @@ fn purge_app_homes_read_by<I>(
     read_dir: impl Fn(&Path) -> io::Result<I>,
 ) -> AppPurgeReport
 where
-    I: Iterator<Item = io::Result<std::fs::DirEntry>>,
+    I: Iterator<Item = io::Result<E>>,
+    E: ListedEntry,
 {
     let mut removed = Vec::new();
     let mut failed = Vec::new();
@@ -1406,24 +1502,26 @@ pub(crate) fn installed_app_homes(data_dir: &Path) -> io::Result<Vec<InstalledAp
 
 /// [`installed_app_homes`], with `read_dir` listing each directory it walks: where a test stands an
 /// entry that cannot be read between real ones, which no filesystem a test can set up yields.
-fn installed_app_homes_read_by<I>(
+fn installed_app_homes_read_by<I, E>(
     data_dir: &Path,
     read_dir: impl Fn(&Path) -> io::Result<I>,
 ) -> io::Result<Vec<InstalledApp>>
 where
-    I: Iterator<Item = io::Result<std::fs::DirEntry>>,
+    I: Iterator<Item = io::Result<E>>,
+    E: ListedEntry,
 {
     use std::collections::BTreeMap;
     // name -> (global_bytes, project_homes, project_pools, project_bytes)
     let mut apps: BTreeMap<String, (Option<u64>, usize, usize, u64)> = BTreeMap::new();
-    // An entry a listing could not read is an error naming the directory, as the directory is: the
-    // homes behind it are installed too ([`listed`]).
+    // An entry a listing could not read is an error naming the directory, as the directory is, and
+    // one whose type cannot be read an error naming it: the homes behind it are installed too
+    // ([`listed`], [`entry_is_dir`]).
 
     // Global homes: <data>/apps/<name>/, when it actually carries one.
     if let Some(entries) = listed(&read_dir, data_dir.join("apps"))? {
         for entry in entries {
             let entry = entry?;
-            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            if !entry_is_dir(&entry)? {
                 continue;
             }
             if !directory_at(&entry.path().join("home"))? {
@@ -1441,7 +1539,7 @@ where
     if let Some(projects) = listed(&read_dir, data_dir.join("projects"))? {
         for project in projects {
             let project = project?;
-            if !project.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            if !entry_is_dir(&project)? {
                 continue;
             }
             let Some(entries) = listed(&read_dir, project.path().join("apps"))? else {
@@ -1449,7 +1547,7 @@ where
             };
             for entry in entries {
                 let entry = entry?;
-                if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                if !entry_is_dir(&entry)? {
                     continue;
                 }
                 if let Some(name) = entry.file_name().to_str() {
@@ -6929,6 +7027,115 @@ done"#,
         let mut sorted = order.clone();
         sorted.sort();
         assert_eq!(order, sorted);
+    }
+
+    /// An entry of a listing whose type cannot be read is named by each reader of the app's homes
+    /// and trees, and one gone since it was listed is passed over: what it hides may be a home, a
+    /// project's tree, or one whose lock a launch holds.
+    #[test]
+    fn an_entry_whose_type_cannot_be_read_is_named_by_each_reader() {
+        use super::listing_doubles::listing_untyped_at;
+        let data = TmpDir::new();
+        let d = data.path();
+        let layout = crate::store::Layout::under(d);
+        let make = || {
+            for tree in [
+                "apps/demo/home",
+                "projects/p1/apps/demo/home",
+                "projects/p2/apps/demo/home",
+            ] {
+                std::fs::create_dir_all(d.join(tree)).unwrap();
+            }
+            for file in ["apps/stray", "projects/stray", "projects/p2/apps/stray"] {
+                std::fs::write(d.join(file), "").unwrap();
+            }
+        };
+        make();
+        let named = |e: &io::Error, at: &Path| {
+            let place = format!("cannot read {}", crate::diag::visible_path(at));
+            e.to_string().contains(&place)
+        };
+        let denied = io::ErrorKind::PermissionDenied;
+        let gone = io::ErrorKind::NotFound;
+        let p1 = d.join("projects/p1");
+
+        for at in [d.join("apps/demo"), p1.clone(), p1.join("apps/demo")] {
+            let read = installed_app_homes_read_by(d, listing_untyped_at(at.clone(), denied));
+            assert!(
+                read.as_ref().is_err_and(|e| named(e, &at)),
+                "{at:?}: {:?}",
+                read.err()
+            );
+            let read = installed_app_homes_read_by(d, listing_untyped_at(at.clone(), gone));
+            assert!(read.is_ok(), "{at:?}: {:?}", read.err());
+        }
+
+        let locks = lock_app_projects_read_by(
+            &layout,
+            "demo",
+            &|_| {},
+            listing_untyped_at(p1.clone(), denied),
+        )
+        .unwrap();
+        let ids: Vec<&str> = locks.locked.iter().map(String::as_str).collect();
+        assert_eq!(ids, ["p2"]);
+        assert!(
+            locks.unlisted.len() == 1 && named(&locks.unlisted[0], &p1),
+            "{:?}",
+            locks.unlisted
+        );
+        drop(locks);
+        let locks = lock_app_projects_read_by(
+            &layout,
+            "demo",
+            &|_| {},
+            listing_untyped_at(p1.clone(), gone),
+        )
+        .unwrap();
+        let ids: Vec<&str> = locks.locked.iter().map(String::as_str).collect();
+        assert!(
+            ids == ["p2"] && locks.unlisted.is_empty(),
+            "{ids:?} {:?}",
+            locks.unlisted
+        );
+        drop(locks);
+
+        let rel = |report: &AppPurgeReport| {
+            let mut rel: Vec<String> = report
+                .removed
+                .iter()
+                .map(|h| h.path.strip_prefix(d).unwrap().display().to_string())
+                .collect();
+            rel.sort();
+            rel
+        };
+        let report = purge_app_homes_read_by(
+            d,
+            "demo",
+            &|_| {},
+            &whole_locks(),
+            listing_untyped_at(p1.clone(), denied),
+        );
+        assert_eq!(rel(&report), ["apps/demo", "projects/p2/apps/demo"]);
+        assert!(
+            report.failed.is_empty()
+                && report.unlisted.len() == 1
+                && named(&report.unlisted[0], &p1),
+            "{:?} {:?}",
+            report.failed,
+            report.unlisted
+        );
+        assert!(p1.join("apps/demo/home").is_dir());
+        make();
+        let report = purge_app_homes_read_by(
+            d,
+            "demo",
+            &|_| {},
+            &whole_locks(),
+            listing_untyped_at(p1.clone(), gone),
+        );
+        assert_eq!(rel(&report), ["apps/demo", "projects/p2/apps/demo"]);
+        assert!(report.failed.is_empty() && report.unlisted.is_empty());
     }
 
     /// An entry the listing of a directory of homes could not read fails the listing by that
