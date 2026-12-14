@@ -1772,6 +1772,7 @@ mod tests {
             "GTK_PATH",
             "QT_PLUGIN_PATH",
             "qt_plugin_path",
+            "OPENSSL_CONF",
         ]
         .into_iter()
         .filter_map(|var| {

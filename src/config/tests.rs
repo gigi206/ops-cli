@@ -5862,6 +5862,8 @@ fn reserved_key_predicate_covers_the_ld_family_and_startup_hooks() {
         "GTK_MODULES",
         "GTK_PATH",
         "QT_PLUGIN_PATH",
+        // OpenSSL's configuration, which names a module OpenSSL loads.
+        "OPENSSL_CONF",
         // git's commands: a remote's transport, its credential prompt, an interactive rebase's
         // list of steps.
         "GIT_PROXY_COMMAND",

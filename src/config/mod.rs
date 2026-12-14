@@ -247,6 +247,10 @@ const MODULE_LOAD_PATHS: &[&str] = &[
     "GTK_MODULES",
     "GTK_PATH",
     "QT_PLUGIN_PATH",
+    // OpenSSL's configuration file, which the base userland's curl and git load at their first
+    // https connection: a provider entry in it names a `module` OpenSSL `dlopen`s, the manifest
+    // shape of the Vulkan names above, whatever the connection then does.
+    "OPENSSL_CONF",
 ];
 
 /// Environment keys an *untrusted or changed* project may not set. The point is

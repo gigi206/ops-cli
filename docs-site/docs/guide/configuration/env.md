@@ -105,6 +105,9 @@ few structural keys:
   for a cage with audio or a GUI, and a project's `[env]` has the last word over the
   layer that set them, so an untrusted one could aim a trusted app at a library in the
   project tree. `XDG_DATA_DIRS` stays free: what is found through it is data.
+- OpenSSL's configuration file, `OPENSSL_CONF`. A provider entry in it names a module
+  OpenSSL loads, and the curl and git of the base userland read it at their first https
+  connection, whatever the connection then does.
 - mise's namespace, whole: anything starting with `MISE_`, and `CI`. The same
   namespace that carries data paths carries the keys deciding **which files mise
   executes**: `MISE_TRUSTED_CONFIG_PATHS` is mise's own trust gate, and `CI` tells
