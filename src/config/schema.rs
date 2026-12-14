@@ -2541,7 +2541,7 @@ fn locate_type_error<T: serde::de::DeserializeOwned>(
 /// it can be, quoted and escaped where it cannot, so `[secret."api.github.com"]` reads as the one key
 /// it is rather than as three nested tables, and a key holding a quote stays one key — joined with
 /// `.`. An element of an array of tables is written after its key as `[n]`.
-fn render_path(path: &[String]) -> String {
+pub(super) fn render_path(path: &[String]) -> String {
     let mut out = String::new();
     for step in path {
         if element_index(step).is_some() {

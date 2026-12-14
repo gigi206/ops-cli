@@ -146,6 +146,9 @@ pub(crate) enum Retry {
     Add,
     /// The rule verb that owns the list ([`RULE_LISTS`]), the one way a rule joins it.
     RuleVerb(String),
+    /// Nowhere: the value read as the type its field takes and a rule turned it down, which the
+    /// refusal's detail names, so the editor would only show a type that was right.
+    Named,
 }
 
 /// A typed failure from a management operation. The CLI renders it (and picks an exit code); a
@@ -196,6 +199,10 @@ pub(crate) enum ManageError {
     /// was refused rather than committed — a committed invalid layer is silently dropped at load.
     /// It carries what to do instead ([`Retry`]), which the verb that refused it chooses.
     InvalidValue(String, String, Retry),
+    /// The file was refused as it stood before the edit, and is refused the same way after it: the
+    /// edit is not what is at fault, and nothing is written until what the detail names is
+    /// repaired.
+    LayerRefused(String),
     /// The file is no longer what the admission of this trust-gated write read ([`admit_write`]),
     /// so the write was refused before anything was written or trusted.
     ChangedSinceChecked(PathBuf),
@@ -470,20 +477,29 @@ impl std::fmt::Display for ManageError {
                 let k = crate::diag::visible(k);
                 write!(
                     f,
-                    "the value for {k} is not valid there ({detail}) — nothing was written; "
+                    "the value for {k} is not valid there ({detail}) — nothing was written"
                 )?;
                 match retry {
-                    Retry::Edit => write!(f, "check the expected type with `sbx config edit`"),
+                    Retry::Edit => write!(f, "; check the expected type with `sbx config edit`"),
                     Retry::Add => write!(
                         f,
-                        "{k} takes a list: add the value as one entry with \
+                        "; {k} takes a list: add the value as one entry with \
                          `sbx config add {k} <entry>`"
                     ),
                     Retry::RuleVerb(verb) => {
-                        write!(f, "{k} is a rule list: add to it with `sbx {verb} <rule>`")
+                        write!(
+                            f,
+                            "; {k} is a rule list: add to it with `sbx {verb} <rule>`"
+                        )
                     }
+                    Retry::Named => Ok(()),
                 }
             }
+            ManageError::LayerRefused(detail) => write!(
+                f,
+                "the file is refused as it stands, before this edit ({detail}) — nothing was \
+                 written; repair that first, with the verb that writes it or with `sbx config edit`"
+            ),
             ManageError::DenyNeedsPosture => write!(
                 f,
                 "no filtering network posture is set, and a `deny` rule must not open one — set a \
@@ -784,25 +800,34 @@ pub(crate) fn set(path: &Path, key: &str, val: &str) -> Result<Written<SetOutcom
     // command. It is tried first and never falls back to a string: someone who typed brackets meant
     // a list, and silently storing `[".env"]` as the *text* `[".env"]` would be a config that looks
     // right and behaves wrong.
+    let profile = super::load::is_profile_file(path);
     if let Some(array) = parsed_array(val) {
         let created = put_value(&mut doc, key, array)?;
-        return match validate_layer(&before, &doc, super::load::is_profile_file(path)) {
+        return match validate_layer(&before, &doc, profile) {
             Ok(()) => commit(path, &doc, &before, created, writing),
-            Err(detail) => Err(ManageError::InvalidValue(
-                key.to_string(),
-                detail,
-                rule_list_verb(key).map_or(Retry::Edit, Retry::RuleVerb),
-            )),
+            Err(detail) => {
+                let tried = Refused::of(&before, &doc, profile, detail);
+                let retry = rule_list_verb(key).map_or(Retry::Edit, Retry::RuleVerb);
+                Err(edit_refusal(key, &before, profile, tried, None, retry))
+            }
         };
     }
     let created = put_value(&mut doc, key, scalar_value(val))?;
-    if validate_layer(&before, &doc, super::load::is_profile_file(path)).is_err() {
+    if let Err(natural) = validate_layer(&before, &doc, profile) {
+        let natural = Refused::of(&before, &doc, profile, natural);
         // The natural type broke the layer — write the value as a string instead.
         put_value(&mut doc, key, Value::from(val))?;
-        let profile = super::load::is_profile_file(path);
         if let Err(detail) = validate_layer(&before, &doc, profile) {
+            let string = Refused::of(&before, &doc, profile, detail);
             let retry = set_retry(&mut doc, &before, key, val, profile);
-            return Err(ManageError::InvalidValue(key.to_string(), detail, retry));
+            return Err(edit_refusal(
+                key,
+                &before,
+                profile,
+                natural,
+                Some(string),
+                retry,
+            ));
         }
     }
     commit(path, &doc, &before, created, writing)
@@ -871,17 +896,23 @@ pub(crate) fn add(path: &Path, key: &str, entry: &str) -> Result<Written<bool>, 
     // way in at all. The guess is validated below and retried as a string, so an over-eager one
     // (a host that looks like a number) is never committed.
     append_entry(list, scalar_value(entry));
-    if validate_layer(&before, &doc, super::load::is_profile_file(path)).is_err() {
+    let profile = super::load::is_profile_file(path);
+    if let Err(natural) = validate_layer(&before, &doc, profile) {
+        let natural = Refused::of(&before, &doc, profile, natural);
         // Replace the slot rather than take it out and append again: it already carries the decor
         // [`append_entry`] gave it, and a second append would move the trailing comment a second
         // time. `Array::replace` keeps the existing element's decor, which is exactly that slot's.
         let list = list_at(&mut doc, key)?;
         let last = list.len() - 1;
         list.replace(last, entry);
-        if let Err(detail) = validate_layer(&before, &doc, super::load::is_profile_file(path)) {
-            return Err(ManageError::InvalidValue(
-                key.to_string(),
-                detail,
+        if let Err(detail) = validate_layer(&before, &doc, profile) {
+            let string = Refused::of(&before, &doc, profile, detail);
+            return Err(edit_refusal(
+                key,
+                &before,
+                profile,
+                natural,
+                Some(string),
                 Retry::Edit,
             ));
         }
@@ -918,7 +949,8 @@ pub(crate) fn remove(path: &Path, key: &str, entry: &str) -> Result<Written<bool
         });
     };
     remove_entry(list, idx);
-    match validate_layer(&before, &doc, super::load::is_profile_file(path)) {
+    let profile = super::load::is_profile_file(path);
+    match validate_layer(&before, &doc, profile) {
         Ok(()) => {
             let text = write_doc(path, &doc)?;
             Ok(Written {
@@ -927,11 +959,7 @@ pub(crate) fn remove(path: &Path, key: &str, entry: &str) -> Result<Written<bool
                 text,
             })
         }
-        Err(detail) => Err(ManageError::InvalidValue(
-            key.to_string(),
-            detail,
-            Retry::Edit,
-        )),
+        Err(detail) => Err(refusal_of(path, &before, &doc, key, detail)),
     }
 }
 
@@ -1296,6 +1324,25 @@ fn dropped_path(notice: &str) -> &str {
 /// `[packages]` name is not held to the charset [`super::tools::apply_packages`] admits. Each of
 /// those writes reports success and changes nothing, which is what a check here would end.
 fn validate_layer(before: &str, doc: &DocumentMut, profile: bool) -> Result<(), String> {
+    let (raw, app) = read_layer(before, doc, profile)?;
+    admit_entries(&raw).map_err(|e| crate::diag::visible(&e))?;
+    let before_doc = before.parse::<DocumentMut>().ok();
+    admit_secret_sources(&raw, doc, before_doc.as_ref()).map_err(|e| crate::diag::visible(&e))?;
+    if let Some(app) = app {
+        admit_profile(&app).map_err(|e| crate::diag::visible(&e))?;
+    }
+    Ok(())
+}
+
+/// The half of [`validate_layer`] that reads: `doc` parsed the way the loader parses a layer, with
+/// no key dropped that `before` kept, and a profile still read as one app. What it refuses is a
+/// value of the wrong type or shape; what the rest of the gate refuses is a value whose type is
+/// right and that a rule turns down, which is what [`edit_refusal`] tells apart.
+fn read_layer(
+    before: &str,
+    doc: &DocumentMut,
+    profile: bool,
+) -> Result<(super::schema::RawConfig, Option<super::schema::RawApp>), String> {
     // The drops the layer already had are not this edit's doing. A `before` that does not parse at
     // all leaves the list empty, so an edit over an unrecoverable layer is judged on its result
     // alone — repairing such a file stays possible, and leaving it broken stays refused.
@@ -1316,20 +1363,106 @@ fn validate_layer(before: &str, doc: &DocumentMut, profile: bool) -> Result<(), 
             .iter()
             .any(|had| dropped_path(had) == dropped_path(notice))
     }) {
-        return refuse_dropped_entry(vec![notice.clone()]).map_err(|e| crate::diag::visible(&e));
+        refuse_dropped_entry(vec![notice.clone()]).map_err(|e| crate::diag::visible(&e))?;
     }
-    admit_entries(&raw).map_err(|e| crate::diag::visible(&e))?;
-    let before_doc = before.parse::<DocumentMut>().ok();
-    admit_secret_sources(&raw, doc, before_doc.as_ref()).map_err(|e| crate::diag::visible(&e))?;
-    if profile {
-        let app = super::schema::parse_app(doc.to_string().as_bytes()).map_err(|e| {
-            crate::diag::visible_lines(&format!(
-                "the profile would no longer read as an app, and the loader would drop it: {e}"
-            ))
-        })?;
-        admit_profile(&app).map_err(|e| crate::diag::visible(&e))?;
+    if !profile {
+        return Ok((raw, None));
     }
-    Ok(())
+    let app = super::schema::parse_app(doc.to_string().as_bytes()).map_err(|e| {
+        crate::diag::visible_lines(&format!(
+            "the profile would no longer read as an app, and the loader would drop it: {e}"
+        ))
+    })?;
+    Ok((raw, Some(app)))
+}
+
+/// One try of an edit that [`validate_layer`] turned down: the refusal, and whether the document
+/// read ([`read_layer`]), in which case a rule turned down a value whose type was right.
+struct Refused {
+    detail: String,
+    read: bool,
+}
+
+impl Refused {
+    /// The refusal `detail` of `doc`, with whether `doc` read.
+    fn of(before: &str, doc: &DocumentMut, profile: bool, detail: String) -> Self {
+        let read = read_layer(before, doc, profile).is_ok();
+        Self { detail, read }
+    }
+}
+
+/// The value a refusal names as at fault, when the parser names one: its path, without the line,
+/// which moves with any edit above it.
+fn named_fault(refusal: &str) -> Option<&str> {
+    refusal
+        .split_once("the value at `")
+        .and_then(|(_, rest)| rest.split_once('`'))
+        .map(|(path, _)| path)
+}
+
+/// What a refusal is about, to tell an edit that met the refusal its file already carried from one
+/// that brought its own: the value named as at fault ([`named_fault`]), or else the whole refusal.
+fn fault_of(refusal: &str) -> &str {
+    named_fault(refusal).unwrap_or(refusal)
+}
+
+/// Whether the value at `fault` is the one at `key`, which an edit wrote: the edit's own value
+/// then, whatever the file held there before.
+fn at_key(fault: &str, key: &str) -> bool {
+    split_key(key).is_ok_and(|segments| super::schema::render_path(&segments) == fault)
+}
+
+/// The refusal of an edit at `key`, worded by what is at fault, from its `first` try and the one it
+/// was `retried` as, if any. When either met the refusal `before` already carried, about a value
+/// other than the one at `key`, the edit is not what the refusal is about: it quotes the file as it
+/// stands and names neither the key nor a type ([`ManageError::LayerRefused`]). Otherwise a first
+/// try whose document read is reported, a rule having turned down a value whose type was right,
+/// which the string a value is retried as would only trade for a type error; failing that, the
+/// retry. `retry` stands, except that a refusal whose document read sends nowhere to check a type
+/// ([`Retry::Named`]).
+fn edit_refusal(
+    key: &str,
+    before: &str,
+    profile: bool,
+    first: Refused,
+    retried: Option<Refused>,
+    retry: Retry,
+) -> ManageError {
+    let refused_before = before
+        .parse::<DocumentMut>()
+        .ok()
+        .and_then(|was| validate_layer(before, &was, profile).err());
+    if let Some(held) = refused_before
+        && !named_fault(&held).is_some_and(|at| at_key(at, key))
+        && std::iter::once(&first)
+            .chain(&retried)
+            .any(|tried| fault_of(&tried.detail) == fault_of(&held))
+    {
+        return ManageError::LayerRefused(held);
+    }
+    let Refused { detail, read } = match retried {
+        Some(second) if !first.read => second,
+        _ => first,
+    };
+    let retry = match retry {
+        Retry::Edit if read => Retry::Named,
+        retry => retry,
+    };
+    ManageError::InvalidValue(key.to_string(), detail, retry)
+}
+
+/// [`edit_refusal`] for an edit refused over `doc` as it stands, sending to the editor when its
+/// type is at fault: every writer but the two that try a value twice, `set` and `add`.
+fn refusal_of(
+    path: &Path,
+    before: &str,
+    doc: &DocumentMut,
+    key: &str,
+    detail: String,
+) -> ManageError {
+    let profile = super::load::is_profile_file(path);
+    let tried = Refused::of(before, doc, profile, detail);
+    edit_refusal(key, before, profile, tried, None, Retry::Edit)
 }
 
 /// The half of [`validate_layer`] for a profile, which the loader reads as one app, whole or not at
@@ -1783,12 +1916,9 @@ pub(crate) fn unset(path: &Path, key: &str) -> Result<Written<bool>, ManageError
             text: doc.to_string(),
         });
     }
-    if let Err(detail) = validate_layer(&before, &doc, super::load::is_profile_file(path)) {
-        return Err(ManageError::InvalidValue(
-            key.to_string(),
-            detail,
-            Retry::Edit,
-        ));
+    let profile = super::load::is_profile_file(path);
+    if let Err(detail) = validate_layer(&before, &doc, profile) {
+        return Err(refusal_of(path, &before, &doc, key, detail));
     }
     let text = write_doc(path, &doc)?;
     Ok(Written {
@@ -1944,11 +2074,8 @@ pub(crate) fn add_egress_rule(
     if matches!(outcome, AddOutcome::Added { .. })
         && let Err(detail) = admit_rule_edit(path, &before, &doc)
     {
-        return Err(ManageError::InvalidValue(
-            format!("[network] {}", list.key()),
-            detail,
-            Retry::Edit,
-        ));
+        let key = format!("[network] {}", list.key());
+        return Err(refusal_of(path, &before, &doc, &key, detail));
     }
     let text = commit_rule(path, &doc, &before, &outcome)?;
     Ok(Written {
@@ -2051,11 +2178,8 @@ pub(crate) fn add_proc_rule(
     if matches!(outcome, AddOutcome::Added { .. })
         && let Err(detail) = admit_rule_edit(path, &before, &doc)
     {
-        return Err(ManageError::InvalidValue(
-            format!("[proc] {}", list.key()),
-            detail,
-            Retry::Edit,
-        ));
+        let key = format!("[proc] {}", list.key());
+        return Err(refusal_of(path, &before, &doc, &key, detail));
     }
     let text = commit_rule(path, &doc, &before, &outcome)?;
     Ok(Written {
@@ -2208,11 +2332,8 @@ pub(crate) fn add_learned_proc_rules(
     // nothing (an inline `proc = { … }` becomes a `[proc]` table).
     let text = if outcome.wrote_anything() {
         admit_rule_edit(path, &before, &doc).map_err(|detail| {
-            ManageError::InvalidValue(
-                format!("[proc] {}", ProcList::Allow.key()),
-                detail,
-                Retry::Edit,
-            )
+            let key = format!("[proc] {}", ProcList::Allow.key());
+            refusal_of(path, &before, &doc, &key, detail)
         })?;
         write_doc(path, &doc)?
     } else {
@@ -2370,12 +2491,10 @@ pub(crate) fn add_fs_mask(
         Some(_) => return Err(ManageError::MalformedFs("not a table".into())),
     };
 
-    if let Err(detail) = validate_layer(&before, &doc, super::load::is_profile_file(path)) {
-        return Err(ManageError::InvalidValue(
-            format!("[fs] {}", list.key()),
-            detail,
-            Retry::Edit,
-        ));
+    let profile = super::load::is_profile_file(path);
+    if let Err(detail) = validate_layer(&before, &doc, profile) {
+        let key = format!("[fs] {}", list.key());
+        return Err(refusal_of(path, &before, &doc, &key, detail));
     }
     let text = commit_rule(path, &doc, &before, &outcome)?;
     Ok(Written {
@@ -4306,7 +4425,8 @@ mod tests {
     /// A value the validation refuses is sent to what takes it, and never back to the verb that
     /// refused it: a refused `set` to `config add` only when a list holding the value alone is
     /// valid there (run on the same file), to the rule verb that owns a rule list, and otherwise to
-    /// the editor; `add`, `unset` and the rule writers to the editor alone. A refusal that named
+    /// the editor when a type is at fault, and nowhere when a rule turned down a value of the right
+    /// type; `add`, `unset` and the rule writers never to `config add`. A refusal that named
     /// `config add` whatever the key sent `config add env zz` back to itself.
     #[test]
     fn a_refused_value_is_sent_to_what_takes_it_and_never_to_its_own_verb() {
@@ -4336,7 +4456,8 @@ mod tests {
                 Retry::RuleVerb("net allow".into()),
             ),
             ("", "forward", "abc", Retry::Edit),
-            ("", "forward", "[\"abc\"]", Retry::Edit),
+            // A list of the type the field takes, whose entry a rule turns down: no type to check.
+            ("", "forward", "[\"abc\"]", Retry::Named),
             (app, "app.x", "y", Retry::Edit),
             ("", "gpu", "maybe", Retry::Edit),
         ];
@@ -4371,9 +4492,13 @@ mod tests {
                     assert!(!said.contains("config add"), "{said}");
                     assert!(said.contains("`sbx config edit`"), "{said}");
                 }
+                Retry::Named => {
+                    assert!(!said.contains("config add"), "{said}");
+                    assert!(!said.contains("check the expected type"), "{said}");
+                }
             }
         }
-        // Every other producer: the editor alone, never `config add`.
+        // Every other producer: never `config add`, and the editor only when a type is at fault.
         let p = doc_at(tmp.path(), "");
         let flake = "[flakes.hello]\nflake = \"{ outputs = _: {}; }\"\nattr = \"default\"\n";
         let other = tmp.path().join("q");
@@ -4381,37 +4506,168 @@ mod tests {
         let q = doc_at(&other, flake);
         let rules = [String::new()];
         let refusals = [
-            ("add env", add(&p, "env", "zz").map(drop)),
-            ("add forward", add(&p, "forward", "abc").map(drop)),
-            ("unset", unset(&q, "flakes.hello.flake").map(drop)),
+            ("add env", add(&p, "env", "zz").map(drop), Retry::Edit),
+            (
+                "add forward",
+                add(&p, "forward", "abc").map(drop),
+                Retry::Named,
+            ),
+            (
+                "unset",
+                unset(&q, "flakes.hello.flake").map(drop),
+                Retry::Edit,
+            ),
             (
                 "net allow",
                 add_egress_rule(&p, None, EgressList::Allow, "*", Inherited::Nothing).map(drop),
+                Retry::Named,
             ),
             (
                 "proc deny",
                 add_proc_rule(&p, None, ProcList::Deny, "a\nb").map(drop),
+                Retry::Named,
             ),
             (
                 "learned",
                 add_learned_proc_rules(&p, None, &rules).map(drop),
+                Retry::Named,
             ),
             (
                 "fs deny",
                 add_fs_mask(&p, None, FsList::Deny, "/etc").map(drop),
+                Retry::Named,
             ),
         ];
-        for (what, refused) in refusals {
-            let Err(err @ ManageError::InvalidValue(_, _, Retry::Edit)) = refused else {
+        for (what, refused, expected) in refusals {
+            let Err(err @ ManageError::InvalidValue(_, _, retry)) = &refused else {
                 panic!("{what}: {refused:?}");
             };
+            assert_eq!(retry, &expected, "{what}");
             let said = err.to_string();
             assert!(
                 !said.contains("config add") && !said.contains("sbx net"),
                 "{said}"
             );
-            assert!(said.contains("`sbx config edit`"), "{said}");
+            assert_eq!(
+                said.contains("check the expected type with `sbx config edit`"),
+                expected == Retry::Edit,
+                "{said}"
+            );
         }
+    }
+
+    /// A refusal names what is at fault. A file refused before the edit is refused the same way
+    /// after it, and the refusal says so rather than blaming the key or its type; a value that read
+    /// as its field's type and that a rule turned down reports that rule, never the type error its
+    /// retry as a string meets; and the editor is named to check a type only when one is at fault.
+    #[test]
+    fn a_refusal_names_what_is_at_fault_and_never_a_type_that_was_right() {
+        let tmp = crate::testutil::TmpDir::new();
+        let held = "forward = [\"abc\"]\nbinds = [\"/srv\"]\n";
+        let p = doc_at(tmp.path(), held);
+        let refusals = [
+            ("set", set(&p, "gpu", "true").map(drop)),
+            ("set string", set(&p, "timezone", "UTC").map(drop)),
+            ("set retried", set(&p, "timezone", "5").map(drop)),
+            ("set list", set(&p, "fs.deny", "[\".env\"]").map(drop)),
+            ("add", add(&p, "binds", "/data").map(drop)),
+            ("rm", remove(&p, "binds", "/srv").map(drop)),
+            ("unset", unset(&p, "binds").map(drop)),
+            ("fs", add_fs_mask(&p, None, FsList::Deny, ".env").map(drop)),
+        ];
+        for (what, refused) in refusals {
+            let err = refused.expect_err(what);
+            let said = err.to_string();
+            assert!(
+                matches!(err, ManageError::LayerRefused(_)),
+                "{what}: {said}"
+            );
+            assert!(said.contains("`abc`"), "{what}: {said}");
+            assert!(
+                !said.contains("expected a boolean") && !said.contains("check the expected type"),
+                "{what}: {said}"
+            );
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), held, "{what}");
+        }
+        // The edit's own fault stays the edit's: a list that trades the entry for another bad one
+        // is refused for the new one; and the repair the refusal asks for runs.
+        let err = set(&p, "forward", "[\"def\"]").unwrap_err();
+        let said = err.to_string();
+        assert!(matches!(err, ManageError::InvalidValue(..)), "{said}");
+        assert!(said.contains("`def`") && !said.contains("`abc`"), "{said}");
+        assert!(remove(&p, "forward", "abc").unwrap().outcome);
+        set(&p, "gpu", "true").expect("the file repaired, the edit passes");
+        // A file the parser refuses as it stands: the value at fault is named as the file holds it,
+        // on its own line rather than the one an edit above it would move it to, and never the key
+        // edited, whose string retry meets a second type error and no named value at all.
+        let parsed = "[fs]\nreadonly = \"x\"\n";
+        let p = doc_at(tmp.path(), parsed);
+        let refusals = [
+            ("set", set(&p, "gpu", "true").map(drop)),
+            ("set string", set(&p, "timezone", "UTC").map(drop)),
+            ("add", add(&p, "binds", "/data").map(drop)),
+        ];
+        for (what, refused) in refusals {
+            let err = refused.expect_err(what);
+            let said = err.to_string();
+            assert!(
+                matches!(err, ManageError::LayerRefused(_)),
+                "{what}: {said}"
+            );
+            assert!(said.contains("`fs.readonly` (line 2)"), "{what}: {said}");
+            assert!(
+                !said.contains("expected a boolean") && !said.contains("check the expected type"),
+                "{what}: {said}"
+            );
+        }
+        // A value written at the very key at fault is the edit's own, refused for itself.
+        let err = set(&p, "fs.readonly", "y").unwrap_err();
+        let said = err.to_string();
+        assert!(matches!(err, ManageError::InvalidValue(..)), "{said}");
+        assert!(
+            said.contains(r#"string "y""#) && !said.contains(r#"string "x""#),
+            "{said}"
+        );
+        set(&p, "fs.readonly", "[\"x\"]").expect("the repair");
+        set(&p, "gpu", "true").expect("the file repaired, the edit passes");
+        // `add` tries an entry twice as `set` does: a port that read was turned down by the host
+        // with no source, which the file already held, and not for the string `8080` it was
+        // retried as.
+        let p = doc_at(tmp.path(), "[secret.\"h\"]\nheader = \"X\"\n");
+        let err = add(&p, "forward", "8080").unwrap_err();
+        let said = err.to_string();
+        assert!(matches!(err, ManageError::LayerRefused(_)), "{said}");
+        assert!(
+            said.contains("`secret.h`") && !said.contains("8080"),
+            "{said}"
+        );
+        // A healthy file: the rule that turned the value down, and no type to check.
+        let p = doc_at(tmp.path(), "");
+        let err = set(&p, r#"secret."new.host".optional"#, "true").unwrap_err();
+        let said = err.to_string();
+        assert!(
+            matches!(err, ManageError::InvalidValue(_, _, Retry::Named)),
+            "{said}"
+        );
+        assert!(said.contains("set its source first"), "{said}");
+        assert!(!said.contains("not the type this field takes"), "{said}");
+        assert!(!said.contains("check the expected type"), "{said}");
+        let err = add(&p, "forward", "0").unwrap_err();
+        let said = err.to_string();
+        assert!(
+            matches!(err, ManageError::InvalidValue(_, _, Retry::Named)),
+            "{said}"
+        );
+        assert!(said.contains("`0` — not a port"), "{said}");
+        // A type that is wrong still sends to the editor to check it, with the error of the string
+        // the value was retried as.
+        let err = set(&p, "gpu", "maybe").unwrap_err();
+        assert!(
+            matches!(err, ManageError::InvalidValue(_, _, Retry::Edit)),
+            "{err}"
+        );
+        let said = set(&p, "gpu", "5").unwrap_err().to_string();
+        assert!(said.contains(r#"string "5""#), "{said}");
     }
 
     /// `add` aimed at an app's rule list names the rule verb with that app: the verb without `-a`
@@ -6665,6 +6921,7 @@ mod tests {
             ManageError::InvalidValue(odd(), "d".into(), Retry::Edit),
             ManageError::InvalidValue(odd(), "d".into(), Retry::Add),
             ManageError::InvalidValue(odd(), "d".into(), Retry::RuleVerb("net allow".into())),
+            ManageError::InvalidValue(odd(), "d".into(), Retry::Named),
             ManageError::MuteNeedsPosture(Some(odd())),
             ManageError::NonFilteringPosture(odd()),
             ManageError::MalformedNetwork(odd()),
