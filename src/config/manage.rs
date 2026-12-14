@@ -31,6 +31,18 @@ pub(crate) enum Scope {
     File(PathBuf),
 }
 
+/// What a key `add`/`rm` was aimed at holds instead of a list, for the refusal to name it and the
+/// verb that edits it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotList {
+    /// A single value, which `set` replaces.
+    Value,
+    /// A table, under a `[header]` or written inline, which `set` and `unset` edit by key.
+    Table,
+    /// An array of tables, `[[header]]`, whose entries only an editor reaches.
+    Tables,
+}
+
 /// A typed failure from a management operation. The CLI renders it (and picks an exit code); a
 /// front-end maps it to its own error shape.
 #[derive(Debug)]
@@ -54,8 +66,9 @@ pub(crate) enum ManageError {
     /// scalar is almost always a slip (the whole list would be lost), so it is refused and the three
     /// ways to say what was meant are named.
     ListNeedsArray(String),
-    /// `add`/`rm` was aimed at a key that holds a single value, not a list.
-    NotAList(String),
+    /// `add`/`rm` was aimed at a key that holds something other than a list: a single value, a
+    /// table or an array of tables, each edited by another verb ([`NotList`]).
+    NotAList(String, NotList),
     /// A key on the way to the leaf holds a single value rather than a table, so the leaf cannot be
     /// reached. Every writing verb answers with it, because they share one descent
     /// ([`parent_table_mut`]): `add`/`rm` on the way to a list, `set` on the way to a scalar.
@@ -274,9 +287,21 @@ impl std::fmt::Display for ManageError {
                  `sbx config add {k} <entry>`, or edit it with `sbx config edit`",
                 k = crate::diag::visible(k)
             ),
-            ManageError::NotAList(k) => write!(
+            ManageError::NotAList(k, NotList::Value) => write!(
                 f,
                 "{k} is a single value, not a list — set it with `sbx config set {k} <value>`",
+                k = crate::diag::visible(k)
+            ),
+            ManageError::NotAList(k, NotList::Table) => write!(
+                f,
+                "{k} is a table, not a list — set a key in it with \
+                 `sbx config set {k}.<key> <value>`, or take one out with \
+                 `sbx config unset {k}.<key>`",
+                k = crate::diag::visible(k)
+            ),
+            ManageError::NotAList(k, NotList::Tables) => write!(
+                f,
+                "{k} is an array of tables, not a list of values — edit it with `sbx config edit`",
                 k = crate::diag::visible(k)
             ),
             ManageError::ParentNotTable(parent, k) => write!(
@@ -741,7 +766,8 @@ pub(crate) fn remove(path: &Path, key: &str, entry: &str) -> Result<Written<bool
 /// The array at a dotted `key`, for `add`/`rm`. A missing key (and any missing parent table) is
 /// materialized as an empty array, so `add` creates the list and `rm` simply finds nothing in it.
 /// The document is only written when the operation actually changed something, so materializing here
-/// never reaches the file on its own. A key holding anything else is refused by name, never coerced.
+/// never reaches the file on its own. A key holding anything else is refused by name and by what it
+/// holds ([`NotList`]), never coerced.
 fn list_at<'d>(doc: &'d mut DocumentMut, key: &str) -> Result<&'d mut Array, ManageError> {
     let segments = split_key(key)?;
     let (parents, leaf) = segments.split_at(segments.len() - 1);
@@ -750,12 +776,15 @@ fn list_at<'d>(doc: &'d mut DocumentMut, key: &str) -> Result<&'d mut Array, Man
     if !table.contains_key(leaf[0].as_str()) {
         table.insert(leaf[0].as_str(), Item::Value(Value::Array(Array::new())));
     }
-    match table.get_mut(leaf[0].as_str()) {
-        Some(Item::Value(Value::Array(a))) => Ok(a),
-        // A key holding a single value: `add` is not the verb for it, and saying so beats turning a
-        // scalar into a one-element list behind the user's back.
-        _ => Err(ManageError::NotAList(key.to_string())),
-    }
+    // A key holding anything else: `add` is not the verb for it, and saying so, with the verb that
+    // edits what it holds, beats turning a scalar or a table into a list behind the user's back.
+    let held = match table.get_mut(leaf[0].as_str()) {
+        Some(Item::Value(Value::Array(a))) => return Ok(a),
+        Some(Item::Table(_) | Item::Value(Value::InlineTable(_))) => NotList::Table,
+        Some(Item::ArrayOfTables(_)) => NotList::Tables,
+        _ => NotList::Value,
+    };
+    Err(ManageError::NotAList(key.to_string(), held))
 }
 
 /// The rule lists `sbx config add` hands to their own verbs, as `(table, namespace, verbs)`: the
@@ -3144,7 +3173,7 @@ mod tests {
             matches!(
                 e,
                 ManageError::NotScalar(_)
-                    | ManageError::NotAList(_)
+                    | ManageError::NotAList(..)
                     | ManageError::ListNeedsArray(_)
                     | ManageError::UseRuleVerb(..)
                     | ManageError::ParentNotTable(..)
@@ -3669,19 +3698,60 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&p).unwrap(), before, "no-op");
     }
 
+    /// `add` and `rm` refuse a key that holds a single value, a table (under a header or inline)
+    /// or an array of tables, and name what it holds: the verb each refusal recommends takes the
+    /// key, where a refusal that called a table a single value sent the user to a `set` that
+    /// refuses it too.
     #[test]
     fn add_and_rm_refuse_a_key_that_is_not_a_list() {
         let tmp = crate::testutil::TmpDir::new();
-        let p = doc_at(tmp.path(), "gpu = true\n[env]\nFOO = \"x\"\n");
-        assert!(matches!(
-            add(&p, "gpu", "true"),
-            Err(ManageError::NotAList(_))
-        ));
-        // A table is not a list either: `[env]` is edited by key, with `set env.FOO`.
-        assert!(matches!(
-            add(&p, "env", "FOO"),
-            Err(ManageError::NotAList(_))
-        ));
+        let shapes = [
+            ("gpu = true\n", "gpu", NotList::Value),
+            ("[env]\nFOO = \"x\"\n", "env", NotList::Table),
+            ("env = { FOO = \"x\" }\n", "env", NotList::Table),
+            ("[[things]]\na = 1\n", "things", NotList::Tables),
+        ];
+        for (text, key, held) in shapes {
+            for verb in [add, remove] {
+                let p = doc_at(tmp.path(), text);
+                let refused = verb(&p, key, "zz").map(drop);
+                let Err(e @ ManageError::NotAList(_, found)) = refused else {
+                    panic!("{text:?}: {refused:?}");
+                };
+                assert_eq!(found, held, "{text:?}");
+                let said = e.to_string();
+                assert_eq!(
+                    std::fs::read_to_string(&p).unwrap(),
+                    text,
+                    "nothing written"
+                );
+                match held {
+                    NotList::Value => {
+                        assert!(
+                            said.contains(&format!("`sbx config set {key} <value>`")),
+                            "{said}"
+                        );
+                        set(&p, key, "false").expect("the set it recommends");
+                    }
+                    NotList::Table => {
+                        assert!(
+                            said.contains(&format!("`sbx config set {key}.<key> <value>`")),
+                            "{said}"
+                        );
+                        assert!(
+                            said.contains(&format!("`sbx config unset {key}.<key>`")),
+                            "{said}"
+                        );
+                        set(&p, &format!("{key}.BAR"), "y").expect("the set it recommends");
+                        unset(&p, &format!("{key}.FOO")).expect("the unset it recommends");
+                    }
+                    NotList::Tables => {
+                        assert!(!said.contains("config set"), "{said}");
+                        assert!(said.contains("`sbx config edit`"), "{said}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -5474,7 +5544,9 @@ mod tests {
             ManageError::Parse(path(), "bad".into()),
             ManageError::NotScalar(odd()),
             ManageError::ListNeedsArray(odd()),
-            ManageError::NotAList(odd()),
+            ManageError::NotAList(odd(), NotList::Value),
+            ManageError::NotAList(odd(), NotList::Table),
+            ManageError::NotAList(odd(), NotList::Tables),
             ManageError::ParentNotTable(odd(), "k".into()),
             ManageError::ParentNotTable("p".into(), odd()),
             ManageError::UseRuleVerb(odd(), "net allow".into()),
