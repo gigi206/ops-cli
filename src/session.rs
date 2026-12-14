@@ -714,6 +714,17 @@ impl Registry {
         self.scan(false).map(|(live, _)| live)
     }
 
+    /// The ids of the projects a live session holds, read as [`live`](Self::live) reads them: each
+    /// recorded canonical path hashed as [`crate::sandbox::project_id`] hashes a launch's, so an
+    /// id names the project's runtime tree.
+    pub(crate) fn live_project_ids(&self) -> io::Result<std::collections::BTreeSet<String>> {
+        Ok(self
+            .live()?
+            .iter()
+            .map(|s| crate::sandbox::project_id(&s.project))
+            .collect())
+    }
+
     /// Re-validate every record against its running process: return the live sessions (sorted for
     /// stable display) and the count of dead or unparseable records reaped. Pruning happens only
     /// here, so the directory is bounded by how often this runs: an interactive `sbx run` self-cleans on exit via

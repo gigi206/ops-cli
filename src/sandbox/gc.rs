@@ -2683,9 +2683,11 @@ fn runtime_entry_pid(name: &str, prefixes: &[&str]) -> Option<u32> {
 ///   thing: the two diverge for as long as a session outlives an `sbx upgrade distro`, and freeing
 ///   one under a live cage leaves it mounted on nothing, its own shell gone mid-command.
 ///
-/// A marker whose project has no live session holds nothing and is removed on a prune, whether or
-/// not its tree survives. That is what keeps the markers from accumulating without a teardown hook:
-/// they are read against liveness rather than maintained.
+/// A marker whose project has no live session holds the tree while a launch of that project holds
+/// its store lock, as it does from `build` until its session is recorded ([`sweep_distro_roots`]).
+/// Otherwise it holds nothing and is removed on a prune, whether or not its tree survives. That is
+/// what keeps the markers from accumulating without a teardown hook: they are read against
+/// liveness rather than maintained.
 ///
 /// A staging directory left by an interrupted unpack
 /// ([`distro_store::partial_staging_name`]) is swept on the same rule the runtime directories use,
@@ -2765,16 +2767,24 @@ pub(crate) fn sweep_distro_trees(
             freed.push((name, usage.bytes));
             continue;
         }
-        let held =
-            match sweep_distro_roots(&path.join(distro_store::ROOTS_DIR), live_projects, prune) {
-                Ok(held) => held,
-                Err(e) => {
-                    crate::diag::warn(&format!(
-                        "sbx gc: {e}, so the unpacked distribution tree it is in is not freed"
-                    ));
-                    true
+        let roots = path.join(distro_store::ROOTS_DIR);
+        // The locks are held to the end of this tree's turn, its removal included.
+        let Holders {
+            held,
+            locks: _locks,
+        } = match sweep_distro_roots(data_dir, &roots, live_projects, prune) {
+            Ok(holders) => holders,
+            Err(e) => {
+                crate::diag::warn(&format!(
+                    "sbx gc: {e}, so the unpacked distribution tree {} is not freed",
+                    crate::diag::visible_path(&path)
+                ));
+                Holders {
+                    held: true,
+                    locks: Vec::new(),
                 }
-            };
+            }
+        };
         let Some(locked) = &locked else {
             continue;
         };
@@ -2859,45 +2869,133 @@ fn locked_distro_digests(data_dir: &Path) -> io::Result<BTreeSet<String>> {
     Ok(out)
 }
 
-/// Whether any marker in `roots` belongs to a project with a live session, removing the ones that
-/// do not when `prune` is set.
+/// What the markers of a distribution tree say ([`sweep_distro_roots`]).
+struct Holders<L> {
+    /// Whether one of them still holds the tree.
+    held: bool,
+    /// The store locks taken to tell, which keep a launch of those projects from recording itself
+    /// on the tree until the sweep is done with it.
+    locks: Vec<L>,
+}
+
+/// Whether a marker in `roots` still holds its tree, removing on a prune those that hold nothing.
 ///
-/// No `roots` directory holds nothing. One that cannot be read, or listed whole, is an error that
-/// names it ([`listed`]), which the caller reads as held: the marker it could not see may be a
-/// live session's, and the tree is then the one that session is running on.
+/// A marker holds the tree when its project has a live session, or a launch of it that has not
+/// recorded one yet: such a launch wrote the marker while it prepared, and holds its project's
+/// store lock from `build` until its session is recorded. So the lock of each project with no
+/// live session is tried, without waiting: held elsewhere, the marker holds; taken, the registry
+/// is read again under it, and a launch that recorded itself and let its lock go between the two
+/// reads is live by then. A project with no lock file has no lock held, and is tried once more
+/// after that read, since a first launch may have made it and taken it meanwhile. The locks taken
+/// are handed back on a prune, for the caller to keep until it has freed the tree or kept it; a
+/// dry run lets them go at once.
+///
+/// No `roots` directory holds nothing. One that cannot be read, or listed whole ([`listed`]), a
+/// lock that cannot be tried, and a registry that cannot be read again are errors, which the
+/// caller reads as held: the marker it could not judge may be the one a live session's tree has.
 fn sweep_distro_roots(
+    data_dir: &Path,
     roots: &Path,
     live_projects: &std::collections::BTreeSet<String>,
     prune: bool,
-) -> io::Result<bool> {
-    sweep_distro_roots_read_by(roots, live_projects, prune, |dir| std::fs::read_dir(dir))
+) -> io::Result<Holders<super::projectstore::ProjectStoreLock>> {
+    let projects = data_dir.join("projects");
+    sweep_distro_roots_with(
+        roots,
+        live_projects,
+        prune,
+        |dir| std::fs::read_dir(dir),
+        |holder| {
+            let tree = projects.join(holder);
+            let lock = tree.join(super::projectstore::STORE_LOCK);
+            let cannot = |e: io::Error| {
+                io::Error::new(
+                    e.kind(),
+                    format!("cannot lock {}: {e}", crate::diag::visible_path(&lock)),
+                )
+            };
+            // No lock file is no lock held: a launch makes it to take it. Tried, it would be made.
+            match std::fs::symlink_metadata(&lock) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Ok(super::projectstore::Attempt::Gone);
+                }
+                Err(e) => return Err(cannot(e)),
+                Ok(_) => {}
+            }
+            super::projectstore::try_lock_tree_store(&tree).map_err(cannot)
+        },
+        || {
+            crate::session::Registry::at(data_dir)
+                .live_project_ids()
+                .map_err(|e| {
+                    io::Error::new(e.kind(), format!("cannot read the session registry: {e}"))
+                })
+        },
+    )
 }
 
-/// [`sweep_distro_roots`], with `read_dir` listing `roots`: where a test cuts the listing short
-/// on an error, as std's `ReadDir` does, which no filesystem a test can set up yields.
-fn sweep_distro_roots_read_by<I>(
+/// [`sweep_distro_roots`], with `read_dir` listing `roots`, `lock` trying the store lock of the
+/// project a marker names, and `live_now` reading the live projects again: where a test cuts the
+/// listing short as std's `ReadDir` does, holds a lock, or records a session between two reads.
+fn sweep_distro_roots_with<I, L>(
     roots: &Path,
     live_projects: &std::collections::BTreeSet<String>,
     prune: bool,
     read_dir: impl Fn(&Path) -> io::Result<I>,
-) -> io::Result<bool>
+    lock: impl Fn(&std::ffi::OsStr) -> io::Result<super::projectstore::Attempt<L>>,
+    live_now: impl Fn() -> io::Result<std::collections::BTreeSet<String>>,
+) -> io::Result<Holders<L>>
 where
     I: Iterator<Item = io::Result<std::fs::DirEntry>>,
 {
-    let Some(entries) = listed(&read_dir, roots.to_path_buf())? else {
-        return Ok(false);
+    use super::projectstore::Attempt;
+    let mut holders = Holders {
+        held: false,
+        locks: Vec::new(),
     };
-    let mut held = false;
+    let Some(entries) = listed(&read_dir, roots.to_path_buf())? else {
+        return Ok(holders);
+    };
+    // Each marker no live session holds, and whether its project had no lock to take.
+    let mut unheld = Vec::new();
     for entry in entries {
-        let entry = entry?;
-        let holder = entry.file_name().to_string_lossy().into_owned();
-        if live_projects.contains(&holder) {
-            held = true;
-        } else if prune {
-            let _ = std::fs::remove_file(entry.path());
+        let holder = entry?.file_name();
+        if live_projects.contains(holder.to_string_lossy().as_ref()) {
+            holders.held = true;
+            continue;
+        }
+        match lock(&holder)? {
+            Attempt::Busy => holders.held = true,
+            Attempt::Held(taken) => {
+                holders.locks.push(taken);
+                unheld.push((holder, false));
+            }
+            Attempt::Gone => unheld.push((holder, true)),
         }
     }
-    Ok(held)
+    if !unheld.is_empty() {
+        let live = live_now()?;
+        for (holder, lockless) in unheld {
+            if live.contains(holder.to_string_lossy().as_ref()) {
+                holders.held = true;
+                continue;
+            }
+            // A project with no lock a moment ago may have one now, taken by a first launch that
+            // has recorded its marker again since: any answer but none holds the tree.
+            if lockless && !matches!(lock(&holder)?, Attempt::Gone) {
+                holders.held = true;
+                continue;
+            }
+            if prune {
+                let _ = std::fs::remove_file(roots.join(&holder));
+            }
+        }
+    }
+    // A dry run removes nothing, so keeps no launch waiting while the tree is measured.
+    if !prune {
+        holders.locks.clear();
+    }
+    Ok(holders)
 }
 
 /// The pid in a staging name built by [`distro_store::partial_staging_name`], or `None` for
@@ -6649,6 +6747,23 @@ done"#,
         assert!(roots.join("proj0001").exists());
     }
 
+    /// [`sweep_distro_roots_with`] over `roots`, with no project tree to lock and no session
+    /// recorded since `live`: whether the markers hold the tree.
+    fn markers_hold<I>(
+        roots: &Path,
+        live: &BTreeSet<String>,
+        prune: bool,
+        read_dir: impl Fn(&Path) -> io::Result<I>,
+    ) -> io::Result<bool>
+    where
+        I: Iterator<Item = io::Result<std::fs::DirEntry>>,
+    {
+        use crate::sandbox::projectstore::Attempt;
+        let gone = |_: &std::ffi::OsStr| Ok(Attempt::<()>::Gone);
+        sweep_distro_roots_with(roots, live, prune, read_dir, gone, || Ok(BTreeSet::new()))
+            .map(|holders| holders.held)
+    }
+
     /// The markers of a tree are read whole, or the tree is held: a listing cut short by an error,
     /// before any marker or after all of them, and one that cannot be started, are an error that
     /// names `roots/`. No `roots/` holds nothing.
@@ -6666,8 +6781,7 @@ done"#,
         };
         for kept in [0, 2] {
             for prune in [false, true] {
-                let reader = listing_cut_in(roots.clone(), kept);
-                let read = sweep_distro_roots_read_by(&roots, &live, prune, reader);
+                let read = markers_hold(&roots, &live, prune, listing_cut_in(roots.clone(), kept));
                 assert!(
                     names(&read, &eio),
                     "cut after {kept} (prune: {prune}): {read:?}"
@@ -6682,14 +6796,120 @@ done"#,
                 }
                 Ok(std::fs::read_dir(dir)?.collect::<Vec<_>>().into_iter())
             };
-        let read = sweep_distro_roots_read_by(&roots, &live, true, unopened);
+        let read = markers_hold(&roots, &live, true, unopened);
         assert!(names(&read, &eio), "{read:?}");
 
-        // Read whole, the live marker holds the tree and the dead one goes on a prune.
-        assert!(sweep_distro_roots(&roots, &live, true).is_ok_and(|held| held));
+        // Read whole, the live marker holds the tree and the dead one goes on a prune. Its project
+        // has a tree and no lock file, and trying its lock makes none.
+        let dead = data.path().join("projects/dead0001");
+        std::fs::create_dir_all(&dead).unwrap();
+        let read =
+            |roots: &Path| sweep_distro_roots(data.path(), roots, &live, true).map(|h| h.held);
+        assert!(read(&roots).is_ok_and(|held| held));
         assert!(!roots.join("dead0001").exists() && roots.join("live0001").exists());
+        assert!(!dead.join(crate::sandbox::projectstore::STORE_LOCK).exists());
         let bare = distro_tree(data.path(), "b", &[]);
-        assert!(sweep_distro_roots(&bare.join("roots"), &live, true).is_ok_and(|held| !held));
+        assert!(read(&bare.join("roots")).is_ok_and(|held| !held));
+    }
+
+    /// A marker whose project has no live session still holds its tree while a launch of that
+    /// project holds its store lock: the launch wrote it as it prepared, before it recorded a
+    /// session, and a sweep that removed it then would leave that session's tree held by nothing
+    /// once a roll moves the image lock.
+    #[test]
+    fn a_marker_holds_its_tree_while_a_launch_of_its_project_holds_its_store() {
+        use crate::sandbox::projectstore::{STORE_LOCK, flock_at};
+        let data = TmpDir::new();
+        let tree = distro_tree(data.path(), "a", &["proj0001"]);
+        distro_lock_at(&data.path().join("distro.lock"), "oci:x.io/a/b:latest", "d");
+        let lock = data.path().join("projects/proj0001").join(STORE_LOCK);
+        let launch = flock_at(&lock, false, None).unwrap();
+        for prune in [false, true] {
+            let freed = sweep_distro_trees(data.path(), &BTreeSet::new(), prune);
+            assert!(freed.is_empty(), "prune: {prune}: {freed:?}");
+            assert!(tree.join("roots/proj0001").exists(), "prune: {prune}");
+        }
+        // The launch gone with no session recorded, its marker holds nothing. A child another test
+        // forks keeps a copy of the lock until it execs, so the sweep is asked again until then.
+        drop(launch);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let freed = loop {
+            let freed = sweep_distro_trees(data.path(), &BTreeSet::new(), true);
+            if !freed.is_empty() || std::time::Instant::now() > deadline {
+                break freed;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(freed.len(), 1, "{freed:?}");
+        assert!(!tree.exists());
+    }
+
+    /// A marker whose project has no live session is judged under that project's store lock:
+    /// held elsewhere, it holds the tree and stays; taken, it holds the tree only when the registry
+    /// read again names its project, and the lock is handed back for the rest of the tree's turn.
+    /// A lock that cannot be tried, or a registry that cannot be read again, is an error.
+    #[test]
+    fn a_marker_with_no_session_is_judged_under_its_projects_store_lock() {
+        use crate::sandbox::projectstore::Attempt;
+        let data = TmpDir::new();
+        let tree = distro_tree(data.path(), "a", &["proj0001"]);
+        let roots = tree.join("roots");
+        let marker = roots.join("proj0001");
+        let none = BTreeSet::new();
+        let named: BTreeSet<String> = ["proj0001".to_string()].into_iter().collect();
+        let read = |dir: &Path| std::fs::read_dir(dir);
+        let taken = |_: &std::ffi::OsStr| Ok(Attempt::Held(7u8));
+        let unread = || -> io::Result<BTreeSet<String>> { panic!("read again with no lock taken") };
+
+        let busy = |_: &std::ffi::OsStr| Ok(Attempt::<u8>::Busy);
+        let held = sweep_distro_roots_with(&roots, &none, true, read, busy, unread).unwrap();
+        assert!(held.held && held.locks.is_empty() && marker.exists());
+
+        let since = sweep_distro_roots_with(&roots, &none, true, read, taken, || Ok(named.clone()))
+            .unwrap();
+        assert!(since.held && since.locks == [7] && marker.exists());
+
+        let dry = sweep_distro_roots_with(&roots, &none, false, read, taken, || Ok(none.clone()))
+            .unwrap();
+        assert!(!dry.held && dry.locks.is_empty() && marker.exists());
+        let pruned =
+            sweep_distro_roots_with(&roots, &none, true, read, taken, || Ok(none.clone())).unwrap();
+        assert!(!pruned.held && !marker.exists());
+        std::fs::write(&marker, b"").unwrap();
+
+        let eio = || io::Error::from_raw_os_error(libc::EIO);
+        let failing = |_: &std::ffi::OsStr| Err::<Attempt<u8>, _>(eio());
+        let tried =
+            sweep_distro_roots_with(&roots, &none, true, read, failing, || Ok(none.clone()));
+        assert!(tried.is_err());
+        let again = sweep_distro_roots_with(&roots, &none, true, read, taken, || Err(eio()));
+        assert!(again.is_err() && marker.exists());
+
+        // No lock a moment ago, and one held by the time the registry is read again: a first
+        // launch made its project's tree and took the lock meanwhile.
+        let tries = std::cell::Cell::new(0);
+        let appearing = |_: &std::ffi::OsStr| {
+            tries.set(tries.get() + 1);
+            Ok(if tries.get() == 1 {
+                Attempt::<u8>::Gone
+            } else {
+                Attempt::Busy
+            })
+        };
+        let late =
+            sweep_distro_roots_with(&roots, &none, true, read, appearing, || Ok(none.clone()))
+                .unwrap();
+        assert!(late.held && marker.exists() && tries.get() == 2);
+
+        // The lock tried is the one of the project the marker names.
+        let asked = std::cell::RefCell::new(Vec::new());
+        let asking = |holder: &std::ffi::OsStr| {
+            asked.borrow_mut().push(holder.to_owned());
+            Ok(Attempt::<u8>::Gone)
+        };
+        sweep_distro_roots_with(&roots, &none, false, read, asking, || Ok(none.clone())).unwrap();
+        let proj = std::ffi::OsString::from("proj0001");
+        assert_eq!(*asked.borrow(), [proj.clone(), proj]);
     }
 
     #[test]

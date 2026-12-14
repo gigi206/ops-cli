@@ -400,12 +400,7 @@ fn view_with_roots(
 /// `None` when the registry could not be read at all, which is not the same answer as an empty set:
 /// a tree whose liveness nothing established is reported `unknown`, never `idle`.
 fn live_project_ids(data_dir: &Path) -> Option<BTreeSet<String>> {
-    let live = session::Registry::at(data_dir).live().ok()?;
-    Some(
-        live.iter()
-            .map(|s| sandbox::project_id(&s.project))
-            .collect(),
-    )
+    session::Registry::at(data_dir).live_project_ids().ok()
 }
 
 /// Probe one base: its root's existence, then each entry's existence and (for

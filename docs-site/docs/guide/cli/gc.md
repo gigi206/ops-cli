@@ -75,7 +75,10 @@ The other way round, `sbx gc` waits for a launch that is still preparing the sto
 finds its session and refuses, as above. It also waits for an [`sbx upgrade`](upgrade)
 step running in a cage of the project, which records no session, and for one writing one of
 the project's locks; such a write that starts during the collection waits for it. Launches of
-one project do not wait for each other. The side that waits names the lock file,
+one project do not wait for each other. `sbx gc --all` also tries, without waiting, the store
+lock of a project whose marker it finds under a distribution tree, and with `--prune` keeps it
+while it removes that tree, so a launch of that project that starts meanwhile waits too. The
+side that waits names the lock file,
 `<data>/projects/<id>/store.lock`: a cage whose project or a configured bind lies at or under
 sbx's data directory sees read-only what that shows of it, which is enough to hold the file
 when it is shown, and would keep both sides waiting while it runs. A project that only
@@ -177,10 +180,14 @@ is kept when either of two things still points at it:
   that tree; freeing it leaves the cage mounted on nothing, and its own shell disappears
   mid-command. A launch records a marker under the tree it uses, and a marker is read
   against the set of live sessions, so one left by a cage that crashed holds nothing and is
-  swept on the same pass.
+  swept on the same pass. A launch that has not recorded its session yet holds its project's
+  store lock, and its marker holds the tree for as long as it does. A launch whose tree a
+  reclaim freed while it prepared, before it took that lock, stops and says so rather than
+  starting a cage on nothing.
 
-A tree whose markers cannot be read, or not all of them, is kept, and `sbx gc` names their
-directory on stderr: the marker of a live session may be the one it could not see.
+A tree is kept, and `sbx gc` says why on stderr, when its markers cannot be read, or not all
+of them, or when the lock of a project one names or the session registry read again cannot
+be: the marker it could not judge may be a live session's.
 
 The consequence worth stating: rolling an image with [`sbx upgrade distro`](upgrade) during
 a long session never puts that session at risk. The tree it moved past is freed by the

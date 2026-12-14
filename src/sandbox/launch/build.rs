@@ -2557,6 +2557,20 @@ pub(super) fn build(
         crate::diag::warn(&format!("could not record the project marker: {e}"));
     }
 
+    // The distribution tree's marker, again, now that the store lock is held: a sweep that ran
+    // while this launch prepared read the marker as no launch's and may have removed it, and one
+    // that runs from here on finds the lock held and keeps it. A tree that sweep freed fails the
+    // launch here rather than mounting nothing ([`crate::sandbox::distro::store::hold`]).
+    if let (Some(rootfs), Ok((id, _))) = (&prep.userland.distro, &identity)
+        && let Err(e) = crate::sandbox::distro::store::hold(rootfs, id)
+    {
+        crate::diag::error(&crate::sandbox::distro::failure(
+            "hold the distribution root filesystem",
+            &e,
+        ));
+        return Err(ExitCode::FAILURE);
+    }
+
     // Every declared tool, realised host-side into sbx's store; the inline flakes staged for the
     // in-cage build the wrap below performs.
     let provisioned = provision_tools(prep, runtime)?;

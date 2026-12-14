@@ -106,9 +106,10 @@ pub(crate) const ROOTS_DIR: &str = "roots";
 /// under a live cage is not a degraded launch but a broken one, measured: the cage keeps its mount
 /// and loses every file through it, so its own shell disappears mid-command.
 ///
-/// Written on every launch and removed by nothing, which is what makes it self-healing: a marker is
-/// read against the set of live sessions, so one left by a cage that crashed holds nothing, and
-/// [`crate::sandbox::gc::sweep_distro_trees`] removes it when it sweeps.
+/// Written on every launch, and again by [`hold`] once the launch holds its project's store lock,
+/// and removed by nothing else, which is what makes it self-healing: a marker is read against the
+/// set of live sessions and the store locks launches hold, so one left by a cage that crashed holds
+/// nothing, and [`crate::sandbox::gc::sweep_distro_trees`] removes it when it sweeps.
 pub(crate) fn provision(
     layout: &Layout,
     bwrap: &Path,
@@ -168,6 +169,34 @@ pub(crate) fn provision(
     std::fs::File::create(roots.join(holder))?;
     pin_unless_moved(layout, lock_path, locator, &key, &read)?;
     Ok(rootfs)
+}
+
+/// Record `holder` under the tree `rootfs` belongs to once more, as [`provision`] did, once the
+/// launch holds its project's store lock. A sweep that ran while the launch prepared, before it
+/// took that lock, found no session for `holder` and may have removed the marker; one that runs
+/// from now on finds the lock held and keeps it ([`crate::sandbox::gc::sweep_distro_trees`]).
+///
+/// An error when the tree is gone, as that sweep leaves a tree no lock names: the launch would
+/// mount nothing. The marker's directory is not made again, so a tree removed meanwhile is not
+/// brought back empty.
+pub(crate) fn hold(rootfs: &Path, holder: &str) -> io::Result<()> {
+    let gone = || {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "{} was removed while this launch prepared",
+                crate::diag::visible_path(rootfs)
+            ),
+        )
+    };
+    let Some(tree) = rootfs.parent().filter(|_| rootfs.is_dir()) else {
+        return Err(gone());
+    };
+    match std::fs::File::create(tree.join(ROOTS_DIR).join(holder)) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(gone()),
+        Err(e) => Err(e),
+    }
 }
 
 /// What a lock read as before a provision: its source line and its key line, as

@@ -602,3 +602,63 @@ fn a_roll_waits_for_the_writer_guard_before_it_writes() {
         Some(new.as_str())
     );
 }
+
+/// A launch records its marker again under its store lock, and a tree gone by then is an error
+/// naming it, the tree not made again.
+#[test]
+fn a_launch_holds_the_tree_it_provisioned_or_says_it_is_gone() {
+    let tmp = crate::testutil::TmpDir::new();
+    let tree = tmp.path().join("sha256-aa");
+    let rootfs = tree.join("rootfs");
+    std::fs::create_dir_all(&rootfs).unwrap();
+    std::fs::create_dir_all(tree.join(ROOTS_DIR)).unwrap();
+    hold(&rootfs, "proj0001").unwrap();
+    assert!(tree.join(ROOTS_DIR).join("proj0001").is_file());
+
+    std::fs::remove_dir_all(&tree).unwrap();
+    let gone = hold(&rootfs, "proj0001").unwrap_err();
+    assert!(
+        gone.to_string().contains(&rootfs.display().to_string()),
+        "{gone}"
+    );
+    assert!(!tree.exists(), "the tree was made again");
+
+    // A root still there whose markers went: gone all the same, and no directory made for them.
+    std::fs::create_dir_all(&rootfs).unwrap();
+    let gone = hold(&rootfs, "proj0001").unwrap_err();
+    assert!(gone.to_string().contains("was removed"), "{gone}");
+    assert!(!tree.join(ROOTS_DIR).exists());
+
+    // Markers still there whose root went, as a removal under way leaves them: gone, no marker.
+    std::fs::remove_dir_all(&tree).unwrap();
+    std::fs::create_dir_all(tree.join(ROOTS_DIR)).unwrap();
+    let gone = hold(&rootfs, "proj0001").unwrap_err();
+    assert!(gone.to_string().contains("was removed"), "{gone}");
+    assert!(!tree.join(ROOTS_DIR).join("proj0001").exists());
+}
+
+/// The launch records its marker again once it holds its project's store lock, not before: a
+/// sweep keeps the marker of a project whose lock is held, and one written before may be gone.
+#[test]
+fn a_launch_holds_its_distribution_tree_once_its_store_is_locked() {
+    let text = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sandbox/launch/build.rs"),
+    )
+    .expect("the launch's source");
+    let production = crate::testutil::production_half(&text);
+    let locked = production
+        .find("hold_project_store(")
+        .expect("the launch takes its store lock");
+    let held = production
+        .find("distro::store::hold(")
+        .expect("the launch holds its distribution tree");
+    assert!(locked < held, "the tree is held before the store lock is");
+    let arm = &production[held..];
+    let arm = &arm[..arm
+        .find("\n    }\n")
+        .expect("the arm that holds the tree ends")];
+    assert!(
+        arm.contains("return Err("),
+        "a tree gone by then lets the launch go on: {arm}"
+    );
+}
