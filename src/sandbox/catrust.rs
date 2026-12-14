@@ -103,8 +103,9 @@ pub(crate) fn wrap(
          [ -f \"$DB/cert9.db\" ] || '{c}' -d \"sql:$DB\" -N --empty-password </dev/null 2>/dev/null || true\n\
          '{c}' -d \"sql:$DB\" -L 2>/dev/null | while read -r n _; do case \"$n\" in {nick}*) '{c}' -d \"sql:$DB\" -D -n \"$n\" </dev/null 2>/dev/null || true;; esac; done\n\
          '{c}' -d \"sql:$DB\" -A -n {nick} -t 'C,,' -i '{ca}' </dev/null 2>/dev/null || true\n\
-         exec \"$@\"",
+         {exec}",
         c = certutil.to_string_lossy(),
+        exec = super::binds::EXEC_COMMAND,
         mkdir = mkdir.to_string_lossy(),
         nick = CA_NICKNAME,
         ca = ca_cage_path,
@@ -113,7 +114,7 @@ pub(crate) fn wrap(
         bash.as_os_str().to_os_string(),
         OsString::from("-c"),
         OsString::from(script),
-        // `$0` — a label; the command is what remains, run via `exec "$@"`.
+        // `$0` — a label; the command is what remains, run via `exec -- "$@"`.
         OsString::from("sbx-ca-trust"),
     ];
     out.extend(cmd);
@@ -162,7 +163,11 @@ mod tests {
         // existing-db confirmation prompt can never hang a tty-less launch (the bug this guards).
         assert!(script.contains("[ -f \"$DB/cert9.db\" ] ||"));
         assert_eq!(script.matches("</dev/null").count(), 3);
-        assert!(script.trim_end().ends_with("exec \"$@\""));
+        assert!(
+            script
+                .trim_end()
+                .ends_with(crate::sandbox::binds::EXEC_COMMAND)
+        );
         // the label, then the command verbatim after it (positional, never in the script)
         assert_eq!(out[3], OsString::from("sbx-ca-trust"));
         assert_eq!(out[4], OsString::from("demo-app"));

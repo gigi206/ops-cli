@@ -358,9 +358,9 @@ fn gtk_theme_for(color_scheme: &str) -> Option<&'static str> {
 /// config and `portals.conf`, seed the host theme (when `color_scheme` is one of the names
 /// [`keyfile_body`] writes), start
 /// `dbus-daemon --fork` (which blocks until the socket is ready, then returns — no race), and
-/// `exec "$@"`. The command rides `"$@"` positionally, so nothing from it is re-parsed by the shell;
-/// every value baked into the script is an sbx-controlled store path or a fixed literal, and each
-/// path is written as one single-quoted word, so the shell reads it back as itself whatever it
+/// `exec -- "$@"`. The command rides `"$@"` positionally, so nothing from it is re-parsed by the
+/// shell; every value baked into the script is an sbx-controlled store path or a fixed literal, and
+/// each path is written as one single-quoted word, so the shell reads it back as itself whatever it
 /// holds. The heredoc bodies use a quoted delimiter so the shell performs no expansion on the
 /// (already-substituted) config. Pure over its inputs, so the shape is unit-tested without launching
 /// a cage, and the script it writes is run under `bash` with stand-ins for every program it names.
@@ -437,11 +437,12 @@ fn wrap_command_at(
     // deep-link handler the app registers (a `.desktop` with `MimeType=x-scheme-handler/<scheme>`,
     // e.g. an OAuth-callback scheme): the portal launches only an app in the *registered/recommended*
     // list, which `update-desktop-database` builds — the bare `mimeapps.list` default is not enough.
-    // The app writes its `.desktop` in its OWN command preamble (which `exec "$@"` runs AFTER this),
-    // then opens the URL only much later (at login), so a short bounded retry catches the file whenever
-    // it lands. Best-effort, never blocks; the background job dies with the cage (its PID-1 reaper).
-    // Silent, unlike the steps below: before the app registers a handler there is no directory to
-    // index, and the indexer fails on that, which is every launch of an app that registers none.
+    // The app writes its `.desktop` in its OWN command preamble (which `exec -- "$@"` runs AFTER
+    // this), then opens the URL only much later (at login), so a short bounded retry catches the
+    // file whenever it lands. Best-effort, never blocks; the background job dies with the cage (its
+    // PID-1 reaper). Silent, unlike the steps below: before the app registers a handler there is no
+    // directory to index, and the indexer fails on that, which is every launch of an app that
+    // registers none.
     let index = format!(
         "( for _ in 1 2 3; do {udd} \"$HOME/.local/share/applications\" >/dev/null 2>&1; \
          {sleep} 1; done ) &\n",
@@ -451,7 +452,7 @@ fn wrap_command_at(
     // daemon has read the passphrase and forked, but before it claims `org.freedesktop.secrets`,
     // which it does from its main loop: the name is not on the bus when the foreground process
     // exits. So the preamble then waits for the name to have an owner, asking the bus through the
-    // `dbus-send` beside the daemon, for at most five seconds, and the app that `exec "$@"` runs
+    // `dbus-send` beside the daemon, for at most five seconds, and the app that `exec -- "$@"` runs
     // next finds the service there. The passphrase arrives on stdin (never in the argv a `[proc]`
     // lens would record), and `--components=secrets` starts only the Secret Service: no ssh-agent
     // (sbx brokers that one), no PKCS#11. The keyring file lands in the app's isolated home, so a
@@ -662,7 +663,11 @@ mod tests {
             "the indexer must be backgrounded: {script}"
         );
         // the command runs as "$@", never spliced into the script text
-        assert!(script.trim_end().ends_with("exec \"$@\""));
+        assert!(
+            script
+                .trim_end()
+                .ends_with(crate::sandbox::binds::EXEC_COMMAND)
+        );
         assert_eq!(argv[3], OsString::from("sbx-incage-portal"));
         assert_eq!(argv[4], OsString::from("demo-app"));
         assert_eq!(argv[5], OsString::from("--flag"));
@@ -670,7 +675,7 @@ mod tests {
 
     /// The Secret Service is what several Electron apps now consult before they finish rendering, so
     /// the preamble must start it — after the bus that carries it — and wait until it owns its name,
-    /// so the app `exec "$@"` runs next cannot beat it there.
+    /// so the app `exec -- "$@"` runs next cannot beat it there.
     #[test]
     fn the_preamble_starts_the_keyring_after_the_bus_and_waits_for_it() {
         let argv = wrap_command(
@@ -862,8 +867,8 @@ mod tests {
                 .stdin(std::process::Stdio::null()),
             "the portal preamble",
         );
-        // The indexer runs three times in the background, after `exec "$@"` has ended the script;
-        // its last run is the last line any stand-in writes.
+        // The indexer runs three times in the background, after `exec -- "$@"` has ended the
+        // script; its last run is the last line any stand-in writes.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let read = || std::fs::read_to_string(&log).unwrap_or_default();
         while read().matches("update-desktop-database ").count() < 3

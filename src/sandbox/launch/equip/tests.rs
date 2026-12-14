@@ -160,7 +160,11 @@ fn wrap_autoequip_passes_tokens_and_command_positionally() {
     // The project's lane equips the project's own mise file, so it runs where that file is.
     assert!(!script.contains(MISE_OUTSIDE_PROJECT), "{script}");
     assert!(script.contains("shift 2;"));
-    assert!(script.trim_end().ends_with("exec \"$@\""));
+    assert!(
+        script
+            .trim_end()
+            .ends_with(crate::sandbox::binds::EXEC_COMMAND)
+    );
     assert!(
         !script.contains("rm -rf"),
         "a hostile token must never be interpolated into the script: {script}"
@@ -182,7 +186,8 @@ fn wrap_autoequip_passes_tokens_and_command_positionally() {
 /// at every launch for a tool the cage already has. Run with a stand-in mise whose `where` resolves
 /// only the tokens `$SBX_TEST_PRESENT` names, so the test sees which tokens reach `install`. Each
 /// form ends with a `mise reshim`, the step that puts a tool resolved from a shared pool on the
-/// cage's `PATH` when nothing is installed.
+/// cage's `PATH` when nothing is installed. The command after them is run as a program even when
+/// its first word starts with a dash.
 #[test]
 fn the_project_lane_installs_only_the_tokens_mise_where_does_not_resolve() {
     let bash = PathBuf::from("/bin/bash");
@@ -268,6 +273,33 @@ fn the_project_lane_installs_only_the_tokens_mise_where_does_not_resolve() {
             "present: {present:?}"
         );
     }
+    let argv = wrap_mise_equip(
+        Path::new("./mise"),
+        &bash,
+        EquipVerb::InstallMissing {
+            suggest_project_pool: false,
+        },
+        &tokens,
+        None,
+        false,
+        vec![OsString::from("--nope")],
+    );
+    let out = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(dir.path())
+        .env("SBX_TEST_RECORD", dir.path().join("record"))
+        .env(
+            "SBX_TEST_PRESENT",
+            "core:demo-runtime@2 aqua:example/demo-tool@latest npm:broken-lookup@1.0",
+        )
+        .output()
+        .expect("run the generated equip script");
+    assert_eq!(
+        out.status.code(),
+        Some(127),
+        "a dash-led command is looked up as a program: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// A global app that does not read the project's pool is told, when an install of the project's
@@ -458,7 +490,11 @@ fn wrap_mise_equip_pins_the_app_global_data_dir_for_the_global_lane() {
         "the global lane must pin the app-global data dir: {script}"
     );
     // the pin is only on the equip command, not the exec'd command
-    assert!(script.trim_end().ends_with("exec \"$@\""));
+    assert!(
+        script
+            .trim_end()
+            .ends_with(crate::sandbox::binds::EXEC_COMMAND)
+    );
     // the token still rides positionally
     assert_eq!(argv[4], OsString::from("aqua:example/demo-tool"));
 }
@@ -952,7 +988,11 @@ fn wrap_flake_equip_passes_quads_and_command_positionally() {
         );
     }
     assert!(script.contains("shift 4"));
-    assert!(script.trim_end().ends_with("exec \"$@\""));
+    assert!(
+        script
+            .trim_end()
+            .ends_with(crate::sandbox::binds::EXEC_COMMAND)
+    );
     assert!(
         !script.contains("rm -rf"),
         "a hostile ref must never be interpolated into the script: {script}"

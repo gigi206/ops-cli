@@ -137,7 +137,8 @@ pub(super) fn compose_startup_cmd(
             script.push_str(&service_lines(name, svc));
         }
     }
-    script.push_str("exec \"$@\"\n");
+    script.push_str(crate::sandbox::binds::EXEC_COMMAND);
+    script.push('\n');
     let mut out: Vec<OsString> = vec![
         OsString::from("bash"),
         OsString::from("-c"),
@@ -151,10 +152,10 @@ pub(super) fn compose_startup_cmd(
 
 /// The install steps alone, as a cage command — what `sbx upgrade provision` runs.
 ///
-/// The same chain the launch composes, minus the `exec "$@"` tail: the point of an upgrade run is
-/// the install, and running the agent afterwards would turn a version roll into a launch. The steps
-/// see the app's own cage (its home, packages, egress and environment), so what they install is
-/// what the next launch finds; `SBX_UPGRADE` is what tells them to re-install rather than honor
+/// The same chain the launch composes, minus the `exec -- "$@"` tail: the point of an upgrade run
+/// is the install, and running the agent afterwards would turn a version roll into a launch. The
+/// steps see the app's own cage (its home, packages, egress and environment), so what they install
+/// is what the next launch finds; `SBX_UPGRADE` is what tells them to re-install rather than honor
 /// their own "already installed" guard, and it is set by the caller, not here.
 pub(super) fn provision_only_cmd(provisions: &[crate::config::BundleProvision]) -> Vec<OsString> {
     vec![

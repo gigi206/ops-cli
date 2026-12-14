@@ -259,14 +259,14 @@ impl Drop for ExecObserver {
 /// last tick, or that now runs another program, and is not launch plumbing. `seen` holds what the
 /// last tick saw, each live pid with the name it ran under, and is brought up to `table`.
 ///
-/// A process that runs another program in place (`execve`, as `exec "$@"` in a wrapper does) keeps
-/// its pid, and the kernel renames it after the program: its `comm` is what tells the two apart,
-/// where a pid alone would report the wrapper and never the program it became. The name, rather
-/// than the command line, because a process that has exited and is not yet reaped has no command
-/// line left, and would read as another program on every tick it is caught in that state. A name
-/// that could not be read is no change either: [`observe::read_proc_table`] leaves it empty for a
-/// process that went between the listing and the read. A program that runs another under the same
-/// name in place is not told apart, and neither is a process that renames itself
+/// A process that runs another program in place (`execve`, as `exec -- "$@"` in a wrapper does)
+/// keeps its pid, and the kernel renames it after the program: its `comm` is what tells the two
+/// apart, where a pid alone would report the wrapper and never the program it became. The name,
+/// rather than the command line, because a process that has exited and is not yet reaped has no
+/// command line left, and would read as another program on every tick it is caught in that state. A
+/// name that could not be read is no change either: [`observe::read_proc_table`] leaves it empty
+/// for a process that went between the listing and the read. A program that runs another under the
+/// same name in place is not told apart, and neither is a process that renames itself
 /// (`prctl(PR_SET_NAME)`), which is reported again under the name it took.
 ///
 /// `seen` holds only the pids still alive at the last tick, not every pid ever observed. Two

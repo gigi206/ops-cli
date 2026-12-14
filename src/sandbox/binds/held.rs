@@ -60,7 +60,7 @@ while [ "$n" -gt 0 ]; do
   shift 3
   n=$((n - 1))
 done
-exec "$@"
+exec -- "$@"
 "#;
 
 /// The argument list that has the cage check, before it runs its command, that each held source it

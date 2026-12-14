@@ -652,7 +652,7 @@ pub(crate) fn wrap_command(
             port = f.cage_port,
         ));
     }
-    // Share the `bash -c '<preamble> exec "$@"'` assembly with the egress forwarder — same
+    // Share the `bash -c '<preamble> exec -- "$@"'` assembly with the egress forwarder — same
     // positional-argv, exec-the-command shape, only the socat preamble differs.
     super::egress::wrap_background(bash, &preamble, "sbx-forward", cmd)
 }
@@ -1032,7 +1032,7 @@ mod tests {
     }
 
     /// `wrap_command` backgrounds one `socat UNIX-LISTEN … TCP-CONNECT 127.0.0.1:<port>` per
-    /// forward, then `exec "$@"`, with the command positional (never interpolated) and the `$0`
+    /// forward, then `exec -- "$@"`, with the command positional (never interpolated) and the `$0`
     /// label fixed.
     #[test]
     fn wrap_command_backgrounds_one_socat_per_port_then_execs_positionally() {
@@ -1059,7 +1059,11 @@ mod tests {
         assert!(script.contains("TCP-CONNECT:127.0.0.1:1455"));
         assert!(script.contains("UNIX-LISTEN:/tmp/sbx-forward/p-8080.sock,fork"));
         assert!(script.contains("TCP-CONNECT:127.0.0.1:8080"));
-        assert!(script.trim_end().ends_with("exec \"$@\""));
+        assert!(
+            script
+                .trim_end()
+                .ends_with(crate::sandbox::binds::EXEC_COMMAND)
+        );
         // `$0` label, then the command positionally — nothing interpolated into the script.
         assert_eq!(out[3], OsString::from("sbx-forward"));
         assert_eq!(out[4], OsString::from("demo-app"));

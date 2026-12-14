@@ -64,6 +64,16 @@ pub(super) const LOADER_DEST: &str = "/lib64/ld-linux-x86-64.so.2";
 /// running cage (an absolute path that resolves in the cage's own mount namespace).
 pub(crate) const SANDBOX_BASH: &str = "/bin/bash";
 
+/// The line a cage wrapper ends on: it runs the command riding `"$@"` in place of the wrapper's
+/// shell, so the command keeps the pid, the signals and the exit status.
+///
+/// The `--` ends `exec`'s own options. Without it, bash reads a command whose first word starts
+/// with a dash as options of `exec`: `-c` empties the command's environment, `-l` and `-a`
+/// change its `argv[0]`, and any other dash-led word is refused as an invalid option, exit 2. With
+/// it, that word is looked up as a program like any other, which is what `sbx run --` promises;
+/// every wrapper runs under bash, as the `exec` of dash does not take the `--`.
+pub(crate) const EXEC_COMMAND: &str = "exec -- \"$@\"";
+
 /// The in-sandbox `/usr/bin/env`, synthesised as a symlink to coreutils' `env`. An
 /// interpreted tool's `#!/usr/bin/env <interp>` shebang resolves through it (a hermetic
 /// cage has no host `/usr`). With `/bin/sh` and `/bin/bash` these are the three FHS

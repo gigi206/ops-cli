@@ -28,7 +28,7 @@ fn install_steps_run_in_order_ahead_of_the_command_and_stop_the_chain_on_failure
          {script}"
     );
     assert!(
-        script.ends_with("exec \"$@\"\n"),
+        script.ends_with(&format!("{}\n", crate::sandbox::binds::EXEC_COMMAND)),
         "the app's command runs last, and as exec: {script}"
     );
     // The app's argv is positional, never pasted into the script: `$0` then the command.
@@ -95,7 +95,9 @@ fn a_service_starts_after_the_install_and_before_the_command() {
     let script = out[2].to_string_lossy().to_string();
     let install = script.find("install-it").expect("the install step runs");
     let start = script.find("'chroma' 'run'").expect("the service starts");
-    let exec = script.find("exec \"$@\"").expect("the command runs");
+    let exec = script
+        .find(crate::sandbox::binds::EXEC_COMMAND)
+        .expect("the command runs");
     assert!(
         install < start && start < exec,
         "install, then service, then command: {script}"
@@ -213,7 +215,7 @@ fn an_enable_condition_decides_before_the_script_is_written_not_inside_it() {
     assert!(!script.contains("( 'a' )"), "`!= 0` is off now: {script}");
     assert!(script.contains("( 'b' )"), "`== on` is on now: {script}");
     assert!(
-        script.ends_with("exec \"$@\"\n"),
+        script.ends_with(&format!("{}\n", crate::sandbox::binds::EXEC_COMMAND)),
         "a gated-out service changes nothing else about the launch: {script}"
     );
 }
@@ -320,7 +322,7 @@ fn a_readiness_gate_waits_for_the_port_then_starts_the_app_regardless() {
         "expiry names the service and continues: {script}"
     );
     assert!(
-        script.ends_with("exec \"$@\"\n"),
+        script.ends_with(&format!("{}\n", crate::sandbox::binds::EXEC_COMMAND)),
         "the command still runs after an expired gate: {script}"
     );
 }

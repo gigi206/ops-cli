@@ -3702,6 +3702,36 @@ fn a_bind_source_that_gained_a_link_refuses_the_launch_and_names_the_bind() {
     );
 }
 
+/// The line every cage wrapper ends on runs a command whose first word starts with a dash as a
+/// program of that name, as `sbx run --` promises: bash's `exec` would otherwise read `-c` as an
+/// emptied environment, `-l` and `-a` as a changed `argv[0]`, and refuse any other such word.
+#[test]
+fn the_wrapper_tail_runs_a_dash_led_command_as_a_program() {
+    let bash = crate::pathfind::find_on_path("bash").expect("bash on PATH");
+    for cmd in [
+        &["--nope"][..],
+        &["-c", "true"],
+        &["-l", "true"],
+        &["-a", "label", "true"],
+    ] {
+        let out = std::process::Command::new(&bash)
+            .args(["-c", super::EXEC_COMMAND, "sbx-test"])
+            .args(cmd)
+            .output()
+            .expect("run bash");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(127),
+            "{cmd:?} ran as something else: {stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("{}: not found", cmd[0])),
+            "{cmd:?} is looked up as a program: {stderr}"
+        );
+    }
+}
+
 /// The check the cage runs first hands the command on, whole, while each held source the cage sees
 /// shows the object held at its path, and exits 125 naming the bind, before the command prints
 /// anything, once one shows another object or nothing. It follows the object, not the name: the
@@ -3776,6 +3806,9 @@ fn the_cage_runs_its_command_only_while_each_held_source_is_the_object_held() {
         (Some(0), "ran|with two words|"),
         "{stderr}"
     );
+    // A command whose first word starts with a dash is a program like any other.
+    let (code, _, stderr) = run(&check, &["--nope"]);
+    assert_eq!(code, Some(127), "{stderr}");
 
     // The directory replaced by another at the same path, as a parent swapped while bwrap set the
     // cage up leaves it.

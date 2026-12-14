@@ -819,7 +819,7 @@ pub(crate) fn ssh_config_contents(socat: &Path, connect_only: &[ConnectOnly]) ->
     Some(out)
 }
 
-/// Assemble the `bash -c '<preamble> exec "$@"'` forwarder wrapper shared by the egress and
+/// Assemble the `bash -c '<preamble> exec -- "$@"'` forwarder wrapper shared by the egress and
 /// the host→cage forward ([`super::forward`]) socat bridges: `preamble` backgrounds the socat(s) (it must end
 /// with a trailing `& `), `label` is the `$0`, and `cmd` rides `"$@"` **positionally** so nothing
 /// the agent controls is ever interpolated into the script (no shell injection, non-UTF-8 argv
@@ -831,7 +831,7 @@ pub(super) fn wrap_background(
     label: &str,
     cmd: Vec<OsString>,
 ) -> Vec<OsString> {
-    let script = format!("{preamble}exec \"$@\"");
+    let script = format!("{preamble}{}", super::binds::EXEC_COMMAND);
     let mut out = vec![
         bash.as_os_str().to_os_string(),
         OsString::from("-c"),
@@ -2279,7 +2279,7 @@ mod tests {
         assert!(script.contains(&format!("TCP-LISTEN:{CAGE_PROXY_PORT}")));
         assert!(script.contains(&format!("UNIX-CONNECT:{CAGE_UDS}")));
         // the command is positional, after the `$0` label — never interpolated into the script.
-        assert!(script.contains("exec \"$@\""));
+        assert!(script.contains(crate::sandbox::binds::EXEC_COMMAND));
         assert!(
             !script.contains("jq"),
             "the command must not be interpolated into the script"

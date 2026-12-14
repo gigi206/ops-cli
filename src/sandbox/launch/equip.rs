@@ -427,8 +427,9 @@ pub(super) fn wrap_mise_equip(
         }
     };
     let script = format!(
-        "{repair}{equip}; shift {shifted}; exec \"$@\"",
+        "{repair}{equip}; shift {shifted}; {exec}",
         shifted = n + 3 * m,
+        exec = crate::sandbox::binds::EXEC_COMMAND,
     );
     let mut out = vec![
         bash.as_os_str().to_os_string(),
@@ -520,8 +521,9 @@ pub(super) fn wrap_flake_equip(
          shift 4\n\
          n=$((n - 1))\n\
          done\n\
-         exec \"$@\"",
+         {exec}",
         dir = shell_quote(&flake_dir.to_string_lossy()),
+        exec = crate::sandbox::binds::EXEC_COMMAND,
         nix = shell_quote(&nix.to_string_lossy()),
         mkdir = shell_quote(&mkdir.to_string_lossy()),
         touch = shell_quote(&touch.to_string_lossy()),

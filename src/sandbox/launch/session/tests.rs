@@ -270,7 +270,7 @@ fn attach_argv_with_no_command_is_the_interactive_rc_shell() {
 
 #[test]
 fn attach_argv_with_a_command_runs_it_positionally_through_bash() {
-    // The command is passed positionally after `bash -c 'exec "$@"' bash`, so bash resolves it
+    // The command is passed positionally after `bash -c 'exec -- "$@"' bash`, so bash resolves it
     // on the cage PATH and execs it in place — and no argument is ever interpreted as shell
     // syntax (the injection guard: a value like `; rm -rf /` is one literal argv element).
     let cmd = vec![
@@ -284,7 +284,7 @@ fn attach_argv_with_a_command_runs_it_positionally_through_bash() {
         vec![
             binds::SANDBOX_BASH.to_string(),
             "-c".to_string(),
-            "exec \"$@\"".to_string(),
+            binds::EXEC_COMMAND.to_string(),
             "bash".to_string(),
             "grep".to_string(),
             "-n".to_string(),

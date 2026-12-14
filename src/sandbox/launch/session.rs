@@ -176,7 +176,7 @@ pub(crate) fn attach(id: &str, cmd: &[OsString]) -> ExitCode {
     }
 
     // The in-cage argv: the interactive rc shell for a bare attach, or the command run through
-    // `bash -c 'exec "$@"'` so bash resolves it on the cage PATH and execs it in place.
+    // `bash -c 'exec -- "$@"'` so bash resolves it on the cage PATH and execs it in place.
     let argv_owned = match attach_argv(cmd) {
         Ok(a) => a,
         Err(e) => {
@@ -211,11 +211,12 @@ pub(crate) fn attach(id: &str, cmd: &[OsString]) -> ExitCode {
 
 /// Build the in-cage argv for an attach. With no command this is the interactive shell reading the
 /// in-cage rc (mise activation + the `(sbx-<slug>)` prompt), exactly like an interactive `sbx run`. With a
-/// command it is `bash -c 'exec "$@"' bash <cmd> [args…]`: bash resolves `<cmd>` on the cage PATH
-/// (from the cage environment passed as its `envp`) and execs it **in place**, so the command's
-/// exit status propagates; the command is passed **positionally** (`"$@"`), so no argument is ever
-/// interpreted as shell syntax — zero injection surface. `/bin/bash` and the rc are absolute cage
-/// paths that resolve in the cage's own mount namespace once the child has entered it.
+/// command it is `bash -c 'exec -- "$@"' bash <cmd> [args…]`: bash resolves `<cmd>` on the cage
+/// PATH (from the cage environment passed as its `envp`) and execs it **in place**, so the
+/// command's exit status propagates; the command is passed **positionally** (`"$@"`), so no
+/// argument is ever interpreted as shell syntax — zero injection surface. `/bin/bash` and the rc
+/// are absolute cage paths that resolve in the cage's own mount namespace once the child has
+/// entered it.
 fn attach_argv(cmd: &[OsString]) -> io::Result<Vec<CString>> {
     if cmd.is_empty() {
         return Ok(vec![
@@ -227,7 +228,7 @@ fn attach_argv(cmd: &[OsString]) -> io::Result<Vec<CString>> {
     let mut argv = vec![
         cstring(binds::SANDBOX_BASH.as_bytes())?,
         cstring(b"-c")?,
-        cstring(b"exec \"$@\"")?,
+        cstring(binds::EXEC_COMMAND.as_bytes())?,
         cstring(b"bash")?,
     ];
     for arg in cmd {
@@ -252,7 +253,7 @@ fn supervise_attach(
     let filters =
         crate::sandbox::seccomp::filter_bytes(&crate::sandbox::seccomp::SeccompPolicy::default());
 
-    // argv: prebuilt by `attach_argv` (the interactive rc shell, or `bash -c 'exec "$@"' …`),
+    // argv: prebuilt by `attach_argv` (the interactive rc shell, or `bash -c 'exec -- "$@"' …`),
     // resolving in the cage's own mount namespace once the child has entered it.
     let mut argv: Vec<*const libc::c_char> = argv_owned.iter().map(|c| c.as_ptr()).collect();
     argv.push(std::ptr::null());
