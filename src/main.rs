@@ -1169,7 +1169,19 @@ fn format_log_time(at_epoch_ms: u128) -> String {
 /// would bless the mise file with it, and that file is not sbx's to approve on the user's behalf
 /// (see [`local_save_permitted`]). Telling that user their missing file "is not trusted" would name
 /// the wrong file and offer a command they cannot run.
+///
+/// Both give way to a third, a config whose path can hold no trust
+/// ([`trust::records_trust_for`]): `sbx trust` refuses such a path, so the refusal names what
+/// edits the file without re-trusting it instead.
 fn local_save_refusal(path: &Path, exists: bool) -> String {
+    if !trust::records_trust_for(path) {
+        return format!(
+            "{} can hold no trust, its path not being valid UTF-8, and a `--local` write \
+             re-trusts the file it changes — use `sbx config add` or `sbx config rm`, without \
+             `--trust`, or edit it by hand",
+            diag::visible_path(path)
+        );
+    }
     if !exists {
         let names = trust::mise_files_for(path)
             .iter()
@@ -1224,13 +1236,13 @@ pub(crate) fn local_save_permitted(exists: bool, state: trust::TrustState, has_m
 }
 
 /// Refuse a `--local` write to the project config at `path` when sbx records no trust for that path
-/// (one that is not valid UTF-8, see [`trust::marker_path`]): the write would land, the re-trust
-/// that must follow it would fail, and what it added would never take effect. Checked before the
-/// trust gate, whose refusal of such a config would send the user to `sbx trust`, which refuses the
-/// path too. Operational, code `1`, as an unresolvable trust store is, and it names the scope that
-/// works.
-fn refuse_an_untrustable_local_config(store: &Path, path: &Path) -> Result<(), (u8, String)> {
-    if trust::marker_path(store, path).is_some() {
+/// (one that is not valid UTF-8, see [`trust::records_trust_for`]): the write would land, the
+/// re-trust that must follow it would fail, and what it added would never take effect. Checked
+/// before the trust gate, which sends nobody to `sbx trust` on such a path either
+/// ([`local_save_refusal`]). Operational, code `1`, as an unresolvable trust store is, and it
+/// names the scope that works.
+fn refuse_an_untrustable_local_config(path: &Path) -> Result<(), (u8, String)> {
+    if trust::records_trust_for(path) {
         return Ok(());
     }
     Err((
@@ -1257,7 +1269,7 @@ fn precheck_local_save(cwd: &Path) -> Result<(), (u8, String)> {
             .to_string(),
     ))?;
     let path = manage::scope_path(&Scope::Local, cwd).map_err(|e| (1, e.to_string()))?;
-    refuse_an_untrustable_local_config(&store, &path)?;
+    refuse_an_untrustable_local_config(&path)?;
     // Read once and handed to both. The gate decides on whether the file is there and the refusal
     // names why, so two reads straddling a file being created or removed would print a reason for a
     // state other than the one that was judged — "there is no config yet" against a path that now
@@ -1437,7 +1449,7 @@ fn open_rule_write<'a>(
     let store = if matches!(scope, Scope::Local) {
         let store = trust::default_store_dir().ok_or((1, no_store.to_string()))?;
         if needs_trust {
-            refuse_an_untrustable_local_config(&store, &path)?;
+            refuse_an_untrustable_local_config(&path)?;
         }
         // One read for the gate, the refusal and the write's admission: whether the file exists is
         // answered by the read the verdict was computed over, and the write is held to it. The mise
@@ -1761,14 +1773,23 @@ fn persist_fs_mask(
     {
         ensure_admitted(&path)?;
         trust::trust_written(store, &path, written.text.as_bytes(), mise).map_err(|e| {
-            (
-                1,
+            // A mask applies from an untrusted project, so on a path that can hold no trust it
+            // is in force all the same, and `sbx trust` would refuse the path too.
+            let message = if trust::records_trust_for(&path) {
                 format!(
                     "wrote the mask but could not re-trust {e} — run `sbx trust {}` so the rest of \
                      the file takes effect",
                     config::PROJECT_CONFIG
-                ),
-            )
+                )
+            } else {
+                format!(
+                    "wrote the mask, which applies without trust, but {} can hold no trust, its \
+                     path not being valid UTF-8, so the file's other security fields never take \
+                     effect",
+                    diag::visible_path(&path)
+                )
+            };
+            (1, message)
         })?;
     }
 
@@ -2955,19 +2976,14 @@ mod tests {
     #[test]
     fn a_local_config_no_trust_can_be_recorded_for_is_refused_naming_global() {
         use std::os::unix::ffi::OsStrExt as _;
-        let store = crate::testutil::TmpDir::new();
         let project = crate::testutil::TmpDir::new();
         let text = project.path().join(".sbx.toml");
-        assert_eq!(
-            refuse_an_untrustable_local_config(store.path(), &text),
-            Ok(())
-        );
+        assert_eq!(refuse_an_untrustable_local_config(&text), Ok(()));
         let not_text = project
             .path()
             .join(std::ffi::OsStr::from_bytes(b"p\xff"))
             .join(".sbx.toml");
-        let Err((code, message)) = refuse_an_untrustable_local_config(store.path(), &not_text)
-        else {
+        let Err((code, message)) = refuse_an_untrustable_local_config(&not_text) else {
             panic!("a path that is not text is refused");
         };
         assert_eq!(code, 1);

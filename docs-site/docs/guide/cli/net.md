@@ -128,7 +128,10 @@ written, as [`rules`](#sbx-net-rules) lists it.
 Same scope vocabulary and the same trust gate as the add verbs: editing the project
 `.sbx.toml` re-trusts it, and only when something actually changed, while the global config
 and an `-a <name>` app profile are trusted by location. Removing a rule that is not there is
-a reported no-op rather than an error, so re-running a removal is safe.
+a reported no-op rather than an error, so re-running a removal is safe. A project whose
+path is not UTF-8 text can record no trust: an add is refused there before anything is
+written, while a removal finds no config to edit or meets the gate, whose refusal names
+`sbx config rm`, which edits the file without re-trusting it.
 
 The **posture is left alone**. `allow` sets one because a rule written without a posture
 decides nothing, while taking a rule out cannot leave that inert state behind. Removing the

@@ -1776,6 +1776,9 @@ fn a_local_save_in_a_project_whose_path_is_not_text_refuses_before_it_answers_or
     std::fs::create_dir(&configured).unwrap();
     let config = "[network]\nmode = \"ask\"\n";
     std::fs::write(configured.join(".sbx.toml"), config).unwrap();
+    let beside_mise = fx.proj.path().join(std::ffi::OsStr::from_bytes(b"p\xfd"));
+    std::fs::create_dir(&beside_mise).unwrap();
+    std::fs::write(beside_mise.join("mise.toml"), "[tools]\n").unwrap();
 
     // A live session of the fresh project with one request parked: a drain there answers it.
     let pid = std::process::id();
@@ -1837,6 +1840,31 @@ fn a_local_save_in_a_project_whose_path_is_not_text_refuses_before_it_answers_or
         })
         .collect();
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+    // Beside the config, or beside a mise file with no config yet, a write that goes on as before
+    // still meets the trust gate, whose re-trust such a path cannot take: the refusal names what
+    // edits the file, not `sbx trust`.
+    let gated: Vec<String> = [
+        (&configured, &["fs", "deny", "other", "--local"][..]),
+        (&configured, &["net", "unallow", "b.com", "--local"]),
+        (&beside_mise, &["fs", "deny", "other", "--local"]),
+    ]
+    .into_iter()
+    .filter_map(|(dir, args)| {
+        let out = fx.run_in(dir, args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        (out.status.code() != Some(2)
+            || err.contains("sbx trust")
+            || !err.contains("sbx config add"))
+        .then(|| {
+            format!(
+                "{args:?} in {}: exit {:?}\n{err}",
+                dir.display(),
+                out.status.code()
+            )
+        })
+    })
+    .collect();
+    assert!(gated.is_empty(), "{}", gated.join("\n"));
     assert!(
         !fresh.join(".sbx.toml").exists(),
         "a rule was written where no trust can be recorded"
@@ -1845,6 +1873,23 @@ fn a_local_save_in_a_project_whose_path_is_not_text_refuses_before_it_answers_or
         std::fs::read_to_string(configured.join(".sbx.toml")).unwrap(),
         config
     );
+    assert!(
+        !beside_mise.join(".sbx.toml").exists(),
+        "a mask was written beside a mise file no trust can be recorded for"
+    );
+    // The way out those refusals name: `config add` and `config rm` edit the file and leave its
+    // trust alone.
+    for (args, kept) in [
+        (["config", "add", "fs.deny", "other"], true),
+        (["config", "rm", "fs.deny", "other"], false),
+    ] {
+        let out = fx.run_in(&configured, &args);
+        let text = std::fs::read_to_string(configured.join(".sbx.toml")).unwrap();
+        assert!(
+            out.status.success() && text.contains("other") == kept,
+            "{args:?}: {out:?}\n{text}"
+        );
+    }
 
     // What takes effect without trust is not refused: a removal adds nothing, and is a no-op where
     // there is no config, and an `[fs]` mask is honoured from an untrusted project too.
@@ -1855,7 +1900,10 @@ fn a_local_save_in_a_project_whose_path_is_not_text_refuses_before_it_answers_or
     );
     let masked = fx.run_in(&fresh, &["fs", "deny", "secret", "--local"]);
     let err = String::from_utf8_lossy(&masked.stderr);
-    assert!(!err.contains("never take effect"), "{err}");
+    assert!(
+        !err.contains("sbx trust") && err.contains("applies without trust"),
+        "{err}"
+    );
     assert!(
         std::fs::read_to_string(fresh.join(".sbx.toml")).is_ok_and(|c| c.contains("secret")),
         "the mask was not written: {err}"

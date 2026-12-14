@@ -290,7 +290,10 @@ written in. The `<rule>` is an exact-string match of what was written. Same scop
 vocabulary and the same trust gate as the add verbs: editing the project `.sbx.toml`
 re-trusts it, and only when something actually changed, while the global config and an
 `-a <name>` app profile are trusted by location. Removing a rule that is not there is a
-reported no-op rather than an error.
+reported no-op rather than an error. A project whose path is not UTF-8 text can record no
+trust: an add is refused there before anything is written, while a removal finds no config
+to edit or meets the gate, whose refusal names `sbx config rm`, which edits the file without
+re-trusting it.
 
 The **posture is left alone**. The add verbs refuse a rule that would sit inert under the
 current mode, because writing one would silently decide nothing; taking a rule out cannot

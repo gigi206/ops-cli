@@ -715,6 +715,14 @@ fn canonical_string(config_path: &Path) -> Option<String> {
         .ok()
 }
 
+/// Whether sbx can record trust for the config at `config_path`: not when its canonical path is not
+/// valid UTF-8 ([`marker_path`] says why). A verb that writes a project config and re-trusts it
+/// asks this, so that it neither writes what could never take effect nor points at `sbx trust`,
+/// which refuses such a path.
+pub(crate) fn records_trust_for(config_path: &Path) -> bool {
+    canonical_string(config_path).is_some()
+}
+
 /// The canonical location of the config file at `config_path`, which [`canonical_string`] keys a
 /// trust marker on. Kept as a path, so a name that is not UTF-8 reaches a caller whole.
 ///

@@ -60,6 +60,10 @@ the mask takes effect on the next launch; the global config and app profiles are
 location. That gate is about the re-trust and not about the mask: a project trust marker covers the
 whole file, so blessing it for one appended line would also bless the `binds` and `network` beside
 it. `[fs]` itself is honored from an untrusted project, because a mask can only take access away.
+A project whose path is not UTF-8 text can record no trust. With neither a config nor a mise file,
+the mask is still written and applies, and the command exits 1 because the re-trust failed;
+otherwise the gate refuses the write, and `sbx config add fs.deny` or `sbx config rm fs.deny`,
+which edit the file without re-trusting it, are the way to change it.
 
 ### There is no `--session` form, and no `rules`
 
