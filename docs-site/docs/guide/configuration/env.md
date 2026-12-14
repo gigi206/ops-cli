@@ -121,8 +121,11 @@ few structural keys:
   `JDK_JAVA_OPTIONS`, `DOTNET_STARTUP_HOOKS`, each honored before `main`.
 - A shell startup file by another name, and the shell itself: `ZDOTDIR` (the directory
   zsh reads its startup files from), `KSH_ENV` (ksh's `ENV`), and `SHELL`.
-- The directory half of OpenSSL's trust anchors: `SSL_CERT_DIR`. The file-valued names
-  are covered by the CA-bundle set below.
+- The directory half of OpenSSL's trust anchors: `SSL_CERT_DIR`, and git's spelling of it,
+  `GIT_SSL_CAPATH`, with `GIT_SSL_NO_VERIFY`, which turns git's verification off. The
+  file-valued names are covered by the CA-bundle set below. A client's own verification is
+  all there is wherever sbx does not terminate the TLS: under `network = "shared"`, and on a
+  host a `tcp://` rule splices.
 - The two XDG base directories the in-cage portal resolves a URI scheme through:
   `XDG_DATA_HOME` and `XDG_CONFIG_HOME`. When `[open]` declares handlers, sbx freezes
   the route by binding the generated desktop entry and `mimeapps.list` read-only at the

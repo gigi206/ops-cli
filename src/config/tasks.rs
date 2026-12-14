@@ -1186,6 +1186,9 @@ const REFUSED_ENV_NAMES: &[&str] = &[
     // The directory half of OpenSSL's trust anchors; the file-valued names are the ones
     // egress sets, matched in `validate_env_name`.
     "SSL_CERT_DIR",
+    // git's spelling of that directory, and git's switch that turns its verification off.
+    "GIT_SSL_CAPATH",
+    "GIT_SSL_NO_VERIFY",
 ];
 
 /// An environment variable name: the POSIX shape (letters, digits, underscore; not starting with a
@@ -1684,6 +1687,8 @@ mod tests {
             "NODE_OPTIONS",
             "GIT_SSH_COMMAND",
             "GIT_PROXY_COMMAND",
+            "GIT_SSL_CAPATH",
+            "git_ssl_no_verify",
             "GIT_CONFIG_GLOBAL",
             "GIT_CONFIG_KEY_0",
             "SSL_CERT_FILE",

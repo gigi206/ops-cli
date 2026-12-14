@@ -408,6 +408,11 @@ pub(crate) fn is_reserved_env_key(key: &str) -> bool {
                 // and never was set — but it steers the same lookup, and `config/tasks.rs` already
                 // refuses it beside `SSL_CERT_FILE`.
                 | "SSL_CERT_DIR"
+                // git's spelling of that directory, and git's switch that turns its verification
+                // off. A client's own verification is all there is wherever sbx does not terminate
+                // the TLS: under `network = "shared"`, and on a host a `tcp://` rule splices.
+                | "GIT_SSL_CAPATH"
+                | "GIT_SSL_NO_VERIFY"
                 // The two XDG base directories the in-cage portal resolves a URI scheme through.
                 // `sandbox::openuri` freezes the OpenURI route by binding the generated desktop
                 // entry and `mimeapps.list` read-only at the locations the XDG lookup prefers, and
