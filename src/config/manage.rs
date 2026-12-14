@@ -75,6 +75,9 @@ pub(crate) enum NotTable {
     List,
     /// An array of tables, `[[header]]`, whose entries a dotted key does not reach.
     ArrayOfTables,
+    /// A table written inline, `app = { … }`, under which a verb that writes a table of its own
+    /// ([`layer_parent`]) has nowhere to put it.
+    Inline,
 }
 
 impl NotTable {
@@ -91,6 +94,7 @@ impl NotTable {
         match item {
             Some(Item::Value(Value::Array(_))) => Self::List,
             Some(Item::ArrayOfTables(_)) => Self::ArrayOfTables,
+            Some(Item::Value(Value::InlineTable(_))) => Self::Inline,
             Some(Item::Value(Value::String(_))) => promoter.map_or(Self::Value, Self::Posture),
             _ => Self::Value,
         }
@@ -404,6 +408,13 @@ impl std::fmt::Display for ManageError {
                 parent = crate::diag::visible(parent),
                 k = crate::diag::visible(k),
                 verb = by.verb()
+            ),
+            ManageError::ParentNotTable(parent, k, NotTable::Inline) => write!(
+                f,
+                "{parent} is a table written inline, where {k} cannot be written as a table of its \
+                 own — give {parent} a header with `sbx config edit`",
+                parent = crate::diag::visible(parent),
+                k = crate::diag::visible(k)
             ),
             ManageError::ParentNotTable(parent, k, NotTable::List) => write!(
                 f,
@@ -1561,7 +1572,7 @@ pub(crate) fn add_egress_rule(
     let writing = hold_for_write(path)?;
     let mut doc = read_or_empty(path)?;
     let before = doc.to_string();
-    let parent = layer_parent(&mut doc, app)?;
+    let parent = layer_parent(&mut doc, app, "network")?;
     let case = match parent.get("network") {
         None => NetCase::Absent,
         Some(Item::Value(v)) if v.is_str() => {
@@ -1692,7 +1703,7 @@ pub(crate) fn add_proc_rule(
     let writing = hold_for_write(path)?;
     let mut doc = read_or_empty(path)?;
     let before = doc.to_string();
-    let parent = layer_parent(&mut doc, app)?;
+    let parent = layer_parent(&mut doc, app, "proc")?;
     let case = match parent.get("proc") {
         None => ProcCase::Absent,
         Some(Item::Value(v)) if v.is_str() => {
@@ -1856,7 +1867,7 @@ pub(crate) fn add_learned_proc_rules(
     let writing = hold_for_write(path)?;
     let mut doc = read_or_empty(path)?;
     let before = doc.to_string();
-    let parent = layer_parent(&mut doc, app)?;
+    let parent = layer_parent(&mut doc, app, "proc")?;
     let previous_mode = match parent.get("proc") {
         None => None,
         Some(Item::Value(v)) if v.is_str() => Some(v.as_str().unwrap_or_default().to_string()),
@@ -2028,7 +2039,7 @@ pub(crate) fn add_fs_mask(
     let writing = hold_for_write(path)?;
     let mut doc = read_or_empty(path)?;
     let before = doc.to_string();
-    let parent = layer_parent(&mut doc, app)?;
+    let parent = layer_parent(&mut doc, app, "fs")?;
     let outcome = match parent.get("fs") {
         None => {
             let mut t = Table::new();
@@ -2250,27 +2261,33 @@ fn refuse_non_filtering(mode: Option<&str>) -> Result<(), ManageError> {
 fn layer_parent<'a>(
     doc: &'a mut DocumentMut,
     app: Option<&str>,
+    field: &str,
 ) -> Result<&'a mut Table, ManageError> {
     match app {
         None => Ok(doc.as_table_mut()),
         Some(name) => {
             // Create the `[app]` and `[app.<name>]` parents as *implicit* tables so a fresh one
             // prints no empty header — only the `[app.<name>.network]` we fill renders. An existing
-            // table is left as-is (its own contents decide whether its header shows).
+            // table is left as-is (its own contents decide whether its header shows). One that is
+            // no table under a header is refused by what it holds ([`NotTable`]), naming the field
+            // the verb was writing.
+            let target = format!("app.{name}.{field}");
             let root = doc.as_table_mut();
             if !root.contains_key("app") {
                 root.insert("app", Item::Table(implicit_table()));
             }
+            let held = NotTable::of(root.get("app"), &["app".to_string()]);
             let apps = root
                 .get_mut("app")
                 .and_then(Item::as_table_mut)
-                .ok_or_else(|| ManageError::NotScalar("app".into()))?;
+                .ok_or_else(|| ManageError::ParentNotTable("app".into(), target.clone(), held))?;
             if !apps.contains_key(name) {
                 apps.insert(name, Item::Table(implicit_table()));
             }
+            let held = NotTable::of(apps.get(name), &["app".to_string(), name.to_string()]);
             apps.get_mut(name)
                 .and_then(Item::as_table_mut)
-                .ok_or_else(|| ManageError::NotScalar(format!("app.{name}")))
+                .ok_or_else(|| ManageError::ParentNotTable(format!("app.{name}"), target, held))
         }
     }
 }
@@ -4048,6 +4065,87 @@ mod tests {
                 set(&p, key, "1")
                     .err()
                     .is_none_or(|e| !matches!(e, ManageError::ParentNotTable(..)))
+            );
+        }
+    }
+
+    /// A writer that adds a rule under `[app.<name>]` (`sbx net allow -a`, `sbx proc deny -a`, a
+    /// learned rule set, `sbx fs deny -a`) refuses an `app` or an `app.<name>` that is no table
+    /// under a header by what it holds and the field it was writing, sending the user to the
+    /// editor: a refusal that called a single value "not a single value", or that named the verb
+    /// the user had just run, sent them nowhere.
+    #[test]
+    fn an_app_layer_that_is_no_table_is_named_by_what_it_holds() {
+        let tmp = crate::testutil::TmpDir::new();
+        let shapes = [
+            ("app = 3\n", "app", NotTable::Value),
+            ("app = [1]\n", "app", NotTable::List),
+            ("[[app]]\nx = 1\n", "app", NotTable::ArrayOfTables),
+            ("app = { foo = { cmd = \"x\" } }\n", "app", NotTable::Inline),
+            ("[app]\nfoo = 3\n", "app.foo", NotTable::Value),
+            ("[app]\nfoo = [1]\n", "app.foo", NotTable::List),
+            ("[[app.foo]]\nx = 1\n", "app.foo", NotTable::ArrayOfTables),
+            (
+                "[app]\nfoo = { cmd = \"x\" }\n",
+                "app.foo",
+                NotTable::Inline,
+            ),
+        ];
+        let rules = ["curl".to_string()];
+        for (text, at, held) in shapes {
+            let p = doc_at(tmp.path(), text);
+            let writes = [
+                (
+                    "network",
+                    add_egress_rule(
+                        &p,
+                        Some("foo"),
+                        EgressList::Allow,
+                        "a.example",
+                        Inherited::Nothing,
+                    )
+                    .map(drop),
+                ),
+                (
+                    "proc",
+                    add_proc_rule(&p, Some("foo"), ProcList::Deny, "curl").map(drop),
+                ),
+                (
+                    "proc",
+                    add_learned_proc_rules(&p, Some("foo"), &rules).map(drop),
+                ),
+                (
+                    "fs",
+                    add_fs_mask(&p, Some("foo"), FsList::Deny, "/srv/x").map(drop),
+                ),
+            ];
+            for (field, refused) in writes {
+                let Err(e @ ManageError::ParentNotTable(..)) = refused else {
+                    panic!("{text:?} {field}: {refused:?}");
+                };
+                let ManageError::ParentNotTable(parent, target, found) = &e else {
+                    unreachable!()
+                };
+                assert_eq!((parent.as_str(), *found), (at, held), "{text:?} {field}");
+                assert_eq!(target, &format!("app.foo.{field}"), "{text:?}");
+                let said = e.to_string();
+                assert!(said.contains("`sbx config edit`"), "{said}");
+                assert!(
+                    !said.contains("promotes") && !said.contains("sbx net"),
+                    "{said}"
+                );
+                assert!(
+                    !said.contains("sbx proc") && !said.contains("sbx fs"),
+                    "{said}"
+                );
+                let inline = said.contains("written inline");
+                assert_eq!(inline, held == NotTable::Inline, "{said}");
+                assert!(!said.contains("not a single value"), "{said}");
+            }
+            assert_eq!(
+                std::fs::read_to_string(&p).unwrap(),
+                text,
+                "nothing written"
             );
         }
     }
@@ -5865,6 +5963,8 @@ mod tests {
             ManageError::ParentNotTable("p".into(), odd(), NotTable::Posture(Promoter::Egress)),
             ManageError::ParentNotTable(odd(), "k".into(), NotTable::Posture(Promoter::Exec)),
             ManageError::ParentNotTable("p".into(), odd(), NotTable::Posture(Promoter::Exec)),
+            ManageError::ParentNotTable(odd(), "k".into(), NotTable::Inline),
+            ManageError::ParentNotTable("p".into(), odd(), NotTable::Inline),
             ManageError::ParentNotTable(odd(), "k".into(), NotTable::List),
             ManageError::ParentNotTable("p".into(), odd(), NotTable::List),
             ManageError::ParentNotTable(odd(), "k".into(), NotTable::ArrayOfTables),
