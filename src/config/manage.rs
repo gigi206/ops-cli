@@ -40,6 +40,9 @@ pub(crate) enum Scope {
 pub(crate) enum NotList {
     /// A single value, which `set` replaces.
     Value,
+    /// A single value the field does not take where it takes a list ([`a_list_repairs`]): the
+    /// repair is the whole list written by `set`, not another single value.
+    ValueOfAList,
     /// A table holding at least one value, which `set` and `unset` edit by key.
     Table,
     /// A table holding only tables (an app per name, a secret per host), whose keys `set` and
@@ -137,8 +140,9 @@ impl Promoter {
 }
 
 /// What a refused value's message sends the user to instead ([`ManageError::InvalidValue`]). A
-/// refusal never names the verb that produced it: `config add` refused an entry, so naming
-/// `config add` again sent the user round in a circle.
+/// refusal never names the verb that produced it: `config add` refused an entry, so naming `config
+/// add` again sent the user round in a circle. It may show the form of value the field takes
+/// instead ([`Retry::Array`]), as a refused list does ([`ManageError::ListNeedsArray`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Retry {
     /// The editor, to see the type the field takes: no verb is known to take the value.
@@ -148,6 +152,9 @@ pub(crate) enum Retry {
     Add,
     /// The rule verb that owns the list ([`RULE_LISTS`]), the one way a rule joins it.
     RuleVerb(String),
+    /// A TOML array, the whole list in one value: the key takes a list but holds a single value,
+    /// which `config add` refuses to extend ([`NotList::ValueOfAList`]).
+    Array,
     /// Nowhere: the value read as the type its field takes and a rule turned it down, which the
     /// refusal's detail names, so the editor would only show a type that was right.
     Named,
@@ -412,6 +419,13 @@ impl std::fmt::Display for ManageError {
                 "{k} is a single value, not a list — set it with `sbx config set {k} <value>`",
                 k = crate::diag::visible(k)
             ),
+            ManageError::NotAList(k, NotList::ValueOfAList) => write!(
+                f,
+                "{k} holds a single value where it takes a list — write the whole list as a \
+                 TOML array with `sbx config set {k} '[\"<entry>\"]'`, or edit it with \
+                 `sbx config edit`",
+                k = crate::diag::visible(k)
+            ),
             ManageError::NotAList(k, NotList::Table) => write!(
                 f,
                 "{k} is a table, not a list — set a key in it with \
@@ -498,6 +512,11 @@ impl std::fmt::Display for ManageError {
                             "; {k} is a rule list: add to it with `sbx {verb} <rule>`"
                         )
                     }
+                    Retry::Array => write!(
+                        f,
+                        "; {k} takes a list and holds a single value: pass the whole list as a \
+                         TOML array (e.g. `'[\"<entry>\"]'`)"
+                    ),
                     Retry::Named => Ok(()),
                 }
             }
@@ -890,7 +909,9 @@ pub(crate) fn add(path: &Path, key: &str, entry: &str) -> Result<Written<bool>, 
     // Captured before `list_at` materializes the array, so the gate below compares against the
     // file as it stands on disk.
     let before = doc.to_string();
-    let list = list_at(&mut doc, key)?;
+    let shape = super::load::config_shape(path);
+    let list =
+        list_at(&mut doc, key).map_err(|refused| list_refusal(refused, &before, key, shape))?;
     if list
         .iter()
         .any(|v| v.as_str().is_some_and(|s| s == entry) || render_value(v) == entry)
@@ -907,7 +928,6 @@ pub(crate) fn add(path: &Path, key: &str, entry: &str) -> Result<Written<bool>, 
     // way in at all. The guess is validated below and retried as a string, so an over-eager one
     // (a host that looks like a number) is never committed.
     append_entry(list, scalar_value(entry));
-    let shape = super::load::config_shape(path);
     if let Err(natural) = validate_layer(&before, &doc, shape) {
         let natural = Refused::of(&before, &doc, shape, natural);
         // Replace the slot rather than take it out and append again: it already carries the decor
@@ -948,7 +968,9 @@ pub(crate) fn remove(path: &Path, key: &str, entry: &str) -> Result<Written<bool
     let mut doc = read_or_empty(path)?;
     // As in `add`: the pre-edit text, before `list_at` may materialize an empty array.
     let before = doc.to_string();
-    let list = list_at(&mut doc, key)?;
+    let shape = super::load::config_shape(path);
+    let list =
+        list_at(&mut doc, key).map_err(|refused| list_refusal(refused, &before, key, shape))?;
     let Some(idx) = list
         .iter()
         .position(|v| v.as_str().is_some_and(|s| s == entry) || render_value(v) == entry)
@@ -963,7 +985,6 @@ pub(crate) fn remove(path: &Path, key: &str, entry: &str) -> Result<Written<bool
         });
     };
     remove_entry(list, idx);
-    let shape = super::load::config_shape(path);
     match validate_layer(&before, &doc, shape) {
         Ok(()) => {
             let text = write_doc(path, &doc)?;
@@ -995,12 +1016,70 @@ fn list_at<'d>(doc: &'d mut DocumentMut, key: &str) -> Result<&'d mut Array, Man
     // edits what it holds, beats turning a scalar or a table into a list behind the user's back.
     let held = match table.get_mut(leaf[0].as_str()) {
         Some(Item::Value(Value::Array(a))) => return Ok(a),
-        Some(Item::Table(t)) => NotList::of_table(t),
-        Some(Item::Value(Value::InlineTable(t))) => NotList::of_table(t),
-        Some(Item::ArrayOfTables(_)) => NotList::ArrayOfTables,
-        _ => NotList::Value,
+        Some(item) => not_a_list(item).unwrap_or(NotList::Value),
+        None => NotList::Value,
     };
     Err(ManageError::NotAList(key.to_string(), held))
+}
+
+/// What `item` holds instead of a list, or `None` for a list: what [`list_at`] refuses to extend.
+fn not_a_list(item: &Item) -> Option<NotList> {
+    match item {
+        Item::Value(Value::Array(_)) => None,
+        Item::Table(t) => Some(NotList::of_table(t)),
+        Item::Value(Value::InlineTable(t)) => Some(NotList::of_table(t)),
+        Item::ArrayOfTables(_) => Some(NotList::ArrayOfTables),
+        _ => Some(NotList::Value),
+    }
+}
+
+/// What `key` holds in `doc` instead of a list ([`not_a_list`]), read without materializing
+/// anything: `None` for a list, and for a key the file does not hold, which [`list_at`] creates.
+fn held_at(doc: &DocumentMut, key: &str) -> Option<NotList> {
+    let segments = split_key(key).ok()?;
+    let (parents, leaf) = segments.split_at(segments.len() - 1);
+    existing_parent(doc, parents)?
+        .get(leaf[0].as_str())
+        .and_then(not_a_list)
+}
+
+/// Whether the single value `key` holds in `before` is one the field does not take while an empty
+/// list there is: the repair is the whole list, written by `set`. Both are judged against the file
+/// without the key, as if each were written fresh, because the gate leaves a drop the file already
+/// carried to the loader's warning ([`validate_layer`]), so a value the loader ignores reads as
+/// passing once it is there. The trial holds no entry, so neither an entry the field turns down nor
+/// one it would take as a single value too (a `from` is one ref or a chain) decides it, and a
+/// value the field takes (an unknown key, `gpu = true`) keeps the refusal that names `set` of a
+/// value.
+fn a_list_repairs(before: &str, key: &str, shape: ConfigShape) -> bool {
+    let Ok(held) = before.parse::<DocumentMut>() else {
+        return false;
+    };
+    let Ok(segments) = split_key(key) else {
+        return false;
+    };
+    let (parents, leaf) = segments.split_at(segments.len() - 1);
+    let mut without = held.clone();
+    let Some(table) = existing_parent_mut(&mut without, parents) else {
+        return false;
+    };
+    table.remove(leaf[0].as_str());
+    let without = without.to_string();
+    let mut list = held.clone();
+    validate_layer(&without, &held, shape).is_err()
+        && put_value(&mut list, key, Value::Array(Array::new())).is_ok()
+        && validate_layer(&without, &list, shape).is_ok()
+}
+
+/// The refusal [`list_at`] gave `add` or `rm`, told apart when the single value held is one the
+/// field cannot take ([`a_list_repairs`]), so the verb the refusal names leads to a write.
+fn list_refusal(refused: ManageError, before: &str, key: &str, shape: ConfigShape) -> ManageError {
+    match refused {
+        ManageError::NotAList(k, NotList::Value) if a_list_repairs(before, key, shape) => {
+            ManageError::NotAList(k, NotList::ValueOfAList)
+        }
+        refused => refused,
+    }
 }
 
 /// The rule lists `sbx config add` hands to their own verbs, as `(table, namespace, verbs)`: the
@@ -1022,9 +1101,11 @@ pub(crate) const RULE_LISTS: &[(&str, &str, &[&str])] = &[
 ];
 
 /// What a refused `set` of `val` at `key` sends the user to ([`Retry`]): the rule verb that owns
-/// the list, `config add` when a list holding `val` alone is one the key takes, and the editor
-/// otherwise. The trial is made on the refused document, which is never written, with the same
-/// two guesses `add` makes for an entry: its natural type, then a string.
+/// the list, `config add` when a list holding `val` alone is one the key takes and the file holds
+/// no single value there for `add` to refuse, the whole list as an array when it does
+/// ([`Retry::Array`]), and the editor otherwise. The trial is made on the refused document, which
+/// is never written, with the same two guesses `add` makes for an entry: its natural type, then a
+/// string.
 fn set_retry(
     doc: &mut DocumentMut,
     before: &str,
@@ -1041,10 +1122,16 @@ fn set_retry(
         put_value(doc, key, Value::Array(list)).is_ok()
             && validate_layer(before, doc, shape).is_ok()
     };
-    if takes(scalar_value(val)) || takes(Value::from(val)) {
-        Retry::Add
+    if !(takes(scalar_value(val)) || takes(Value::from(val))) {
+        return Retry::Edit;
+    }
+    // `add` extends a list or creates one, and refuses to extend a single value. `set` refused a
+    // key holding a list or a table before reaching here, so what the file holds there is one.
+    let was = before.parse::<DocumentMut>().ok();
+    if was.is_some_and(|was| held_at(&was, key).is_some()) {
+        Retry::Array
     } else {
-        Retry::Edit
+        Retry::Add
     }
 }
 
@@ -4400,6 +4487,163 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&p).unwrap(), before, "no-op");
     }
 
+    /// A list field holding a single value is repaired by following what its refusals say: from
+    /// `set`, `add` or `rm`, the commands each refusal recommends (the editor aside, and its own
+    /// verb again when it shows a value form) reach, within two steps, a write that reads as if the
+    /// whole file were written fresh, in a layer, under an app and in a profile, and each refusal
+    /// on the way leaves the file as it was. A `set` and an `add` sending the user to each other
+    /// never reach one, and neither does a `set` of another single value the loader goes on
+    /// ignoring.
+    #[test]
+    fn a_list_field_holding_a_single_value_is_repaired_by_what_its_refusals_say() {
+        /// The shell words of a recommended command, its placeholders filled with `fill`.
+        fn words(cmd: &str, fill: &str) -> Vec<String> {
+            let mut out = Vec::new();
+            let mut word = String::new();
+            let mut quoted = false;
+            for c in cmd.chars() {
+                match c {
+                    '\'' => quoted = !quoted,
+                    ' ' if !quoted => {
+                        out.extend((!word.is_empty()).then(|| std::mem::take(&mut word)))
+                    }
+                    c => word.push(c),
+                }
+            }
+            out.extend((!word.is_empty()).then_some(word));
+            out.into_iter()
+                .map(|w| w.replace("<entry>", fill).replace("<value>", fill))
+                .collect()
+        }
+        let run = |p: &std::path::Path, step: &[String]| match step {
+            [v, k, a] if v == "set" => set(p, k, a).map(drop),
+            [v, k, a] if v == "add" => add(p, k, a).map(drop),
+            [v, k, a] if v == "rm" => remove(p, k, a).map(drop),
+            [v, k] if v == "unset" => unset(p, k).map(drop),
+            _ => panic!("no such step: {step:?}"),
+        };
+        let next = |step: &[String], said: &str, fill: &str| -> Vec<Vec<String>> {
+            said.split('`')
+                .skip(1)
+                .step_by(2)
+                .filter_map(|quoted| {
+                    if let Some(cmd) = quoted.strip_prefix("sbx config ") {
+                        Some(words(cmd, fill)).filter(|w| w[0] != "edit")
+                    } else if quoted.starts_with("'[") {
+                        Some(
+                            step[..2]
+                                .iter()
+                                .cloned()
+                                .chain(words(quoted, fill))
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let home = crate::testutil::TmpDir::new();
+        let _lock = crate::testutil::env_lock();
+        let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let apps = home.path().join("sbx/apps");
+        std::fs::create_dir_all(&apps).unwrap();
+        let layer = home.path().join("layer.toml");
+        let profile = apps.join("my.toml");
+        let app = "[app.my]\ncmd = \"x\"\n[app.my.fs]\nreadonly = \"x\"\n";
+        // The file, the key, an entry the field takes, and the verbs the chain starts from. A
+        // mistyped restriction, a bundle or a group file is refused as it stands, so it starts
+        // from all three. A field the loader reads the file without is not refused a `set`, since
+        // the gate leaves a drop the file already carried to the loader's warning, so it starts
+        // from `add` and `rm`. A rule list hands `set` and `add` to its rule verb, so it starts
+        // from `rm`.
+        let every: &[&str] = &["set", "add", "rm"];
+        let dropped: &[&str] = &["add", "rm"];
+        let rules: &[&str] = &["rm"];
+        let bundle = home.path().join("sbx/bundles/b.toml");
+        let group = home.path().join("sbx/net-groups/g.toml");
+        for dir in ["sbx/bundles", "sbx/net-groups"] {
+            std::fs::create_dir_all(home.path().join(dir)).unwrap();
+        }
+        let http2 = "[network]\nmode = \"allow\"\nhttp2 = \"a.test\"\n";
+        let allow = "[network]\nmode = \"allow\"\nallow = \"x.test\"\n";
+        let proc = "[proc]\nmode = \"enforce\"\nallow = \"/usr/bin/x\"\n";
+        let cases = [
+            (
+                &layer,
+                "[fs]\nreadonly = \"x\"\n",
+                "fs.readonly",
+                "zz",
+                every,
+            ),
+            (&layer, "[fs]\ndeny = \".env\"\n", "fs.deny", "zz", every),
+            (&layer, app, "app.my.fs.readonly", "zz", every),
+            (
+                &profile,
+                "cmd = \"x\"\n[fs]\nreadonly = \"x\"\n",
+                "fs.readonly",
+                "zz",
+                every,
+            ),
+            (&bundle, "allow = \"x.test\"\n", "allow", "y.test", every),
+            (&group, "entries = \"x.test\"\n", "entries", "y.test", every),
+            (&layer, "forward = 80\n", "forward", "8080:80", dropped),
+            (&layer, "binds = \"/srv\"\n", "binds", "/opt", dropped),
+            (&layer, http2, "network.http2", "b.test", dropped),
+            (&layer, allow, "network.allow", "y.test", rules),
+            (&layer, proc, "proc.allow", "/usr/bin/y", rules),
+        ];
+        assert_eq!(
+            super::super::load::config_shape(&profile),
+            ConfigShape::Profile,
+            "the profile case is read as one"
+        );
+        for (p, text, key, fill, verbs) in cases {
+            let sample = |verb: &str| match verb {
+                "set" => "y",
+                "add" => "/etc",
+                _ => "x",
+            };
+            for start in verbs.iter().map(|verb| [*verb, key, sample(verb)]) {
+                std::fs::write(p, text).unwrap();
+                let mut frontier = vec![start.map(String::from).to_vec()];
+                let mut wrote = false;
+                for _ in 0..2 {
+                    let mut further = Vec::new();
+                    for step in &frontier {
+                        match run(p, step) {
+                            Ok(()) => {
+                                wrote = true;
+                                break;
+                            }
+                            Err(e) => {
+                                assert_eq!(
+                                    std::fs::read_to_string(p).unwrap(),
+                                    text,
+                                    "{step:?}: nothing written"
+                                );
+                                further.extend(next(step, &e.to_string(), fill));
+                            }
+                        }
+                    }
+                    if wrote {
+                        break;
+                    }
+                    frontier = further;
+                }
+                assert!(
+                    wrote,
+                    "{key} in {text:?}, from {start:?}: no write within two steps"
+                );
+                let now = std::fs::read_to_string(p).unwrap();
+                let shape = super::super::load::config_shape(p);
+                validate_layer("", &now.parse().unwrap(), shape).unwrap_or_else(|e| {
+                    panic!("{key} from {start:?}: {now:?} does not read as if written fresh: {e}")
+                });
+            }
+        }
+    }
+
     /// `add` and `rm` refuse a key that holds a single value, a table (under a header or inline,
     /// holding values, tables or nothing) or an array of tables, and name what it holds. The verb
     /// each refusal recommends is run on the same file with a key of the depth it names, a real
@@ -4481,6 +4725,30 @@ mod tests {
                 Some(("app.\"my.app\".cmd", "z")),
                 Some("app.\"my.app\".cmd"),
             ),
+            // An unknown key reads with its value as it stands: the list form reading too says
+            // nothing about what it takes.
+            (
+                "foo = \"x\"\n",
+                "foo",
+                NotList::Value,
+                Some(("foo", "y")),
+                None,
+            ),
+            // A field the loader reads the file without: the gate passes the file as it stands.
+            (
+                "forward = 80\n",
+                "forward",
+                NotList::ValueOfAList,
+                Some(("forward", "[\"8080:80\"]")),
+                None,
+            ),
+            (
+                "[fs]\nreadonly = \"x\"\n",
+                "fs.readonly",
+                NotList::ValueOfAList,
+                Some(("fs.readonly", "[\"zz\"]")),
+                None,
+            ),
             ("[env]\n", "env", NotList::EmptyTable, None, None),
             (
                 "[[things]]\na = 1\n",
@@ -4506,6 +4774,7 @@ mod tests {
                 );
                 let recommended: &[String] = match held {
                     NotList::Value => &[format!("`sbx config set {key} <value>`")],
+                    NotList::ValueOfAList => &[format!("`sbx config set {key} '[\"<entry>\"]'`")],
                     NotList::Table => &[
                         format!("`sbx config set {key}.<key> <value>`"),
                         format!("`sbx config unset {key}.<key>`"),
@@ -4537,6 +4806,15 @@ mod tests {
                 }
             }
         }
+        // A field taking either form whose single value is broken: a list holding a sound entry
+        // reads, and so does a single value, so the refusal names `set` of one.
+        let p = doc_at(tmp.path(), "[secret.\"h.example\"]\nfrom = \"env://\"\n");
+        let refused = add(&p, "secret.\"h.example\".from", "env://X").map(drop);
+        assert!(
+            matches!(refused, Err(ManageError::NotAList(_, NotList::Value))),
+            "{refused:?}"
+        );
+        set(&p, "secret.\"h.example\".from", "env://X").expect("the set it recommends");
     }
 
     /// A key on the way to the leaf that holds a list or an array of tables is named by what it
@@ -4585,10 +4863,11 @@ mod tests {
 
     /// A value the validation refuses is sent to what takes it, and never back to the verb that
     /// refused it: a refused `set` to `config add` only when a list holding the value alone is
-    /// valid there (run on the same file), to the rule verb that owns a rule list, and otherwise to
-    /// the editor when a type is at fault, and nowhere when a rule turned down a value of the right
-    /// type; `add`, `unset` and the rule writers never to `config add`. A refusal that named
-    /// `config add` whatever the key sent `config add env zz` back to itself.
+    /// valid there (run on the same file) and the file holds no single value there for `add` to
+    /// refuse, to the array form when it does, to the rule verb that owns a rule list, and
+    /// otherwise to the editor when a type is at fault, and nowhere when a rule turned down a value
+    /// of the right type; `add`, `unset` and the rule writers never to `config add`. A refusal that
+    /// named `config add` whatever the key sent `config add env zz` back to itself.
     #[test]
     fn a_refused_value_is_sent_to_what_takes_it_and_never_to_its_own_verb() {
         let tmp = crate::testutil::TmpDir::new();
@@ -4621,6 +4900,7 @@ mod tests {
             ("", "forward", "[\"abc\"]", Retry::Named),
             (app, "app.x", "y", Retry::Edit),
             ("", "gpu", "maybe", Retry::Edit),
+            ("[fs]\nreadonly = \"x\"\n", "fs.readonly", "y", Retry::Array),
         ];
         for (text, key, val, expected) in set_shapes {
             let p = doc_at(tmp.path(), text);
@@ -4652,6 +4932,14 @@ mod tests {
                 Retry::Edit => {
                     assert!(!said.contains("config add"), "{said}");
                     assert!(said.contains("`sbx config edit`"), "{said}");
+                }
+                Retry::Array => {
+                    assert!(!said.contains("config add"), "{said}");
+                    assert!(
+                        said.contains("as a TOML array (e.g. `'[\"<entry>\"]'`)"),
+                        "{said}"
+                    );
+                    set(&p, key, &format!("[\"{val}\"]")).expect("the array it recommends");
                 }
                 Retry::Named => {
                     assert!(!said.contains("config add"), "{said}");
@@ -7564,6 +7852,7 @@ mod tests {
             ManageError::NotScalar(odd()),
             ManageError::ListNeedsArray(odd()),
             ManageError::NotAList(odd(), NotList::Value),
+            ManageError::NotAList(odd(), NotList::ValueOfAList),
             ManageError::NotAList(odd(), NotList::Table),
             ManageError::NotAList(odd(), NotList::TableOfTables { quoted: false }),
             ManageError::NotAList(odd(), NotList::TableOfTables { quoted: true }),
@@ -7583,6 +7872,7 @@ mod tests {
             ManageError::InvalidValue(odd(), "d".into(), Retry::Edit),
             ManageError::InvalidValue(odd(), "d".into(), Retry::Add),
             ManageError::InvalidValue(odd(), "d".into(), Retry::RuleVerb("net allow".into())),
+            ManageError::InvalidValue(odd(), "d".into(), Retry::Array),
             ManageError::InvalidValue(odd(), "d".into(), Retry::Named),
             ManageError::MuteNeedsPosture(Some(odd())),
             ManageError::NonFilteringPosture(odd()),
