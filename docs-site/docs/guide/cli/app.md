@@ -282,6 +282,11 @@ retype. It is named only when that file really declares what is missing, so foll
 suggestion always changes something; otherwise the message falls back to `<file>`. Order
 does not matter, and a profile never fires until `sbx app run <name>`.
 
+A bundle or a group file the configuration holds but cannot read, one the safety gate
+refuses for instance, is not declared either. When the import names something missing, the
+warnings the configuration was read with come first, so such a file is named with the reason it
+was left out before the suggestion to import it.
+
 A group referenced by a **bundle** rather than by the profile is reported by
 `sbx bundle import` instead: a profile resolves nothing from disk, so it cannot see into the
 bundle its `use` names.

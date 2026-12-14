@@ -1905,6 +1905,87 @@ fn bundle_import_reports_the_groups_the_bundle_itself_references() {
     );
 }
 
+/// A bundle or a group file the configuration holds but the safety gate refuses is absent from what
+/// an import resolves against, so the import names it as missing. The refusal is said first and
+/// once, or the suggestion to import that file again would stand alone with nothing saying why it
+/// was not read. Each shape refuses the bundle, the group, or both, since either alone reads as
+/// missing; an import that finds nothing missing says nothing of the refusals.
+#[test]
+fn an_import_says_why_a_bundle_or_group_it_names_as_missing_was_not_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    for refused in [
+        &["bundles"][..],
+        &["net-groups"],
+        &["bundles", "net-groups"],
+    ] {
+        let fx = Project::new("app");
+        let sbx_dir = fx.config_home.path().join("sbx");
+        for (dir, name, body) in [
+            ("bundles", "demo-tool", "allow = [\"@demo-lane\"]\n"),
+            (
+                "net-groups",
+                "demo-lane",
+                "entries = [\"api.example.com\"]\n",
+            ),
+        ] {
+            let path = sbx_dir.join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            let file = path.join(format!("{name}.toml"));
+            std::fs::write(&file, body).unwrap();
+            if refused.contains(&dir) {
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+            }
+        }
+        let profile = fx.catalogue(
+            "app",
+            "demo-app",
+            concat!(
+                "cmd = \"demo\"\nuse = [\"demo-tool\"]\n",
+                "[network]\nmode = \"deny\"\nallow = [\"@demo-lane\"]\n",
+            ),
+        );
+        let bundle = fx.catalogue("bundle", "other-tool", "allow = [\"@demo-lane\"]\n");
+        // The bundle import resolves only groups, so a refused bundle file alone leaves it nothing
+        // missing to explain.
+        let group_refused = refused.contains(&"net-groups");
+        for (verb, file, explains) in [("app", &profile, true), ("bundle", &bundle, group_refused)]
+        {
+            let out = fx.run_with_path(&[verb, "import"], file, &[]);
+            assert!(out.status.success(), "{}", text(&out));
+            let err = String::from_utf8_lossy(&out.stderr);
+            let said = err.matches("refusing to load config").count();
+            if !explains {
+                assert_eq!(
+                    said, 0,
+                    "`{verb} import` names nothing missing yet repeats:\n{err}"
+                );
+                continue;
+            }
+            let refusal = err.find("refusing to load config");
+            let missing = err.find("import it too");
+            assert!(
+                matches!((refusal, missing), (Some(r), Some(m)) if r < m),
+                "`{verb} import` names a refused file ({refused:?}) as missing without saying \
+                 why:\n{err}"
+            );
+            assert_eq!(
+                said,
+                refused.len(),
+                "`{verb} import` says each refusal ({refused:?}) once:\n{err}"
+            );
+        }
+        // Control: an import that finds nothing missing does not repeat the load's warnings.
+        let plain = fx.catalogue("app", "plain-app", "cmd = \"demo\"\n");
+        let out = fx.run_with_path(&["app", "import"], &plain, &[]);
+        assert!(out.status.success(), "{}", text(&out));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !err.contains("refusing to load config"),
+            "an import that names nothing missing repeats the load's warnings:\n{err}"
+        );
+    }
+}
+
 /// A name an imported file references is that file's to spell, line feed included, and the warning
 /// that names it as missing keeps line breaks. Each name is written as an escape on the line it
 /// belongs to, so none starts a line that reads as sbx's own: a bundle in an app's `use`, a group in

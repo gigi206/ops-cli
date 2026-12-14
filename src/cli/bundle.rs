@@ -892,7 +892,13 @@ fn bundle_import(args: &[OsString]) -> ExitCode {
     // This is where the majority of them surface — an app profile resolves nothing from disk, so
     // `sbx app import` cannot see into the bundle its `use` names, and without this the reference
     // is silent until a launch that quietly falls short.
-    if let Some(note) = undefined_groups_note(&imported, &parsed.file) {
+    let (declared_groups, group_warnings) = config::net_groups();
+    if let Some(note) = undefined_groups_note(&imported, &parsed.file, &declared_groups) {
+        // What the load warned of comes first: a group file it refused is absent from the map, and
+        // the note alone would call a file the user can see undefined.
+        for w in &group_warnings {
+            diag::warn_config(w);
+        }
         diag::warn(&note);
     }
     ExitCode::SUCCESS
@@ -957,13 +963,14 @@ pub(crate) fn undefined_groups(
     )
 }
 
-/// The warning for [`undefined_groups`], or `None` when every reference resolves.
+/// The warning for [`undefined_groups`] against the groups `declared`, or `None` when every
+/// reference resolves.
 fn undefined_groups_note(
     bundles: &std::collections::BTreeMap<String, config::RawBundle>,
     src: &Path,
+    declared: &std::collections::BTreeMap<String, Vec<String>>,
 ) -> Option<String> {
-    let (declared, _) = config::net_groups();
-    let missing = undefined_groups(bundles, src, &declared);
+    let missing = undefined_groups(bundles, src, declared);
     if missing.is_empty() {
         return None;
     }

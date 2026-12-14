@@ -573,7 +573,7 @@ fn app_import(args: &[OsString]) -> ExitCode {
     // What the profile references that this machine does not declare, resolved BEFORE anything is
     // written. Computed even without `--with-deps`, from one filter per kind, so the warnings and
     // the writes can never disagree about what "missing" means.
-    let (declared_bundles, _) = config::bundles();
+    let (declared_bundles, bundle_warnings) = config::bundles();
     let missing_bundles = super::missing_refs(
         &preview.uses,
         &declared_bundles,
@@ -584,7 +584,7 @@ fn app_import(args: &[OsString]) -> ExitCode {
     // Only the profile's OWN group references are visible from these bytes — validation resolves
     // nothing from disk. The groups its bundles reference come from the bundle files themselves,
     // which only `--with-deps` reads; without it they are reported by `sbx bundle import`.
-    let (declared_groups, _) = config::net_groups();
+    let (declared_groups, group_warnings) = config::net_groups();
     let missing_groups = super::missing_refs(
         &preview.groups,
         &declared_groups,
@@ -592,6 +592,19 @@ fn app_import(args: &[OsString]) -> ExitCode {
         "net-groups",
         config::read_net_groups_fragment,
     );
+    // What the load warned of comes first when something reads as missing: a bundle or a group
+    // file it refused is absent from both maps, and the warnings below would call a file the user
+    // can see undeclared. Both maps are read through the global layer, so a warning of its own
+    // arrives twice and is said once.
+    if !missing_bundles.is_empty() || !missing_groups.is_empty() {
+        let mut said: Vec<&String> = Vec::new();
+        for w in bundle_warnings.iter().chain(&group_warnings) {
+            if !said.contains(&w) {
+                diag::warn_config(w);
+                said.push(w);
+            }
+        }
+    }
     // `--with-deps` promises all-or-nothing across two writers that are each all-or-nothing on
     // their own, which two calls are not. Resolve and validate the whole plan here, so a refusal
     // lands before the first byte does and only I/O can fail afterwards.
