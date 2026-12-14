@@ -291,13 +291,8 @@ fn proc_inject_session(
 /// enforcing session(s). Config-file rules are shown by `sbx config show`; this lists only the
 /// session-scoped rules loaded with `sbx proc allow|deny --session`, which nothing else surfaces.
 fn proc_rules(args: &[OsString]) -> ExitCode {
-    let all = args.iter().any(|a| a.to_str() == Some("--all"));
-    let (json, rest) = crate::split_json_flag(args);
-    let rest: Vec<OsString> = rest
-        .iter()
-        .filter(|a| a.to_str() != Some("--all"))
-        .cloned()
-        .collect();
+    let (all, rest) = crate::split_flag(args, "--all");
+    let (json, rest) = crate::split_json_flag(&rest);
     let parsed = match split_scope_without_trust(&rest) {
         Ok(p) => p,
         Err(e) => {
@@ -952,6 +947,22 @@ mod tests {
         );
         std::fs::write(data.join("sessions"), b"not a directory").unwrap();
         assert!(proc_rules(&all) == ExitCode::FAILURE);
+    }
+
+    /// A `--all` after a bare `--` is an argument like any other, which this listing takes none
+    /// of, as it takes no `--json` there: the flag widens the listing to every session on the
+    /// machine, and a word the terminator protects is never read as it.
+    #[test]
+    fn a_flag_after_the_terminator_is_an_argument_the_rules_listing_refuses() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _env = env_lock();
+        let data = TmpDir::new();
+        let _dir = EnvVar::set("SBX_DATA_DIR", data.path());
+        for args in [["--", "--all"], ["--", "--json"]] {
+            let args = args.map(OsString::from);
+            assert!(proc_rules(&args) == ExitCode::from(2), "{args:?}");
+        }
+        assert!(proc_rules(&[OsString::from("--all")]) == ExitCode::SUCCESS);
     }
 
     #[test]
