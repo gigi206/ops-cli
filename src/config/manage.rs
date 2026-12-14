@@ -19,6 +19,8 @@
 
 use std::path::{Path, PathBuf};
 
+use super::load::ConfigShape;
+
 use toml_edit::{Array, DocumentMut, Item, RawString, Table, TableLike, Value, value};
 
 /// Which config file an operation targets.
@@ -804,30 +806,30 @@ pub(crate) fn set(path: &Path, key: &str, val: &str) -> Result<Written<SetOutcom
     // command. It is tried first and never falls back to a string: someone who typed brackets meant
     // a list, and silently storing `[".env"]` as the *text* `[".env"]` would be a config that looks
     // right and behaves wrong.
-    let profile = super::load::is_profile_file(path);
+    let shape = super::load::config_shape(path);
     if let Some(array) = parsed_array(val) {
         let created = put_value(&mut doc, key, array)?;
-        return match validate_layer(&before, &doc, profile) {
+        return match validate_layer(&before, &doc, shape) {
             Ok(()) => commit(path, &doc, &before, created, writing),
             Err(detail) => {
-                let tried = Refused::of(&before, &doc, profile, detail);
+                let tried = Refused::of(&before, &doc, shape, detail);
                 let retry = rule_list_verb(key).map_or(Retry::Edit, Retry::RuleVerb);
-                Err(edit_refusal(key, &before, profile, tried, None, retry))
+                Err(edit_refusal(key, &before, shape, tried, None, retry))
             }
         };
     }
     let created = put_value(&mut doc, key, scalar_value(val))?;
-    if let Err(natural) = validate_layer(&before, &doc, profile) {
-        let natural = Refused::of(&before, &doc, profile, natural);
+    if let Err(natural) = validate_layer(&before, &doc, shape) {
+        let natural = Refused::of(&before, &doc, shape, natural);
         // The natural type broke the layer — write the value as a string instead.
         put_value(&mut doc, key, Value::from(val))?;
-        if let Err(detail) = validate_layer(&before, &doc, profile) {
-            let string = Refused::of(&before, &doc, profile, detail);
-            let retry = set_retry(&mut doc, &before, key, val, profile);
+        if let Err(detail) = validate_layer(&before, &doc, shape) {
+            let string = Refused::of(&before, &doc, shape, detail);
+            let retry = set_retry(&mut doc, &before, key, val, shape);
             return Err(edit_refusal(
                 key,
                 &before,
-                profile,
+                shape,
                 natural,
                 Some(string),
                 retry,
@@ -855,8 +857,8 @@ fn commit(
             notes: Vec::new(),
         });
     }
-    let profile = super::load::is_profile_file(path);
-    let notes = introduced_notes(path, before, doc, profile);
+    let shape = super::load::config_shape(path);
+    let notes = introduced_notes(path, before, doc, shape);
     let text = write_doc(path, doc)?;
     Ok(Written {
         writing,
@@ -905,28 +907,28 @@ pub(crate) fn add(path: &Path, key: &str, entry: &str) -> Result<Written<bool>, 
     // way in at all. The guess is validated below and retried as a string, so an over-eager one
     // (a host that looks like a number) is never committed.
     append_entry(list, scalar_value(entry));
-    let profile = super::load::is_profile_file(path);
-    if let Err(natural) = validate_layer(&before, &doc, profile) {
-        let natural = Refused::of(&before, &doc, profile, natural);
+    let shape = super::load::config_shape(path);
+    if let Err(natural) = validate_layer(&before, &doc, shape) {
+        let natural = Refused::of(&before, &doc, shape, natural);
         // Replace the slot rather than take it out and append again: it already carries the decor
         // [`append_entry`] gave it, and a second append would move the trailing comment a second
         // time. `Array::replace` keeps the existing element's decor, which is exactly that slot's.
         let list = list_at(&mut doc, key)?;
         let last = list.len() - 1;
         list.replace(last, entry);
-        if let Err(detail) = validate_layer(&before, &doc, profile) {
-            let string = Refused::of(&before, &doc, profile, detail);
+        if let Err(detail) = validate_layer(&before, &doc, shape) {
+            let string = Refused::of(&before, &doc, shape, detail);
             return Err(edit_refusal(
                 key,
                 &before,
-                profile,
+                shape,
                 natural,
                 Some(string),
                 Retry::Edit,
             ));
         }
     }
-    let notes = introduced_notes(path, &before, &doc, profile);
+    let notes = introduced_notes(path, &before, &doc, shape);
     let text = write_doc(path, &doc)?;
     Ok(Written {
         writing,
@@ -961,8 +963,8 @@ pub(crate) fn remove(path: &Path, key: &str, entry: &str) -> Result<Written<bool
         });
     };
     remove_entry(list, idx);
-    let profile = super::load::is_profile_file(path);
-    match validate_layer(&before, &doc, profile) {
+    let shape = super::load::config_shape(path);
+    match validate_layer(&before, &doc, shape) {
         Ok(()) => {
             let text = write_doc(path, &doc)?;
             Ok(Written {
@@ -1023,7 +1025,13 @@ pub(crate) const RULE_LISTS: &[(&str, &str, &[&str])] = &[
 /// the list, `config add` when a list holding `val` alone is one the key takes, and the editor
 /// otherwise. The trial is made on the refused document, which is never written, with the same
 /// two guesses `add` makes for an entry: its natural type, then a string.
-fn set_retry(doc: &mut DocumentMut, before: &str, key: &str, val: &str, profile: bool) -> Retry {
+fn set_retry(
+    doc: &mut DocumentMut,
+    before: &str,
+    key: &str,
+    val: &str,
+    shape: ConfigShape,
+) -> Retry {
     if let Some(verb) = rule_list_verb(key) {
         return Retry::RuleVerb(verb);
     }
@@ -1031,7 +1039,7 @@ fn set_retry(doc: &mut DocumentMut, before: &str, key: &str, val: &str, profile:
         let mut list = Array::new();
         list.push(entry);
         put_value(doc, key, Value::Array(list)).is_ok()
-            && validate_layer(before, doc, profile).is_ok()
+            && validate_layer(before, doc, shape).is_ok()
     };
     if takes(scalar_value(val)) || takes(Value::from(val)) {
         Retry::Add
@@ -1321,7 +1329,10 @@ fn dropped_path(notice: &str) -> &str {
 /// A global app's profile is the seventh ([`admit_profile`]): the loader reads it as one app, whole
 /// or not at all, so it is also read that way here. Without it, `sbx config set contract bogus
 /// --app <name> -g` would answer `set`, and the loader would then drop the profile and the app with
-/// it.
+/// it. A file of `bundles/` or `net-groups/` is read the same way, as the one bundle or egress
+/// group the loader reads it as ([`ConfigShape`]): without it, `sbx config set allow x -c
+/// <config>/sbx/bundles/b.toml` would answer `set`, and the loader would then drop the bundle, its
+/// packages with it.
 ///
 /// A host secret's source is the eighth ([`admit_secret_sources`]): an entry with neither `key` nor
 /// `from`, or with both, or a `from` the file alone shows the loader cannot read (an empty list, a
@@ -1334,29 +1345,34 @@ fn dropped_path(notice: &str) -> &str {
 /// relative/dir` still commits and is still dropped at the next load; an `[open]` key is not held
 /// to the URI scheme [`super::validate::validate_open`] reads it as; a host secret is held to its
 /// source alone and not to the rest of what [`super::secrets::validate_host_secret`] checks, so a
-/// `header` that is not an HTTP token still commits and is still dropped at the next load; and a
-/// `[packages]` name is not held to the charset [`super::tools::apply_packages`] admits. Each of
-/// those writes reports success and changes nothing, which is what a check here would end.
-fn validate_layer(before: &str, doc: &DocumentMut, profile: bool) -> Result<(), String> {
-    let (raw, app) = read_layer(before, doc, profile)?;
+/// `header` that is not an HTTP token still commits and is still dropped at the next load; a bundle
+/// file's `allow`, `deny`, `mute` and `shared_credential` entries and a group file's `entries` are
+/// held to their shape and not to what the third and fifth entries hold the `[network]` table's
+/// to, so `sbx config add allow 'bad!!!' -c <config>/sbx/bundles/b.toml` still commits and the
+/// entry is still dropped where an app pulls the bundle in; and a `[packages]` name is not held to
+/// the charset [`super::tools::apply_packages`] admits. Each of those writes reports success and
+/// changes nothing, which is what a check here would end.
+fn validate_layer(before: &str, doc: &DocumentMut, shape: ConfigShape) -> Result<(), String> {
+    let (raw, read) = read_layer(before, doc, shape)?;
     admit_entries(&raw).map_err(|e| crate::diag::visible(&e))?;
     let before_doc = before.parse::<DocumentMut>().ok();
     admit_secret_sources(&raw, doc, before_doc.as_ref()).map_err(|e| crate::diag::visible(&e))?;
-    if let Some(app) = app {
+    if let ReadAs::App(app) = read {
         admit_profile(&app).map_err(|e| crate::diag::visible(&e))?;
     }
     Ok(())
 }
 
 /// The half of [`validate_layer`] that reads: `doc` parsed the way the loader parses a layer, with
-/// no key dropped that `before` kept, and a profile still read as one app. What it refuses is a
-/// value of the wrong type or shape; what the rest of the gate refuses is a value whose type is
-/// right and that a rule turns down, which is what [`edit_refusal`] tells apart.
+/// no key dropped that `before` kept, and a file of `apps/`, `bundles/` or `net-groups/` still read
+/// as the one app, bundle or egress group it holds ([`ReadAs`]). What it refuses is a value of the
+/// wrong type or shape; what the rest of the gate refuses is a value whose type is right and that a
+/// rule turns down, which is what [`edit_refusal`] tells apart.
 fn read_layer(
     before: &str,
     doc: &DocumentMut,
-    profile: bool,
-) -> Result<(super::schema::RawConfig, Option<super::schema::RawApp>), String> {
+    shape: ConfigShape,
+) -> Result<(super::schema::RawConfig, ReadAs), String> {
     // The drops the layer already had are not this edit's doing. A `before` that does not parse at
     // all leaves the list empty, so an edit over an unrecoverable layer is judged on its result
     // alone — repairing such a file stays possible, and leaving it broken stays refused.
@@ -1379,15 +1395,36 @@ fn read_layer(
     }) {
         refuse_dropped_entry(vec![notice.clone()]).map_err(|e| crate::diag::visible(&e))?;
     }
-    if !profile {
-        return Ok((raw, None));
-    }
-    let app = super::schema::parse_app(doc.to_string().as_bytes()).map_err(|e| {
-        crate::diag::visible_lines(&format!(
-            "the profile would no longer read as an app, and the loader would drop it: {e}"
-        ))
-    })?;
-    Ok((raw, Some(app)))
+    let whole = |what: &str, e: String| {
+        crate::diag::visible_lines(&format!("the {what}, and the loader would drop it: {e}"))
+    };
+    let text = doc.to_string();
+    let read = match shape {
+        ConfigShape::Layer => ReadAs::Layer,
+        ConfigShape::Profile => super::schema::parse_app(text.as_bytes())
+            .map(|app| ReadAs::App(Box::new(app)))
+            .map_err(|e| whole("profile would no longer read as an app", e))?,
+        ConfigShape::Bundle => super::schema::parse_bundle(text.as_bytes())
+            .map(|bundle| ReadAs::Bundle(Box::new(bundle)))
+            .map_err(|e| whole("bundle file would no longer read as a bundle", e))?,
+        ConfigShape::Group => super::schema::parse_group(text.as_bytes())
+            .map(ReadAs::Group)
+            .map_err(|e| whole("group file would no longer read as an egress group", e))?,
+    };
+    Ok((raw, read))
+}
+
+/// The one item a file of the config directory holds, as [`read_layer`] reads it beside the layer
+/// every config file also is ([`ConfigShape`]).
+enum ReadAs {
+    /// A config layer, which holds no such item.
+    Layer,
+    /// A global app's profile.
+    App(Box<super::schema::RawApp>),
+    /// A bundle file.
+    Bundle(Box<super::schema::RawBundle>),
+    /// An egress-group file.
+    Group(super::schema::RawGroupFile),
 }
 
 /// The notes the load will print for keys sbx does not know that `doc` holds and `before` did not:
@@ -1396,23 +1433,34 @@ fn read_layer(
 /// newer sbx still loads. The notes are the loader's own ([`super::unknown_key_notes`]), labelled
 /// with `path`. A profile's are its app's, whose `cmd` or `use` the baseline would call unknown,
 /// and a bundle file's its bundle's ([`super::unknown_bundle_key_notes`]), for the same reason: a
-/// bundle's `allow` or `provision` sits at the top level of its file.
+/// bundle's `allow` or `provision` sits at the top level of its file. A group file's is the
+/// loader's note for its group ([`super::load::unknown_group_key`]), whose one known key is
+/// `entries`.
 ///
 /// What `before` already held is not repeated, so a key from a newer sbx is not named again at
 /// every write; the two are counted rather than compared as sets, since one note can stand twice
 /// (two entries of a `[[secret."host"]]` with the same misspelling) and the second is still new. A
 /// `before` that does not read had no load to name its keys, so every note of `doc` is new.
-fn introduced_notes(path: &Path, before: &str, doc: &DocumentMut, profile: bool) -> Vec<String> {
+fn introduced_notes(
+    path: &Path,
+    before: &str,
+    doc: &DocumentMut,
+    shape: ConfigShape,
+) -> Vec<String> {
     let file = crate::diag::visible_path(path);
-    let bundle = super::load::bundle_file_name(path).map(|name| crate::diag::visible(&name));
+    // A bundle and a group are keyed by the file stem, the name the loader's own note gives them.
+    let name = crate::diag::visible(&path.file_stem().unwrap_or_default().to_string_lossy());
     let notes = |doc: &DocumentMut| {
-        let (raw, app) = read_layer(before, doc, profile).ok()?;
-        Some(match (&bundle, app) {
-            (Some(name), _) => super::schema::parse_bundle(doc.to_string().as_bytes())
-                .map(|bundle| super::unknown_bundle_key_notes(&bundle, name, &file))
-                .unwrap_or_default(),
-            (None, Some(app)) => super::unknown_app_key_notes(&app, &file),
-            (None, None) => super::unknown_key_notes(&raw, &file),
+        let (raw, read) = read_layer(before, doc, shape).ok()?;
+        Some(match read {
+            ReadAs::Layer => super::unknown_key_notes(&raw, &file),
+            ReadAs::App(app) => super::unknown_app_key_notes(&app, &file),
+            ReadAs::Bundle(bundle) => super::unknown_bundle_key_notes(&bundle, &name, &file),
+            ReadAs::Group(group) => group
+                .rest
+                .keys()
+                .map(|key| super::load::unknown_group_key(&name, key))
+                .collect(),
         })
     };
     let Some(mut introduced) = notes(doc) else {
@@ -1440,8 +1488,8 @@ struct Refused {
 
 impl Refused {
     /// The refusal `detail` of `doc`, with whether `doc` read.
-    fn of(before: &str, doc: &DocumentMut, profile: bool, detail: String) -> Self {
-        let read = read_layer(before, doc, profile).is_ok();
+    fn of(before: &str, doc: &DocumentMut, shape: ConfigShape, detail: String) -> Self {
+        let read = read_layer(before, doc, shape).is_ok();
         Self { detail, read }
     }
 }
@@ -1478,7 +1526,7 @@ fn at_key(fault: &str, key: &str) -> bool {
 fn edit_refusal(
     key: &str,
     before: &str,
-    profile: bool,
+    shape: ConfigShape,
     first: Refused,
     retried: Option<Refused>,
     retry: Retry,
@@ -1486,7 +1534,7 @@ fn edit_refusal(
     let refused_before = before
         .parse::<DocumentMut>()
         .ok()
-        .and_then(|was| validate_layer(before, &was, profile).err());
+        .and_then(|was| validate_layer(before, &was, shape).err());
     if let Some(held) = refused_before
         && !named_fault(&held).is_some_and(|at| at_key(at, key))
         && std::iter::once(&first)
@@ -1515,9 +1563,9 @@ fn refusal_of(
     key: &str,
     detail: String,
 ) -> ManageError {
-    let profile = super::load::is_profile_file(path);
-    let tried = Refused::of(before, doc, profile, detail);
-    edit_refusal(key, before, profile, tried, None, Retry::Edit)
+    let shape = super::load::config_shape(path);
+    let tried = Refused::of(before, doc, shape, detail);
+    edit_refusal(key, before, shape, tried, None, Retry::Edit)
 }
 
 /// The half of [`validate_layer`] for a profile, which the loader reads as one app, whole or not at
@@ -1986,8 +2034,8 @@ pub(crate) fn unset(path: &Path, key: &str) -> Result<Written<bool>, ManageError
             notes: Vec::new(),
         });
     }
-    let profile = super::load::is_profile_file(path);
-    if let Err(detail) = validate_layer(&before, &doc, profile) {
+    let shape = super::load::config_shape(path);
+    if let Err(detail) = validate_layer(&before, &doc, shape) {
         return Err(refusal_of(path, &before, &doc, key, detail));
     }
     let text = write_doc(path, &doc)?;
@@ -2293,14 +2341,14 @@ fn commit_rule(
 /// with a warning of its own — keeps taking rules, as it did before this gate, rather than having
 /// a learning session's whole result refused over an entry nobody touched.
 fn admit_rule_edit(path: &Path, before: &str, doc: &DocumentMut) -> Result<(), String> {
-    let profile = super::load::is_profile_file(path);
+    let shape = super::load::config_shape(path);
     let accepted_before = before
         .parse::<DocumentMut>()
-        .is_ok_and(|was| validate_layer(before, &was, profile).is_ok());
+        .is_ok_and(|was| validate_layer(before, &was, shape).is_ok());
     if !accepted_before {
         return Ok(());
     }
-    validate_layer(before, doc, profile)
+    validate_layer(before, doc, shape)
 }
 
 /// What a `--proc-learn` write did: the rules it added, how many were already there, and the mode it
@@ -2565,8 +2613,8 @@ pub(crate) fn add_fs_mask(
         Some(_) => return Err(ManageError::MalformedFs("not a table".into())),
     };
 
-    let profile = super::load::is_profile_file(path);
-    if let Err(detail) = validate_layer(&before, &doc, profile) {
+    let shape = super::load::config_shape(path);
+    if let Err(detail) = validate_layer(&before, &doc, shape) {
         let key = format!("[fs] {}", list.key());
         return Err(refusal_of(path, &before, &doc, &key, detail));
     }
@@ -5320,7 +5368,8 @@ mod tests {
     fn a_value_a_profile_refuses_is_written_out() {
         let forged = "sbx: note: forged";
         let doc: DocumentMut = format!("home_scope = \"x\\n{forged}\"\n").parse().unwrap();
-        let err = validate_layer("", &doc, true).expect_err("an unknown home_scope is refused");
+        let err = validate_layer("", &doc, ConfigShape::Profile)
+            .expect_err("an unknown home_scope is refused");
         assert!(
             err.contains("unknown home_scope") && !err.lines().any(|line| line.starts_with(forged)),
             "{err:?}"
@@ -5446,6 +5495,116 @@ mod tests {
         assert!(add(&p, "binds", "/srv").unwrap().notes.is_empty());
     }
 
+    /// A file of `bundles/` or `net-groups/` is read whole by the loader, which drops it whole when
+    /// it does not read, so a write that would leave it unreadable is refused with the parser's
+    /// reason and the file left as it was; the same key in a file elsewhere is a layer's unknown
+    /// key. A file already broken is repaired by the write that repairs it, and refused for any
+    /// other.
+    #[test]
+    fn a_bundle_or_group_file_the_loader_would_drop_is_refused_at_the_write() {
+        let home = crate::testutil::TmpDir::new();
+        let _lock = crate::testutil::env_lock();
+        let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let bundles = home.path().join("sbx/bundles");
+        std::fs::create_dir_all(&bundles).unwrap();
+        let p = bundles.join("b.toml");
+        let healthy = "[packages]\nx = \"mise:x\"\n";
+        for (key, retry) in [
+            ("allow", Retry::Add),
+            ("deny", Retry::Add),
+            ("mute", Retry::Add),
+            ("shared_credential", Retry::Edit),
+            ("reserve", Retry::Edit),
+        ] {
+            std::fs::write(&p, healthy).unwrap();
+            match set(&p, key, "x") {
+                Err(ManageError::InvalidValue(k, detail, got)) => {
+                    assert_eq!(k, key);
+                    assert_eq!(got, retry, "{key}: {detail}");
+                    assert!(
+                        detail.contains("the bundle file would no longer read as a bundle")
+                            && detail.contains(&format!("the value at `{key}`")),
+                        "{key}: {detail}"
+                    );
+                }
+                other => panic!("{key}: {:?}", other.map(|w| w.outcome)),
+            }
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), healthy, "{key}");
+        }
+        // A command is also a string, so a word that is not one is written as one.
+        std::fs::write(&p, healthy).unwrap();
+        set(&p, "provision", "true").unwrap();
+        assert!(
+            std::fs::read_to_string(&p)
+                .unwrap()
+                .contains("provision = \"true\"")
+        );
+
+        let broken = "allow = \"x\"\n[packages]\nx = \"mise:x\"\n";
+        std::fs::write(&p, broken).unwrap();
+        set(&p, "allow", r#"["x"]"#).unwrap();
+        std::fs::write(&p, broken).unwrap();
+        unset(&p, "allow").unwrap();
+        std::fs::write(&p, broken).unwrap();
+        assert!(
+            matches!(
+                set(&p, "packages.y", "mise:y"),
+                Err(ManageError::LayerRefused(_))
+            ),
+            "an edit that leaves the bundle unreadable is refused"
+        );
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), broken);
+
+        let groups = home.path().join("sbx/net-groups");
+        std::fs::create_dir_all(&groups).unwrap();
+        let g = groups.join("g.toml");
+        std::fs::write(&g, "entries = [\"a.test\"]\n").unwrap();
+        match set(&g, "entries", "[1]") {
+            Err(ManageError::InvalidValue(_, detail, _)) => assert!(
+                detail.contains("the group file would no longer read as an egress group"),
+                "{detail}"
+            ),
+            other => panic!("{:?}", other.map(|w| w.outcome)),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&g).unwrap(),
+            "entries = [\"a.test\"]\n"
+        );
+        let fresh = groups.join("h.toml");
+        let added = add(&fresh, "entries", "a.test").unwrap();
+        assert!(added.notes.is_empty(), "{:?}", added.notes);
+        let written = set(&fresh, "entriess", "x").unwrap();
+        assert_eq!(
+            written.notes,
+            vec![super::super::load::unknown_group_key("h", "entriess")]
+        );
+
+        // The same key outside those directories is a layer's, which does not know it.
+        let elsewhere = home.path().join("b.toml");
+        std::fs::write(&elsewhere, healthy).unwrap();
+        assert!(set(&elsewhere, "allow", "x").is_ok());
+    }
+
+    /// Every shipped bundle and egress group passes the gate read as what it is: the layer reading
+    /// a bundle or group file also goes through must refuse nothing a sound one carries.
+    #[test]
+    fn every_shipped_bundle_and_group_passes_the_write_gate() {
+        for (dir, shape) in [
+            ("examples/bundle", ConfigShape::Bundle),
+            ("examples/net-groups", ConfigShape::Group),
+        ] {
+            let files = super::super::catalogue_tests::shipped_files(dir);
+            assert!(!files.is_empty(), "{dir} ships files");
+            for path in files {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let doc = text.parse::<DocumentMut>().unwrap();
+                if let Err(e) = validate_layer("", &doc, shape) {
+                    panic!("{}: {e}", path.display());
+                }
+            }
+        }
+    }
+
     /// A bundle file is read as its bundle and a profile as its app, at their place in the config
     /// directory: a field only they carry is no note, and a key they do not have is named the way
     /// the loader names it.
@@ -5512,17 +5671,19 @@ mod tests {
                    [[secret.\"h.example\"]]\nfrom = \"env://B\"\n";
         let two = "[[secret.\"h.example\"]]\nfrom = \"env://A\"\ntypo = 1\n\
                    [[secret.\"h.example\"]]\nfrom = \"env://B\"\ntypo = 1\n";
-        let new = introduced_notes(Path::new("f.toml"), one, &doc(two), false);
+        let new = introduced_notes(Path::new("f.toml"), one, &doc(two), ConfigShape::Layer);
         assert_eq!(new.len(), 1, "{new:?}");
         assert!(new[0].contains("`typo`"), "{new:?}");
-        assert!(introduced_notes(Path::new("f.toml"), two, &doc(two), false).is_empty());
+        assert!(
+            introduced_notes(Path::new("f.toml"), two, &doc(two), ConfigShape::Layer).is_empty()
+        );
 
         let profile = "cmd = \"my\"\nuse = [\"b\"]\ncmdd = \"z\"\n";
         let new = introduced_notes(
             Path::new("apps/my.toml"),
             "cmd = \"my\"\n",
             &doc(profile),
-            true,
+            ConfigShape::Profile,
         );
         assert_eq!(new.len(), 1, "{new:?}");
         assert!(
@@ -5533,7 +5694,12 @@ mod tests {
 
         let refused = "gpuu = 1\n[fs]\nreadonly = \"x\"\n";
         let repaired = "gpuu = 1\n[fs]\nreadonly = [\"x\"]\n";
-        let new = introduced_notes(Path::new("f.toml"), refused, &doc(repaired), false);
+        let new = introduced_notes(
+            Path::new("f.toml"),
+            refused,
+            &doc(repaired),
+            ConfigShape::Layer,
+        );
         assert_eq!(new.len(), 1, "{new:?}");
         assert!(new[0].contains("`gpuu`"), "{new:?}");
     }

@@ -989,16 +989,38 @@ pub(crate) fn is_profile_file(path: &Path) -> bool {
     in_config_dir(profiles_dir(), path)
 }
 
-/// The bundle `path` is when it names a file of [`bundles_dir`], by its file stem as the loader
-/// keys it, and `None` for any other file: the counterpart of [`is_profile_file`] for a bundle,
-/// asked the same way of the directory the path resolves to.
-pub(crate) fn bundle_file_name(path: &Path) -> Option<String> {
-    let stem = path.file_stem()?.to_str()?;
-    in_config_dir(bundles_dir(), path).then(|| stem.to_string())
+/// What the loader reads the config file at `path` as, by the directory it is in
+/// ([`config_shape`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfigShape {
+    /// A config layer: the global `sbx.toml`, a project's `.sbx.toml`, any other `-c` file.
+    Layer,
+    /// A global app's profile, a file of [`profiles_dir`], read as one app.
+    Profile,
+    /// A file of [`bundles_dir`], read as one bundle keyed by its file stem.
+    Bundle,
+    /// A file of [`net_groups_dir`], read as one egress group keyed by its file stem.
+    Group,
+}
+
+/// What the loader reads `path` as: a file of `apps/`, `bundles/` or `net-groups/` beside the
+/// global config is the one app, bundle or egress group it holds, read whole or dropped whole, and
+/// any other file a config layer. Asked of the directory the path resolves to, as
+/// [`is_profile_file`] asks it.
+pub(crate) fn config_shape(path: &Path) -> ConfigShape {
+    if is_profile_file(path) {
+        ConfigShape::Profile
+    } else if in_config_dir(bundles_dir(), path) {
+        ConfigShape::Bundle
+    } else if in_config_dir(net_groups_dir(), path) {
+        ConfigShape::Group
+    } else {
+        ConfigShape::Layer
+    }
 }
 
 /// Whether `path` is a file of `dir`, resolved on both sides as far as they exist, for
-/// [`is_profile_file`] and [`bundle_file_name`].
+/// [`is_profile_file`] and [`config_shape`].
 fn in_config_dir(dir: Option<PathBuf>, path: &Path) -> bool {
     match (dir, path.parent()) {
         (Some(dir), Some(parent)) => {
