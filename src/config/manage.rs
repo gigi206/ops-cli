@@ -32,15 +32,35 @@ pub(crate) enum Scope {
 }
 
 /// What a key `add`/`rm` was aimed at holds instead of a list, for the refusal to name it and the
-/// verb that edits it.
+/// verb that edits it. A table, under a `[header]` or written inline, is told apart by what it
+/// holds, because that decides how deep the key `set` and `unset` take sits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NotList {
     /// A single value, which `set` replaces.
     Value,
-    /// A table, under a `[header]` or written inline, which `set` and `unset` edit by key.
+    /// A table holding at least one value, which `set` and `unset` edit by key.
     Table,
+    /// A table holding only tables (an app per name, a secret per host), whose keys `set` and
+    /// `unset` reach one level down: no value sits directly under it.
+    TableOfTables,
+    /// A table holding nothing, where the file does not tell whether a key under it takes a value
+    /// or a table of its own.
+    EmptyTable,
     /// An array of tables, `[[header]]`, whose entries only an editor reaches.
-    Tables,
+    ArrayOfTables,
+}
+
+impl NotList {
+    /// What a table `add`/`rm` was aimed at holds, by its entries ([`NotList`]).
+    fn of_table(table: &dyn TableLike) -> Self {
+        if table.is_empty() {
+            Self::EmptyTable
+        } else if table.iter().all(|(_, item)| item.is_table_like()) {
+            Self::TableOfTables
+        } else {
+            Self::Table
+        }
+    }
 }
 
 /// What a key on the way to a leaf holds instead of a table, for the refusal to name it.
@@ -51,7 +71,7 @@ pub(crate) enum NotTable {
     /// A list of values, under which no key can be.
     List,
     /// An array of tables, `[[header]]`, whose entries a dotted key does not reach.
-    Tables,
+    ArrayOfTables,
 }
 
 /// A typed failure from a management operation. The CLI renders it (and picks an exit code); a
@@ -311,7 +331,19 @@ impl std::fmt::Display for ManageError {
                  `sbx config unset {k}.<key>`",
                 k = crate::diag::visible(k)
             ),
-            ManageError::NotAList(k, NotList::Tables) => write!(
+            ManageError::NotAList(k, NotList::TableOfTables) => write!(
+                f,
+                "{k} is a table of tables, not a list — set a key in one of them with \
+                 `sbx config set {k}.<name>.<key> <value>`, or take one out with \
+                 `sbx config unset {k}.<name>.<key>`",
+                k = crate::diag::visible(k)
+            ),
+            ManageError::NotAList(k, NotList::EmptyTable) => write!(
+                f,
+                "{k} is an empty table, not a list — edit it with `sbx config edit`",
+                k = crate::diag::visible(k)
+            ),
+            ManageError::NotAList(k, NotList::ArrayOfTables) => write!(
                 f,
                 "{k} is an array of tables, not a list of values — edit it with `sbx config edit`",
                 k = crate::diag::visible(k)
@@ -331,7 +363,7 @@ impl std::fmt::Display for ManageError {
                 parent = crate::diag::visible(parent),
                 k = crate::diag::visible(k)
             ),
-            ManageError::ParentNotTable(parent, k, NotTable::Tables) => write!(
+            ManageError::ParentNotTable(parent, k, NotTable::ArrayOfTables) => write!(
                 f,
                 "{parent} is an array of tables, whose entries a dotted key does not reach, so {k} \
                  cannot be reached — edit it with `sbx config edit`",
@@ -806,8 +838,9 @@ fn list_at<'d>(doc: &'d mut DocumentMut, key: &str) -> Result<&'d mut Array, Man
     // edits what it holds, beats turning a scalar or a table into a list behind the user's back.
     let held = match table.get_mut(leaf[0].as_str()) {
         Some(Item::Value(Value::Array(a))) => return Ok(a),
-        Some(Item::Table(_) | Item::Value(Value::InlineTable(_))) => NotList::Table,
-        Some(Item::ArrayOfTables(_)) => NotList::Tables,
+        Some(Item::Table(t)) => NotList::of_table(t),
+        Some(Item::Value(Value::InlineTable(t))) => NotList::of_table(t),
+        Some(Item::ArrayOfTables(_)) => NotList::ArrayOfTables,
         _ => NotList::Value,
     };
     Err(ManageError::NotAList(key.to_string(), held))
@@ -2319,7 +2352,7 @@ fn parent_table_mut<'d>(
         // What `seg` holds, should it be no table: the refusal names it.
         let held = match table.get(seg) {
             Some(Item::Value(Value::Array(_))) => NotTable::List,
-            Some(Item::ArrayOfTables(_)) => NotTable::Tables,
+            Some(Item::ArrayOfTables(_)) => NotTable::ArrayOfTables,
             _ => NotTable::Value,
         };
         table = table
@@ -3730,20 +3763,83 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&p).unwrap(), before, "no-op");
     }
 
-    /// `add` and `rm` refuse a key that holds a single value, a table (under a header or inline)
-    /// or an array of tables, and name what it holds: the verb each refusal recommends takes the
-    /// key, where a refusal that called a table a single value sent the user to a `set` that
-    /// refuses it too.
+    /// `add` and `rm` refuse a key that holds a single value, a table (under a header or inline,
+    /// holding values, tables or nothing) or an array of tables, and name what it holds. The verb
+    /// each refusal recommends is run on the same file with a key of the depth it names, a real
+    /// field of the schema: a table of apps or of secrets takes no value directly under it, so a
+    /// refusal sending the user to `set app.<key> <value>` sent them to a refusal of its own.
     #[test]
     fn add_and_rm_refuse_a_key_that_is_not_a_list() {
         let tmp = crate::testutil::TmpDir::new();
+        // The file, the key aimed at, what it holds, and the `set` then `unset` its refusal
+        // recommends, at the depth it names.
         let shapes = [
-            ("gpu = true\n", "gpu", NotList::Value),
-            ("[env]\nFOO = \"x\"\n", "env", NotList::Table),
-            ("env = { FOO = \"x\" }\n", "env", NotList::Table),
-            ("[[things]]\na = 1\n", "things", NotList::Tables),
+            (
+                "gpu = true\n",
+                "gpu",
+                NotList::Value,
+                Some(("gpu", "false")),
+                None,
+            ),
+            (
+                "[env]\nFOO = \"x\"\n",
+                "env",
+                NotList::Table,
+                Some(("env.BAR", "y")),
+                Some("env.FOO"),
+            ),
+            (
+                "env = { FOO = \"x\" }\n",
+                "env",
+                NotList::Table,
+                Some(("env.BAR", "y")),
+                Some("env.FOO"),
+            ),
+            (
+                "[app.demo]\ncmd = \"x\"\n[app.demo.network]\nallow = [\"a.example\"]\n",
+                "app.demo",
+                NotList::Table,
+                Some(("app.demo.cmd", "y")),
+                Some("app.demo.cmd"),
+            ),
+            (
+                "[app.demo]\ncmd = \"x\"\n",
+                "app",
+                NotList::TableOfTables,
+                Some(("app.demo.cmd", "y")),
+                Some("app.demo.cmd"),
+            ),
+            (
+                "[app]\ndemo = { cmd = \"x\" }\n",
+                "app",
+                NotList::TableOfTables,
+                Some(("app.demo.cmd", "y")),
+                Some("app.demo.cmd"),
+            ),
+            (
+                "app = { demo = { cmd = \"x\" } }\n",
+                "app",
+                NotList::TableOfTables,
+                Some(("app.demo.cmd", "y")),
+                Some("app.demo.cmd"),
+            ),
+            (
+                "[secret.\"h.example\"]\nfrom = \"env:X\"\n",
+                "secret",
+                NotList::TableOfTables,
+                Some(("secret.\"h.example\".from", "env:Y")),
+                None,
+            ),
+            ("[env]\n", "env", NotList::EmptyTable, None, None),
+            (
+                "[[things]]\na = 1\n",
+                "things",
+                NotList::ArrayOfTables,
+                None,
+                None,
+            ),
         ];
-        for (text, key, held) in shapes {
+        for (text, key, held, then_set, then_unset) in shapes {
             for verb in [add, remove] {
                 let p = doc_at(tmp.path(), text);
                 let refused = verb(&p, key, "zz").map(drop);
@@ -3757,30 +3853,32 @@ mod tests {
                     text,
                     "nothing written"
                 );
-                match held {
-                    NotList::Value => {
-                        assert!(
-                            said.contains(&format!("`sbx config set {key} <value>`")),
-                            "{said}"
-                        );
-                        set(&p, key, "false").expect("the set it recommends");
-                    }
-                    NotList::Table => {
-                        assert!(
-                            said.contains(&format!("`sbx config set {key}.<key> <value>`")),
-                            "{said}"
-                        );
-                        assert!(
-                            said.contains(&format!("`sbx config unset {key}.<key>`")),
-                            "{said}"
-                        );
-                        set(&p, &format!("{key}.BAR"), "y").expect("the set it recommends");
-                        unset(&p, &format!("{key}.FOO")).expect("the unset it recommends");
-                    }
-                    NotList::Tables => {
+                let recommended: &[String] = match held {
+                    NotList::Value => &[format!("`sbx config set {key} <value>`")],
+                    NotList::Table => &[
+                        format!("`sbx config set {key}.<key> <value>`"),
+                        format!("`sbx config unset {key}.<key>`"),
+                    ],
+                    NotList::TableOfTables => &[
+                        format!("`sbx config set {key}.<name>.<key> <value>`"),
+                        format!("`sbx config unset {key}.<name>.<key>`"),
+                    ],
+                    NotList::EmptyTable | NotList::ArrayOfTables => {
                         assert!(!said.contains("config set"), "{said}");
-                        assert!(said.contains("`sbx config edit`"), "{said}");
+                        &["`sbx config edit`".to_string()]
                     }
+                };
+                for verb in recommended {
+                    assert!(said.contains(verb.as_str()), "{said}");
+                }
+                if let Some((k, v)) = then_set {
+                    set(&p, k, v).expect("the set it recommends");
+                }
+                if let Some(k) = then_unset {
+                    assert!(
+                        unset(&p, k).expect("the unset it recommends").outcome,
+                        "{k}"
+                    );
                 }
             }
         }
@@ -3800,7 +3898,7 @@ mod tests {
             ),
             (
                 "[[things]]\na = 1\n",
-                NotTable::Tables,
+                NotTable::ArrayOfTables,
                 "things is an array of tables",
             ),
         ] {
@@ -5628,13 +5726,15 @@ mod tests {
             ManageError::ListNeedsArray(odd()),
             ManageError::NotAList(odd(), NotList::Value),
             ManageError::NotAList(odd(), NotList::Table),
-            ManageError::NotAList(odd(), NotList::Tables),
+            ManageError::NotAList(odd(), NotList::TableOfTables),
+            ManageError::NotAList(odd(), NotList::EmptyTable),
+            ManageError::NotAList(odd(), NotList::ArrayOfTables),
             ManageError::ParentNotTable(odd(), "k".into(), NotTable::Value),
             ManageError::ParentNotTable("p".into(), odd(), NotTable::Value),
             ManageError::ParentNotTable(odd(), "k".into(), NotTable::List),
             ManageError::ParentNotTable("p".into(), odd(), NotTable::List),
-            ManageError::ParentNotTable(odd(), "k".into(), NotTable::Tables),
-            ManageError::ParentNotTable("p".into(), odd(), NotTable::Tables),
+            ManageError::ParentNotTable(odd(), "k".into(), NotTable::ArrayOfTables),
+            ManageError::ParentNotTable("p".into(), odd(), NotTable::ArrayOfTables),
             ManageError::UseRuleVerb(odd(), "net allow".into()),
             ManageError::InvalidValue(odd(), "d".into()),
             ManageError::MuteNeedsPosture(Some(odd())),
