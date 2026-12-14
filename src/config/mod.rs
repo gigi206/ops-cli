@@ -3786,7 +3786,8 @@ pub(super) fn warn_unknown_keys(warnings: &mut Vec<String>, source: &str, raw: &
 }
 
 /// Report the keys a `[task.<name>]` entry declared that sbx does not know, the task-scoped half of
-/// [`warn_unknown_keys`].
+/// [`warn_unknown_keys`], and those of each host its `inject` table names
+/// ([`secrets::warn_unknown_secret_keys`]).
 ///
 /// A task is where an ignored key costs the most, because one of this table's fields is what
 /// stands the exec supervisor up: `spawn` absent means no supervision at all, so `spwan = ["ssh"]`
@@ -3812,6 +3813,8 @@ fn warn_unknown_task_keys(
                  this field (check the spelling; a newer sbx's fields are ignored here on purpose)"
             ));
         }
+        let table = format!("task.{}.inject", crate::diag::visible(name));
+        secrets::warn_unknown_secret_keys(warnings, source, &table, &task.inject);
     }
 }
 

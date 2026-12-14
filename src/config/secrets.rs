@@ -19,6 +19,7 @@ pub(super) fn apply_secret_section(
     defaults: &SecretDefaults,
     plugins: &PluginRegistry,
 ) {
+    warn_unknown_secret_keys(warnings, source, "secret", &hosts);
     for (host, entry) in hosts {
         let list = match entry {
             RawHostSecrets::One(s) => vec![s],
@@ -29,6 +30,32 @@ pub(super) fn apply_secret_section(
                 Ok(secret) => upsert_secret(out, warnings, source, secret),
                 Err(e) => warnings.push(format!("{source}: ignoring secret for `{host}` — {e}")),
             }
+        }
+    }
+}
+
+/// Name every key a host entry of `hosts` declared that sbx does not know, under `table`, the path
+/// the entries sit at (`secret`, `task.<name>.inject`), worded as [`super::warn_unknown_keys`]
+/// words a table's. The entry still loads, or is dropped, on its known fields alone: the note comes
+/// first, because a misspelled field is often what costs the entry the one it meant.
+pub(super) fn warn_unknown_secret_keys(
+    warnings: &mut Vec<String>,
+    source: &str,
+    table: &str,
+    hosts: &BTreeMap<String, RawHostSecrets>,
+) {
+    for (host, entry) in hosts {
+        let entries = match entry {
+            RawHostSecrets::One(one) => std::slice::from_ref(one),
+            RawHostSecrets::Many(many) => many.as_slice(),
+        };
+        for key in entries.iter().flat_map(|raw| raw.rest.keys()) {
+            warnings.push(format!(
+                "{source}: ignoring unknown key `{}` under `[{table}.\"{}\"]` — sbx does not know \
+                 this field (check the spelling; a newer sbx's fields are ignored here on purpose)",
+                crate::diag::visible(key),
+                crate::diag::visible(host),
+            ));
         }
     }
 }

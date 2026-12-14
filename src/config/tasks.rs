@@ -2258,6 +2258,7 @@ mod tests {
             "api.example.com".to_string(),
             RawHostSecrets::One(RawHostSecret {
                 by_other: None,
+                rest: Default::default(),
                 by: None,
                 name: None,
                 description: None,
@@ -2321,6 +2322,7 @@ mod tests {
     fn host_secret(name: &str, header: &str) -> RawHostSecret {
         RawHostSecret {
             by_other: None,
+            rest: Default::default(),
             by: None,
             name: Some(name.to_string()),
             description: None,
@@ -2448,6 +2450,7 @@ mod tests {
         };
         let signed = |name: &str| RawHostSecret {
             by_other: None,
+            rest: Default::default(),
             by: None,
             name: Some(name.to_string()),
             description: None,

@@ -99,6 +99,11 @@ a `type` outside `bearer` / `basic` / `raw` is an error. The destination is alwa
 concrete inspected-TLS host: no `{verb}` prefix, no `tcp://` or `http://` scheme, no
 `*.domain` wildcard, no `re:` regex.
 
+A key the entry does not know, such as a misspelled `heder`, is named in a warning and ignored,
+as it is elsewhere in a config, so that a file written for a newer sbx still loads. The entry is
+read without it: a `heder` that was meant as the `header` leaves the entry with no header, and
+the entry is dropped with its own warning, after the one naming the key.
+
 A **port** may be a wildcard where a host may not. `api.example.com` sends the credential to
 `443`, `api.example.com:8443` to that port alone, and `api.example.com:*` to every port of that
 one host. What differs is what the wildcard ranges over: `*.domain` ranges across *hosts*, so a

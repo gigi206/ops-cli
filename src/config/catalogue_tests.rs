@@ -158,6 +158,33 @@ fn table_cell(page: &str, name: &str, column: usize) -> Option<String> {
         .map(|cell| cell.trim().to_string())
 }
 
+/// The unknown keys of every host secret an app or a bundle declares, under `[secret]` and in each
+/// task's `inject`, as `host: key`: each is a line on every launch of the app that carries it.
+fn unknown_host_secret_keys(
+    secret: Option<&schema::RawSecretSection>,
+    task: Option<&schema::RawTaskSection>,
+) -> Vec<String> {
+    let injects = task
+        .into_iter()
+        .flat_map(|t| t.tasks.values())
+        .map(|t| &t.inject);
+    secret
+        .map(|s| &s.hosts)
+        .into_iter()
+        .chain(injects)
+        .flatten()
+        .flat_map(|(host, entry)| {
+            let entries = match entry {
+                schema::RawHostSecrets::One(one) => std::slice::from_ref(one),
+                schema::RawHostSecrets::Many(many) => many.as_slice(),
+            };
+            entries
+                .iter()
+                .flat_map(move |raw| raw.rest.keys().map(move |key| format!("{host}: {key}")))
+        })
+        .collect()
+}
+
 #[test]
 fn no_shipped_profile_carries_a_key_sbx_does_not_know() {
     // The catalogue is the population the new app-scoped unknown-key report is loudest on: 71
@@ -172,6 +199,12 @@ fn no_shipped_profile_carries_a_key_sbx_does_not_know() {
             "{}: unknown key(s) {:?}",
             path.display(),
             raw.rest.keys().collect::<Vec<_>>()
+        );
+        let stray = unknown_host_secret_keys(raw.secret.as_ref(), raw.task.as_ref());
+        assert!(
+            stray.is_empty(),
+            "{}: unknown key(s) {stray:?}",
+            path.display()
         );
         checked += 1;
     }
@@ -190,6 +223,12 @@ fn no_shipped_profile_carries_a_key_sbx_does_not_know() {
             "{}: unknown key(s) {:?}",
             path.display(),
             bundle.rest.keys().collect::<Vec<_>>()
+        );
+        let stray = unknown_host_secret_keys(bundle.secret.as_ref(), bundle.task.as_ref());
+        assert!(
+            stray.is_empty(),
+            "{}: unknown key(s) {stray:?}",
+            path.display()
         );
         bundles += 1;
     }

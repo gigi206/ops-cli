@@ -1652,6 +1652,11 @@ pub(crate) struct RawHostSecret {
     /// without the header, `"deny"` refuses it with a `403` whose reason is `by-mismatch`. Only
     /// meaningful beside `by`, and refused without it.
     pub(crate) by_other: Option<String>,
+    /// Every key of this entry sbx does not know, kept so it can be named: a misspelled field costs
+    /// the entry what it was written for (`heder` leaves it without a header, so it is dropped),
+    /// and only the name says which key that was.
+    #[serde(flatten)]
+    pub(crate) rest: BTreeMap<String, RawIgnored>,
 }
 
 /// The defaults declared once under `[secret.defaults]`: the resolver order and per-resolver
@@ -3991,6 +3996,37 @@ mod tests {
         // so it parses as an empty app — the tell-tale the import path refuses on.
         let app = parse_app(b"[app.demo-app]\ncmd = \"demo-app\"\n").unwrap();
         assert_eq!(app.cmd, None);
+    }
+
+    /// A host secret's unknown keys are kept in its flattened `rest`, in the single-table and the
+    /// array-of-tables form alike, and an export writes them back where it found them: the profile
+    /// re-imports the same, and the keys are still there to be named.
+    #[test]
+    fn a_host_secrets_unknown_keys_survive_an_export() {
+        let src = br#"
+            cmd = "demo"
+            [secret."one.example.com"]
+            from = "env://ONE"
+            heder = "X"
+            [secret."one.example.com".example]
+            a = 1
+            [[secret."many.example.com"]]
+            key = "k"
+            typo = true
+        "#;
+        let app = parse_app(src).unwrap();
+        let written = serialize_app(&app).unwrap();
+        assert_eq!(parse_app(written.as_bytes()).unwrap(), app, "{written}");
+        let hosts = &app.secret.as_ref().unwrap().hosts;
+        let RawHostSecrets::One(one) = &hosts["one.example.com"] else {
+            panic!("{hosts:?}");
+        };
+        assert_eq!(one.rest.keys().collect::<Vec<_>>(), ["example", "heder"]);
+        assert_eq!(one.header, None);
+        let RawHostSecrets::Many(many) = &hosts["many.example.com"] else {
+            panic!("{hosts:?}");
+        };
+        assert_eq!(many[0].rest.keys().collect::<Vec<_>>(), ["typo"]);
     }
 
     #[test]

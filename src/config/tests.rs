@@ -1216,6 +1216,7 @@ fn raw_with_app(name: &str, app: RawApp) -> RawConfig {
 fn a_header_secret() -> HeaderSecret {
     let raw = RawHostSecret {
         by_other: None,
+        rest: Default::default(),
         by: None,
         name: None,
         description: None,
@@ -9596,6 +9597,7 @@ fn raw_secret(
         to.into(),
         RawHostSecret {
             by_other: None,
+            rest: Default::default(),
             by: None,
             name: None,
             description: None,
@@ -9673,6 +9675,7 @@ fn raw_secrets(allow: &[&str], secrets: Vec<(String, RawHostSecret)>) -> RawConf
 fn raw_secret_from(from: Vec<&str>) -> RawHostSecret {
     RawHostSecret {
         by_other: None,
+        rest: Default::default(),
         by: None,
         name: None,
         description: None,
@@ -11251,6 +11254,135 @@ fn an_unknown_key_under_redact_is_named() {
     );
 }
 
+/// A key a host secret declared that sbx does not know is named under the table and the host it was
+/// written for, once, in each table that declares host secrets, and ahead of the drop it may cause:
+/// `heder` is why its entry has no header. An untrusted project's section is counted, not read, so
+/// its keys are not named.
+#[test]
+fn an_unknown_key_of_a_host_secret_is_named_under_its_host() {
+    let global = r#"
+[secret."one.example.com"]
+from = "env://ONE"
+header = "Authorization"
+type = "bearer"
+heder = "X"
+[secret."one.example.com".example]
+a = 1
+[[secret."many.example.com"]]
+from = "env://MANY"
+header = "X-Key"
+type = "raw"
+typo = true
+[secret."dropped.example.com"]
+from = "env://DROPPED"
+type = "raw"
+heder = "X-Key"
+[secret."line\nbreak.example.com"]
+from = "env://LINE"
+header = "X-Key"
+type = "raw"
+"bad\nkey" = 1
+[task.t]
+cmd = ["true"]
+[task.t.inject."inject.example.com"]
+from = "env://INJECT"
+header = "X-Key"
+type = "raw"
+injct = 1
+[app.my]
+cmd = "my"
+[app.my.secret."app.example.com"]
+from = "env://APP"
+header = "X-Key"
+type = "raw"
+apptypo = 1
+[app.my.task.at]
+cmd = ["true"]
+[app.my.task.at.inject."ai.example.com"]
+from = "env://AI"
+header = "X-Key"
+type = "raw"
+aitypo = 1
+"#;
+    let raw: RawConfig = toml::from_str(global).expect("the document parses");
+    let r = resolve_no_plugins(raw, None);
+    // The position of the one note naming `key` under `table`, when there is exactly one.
+    let named = |warnings: &[String], key: &str, table: &str| {
+        let said = format!("unknown key `{key}` under `[{table}]`");
+        let mut at = warnings
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.contains(&said));
+        match (at.next(), at.next()) {
+            (Some((i, _)), None) => Some(i),
+            _ => None,
+        }
+    };
+    for (key, table) in [
+        ("heder", r#"secret."one.example.com""#),
+        ("example", r#"secret."one.example.com""#),
+        ("typo", r#"secret."many.example.com""#),
+        ("heder", r#"secret."dropped.example.com""#),
+        ("injct", r#"task.t.inject."inject.example.com""#),
+    ] {
+        assert!(
+            named(&r.warnings, key, table).is_some(),
+            "{key} {table}: {:?}",
+            r.warnings
+        );
+    }
+    // An app's tables are named with the app's own notices, where its other fields are.
+    let app = &r.apps["my"].warnings;
+    for (key, table) in [
+        ("apptypo", r#"secret."app.example.com""#),
+        ("aitypo", r#"task.at.inject."ai.example.com""#),
+    ] {
+        assert!(named(app, key, table).is_some(), "{key} {table}: {app:?}");
+    }
+    // A line feed in the host or in the key cannot start a line of its own.
+    let broken: Vec<_> = r
+        .warnings
+        .iter()
+        .filter(|w| w.contains("unknown key") && w.contains("break.example.com"))
+        .collect();
+    assert!(
+        broken.len() == 1 && broken[0].contains("bad") && !broken[0].contains('\n'),
+        "{broken:?}"
+    );
+    let note = named(&r.warnings, "heder", r#"secret."dropped.example.com""#).unwrap();
+    let drop = r
+        .warnings
+        .iter()
+        .position(|w| w.contains("ignoring secret for `dropped.example.com`"))
+        .expect("the entry with no header is dropped");
+    assert!(note < drop, "{:?}", r.warnings);
+
+    let project = || {
+        let text = "[secret.\"proj.example.com\"]\nfrom = \"env://P\"\nprojtypo = 1\n";
+        toml::from_str::<RawConfig>(text).expect("the project parses")
+    };
+    let trusted = resolve_no_plugins(RawConfig::default(), Some((project(), TrustState::Trusted)));
+    assert!(
+        named(
+            &trusted.warnings,
+            "projtypo",
+            r#"secret."proj.example.com""#
+        )
+        .is_some(),
+        "{:?}",
+        trusted.warnings
+    );
+    let untrusted = resolve_no_plugins(
+        RawConfig::default(),
+        Some((project(), TrustState::Untrusted)),
+    );
+    assert!(
+        !untrusted.warnings.iter().any(|w| w.contains("projtypo")),
+        "{:?}",
+        untrusted.warnings
+    );
+}
+
 #[test]
 fn an_apps_network_stats_toggle_is_warned_and_ignored() {
     // The egress-stats switch is baseline-only, so a `stats` key inside an `[app.<name>.network]`
@@ -11307,6 +11439,7 @@ fn an_apps_network_stats_toggle_is_warned_and_ignored() {
 fn terse(key: &str) -> RawHostSecret {
     RawHostSecret {
         by_other: None,
+        rest: Default::default(),
         by: None,
         name: None,
         description: None,
@@ -11326,6 +11459,7 @@ fn terse(key: &str) -> RawHostSecret {
 fn terse_bare(key: &str) -> RawHostSecret {
     RawHostSecret {
         by_other: None,
+        rest: Default::default(),
         by: None,
         name: None,
         description: None,
@@ -11795,6 +11929,7 @@ fn signer_reading(name: &str, env: &[&str]) -> crate::plugins::signer::SignerPlu
 fn secret_signed_by(name: &str) -> RawHostSecret {
     RawHostSecret {
         by_other: None,
+        rest: Default::default(),
         by: None,
         name: None,
         description: None,
@@ -12757,6 +12892,7 @@ fn an_untrusted_project_secret_section_steers_nothing() {
             "api.github.com".to_string(),
             RawHostSecrets::One(RawHostSecret {
                 by_other: None,
+                rest: Default::default(),
                 by: None,
                 name: None,
                 description: None,
