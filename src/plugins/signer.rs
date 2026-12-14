@@ -50,8 +50,9 @@ use std::path::PathBuf;
 /// can hold the way [`super::broker::MAX_FRAME_CEILING`] bounds what one frame can read.
 pub(crate) const MAX_HEADERS: usize = 32;
 
-/// Headers a signer may never set, whatever its manifest declares. Three families, and the reason
-/// differs by family — which is why they are one list with one refusal rather than a rule of thumb:
+/// Headers no declaration may set: a signer's manifest, whatever it declares, and a `[secret]`
+/// entry alike ([`is_never_set`]). Three families, and the reason differs by family — which is why
+/// they are one list with one refusal rather than a rule of thumb:
 ///
 /// - **Where the request goes.** `Host` selects the origin a multi-tenant upstream serves. sbx
 ///   opened the connection to an address the SSRF guard checked, against a certificate validated
@@ -61,19 +62,22 @@ pub(crate) const MAX_HEADERS: usize = 32;
 /// - **Where the request ends.** `Content-Length`, `Transfer-Encoding` and `Trailer` are what sbx
 ///   re-serializes the head with and streams the body by. A plugin rewriting one desynchronizes
 ///   sbx's framing from the upstream's — request smuggling, with sbx as the confused party.
-/// - **What the connection becomes.** `Connection`, `Upgrade`, `TE` and `Expect` are hop-by-hop.
+/// - **What the connection becomes.** `Connection`, `Proxy-Connection`, `Keep-Alive`, `Upgrade`,
+///   `TE` and `Expect` are hop-by-hop.
 ///   `Upgrade` in particular would turn an inspected request into an opaque tunnel, which is the
 ///   exact combination the proxy already refuses for a credential-bearing WebSocket: past the
 ///   handshake nothing can be redacted.
 ///
-/// Compared lowercase, because a header name is case-insensitive and a denial that `Host` passes
-/// but `host` does not would be no denial at all.
+/// Written lowercase and compared as the injection path compares names, because a header name is
+/// case-insensitive and a denial that `Host` passes but `host` does not would be no denial at all.
 const NEVER_SET: &[&str] = &[
     "host",
     "content-length",
     "transfer-encoding",
     "trailer",
     "connection",
+    "proxy-connection",
+    "keep-alive",
     "upgrade",
     "te",
     "expect",
@@ -229,11 +233,7 @@ pub(super) fn validate(raw: RawSigner, name: &str) -> Result<SignerSpec, String>
         // On the streaming path sbx adds no length of its own, so the upstream got a head with
         // neither `Content-Length` nor `Transfer-Encoding` followed by a body — the CL/TE desync
         // this list exists to prevent, on a connection then returned to the pool.
-        if NEVER_SET
-            .iter()
-            .any(|n| crate::sandbox::header_name_eq(n, &lowered))
-            || lowered.replace('_', "-").starts_with(NEVER_SET_PREFIX)
-        {
+        if is_never_set(header) || lowered.replace('_', "-").starts_with(NEVER_SET_PREFIX) {
             return Err(format!(
                 "`sets_headers` names `{header}`, which moves or reframes the request rather than \
                  authenticating it — where a request goes, where it ends and what the connection \
@@ -300,13 +300,26 @@ fn check_header_list(headers: Vec<String>, field: &str) -> Result<Vec<String>, S
 /// than assumed because a name with a colon, a space or a control byte would not be a header at all
 /// — it would be a way to write a second line into the request head.
 ///
-/// The one rule for a header name sbx puts on a request, whoever declared it: a signer's manifest
-/// here, a `[secret]` entry in [`crate::config`].
+/// One of the two rules for a header name sbx puts on a request, whoever declared it: a signer's
+/// manifest here, a `[secret]` entry in [`crate::config`]. [`is_never_set`] is the other.
 pub(crate) fn is_header_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// Whether `name` is one of the headers no declaration may set ([`NEVER_SET`]), compared the way
+/// the injection path strips a client's copy of a header it sets
+/// ([`crate::sandbox::header_name_eq`]): case aside and `_` read as `-`, so a declared
+/// `content_length` would reach the serializer as `Content-Length` and take the client's place.
+///
+/// The other rule for a header name sbx puts on a request, beside [`is_header_name`], and for the
+/// same declarations: a signer's manifest here, a `[secret]` entry in [`crate::config`].
+pub(crate) fn is_never_set(name: &str) -> bool {
+    NEVER_SET
+        .iter()
+        .any(|never| crate::sandbox::header_name_eq(never, name))
 }
 
 /// The grants this type refuses whatever a manifest declares, checked against the already-parsed

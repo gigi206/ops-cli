@@ -1879,6 +1879,34 @@ mod tests {
     use crate::allowlist::EgressPolicy;
     use crate::sandbox::egress_stats::Counts;
 
+    /// A header this plane drops from a client is one the HTTP/2 crate refuses on a request it is
+    /// asked to send, or the authority it writes itself (`host`), so a declaration that injected
+    /// one would fail the request or retarget it: each is a header no declaration may set
+    /// ([`crate::plugins::signer::is_never_set`]). `proxy-authorization` is left out, the hop's
+    /// own credential, which a signer is refused by its `Proxy-` prefix and a `[secret]` is not.
+    #[test]
+    fn a_header_this_plane_drops_from_a_client_is_one_no_declaration_sets() {
+        for name in [
+            "host",
+            "connection",
+            "keep-alive",
+            "proxy-connection",
+            "transfer-encoding",
+            "upgrade",
+            "te",
+            "trailer",
+            "content-length",
+            "expect",
+        ] {
+            if forbidden_request_header(name) {
+                assert!(
+                    crate::plugins::signer::is_never_set(name),
+                    "`{name}` is dropped from a client here but a declaration may set it"
+                );
+            }
+        }
+    }
+
     /// A tunnel to an `http2` host whose TLS handshake never completes is logged once, under
     /// `http2-handshake`, whichever way it failed: no common ALPN, a client refusing the minted
     /// certificate, closing partway, or sending nothing until the socket timeout. The guide lists

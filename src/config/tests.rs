@@ -9716,6 +9716,50 @@ fn a_header_name_that_is_not_an_http_token_is_refused() {
     assert!(validate(token).is_ok(), "a token is a header name");
 }
 
+/// `Host`, the framing headers and the hop-by-hop ones are sbx's to write, so no `[secret]` may
+/// name one, in any spelling the injection path folds onto it: the value would take the place of
+/// the request's target, its framing or its connection, and authenticate nothing.
+#[test]
+fn a_header_sbx_writes_itself_is_refused_as_a_secret_header() {
+    for name in [
+        "Host",
+        "Content-Length",
+        "content_length",
+        "TRANSFER_ENCODING",
+        "Trailer",
+        "connection",
+        "Proxy-Connection",
+        "proxy_connection",
+        "Upgrade",
+        "te",
+        "Expect",
+    ] {
+        let mut secret = raw_secret_from(vec!["env://API_KEY"]);
+        secret.header = Some(name.into());
+        let refused = validate(secret).err();
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|e| e.contains("sbx's to write")),
+            "`{name}` is taken for a credential's header: {refused:?}"
+        );
+    }
+    for name in [
+        "Authorization",
+        "X-Tenant-Id",
+        "x_api_key",
+        "Hostname",
+        "Content-Type",
+    ] {
+        let mut secret = raw_secret_from(vec!["env://API_KEY"]);
+        secret.header = Some(name.into());
+        assert!(
+            validate(secret).is_ok(),
+            "`{name}` is a credential's header"
+        );
+    }
+}
+
 /// `by_other` reads `bare` or `deny`, defaults to `bare`, and is refused without a `by`, where it
 /// would say nothing.
 #[test]

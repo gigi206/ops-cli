@@ -56,8 +56,8 @@ The rules a signer manifest is held to, each refused at load rather than at laun
   `x-api-key` and `x_api_key` collide by design).
 - **Some headers no manifest may declare.** `Host` chooses where the credential
   lands; `Content-Length`, `Transfer-Encoding` and `Trailer` choose where `sbx`
-  thinks the request ends; `Connection`, `Upgrade`, `TE`, `Expect` and the
-  `Proxy-*` family belong to the hop rather than to the request. Where a request
+  thinks the request ends; `Connection`, `Keep-Alive`, `Upgrade`, `TE`, `Expect`
+  and the `Proxy-*` family belong to the hop rather than to the request. Where a request
   goes, where it ends and what the connection becomes are sbx's, never a plugin's.
   The refusal is case-insensitive, since a header name is, and it also catches
   `snake_case` spellings (`content_length`, `PROXY_CONNECTION`).

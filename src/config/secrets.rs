@@ -862,6 +862,11 @@ pub(super) fn validate_secret_target(to: &str) -> Result<Rule, String> {
 /// characters, whitespace and `:` would let through a byte outside the token set, which an h2
 /// request refuses when the header is added and an h1 one would carry into the head as a field name
 /// no server parses as one.
+///
+/// Nor one of the headers sbx writes itself ([`crate::plugins::signer::is_never_set`]), the rule a
+/// signer's manifest is held to: the injection path strips the client's copy of a header it sets,
+/// so a `[secret]` naming `Content-Length` or `content_length` replaces the request's framing with
+/// the credential, and one naming `Host` or `Connection` its target or its connection.
 fn validate_header_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("the `header` name is empty".to_string());
@@ -870,6 +875,14 @@ fn validate_header_name(name: &str) -> Result<(), String> {
         return Err(format!(
             "invalid `header` name `{}`: a header name is an HTTP token (letters, digits and \
              !#$%&'*+-.^_`|~)",
+            name.escape_debug()
+        ));
+    }
+    if crate::plugins::signer::is_never_set(name) {
+        return Err(format!(
+            "invalid `header` name `{}`: `Host`, the framing headers and the hop-by-hop ones are \
+             sbx's to write, as where a request goes, where it ends and what its connection \
+             becomes, never a credential's",
             name.escape_debug()
         ));
     }

@@ -2316,18 +2316,10 @@ mod tests {
         }
     }
 
-    /// `secrets::upsert_secret` keeps one secret per (target, header) for the session path, and says
-    /// why: "Two secrets to the same host and header would otherwise inject two copies of the header
-    /// upstream." The task path pushed straight into its vector instead, and the runtime does not
-    /// compensate — `matching_injection_ids` returns every matching injection and `pairs_for` emits
-    /// one pair per id, so both copies reach the wire and the upstream either refuses the request or
-    /// picks one, silently.
-    ///
-    /// A map key is not the guard it looks like: `Many` lists several secrets under one host, and
-    /// two host spellings differing only in case are two keys that canonicalise to one target.
-    #[test]
-    fn two_injections_of_one_header_to_one_host_are_refused() {
-        let secret = |name: &str, header: &str| RawHostSecret {
+    /// One credential a task injects on `api.example.com`-style hosts: `name` read from
+    /// `env://DEMO_<name>`, set as a bearer value on `header`.
+    fn host_secret(name: &str, header: &str) -> RawHostSecret {
+        RawHostSecret {
             by_other: None,
             by: None,
             name: Some(name.to_string()),
@@ -2340,7 +2332,42 @@ mod tests {
             prefix: None,
             sign: None,
             optional: None,
-        };
+        }
+    }
+
+    /// A task's credential is held to the header rule of a `[secret]`, and a task has nowhere to
+    /// put a warning: one naming a header sbx writes itself refuses the task, naming the header.
+    #[test]
+    fn a_task_credential_on_a_header_sbx_writes_itself_refuses_the_task() {
+        for header in ["Host", "content_length", "Keep-Alive"] {
+            let mut raw = raw_task();
+            raw.network = vec!["api.example.com".into()];
+            raw.inject = [(
+                "api.example.com".to_string(),
+                RawHostSecrets::One(host_secret("token", header)),
+            )]
+            .into_iter()
+            .collect();
+            let refused = validate(raw).unwrap_err();
+            assert!(
+                refused.contains(header) && refused.contains("sbx's to write"),
+                "the refusal names the header: {refused}"
+            );
+        }
+    }
+
+    /// `secrets::upsert_secret` keeps one secret per (target, header) for the session path, and says
+    /// why: "Two secrets to the same host and header would otherwise inject two copies of the header
+    /// upstream." The task path pushed straight into its vector instead, and the runtime does not
+    /// compensate — `matching_injection_ids` returns every matching injection and `pairs_for` emits
+    /// one pair per id, so both copies reach the wire and the upstream either refuses the request or
+    /// picks one, silently.
+    ///
+    /// A map key is not the guard it looks like: `Many` lists several secrets under one host, and
+    /// two host spellings differing only in case are two keys that canonicalise to one target.
+    #[test]
+    fn two_injections_of_one_header_to_one_host_are_refused() {
+        let secret = host_secret;
 
         // Two secrets under one host, both defaulting to the same header.
         let mut raw = raw_task();
