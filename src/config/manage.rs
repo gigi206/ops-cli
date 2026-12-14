@@ -43,6 +43,17 @@ pub(crate) enum NotList {
     Tables,
 }
 
+/// What a key on the way to a leaf holds instead of a table, for the refusal to name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotTable {
+    /// A single value, which may have a table form to give it.
+    Value,
+    /// A list of values, under which no key can be.
+    List,
+    /// An array of tables, `[[header]]`, whose entries a dotted key does not reach.
+    Tables,
+}
+
 /// A typed failure from a management operation. The CLI renders it (and picks an exit code); a
 /// front-end maps it to its own error shape.
 #[derive(Debug)]
@@ -69,13 +80,14 @@ pub(crate) enum ManageError {
     /// `add`/`rm` was aimed at a key that holds something other than a list: a single value, a
     /// table or an array of tables, each edited by another verb ([`NotList`]).
     NotAList(String, NotList),
-    /// A key on the way to the leaf holds a single value rather than a table, so the leaf cannot be
-    /// reached. Every writing verb answers with it, because they share one descent
-    /// ([`parent_table_mut`]): `add`/`rm` on the way to a list, `set` on the way to a scalar.
+    /// A key on the way to the leaf holds a single value, a list or an array of tables rather than
+    /// a table ([`NotTable`]), so the leaf cannot be reached. Every writing verb answers with it,
+    /// because they share one descent ([`parent_table_mut`]): `add`/`rm` on the way to a list,
+    /// `set` on the way to a scalar.
     ///
     /// `network = "deny"` under `network.allow` is the case worth a distinct message: the posture
     /// has a table form, and the egress verb promotes it.
-    ParentNotTable(String, String),
+    ParentNotTable(String, String, NotTable),
     /// `add` was aimed at a `[network]` or `[proc]` rule list. Those have their own verbs, and those
     /// carry a posture matrix this generic path does not: an `allow` on a config with no posture
     /// bootstraps the restrictive one, a rule that would be inert under the current mode is refused
@@ -304,11 +316,25 @@ impl std::fmt::Display for ManageError {
                 "{k} is an array of tables, not a list of values — edit it with `sbx config edit`",
                 k = crate::diag::visible(k)
             ),
-            ManageError::ParentNotTable(parent, k) => write!(
+            ManageError::ParentNotTable(parent, k, NotTable::Value) => write!(
                 f,
                 "{parent} holds a single value, so {k} cannot be reached — give {parent} its table \
                  form first (`sbx config edit`), or use the verb that promotes it (`sbx net allow` \
                  for an egress rule)",
+                parent = crate::diag::visible(parent),
+                k = crate::diag::visible(k)
+            ),
+            ManageError::ParentNotTable(parent, k, NotTable::List) => write!(
+                f,
+                "{parent} is a list, not a table, so {k} cannot be reached — edit it with \
+                 `sbx config edit`",
+                parent = crate::diag::visible(parent),
+                k = crate::diag::visible(k)
+            ),
+            ManageError::ParentNotTable(parent, k, NotTable::Tables) => write!(
+                f,
+                "{parent} is an array of tables, whose entries a dotted key does not reach, so {k} \
+                 cannot be reached — edit it with `sbx config edit`",
                 parent = crate::diag::visible(parent),
                 k = crate::diag::visible(k)
             ),
@@ -2290,10 +2316,16 @@ fn parent_table_mut<'d>(
             created.set_implicit(true);
             table.insert(seg, Item::Table(created));
         }
+        // What `seg` holds, should it be no table: the refusal names it.
+        let held = match table.get(seg) {
+            Some(Item::Value(Value::Array(_))) => NotTable::List,
+            Some(Item::ArrayOfTables(_)) => NotTable::Tables,
+            _ => NotTable::Value,
+        };
         table = table
             .get_mut(seg)
             .and_then(Item::as_table_like_mut)
-            .ok_or_else(|| ManageError::ParentNotTable(seg.to_string(), key.to_string()))?;
+            .ok_or_else(|| ManageError::ParentNotTable(seg.to_string(), key.to_string(), held))?;
     }
     Ok(table)
 }
@@ -3754,6 +3786,50 @@ mod tests {
         }
     }
 
+    /// A key on the way to the leaf that holds a list or an array of tables is named by what it
+    /// holds, for every writing verb: a refusal that called it a single value sent the user to give
+    /// it a table form it cannot take.
+    #[test]
+    fn a_parent_holding_a_list_or_tables_is_named_by_what_it_holds() {
+        let tmp = crate::testutil::TmpDir::new();
+        for (text, held, says) in [
+            (
+                "things = [1]\n",
+                NotTable::List,
+                "things is a list, not a table",
+            ),
+            (
+                "[[things]]\na = 1\n",
+                NotTable::Tables,
+                "things is an array of tables",
+            ),
+        ] {
+            let p = doc_at(tmp.path(), text);
+            let refusals = [
+                set(&p, "things.x", "1").map(drop),
+                add(&p, "things.x", "zz").map(drop),
+                remove(&p, "things.x", "zz").map(drop),
+            ];
+            for refused in refusals {
+                let Err(e @ ManageError::ParentNotTable(_, _, found)) = refused else {
+                    panic!("{text:?}: {refused:?}");
+                };
+                let said = e.to_string();
+                assert_eq!(found, held, "{text:?}");
+                assert!(
+                    said.contains(says) && !said.contains("single value"),
+                    "{said}"
+                );
+                assert!(said.contains("`sbx config edit`"), "{said}");
+            }
+            assert_eq!(
+                std::fs::read_to_string(&p).unwrap(),
+                text,
+                "nothing written"
+            );
+        }
+    }
+
     #[test]
     fn a_parent_holding_a_single_value_is_named_as_the_obstacle() {
         // `network = "deny"` on the way to `network.allow`: the leaf is not the problem, the posture
@@ -3761,7 +3837,10 @@ mod tests {
         let tmp = crate::testutil::TmpDir::new();
         let p = doc_at(tmp.path(), "network = \"deny\"\n");
         let err = remove(&p, "network.allow", "example.com").unwrap_err();
-        assert!(matches!(err, ManageError::ParentNotTable(_, _)), "{err}");
+        assert!(
+            matches!(err, ManageError::ParentNotTable(_, _, NotTable::Value)),
+            "{err}"
+        );
         assert!(
             err.to_string().contains("network holds a single value"),
             "{err}"
@@ -5165,7 +5244,10 @@ mod tests {
         let tmp = crate::testutil::TmpDir::new();
         let p = doc_at(tmp.path(), "network = \"deny\"\n");
         let err = set(&p, "network.stats", "false").unwrap_err();
-        assert!(matches!(err, ManageError::ParentNotTable(_, _)), "{err}");
+        assert!(
+            matches!(err, ManageError::ParentNotTable(_, _, NotTable::Value)),
+            "{err}"
+        );
         assert!(
             err.to_string().contains("network holds a single value"),
             "{err}"
@@ -5547,8 +5629,12 @@ mod tests {
             ManageError::NotAList(odd(), NotList::Value),
             ManageError::NotAList(odd(), NotList::Table),
             ManageError::NotAList(odd(), NotList::Tables),
-            ManageError::ParentNotTable(odd(), "k".into()),
-            ManageError::ParentNotTable("p".into(), odd()),
+            ManageError::ParentNotTable(odd(), "k".into(), NotTable::Value),
+            ManageError::ParentNotTable("p".into(), odd(), NotTable::Value),
+            ManageError::ParentNotTable(odd(), "k".into(), NotTable::List),
+            ManageError::ParentNotTable("p".into(), odd(), NotTable::List),
+            ManageError::ParentNotTable(odd(), "k".into(), NotTable::Tables),
+            ManageError::ParentNotTable("p".into(), odd(), NotTable::Tables),
             ManageError::UseRuleVerb(odd(), "net allow".into()),
             ManageError::InvalidValue(odd(), "d".into()),
             ManageError::MuteNeedsPosture(Some(odd())),
