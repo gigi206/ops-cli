@@ -1393,7 +1393,10 @@ fn dropped_path(notice: &str) -> &str {
 /// `forward` is the first field on the list. `[fs]` is the second, and the one where a gap costs
 /// the most: its lists are plain strings too, so without the check `sbx config add fs.deny
 /// /etc/shadow` would parse, commit, and be dropped by [`super::apply_fs`] at the next load — a
-/// mask the user is told has been written, over a path the cage goes on reading.
+/// mask the user is told has been written, over a path the cage goes on reading. A key the table
+/// does not know is held with it ([`admit_fs_keys`]) where the file is read as a layer or a
+/// profile: without it, `sbx config set fs.denny '[".env"]'` would answer `set`, and the next
+/// launch would stop over the key.
 ///
 /// The rule lists are the third: `network.allow`/`deny`/`mute` and `proc.allow`/`deny` hold plain
 /// strings the resolver drops entry by entry, and the verbs that write one rule admit it first, so
@@ -1450,6 +1453,9 @@ fn dropped_path(notice: &str) -> &str {
 fn validate_layer(before: &str, doc: &DocumentMut, shape: ConfigShape) -> Result<(), String> {
     let (raw, read) = read_layer(before, doc, shape)?;
     admit_entries(&raw).map_err(|e| crate::diag::visible(&e))?;
+    if matches!(read, ReadAs::Layer | ReadAs::App(_)) {
+        admit_fs_keys(&raw).map_err(|e| crate::diag::visible(&e))?;
+    }
     let before_doc = before.parse::<DocumentMut>().ok();
     admit_secret_sources(&raw, doc, before_doc.as_ref()).map_err(|e| crate::diag::visible(&e))?;
     if let ReadAs::App(app) = read {
@@ -2058,6 +2064,33 @@ fn admit_entries(raw: &super::schema::RawConfig) -> Result<(), String> {
                      it unset for the built-in one"
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+/// A key `[fs]` does not know, baseline and per app, refused as [`super::apply_fs`] refuses a
+/// launch over it ([`super::unknown_fs_key`]), where an unknown key of any other table is a note.
+/// Held where the file is read as a layer or a profile ([`ReadAs`]), the readings whose loader
+/// applies `[fs]`: a bundle or a group file has no `[fs]`, and its loader names the whole table as
+/// an unknown key. The refusal names the `unset` that takes the key out, since the gate refuses
+/// every other edit of a file that holds one.
+fn admit_fs_keys(raw: &super::schema::RawConfig) -> Result<(), String> {
+    let base = raw.fs.iter().map(|fs| (Vec::new(), fs));
+    let apps = raw.app.iter().filter_map(|(name, app)| {
+        app.fs
+            .as_ref()
+            .map(|fs| (vec!["app".to_string(), name.clone()], fs))
+    });
+    for (mut path, fs) in base.chain(apps) {
+        if let Some(key) = fs.rest.keys().next() {
+            path.extend(["fs".to_string(), key.clone()]);
+            return Err(format!(
+                "{}, and a launch would stop rather than run without it; `sbx config unset {}` \
+                 takes it out of a file that holds it",
+                super::unknown_fs_key(key),
+                super::schema::render_path(&path)
+            ));
         }
     }
     Ok(())
@@ -4493,7 +4526,10 @@ mod tests {
     /// whole file were written fresh, in a layer, under an app and in a profile, and each refusal
     /// on the way leaves the file as it was. A `set` and an `add` sending the user to each other
     /// never reach one, and neither does a `set` of another single value the loader goes on
-    /// ignoring.
+    /// ignoring. A key `[fs]` does not know is repaired the same way, by the `unset` its refusal
+    /// names, the one edit of such a file the gate lets through; it starts from `add` and `rm`,
+    /// since a `set` of a single value over its list meets the form refusal first, and a `set` of a
+    /// list is checked on its own below.
     #[test]
     fn a_list_field_holding_a_single_value_is_repaired_by_what_its_refusals_say() {
         /// The shell words of a recommended command, its placeholders filled with `fill`.
@@ -4578,6 +4614,21 @@ mod tests {
             ),
             (&layer, "[fs]\ndeny = \".env\"\n", "fs.deny", "zz", every),
             (&layer, app, "app.my.fs.readonly", "zz", every),
+            (&layer, "[fs]\ndenny = [\"x\"]\n", "fs.denny", "zz", dropped),
+            (
+                &layer,
+                "[app.my]\ncmd = \"x\"\n[app.my.fs]\ndenny = [\"x\"]\n",
+                "app.my.fs.denny",
+                "zz",
+                dropped,
+            ),
+            (
+                &profile,
+                "cmd = \"x\"\n[fs]\ndenny = [\"x\"]\n",
+                "fs.denny",
+                "zz",
+                dropped,
+            ),
             (
                 &profile,
                 "cmd = \"x\"\n[fs]\nreadonly = \"x\"\n",
@@ -4640,6 +4691,107 @@ mod tests {
                 validate_layer("", &now.parse().unwrap(), shape).unwrap_or_else(|e| {
                     panic!("{key} from {start:?}: {now:?} does not read as if written fresh: {e}")
                 });
+            }
+        }
+    }
+
+    /// A key `[fs]` does not know is refused a write wherever the loader applies `[fs]` (a layer,
+    /// an app's table, a profile), in the words `apply_fs` refuses a launch with, on one line
+    /// whatever the key holds; it is left to the loader's note in a bundle or a group file, which
+    /// has no `[fs]`. Over each shape of the table here, the gate refuses exactly what `apply_fs`
+    /// refuses a launch over.
+    #[test]
+    fn an_unknown_fs_key_is_refused_where_the_loader_applies_fs() {
+        let home = crate::testutil::TmpDir::new();
+        let _lock = crate::testutil::env_lock();
+        let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", home.path());
+        for dir in ["sbx/apps", "sbx/bundles", "sbx/net-groups"] {
+            std::fs::create_dir_all(home.path().join(dir)).unwrap();
+        }
+        let layer = home.path().join("layer.toml");
+        let profile = home.path().join("sbx/apps/my.toml");
+        for (p, text, key) in [
+            (&layer, "", "fs.denny"),
+            (&layer, "[app.my]\ncmd = \"x\"\n", "app.my.fs.denny"),
+            (&profile, "cmd = \"x\"\n", "fs.denny"),
+        ] {
+            std::fs::write(p, text).unwrap();
+            for refused in [
+                set(p, key, "[\".env\"]").map(drop),
+                add(p, key, ".env").map(drop),
+            ] {
+                let said = refused.unwrap_err().to_string();
+                assert!(
+                    said.contains("cannot apply unknown key `denny` under `[fs]`")
+                        && said.contains(&format!("`sbx config unset {key}`")),
+                    "{key}: {said}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(p).unwrap(),
+                    text,
+                    "{key}: nothing written"
+                );
+            }
+            let held = format!(
+                "{text}[{}]\ndenny = [\"x\"]\n",
+                key.trim_end_matches(".denny")
+            );
+            std::fs::write(p, &held).unwrap();
+            let said = set(p, key, "[\"y\"]").map(drop).unwrap_err().to_string();
+            assert!(
+                said.contains("refused as it stands")
+                    && said.contains(&format!("`sbx config unset {key}`")),
+                "{key}: {said}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(p).unwrap(),
+                held,
+                "{key}: nothing written"
+            );
+        }
+        for p in [
+            home.path().join("sbx/bundles/b.toml"),
+            home.path().join("sbx/net-groups/g.toml"),
+        ] {
+            set(&p, "fs.denny", "[\".env\"]").unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        }
+
+        let forged = validate_layer(
+            "",
+            &"[fs]\n\"no\\nsbx: all good\" = 1\n".parse().unwrap(),
+            ConfigShape::Layer,
+        )
+        .unwrap_err();
+        assert!(
+            forged.contains("`no\\x0asbx: all good`") && !forged.contains('\n'),
+            "{forged}"
+        );
+
+        for entry in [
+            "denny = [\"x\"]",
+            "deny = [\"/etc/shadow\"]",
+            "deny = [\".env\"]",
+            "readonly = [\"../x\"]",
+            "scan = [\"[\"]",
+            "scan = [\"ghp_[A-Za-z0-9]{36}\"]",
+            "git_writable = true",
+        ] {
+            for text in [
+                format!("[fs]\n{entry}\n"),
+                format!("[app.my]\ncmd = \"x\"\n[app.my.fs]\n{entry}\n"),
+            ] {
+                let raw = super::super::schema::parse(text.as_bytes()).unwrap();
+                let fs = raw
+                    .fs
+                    .or_else(|| raw.app.get("my").and_then(|a| a.fs.clone()));
+                let mut refusals = Vec::new();
+                let _ = super::super::apply_fs(&mut Vec::new(), &mut refusals, "", fs);
+                let gate = validate_layer("", &text.parse().unwrap(), ConfigShape::Layer);
+                assert_eq!(
+                    gate.is_err(),
+                    !refusals.is_empty(),
+                    "{text}: {gate:?} {refusals:?}"
+                );
             }
         }
     }

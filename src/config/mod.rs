@@ -3568,6 +3568,17 @@ fn apply_devices(
     devices
 }
 
+/// What a key `[fs]` does not know is called, by [`apply_fs`] when it refuses a launch over one and
+/// by the write gate when it refuses to write one: the table only closes paths, so whatever the key
+/// meant is a restriction this sbx cannot apply.
+pub(super) fn unknown_fs_key(key: &str) -> String {
+    format!(
+        "cannot apply unknown key `{}` under `[fs]` (check the spelling; `[fs]` only closes \
+         paths, so a newer sbx's key is a restriction this one cannot apply either)",
+        crate::diag::visible(key)
+    )
+}
+
 /// Read one layer's `[fs]` table into the resolved policy, leaving out each entry the grammar
 /// refuses, and recording in `refusals` why a launch may not go on without it.
 ///
@@ -3596,10 +3607,8 @@ fn apply_fs(
     };
     for key in raw.rest.keys() {
         unapplied(format!(
-            "{source}: cannot apply unknown key `{}` under `[fs]` (check the spelling; `[fs]` only \
-             closes paths, so a newer sbx's key is a restriction this one cannot apply either), \
-             and a launch stops rather than run without it",
-            crate::diag::visible(key)
+            "{source}: {}, and a launch stops rather than run without it",
+            unknown_fs_key(key)
         ));
     }
     for (field, entries, out) in [

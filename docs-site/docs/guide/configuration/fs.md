@@ -487,6 +487,12 @@ unknown key is named and ignored, so that a file written for a newer sbx still l
 the table only closes paths, and whatever the key meant is a restriction this sbx cannot
 apply.
 
+The config verbs refuse to write either one: `sbx config add fs.deny /etc/shadow` and
+`sbx config set fs.denny '[".env"]'` name what is wrong and leave the file as it was. In a
+file that already holds one, edited by hand, they refuse every other edit until it is repaired:
+the entry with the verb that writes it, the key with `sbx config unset fs.denny`.
+`sbx config edit` stays open either way.
+
 ## Prefer a directory
 
 A denied *directory* is the only shape that stays closed for the whole session. Mounts are
