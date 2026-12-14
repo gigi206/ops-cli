@@ -348,6 +348,22 @@ pub(crate) fn is_reserved_env_key(key: &str) -> bool {
                 | "GIT_EDITOR"
                 | "GIT_SEQUENCE_EDITOR"
                 | "GIT_ASKPASS"
+                // The same commands by a name git does not document beside them:
+                // `GIT_DIFFTOOL_EXTCMD` replaces the program `git difftool` runs, and git's
+                // test knobs `GIT_TEST_FSMONITOR` and `GIT_TEST_MAINT_SCHEDULER` name an
+                // fsmonitor hook that every `git status` runs, with no configuration at all, and
+                // the scheduler `git maintenance start` runs.
+                | "GIT_DIFFTOOL_EXTCMD"
+                | "GIT_TEST_FSMONITOR"
+                | "GIT_TEST_MAINT_SCHEDULER"
+                // A repository whose configuration git reads, which reaches every command a
+                // configuration file names: `GIT_DIR` and `GIT_COMMON_DIR` aim git at a
+                // directory the project ships, with its `core.fsmonitor`. `GIT_ALLOW_PROTOCOL`
+                // is the transport half: it lets a committed `.gitmodules` reach git through an
+                // `ext::` URL, whose command git otherwise refuses to run.
+                | "GIT_DIR"
+                | "GIT_COMMON_DIR"
+                | "GIT_ALLOW_PROTOCOL"
                 // The same commands one indirection further out, which is the step the manifest
                 // group above is here for. A git configuration file carries `core.sshCommand`,
                 // `core.hooksPath`, `core.fsmonitor`, `core.pager`, `diff.external`,

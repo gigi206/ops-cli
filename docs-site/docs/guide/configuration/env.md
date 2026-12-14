@@ -82,19 +82,22 @@ few structural keys:
   in your later `sbx run` without needing a shell startup at all.
 - A command a tool runs on your behalf: `GIT_SSH_COMMAND`, `GIT_SSH`,
   `GIT_PROXY_COMMAND`, `GIT_EXTERNAL_DIFF`, `GIT_PAGER`, `GIT_EDITOR`,
-  `GIT_SEQUENCE_EDITOR`, `GIT_ASKPASS`, `LESSOPEN`, `LESSCLOSE`, `SSH_ASKPASS`,
-  `SUDO_ASKPASS`. These carry an argv rather than a file to source, so
+  `GIT_SEQUENCE_EDITOR`, `GIT_ASKPASS`, `GIT_DIFFTOOL_EXTCMD`, `LESSOPEN`, `LESSCLOSE`,
+  `SSH_ASKPASS`, `SUDO_ASKPASS`, and git's test knobs `GIT_TEST_FSMONITOR` (run by every
+  `git status`) and `GIT_TEST_MAINT_SCHEDULER`. These carry an argv rather than a file to source, so
   the first `git fetch` or the first paged file runs whatever the value names.
 - The same commands through git's own configuration: `GIT_CONFIG`,
   `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_PARAMETERS`,
   `GIT_CONFIG_COUNT` with the numbered `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`
-  pairs it counts, plus `GIT_EXEC_PATH` and `GIT_TEMPLATE_DIR`. A git configuration
+  pairs it counts, plus `GIT_EXEC_PATH`, `GIT_TEMPLATE_DIR`, and `GIT_DIR` and
+  `GIT_COMMON_DIR`, which name a repository whose configuration git reads. A git configuration
   file carries `core.sshCommand`, `core.hooksPath`, `core.fsmonitor`, `core.pager`,
   `diff.external` and `credential.helper`, so naming one reaches every command the
   line above does and more. `sbx` itself adds one pair when the cage cannot write
   `.git/config` (`push.autoSetupRemote`, see
   [`[fs]`](fs#read-only-without-an-entry-the-project-config-and-git)), counted after the
-  pairs a trusted `[env]` sets.
+  pairs a trusted `[env]` sets. `GIT_ALLOW_PROTOCOL` is reserved with them: it lets a
+  committed `.gitmodules` run the command of an `ext::` URL, which git refuses by default.
 - A module directory a desktop library loads from: `GIO_EXTRA_MODULES`,
   `GST_PLUGIN_SYSTEM_PATH_1_0`, `GST_PLUGIN_PATH`, `ALSA_PLUGIN_DIR`, `GTK_MODULES`,
   `GTK_PATH`, `QT_PLUGIN_PATH`, alongside the GPU driver paths below. `sbx` sets these

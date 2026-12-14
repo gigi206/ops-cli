@@ -1059,8 +1059,14 @@ const CALLER_REFUSED_ENV_NAMES: &[&str] = &[
     "GIT_EXTERNAL_DIFF",
     "GIT_PAGER",
     "GIT_ASKPASS",
+    "GIT_DIFFTOOL_EXTCMD",
+    "GIT_TEST_FSMONITOR",
+    "GIT_TEST_MAINT_SCHEDULER",
     "GIT_EXEC_PATH",
     "GIT_TEMPLATE_DIR",
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_ALLOW_PROTOCOL",
     "LESSOPEN",
     "LESSCLOSE",
     "PROMPT_COMMAND",
@@ -1082,9 +1088,12 @@ const CALLER_REFUSED_ENV_NAMES: &[&str] = &[
 /// - the commands git runs: `GIT_EDITOR` for a commit given no message, `GIT_SEQUENCE_EDITOR` for
 ///   an interactive rebase's list of steps, `GIT_EXTERNAL_DIFF` for a diff, `GIT_ASKPASS` when a
 ///   remote asks for credentials, and `GIT_PAGER` with them, although git pages only to a terminal
-///   and a task's output never is one;
-/// - where git finds its subcommands and the hooks a clone copies in: `GIT_EXEC_PATH`,
-///   `GIT_TEMPLATE_DIR`;
+///   and a task's output never is one; `GIT_DIFFTOOL_EXTCMD` for `git difftool`, and the test
+///   knobs `GIT_TEST_FSMONITOR`, run at every `git status`, and `GIT_TEST_MAINT_SCHEDULER`, run by
+///   `git maintenance start`;
+/// - where git finds its subcommands, the hooks a clone copies in and the repository whose
+///   configuration it reads: `GIT_EXEC_PATH`, `GIT_TEMPLATE_DIR`, `GIT_DIR`, `GIT_COMMON_DIR`;
+/// - `GIT_ALLOW_PROTOCOL`, which lets a submodule's `ext::` URL run its command;
 /// - `less`'s input filters, `LESSOPEN` and `LESSCLOSE`, which run with no terminal attached;
 /// - an interactive bash's prompt hooks, `PROMPT_COMMAND` and `PS1`;
 /// - nix's configuration, inline or by file: `NIX_CONFIG`, `NIX_CONF_DIR`, `NIX_USER_CONF_FILES`;
@@ -1716,6 +1725,12 @@ mod tests {
             "GIT_EDITOR",
             "git_editor",
             "GIT_SEQUENCE_EDITOR",
+            "GIT_DIFFTOOL_EXTCMD",
+            "GIT_TEST_FSMONITOR",
+            "GIT_TEST_MAINT_SCHEDULER",
+            "GIT_DIR",
+            "git_common_dir",
+            "GIT_ALLOW_PROTOCOL",
             "GIT_EXTERNAL_DIFF",
             "GIT_PAGER",
             "GIT_ASKPASS",

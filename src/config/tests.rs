@@ -5862,6 +5862,13 @@ fn reserved_key_predicate_covers_the_ld_family_and_startup_hooks() {
         "GIT_PROXY_COMMAND",
         "GIT_ASKPASS",
         "GIT_SEQUENCE_EDITOR",
+        "GIT_DIFFTOOL_EXTCMD",
+        // git's test knobs that name a program, and the repository or transport git is aimed at.
+        "GIT_TEST_FSMONITOR",
+        "GIT_TEST_MAINT_SCHEDULER",
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_ALLOW_PROTOCOL",
         // mise's namespace, whole: these choose which files mise executes, and
         // `MISE_TRUSTED_CONFIG_PATHS` is mise's own trust gate.
         "MISE_TRUSTED_CONFIG_PATHS",
@@ -5885,6 +5892,8 @@ fn reserved_key_predicate_covers_the_ld_family_and_startup_hooks() {
         "LDFLAGS",
         "NIX_PATH",
         "PROXY_HOST",
+        // git's identity names choose no program and no repository.
+        "GIT_AUTHOR_NAME",
         // a prefix, not a substring: these are apps' own variables, spelled by profiles sbx
         // ships, and reserving the substring would take them with it.
         "TRAE_SBX_UPDATE",
