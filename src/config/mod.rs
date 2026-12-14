@@ -427,6 +427,10 @@ pub(crate) fn is_reserved_env_key(key: &str) -> bool {
                 // untrusted `[env]`, which is this denylist's half of the same question.
                 | "XDG_DATA_HOME"
                 | "XDG_CONFIG_HOME"
+                // curl's configuration directory, the first place curl looks for its `.curlrc`,
+                // ahead of `XDG_CONFIG_HOME` and `HOME`, both reserved: a `.curlrc` carries any
+                // option of curl's command line, `--insecure` and the file it writes among them.
+                | "CURL_HOME"
         )
         // Exported shell functions, whole. bash runs `BASH_FUNC_<name>%%` definitions when it
         // starts, so this is `BASH_ENV`'s hole without the file: a prefix, because the name half

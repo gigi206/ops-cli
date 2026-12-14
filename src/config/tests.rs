@@ -5879,6 +5879,8 @@ fn reserved_key_predicate_covers_the_ld_family_and_startup_hooks() {
         // git's own trust anchors and its switch that turns verification off.
         "GIT_SSL_CAPATH",
         "GIT_SSL_NO_VERIFY",
+        // curl's configuration directory, where it reads a `.curlrc`.
+        "CURL_HOME",
         // mise's namespace, whole: these choose which files mise executes, and
         // `MISE_TRUSTED_CONFIG_PATHS` is mise's own trust gate.
         "MISE_TRUSTED_CONFIG_PATHS",

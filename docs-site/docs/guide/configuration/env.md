@@ -137,6 +137,9 @@ few structural keys:
   `.desktop` would then answer a sign-in click you made. The rest of the `XDG_*` family
   stays free: they are data paths whose worst case is the cage sabotaging its own
   lookup.
+- curl's configuration directory, `CURL_HOME`, the first place curl looks for its
+  `.curlrc`, ahead of `XDG_CONFIG_HOME` and `HOME`. A `.curlrc` carries any option of
+  curl's command line, `--insecure` and the file curl writes among them.
 - Structural: `HOME`, `PATH`.
 - The nix-config injection set (`NIX_CONFIG`, `NIX_USER_CONF_FILES`, `NIX_CONF_DIR`).
 - Proxy control, matched case-insensitively: `http_proxy`/`https_proxy`/`all_proxy`/

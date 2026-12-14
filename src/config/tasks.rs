@@ -1076,6 +1076,7 @@ const CALLER_REFUSED_ENV_NAMES: &[&str] = &[
     "NIX_USER_CONF_FILES",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
+    "CURL_HOME",
 ];
 
 /// The second stage for a name in `env_allow`, after [`validate_env_name`]: a name whose value is a
@@ -1098,7 +1099,8 @@ const CALLER_REFUSED_ENV_NAMES: &[&str] = &[
 /// - an interactive bash's prompt hooks, `PROMPT_COMMAND` and `PS1`;
 /// - nix's configuration, inline or by file: `NIX_CONFIG`, `NIX_CONF_DIR`, `NIX_USER_CONF_FILES`;
 /// - the XDG bases a tool reads its configuration and data under, git's `config` and mise's data
-///   directory among them: `XDG_CONFIG_HOME`, `XDG_DATA_HOME`;
+///   directory among them: `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, and curl's own, `CURL_HOME`, where
+///   it reads a `.curlrc`;
 /// - mise's namespace, whole, since several of its names choose the configuration files mise
 ///   trusts and executes;
 /// - the library module paths ([`super::MODULE_LOAD_PATHS`]).
@@ -1752,6 +1754,7 @@ mod tests {
             "NIX_USER_CONF_FILES",
             "XDG_CONFIG_HOME",
             "XDG_DATA_HOME",
+            "CURL_HOME",
             "MISE_TRUSTED_CONFIG_PATHS",
             "MISE_GITHUB_TOKEN",
             "mise_env",
