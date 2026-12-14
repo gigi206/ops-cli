@@ -41,8 +41,10 @@ pub(crate) enum NotList {
     /// A table holding at least one value, which `set` and `unset` edit by key.
     Table,
     /// A table holding only tables (an app per name, a secret per host), whose keys `set` and
-    /// `unset` reach one level down: no value sits directly under it.
-    TableOfTables,
+    /// `unset` reach one level down: no value sits directly under it. `quoted` when a name in it
+    /// is no bare TOML key (a secret's host, an app name with a dot), so the refusal spells the
+    /// name the way the key splitter reads it back as one segment, `"<name>"`, inside shell quotes.
+    TableOfTables { quoted: bool },
     /// A table holding nothing, where the file does not tell whether a key under it takes a value
     /// or a table of its own.
     EmptyTable,
@@ -56,7 +58,13 @@ impl NotList {
         if table.is_empty() {
             Self::EmptyTable
         } else if table.iter().all(|(_, item)| item.is_table_like()) {
-            Self::TableOfTables
+            let bare = |name: &str| {
+                name.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            };
+            Self::TableOfTables {
+                quoted: table.iter().any(|(name, _)| !bare(name)),
+            }
         } else {
             Self::Table
         }
@@ -391,11 +399,18 @@ impl std::fmt::Display for ManageError {
                  `sbx config unset {k}.<key>`",
                 k = crate::diag::visible(k)
             ),
-            ManageError::NotAList(k, NotList::TableOfTables) => write!(
+            ManageError::NotAList(k, NotList::TableOfTables { quoted: false }) => write!(
                 f,
                 "{k} is a table of tables, not a list — set a key in one of them with \
                  `sbx config set {k}.<name>.<key> <value>`, or take one out with \
                  `sbx config unset {k}.<name>.<key>`",
+                k = crate::diag::visible(k)
+            ),
+            ManageError::NotAList(k, NotList::TableOfTables { quoted: true }) => write!(
+                f,
+                "{k} is a table of tables, not a list — set a key in one of them with \
+                 `sbx config set '{k}.\"<name>\".<key>' <value>`, or take one out with \
+                 `sbx config unset '{k}.\"<name>\".<key>'`",
                 k = crate::diag::visible(k)
             ),
             ManageError::NotAList(k, NotList::EmptyTable) => write!(
@@ -3881,30 +3896,44 @@ mod tests {
             (
                 "[app.demo]\ncmd = \"x\"\n",
                 "app",
-                NotList::TableOfTables,
+                NotList::TableOfTables { quoted: false },
                 Some(("app.demo.cmd", "y")),
                 Some("app.demo.cmd"),
             ),
             (
                 "[app]\ndemo = { cmd = \"x\" }\n",
                 "app",
-                NotList::TableOfTables,
+                NotList::TableOfTables { quoted: false },
                 Some(("app.demo.cmd", "y")),
                 Some("app.demo.cmd"),
             ),
             (
                 "app = { demo = { cmd = \"x\" } }\n",
                 "app",
-                NotList::TableOfTables,
+                NotList::TableOfTables { quoted: false },
                 Some(("app.demo.cmd", "y")),
                 Some("app.demo.cmd"),
             ),
             (
+                "[app.my-app_2]\ncmd = \"x\"\n",
+                "app",
+                NotList::TableOfTables { quoted: false },
+                Some(("app.my-app_2.cmd", "y")),
+                Some("app.my-app_2.cmd"),
+            ),
+            (
                 "[secret.\"h.example\"]\nfrom = \"env:X\"\n",
                 "secret",
-                NotList::TableOfTables,
+                NotList::TableOfTables { quoted: true },
                 Some(("secret.\"h.example\".from", "env:Y")),
-                None,
+                Some("secret.\"h.example\".from"),
+            ),
+            (
+                "[app.demo]\ncmd = \"x\"\n[app.\"my.app\"]\ncmd = \"y\"\n",
+                "app",
+                NotList::TableOfTables { quoted: true },
+                Some(("app.\"my.app\".cmd", "z")),
+                Some("app.\"my.app\".cmd"),
             ),
             ("[env]\n", "env", NotList::EmptyTable, None, None),
             (
@@ -3935,9 +3964,13 @@ mod tests {
                         format!("`sbx config set {key}.<key> <value>`"),
                         format!("`sbx config unset {key}.<key>`"),
                     ],
-                    NotList::TableOfTables => &[
+                    NotList::TableOfTables { quoted: false } => &[
                         format!("`sbx config set {key}.<name>.<key> <value>`"),
                         format!("`sbx config unset {key}.<name>.<key>`"),
+                    ],
+                    NotList::TableOfTables { quoted: true } => &[
+                        format!("`sbx config set '{key}.\"<name>\".<key>' <value>`"),
+                        format!("`sbx config unset '{key}.\"<name>\".<key>'`"),
                     ],
                     NotList::EmptyTable | NotList::ArrayOfTables => {
                         assert!(!said.contains("config set"), "{said}");
@@ -6004,7 +6037,8 @@ mod tests {
             ManageError::ListNeedsArray(odd()),
             ManageError::NotAList(odd(), NotList::Value),
             ManageError::NotAList(odd(), NotList::Table),
-            ManageError::NotAList(odd(), NotList::TableOfTables),
+            ManageError::NotAList(odd(), NotList::TableOfTables { quoted: false }),
+            ManageError::NotAList(odd(), NotList::TableOfTables { quoted: true }),
             ManageError::NotAList(odd(), NotList::EmptyTable),
             ManageError::NotAList(odd(), NotList::ArrayOfTables),
             ManageError::ParentNotTable(odd(), "k".into(), NotTable::Value),
