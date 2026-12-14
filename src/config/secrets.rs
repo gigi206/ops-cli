@@ -422,21 +422,10 @@ fn resolve_host_sources(
 ) -> Result<Vec<SecretSource>, String> {
     match source_form(raw).map_err(|missing| missing.why().to_string())? {
         SourceForm::Key(key) => expand_key(key, defaults, plugins),
-        SourceForm::From(from) => {
-            let refs: &[String] = match from {
-                SecretFrom::One(one) => std::slice::from_ref(one),
-                SecretFrom::Many(list) => {
-                    if list.is_empty() {
-                        return Err(
-                            "`from` is an empty list — declare at least one resolver ref"
-                                .to_string(),
-                        );
-                    }
-                    list
-                }
-            };
-            refs.iter().map(|r| parse_secret_ref(r, plugins)).collect()
-        }
+        SourceForm::From(from) => from_refs(from)?
+            .iter()
+            .map(|r| parse_secret_ref(r, plugins))
+            .collect(),
     }
 }
 
@@ -754,29 +743,66 @@ pub(super) fn parse_secret_ref(
     reff: &str,
     plugins: &PluginRegistry,
 ) -> Result<SecretSource, String> {
-    let Some((scheme, locator)) = reff.split_once("://") else {
-        return Err(format!(
-            "a secret source needs a scheme, e.g. `env://VAR` or `file:///abs/path` (`{reff}`)"
-        ));
-    };
-    match scheme {
-        "env" => env_source(locator),
-        "file" => file_source(locator),
-        "sops" => sops_source(locator),
-        other => match plugins.resolver(other) {
-            Some(plugin) => {
-                validate_plugin_locator(other, locator)?;
-                Ok(SecretSource::Plugin {
-                    plugin: Box::new(plugin.clone()),
-                    locator: locator.to_string(),
-                })
-            }
-            None => Err(format!(
-                "unknown secret resolver scheme `{other}://` (built-in: env, file, sops; \
-                 or install a resolver plugin that claims it)"
-            )),
-        },
+    let (scheme, locator) = split_ref(reff)?;
+    if let Some(source) = builtin_source(scheme, locator) {
+        return source;
     }
+    match plugins.resolver(scheme) {
+        Some(plugin) => {
+            validate_plugin_locator(scheme, locator)?;
+            Ok(SecretSource::Plugin {
+                plugin: Box::new(plugin.clone()),
+                locator: locator.to_string(),
+            })
+        }
+        None => Err(format!(
+            "unknown secret resolver scheme `{scheme}://` (built-in: env, file, sops; \
+             or install a resolver plugin that claims it)"
+        )),
+    }
+}
+
+/// A ref's scheme and locator, refused when it names no scheme.
+fn split_ref(reff: &str) -> Result<(&str, &str), String> {
+    reff.split_once("://").ok_or_else(|| {
+        format!("a secret source needs a scheme, e.g. `env://VAR` or `file:///abs/path` (`{reff}`)")
+    })
+}
+
+/// The source a built-in resolver reads `locator` as, or `None` for a scheme none of them claims,
+/// which is a plugin's to answer.
+fn builtin_source(scheme: &str, locator: &str) -> Option<Result<SecretSource, String>> {
+    match scheme {
+        "env" => Some(env_source(locator)),
+        "file" => Some(file_source(locator)),
+        "sops" => Some(sops_source(locator)),
+        _ => None,
+    }
+}
+
+/// The refs a `from` names, refused when it is an empty list: the check made of a `from` before
+/// any of its refs is read, for a host secret and for a task credential alike.
+pub(super) fn from_refs(from: &SecretFrom) -> Result<&[String], String> {
+    match from {
+        SecretFrom::One(one) => Ok(std::slice::from_ref(one)),
+        SecretFrom::Many(list) if list.is_empty() => {
+            Err("`from` is an empty list — declare at least one resolver ref".to_string())
+        }
+        SecretFrom::Many(list) => Ok(list),
+    }
+}
+
+/// The checks of a `from` that read neither the installed plugins nor any `[secret.defaults]`, so
+/// that the file alone answers them: at least one ref, each with a scheme, and the locator of each
+/// built-in one. A scheme only a plugin claims is the registry's to answer ([`parse_secret_ref`]).
+pub(super) fn from_shape(from: &SecretFrom) -> Result<(), String> {
+    for reff in from_refs(from)? {
+        let (scheme, locator) = split_ref(reff)?;
+        if let Some(source) = builtin_source(scheme, locator) {
+            source?;
+        }
+    }
+    Ok(())
 }
 
 /// Validate a plugin ref's locator before it becomes the plugin's `argv[1]`: non-empty and free

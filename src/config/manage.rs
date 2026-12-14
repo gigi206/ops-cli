@@ -1310,17 +1310,18 @@ fn dropped_path(notice: &str) -> &str {
 /// --app <name> -g` would answer `set`, and the loader would then drop the profile and the app with
 /// it.
 ///
-/// A host secret's source form is the eighth ([`admit_secret_sources`]): an entry with neither
-/// `key` nor `from`, or with both, is dropped by the loader along with the credential it declares,
-/// and one in a task's `inject` takes the whole task with it.
+/// A host secret's source is the eighth ([`admit_secret_sources`]): an entry with neither `key` nor
+/// `from`, or with both, or a `from` the file alone shows the loader cannot read (an empty list, a
+/// ref with no scheme, a built-in one's malformed locator), is dropped by the loader along with
+/// the credential it declares, and one in a task's `inject` takes the whole task with it.
 ///
 /// What the list does not yet reach, so that the next field added is added knowingly rather than
 /// assumed covered: a `binds` entry is checked below for the command line's `:ro`/`:rw` spelling
 /// and not for the absoluteness [`super::apply_binds`] requires, so `sbx config add binds
 /// relative/dir` still commits and is still dropped at the next load; an `[open]` key is not held
 /// to the URI scheme [`super::validate::validate_open`] reads it as; a host secret is held to its
-/// source form alone and not to the rest of what [`super::secrets::validate_host_secret`] checks,
-/// so a `from` with no scheme still commits and is still dropped at the next load; and a
+/// source alone and not to the rest of what [`super::secrets::validate_host_secret`] checks, so a
+/// `header` that is not an HTTP token still commits and is still dropped at the next load; and a
 /// `[packages]` name is not held to the charset [`super::tools::apply_packages`] admits. Each of
 /// those writes reports success and changes nothing, which is what a check here would end.
 fn validate_layer(before: &str, doc: &DocumentMut, profile: bool) -> Result<(), String> {
@@ -1543,11 +1544,13 @@ fn host_secret_tables(raw: &super::schema::RawConfig) -> Vec<HostSecretTable<'_>
 }
 
 /// Every host secret of a parsed layer ([`host_secret_tables`]) held to the one source form the
-/// loader reads it by ([`super::secrets::source_form`]). The loader drops an entry with neither
-/// `key` nor `from`, or with both, warning about a file the writer was just told had been written,
-/// and the credential is never sent. The rest of what the loader checks is not read here: part of
-/// it depends on the `[secret.defaults]` a project's file inherits from the global one and on the
-/// installed resolver plugins.
+/// loader reads it by ([`super::secrets::source_form`]), and a `from` to the checks of it the file
+/// alone answers ([`super::secrets::from_shape`]): at least one ref, each with a scheme, and the
+/// locator of a built-in one. The loader drops an entry that fails either, warning about a file the
+/// writer was just told had been written, and the credential is never sent. The rest of what the
+/// loader checks is not read here: a terse `key` expands through the `[secret.defaults]` a
+/// project's file inherits from the global one, and a scheme no built-in resolver claims is the
+/// installed plugins' to answer.
 ///
 /// The usual way to reach a host with no source is an unquoted host: it splits on its dots, so
 /// `secret.api.example.com.from` declares the host `api` with a table `example` in it, and the
@@ -1566,17 +1569,28 @@ fn admit_secret_sources(
                 super::schema::RawHostSecrets::Many(many) => many.as_slice(),
             };
             for secret in entries {
-                if let Err(missing) = super::secrets::source_form(secret) {
-                    let mut path = prefix.clone();
-                    path.push(host);
-                    let held = before.is_some_and(|b| table_at(b, &path).is_some());
-                    return Err(unsourced_secret(doc, &path, missing, held));
+                let mut path = prefix.clone();
+                path.push(host);
+                match super::secrets::source_form(secret) {
+                    Err(missing) => {
+                        let held = before.is_some_and(|b| table_at(b, &path).is_some());
+                        return Err(unsourced_secret(doc, &path, missing, held));
+                    }
+                    Ok(super::secrets::SourceForm::From(from)) => {
+                        super::secrets::from_shape(from).map_err(|why| {
+                            format!("`{}.from`: {why} — {SECRET_DROPPED}", key_path(&path))
+                        })?;
+                    }
+                    Ok(super::secrets::SourceForm::Key(_)) => {}
                 }
             }
         }
     }
     Ok(())
 }
+
+/// What the loader does with a host secret the gate refuses, said in every such refusal.
+const SECRET_DROPPED: &str = "the loader would drop it, and the credential never be sent";
 
 /// The table `path` addresses in `doc`, if every segment of it is one.
 fn table_at<'a>(doc: &'a DocumentMut, path: &[&str]) -> Option<&'a dyn TableLike> {
@@ -1598,7 +1612,7 @@ fn unsourced_secret(
     held: bool,
 ) -> String {
     let label = key_path(path);
-    let dropped = "the loader would drop it, and the credential never be sent";
+    let dropped = SECRET_DROPPED;
     if missing == super::secrets::NoSourceForm::Neither
         && let Some((below, field)) = table_at(doc, path).and_then(nested_source)
     {
@@ -5275,6 +5289,76 @@ mod tests {
                 "{err:?}"
             );
         }
+    }
+
+    /// A `from` the file alone shows the loader cannot read is refused at the write, in every table
+    /// that declares host secrets, as a single ref, a list and each element of one, with the reason
+    /// the loader would drop it for; a scheme only a plugin claims is left to the plugins. A file
+    /// that already holds such a `from` is refused for it as it stands, and the repair passes.
+    #[test]
+    fn a_from_the_file_alone_shows_unreadable_is_refused_with_the_loaders_reason() {
+        let tmp = crate::testutil::TmpDir::new();
+        let base = "[task.t]\ncmd = [\"true\"]\n[app.my]\ncmd = \"my\"\n[app.my.task.t]\n\
+                    cmd = [\"true\"]\n[bundle.b.task.t]\ncmd = [\"true\"]\n";
+        let tables = [
+            r#"secret."h.example""#,
+            r#"task.t.inject."h.example""#,
+            r#"app.my.secret."h.example""#,
+            r#"app.my.task.t.inject."h.example""#,
+            r#"bundle.b.secret."h.example""#,
+            r#"bundle.b.task.t.inject."h.example""#,
+        ];
+        let refusals = [
+            ("env:Y", "needs a scheme"),
+            ("[]", "`from` is an empty list"),
+            (r#"["env://A", "env:B"]"#, "(`env:B`)"),
+            (r#"["env:A", "env://B"]"#, "(`env:A`)"),
+            (
+                "env://A=B",
+                "`A=B` is not a valid environment variable name",
+            ),
+            ("file://relative/path", "must be an absolute path"),
+            ("sops://#k", "a sops source needs a file path"),
+        ];
+        for table in tables {
+            let key = format!("{table}.from");
+            for (value, why) in refusals {
+                let p = doc_at(tmp.path(), base);
+                let err = set(&p, &key, value).unwrap_err();
+                let said = err.to_string();
+                assert!(said.contains(why), "{key} = {value}: {said}");
+                assert!(
+                    said.contains(&format!("`{key}`")),
+                    "{key} = {value}: {said}"
+                );
+                assert!(
+                    said.contains("the loader would drop it"),
+                    "{key} = {value}: {said}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&p).unwrap(),
+                    base,
+                    "{key} = {value}"
+                );
+            }
+            // A scheme no built-in resolver claims is the installed plugins' to answer.
+            let p = doc_at(tmp.path(), base);
+            set(&p, &key, "vault://x").expect("a plugin's scheme is not read here");
+        }
+        // The array-of-tables form is read entry by entry, and a file that holds such a `from` is
+        // refused for it as it stands, until the repair.
+        let held = "[[secret.\"m.example\"]]\nfrom = \"env://A\"\n[[secret.\"m.example\"]]\n\
+                    from = \"env:B\"\n";
+        let p = doc_at(tmp.path(), held);
+        let err = set(&p, "gpu", "true").unwrap_err();
+        let said = err.to_string();
+        assert!(matches!(err, ManageError::LayerRefused(_)), "{said}");
+        assert!(said.contains("(`env:B`)"), "{said}");
+        let p = doc_at(tmp.path(), "[secret.\"h.example\"]\nfrom = \"env:Y\"\n");
+        let err = set(&p, "gpu", "true").unwrap_err();
+        assert!(matches!(err, ManageError::LayerRefused(_)), "{err}");
+        set(&p, r#"secret."h.example".from"#, "env://Y").expect("the repair");
+        set(&p, "gpu", "true").expect("the file repaired, the edit passes");
     }
 
     /// A host secret the loader would drop for its source form is refused, and the refusal names a

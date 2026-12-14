@@ -37,7 +37,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::secrets::{
-    expand_key, parse_secret_ref, sanitize_description, validate_host_secret, validate_secret_name,
+    expand_key, from_refs, parse_secret_ref, sanitize_description, validate_host_secret,
+    validate_secret_name,
 };
 use super::*;
 
@@ -948,13 +949,10 @@ fn secret_sources(
                 expand_key(one, defaults, plugins)
             }
         }
-        (None, Some(SecretFrom::One(one))) => Ok(vec![parse_secret_ref(one, plugins)?]),
-        (None, Some(SecretFrom::Many(list))) => {
-            if list.is_empty() {
-                return Err("`from` is an empty list — declare at least one resolver ref".into());
-            }
-            list.iter().map(|r| parse_secret_ref(r, plugins)).collect()
-        }
+        (None, Some(from)) => from_refs(from)?
+            .iter()
+            .map(|r| parse_secret_ref(r, plugins))
+            .collect(),
     }
 }
 
