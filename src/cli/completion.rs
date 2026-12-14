@@ -312,8 +312,12 @@ enum ValueKind {
     Bundles,
     /// A `[network.groups]` name, what an `@<name>` egress reference resolves against.
     Groups,
-    /// A key of the runtime's own config files.
-    ConfigKeys,
+    /// A key of the config file a `config` verb reads on the line, one that verb takes.
+    ConfigKeys {
+        verb: config::manage::KeyVerb,
+        /// The words typed before the key, whose scope flags name the file.
+        line: Vec<String>,
+    },
     /// A parked `execve`'s id (`<session-pid>.<notif-id>`), from each live session's `[proc]`
     /// control socket: what `sbx proc pending allow|deny` answers.
     PendingExecs,
@@ -395,6 +399,9 @@ fn value_candidates(kind: &ValueKind, prefix: &str) -> Vec<(String, String)> {
         Literal(words) => words.iter().map(|w| (w.clone(), String::new())).collect(),
         // Read from the config files rather than a registry, so no data directory is needed.
         Rules { which, app } => rule_values(*which, app.as_deref()),
+        ConfigKeys { verb, line } => std::env::current_dir()
+            .map(|cwd| config_key_values(*verb, line, &cwd, prefix))
+            .unwrap_or_default(),
         Bundles => named_files(
             config::bundles_dir(),
             config::is_valid_bundle_name,
@@ -533,16 +540,10 @@ fn registry_values(kind: &ValueKind) -> Vec<(String, String)> {
                 }
             }
         }
-        Tasks | ConfigKeys => {
-            // The section names of the config files in front of the oracle.
-            for (key, is_task) in config_tokens() {
-                if is_task {
-                    if let Some(name) = key.strip_prefix("task.") {
-                        out.push((name.to_string(), "task".to_string()));
-                    }
-                } else if matches!(kind, ConfigKeys) {
-                    out.push((key, String::new()));
-                }
+        Tasks => {
+            // The tasks of the config files in front of the oracle.
+            for name in declared_tasks() {
+                out.push((name, "task".to_string()));
             }
         }
         PendingExecs => {
@@ -602,7 +603,7 @@ fn registry_values(kind: &ValueKind) -> Vec<(String, String)> {
         // These name no registry — `value_candidates` answers them without coming here.
         // Answering nothing rather than panicking is what keeps the promise above: a panic
         // would write to stderr, in the middle of the user's prompt.
-        Files | Literal(_) | Rules { .. } | Bundles | Groups => {}
+        Files | Literal(_) | Rules { .. } | ConfigKeys { .. } | Bundles | Groups => {}
     }
     out
 }
@@ -636,18 +637,17 @@ fn asked_at_once<T: Send + 'static>(asks: Vec<Ask<T>>, budget: std::time::Durati
     out
 }
 
-/// The tables the project's and the global config files declare by a header — `network`, `env`,
-/// `app.foo` — and their tasks, `task.<name>`, flagged as such: the entries of `[task]`, whose
-/// `defaults` is the section's own settings rather than an entry.
+/// The tasks the project's and the global config files declare, each by its `[task.<name>]`: the
+/// entries of `[task]`, whose `defaults` is the section's own settings rather than an entry.
 ///
 /// Read through the safety gate a launch reads them through
-/// ([`config::safety::read_safe_bytes`]), and parsed. A header then reads as the table it declares
+/// ([`config::safety::read_safe_bytes`]), and parsed. A header then reads as the task it declares
 /// however it is spelled — a trailing comment, spaces around a dot, a quoted key — and neither a line
 /// inside a multi-line string nor a table nested in a task passes for one. A file that gate refuses
 /// offers nothing, and it opens without blocking, so a FIFO standing in for a config is refused
 /// rather than left to stall the prompt. No trust and no resolution: each file is read on its own.
-fn config_tokens() -> Vec<(String, bool)> {
-    let mut tokens: Vec<(String, bool)> = Vec::new();
+fn declared_tasks() -> Vec<String> {
+    let mut names = Vec::new();
     for path in config_files() {
         let Some(doc) = config::safety::read_safe_bytes(&path)
             .ok()
@@ -659,39 +659,45 @@ fn config_tokens() -> Vec<(String, bool)> {
         if let Some(section) = doc.get("task").and_then(toml_edit::Item::as_table_like) {
             for (name, entry) in section.iter() {
                 if name != "defaults" && entry.is_table_like() {
-                    tokens.push((format!("task.{name}"), true));
+                    names.push(name.to_string());
                 }
             }
         }
-        table_headers(doc.as_table(), "", &mut tokens);
     }
-    tokens
+    names
 }
 
-/// The tables under `table` that a header of their own declares, by dotted path from `prefix`. A
-/// table a deeper header only implies, or a dotted key defines, has none; a task, and whatever it
-/// holds, is reported as the task it is.
-fn table_headers(table: &toml_edit::Table, prefix: &str, out: &mut Vec<(String, bool)>) {
-    for (key, item) in table.iter() {
-        if prefix == "task" && key != "defaults" {
-            continue;
-        }
-        let path = if prefix.is_empty() {
-            key.to_string()
-        } else {
-            format!("{prefix}.{key}")
-        };
-        match item {
-            toml_edit::Item::Table(t) => {
-                if !t.is_implicit() {
-                    out.push((path.clone(), false));
-                }
-                table_headers(t, &path, out);
-            }
-            toml_edit::Item::ArrayOfTables(_) => out.push((path, false)),
-            _ => {}
-        }
-    }
+/// The keys a `config` verb takes on this line that begin with `start`
+/// ([`config::manage::keys_for`]): those of the one file it would read, which the line's scope
+/// flags name as [`crate::split_scope`] reads them, under the app's own table when `--app` names
+/// one inline ([`super::config::key_file`]). A line whose flags cannot be read offers nothing, and
+/// so does a file that cannot be read: no other file is read in its place.
+///
+/// A key the verb would read as a flag is not offered: `"--trust" = 1` in a cloned `.sbx.toml`
+/// would otherwise complete `config set <TAB>` to the flag that trusts the file. A key is offered
+/// without a description, since what the file holds there may be a secret.
+fn config_key_values(
+    verb: config::manage::KeyVerb,
+    line: &[String],
+    cwd: &std::path::Path,
+    start: &str,
+) -> Vec<(String, String)> {
+    let words: Vec<OsString> = line.iter().map(OsString::from).collect();
+    let Ok(flags) = crate::split_scope(&words) else {
+        return Vec::new();
+    };
+    let Some((path, under)) = super::config::key_file(&flags.scope, flags.app.as_deref(), cwd)
+    else {
+        return Vec::new();
+    };
+    config::manage::keys_for(&path, under.as_deref(), verb, start)
+        .into_iter()
+        .filter(|key| {
+            crate::split_scope(&[OsString::from(key)])
+                .is_ok_and(|alone| alone.positionals == [key.as_str()])
+        })
+        .map(|key| (key, String::new()))
+        .collect()
 }
 
 /// The names one **global** vocabulary declares, each with `what` as its description: the
@@ -735,8 +741,8 @@ fn named_files(
     out
 }
 
-/// The two config files value completion reads: the project file under the current
-/// directory and the global one next to the imported profiles.
+/// The two config files the tasks are read from: the project file under the current directory
+/// and the global one next to the imported profiles.
 fn config_files() -> Vec<PathBuf> {
     [project_config_file(), global_config_file()]
         .into_iter()
@@ -933,6 +939,14 @@ fn kind_of_metavar(name: &str, path: &[&str]) -> Option<ValueKind> {
         // `net groups [<name>…]`, `net groups export [<name>…]`: an egress group.
         return Some(ValueKind::Groups);
     }
+    if name == "key" {
+        // `config get|set|add|rm|unset <key>`: a key each verb takes by a shape of its own, read
+        // in the file the line names, which the caller fills in.
+        return config_key_verb(path).map(|verb| ValueKind::ConfigKeys {
+            verb,
+            line: Vec::new(),
+        });
+    }
     let base = match name {
         "id" | "pid" | "session" => ValueKind::Sessions,
         "name" | "app" | "profile" | "sketch" => ValueKind::Apps,
@@ -940,7 +954,6 @@ fn kind_of_metavar(name: &str, path: &[&str]) -> Option<ValueKind> {
         "plugin" => ValueKind::InstalledPlugins,
         "scheme" => ValueKind::PluginKeys,
         "invocation" | "operation" | "task" => ValueKind::Tasks,
-        "key" => ValueKind::ConfigKeys,
         // A URL is deliberately absent: it is no more a path than a rule is, and handing
         // the word to the shell would answer a `<url>` slot with the working directory.
         "path" | "file" | "dir" | "image" | "out" | "src" => ValueKind::Files,
@@ -953,6 +966,19 @@ fn kind_of_metavar(name: &str, path: &[&str]) -> Option<ValueKind> {
         return Some(pending);
     }
     Some(base)
+}
+
+/// The verb of a `config` page that takes a `<key>`, by what it does with the key.
+fn config_key_verb(path: &[&str]) -> Option<config::manage::KeyVerb> {
+    use config::manage::KeyVerb;
+    Some(match path {
+        ["config", "get"] => KeyVerb::Get,
+        ["config", "set"] => KeyVerb::Set,
+        ["config", "add"] => KeyVerb::Add,
+        ["config", "rm"] => KeyVerb::Remove,
+        ["config", "unset"] => KeyVerb::Unset,
+        _ => return None,
+    })
 }
 
 /// The pages whose `<pid>`/`<id>` is a parked id rather than a session, and the queue the id is in.
@@ -1133,6 +1159,13 @@ fn cursor_value_kind(path: &[&str], before: &[String]) -> Option<ValueKind> {
     if let Some(ValueKind::Rules { which, .. }) = kind {
         return Some(ValueKind::Rules { which, app });
     }
+    // A `config` verb reads its keys in the file its scope flags name.
+    if let Some(ValueKind::ConfigKeys { verb, .. }) = kind {
+        return Some(ValueKind::ConfigKeys {
+            verb,
+            line: before.to_vec(),
+        });
+    }
     // `plugins store install <store> <plugin>`: the second operand is a plugin of the
     // store just named, asked of that store's signed catalogue.
     if matches!(kind, Some(ValueKind::InstalledPlugins))
@@ -1260,7 +1293,6 @@ fn flag_metavar_kind(name: &str) -> Option<ValueKind> {
         "store" => Some(ValueKind::Stores),
         "plugin" => Some(ValueKind::InstalledPlugins),
         "operation" | "task" => Some(ValueKind::Tasks),
-        "key" => Some(ValueKind::ConfigKeys),
         _ => None,
     }
 }
@@ -2430,7 +2462,7 @@ mod tests {
     }
 
     #[test]
-    fn a_config_file_offers_its_tables_and_tasks() {
+    fn a_config_file_offers_its_keys_and_tasks() {
         let _lock = env_lock();
         let tmp = TmpDir::new();
         std::fs::create_dir_all(tmp.join("sbx")).unwrap();
@@ -2444,10 +2476,9 @@ mod tests {
         let _config_home = EnvVar::set("XDG_CONFIG_HOME", tmp.path());
         let _data_dir = EnvVar::set("SBX_DATA_DIR", tmp.join("data"));
 
-        let tokens = config_tokens();
-        let keys: Vec<&str> = tokens.iter().map(|(k, _)| k.as_str()).collect();
-        assert!(keys.contains(&"defaults"), "{keys:?}");
-        assert!(keys.contains(&"task.deploy"), "{keys:?}");
+        let keys = names_at_with(&["config", "unset"], &["-g"], "");
+        assert!(keys.contains(&"defaults".to_string()), "{keys:?}");
+        assert!(keys.contains(&"task.deploy".to_string()), "{keys:?}");
 
         let tasks: Vec<String> = registry_values(&ValueKind::Tasks)
             .into_iter()
@@ -2480,46 +2511,75 @@ mod tests {
         .unwrap();
         let _config_home = EnvVar::set("XDG_CONFIG_HOME", tmp.path());
 
-        let tokens = config_tokens();
-        let tasks: Vec<&str> = tokens
-            .iter()
-            .filter(|(_, is_task)| *is_task)
-            .filter_map(|(key, _)| key.strip_prefix("task."))
-            .collect();
+        let tasks = declared_tasks();
         for want in ["deploy", "spaced", "quoted", "build"] {
             assert!(
-                tasks.contains(&want),
+                tasks.iter().any(|t| t == want),
                 "the task {want:?} is missing: {tasks:?}"
             );
         }
         for not in ["defaults", "build.env", "note", "fake"] {
-            assert!(!tasks.contains(&not), "{not:?} is no task: {tasks:?}");
-        }
-        let tables: Vec<&str> = tokens
-            .iter()
-            .filter(|(_, is_task)| !*is_task)
-            .map(|(key, _)| key.as_str())
-            .collect();
-        for want in ["task", "task.defaults", "app.web", "notes", "things"] {
             assert!(
-                tables.contains(&want),
-                "the table {want:?} is missing: {tables:?}"
+                !tasks.iter().any(|t| t == not),
+                "{not:?} is no task: {tasks:?}"
             );
         }
-        // A table only a header further down implies, or only a dotted key defines, has no
-        // header of its own; nor has anything inside a task.
-        for not in [
-            "app",
-            "notes.meta",
+        // Every key the file holds is one `unset` takes, however it was declared: by a header
+        // spelled any way, by a deeper header that implies it, by a dotted key, as an `[[array]]`.
+        let keys = names_at_with(&["config", "unset"], &["-g"], "");
+        for want in [
+            "task",
+            "task.note",
             "task.deploy",
+            "task.spaced",
+            "task.quoted",
+            "task.defaults",
             "task.build",
-            "task.build.env",
+            "task.build.env.X",
+            "app",
+            "app.web",
+            "notes.meta",
+            "notes.text",
+            "things",
         ] {
-            assert!(!tables.contains(&not), "{not:?} is no header: {tables:?}");
+            assert!(
+                keys.iter().any(|k| k == want),
+                "the key {want:?} is missing: {keys:?}"
+            );
+        }
+        // `get` takes a single value and none of the tables, however each was declared.
+        let values = names_at_with(&["config", "get"], &["-g"], "");
+        for want in [
+            "task.note",
+            "task.deploy.run",
+            "task.spaced.run",
+            "task.quoted.run",
+            "task.build.env.X",
+            "app.web.image",
+            "notes.meta.k",
+            "notes.text",
+        ] {
+            assert!(
+                values.iter().any(|k| k == want),
+                "the value {want:?} is missing: {values:?}"
+            );
+        }
+        for not in [
+            "task",
+            "task.deploy",
+            "app",
+            "app.web",
+            "notes.meta",
+            "things",
+        ] {
+            assert!(
+                !values.iter().any(|k| k == not),
+                "{not:?} is no value: {values:?}"
+            );
         }
         assert!(
-            !tables.iter().any(|t| t.contains('[') || t.contains("fake")),
-            "{tables:?}"
+            !keys.iter().any(|k| k.contains('[') || k.contains("fake")),
+            "{keys:?}"
         );
     }
 
@@ -2532,12 +2592,184 @@ mod tests {
         let tmp = TmpDir::new();
         std::fs::create_dir_all(tmp.join("sbx")).unwrap();
         crate::testutil::make_fifo(&tmp.join("sbx").join("sbx.toml"));
+        crate::testutil::make_fifo(&tmp.join(config::PROJECT_CONFIG));
         let _config_home = EnvVar::set("XDG_CONFIG_HOME", tmp.path());
         crate::testutil::returns_within(
             std::time::Duration::from_secs(5),
             "reading a config file that is a FIFO",
-            config_tokens,
+            declared_tasks,
         );
+        for scope in [&[][..], &["-g"][..]] {
+            let line: Vec<String> = scope.iter().map(|w| w.to_string()).collect();
+            let cwd = tmp.path().to_path_buf();
+            let keys = crate::testutil::returns_within(
+                std::time::Duration::from_secs(5),
+                "reading the keys of a config file that is a FIFO",
+                move || config_key_values(config::manage::KeyVerb::Unset, &line, &cwd, ""),
+            );
+            assert!(keys.is_empty(), "{scope:?}: {keys:?}");
+        }
+    }
+
+    #[test]
+    fn a_config_key_is_offered_to_the_verbs_that_take_it() {
+        // `config get <TAB>` offered the tables of the file and its tasks, which `get` refuses as
+        // not a single value or does not know, and none of the keys it takes; and each verb was
+        // offered the same words, whatever shape of key it takes.
+        let _lock = env_lock();
+        let tmp = TmpDir::new();
+        std::fs::create_dir_all(tmp.join("sbx")).unwrap();
+        std::fs::write(
+            tmp.join("sbx").join("sbx.toml"),
+            "nixpkgs = \"abc\"\nlist = [\"a\"]\n\
+             [network]\nmode = \"deny\"\nallow = [\"example.com\"]\n\
+             [env]\nFOO = \"bar\"\n[task.build]\ncmd = \"true\"\n",
+        )
+        .unwrap();
+        let _config_home = EnvVar::set("XDG_CONFIG_HOME", tmp.path());
+        let offered = |verb: &str| names_at_with(&["config", verb], &["-g"], "");
+        // A task is a table like any other here, which no verb but `unset` takes whole.
+        let values = ["env.FOO", "network.mode", "nixpkgs", "task.build.cmd"];
+        assert_eq!(offered("get"), values);
+        let mut settable = vec!["list", "network.allow"];
+        settable.extend(values);
+        settable.sort();
+        assert_eq!(offered("set"), settable);
+        // `network.allow` is a rule list, which `add` hands to `sbx net allow` and `rm` takes from.
+        assert_eq!(offered("add"), ["list"]);
+        assert_eq!(offered("rm"), ["list", "network.allow"]);
+        let mut held = vec!["env", "network", "task", "task.build"];
+        held.extend(settable);
+        held.sort();
+        assert_eq!(offered("unset"), held);
+        assert_eq!(
+            names_at_with(&["config", "get"], &["-g"], "net"),
+            ["network.mode"]
+        );
+        // What the file holds at a key is never shown beside it: `[env]` and `[secret]` hold
+        // secrets, and a menu is read over a shoulder.
+        let described: Vec<(String, String)> = candidates(&words(&["config", "get", "-g", ""]))
+            .into_iter()
+            .filter(|(_, about)| !about.is_empty())
+            .collect();
+        assert!(described.is_empty(), "{described:?}");
+    }
+
+    #[test]
+    fn the_keys_offered_are_those_of_the_file_the_line_names() {
+        // A key verb reads one file, the project's unless a flag names another, and an `--app` key
+        // in that app's own table. Read off both config files whatever the line said, a key of
+        // the global file was offered to a verb that would read the project's, and `--app` was not
+        // read at all.
+        use config::manage::KeyVerb::{Add, Get, Remove};
+        let _lock = env_lock();
+        let tmp = TmpDir::new();
+        let project = tmp.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let _config_home = EnvVar::set("XDG_CONFIG_HOME", tmp.path());
+        let profile = config::profile_path("demo").unwrap();
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        std::fs::write(tmp.join("sbx").join("sbx.toml"), "nixpkgs = \"global\"\n").unwrap();
+        std::fs::write(&profile, "image = \"profile\"\n").unwrap();
+        std::fs::write(
+            project.join(config::PROJECT_CONFIG),
+            "[env]\nP = \"1\"\n[app.demo]\ncmd = \"x\"\n\
+             [app.demo.network]\nallow = [\"a.example\"]\n",
+        )
+        .unwrap();
+        let other = tmp.join("other.toml");
+        std::fs::write(&other, "other = 1\n").unwrap();
+        let keys = |verb, line: &[&str]| {
+            let line: Vec<String> = line.iter().map(|w| w.to_string()).collect();
+            let mut keys: Vec<String> = config_key_values(verb, &line, &project, "")
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect();
+            keys.sort();
+            keys
+        };
+        let other = other.to_str().unwrap();
+        assert_eq!(keys(Get, &[]), ["app.demo.cmd", "env.P"]);
+        assert_eq!(keys(Get, &["-g"]), ["nixpkgs"]);
+        assert_eq!(keys(Get, &["-g", "-l"]), ["app.demo.cmd", "env.P"]);
+        assert_eq!(keys(Get, &["-c", other]), ["other"]);
+        assert_eq!(keys(Get, &["--", "-g"]), ["app.demo.cmd", "env.P"]);
+        assert_eq!(keys(Get, &["-a", "demo"]), ["cmd"]);
+        assert_eq!(keys(Get, &["-a", "demo", "-g"]), ["image"]);
+        // A rule list is judged by its whole key: `add` hands `app.demo.network.allow` to
+        // `sbx net allow`, and `rm` takes an entry out of it.
+        assert_eq!(keys(Add, &["-a", "demo"]), Vec::<String>::new());
+        assert_eq!(keys(Remove, &["-a", "demo"]), ["network.allow"]);
+        // A line the verb refuses, or a file it cannot read, offers nothing: no other file is read
+        // in its place.
+        for refused in [
+            &["-a", "bad/name"][..],
+            &["--nope"][..],
+            &["--app=demo"][..],
+            &["-c", "missing.toml"][..],
+        ] {
+            assert_eq!(keys(Get, refused), Vec::<String>::new(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn the_word_typed_so_far_reaches_a_key_a_long_table_would_crowd_out() {
+        // Read in full before the word typed so far was applied, a long table name over many keys
+        // spent the budget of spelled keys before the one the word asks for was reached.
+        let _lock = env_lock();
+        let tmp = TmpDir::new();
+        std::fs::create_dir_all(tmp.join("sbx")).unwrap();
+        let mut body = format!("[bb]\nk = 1\n[{}]\n", "a".repeat(64 * 1024));
+        for i in 0..64 {
+            body.push_str(&format!("k{i} = 1\n"));
+        }
+        std::fs::write(tmp.join("sbx").join("sbx.toml"), body).unwrap();
+        let _config_home = EnvVar::set("XDG_CONFIG_HOME", tmp.path());
+        assert_eq!(names_at_with(&["config", "get"], &["-g"], "b"), ["bb.k"]);
+    }
+
+    #[test]
+    fn a_key_the_verb_would_read_as_a_flag_is_not_offered() {
+        // A cloned `.sbx.toml` decides its own keys: `"--trust" = 1` completed `config set <TAB>`
+        // to the flag that trusts the file the command then writes, and `"-g" = 1` to a scope flag.
+        use config::manage::KeyVerb::{Set, Unset};
+        let _lock = env_lock();
+        let tmp = TmpDir::new();
+        std::fs::write(
+            tmp.join(config::PROJECT_CONFIG),
+            "\"--trust\" = \"x\"\n\"-g\" = 1\n\"--\" = 2\n\"-\" = 3\n[env]\n\"-c\" = \"y\"\n\
+             [app.demo]\n\"--trust\" = 4\n\"-a\" = 5\n",
+        )
+        .unwrap();
+        let keys = |verb, line: &[&str]| {
+            let line: Vec<String> = line.iter().map(|w| w.to_string()).collect();
+            let mut keys: Vec<String> = config_key_values(verb, &line, tmp.path(), "")
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect();
+            keys.sort();
+            keys
+        };
+        // `-` alone is an operand to the verb, and a dash inside a key is no flag.
+        assert_eq!(
+            keys(Set, &[]),
+            ["-", "app.demo.--trust", "app.demo.-a", "env.-c"]
+        );
+        assert_eq!(keys(Set, &["-a", "demo"]), Vec::<String>::new());
+        // Each key offered is read back as the one operand it is, the line's flags unchanged.
+        let offered = keys(Unset, &[]);
+        assert!(
+            offered.contains(&"app.demo.--trust".to_string()),
+            "{offered:?}"
+        );
+        for key in offered {
+            let alone = crate::split_scope(&[OsString::from(&key)]).unwrap();
+            assert_eq!(alone.positionals, [key.as_str()]);
+            assert!(
+                !alone.trust && !alone.scope_explicit && alone.app.is_none(),
+                "{key}"
+            );
+        }
     }
 
     #[test]

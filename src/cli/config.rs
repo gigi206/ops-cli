@@ -35,6 +35,8 @@ use edit::{
 };
 use render::render_config;
 
+pub(super) use edit::key_file;
+
 /// `sbx config [--json]` and the management verbs `get`/`set`/`unset`/`path`. With no verb it
 /// shows the resolved configuration for the current project — the layered global + project
 /// environment and host binds (each read-only or read-write), after the trust gate has dropped

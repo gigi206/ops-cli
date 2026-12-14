@@ -84,8 +84,8 @@ the value. Two kinds:
 
 - **Read from this machine**, fresh on every request: the live sessions' ids, the configured
   stores and their catalogue plugins, the installed plugins, the app profiles, the
-  per-project trees, and the table names and `[task.<name>]` sections of the config files in
-  front of you. An installed plugin is offered by the word its page takes: `sbx plugins info`
+  per-project trees, the `[task.<name>]` sections of the config files in front of you, and the
+  keys of a config file (see below). An installed plugin is offered by the word its page takes: `sbx plugins info`
   a resolver's scheme or a broker's or a signer's name, and `sbx plugins rm|upgrade|verify`
   the name of the directory it is installed in. A parked request's id is offered on the page
   that answers it, each queue on its own: `sbx proc pending allow <TAB>` offers the execs
@@ -106,6 +106,20 @@ of them: `sbx net allow` takes precisely a rule that is *not* in the list yet. A
 inserted quoted, so `*.example.com` and `{GET,HEAD}api.test` reach the command as the rules
 they are, not as the files a glob matches or as two words.
 
+A **`config` verb completes the keys it takes**, each written in full as a dotted key.
+`sbx config get <TAB>` offers the single values the file holds, `set` those and the lists,
+`add` the lists but the rule lists `sbx net` and `sbx proc` write, `rm` every list, and
+`unset` every key, a table included. The keys are read in the one file the verb would read:
+the project's `.sbx.toml`, or the file `-g` or `-c <file>` names, and `--app <name>` offers
+the keys of that app's own table, or of its profile with `-g`, relative to it as the flag
+takes them. A key the file does not hold yet is not offered, nor one with a segment that
+would have to be quoted, such as an entry of `[secret]`, keyed by its host, nor one the verb
+would read as a flag, such as a key `--trust` in a cloned `.sbx.toml`. What the file holds
+at a key is never shown beside it. A file built to spell more keys than it holds, a long
+table name over many keys, is offered only those that fit in as many bytes as a config file
+may hold. A scope flag written after the key is not read, since the shell hands the oracle
+only the words before the cursor.
+
 Only a value sbx cannot enumerate is left to the shell: a filesystem path, and the line a
 launched program receives past a `--`. There the oracle answers with a reserved marker
 instead of a candidate, and the script turns it into the shell's own file completion, so a
@@ -118,7 +132,7 @@ completed or declared, never silently empty.
 
 :::note
 Value completion reads the registries the listing verbs read: the session registry, the
-store checkouts, the profile directory, the two config files. These are small, local, and
+store checkouts, the profile directory, the config files. These are small, local, and
 read-only, and no value position reaches for the network or the nix store. A page whose
 registry cannot be read simply offers nothing there.
 :::

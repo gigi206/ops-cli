@@ -425,6 +425,116 @@ pub(crate) fn resolution_layers(cwd: &Path) -> Vec<Layer> {
     ]
 }
 
+/// A `config` verb that takes a `<key>`, by what it does with the key ([`keys_for`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyVerb {
+    /// [`get`]: a single value ([`is_single_value`]).
+    Get,
+    /// [`set`]: a single value, or a list it replaces whole.
+    Set,
+    /// [`add`]: a list, unless a verb of its own writes it ([`RULE_LISTS`]).
+    Add,
+    /// [`remove`]: any list.
+    Remove,
+    /// [`unset`]: any key, a table and an `[[array]]` of tables included.
+    Unset,
+}
+
+/// The keys `path` holds that `verb` takes and that begin with `start`, what the completion of its
+/// `<key>` offers. A key is offered when the file holds it and the verb does not refuse it for its
+/// shape: `get` refuses a table, `add` a single value, and so on ([`KeyVerb`]). A key the file
+/// does not hold yet is left out, since nothing here knows what a later write would be accepted
+/// with.
+///
+/// `under` is the table a key is addressed under, spelled as the verb spells it (`app.demo` for
+/// `--app demo` on a project file), and each key is then relative to it. A rule list is still
+/// judged by its whole key, the one [`add`] is handed.
+///
+/// A key is spelled with its segments joined by dots, so one with a segment the key would have to
+/// quote, a segment holding a dot or a quote, is left out with everything under it: no entry of
+/// `[secret]`, keyed by host, is offered. So is one with an empty segment, which no key the verbs
+/// read can name ([`split_key`]).
+///
+/// Each key repeats the names of the tables above it, so a long table name with many keys under it
+/// spells far more than the file holds. The keys spelled on the way, offered or not, therefore stop
+/// at [`KEYS_SPELLED_MAX`], and a table `start` cannot lead into is not entered at all. The tables
+/// are walked with a stack of their own, and a file that cannot be read, or parsed, offers nothing.
+pub(crate) fn keys_for(
+    path: &Path,
+    under: Option<&str>,
+    verb: KeyVerb,
+    start: &str,
+) -> Vec<String> {
+    let Ok(doc) = read_or_empty(path) else {
+        return Vec::new();
+    };
+    let root = match under {
+        None => Some(doc.as_table() as &dyn TableLike),
+        Some(table) => split_key(table)
+            .ok()
+            .and_then(|segments| existing_parent(&doc, &segments)),
+    };
+    let mut keys = Vec::new();
+    let mut spelled = 0;
+    let mut tables: Vec<(String, &dyn TableLike)> =
+        root.into_iter().map(|t| (String::new(), t)).collect();
+    while let Some((prefix, table)) = tables.pop() {
+        for (name, item) in table.iter() {
+            if name.is_empty() || name.contains(['.', '"', '\'']) {
+                continue;
+            }
+            spelled += prefix.len() + 1 + name.len();
+            if spelled > KEYS_SPELLED_MAX {
+                return keys;
+            }
+            let key = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}.{name}")
+            };
+            let offered = key.starts_with(start);
+            let whole = || match under {
+                Some(table) => format!("{table}.{key}"),
+                None => key.clone(),
+            };
+            if offered && takes(verb, &whole(), item) {
+                keys.push(key.clone());
+            }
+            let leads_in = start
+                .strip_prefix(key.as_str())
+                .is_some_and(|rest| rest.starts_with('.'));
+            if let Some(inner) = item.as_table_like()
+                && (offered || leads_in)
+            {
+                tables.push((key, inner));
+            }
+        }
+    }
+    keys
+}
+
+/// The bytes the keys [`keys_for`] spells may run to in all: as many as a config file may hold.
+const KEYS_SPELLED_MAX: usize = super::safety::MAX_CONFIG_BYTES as usize;
+
+/// Whether `verb` takes `key`, which the file holds as `item`: the shapes the verbs themselves
+/// refuse, read off the same tests.
+fn takes(verb: KeyVerb, key: &str, item: &Item) -> bool {
+    let list = matches!(item, Item::Value(Value::Array(_)));
+    match verb {
+        KeyVerb::Get => matches!(item, Item::Value(v) if is_single_value(v)),
+        KeyVerb::Set => list || matches!(item, Item::Value(v) if is_single_value(v)),
+        KeyVerb::Add => list && rule_list_verb(key).is_none(),
+        KeyVerb::Remove => list,
+        KeyVerb::Unset => true,
+    }
+}
+
+/// Whether `v` is a single value, neither a list nor an inline table: what [`get`] prints and
+/// [`set`] replaces with another single value.
+fn is_single_value(v: &Value) -> bool {
+    !v.is_array() && !v.is_inline_table()
+}
+
 /// The declared value at a dotted key in the target file, or `None` if it (or any parent) is
 /// absent. A string is returned unquoted; another scalar (number, bool) is rendered as written;
 /// a non-scalar leaf is a [`ManageError::NotScalar`].
@@ -439,7 +549,7 @@ pub(crate) fn get(path: &Path, key: &str) -> Result<Option<String>, ManageError>
     match table.get(leaf[0].as_str()) {
         None => Ok(None),
         Some(Item::Value(v)) if v.is_str() => Ok(v.as_str().map(str::to_string)),
-        Some(Item::Value(v)) if !v.is_array() && !v.is_inline_table() => {
+        Some(Item::Value(v)) if is_single_value(v) => {
             // Render only the value literal — clearing the decor drops any trailing inline comment
             // (`4096 # note`) so `get` returns a clean, scriptable scalar like the string branch.
             let mut v = v.clone();
@@ -801,8 +911,7 @@ fn put_value(doc: &mut DocumentMut, key: &str, v: Value) -> Result<bool, ManageE
         // Replacing only the content keeps the surrounding decor (the comments and whitespace
         // around it) — a plain `insert` would drop them.
         Some(Item::Value(existing))
-            if (!existing.is_array() && !existing.is_inline_table())
-                || (existing.is_array() && v.is_array()) =>
+            if is_single_value(existing) || (existing.is_array() && v.is_array()) =>
         {
             let mut replacement = v;
             *replacement.decor_mut() = existing.decor().clone();
@@ -3016,6 +3125,147 @@ mod tests {
         std::fs::write(&binary, [0xff, 0xfe, 0x00]).unwrap();
         let err = get(&binary, "network").unwrap_err().to_string();
         assert!(err.contains("not valid TOML: not UTF-8 text"), "{err}");
+    }
+
+    #[test]
+    fn the_keys_offered_to_a_verb_are_the_keys_it_takes() {
+        // What the completion of a `<key>` offers each verb, against what that verb does with each
+        // key the file holds, on a fresh copy each time: offered exactly when the verb does not
+        // refuse the key for its shape. A value it then refuses (`InvalidValue`) is a key it took.
+        const DOC: &str = "nixpkgs = \"abc\"\nflag = true\nlist = [\"a\"]\ninl = { k = \"v\" }\n\
+            \"a.b\" = 1\n[network]\nmode = \"deny\"\nallow = [\"example.com\"]\n\
+            [proc]\ndeny = [\"/bin/x\"]\n[secret.\"api.example.com\"]\nfrom = \"env:X\"\n\
+            \"\" = 2\n[notes]\nmeta.k = 1\n[notes.\"\"]\nz = 1\n[[things]]\nx = 1\n\
+            [app.demo]\ncmd = \"x\"\nlist = [\"b\"]\n[app.demo.network]\nallow = [\"a.example\"]\n\
+            [app.network]\nallow = [\"c\"]\n";
+        let tmp = crate::testutil::TmpDir::new();
+        let fresh = || doc_at(tmp.path(), DOC);
+        let shape = |e: &ManageError| {
+            matches!(
+                e,
+                ManageError::NotScalar(_)
+                    | ManageError::NotAList(_)
+                    | ManageError::ListNeedsArray(_)
+                    | ManageError::UseRuleVerb(..)
+                    | ManageError::ParentNotTable(..)
+                    | ManageError::BadKey(_)
+            )
+        };
+        let took = |r: Result<(), ManageError>| r.err().is_none_or(|e| !shape(&e));
+        let takes = |verb: KeyVerb, key: &str| match verb {
+            KeyVerb::Get => matches!(get(&fresh(), key), Ok(Some(_))),
+            KeyVerb::Set => ["zz", "[\"zz\"]"]
+                .iter()
+                .any(|v| took(set(&fresh(), key, v).map(drop))),
+            KeyVerb::Add => took(add(&fresh(), key, "zz").map(drop)),
+            KeyVerb::Remove => took(remove(&fresh(), key, "zz").map(drop)),
+            KeyVerb::Unset => match unset(&fresh(), key) {
+                Ok(written) => written.outcome,
+                Err(e) => !shape(&e),
+            },
+        };
+        let sorted = |mut keys: Vec<String>| {
+            keys.sort();
+            keys
+        };
+        let verbs = [
+            KeyVerb::Get,
+            KeyVerb::Set,
+            KeyVerb::Add,
+            KeyVerb::Remove,
+            KeyVerb::Unset,
+        ];
+        // Every key the file holds, but the ones a segment would have to quote, `"a.b"` and the
+        // entry of `[secret]` keyed by its host, and the ones with an empty segment, `""` and
+        // what `[notes.""]` holds, which the verbs refuse to read (`split_key`).
+        assert_eq!(
+            sorted(keys_for(&fresh(), None, KeyVerb::Unset, "")),
+            [
+                "app",
+                "app.demo",
+                "app.demo.cmd",
+                "app.demo.list",
+                "app.demo.network",
+                "app.demo.network.allow",
+                "app.network",
+                "app.network.allow",
+                "flag",
+                "inl",
+                "inl.k",
+                "list",
+                "network",
+                "network.allow",
+                "network.mode",
+                "nixpkgs",
+                "notes",
+                "notes.meta",
+                "notes.meta.k",
+                "proc",
+                "proc.deny",
+                "secret",
+                "things",
+            ]
+        );
+        // A single value, inside an inline table and a dotted key too, but no list and no table.
+        assert_eq!(
+            sorted(keys_for(&fresh(), None, KeyVerb::Get, "")),
+            [
+                "app.demo.cmd",
+                "flag",
+                "inl.k",
+                "network.mode",
+                "nixpkgs",
+                "notes.meta.k"
+            ]
+        );
+        for under in [None, Some("app.demo"), Some("app.network")] {
+            let held = sorted(keys_for(&fresh(), under, KeyVerb::Unset, ""));
+            assert!(!held.is_empty(), "{under:?}");
+            for verb in verbs {
+                let taken: Vec<String> = held
+                    .iter()
+                    .filter(|key| match under {
+                        Some(table) => takes(verb, &format!("{table}.{key}")),
+                        None => takes(verb, key),
+                    })
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    sorted(keys_for(&fresh(), under, verb, "")),
+                    taken,
+                    "{under:?} {verb:?}"
+                );
+            }
+        }
+        // A rule list is judged by its whole key: under an app named `network`, `allow` is that
+        // app's rule list, which `add` refuses and `rm` takes an entry from.
+        assert!(keys_for(&fresh(), Some("app.network"), KeyVerb::Add, "").is_empty());
+        assert_eq!(
+            keys_for(&fresh(), Some("app.network"), KeyVerb::Remove, ""),
+            ["allow"]
+        );
+    }
+
+    #[test]
+    fn the_keys_offered_spell_no_more_than_a_config_file_holds() {
+        // Each key repeats the names of the tables above it: a 129 KB file of one long table name
+        // over ten thousand keys spelled 500 MB of them, held at once before the first was shown.
+        let tmp = crate::testutil::TmpDir::new();
+        let long = "a".repeat(64 * 1024);
+        let mut body = format!("[bb]\nk = 1\n[{long}]\n");
+        for i in 0..64 {
+            body.push_str(&format!("k{i} = 1\n"));
+        }
+        let p = doc_at(tmp.path(), &body);
+        let keys = keys_for(&p, None, KeyVerb::Get, "");
+        let spelled: usize = keys.iter().map(String::len).sum();
+        assert!(!keys.is_empty(), "the budget still offers what fits in it");
+        assert!(spelled <= KEYS_SPELLED_MAX, "{spelled} bytes");
+        // The word typed so far keeps the walk out of a table it cannot lead into, so the long one
+        // is never entered and the key it would have spent the budget before is found.
+        assert_eq!(keys_for(&p, None, KeyVerb::Get, "bb"), ["bb.k"]);
+        assert_eq!(keys_for(&p, None, KeyVerb::Get, "bb.k"), ["bb.k"]);
+        assert!(keys_for(&p, None, KeyVerb::Get, "bb.kk").is_empty());
     }
 
     #[test]

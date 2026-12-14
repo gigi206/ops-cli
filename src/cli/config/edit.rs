@@ -31,6 +31,12 @@ use super::config_usage;
 /// [`config::is_valid_app_name`] admits is `[A-Za-z0-9._-]` — and a name that no app could ever
 /// carry is rejected outright before any rewriting.
 fn app_prefixed_key(name: &str, key: &str) -> Result<String, String> {
+    app_table(name).map(|table| format!("{table}.{key}"))
+}
+
+/// The key of app `name`'s own table, `app.<name>`, which [`app_prefixed_key`] addresses a key
+/// under: quoted and refused as it says.
+fn app_table(name: &str) -> Result<String, String> {
     if !config::is_valid_app_name(name) {
         return Err(format!(
             "invalid app name `{}`: 1–64 of [A-Za-z0-9._-], not beginning with `-`",
@@ -38,9 +44,9 @@ fn app_prefixed_key(name: &str, key: &str) -> Result<String, String> {
         ));
     }
     if name.contains('.') {
-        return Ok(format!("app.\"{name}\".{key}"));
+        return Ok(format!("app.\"{name}\""));
     }
-    Ok(format!("app.{name}.{key}"))
+    Ok(format!("app.{name}"))
 }
 
 /// What `config get` prints for `value`: to a terminal, the text [`diag::visible`] makes of it; to
@@ -267,6 +273,31 @@ fn admit_config_write(
     }
     let admission = trust_flag.then(|| config::manage::admit_write(path, read));
     Ok((state == trust::TrustState::Trusted, mise, admission))
+}
+
+/// The file a key-taking verb reads on a line naming `scope` and `app`, and the table its keys are
+/// addressed under in it: what [`resolve_key_target`] resolves for any key, for the completion of a
+/// `<key>`, which must not write to the terminal. `None` where the verb refuses the line before it
+/// reads a key: an app name no app can carry, or no global config directory to find the file in.
+pub(crate) fn key_file(
+    scope: &config::manage::Scope,
+    app: Option<&str>,
+    cwd: &Path,
+) -> Option<(PathBuf, Option<String>)> {
+    use config::manage::{self, Scope};
+    match (app, scope) {
+        (None, _) => Some((manage::scope_path(scope, cwd).ok()?, None)),
+        (Some(name), Scope::Global) => {
+            if !config::is_valid_app_name(name) {
+                return None;
+            }
+            Some((manage::scope_app_path(scope, cwd, name).ok()?, None))
+        }
+        (Some(name), _) => {
+            let table = app_table(name).ok()?;
+            Some((manage::scope_path(scope, cwd).ok()?, Some(table)))
+        }
+    }
 }
 
 /// Resolve the file a key-taking verb (`get`/`set`/`unset`) targets and the dotted key within it,
@@ -1792,6 +1823,47 @@ mod tests {
         assert!(
             resolve_key_target("set", &Scope::Global, Some("bad/name"), "network", cwd).is_err(),
             "an invalid app name cannot name a global-app profile"
+        );
+    }
+
+    #[test]
+    fn the_key_file_is_where_the_key_verbs_resolve_every_key() {
+        // The completion of a `<key>` reads the file and table `key_file` names, and the verb the
+        // key that `resolve_key_target` resolves: the two must agree on every arm, refusals
+        // included.
+        use config::manage::Scope;
+        let _lock = crate::testutil::env_lock();
+        let tmp = crate::testutil::TmpDir::new();
+        let _config_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", tmp.path());
+        let cwd = tmp.join("project");
+        let scopes = [
+            ("-l", Scope::Local),
+            ("-g", Scope::Global),
+            ("-c", Scope::File(tmp.join("other.toml"))),
+        ];
+        let mut routed = 0;
+        for (flag, scope) in &scopes {
+            for app in [None, Some("demo"), Some("a.b"), Some("bad/name")] {
+                let resolved = resolve_key_target("get", scope, app, "env.FOO", &cwd).ok();
+                let named = key_file(scope, app, &cwd).map(|(path, under)| {
+                    let key = under.map_or("env.FOO".to_string(), |t| format!("{t}.env.FOO"));
+                    (path, key)
+                });
+                assert_eq!(
+                    named,
+                    resolved.map(|(path, key, _)| (path, key)),
+                    "{flag} {app:?}"
+                );
+                routed += usize::from(named.is_some());
+            }
+        }
+        assert_eq!(routed, 9, "only the name no app can carry is refused");
+        assert_eq!(
+            key_file(&Scope::Local, Some("demo"), &cwd),
+            Some((
+                cwd.join(config::PROJECT_CONFIG),
+                Some("app.demo".to_string())
+            ))
         );
     }
 
