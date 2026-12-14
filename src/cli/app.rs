@@ -1389,7 +1389,7 @@ fn app_rm_purge_one(
     // lock until it is: the purge holds those locks, and reads the registry again once it does.
     // They are released when this returns, before the batch's `--gc` sweep takes the current
     // project's again.
-    let _held =
+    let held =
         match sandbox::lock_app_projects(layout, name, &|lock| note_app_launch_lock(lock, name)) {
             Ok(held) => held,
             Err(e) => {
@@ -1445,6 +1445,7 @@ fn app_rm_purge_one(
         layout.data_dir(),
         name,
         &crate::store::waiting_for_writer("the channel lock"),
+        &held,
     );
     for home in &report.removed {
         outln!(
@@ -2691,8 +2692,10 @@ fn app_prune(args: &[OsString]) -> ExitCode {
         let _locks = if apply {
             match sandbox::lock_app_projects(&layout, app_name, &|lock| {
                 note_app_launch_lock(lock, app_name)
-            }) {
-                Ok(held) => held,
+            })
+            .and_then(sandbox::AppProjectLocks::whole)
+            {
+                Ok(held) => Some(held),
                 Err(e) => {
                     diag::error(&format!(
                         "sbx: app prune: cannot lock a project store '{shown}' has a tree in \
@@ -2706,7 +2709,7 @@ fn app_prune(args: &[OsString]) -> ExitCode {
                 }
             }
         } else {
-            Vec::new()
+            None
         };
         if apply {
             let now = match session::Registry::at(layout.data_dir()).live() {
@@ -3205,6 +3208,31 @@ mod tests {
             }
             _ => panic!("expected a successful parse"),
         }
+    }
+
+    /// An applying prune takes the lock of every project the app has a tree in, or refuses the app:
+    /// one it could not take may be a launch's it would prune under. The places the locks read are
+    /// read by the listing of the app's homes before them, which fails first on what stays
+    /// unreadable, so only an error that clears in between reaches the refusal: no test sets one
+    /// up, and the source is read.
+    #[test]
+    fn an_applying_prune_refuses_an_app_whose_locks_are_not_all_taken() {
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cli/app.rs"),
+        )
+        .expect("the prune's source");
+        let production = crate::testutil::production_half(&text);
+        let prune = &production[production.find("\nfn app_prune(").expect("the prune")..];
+        let call = &prune[prune
+            .find("sandbox::lock_app_projects(")
+            .expect("the prune takes the locks")..];
+        let call = &call[..call
+            .find("Ok(held) =>")
+            .expect("the arm of the locks taken")];
+        assert!(
+            call.contains(".and_then(sandbox::AppProjectLocks::whole)"),
+            "a prune goes on with the locks it could take: {call}"
+        );
     }
 
     /// A launch of the app still setting up holds its project's store lock and is in no session

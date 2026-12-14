@@ -963,7 +963,8 @@ pub(crate) struct PurgedHome {
 pub(crate) struct AppPurgeReport {
     /// Homes removed, each with the bytes it freed.
     pub(crate) removed: Vec<PurgedHome>,
-    /// Homes that existed but could not be removed (path and the reason), reported not swallowed.
+    /// Homes that existed but could not be removed, or were left since their project's store lock
+    /// was not taken (path and the reason), reported not swallowed.
     pub(crate) failed: Vec<(PathBuf, io::Error)>,
     /// The places a home of the app could be and that could not be read, each named in its error:
     /// the global home, or `<data>/projects/`, which holds every per-project one. What is there
@@ -1096,35 +1097,126 @@ where
 /// lock shared from before it creates the app's directories until its session is recorded. Every
 /// launch creates the app's tree in the project it runs in, so these locks cover a relaunch in any
 /// project the app has run in, and the global home it writes as well. A first launch of the app in
-/// a project where it has no tree yet takes a lock this does not hold. Only a tree that is a
-/// directory in its own right is locked, since taking a lock creates its file in it, and a tree
-/// gone by the time its lock is granted yields none; and in id order, so two purges cannot each
-/// hold a lock the other waits for.
+/// a project where it has no tree yet takes a lock this does not hold. The projects are those a
+/// purge and a prune act in: a directory under `projects/` in its own right, since taking a lock
+/// creates its file in it, whose tree of the app is a directory ([`directory_at`]). A tree gone by
+/// the time its lock is granted yields none, and the locks are taken in id order, so two purges
+/// cannot each hold a lock the other waits for.
 ///
-/// A projects directory that cannot be read or listed whole, or a project tree that cannot be read,
-/// yields no lock: a purge removes nothing in what it still cannot read once it lists the trees,
-/// and reports it ([`app_trees`]), and a prune refuses an app whose homes it cannot list
-/// ([`super::inspect::app_home_dirs`]).
+/// A projects directory that cannot be read or listed whole, and a project's tree of the app that
+/// cannot be looked at, are reported in [`AppProjectLocks::unlisted`], with the locks taken
+/// elsewhere kept: a project behind them may have a tree of the app's whose lock is not held, so a
+/// purge removes no tree of a project whose lock it does not hold then ([`purge_app_homes`]), and
+/// a prune refuses the app ([`AppProjectLocks::whole`]). A name under `projects/` that is not
+/// UTF-8 is no launch's, whose ids are hex, and has no lock.
 pub(crate) fn lock_app_projects(
     layout: &crate::store::Layout,
     name: &str,
     waiting: &dyn Fn(&Path),
-) -> io::Result<Vec<super::projectstore::ProjectStoreLock>> {
-    let mut ids: Vec<String> = match std::fs::read_dir(layout.data_dir().join("projects")) {
-        Ok(entries) => entries
-            .flatten()
-            .filter(|e| {
-                std::fs::symlink_metadata(e.path().join("apps").join(name))
-                    .is_ok_and(|m| m.is_dir())
-            })
-            .filter_map(|e| e.file_name().into_string().ok())
-            .collect(),
-        Err(_) => Vec::new(),
-    };
+) -> io::Result<AppProjectLocks> {
+    lock_app_projects_read_by(layout, name, waiting, |dir| std::fs::read_dir(dir))
+}
+
+/// [`lock_app_projects`], with `read_dir` listing `projects/`: where a test cuts the listing
+/// short, as std's `ReadDir` does on an error, which no filesystem a test can set up yields.
+fn lock_app_projects_read_by<I>(
+    layout: &crate::store::Layout,
+    name: &str,
+    waiting: &dyn Fn(&Path),
+    read_dir: impl Fn(&Path) -> io::Result<I>,
+) -> io::Result<AppProjectLocks>
+where
+    I: Iterator<Item = io::Result<std::fs::DirEntry>>,
+{
+    let mut unlisted = Vec::new();
+    let mut ids = Vec::new();
+    match listed(&read_dir, layout.data_dir().join("projects")) {
+        Ok(Some(entries)) => {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        unlisted.push(e);
+                        continue;
+                    }
+                };
+                // A link or a file under `projects/` is no launch's tree; an entry whose type
+                // cannot be read is judged by its tree of the app, which names it if it cannot be
+                // looked at either.
+                if entry.file_type().is_ok_and(|t| !t.is_dir()) {
+                    continue;
+                }
+                match directory_at(&entry.path().join("apps").join(name)) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(e) => {
+                        unlisted.push(e);
+                        continue;
+                    }
+                }
+                if let Ok(id) = entry.file_name().into_string() {
+                    ids.push(id);
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(e) => unlisted.push(e),
+    }
     ids.sort();
-    ids.iter()
-        .filter_map(|id| super::projectstore::lock_project_store(layout, id, waiting).transpose())
-        .collect()
+    let mut held = Vec::new();
+    let mut locked = BTreeSet::new();
+    for id in ids {
+        if let Some(lock) = super::projectstore::lock_project_store(layout, &id, waiting)? {
+            held.push(lock);
+            locked.insert(id);
+        }
+    }
+    Ok(AppProjectLocks {
+        _held: held,
+        locked,
+        unlisted,
+    })
+}
+
+/// The store locks [`lock_app_projects`] took, held until this is dropped, and what it could not
+/// read to take them all.
+pub(crate) struct AppProjectLocks {
+    /// The locks.
+    _held: Vec<super::projectstore::ProjectStoreLock>,
+    /// The projects whose lock is held.
+    locked: BTreeSet<String>,
+    /// What could not be read, each error naming its place.
+    pub(crate) unlisted: Vec<io::Error>,
+}
+
+impl AppProjectLocks {
+    /// The projects a purge may remove a tree of the app's in, when only some may: those whose
+    /// lock is held, once a place the locks read could not be read. `None` when every place
+    /// could, and the purge removes every tree it finds, a first launch's since then among them,
+    /// as app.md says.
+    fn locked_only(&self) -> Option<&BTreeSet<String>> {
+        (!self.unlisted.is_empty()).then_some(&self.locked)
+    }
+
+    /// Why the lock of a project not among those held was not taken, for a tree a purge leaves:
+    /// every place that could not be read, each by its name.
+    fn not_taken(&self) -> io::Error {
+        let places: Vec<String> = self.unlisted.iter().map(ToString::to_string).collect();
+        io::Error::other(format!(
+            "its project's store lock was not taken, since {}",
+            places.join("; ")
+        ))
+    }
+
+    /// The locks, or the first place that could not be read, for a verb that acts on every tree
+    /// of the app or on none.
+    pub(crate) fn whole(mut self) -> io::Result<Self> {
+        if self.unlisted.is_empty() {
+            Ok(self)
+        } else {
+            Err(self.unlisted.remove(0))
+        }
+    }
 }
 
 /// Remove app `name`'s isolated runtime directories — the global home `<data>/apps/<name>/` (shared
@@ -1151,12 +1243,19 @@ pub(crate) fn lock_app_projects(
 /// waits for the removal, where one that found it unlinked would create it again and be granted it
 /// beside the writer still holding the one removed. A home gone while this waited is passed over,
 /// and one that is a link is removed as the link, its guard left where the link points.
+///
+/// `locks` are the store locks of the app's projects ([`lock_app_projects`]), held by the caller.
+/// When they could not all be taken, a project's tree is removed only if its project's lock is
+/// held, since a launch of the app setting up there holds that lock and would have its tree
+/// removed under it: any other is left, and reported in [`AppPurgeReport::failed`] with every
+/// place that kept the locks from being taken.
 pub(crate) fn purge_app_homes(
     data_dir: &Path,
     name: &str,
     waiting: &dyn Fn(&Path),
+    locks: &AppProjectLocks,
 ) -> AppPurgeReport {
-    purge_app_homes_read_by(data_dir, name, waiting, |dir| std::fs::read_dir(dir))
+    purge_app_homes_read_by(data_dir, name, waiting, locks, |dir| std::fs::read_dir(dir))
 }
 
 /// [`purge_app_homes`], finding the trees by [`app_trees_found_read_by`] with `read_dir`.
@@ -1164,6 +1263,7 @@ fn purge_app_homes_read_by<I>(
     data_dir: &Path,
     name: &str,
     waiting: &dyn Fn(&Path),
+    locks: &AppProjectLocks,
     read_dir: impl Fn(&Path) -> io::Result<I>,
 ) -> AppPurgeReport
 where
@@ -1184,7 +1284,20 @@ where
     // app's to purge, and the report says what could not be found.
     let (trees, unlisted) = app_trees_found_read_by(data_dir, name, read_dir);
     let global = data_dir.join("apps").join(name);
+    let projects = data_dir.join("projects");
     for dir in trees {
+        // A project's tree whose lock is not held, once the locks could not all be taken: a
+        // launch of the app setting up there would have its tree removed under it.
+        let project = dir
+            .strip_prefix(&projects)
+            .ok()
+            .and_then(|rest| rest.components().next());
+        if let (Some(locked), Some(project)) = (locks.locked_only(), project)
+            && !locked.contains(project.as_os_str().to_string_lossy().as_ref())
+        {
+            failed.push((dir, locks.not_taken()));
+            continue;
+        }
         // Only in a home that is a directory in its own right: a link is removed as itself, and the
         // guard taken through it would be created in the directory it names.
         let own = std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir());
@@ -5963,7 +6076,7 @@ done"#,
             fillers += 1;
         }
         let unlinked = unlinked_in_order(&tree, || {
-            let report = purge_app_homes(data.path(), "demo-app", &|_| {});
+            let report = purge_app_homes(data.path(), "demo-app", &|_| {}, &whole_locks());
             assert_eq!(report.removed.len(), 1, "the app's home was not removed");
         });
         assert!(!tree.exists(), "the app's home is still there");
@@ -5984,7 +6097,7 @@ done"#,
         std::fs::create_dir_all(data.path().join("apps")).unwrap();
         let link = data.path().join("apps").join("demo-app");
         std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
-        let report = purge_app_homes(data.path(), "demo-app", &|_| {});
+        let report = purge_app_homes(data.path(), "demo-app", &|_| {}, &whole_locks());
         assert!(
             report.failed.is_empty(),
             "the purge failed: {:?}",
@@ -6019,7 +6132,12 @@ done"#,
         let root = data.path().to_path_buf();
         let (said, waiting) = std::sync::mpsc::channel();
         let purge = std::thread::spawn(move || {
-            purge_app_homes(&root, "demo-app", &|_| said.send(()).unwrap())
+            purge_app_homes(
+                &root,
+                "demo-app",
+                &|_| said.send(()).unwrap(),
+                &whole_locks(),
+            )
         });
         assert!(
             waiting.recv_timeout(Duration::from_secs(2)).is_ok(),
@@ -6056,9 +6174,12 @@ done"#,
         let root = data.path().to_path_buf();
         let (said, waiting) = std::sync::mpsc::channel();
         let purge = std::thread::spawn(move || {
-            purge_app_homes(&root, "demo-app", &|held| {
-                said.send(held.to_path_buf()).unwrap()
-            })
+            purge_app_homes(
+                &root,
+                "demo-app",
+                &|held| said.send(held.to_path_buf()).unwrap(),
+                &whole_locks(),
+            )
         });
         let guard = tree.join("nixpkgs.lock.write-lock");
         assert_eq!(
@@ -6102,7 +6223,7 @@ done"#,
         mk_home(&d.join("projects/p1/apps/other/home"));
         mk_home(&d.join("projects/p1/store/nix"));
 
-        let report = purge_app_homes(d, "demo-app", &|_| {});
+        let report = purge_app_homes(d, "demo-app", &|_| {}, &whole_locks());
 
         // both of demo-app's homes removed, nothing failed
         assert_eq!(
@@ -6140,7 +6261,7 @@ done"#,
         mk_home(&d.join("projects/p1/store/nix"));
         mk_home(&d.join("projects/p1/apps/other/home"));
 
-        let report = purge_app_homes(d, "ag", &|_| {});
+        let report = purge_app_homes(d, "ag", &|_| {}, &whole_locks());
 
         // the app-global home plus both per-project pools were reclaimed
         assert_eq!(
@@ -6163,7 +6284,7 @@ done"#,
     fn purge_app_homes_reports_nothing_for_an_unknown_app() {
         let data = TmpDir::new();
         mk_home(&data.path().join("apps/demo-app/home"));
-        let report = purge_app_homes(data.path(), "ghost", &|_| {});
+        let report = purge_app_homes(data.path(), "ghost", &|_| {}, &whole_locks());
         assert!(report.found_nothing());
         assert!(data.path().join("apps/demo-app").is_dir()); // the real app is untouched
     }
@@ -6177,7 +6298,7 @@ done"#,
         let data = TmpDir::new();
         mk_home(&data.path().join("apps/demo-app/home"));
         assert!(
-            purge_app_homes(data.path(), "demo-app", &|_| {})
+            purge_app_homes(data.path(), "demo-app", &|_| {}, &whole_locks())
                 .unlisted
                 .is_empty()
         );
@@ -6196,7 +6317,7 @@ done"#,
                 skip_incapable!("running as root, which reads a directory its mode refuses");
                 return;
             }
-            let report = purge_app_homes(data.path(), "demo-app", &|_| {});
+            let report = purge_app_homes(data.path(), "demo-app", &|_| {}, &whole_locks());
             mode(0o700).unwrap();
             assert!(
                 report
@@ -6238,7 +6359,7 @@ done"#,
         mk_home(&d.join("projects/p3/apps/other-app/home"));
         std::fs::write(d.join("projects/stray"), b"").unwrap();
 
-        let report = purge_app_homes(d, "demo-app", &|_| {});
+        let report = purge_app_homes(d, "demo-app", &|_| {}, &whole_locks());
         let unlisted: Vec<String> = report.unlisted.iter().map(|e| e.to_string()).collect();
         let refused = d.join("projects/p2/apps/demo-app").display().to_string();
         assert!(
@@ -6269,7 +6390,7 @@ done"#,
         .unwrap();
         mk_home(&d.join("projects/p1/apps/pinned-only/home"));
 
-        let report = purge_app_homes(d, "pinned-only", &|_| {});
+        let report = purge_app_homes(d, "pinned-only", &|_| {}, &whole_locks());
         assert!(!report.found_nothing());
         assert!(!d.join("apps/pinned-only").exists(), "the lock goes too");
         let (with_home, without): (Vec<_>, Vec<_>) =
@@ -6285,7 +6406,7 @@ done"#,
         mk_home(&data.path().join("victim"));
         // names that are not a single ordinary component must be refused before any join
         for name in ["../victim", "a/b", "/etc", ".", ".."] {
-            let report = purge_app_homes(data.path(), name, &|_| {});
+            let report = purge_app_homes(data.path(), name, &|_| {}, &whole_locks());
             assert!(report.found_nothing(), "removed something for {name:?}");
         }
         assert!(data.path().join("victim").is_dir());
@@ -6452,6 +6573,16 @@ done"#,
         );
     }
 
+    /// The locks of a listing of `projects/` that was whole, with none taken: a purge given them
+    /// removes every tree it finds.
+    fn whole_locks() -> AppProjectLocks {
+        AppProjectLocks {
+            _held: Vec::new(),
+            locked: BTreeSet::new(),
+            unlisted: Vec::new(),
+        }
+    }
+
     /// A `read_dir` that lists each directory as it is, except `failing`, in which an entry that
     /// cannot be read (EIO) stands after the first real entry, the rest listed after it. No
     /// filesystem a test can set up yields such an entry, and std's `ReadDir` lists nothing after
@@ -6561,12 +6692,243 @@ done"#,
             d,
             "demo",
             &|_| {},
+            &whole_locks(),
             listing_cut_in(projects.clone(), usize::MAX),
         );
         let removed: Vec<PathBuf> = report.removed.iter().map(|h| h.path.clone()).collect();
         assert_eq!(found(&removed), all);
         assert_eq!(report.unlisted.len(), 1, "{:?}", report.unlisted);
         assert!(d.join("projects/p3/apps/other").is_dir());
+    }
+
+    /// A purge removes a project's tree of the app only under that project's store lock once the
+    /// locks could not all be taken. With a listing of `projects/` cut short for the locks and
+    /// whole for the purge, as an error that clears between the two leaves it, the global home is
+    /// purged and each project's tree is left and said; with the listing cut at the same point for
+    /// both, as an error that stays leaves it, the trees before the cut are purged under their
+    /// locks and the error is said once; with the listing whole, every tree found is purged, one
+    /// made after the locks were taken among them, and a project with no tree of the app, a file
+    /// or a link under `projects/` is no place that could not be read, while a tree that is a link
+    /// has its project's lock taken.
+    #[test]
+    fn a_purge_removes_a_projects_tree_only_under_its_lock_once_the_locks_are_short() {
+        let data = TmpDir::new();
+        let d = data.path();
+        let layout = crate::store::Layout::under(d);
+        let projects = d.join("projects");
+        let make = || {
+            for tree in [
+                "apps/demo",
+                "projects/p1/apps/demo",
+                "projects/p2/apps/demo",
+            ] {
+                std::fs::create_dir_all(d.join(tree)).unwrap();
+            }
+        };
+        let rel = |paths: Vec<&PathBuf>| {
+            let mut rel: Vec<String> = paths
+                .into_iter()
+                .map(|p| p.strip_prefix(d).unwrap().display().to_string())
+                .collect();
+            rel.sort();
+            rel
+        };
+        let whole = |dir: &Path| std::fs::read_dir(dir);
+
+        make();
+        let locks = lock_app_projects_read_by(
+            &layout,
+            "demo",
+            &|_| {},
+            listing_cut_in(projects.clone(), 0),
+        )
+        .unwrap();
+        assert!(locks.locked.is_empty() && locks.unlisted.len() == 1);
+        let report = purge_app_homes_read_by(d, "demo", &|_| {}, &locks, whole);
+        drop(locks);
+        assert_eq!(
+            rel(report.removed.iter().map(|h| &h.path).collect()),
+            ["apps/demo"]
+        );
+        assert_eq!(
+            rel(report.failed.iter().map(|(p, _)| p).collect()),
+            ["projects/p1/apps/demo", "projects/p2/apps/demo"]
+        );
+        assert!(report.unlisted.is_empty(), "{:?}", report.unlisted);
+        let shown = crate::diag::visible_path(&projects);
+        assert!(
+            report.failed.iter().all(|(_, e)| {
+                let e = e.to_string();
+                e.contains("store lock was not taken") && e.contains(&shown)
+            }),
+            "{:?}",
+            report.failed
+        );
+        assert!(
+            d.join("projects/p1/apps/demo").is_dir() && d.join("projects/p2/apps/demo").is_dir()
+        );
+
+        make();
+        let locks = lock_app_projects_read_by(
+            &layout,
+            "demo",
+            &|_| {},
+            listing_cut_in(projects.clone(), 1),
+        )
+        .unwrap();
+        let first = locks
+            .locked
+            .iter()
+            .next()
+            .cloned()
+            .expect("the project before the cut");
+        let report = purge_app_homes_read_by(
+            d,
+            "demo",
+            &|_| {},
+            &locks,
+            listing_cut_in(projects.clone(), 1),
+        );
+        drop(locks);
+        let before = format!("projects/{first}/apps/demo");
+        assert_eq!(
+            rel(report.removed.iter().map(|h| &h.path).collect()),
+            ["apps/demo", before.as_str()]
+        );
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.unlisted.len(), 1, "said once: {:?}", report.unlisted);
+
+        make();
+        let away = TmpDir::new();
+        std::fs::create_dir_all(d.join("projects/p4")).unwrap();
+        std::fs::write(d.join("projects/stray"), "").unwrap();
+        std::os::unix::fs::symlink("loop", d.join("projects/loop")).unwrap();
+        std::fs::create_dir_all(d.join("projects/p6/apps")).unwrap();
+        std::os::unix::fs::symlink(away.path(), d.join("projects/p6/apps/demo")).unwrap();
+        let locks = lock_app_projects_read_by(&layout, "demo", &|_| {}, whole).unwrap();
+        assert!(locks.unlisted.is_empty(), "{:?}", locks.unlisted);
+        let ids: Vec<&str> = locks.locked.iter().map(String::as_str).collect();
+        assert_eq!(ids, ["p1", "p2", "p6"]);
+        let locks = locks.whole().expect("every place was read");
+        std::fs::create_dir_all(d.join("projects/p3/apps/demo")).unwrap();
+        let report = purge_app_homes_read_by(d, "demo", &|_| {}, &locks, whole);
+        assert_eq!(
+            rel(report.removed.iter().map(|h| &h.path).collect()),
+            [
+                "apps/demo",
+                "projects/p1/apps/demo",
+                "projects/p2/apps/demo",
+                "projects/p3/apps/demo",
+                "projects/p6/apps/demo"
+            ]
+        );
+        assert!(report.failed.is_empty() && report.unlisted.is_empty());
+    }
+
+    /// What the locks could not read is named: `projects/` that cannot be listed, and a project's
+    /// tree of the app that cannot be looked at. A verb that needs every lock is refused on the
+    /// first, and given the locks when there is none. A purge then says that tree once.
+    #[test]
+    fn the_locks_of_an_app_name_what_they_could_not_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let data = TmpDir::new();
+        let d = data.path();
+        let layout = crate::store::Layout::under(d);
+        let projects = d.join("projects");
+        std::fs::create_dir_all(projects.join("p1/apps/demo")).unwrap();
+        let unopened =
+            |dir: &Path| -> io::Result<std::vec::IntoIter<io::Result<std::fs::DirEntry>>> {
+                if dir == projects {
+                    return Err(io::Error::from_raw_os_error(libc::EIO));
+                }
+                Ok(std::fs::read_dir(dir)?.collect::<Vec<_>>().into_iter())
+            };
+        let locks = lock_app_projects_read_by(&layout, "demo", &|_| {}, unopened).unwrap();
+        assert!(locks.locked.is_empty());
+        let said: Vec<String> = locks.unlisted.iter().map(ToString::to_string).collect();
+        assert!(
+            said.len() == 1 && said[0].contains(&projects.display().to_string()),
+            "{said:?}"
+        );
+        let refused = locks.whole();
+        assert!(refused.is_err_and(|e| e.to_string().contains(&projects.display().to_string())));
+
+        std::fs::create_dir_all(d.join("apps/demo")).unwrap();
+        let apps = projects.join("p1/apps");
+        let set = |m| std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(m));
+        set(0o000).unwrap();
+        if std::fs::symlink_metadata(apps.join("demo")).is_ok() {
+            set(0o700).unwrap();
+            skip_incapable!("running as root, which reads a directory its mode refuses");
+            return;
+        }
+        let locks = lock_app_projects(&layout, "demo", &|_| {});
+        let report = locks
+            .as_ref()
+            .map(|locks| purge_app_homes(d, "demo", &|_| {}, locks))
+            .map_err(|_| ());
+        set(0o700).unwrap();
+        let locks = locks.unwrap();
+        let report = report.unwrap();
+        let tree = apps.join("demo").display().to_string();
+        let left: Vec<String> = report.unlisted.iter().map(ToString::to_string).collect();
+        assert!(
+            report.removed.len() == 1
+                && report.failed.is_empty()
+                && left.len() == 1
+                && left[0].contains(&tree),
+            "said once, by the purge: {left:?} {:?}",
+            report.failed
+        );
+        let said: Vec<String> = locks.unlisted.iter().map(ToString::to_string).collect();
+        assert!(
+            locks.locked.is_empty()
+                && said.len() == 1
+                && said[0].contains(&apps.join("demo").display().to_string()),
+            "{said:?}"
+        );
+
+        let locks = lock_app_projects(&layout, "demo", &|_| {}).unwrap();
+        assert_eq!(locks.locked.len(), 1);
+        assert!(locks.whole().is_ok_and(|locks| locks.locked.len() == 1));
+    }
+
+    /// The locks of an app's projects are taken in id order, so that two purges never each hold
+    /// one the other waits for.
+    #[test]
+    fn the_locks_of_an_apps_projects_are_taken_in_id_order() {
+        use crate::sandbox::projectstore::{STORE_LOCK, flock_at};
+        let data = TmpDir::new();
+        let layout = crate::store::Layout::under(data.path());
+        let ids = [
+            "dddd", "aaaa", "cccc", "bbbb", "ffff", "eeee", "hhhh", "gggg",
+        ];
+        let mut launches = std::collections::BTreeMap::new();
+        for id in ids {
+            let tree = data.path().join("projects").join(id);
+            std::fs::create_dir_all(tree.join("apps/demo")).unwrap();
+            let lock = tree.join(STORE_LOCK);
+            let held = flock_at(&lock, false, None).unwrap();
+            launches.insert(lock, held);
+        }
+        let (said, waited) = std::sync::mpsc::channel();
+        let purge = std::thread::spawn(move || {
+            let waiting = |lock: &Path| said.send(lock.to_path_buf()).unwrap();
+            lock_app_projects(&layout, "demo", &waiting).map(|locks| locks.locked.len())
+        });
+        let mut order = Vec::new();
+        while !launches.is_empty() {
+            let lock = waited
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the purge waits for the next lock");
+            let id = lock.parent().unwrap().file_name().unwrap();
+            order.push(id.to_string_lossy().into_owned());
+            launches.remove(&lock).expect("a lock this test holds");
+        }
+        assert_eq!(purge.join().unwrap().unwrap(), ids.len());
+        let mut sorted = order.clone();
+        sorted.sort();
+        assert_eq!(order, sorted);
     }
 
     /// An entry the listing of a directory of homes could not read fails the listing by that

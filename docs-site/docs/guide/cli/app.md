@@ -409,7 +409,8 @@ home. Launching again recreates it; what is lost is the state the purge was aske
 The global home is under the data directory's `apps/`, the per-project ones in each project's
 tree under its `projects/`. When one of those places, or a project's tree, cannot be read, the
 purge still removes what it found elsewhere, names the place and fails: any home there, and the
-login state in it, is left.
+login state in it, is left. So is a home in a project whose store lock was not taken, when a
+place the purge read to take the locks could not be read: it is named, with that place.
 `sbx app list`, with or without `--shared`, `sbx app prune` and `sbx app show` fail the same
 way, by name as with `--all`, since the installed homes they read include those.
 
@@ -533,7 +534,8 @@ it stays available either way.
 A launch of the app still setting up has no session yet, and holds its project's store lock
 until it has one; an `sbx upgrade` writing one of the project's locks holds it for the write.
 The applying run waits for every project the app has run in, then refuses,
-or skips the app under `--all`, if a session started meanwhile. As with `sbx app rm --purge`,
+or skips the app under `--all`, if a session started meanwhile. It does the same, naming the
+place, when a place it reads to take those locks cannot be read. As with `sbx app rm --purge`,
 a first launch of the app in a project where it has never run is not covered.
 
 The same refusal covers the case where sbx cannot tell: if the session registry itself
