@@ -3717,6 +3717,8 @@ fn the_wrapper_tail_runs_a_dash_led_command_as_a_program() {
         let out = std::process::Command::new(&bash)
             .args(["-c", super::EXEC_COMMAND, "sbx-test"])
             .args(cmd)
+            // bash words its refusal in the locale's language, and the test reads the words.
+            .env("LC_ALL", "C")
             .output()
             .expect("run bash");
         let stderr = String::from_utf8_lossy(&out.stderr);
