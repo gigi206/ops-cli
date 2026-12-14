@@ -204,6 +204,48 @@ const RUNTIME_OPTION_HOOKS: &[&str] = &[
     "DOTNET_STARTUP_HOOKS",
 ];
 
+/// The directories and manifests a library `dlopen`s a module from. A value aimed at a `.so` in
+/// the project tree, or at a manifest naming one, runs code in whatever program loads that library,
+/// with no file sourced and no command given.
+///
+/// Read by the same two gates as [`INTERPRETER_IMPORT_PATHS`]: an untrusted project's `[env]`
+/// ([`is_reserved_env_key`], as written) and the names a task's caller may set
+/// ([`tasks::validate_caller_env_name`], without regard to case).
+const MODULE_LOAD_PATHS: &[&str] = &[
+    // GPU driver-load paths: mesa's libgbm/libEGL `dlopen` a `<driver>_dri.so` / gbm
+    // backend from these, so — like `LD_*`/`NIX_LD` — an untrusted `[env]` could aim a
+    // trusted GPU-enabled app's mesa at an attacker `.so` in the project tree and run
+    // code in the app's cage. Data-redirection vars (`FONTCONFIG_FILE`) stay free; these
+    // are code-load paths. sbx sets them for `gpu = true`; a trusted config still may.
+    "LIBGL_DRIVERS_PATH",
+    "GBM_BACKENDS_PATH",
+    "__EGL_VENDOR_LIBRARY_DIRS",
+    // The same shape, one indirection further out: each of these names a *manifest*
+    // (a small JSON) whose whole content is the path of a library to `dlopen`. Aiming
+    // one at a project-shipped manifest is aiming the loader at a project-shipped
+    // `.so`, so they belong in this group and not among the data paths. sbx sets them
+    // for `gpu = true` where the host has an NVIDIA driver.
+    "__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS",
+    "VK_DRIVER_FILES",
+    "VK_ADD_DRIVER_FILES",
+    "VK_ICD_FILENAMES",
+    "VK_LAYER_PATH",
+    "VK_ADD_LAYER_PATH",
+    // The directories a desktop library `dlopen`s a module from, which is the group
+    // `LIBGL_DRIVERS_PATH` opens: sbx sets each of these for a cage that has audio or
+    // a GUI, and the `[env]` of a project has the last word over the layer that set
+    // them, so an untrusted one could aim a trusted app's glib, GStreamer, ALSA, GTK
+    // or Qt at a `.so` in the project tree. `XDG_DATA_DIRS` stays free: what is found
+    // through it is data — schemas, icons, mime — not a library to load.
+    "GIO_EXTRA_MODULES",
+    "GST_PLUGIN_SYSTEM_PATH_1_0",
+    "GST_PLUGIN_PATH",
+    "ALSA_PLUGIN_DIR",
+    "GTK_MODULES",
+    "GTK_PATH",
+    "QT_PLUGIN_PATH",
+];
+
 /// Environment keys an *untrusted or changed* project may not set. The point is
 /// not to contain the agent — in Mode B it already runs arbitrary code inside the
 /// cage, so a config-set `LD_PRELOAD` grants it nothing new. It is to stop an
@@ -251,6 +293,8 @@ pub(crate) fn is_reserved_env_key(key: &str) -> bool {
         // route, with no file named and no command given.
         || INTERPRETER_IMPORT_PATHS.contains(&key)
         || RUNTIME_OPTION_HOOKS.contains(&key)
+        // A library's module path reaches the same code-load hooks with no interpreter involved.
+        || MODULE_LOAD_PATHS.contains(&key)
         // The CA-bundle keys are matched case-insensitively: env names are case-sensitive, but a
         // nonstandard tool reading a lowercase variant must not slip a swapped CA past the gate.
         || crate::sandbox::egress::CA_FILE_ENV_KEYS
@@ -279,25 +323,6 @@ pub(crate) fn is_reserved_env_key(key: &str) -> bool {
                 | "NLSPATH"
                 | "RESOLV_HOST_CONF"
                 | "HOSTALIASES"
-                // GPU driver-load paths: mesa's libgbm/libEGL `dlopen` a `<driver>_dri.so` / gbm
-                // backend from these, so — like `LD_*`/`NIX_LD` — an untrusted `[env]` could aim a
-                // trusted GPU-enabled app's mesa at an attacker `.so` in the project tree and run
-                // code in the app's cage. Data-redirection vars (`FONTCONFIG_FILE`) stay free; these
-                // are code-load paths. sbx sets them for `gpu = true`; a trusted config still may.
-                | "LIBGL_DRIVERS_PATH"
-                | "GBM_BACKENDS_PATH"
-                | "__EGL_VENDOR_LIBRARY_DIRS"
-                // The same shape, one indirection further out: each of these names a *manifest*
-                // (a small JSON) whose whole content is the path of a library to `dlopen`. Aiming
-                // one at a project-shipped manifest is aiming the loader at a project-shipped
-                // `.so`, so they belong in this group and not among the data paths. sbx sets them
-                // for `gpu = true` where the host has an NVIDIA driver.
-                | "__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS"
-                | "VK_DRIVER_FILES"
-                | "VK_ADD_DRIVER_FILES"
-                | "VK_ICD_FILENAMES"
-                | "VK_LAYER_PATH"
-                | "VK_ADD_LAYER_PATH"
                 // Interpreter pre-load hooks, the same shape as `BASH_ENV`/`ENV` above: each names
                 // a file the interpreter runs before the program, so an untrusted `[env]` setting
                 // one runs code in the user's later `sbx run` without needing a prompt or a shell
@@ -332,19 +357,6 @@ pub(crate) fn is_reserved_env_key(key: &str) -> bool {
                 | "GIT_CONFIG_COUNT"
                 | "GIT_EXEC_PATH"
                 | "GIT_TEMPLATE_DIR"
-                // The directories a desktop library `dlopen`s a module from, which is the group
-                // `LIBGL_DRIVERS_PATH` opens: sbx sets each of these for a cage that has audio or
-                // a GUI, and the `[env]` of a project has the last word over the layer that set
-                // them, so an untrusted one could aim a trusted app's glib, GStreamer, ALSA, GTK
-                // or Qt at a `.so` in the project tree. `XDG_DATA_DIRS` stays free: what is found
-                // through it is data — schemas, icons, mime — not a library to load.
-                | "GIO_EXTRA_MODULES"
-                | "GST_PLUGIN_SYSTEM_PATH_1_0"
-                | "GST_PLUGIN_PATH"
-                | "ALSA_PLUGIN_DIR"
-                | "GTK_MODULES"
-                | "GTK_PATH"
-                | "QT_PLUGIN_PATH"
                 | "LESSOPEN"
                 | "LESSCLOSE"
                 | "SSH_ASKPASS"

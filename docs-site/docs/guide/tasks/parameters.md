@@ -132,19 +132,21 @@ the command fails to start.
 refused outright rather than dropped: a caller that believed a variable applied would otherwise be
 reasoning about an invocation that never happened.
 
-**Which names you may list is itself bounded.** Three kinds are refused when the config is
+**Which names you may list is itself bounded.** Four kinds are refused when the config is
 validated, so the declaration never loads rather than failing at invocation:
 
 | Refused | Why |
 |---|---|
-| a variable that steers how a program **loads or connects** | `LD_*`, `NIX_LD*`, `PATH`, `HOME`, `IFS`, `ENV`, `BASH_ENV`, `SHELL`, `GCONV_PATH`, `GLIBC_TUNABLES`, `LOCPATH`, `NLSPATH`, `HOSTALIASES`, `RESOLV_HOST_CONF`, `PYTHONSTARTUP`, a search path an interpreter imports from (`PYTHONPATH`, `PYTHONHOME`, `NODE_PATH`, `PERL5LIB`, `PERLLIB`, `RUBYLIB`, `CLASSPATH`, `LUA_PATH`, `LUA_CPATH`, `GEM_PATH`, `R_LIBS`, `JULIA_LOAD_PATH`, `PSModulePath`), a runtime that loads a hook from its options (`JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `DOTNET_STARTUP_HOOKS`), `NODE_OPTIONS`, `PERL5OPT`, `RUBYOPT`, `GIT_SSH_COMMAND`, the `GIT_CONFIG*` family (which reaches the same commands through git's own configuration), `SSH_ASKPASS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `CURL_CA_BUNDLE`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` (case-insensitive): the command and its trust anchors are sbx's choice, not a caller's |
+| a variable that steers how a program **loads or connects** | `LD_*`, `NIX_LD*`, `PATH`, `HOME`, `IFS`, `ENV`, `BASH_ENV`, `ZDOTDIR`, `SHELL`, `GCONV_PATH`, `GLIBC_TUNABLES`, `LOCPATH`, `NLSPATH`, `HOSTALIASES`, `RESOLV_HOST_CONF`, `PYTHONSTARTUP`, a search path an interpreter imports from (`PYTHONPATH`, `PYTHONHOME`, `NODE_PATH`, `PERL5LIB`, `PERLLIB`, `RUBYLIB`, `CLASSPATH`, `LUA_PATH`, `LUA_CPATH`, `GEM_PATH`, `R_LIBS`, `JULIA_LOAD_PATH`, `PSModulePath`), a runtime that loads a hook from its options (`JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `DOTNET_STARTUP_HOOKS`), `NODE_OPTIONS`, `PERL5OPT`, `RUBYOPT`, `GIT_SSH_COMMAND`, `GIT_SSH`, the `GIT_CONFIG*` family (which reaches the same commands through git's own configuration), `SSH_ASKPASS`, `SUDO_ASKPASS`, `SSL_CERT_DIR`, the CA-bundle names sbx sets (`NIX_SSL_CERT_FILE`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `PIP_CERT`, `npm_config_cafile`), `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `WS_PROXY`, `WSS_PROXY` (case-insensitive): the command and its trust anchors are sbx's choice, not a caller's |
+| in `env_allow` only, a variable whose value is a **program a tool runs, or where it loads code from** | `GIT_EDITOR`, `GIT_EXTERNAL_DIFF`, `GIT_PAGER`, `GIT_ASKPASS`, `GIT_EXEC_PATH`, `GIT_TEMPLATE_DIR`, `LESSOPEN`, `LESSCLOSE`, `PROMPT_COMMAND`, `PS1`, `NIX_CONFIG`, `NIX_CONF_DIR`, `NIX_USER_CONF_FILES`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, every `MISE_*` name, and the directories a library loads a module from (`LIBGL_DRIVERS_PATH`, `GBM_BACKENDS_PATH`, `__EGL_VENDOR_LIBRARY_DIRS`, `__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS`, `VK_DRIVER_FILES`, `VK_ADD_DRIVER_FILES`, `VK_ICD_FILENAMES`, `VK_LAYER_PATH`, `VK_ADD_LAYER_PATH`, `GIO_EXTRA_MODULES`, `GST_PLUGIN_SYSTEM_PATH_1_0`, `GST_PLUGIN_PATH`, `ALSA_PLUGIN_DIR`, `GTK_MODULES`, `GTK_PATH`, `QT_PLUGIN_PATH`) (case-insensitive): the declaration may fix one in `env` or name a credential by it, but a caller choosing its value would choose code that runs beside the task's credential, and the project the caller writes is mounted in the task's cage |
 | a name also declared in [`secret`](credentials) | one name, one source, so a caller can never supply the credential the task exists to hold on its behalf |
 | a name also fixed in `env` | the fixed value says "this is the declaration's", the allowlist says "this is the caller's"; sbx refuses rather than picks |
 
 **What is left to your judgement** is the application's own variables: `MAKEFLAGS`, `PGOPTIONS`,
 `AWS_PROFILE`. Their names pass, and their values are unconstrained, so what one is worth depends
-entirely on what the program does with it. `PGOPTIONS` reshapes every query `psql` runs; that may be
-exactly what you meant to expose, or a good deal more.
+entirely on what the program does with it. `MAKEFLAGS` can carry `--eval` or an assignment such as
+`SHELL=`, either of which chooses what `make` runs. `PGOPTIONS` reshapes every query `psql` runs;
+that may be exactly what you meant to expose, or a good deal more.
 
 Two habits follow: list a variable only when the command's own handling of it is what you mean to
 expose, and prefer a **parameter** when a value should be constrained: bounding values is what

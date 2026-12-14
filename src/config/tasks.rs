@@ -254,6 +254,9 @@ pub(super) fn validate_task(
             ));
         }
     }
+    for var in &raw.env_allow {
+        validate_caller_env_name(var)?;
+    }
     // A caller-settable name that the declaration also fixes would be ambiguous: the fixed value
     // says "this is sbx's", the allowlist says "the caller's". Refuse rather than pick.
     if let Some(clash) = raw.env_allow.iter().find(|v| raw.env.contains_key(*v)) {
@@ -1048,6 +1051,63 @@ fn stranded_injection(
     })
 }
 
+/// The second stage for a name in `env_allow`, after [`validate_env_name`]: a name whose value is a
+/// program a tool runs, or the place a tool loads code or commands from. The declaration may fix
+/// such a name in `env`, as it may name any program in `cmd`; what it may not do is hand the value
+/// to the caller, who could then run code beside the task's credentials. The project is mounted
+/// read-only in the task's cage and the caller writes it, so a path the value names is as good as a
+/// command.
+///
+/// - the commands git runs: `GIT_EDITOR` for a commit given no message, `GIT_EXTERNAL_DIFF` for a
+///   diff, `GIT_ASKPASS` when a remote asks for credentials, and `GIT_PAGER` with them, although
+///   git pages only to a terminal and a task's output never is one;
+/// - where git finds its subcommands and the hooks a clone copies in: `GIT_EXEC_PATH`,
+///   `GIT_TEMPLATE_DIR`;
+/// - `less`'s input filters, `LESSOPEN` and `LESSCLOSE`, which run with no terminal attached;
+/// - an interactive bash's prompt hooks, `PROMPT_COMMAND` and `PS1`;
+/// - nix's configuration, inline or by file: `NIX_CONFIG`, `NIX_CONF_DIR`, `NIX_USER_CONF_FILES`;
+/// - the XDG bases a tool reads its configuration and data under, git's `config` and mise's data
+///   directory among them: `XDG_CONFIG_HOME`, `XDG_DATA_HOME`;
+/// - mise's namespace, whole, since several of its names choose the configuration files mise
+///   trusts and executes;
+/// - the library module paths ([`super::MODULE_LOAD_PATHS`]).
+///
+/// Not an account of everything a value can steer: a name in `env_allow` reaches the command with
+/// any value, and a program may read its own variable as a command line. Whatever the case the
+/// name is written in, as for [`validate_env_name`].
+pub(super) fn validate_caller_env_name(name: &str) -> Result<(), String> {
+    const CALLER_REFUSED: &[&str] = &[
+        "GIT_EDITOR",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_PAGER",
+        "GIT_ASKPASS",
+        "GIT_EXEC_PATH",
+        "GIT_TEMPLATE_DIR",
+        "LESSOPEN",
+        "LESSCLOSE",
+        "PROMPT_COMMAND",
+        "PS1",
+        "NIX_CONFIG",
+        "NIX_CONF_DIR",
+        "NIX_USER_CONF_FILES",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+    ];
+    let upper = name.to_ascii_uppercase();
+    if upper.starts_with("MISE_")
+        || CALLER_REFUSED.contains(&upper.as_str())
+        || super::MODULE_LOAD_PATHS
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(name))
+    {
+        return Err(format!(
+            "`{name}` chooses a program a tool runs or where it loads code from, so a caller may \
+             not set it for a task (`env_allow`); the declaration may fix it in `env`"
+        ));
+    }
+    Ok(())
+}
+
 /// Classify the task's egress entries. The same grammar as `[network] allow`, so a task's rules read
 /// like any other egress rule.
 fn validate_task_network(raw: &[String]) -> Result<Vec<Rule>, String> {
@@ -1081,11 +1141,13 @@ pub(crate) fn is_env_name(name: &str) -> bool {
 /// caller reaching in over the control socket is a different actor entirely.
 ///
 /// The list here and [`crate::config::is_reserved_env_key`]'s are not meant to match: they answer
-/// different questions about different populations. They share two facts, each written once: a
+/// different questions about different populations. They share four facts, each written once: a
 /// search path an interpreter imports from ([`super::INTERPRETER_IMPORT_PATHS`]) runs code the
 /// value chose before the program's own, `NODE_PATH` for a module absent from `node_modules` and
 /// `CLASSPATH` for a `java` given no `-cp`, and so does a runtime's options variable that can name
-/// an agent ([`super::RUNTIME_OPTION_HOOKS`]). A name the declaration lists in `env_allow` is one
+/// an agent ([`super::RUNTIME_OPTION_HOOKS`]); the CA-bundle names are those egress sets
+/// ([`crate::sandbox::egress::CA_FILE_ENV_KEYS`]), and the proxy names those
+/// [`super::is_proxy_env_key`] knows. A name the declaration lists in `env_allow` is one
 /// whose value the caller supplies, so a declaration trusted by location still cannot hand that
 /// choice to the caller.
 pub(super) fn validate_env_name(name: &str) -> Result<(), String> {
@@ -1107,6 +1169,9 @@ pub(super) fn validate_env_name(name: &str) -> Result<(), String> {
         "IFS",
         "ENV",
         "BASH_ENV",
+        // zsh's startup directory: `$ZDOTDIR/.zshenv` runs before every zsh command, `zsh -c`
+        // included.
+        "ZDOTDIR",
         "SHELL",
         "GCONV_PATH",
         "GLIBC_TUNABLES",
@@ -1119,6 +1184,8 @@ pub(super) fn validate_env_name(name: &str) -> Result<(), String> {
         "PERL5OPT",
         "RUBYOPT",
         "GIT_SSH_COMMAND",
+        // The program git runs for an ssh transport, `GIT_SSH_COMMAND` without the shell.
+        "GIT_SSH",
         // The same commands through git's configuration rather than through one variable each:
         // a file named here carries `core.sshCommand`, `core.hooksPath` and the rest. The
         // numbered inline pairs are covered by the prefix list above.
@@ -1128,17 +1195,18 @@ pub(super) fn validate_env_name(name: &str) -> Result<(), String> {
         "GIT_CONFIG_PARAMETERS",
         "GIT_CONFIG_COUNT",
         "SSH_ASKPASS",
-        "SSL_CERT_FILE",
+        "SUDO_ASKPASS",
+        // The directory half of OpenSSL's trust anchors; the file-valued names are the ones
+        // egress sets, matched below.
         "SSL_CERT_DIR",
-        "CURL_CA_BUNDLE",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "NO_PROXY",
     ];
     let upper = name.to_ascii_uppercase();
     if REFUSED_PREFIXES.iter().any(|p| upper.starts_with(p))
         || REFUSED.contains(&upper.as_str())
+        || super::is_proxy_env_key(name)
+        || crate::sandbox::egress::CA_FILE_ENV_KEYS
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(name))
         || super::INTERPRETER_IMPORT_PATHS
             .iter()
             .chain(super::RUNTIME_OPTION_HOOKS)
@@ -1596,6 +1664,9 @@ mod tests {
             "GIT_CONFIG_KEY_0",
             "SSL_CERT_FILE",
             "HTTPS_PROXY",
+            // An exported bash function, which bash imports only under a name carrying `%%`: the
+            // shape of a variable name refuses it.
+            "BASH_FUNC_x%%",
         ] {
             let mut raw = raw_task();
             raw.env_allow = vec![var.to_string()];
@@ -1604,6 +1675,113 @@ mod tests {
                 "`{var}` must never be settable for a task"
             );
         }
+    }
+
+    /// A name whose value is a program a tool runs, or where it loads code from, is refused when
+    /// the caller would supply it and admitted when the declaration fixes it or names a credential
+    /// by it. Every name either side gets wrong is reported together.
+    #[test]
+    fn a_name_whose_value_chooses_code_is_refused_to_the_caller_only() {
+        let wrong: Vec<String> = [
+            "GIT_EDITOR",
+            "git_editor",
+            "GIT_EXTERNAL_DIFF",
+            "GIT_PAGER",
+            "GIT_ASKPASS",
+            "GIT_EXEC_PATH",
+            "GIT_TEMPLATE_DIR",
+            "LESSOPEN",
+            "LESSCLOSE",
+            "PROMPT_COMMAND",
+            "PS1",
+            "NIX_CONFIG",
+            "NIX_CONF_DIR",
+            "NIX_USER_CONF_FILES",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "MISE_TRUSTED_CONFIG_PATHS",
+            "MISE_GITHUB_TOKEN",
+            "mise_env",
+            "LIBGL_DRIVERS_PATH",
+            "GBM_BACKENDS_PATH",
+            "__EGL_VENDOR_LIBRARY_DIRS",
+            "__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS",
+            "VK_DRIVER_FILES",
+            "VK_ADD_DRIVER_FILES",
+            "VK_ICD_FILENAMES",
+            "VK_LAYER_PATH",
+            "VK_ADD_LAYER_PATH",
+            "GIO_EXTRA_MODULES",
+            "GST_PLUGIN_SYSTEM_PATH_1_0",
+            "GST_PLUGIN_PATH",
+            "ALSA_PLUGIN_DIR",
+            "GTK_MODULES",
+            "GTK_PATH",
+            "QT_PLUGIN_PATH",
+            "qt_plugin_path",
+        ]
+        .into_iter()
+        .filter_map(|var| {
+            let mut allowed = raw_task();
+            allowed.env_allow = vec![var.to_string()];
+            let mut fixed = raw_task();
+            fixed.env.insert(var.to_string(), "value".to_string());
+            let mut secret = raw_task();
+            secret.secret.insert(
+                var.to_string(),
+                RawTaskSecret::Ref("env://DEMO_TOKEN".into()),
+            );
+            let refused = validate(allowed).is_err_and(|e| e.contains("a caller may not set it"));
+            let fixed = validate(fixed);
+            let secret = validate(secret);
+            (!refused || fixed.is_err() || secret.is_err()).then(|| {
+                format!("{var}: caller refused {refused}, fixed {fixed:?}, secret {secret:?}")
+            })
+        })
+        .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The families the gate refuses in every population are refused whole: the program git runs
+    /// for ssh beside the command, sudo's askpass beside ssh's, zsh's startup directory beside
+    /// `BASH_ENV`, every CA-bundle name egress sets and every proxy name, in any case. Every name
+    /// a population admits is reported together.
+    #[test]
+    fn a_refused_family_is_refused_whole_in_every_population() {
+        let admitted: Vec<String> = [
+            "GIT_SSH",
+            "SUDO_ASKPASS",
+            "ZDOTDIR",
+            "NIX_SSL_CERT_FILE",
+            "GIT_SSL_CAINFO",
+            "REQUESTS_CA_BUNDLE",
+            "NODE_EXTRA_CA_CERTS",
+            "PIP_CERT",
+            "npm_config_cafile",
+            "NPM_CONFIG_CAFILE",
+            "WS_PROXY",
+            "wss_proxy",
+        ]
+        .into_iter()
+        .flat_map(|var| {
+            let mut allowed = raw_task();
+            allowed.env_allow = vec![var.to_string()];
+            let mut fixed = raw_task();
+            fixed.env.insert(var.to_string(), "value".to_string());
+            let mut secret = raw_task();
+            secret.secret.insert(
+                var.to_string(),
+                RawTaskSecret::Ref("env://DEMO_TOKEN".into()),
+            );
+            [("env_allow", allowed), ("env", fixed), ("secret", secret)]
+                .into_iter()
+                .filter(|(_, raw)| {
+                    !validate(raw.clone()).is_err_and(|e| e.contains("steers how a program loads"))
+                })
+                .map(move |(what, _)| format!("{var} in {what}"))
+        })
+        .collect();
+        assert!(admitted.is_empty(), "admitted: {admitted:?}");
     }
 
     /// A search path an interpreter imports from is refused for a task as `PYTHONPATH` is, whatever
