@@ -1859,6 +1859,7 @@ mod tests {
             "node_path",
             "PERL5LIB",
             "PERLLIB",
+            "GITPERLLIB",
             "RUBYLIB",
             "CLASSPATH",
             "LUA_PATH",

@@ -181,6 +181,9 @@ const INTERPRETER_IMPORT_PATHS: &[&str] = &[
     "NODE_PATH",
     "PERL5LIB",
     "PERLLIB",
+    // git's own spelling of the same path, which the perl scripts git ships unwrapped read ahead of
+    // their built-in one (`git cvsserver`).
+    "GITPERLLIB",
     "RUBYLIB",
     "CLASSPATH",
     "LUA_PATH",
