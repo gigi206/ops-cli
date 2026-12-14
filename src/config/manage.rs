@@ -1015,10 +1015,14 @@ fn rule_list_verb(key: &str) -> Option<String> {
             .map(|(_, tail)| tail)
             && let Some(verb) = verbs.iter().find(|v| **v == tail)
         {
+            // Only a name an app can carry: `-a` refuses any other, and the key's segment is text
+            // the user typed, which the refusal would otherwise print unescaped.
             let app = split_key(key)
                 .ok()
                 .and_then(|segments| match segments.as_slice() {
-                    [app, name, _, _] if app == "app" => Some(name.clone()),
+                    [app, name, _, _] if app == "app" && super::is_valid_app_name(name) => {
+                        Some(name.clone())
+                    }
                     _ => None,
                 });
             return Some(match app {
@@ -6102,6 +6106,15 @@ mod tests {
         assert_eq!(
             rule_list_verb("app.x.proc.deny").as_deref(),
             Some("proc deny -a x")
+        );
+        // An app's segment no app can carry is not named: `-a` refuses it, and it is typed text.
+        assert_eq!(
+            rule_list_verb("app.\"a\nb\".network.allow").as_deref(),
+            Some("net allow")
+        );
+        assert_eq!(
+            rule_list_verb("app.\"-x\".proc.deny").as_deref(),
+            Some("proc deny")
         );
         // Only an app's table names an app: another table's list keeps the bare verb.
         assert_eq!(
