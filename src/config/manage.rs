@@ -58,12 +58,8 @@ impl NotList {
         if table.is_empty() {
             Self::EmptyTable
         } else if table.iter().all(|(_, item)| item.is_table_like()) {
-            let bare = |name: &str| {
-                name.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            };
             Self::TableOfTables {
-                quoted: table.iter().any(|(name, _)| !bare(name)),
+                quoted: table.iter().any(|(name, _)| !is_bare_key(name)),
             }
         } else {
             Self::Table
@@ -1286,13 +1282,19 @@ fn dropped_path(notice: &str) -> &str {
 /// --app <name> -g` would answer `set`, and the loader would then drop the profile and the app with
 /// it.
 ///
+/// A host secret's source form is the eighth ([`admit_secret_sources`]): an entry with neither
+/// `key` nor `from`, or with both, is dropped by the loader along with the credential it declares,
+/// and one in a task's `inject` takes the whole task with it.
+///
 /// What the list does not yet reach, so that the next field added is added knowingly rather than
 /// assumed covered: a `binds` entry is checked below for the command line's `:ro`/`:rw` spelling
 /// and not for the absoluteness [`super::apply_binds`] requires, so `sbx config add binds
 /// relative/dir` still commits and is still dropped at the next load; an `[open]` key is not held
-/// to the URI scheme [`super::validate::validate_open`] reads it as; and a `[packages]` name is
-/// not held to the charset [`super::tools::apply_packages`] admits. Each of those writes reports
-/// success and changes nothing, which is what a check here would end.
+/// to the URI scheme [`super::validate::validate_open`] reads it as; a host secret is held to its
+/// source form alone and not to the rest of what [`super::secrets::validate_host_secret`] checks,
+/// so a `from` with no scheme still commits and is still dropped at the next load; and a
+/// `[packages]` name is not held to the charset [`super::tools::apply_packages`] admits. Each of
+/// those writes reports success and changes nothing, which is what a check here would end.
 fn validate_layer(before: &str, doc: &DocumentMut, profile: bool) -> Result<(), String> {
     // The drops the layer already had are not this edit's doing. A `before` that does not parse at
     // all leaves the list empty, so an edit over an unrecoverable layer is judged on its result
@@ -1317,6 +1319,8 @@ fn validate_layer(before: &str, doc: &DocumentMut, profile: bool) -> Result<(), 
         return refuse_dropped_entry(vec![notice.clone()]).map_err(|e| crate::diag::visible(&e));
     }
     admit_entries(&raw).map_err(|e| crate::diag::visible(&e))?;
+    let before_doc = before.parse::<DocumentMut>().ok();
+    admit_secret_sources(&raw, doc, before_doc.as_ref()).map_err(|e| crate::diag::visible(&e))?;
     if profile {
         let app = super::schema::parse_app(doc.to_string().as_bytes()).map_err(|e| {
             crate::diag::visible_lines(&format!(
@@ -1340,6 +1344,183 @@ fn admit_profile(app: &super::schema::RawApp) -> Result<(), String> {
         let _ = super::validate::validate_home_scope(&mut dropped, "", scope);
     }
     refuse_dropped_entry(dropped)
+}
+
+/// Whether `name` is written as a bare TOML key, without quotes.
+fn is_bare_key(name: &str) -> bool {
+    name.chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// `segments` as a key the config verbs read, each segment that is not a bare key in quotes.
+fn key_path(segments: &[&str]) -> String {
+    segments
+        .iter()
+        .map(|s| {
+            if is_bare_key(s) {
+                (*s).to_string()
+            } else {
+                format!("\"{s}\"")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// A table of host secrets, by the key path that addresses it.
+type HostSecretTable<'a> = (
+    Vec<&'a str>,
+    &'a std::collections::BTreeMap<String, super::schema::RawHostSecrets>,
+);
+
+/// Every table of host secrets a parsed layer holds, by the key path that addresses it: the
+/// `[secret]` section and each task's `inject`, at the top level and under every app and every
+/// bundle. The loader reads each of them through the same validation, so the gate reads them all.
+fn host_secret_tables(raw: &super::schema::RawConfig) -> Vec<HostSecretTable<'_>> {
+    fn scope<'a>(
+        out: &mut Vec<HostSecretTable<'a>>,
+        prefix: &[&'a str],
+        secret: Option<&'a super::schema::RawSecretSection>,
+        task: Option<&'a super::schema::RawTaskSection>,
+    ) {
+        if let Some(section) = secret {
+            out.push(([prefix, &["secret"]].concat(), &section.hosts));
+        }
+        for (name, task) in task.iter().flat_map(|t| &t.tasks) {
+            let path = [prefix, &["task", name.as_str(), "inject"]].concat();
+            out.push((path, &task.inject));
+        }
+    }
+    let mut out = Vec::new();
+    scope(&mut out, &[], raw.secret.as_ref(), raw.task.as_ref());
+    for (name, app) in &raw.app {
+        let prefix = ["app", name.as_str()];
+        scope(&mut out, &prefix, app.secret.as_ref(), app.task.as_ref());
+    }
+    for (name, bundle) in &raw.bundle {
+        let prefix = ["bundle", name.as_str()];
+        scope(
+            &mut out,
+            &prefix,
+            bundle.secret.as_ref(),
+            bundle.task.as_ref(),
+        );
+    }
+    out
+}
+
+/// Every host secret of a parsed layer ([`host_secret_tables`]) held to the one source form the
+/// loader reads it by ([`super::secrets::source_form`]). The loader drops an entry with neither
+/// `key` nor `from`, or with both, warning about a file the writer was just told had been written,
+/// and the credential is never sent. The rest of what the loader checks is not read here: part of
+/// it depends on the `[secret.defaults]` a project's file inherits from the global one and on the
+/// installed resolver plugins.
+///
+/// The usual way to reach a host with no source is an unquoted host: it splits on its dots, so
+/// `secret.api.example.com.from` declares the host `api` with a table `example` in it, and the
+/// source lands in that table. The refusal then names the quoted key, read off `doc`, and when
+/// `before` already held the misplaced table, the `unset` that takes it out first: the quoted key
+/// alone would leave it in place and meet the same refusal.
+fn admit_secret_sources(
+    raw: &super::schema::RawConfig,
+    doc: &DocumentMut,
+    before: Option<&DocumentMut>,
+) -> Result<(), String> {
+    for (prefix, hosts) in host_secret_tables(raw) {
+        for (host, entry) in hosts {
+            let entries = match entry {
+                super::schema::RawHostSecrets::One(one) => std::slice::from_ref(one),
+                super::schema::RawHostSecrets::Many(many) => many.as_slice(),
+            };
+            for secret in entries {
+                if let Err(missing) = super::secrets::source_form(secret) {
+                    let mut path = prefix.clone();
+                    path.push(host);
+                    let held = before.is_some_and(|b| table_at(b, &path).is_some());
+                    return Err(unsourced_secret(doc, &path, missing, held));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The table `path` addresses in `doc`, if every segment of it is one.
+fn table_at<'a>(doc: &'a DocumentMut, path: &[&str]) -> Option<&'a dyn TableLike> {
+    let mut table: &dyn TableLike = doc.as_table();
+    for segment in path {
+        table = table.get(segment)?.as_table_like()?;
+    }
+    Some(table)
+}
+
+/// The refusal of the host secret at `path`, which names no usable source form. A host with no
+/// source whose table holds one further down is an unquoted host split on its dots, so the refusal
+/// names the quoted key that declares the host meant, after the `unset` of the misplaced table
+/// when the file already `held` it.
+fn unsourced_secret(
+    doc: &DocumentMut,
+    path: &[&str],
+    missing: super::secrets::NoSourceForm,
+    held: bool,
+) -> String {
+    let label = key_path(path);
+    let dropped = "the loader would drop it, and the credential never be sent";
+    if missing == super::secrets::NoSourceForm::Neither
+        && let Some((below, field)) = table_at(doc, path).and_then(nested_source)
+    {
+        let (parents, host) = path.split_at(path.len() - 1);
+        let meant = host
+            .iter()
+            .chain(&below)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(".");
+        let mut fixed = parents.to_vec();
+        fixed.push(&meant);
+        return format!(
+            "`{label}` names no source of its own, so {dropped}: an unquoted host splits on its \
+             dots, and the `{field}` went into the table `{inner}` under it. A host with a dot is \
+             one quoted key segment: {first}`{fixed}.{field}`",
+            inner = key_path(&below),
+            fixed = key_path(&fixed),
+            first = if held {
+                format!("unset `{label}`, then set ")
+            } else {
+                String::new()
+            },
+        );
+    }
+    match missing {
+        super::secrets::NoSourceForm::Neither => format!(
+            "`{label}`: {why} — {dropped}; set its source first, or unset `{label}` as a whole",
+            why = missing.why()
+        ),
+        super::secrets::NoSourceForm::Both => {
+            format!("`{label}`: {why} — {dropped}", why = missing.why())
+        }
+    }
+}
+
+/// The first table under `host` that holds a `from` or a `key`, by the names leading to it, with
+/// the field it holds. The walk is iterative: the document may be one the cage wrote, nested to any
+/// depth.
+fn nested_source(host: &dyn TableLike) -> Option<(Vec<&str>, &'static str)> {
+    let mut pending: Vec<(&dyn TableLike, Vec<&str>)> = vec![(host, Vec::new())];
+    while let Some((table, names)) = pending.pop() {
+        for (name, item) in table.iter() {
+            let Some(inner) = item.as_table_like() else {
+                continue;
+            };
+            let mut below = names.clone();
+            below.push(name);
+            if let Some(field) = ["from", "key"].into_iter().find(|f| inner.get(f).is_some()) {
+                return Some((below, field));
+            }
+            pending.push((inner, below));
+        }
+    }
+    None
 }
 
 /// Each entry of a parsed layer held to the rule the resolver reads it by, the half of
@@ -4007,11 +4188,11 @@ mod tests {
                 Some("app.my-app_2.cmd"),
             ),
             (
-                "[secret.\"h.example\"]\nfrom = \"env:X\"\n",
+                "[secret.\"h.example\"]\nfrom = \"env://X\"\nheader = \"X-A\"\n",
                 "secret",
                 NotList::TableOfTables { quoted: true },
-                Some(("secret.\"h.example\".from", "env:Y")),
-                Some("secret.\"h.example\".from"),
+                Some(("secret.\"h.example\".header", "X-B")),
+                Some("secret.\"h.example\".header"),
             ),
             (
                 "[app.demo]\ncmd = \"x\"\n[app.\"my.app\"]\ncmd = \"y\"\n",
@@ -4774,6 +4955,8 @@ mod tests {
             "[devices]\nallow = [\"/etc/\\u202Ex\\u001B[2J\"]\n",
             "forward = [\"80\\u202E80\"]\n",
             "binds = [\"/data\\u202E\\u001B[2J:rw\"]\n",
+            "[secret.\"a\\u202E.com\"]\nheader = \"X\"\n",
+            "[secret.h.\"e\\u001B[2Jx\"]\nfrom = \"env://Y\"\n",
         ];
         let spanning = [
             "[fs]\nreadonly = \"x\u{202e}vne.\u{202c}\"\n",
@@ -4836,6 +5019,135 @@ mod tests {
                 "{err:?}"
             );
         }
+    }
+
+    /// A host secret the loader would drop for its source form is refused, and the refusal names a
+    /// way out that works. The usual way in is an unquoted host, which splits on its dots and sends
+    /// the source into a table under the first of them: the refusal names the quoted key, and that
+    /// key, written next, declares the host meant.
+    #[test]
+    fn a_secret_left_without_one_source_form_is_refused_with_the_key_that_declares_it() {
+        let tmp = crate::testutil::TmpDir::new();
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+        let hosts = |p: &Path, app: Option<&str>| -> Vec<String> {
+            let raw = super::super::schema::parse(read(p).as_bytes()).unwrap();
+            let section = match app {
+                Some(name) => raw.app.get(name).and_then(|a| a.secret.clone()),
+                None => raw.secret,
+            };
+            section
+                .map(|s| s.hosts.into_keys().collect())
+                .unwrap_or_default()
+        };
+        for (key, val, meant, app, host) in [
+            (
+                "secret.h.example.from",
+                "env://Y",
+                r#"secret."h.example".from"#,
+                None,
+                "h.example",
+            ),
+            (
+                "secret.api.example.com.key",
+                "github_token",
+                r#"secret."api.example.com".key"#,
+                None,
+                "api.example.com",
+            ),
+            (
+                "app.demo.secret.h.example.from",
+                "env://Y",
+                r#"app.demo.secret."h.example".from"#,
+                Some("demo"),
+                "h.example",
+            ),
+        ] {
+            let p = doc_at(tmp.path(), "");
+            let err = set(&p, key, val).expect_err(key).to_string();
+            assert!(err.contains(&format!("`{meant}`")), "{key}: {err}");
+            assert!(
+                !err.contains("set `key` or `from`"),
+                "{key}: the source was set, in the wrong table: {err}"
+            );
+            assert_eq!(read(&p), "", "{key}: nothing was written");
+            set(&p, meant, val).expect(meant);
+            assert_eq!(hosts(&p, app), [host], "{meant}:\n{}", read(&p));
+        }
+        // The same refusal for every other table of host secrets the loader reads: a task's
+        // `inject`, at the top level and under an app, and a bundle's `[secret]`.
+        for (key, meant) in [
+            (
+                "task.t.inject.h.example.from",
+                r#"task.t.inject."h.example".from"#,
+            ),
+            (
+                "app.demo.task.t.inject.h.example.from",
+                r#"app.demo.task.t.inject."h.example".from"#,
+            ),
+            (
+                "bundle.b.secret.h.example.from",
+                r#"bundle.b.secret."h.example".from"#,
+            ),
+        ] {
+            let p = doc_at(tmp.path(), "");
+            let err = set(&p, key, "env://Y").expect_err(key).to_string();
+            assert!(err.contains(&format!("`{meant}`")), "{key}: {err}");
+            set(&p, meant, "env://Y").expect(meant);
+            assert_eq!(
+                get(&p, meant).unwrap().as_deref(),
+                Some("env://Y"),
+                "{meant}"
+            );
+        }
+        // A file that already holds the misplaced table: the quoted key alone would leave it, so
+        // the refusal names the `unset` first, and the two run in that order.
+        let p = doc_at(tmp.path(), "[secret.h.example]\nfrom = \"env://Y\"\n");
+        let quoted = r#"secret."h.example".from"#;
+        let err = set(&p, quoted, "env://Y")
+            .expect_err("the misplaced table stays")
+            .to_string();
+        assert!(
+            err.contains(&format!("unset `secret.h`, then set `{quoted}`")),
+            "{err}"
+        );
+        assert!(unset(&p, "secret.h").unwrap().outcome);
+        set(&p, quoted, "env://Y").expect(quoted);
+        assert_eq!(hosts(&p, None), ["h.example"], "{}", read(&p));
+        // A header written ahead of its source, and a source taken from under its header: the
+        // refusal says to set the source first or to take the host out whole, and the latter runs.
+        let whole = r#"unset `secret."a.com"` as a whole"#;
+        let p = doc_at(tmp.path(), "");
+        let err = set(&p, r#"secret."a.com".header"#, "X-Key")
+            .expect_err("the host has no source yet")
+            .to_string();
+        assert!(
+            err.contains("set its source first") && err.contains(whole),
+            "{err}"
+        );
+        let p = doc_at(
+            tmp.path(),
+            "[secret.\"a.com\"]\nfrom = \"env://K\"\nheader = \"X-Key\"\n",
+        );
+        let err = unset(&p, r#"secret."a.com".from"#)
+            .expect_err("the header would stay with no source")
+            .to_string();
+        assert!(err.contains(whole), "{err}");
+        assert!(unset(&p, r#"secret."a.com""#).unwrap().outcome);
+        assert!(hosts(&p, None).is_empty(), "{}", read(&p));
+        // Both forms at once, and one secret of several to a host.
+        let p = doc_at(tmp.path(), "[secret.\"a.com\"]\nfrom = \"env://K\"\n");
+        let err = set(&p, r#"secret."a.com".key"#, "github_token")
+            .expect_err("a key beside a from")
+            .to_string();
+        assert!(err.contains("not both"), "{err}");
+        let p = doc_at(tmp.path(), "");
+        let several = r#"[{ from = "env://K", header = "A" }, { header = "B" }]"#;
+        let err = set(&p, r#"secret."a.com""#, several)
+            .expect_err("the second secret has no source")
+            .to_string();
+        assert!(err.contains("set its source first"), "{err}");
+        // `[secret.defaults]` is no host, and needs no source of its own.
+        set(&p, "secret.defaults.header", "Authorization").expect("the defaults are no host");
     }
 
     #[test]

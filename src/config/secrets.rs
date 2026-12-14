@@ -342,6 +342,48 @@ pub(super) fn sanitize_description(text: &str) -> String {
         .collect()
 }
 
+/// The source form a host secret names, read off the entry alone.
+pub(super) enum SourceForm<'a> {
+    /// The terse `key`, expanded through `[secret.defaults]`.
+    Key(&'a str),
+    /// The explicit `from`: one resolver ref or a fallback chain.
+    From(&'a SecretFrom),
+}
+
+/// Why a host secret names no usable source form. It depends on the entry alone, never on the
+/// `[secret.defaults]` or the plugins a source is later resolved through, so the config write gate
+/// reads it from a single file exactly as the loader does when it drops the entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NoSourceForm {
+    /// Neither `key` nor `from` is set.
+    Neither,
+    /// Both `key` and `from` are set.
+    Both,
+}
+
+impl NoSourceForm {
+    /// The reason, as the loader's warning and the write gate's refusal both state it.
+    pub(super) fn why(self) -> &'static str {
+        match self {
+            Self::Neither => {
+                "set `key` or `from` — a secret needs a source (e.g. `key = \"github_token\"` \
+                 or `from = \"env://VAR\"`)"
+            }
+            Self::Both => "set `key` or `from`, not both — a secret has one source form",
+        }
+    }
+}
+
+/// The one source form `raw` names, or why it names none.
+pub(super) fn source_form(raw: &RawHostSecret) -> Result<SourceForm<'_>, NoSourceForm> {
+    match (raw.key.as_deref(), &raw.from) {
+        (Some(_), Some(_)) => Err(NoSourceForm::Both),
+        (None, None) => Err(NoSourceForm::Neither),
+        (Some(key), None) => Ok(SourceForm::Key(key)),
+        (None, Some(from)) => Ok(SourceForm::From(from)),
+    }
+}
+
 /// The resolver chain for a host secret: either the explicit `from` (a single `scheme://locator`
 /// ref or a list tried in order) or the terse `key` expanded through `defaults` — exactly one of
 /// the two. Both set, or neither, is rejected; an empty `from` list is rejected. The values are
@@ -351,17 +393,9 @@ fn resolve_host_sources(
     defaults: &SecretDefaults,
     plugins: &PluginRegistry,
 ) -> Result<Vec<SecretSource>, String> {
-    match (raw.key.as_deref(), &raw.from) {
-        (Some(_), Some(_)) => {
-            Err("set `key` or `from`, not both — a secret has one source form".to_string())
-        }
-        (None, None) => Err(
-            "set `key` or `from` — a secret needs a source (e.g. `key = \"github_token\"` \
-                 or `from = \"env://VAR\"`)"
-                .to_string(),
-        ),
-        (Some(key), None) => expand_key(key, defaults, plugins),
-        (None, Some(from)) => {
+    match source_form(raw).map_err(|missing| missing.why().to_string())? {
+        SourceForm::Key(key) => expand_key(key, defaults, plugins),
+        SourceForm::From(from) => {
             let refs: &[String] = match from {
                 SecretFrom::One(one) => std::slice::from_ref(one),
                 SecretFrom::Many(list) => {
