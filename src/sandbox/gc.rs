@@ -999,6 +999,34 @@ pub(crate) fn directory_at(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// `e`, met reading the directory `dir`, as an error that names it.
+fn unreadable(dir: &Path, e: io::Error) -> io::Error {
+    io::Error::new(
+        e.kind(),
+        format!("cannot read {}: {e}", crate::diag::visible_path(dir)),
+    )
+}
+
+/// The entries `read_dir` lists in `dir`, with an entry it could not read as an error naming `dir`,
+/// as `dir` itself is ([`unreadable`]): a listing that fails part of the way through is one that
+/// could not be read whole, and std's `ReadDir` lists nothing after such an error. `None` when
+/// `dir` does not exist.
+fn listed<I>(
+    read_dir: &impl Fn(&Path) -> io::Result<I>,
+    dir: PathBuf,
+) -> io::Result<Option<impl Iterator<Item = io::Result<std::fs::DirEntry>>>>
+where
+    I: Iterator<Item = io::Result<std::fs::DirEntry>>,
+{
+    match read_dir(&dir) {
+        Ok(entries) => Ok(Some(
+            entries.map(move |entry| entry.map_err(|e| unreadable(&dir, e))),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(unreadable(&dir, e)),
+    }
+}
+
 /// The directories [`purge_app_homes`] removes for app `name`, those that exist: the global
 /// `<data>/apps/<name>/` and every `<data>/projects/<id>/apps/<name>/`. One definition, so a report
 /// of what a purge frees measures the very trees the purge deletes.
@@ -1006,9 +1034,9 @@ pub(crate) fn directory_at(path: &Path) -> io::Result<bool> {
 /// `name` must already have passed [`is_safe_tree_id`]: it is joined as given.
 ///
 /// A global home that does not exist, a data directory with no `projects/` yet, and a project tree
-/// the app has not run in hold nothing. A place that cannot be read, that directory or a tree in
-/// it, is an error which names it: what is there is the app's too, and a list without it would
-/// measure, or purge, part of the app as if it were all of it.
+/// the app has not run in hold nothing. A place that cannot be read, or listed whole, that
+/// directory or a tree in it, is an error which names it: what is there is the app's too, and a
+/// list without it would measure, or purge, part of the app as if it were all of it.
 pub(crate) fn app_trees(data_dir: &Path, name: &str) -> io::Result<Vec<PathBuf>> {
     let (trees, mut unlisted) = app_trees_found(data_dir, name);
     match unlisted.pop() {
@@ -1020,27 +1048,37 @@ pub(crate) fn app_trees(data_dir: &Path, name: &str) -> io::Result<Vec<PathBuf>>
 /// [`app_trees`], with the trees that were found kept beside the places that could not be read,
 /// for a caller that acts on what it found and reports the rest.
 fn app_trees_found(data_dir: &Path, name: &str) -> (Vec<PathBuf>, Vec<io::Error>) {
-    let named = |path: &Path, e: io::Error| {
-        io::Error::new(
-            e.kind(),
-            format!("cannot read {}: {e}", crate::diag::visible_path(path)),
-        )
-    };
+    app_trees_found_read_by(data_dir, name, |dir| std::fs::read_dir(dir))
+}
+
+/// [`app_trees_found`], with `read_dir` listing `projects/`: where a test stands an entry that
+/// cannot be read among real ones, which no filesystem a test can set up yields.
+fn app_trees_found_read_by<I>(
+    data_dir: &Path,
+    name: &str,
+    read_dir: impl Fn(&Path) -> io::Result<I>,
+) -> (Vec<PathBuf>, Vec<io::Error>)
+where
+    I: Iterator<Item = io::Result<std::fs::DirEntry>>,
+{
     let mut trees = Vec::new();
     let mut unlisted = Vec::new();
-    let projects = data_dir.join("projects");
-    let per_project: Vec<PathBuf> = match std::fs::read_dir(&projects) {
-        Ok(entries) => entries
-            .flatten()
-            .filter(|entry| entry.file_type().map(|t| t.is_dir()).unwrap_or(false))
-            .map(|entry| entry.path().join("apps").join(name))
-            .collect(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => {
-            unlisted.push(named(&projects, e));
-            Vec::new()
+    let mut per_project = Vec::new();
+    match listed(&read_dir, data_dir.join("projects")) {
+        Ok(Some(entries)) => {
+            for entry in entries {
+                match entry {
+                    Ok(entry) if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) => {
+                        per_project.push(entry.path().join("apps").join(name));
+                    }
+                    Ok(_) => {}
+                    Err(e) => unlisted.push(e),
+                }
+            }
         }
-    };
+        Ok(None) => {}
+        Err(e) => unlisted.push(e),
+    }
     for tree in std::iter::once(data_dir.join("apps").join(name)).chain(per_project) {
         match directory_at(&tree) {
             Ok(true) => trees.push(tree),
@@ -1063,8 +1101,10 @@ fn app_trees_found(data_dir: &Path, name: &str) -> (Vec<PathBuf>, Vec<io::Error>
 /// gone by the time its lock is granted yields none; and in id order, so two purges cannot each
 /// hold a lock the other waits for.
 ///
-/// A projects directory, or a project tree, that cannot be read yields no lock: the purge reports
-/// it itself, and removes nothing there.
+/// A projects directory that cannot be read or listed whole, or a project tree that cannot be read,
+/// yields no lock: a purge removes nothing in what it still cannot read once it lists the trees,
+/// and reports it ([`app_trees`]), and a prune refuses an app whose homes it cannot list
+/// ([`super::inspect::app_home_dirs`]).
 pub(crate) fn lock_app_projects(
     layout: &crate::store::Layout,
     name: &str,
@@ -1116,6 +1156,19 @@ pub(crate) fn purge_app_homes(
     name: &str,
     waiting: &dyn Fn(&Path),
 ) -> AppPurgeReport {
+    purge_app_homes_read_by(data_dir, name, waiting, |dir| std::fs::read_dir(dir))
+}
+
+/// [`purge_app_homes`], finding the trees by [`app_trees_found_read_by`] with `read_dir`.
+fn purge_app_homes_read_by<I>(
+    data_dir: &Path,
+    name: &str,
+    waiting: &dyn Fn(&Path),
+    read_dir: impl Fn(&Path) -> io::Result<I>,
+) -> AppPurgeReport
+where
+    I: Iterator<Item = io::Result<std::fs::DirEntry>>,
+{
     let mut removed = Vec::new();
     let mut failed = Vec::new();
     // Defense at the sink: `name` is about to be joined onto a path that reaches a recursive delete.
@@ -1129,7 +1182,7 @@ pub(crate) fn purge_app_homes(
     // The global home, then each per-project home under an existing project tree. Best-effort, as
     // every other failure here: a place that cannot be read leaves what was found elsewhere the
     // app's to purge, and the report says what could not be found.
-    let (trees, unlisted) = app_trees_found(data_dir, name);
+    let (trees, unlisted) = app_trees_found_read_by(data_dir, name, read_dir);
     let global = data_dir.join("apps").join(name);
     for dir in trees {
         // Only in a home that is a directory in its own right: a link is removed as itself, and the
@@ -1248,26 +1301,13 @@ where
     I: Iterator<Item = io::Result<std::fs::DirEntry>>,
 {
     use std::collections::BTreeMap;
-    fn unreadable(dir: &Path, e: io::Error) -> io::Error {
-        io::Error::new(
-            e.kind(),
-            format!("cannot read {}: {e}", crate::diag::visible_path(dir)),
-        )
-    }
     // name -> (global_bytes, project_homes, project_pools, project_bytes)
     let mut apps: BTreeMap<String, (Option<u64>, usize, usize, u64)> = BTreeMap::new();
     // An entry a listing could not read is an error naming the directory, as the directory is: the
-    // homes behind it are installed too.
-    let listed = |dir: PathBuf| match read_dir(&dir) {
-        Ok(entries) => Ok(Some(
-            entries.map(move |entry| entry.map_err(|e| unreadable(&dir, e))),
-        )),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(unreadable(&dir, e)),
-    };
+    // homes behind it are installed too ([`listed`]).
 
     // Global homes: <data>/apps/<name>/, when it actually carries one.
-    if let Some(entries) = listed(data_dir.join("apps"))? {
+    if let Some(entries) = listed(&read_dir, data_dir.join("apps"))? {
         for entry in entries {
             let entry = entry?;
             if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
@@ -1285,13 +1325,13 @@ where
 
     // Per-project trees: <data>/projects/<id>/apps/<name>/ — a home only when it carries `home/`,
     // otherwise the global app's mise pool for that project.
-    if let Some(projects) = listed(data_dir.join("projects"))? {
+    if let Some(projects) = listed(&read_dir, data_dir.join("projects"))? {
         for project in projects {
             let project = project?;
             if !project.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 continue;
             }
-            let Some(entries) = listed(project.path().join("apps"))? else {
+            let Some(entries) = listed(&read_dir, project.path().join("apps"))? else {
                 continue;
             };
             for entry in entries {
@@ -6284,6 +6324,112 @@ done"#,
         );
     }
 
+    /// A `read_dir` that lists each directory as it is, except `failing`, in which an entry that
+    /// cannot be read (EIO) stands after the first real entry, or after the last when `last`: std's
+    /// `ReadDir` lists nothing after an error, which is that second shape. No filesystem a test can
+    /// set up yields such an entry.
+    fn listing_failing_in(
+        failing: PathBuf,
+        last: bool,
+    ) -> impl Fn(&Path) -> io::Result<std::vec::IntoIter<io::Result<std::fs::DirEntry>>> {
+        move |dir: &Path| {
+            let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect();
+            if dir == failing {
+                let at = if last {
+                    entries.len()
+                } else {
+                    entries.len().min(1)
+                };
+                entries.insert(at, Err(io::Error::from_raw_os_error(libc::EIO)));
+            }
+            Ok(entries.into_iter())
+        }
+    }
+
+    /// An entry of `projects/` that cannot be read is reported with the listing's name and error,
+    /// and the trees found around it are kept and purged: skipped, it would leave the trees after
+    /// it neither found nor reported, and `sbx app rm --purge` would say "purged" over a home it
+    /// has not seen.
+    #[test]
+    fn a_purge_names_the_projects_listing_it_could_not_read_whole() {
+        let data = TmpDir::new();
+        let d = data.path();
+        for tree in [
+            "apps/demo",
+            "projects/p1/apps/demo",
+            "projects/p2/apps/demo",
+            "projects/p3/apps/other",
+        ] {
+            std::fs::create_dir_all(d.join(tree)).unwrap();
+        }
+        let projects = d.join("projects");
+        let eio = io::Error::from_raw_os_error(libc::EIO).to_string();
+        let found = |trees: &[PathBuf]| {
+            let mut found: Vec<String> = trees
+                .iter()
+                .map(|t| t.strip_prefix(d).unwrap().display().to_string())
+                .collect();
+            found.sort();
+            found
+        };
+        let all = [
+            "apps/demo",
+            "projects/p1/apps/demo",
+            "projects/p2/apps/demo",
+        ];
+        let (trees, unlisted) =
+            app_trees_found_read_by(d, "demo", listing_failing_in(d.join("nowhere"), false));
+        assert_eq!(
+            (found(&trees), unlisted.len()),
+            (all.map(String::from).to_vec(), 0)
+        );
+        for last in [false, true] {
+            let (trees, unlisted) =
+                app_trees_found_read_by(d, "demo", listing_failing_in(projects.clone(), last));
+            assert_eq!(
+                found(&trees),
+                all,
+                "the trees found are kept (last: {last})"
+            );
+            let said: Vec<String> = unlisted.iter().map(ToString::to_string).collect();
+            assert!(
+                said.len() == 1
+                    && said[0].contains(&projects.display().to_string())
+                    && said[0].contains(&eio),
+                "the listing is named with its error (last: {last}): {said:?}"
+            );
+        }
+        // A listing that cannot be started is named the same way, the global home still found.
+        let unopened =
+            |dir: &Path| -> io::Result<std::vec::IntoIter<io::Result<std::fs::DirEntry>>> {
+                if dir == projects {
+                    return Err(io::Error::from_raw_os_error(libc::EIO));
+                }
+                Ok(std::fs::read_dir(dir)?.collect::<Vec<_>>().into_iter())
+            };
+        let (trees, unlisted) = app_trees_found_read_by(d, "demo", unopened);
+        assert_eq!(found(&trees), ["apps/demo"]);
+        assert!(
+            unlisted.len() == 1
+                && unlisted[0]
+                    .to_string()
+                    .contains(&projects.display().to_string()),
+            "{unlisted:?}"
+        );
+        // The purge removes what it found and reports the listing it could not read whole, which
+        // is what keeps it from saying the app's state is gone.
+        let report = purge_app_homes_read_by(
+            d,
+            "demo",
+            &|_| {},
+            listing_failing_in(projects.clone(), true),
+        );
+        let removed: Vec<PathBuf> = report.removed.iter().map(|h| h.path.clone()).collect();
+        assert_eq!(found(&removed), all);
+        assert_eq!(report.unlisted.len(), 1, "{:?}", report.unlisted);
+        assert!(d.join("projects/p3/apps/other").is_dir());
+    }
+
     /// An entry the listing of a directory of homes could not read fails the listing by that
     /// directory's name, in each of the three it walks, rather than leaving the homes behind it out
     /// of it. No filesystem a test can set up yields such an entry, so the error stands between two
@@ -6301,16 +6447,7 @@ done"#,
         ] {
             mk_home(&d.join(home));
         }
-        let failing_in = |failing: PathBuf| {
-            move |dir: &Path| -> io::Result<std::vec::IntoIter<io::Result<std::fs::DirEntry>>> {
-                let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect();
-                if dir == failing {
-                    entries.insert(1, Err(io::Error::from_raw_os_error(libc::EIO)));
-                }
-                Ok(entries.into_iter())
-            }
-        };
-        let read = installed_app_homes_read_by(d, failing_in(d.join("nowhere")))
+        let read = installed_app_homes_read_by(d, listing_failing_in(d.join("nowhere"), false))
             .expect("every entry was read");
         assert_eq!(
             read.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
@@ -6322,7 +6459,7 @@ done"#,
             d.join("projects"),
             d.join("projects/p1/apps"),
         ] {
-            match installed_app_homes_read_by(d, failing_in(dir.clone())) {
+            match installed_app_homes_read_by(d, listing_failing_in(dir.clone(), false)) {
                 Err(e)
                     if e.to_string().contains(&dir.display().to_string())
                         && e.to_string()
