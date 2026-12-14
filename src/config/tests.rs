@@ -5857,6 +5857,11 @@ fn reserved_key_predicate_covers_the_ld_family_and_startup_hooks() {
         "GTK_MODULES",
         "GTK_PATH",
         "QT_PLUGIN_PATH",
+        // git's commands: a remote's transport, its credential prompt, an interactive rebase's
+        // list of steps.
+        "GIT_PROXY_COMMAND",
+        "GIT_ASKPASS",
+        "GIT_SEQUENCE_EDITOR",
         // mise's namespace, whole: these choose which files mise executes, and
         // `MISE_TRUSTED_CONFIG_PATHS` is mise's own trust gate.
         "MISE_TRUSTED_CONFIG_PATHS",

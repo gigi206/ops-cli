@@ -1051,6 +1051,27 @@ fn stranded_injection(
     })
 }
 
+/// The names [`validate_caller_env_name`] refuses to a caller by name, whatever their case; the
+/// reasons are listed there.
+const CALLER_REFUSED_ENV_NAMES: &[&str] = &[
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_PAGER",
+    "GIT_ASKPASS",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "LESSOPEN",
+    "LESSCLOSE",
+    "PROMPT_COMMAND",
+    "PS1",
+    "NIX_CONFIG",
+    "NIX_CONF_DIR",
+    "NIX_USER_CONF_FILES",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+];
+
 /// The second stage for a name in `env_allow`, after [`validate_env_name`]: a name whose value is a
 /// program a tool runs, or the place a tool loads code or commands from. The declaration may fix
 /// such a name in `env`, as it may name any program in `cmd`; what it may not do is hand the value
@@ -1058,9 +1079,10 @@ fn stranded_injection(
 /// read-only in the task's cage and the caller writes it, so a path the value names is as good as a
 /// command.
 ///
-/// - the commands git runs: `GIT_EDITOR` for a commit given no message, `GIT_EXTERNAL_DIFF` for a
-///   diff, `GIT_ASKPASS` when a remote asks for credentials, and `GIT_PAGER` with them, although
-///   git pages only to a terminal and a task's output never is one;
+/// - the commands git runs: `GIT_EDITOR` for a commit given no message, `GIT_SEQUENCE_EDITOR` for
+///   an interactive rebase's list of steps, `GIT_EXTERNAL_DIFF` for a diff, `GIT_ASKPASS` when a
+///   remote asks for credentials, and `GIT_PAGER` with them, although git pages only to a terminal
+///   and a task's output never is one;
 /// - where git finds its subcommands and the hooks a clone copies in: `GIT_EXEC_PATH`,
 ///   `GIT_TEMPLATE_DIR`;
 /// - `less`'s input filters, `LESSOPEN` and `LESSCLOSE`, which run with no terminal attached;
@@ -1076,26 +1098,9 @@ fn stranded_injection(
 /// any value, and a program may read its own variable as a command line. Whatever the case the
 /// name is written in, as for [`validate_env_name`].
 pub(super) fn validate_caller_env_name(name: &str) -> Result<(), String> {
-    const CALLER_REFUSED: &[&str] = &[
-        "GIT_EDITOR",
-        "GIT_EXTERNAL_DIFF",
-        "GIT_PAGER",
-        "GIT_ASKPASS",
-        "GIT_EXEC_PATH",
-        "GIT_TEMPLATE_DIR",
-        "LESSOPEN",
-        "LESSCLOSE",
-        "PROMPT_COMMAND",
-        "PS1",
-        "NIX_CONFIG",
-        "NIX_CONF_DIR",
-        "NIX_USER_CONF_FILES",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-    ];
     let upper = name.to_ascii_uppercase();
     if upper.starts_with("MISE_")
-        || CALLER_REFUSED.contains(&upper.as_str())
+        || CALLER_REFUSED_ENV_NAMES.contains(&upper.as_str())
         || super::MODULE_LOAD_PATHS
             .iter()
             .any(|k| k.eq_ignore_ascii_case(name))
@@ -1133,6 +1138,47 @@ pub(crate) fn is_env_name(name: &str) -> bool {
         && name.chars().all(is_env_name_char)
 }
 
+/// The names [`validate_env_name`] refuses by name in every population, whatever their case.
+const REFUSED_ENV_NAMES: &[&str] = &[
+    "PATH",
+    "HOME",
+    "IFS",
+    "ENV",
+    "BASH_ENV",
+    // zsh's startup directory: `$ZDOTDIR/.zshenv` runs before every zsh command, `zsh -c`
+    // included.
+    "ZDOTDIR",
+    "SHELL",
+    "GCONV_PATH",
+    "GLIBC_TUNABLES",
+    "LOCPATH",
+    "NLSPATH",
+    "HOSTALIASES",
+    "RESOLV_HOST_CONF",
+    "PYTHONSTARTUP",
+    "NODE_OPTIONS",
+    "PERL5OPT",
+    "RUBYOPT",
+    "GIT_SSH_COMMAND",
+    // The program git runs for an ssh transport, `GIT_SSH_COMMAND` without the shell.
+    "GIT_SSH",
+    // The program git runs to reach a `git://` remote, the same transport hook again.
+    "GIT_PROXY_COMMAND",
+    // The same commands through git's configuration rather than through one variable each:
+    // a file named here carries `core.sshCommand`, `core.hooksPath` and the rest. The
+    // numbered inline pairs are covered by `validate_env_name`'s prefix list.
+    "GIT_CONFIG",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "SSH_ASKPASS",
+    "SUDO_ASKPASS",
+    // The directory half of OpenSSL's trust anchors; the file-valued names are the ones
+    // egress sets, matched in `validate_env_name`.
+    "SSL_CERT_DIR",
+];
+
 /// An environment variable name: the POSIX shape (letters, digits, underscore; not starting with a
 /// digit). Rejected outright are the loader- and interpreter-control names, whatever their case: a
 /// task's command is sbx's choice, and `LD_PRELOAD`/`BASH_ENV`/`PATH` would hand that choice back to
@@ -1141,15 +1187,18 @@ pub(crate) fn is_env_name(name: &str) -> bool {
 /// caller reaching in over the control socket is a different actor entirely.
 ///
 /// The list here and [`crate::config::is_reserved_env_key`]'s are not meant to match: they answer
-/// different questions about different populations. They share four facts, each written once: a
-/// search path an interpreter imports from ([`super::INTERPRETER_IMPORT_PATHS`]) runs code the
-/// value chose before the program's own, `NODE_PATH` for a module absent from `node_modules` and
-/// `CLASSPATH` for a `java` given no `-cp`, and so does a runtime's options variable that can name
-/// an agent ([`super::RUNTIME_OPTION_HOOKS`]); the CA-bundle names are those egress sets
+/// different questions about different populations. One way holds all the same, and a test keeps
+/// it: a name refused here or to a caller by name is one an untrusted project may not set either,
+/// since a value that chooses code chooses it in the user's own session too. They share four facts,
+/// each written once: a search path an interpreter imports from
+/// ([`super::INTERPRETER_IMPORT_PATHS`]) runs code the value chose before the program's own,
+/// `NODE_PATH` for a module absent from `node_modules` and `CLASSPATH` for a `java` given no `-cp`,
+/// and so does a runtime's options variable that can name an agent
+/// ([`super::RUNTIME_OPTION_HOOKS`]); the CA-bundle names are those egress sets
 /// ([`crate::sandbox::egress::CA_FILE_ENV_KEYS`]), and the proxy names those
-/// [`super::is_proxy_env_key`] knows. A name the declaration lists in `env_allow` is one
-/// whose value the caller supplies, so a declaration trusted by location still cannot hand that
-/// choice to the caller.
+/// [`super::is_proxy_env_key`] knows. A name the declaration lists in `env_allow` is one whose
+/// value the caller supplies, so a declaration trusted by location still cannot hand that choice to
+/// the caller.
 pub(super) fn validate_env_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("an environment variable name is empty".to_string());
@@ -1163,46 +1212,9 @@ pub(super) fn validate_env_name(name: &str) -> Result<(), String> {
         ));
     }
     const REFUSED_PREFIXES: &[&str] = &["LD_", "NIX_LD", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"];
-    const REFUSED: &[&str] = &[
-        "PATH",
-        "HOME",
-        "IFS",
-        "ENV",
-        "BASH_ENV",
-        // zsh's startup directory: `$ZDOTDIR/.zshenv` runs before every zsh command, `zsh -c`
-        // included.
-        "ZDOTDIR",
-        "SHELL",
-        "GCONV_PATH",
-        "GLIBC_TUNABLES",
-        "LOCPATH",
-        "NLSPATH",
-        "HOSTALIASES",
-        "RESOLV_HOST_CONF",
-        "PYTHONSTARTUP",
-        "NODE_OPTIONS",
-        "PERL5OPT",
-        "RUBYOPT",
-        "GIT_SSH_COMMAND",
-        // The program git runs for an ssh transport, `GIT_SSH_COMMAND` without the shell.
-        "GIT_SSH",
-        // The same commands through git's configuration rather than through one variable each:
-        // a file named here carries `core.sshCommand`, `core.hooksPath` and the rest. The
-        // numbered inline pairs are covered by the prefix list above.
-        "GIT_CONFIG",
-        "GIT_CONFIG_GLOBAL",
-        "GIT_CONFIG_SYSTEM",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
-        "SSH_ASKPASS",
-        "SUDO_ASKPASS",
-        // The directory half of OpenSSL's trust anchors; the file-valued names are the ones
-        // egress sets, matched below.
-        "SSL_CERT_DIR",
-    ];
     let upper = name.to_ascii_uppercase();
     if REFUSED_PREFIXES.iter().any(|p| upper.starts_with(p))
-        || REFUSED.contains(&upper.as_str())
+        || REFUSED_ENV_NAMES.contains(&upper.as_str())
         || super::is_proxy_env_key(name)
         || crate::sandbox::egress::CA_FILE_ENV_KEYS
             .iter()
@@ -1660,6 +1672,7 @@ mod tests {
             "BASH_ENV",
             "NODE_OPTIONS",
             "GIT_SSH_COMMAND",
+            "GIT_PROXY_COMMAND",
             "GIT_CONFIG_GLOBAL",
             "GIT_CONFIG_KEY_0",
             "SSL_CERT_FILE",
@@ -1677,6 +1690,23 @@ mod tests {
         }
     }
 
+    /// A name a task refuses by name, at either stage, is reserved for an untrusted project's
+    /// `[env]` too: a value that chooses code beside a task's credentials chooses it in the user's
+    /// own session as well, so a name added to one list and not the other is a hole in the other.
+    #[test]
+    fn every_name_a_task_refuses_is_reserved_for_an_untrusted_env() {
+        let free: Vec<&str> = REFUSED_ENV_NAMES
+            .iter()
+            .chain(CALLER_REFUSED_ENV_NAMES)
+            .copied()
+            .filter(|name| !crate::config::is_reserved_env_key(name))
+            .collect();
+        assert!(
+            free.is_empty(),
+            "refused for a task but free for an untrusted [env]: {free:?}"
+        );
+    }
+
     /// A name whose value is a program a tool runs, or where it loads code from, is refused when
     /// the caller would supply it and admitted when the declaration fixes it or names a credential
     /// by it. Every name either side gets wrong is reported together.
@@ -1685,6 +1715,7 @@ mod tests {
         let wrong: Vec<String> = [
             "GIT_EDITOR",
             "git_editor",
+            "GIT_SEQUENCE_EDITOR",
             "GIT_EXTERNAL_DIFF",
             "GIT_PAGER",
             "GIT_ASKPASS",

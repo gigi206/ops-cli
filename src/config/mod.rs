@@ -335,14 +335,19 @@ pub(crate) fn is_reserved_env_key(key: &str) -> bool {
                 // A **command** the tool runs on the caller's behalf, which is the same hole as a
                 // pre-load hook with one less step: the value is not a file to source, it is an
                 // argv. `GIT_SSH_COMMAND` runs at the first `git fetch` — the ordinary shape of the
-                // work a cage is stood up for — and `LESSOPEN` at the first paged file. The four
-                // `GIT_*` display hooks are here for the same reason `GIT_PAGER` is not a display
-                // preference to sbx: whatever they name is executed.
+                // work a cage is stood up for — and `LESSOPEN` at the first paged file. git's other
+                // hooks of that shape are here for the reason `GIT_PAGER` is not a display
+                // preference to sbx: whatever they name is executed, `GIT_PROXY_COMMAND` for a
+                // `git://` remote, `GIT_ASKPASS` when a remote asks for credentials and
+                // `GIT_SEQUENCE_EDITOR` for an interactive rebase's list of steps.
                 | "GIT_SSH_COMMAND"
                 | "GIT_SSH"
+                | "GIT_PROXY_COMMAND"
                 | "GIT_EXTERNAL_DIFF"
                 | "GIT_PAGER"
                 | "GIT_EDITOR"
+                | "GIT_SEQUENCE_EDITOR"
+                | "GIT_ASKPASS"
                 // The same commands one indirection further out, which is the step the manifest
                 // group above is here for. A git configuration file carries `core.sshCommand`,
                 // `core.hooksPath`, `core.fsmonitor`, `core.pager`, `diff.external`,

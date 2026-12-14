@@ -81,8 +81,9 @@ few structural keys:
   Each names a file its interpreter runs before the program, so setting one runs code
   in your later `sbx run` without needing a shell startup at all.
 - A command a tool runs on your behalf: `GIT_SSH_COMMAND`, `GIT_SSH`,
-  `GIT_EXTERNAL_DIFF`, `GIT_PAGER`, `GIT_EDITOR`, `LESSOPEN`, `LESSCLOSE`,
-  `SSH_ASKPASS`, `SUDO_ASKPASS`. These carry an argv rather than a file to source, so
+  `GIT_PROXY_COMMAND`, `GIT_EXTERNAL_DIFF`, `GIT_PAGER`, `GIT_EDITOR`,
+  `GIT_SEQUENCE_EDITOR`, `GIT_ASKPASS`, `LESSOPEN`, `LESSCLOSE`, `SSH_ASKPASS`,
+  `SUDO_ASKPASS`. These carry an argv rather than a file to source, so
   the first `git fetch` or the first paged file runs whatever the value names.
 - The same commands through git's own configuration: `GIT_CONFIG`,
   `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_PARAMETERS`,
