@@ -54,10 +54,11 @@ use super::binds::ExtraBind;
 use super::spec::Mount;
 use crate::config::fspolicy::{FsPolicy, has_wildcard, matches_component};
 use crate::diag::{visible, visible_path};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// How many mounts `[fs]` may cost a launch before it says the cost is getting real.
@@ -425,8 +426,9 @@ pub(crate) fn stage_decoys(dir: &Path) -> io::Result<Decoys> {
 
 /// Expand a policy against the project tree, resolving each entry to the paths it covers.
 ///
-/// Read-only I/O: one directory read per entry that carries a wildcard, one `symlink_metadata` per
-/// candidate, and one read of `.git/index` for the tracked-path guard. Nothing recursive — the
+/// Read-only I/O: one read of each directory the wildcards name, one look at each path in it
+/// however many of them match it ([`Looked`]), one look at each path an entry names without a
+/// wildcard, and one read of `.git/index` for the tracked-path guard. Nothing recursive — the
 /// grammar guarantees every component above the last is a literal name, which is what keeps this
 /// bounded on a repository with millions of files.
 ///
@@ -439,16 +441,25 @@ pub(crate) fn expand(
     binds: &[crate::config::Bind],
     data: Option<&Path>,
 ) -> Expanded {
-    expand_against(project, policy, binds, data, git_global_configs)
+    expand_against(
+        project,
+        policy,
+        binds,
+        data,
+        git_global_configs,
+        &mut Looked::default(),
+    )
 }
 
-/// [`expand`] against the global git configuration `git_global` names for the canonical project.
+/// [`expand`] against the global git configuration `git_global` names for the canonical project,
+/// reading the project's directories through `looked`.
 fn expand_against(
     project: &Path,
     policy: &FsPolicy,
     binds: &[crate::config::Bind],
     data: Option<&Path>,
     git_global: fn(&Path) -> Vec<PathBuf>,
+    looked: &mut Looked,
 ) -> Expanded {
     let _asking = GitAsking::open();
     let mut out = Expanded::default();
@@ -473,10 +484,17 @@ fn expand_against(
         return out;
     };
 
+    // Every list is counted before the first is resolved, so a directory several entries name is
+    // read once, and one a single entry names is not kept past it.
+    let builtin_names = builtin_readonly_names(&root, policy.git_writable());
+    for entries in [&policy.deny, &policy.readonly, &builtin_names] {
+        looked.expect(&root, entries);
+    }
     out.denied = resolve_list(
         &root,
         &policy.deny,
         "deny",
+        looked,
         &mut out.warnings,
         &mut out.refused,
     );
@@ -484,6 +502,7 @@ fn expand_against(
         &root,
         &policy.readonly,
         "readonly",
+        looked,
         &mut out.warnings,
         &mut out.refused,
     );
@@ -492,8 +511,9 @@ fn expand_against(
     // needs no second mount.
     let builtin = resolve_list(
         &root,
-        &builtin_readonly_names(&root, policy.git_writable()),
+        &builtin_names,
         BUILTIN_READONLY,
+        looked,
         &mut out.warnings,
         &mut out.refused,
     );
@@ -3744,12 +3764,224 @@ enum NotMasked {
     Refuse(String),
 }
 
+/// What one expansion has read of the project's directories, so that the entries naming one
+/// directory read it once, and look once at each path in it that one of them matches. Each entry
+/// otherwise reads its directory again and looks again at every path it matches, and a policy of
+/// many wildcards over one large directory costs their product in system calls: a launch held
+/// for as long as a project nobody approved cares to write entries.
+///
+/// A directory is filed under the canonical path it resolves to rather than under an entry's
+/// spelling of it, so the links an entry may go through share one copy, and one that does not
+/// resolve is filed as spelled. Its listing is kept while an entry still to resolve names it and
+/// dropped once the last has been answered; a directory a single entry names is matched as it is
+/// read and nothing of it is kept, so a lone wildcard costs what its matches hold.
+#[derive(Default)]
+struct Looked {
+    dirs: HashMap<PathBuf, Result<Listing, Rc<io::Error>>>,
+    /// How many of the entries still to resolve name each directory, by the path it is filed
+    /// under ([`Looked::expect`]).
+    wanted: HashMap<PathBuf, usize>,
+    /// The directory reads, counted for the tests that pin one read per directory.
+    #[cfg(test)]
+    reads: usize,
+    /// The listings kept for a later entry, counted for the same reason.
+    #[cfg(test)]
+    kept: usize,
+    /// The looks at a candidate path shared between entries, counted for the same reason.
+    #[cfg(test)]
+    looks: usize,
+}
+
+/// One directory as read: the names [`matches_component`] can judge, apart from the ones it cannot,
+/// each in byte order, and what looking at each name an entry matched found, by its index.
+#[derive(Default)]
+struct Listing {
+    names: Vec<String>,
+    unjudged: Vec<std::ffi::OsString>,
+    facts: HashMap<usize, Rc<Fact>>,
+}
+
+/// What the filesystem answers about one candidate path before any entry judges it: whether it is
+/// there, then what [`resolve_candidate`] finds. Nothing in it depends on the entry, which is what
+/// lets the entries matching one path share one look at it.
+enum Fact {
+    /// Not there.
+    Absent,
+    /// There, but it cannot be looked at.
+    Unseen(io::Error),
+    /// Looked at, and resolved as far as it goes.
+    Seen(Resolution),
+}
+
+/// What resolving one candidate path finds, for [`judge`] to turn into a mask or a reason.
+enum Resolution {
+    /// It cannot be resolved.
+    Unresolved(io::Error),
+    /// It resolves to this path, outside the project.
+    Outside(PathBuf),
+    /// It resolves to the project root itself.
+    Root,
+    /// It resolves to this path, which cannot be looked at.
+    Unstated(PathBuf, io::Error),
+    /// It resolves to this path inside the project, a directory or not.
+    Inside(PathBuf, bool),
+}
+
+/// What [`Looked::matches`] finds in one directory: the paths whose name matches, each with what
+/// looking at it found when that is already known, and the paths whose name cannot be matched.
+type Matched = (Vec<(PathBuf, Option<Rc<Fact>>)>, Vec<PathBuf>);
+
+impl Looked {
+    /// Count the directories `entries` name, for [`Looked::matches`] to keep each listing exactly
+    /// as long as an entry still needs it.
+    fn expect(&mut self, root: &Path, entries: &[String]) {
+        for entry in entries {
+            if let Some((dir, _)) = wildcard_dir(root, entry) {
+                *self.wanted.entry(dir_key(&dir)).or_default() += 1;
+            }
+        }
+    }
+
+    /// The paths of `dir` whose name matches `pattern`, and, apart from them, the paths whose name
+    /// cannot be matched at all; or why `dir` cannot be read. Both lists are in path order, so the
+    /// warnings a launch prints never depend on the order the kernel handed the directory back. The
+    /// paths are spelled from `dir` as given, so a message names what the entry wrote.
+    fn matches(
+        &mut self,
+        root: &Path,
+        dir: &Path,
+        pattern: &str,
+    ) -> Result<Matched, Rc<io::Error>> {
+        let key = dir_key(dir);
+        let left = self.wanted.get_mut(&key).map_or(0, |n| {
+            *n = n.saturating_sub(1);
+            *n
+        });
+        if left == 0 && !self.dirs.contains_key(&key) {
+            #[cfg(test)]
+            {
+                self.reads += 1;
+            }
+            return stream(dir, pattern).map_err(Rc::new);
+        }
+        let listing = self.dirs.entry(key.clone()).or_insert_with(|| {
+            #[cfg(test)]
+            {
+                self.reads += 1;
+                self.kept += 1;
+            }
+            read_listing(&key).map_err(Rc::new)
+        });
+        let found = match listing {
+            Err(e) => Err(Rc::clone(e)),
+            Ok(listing) => {
+                let mut hits = Vec::new();
+                for (i, name) in listing.names.iter().enumerate() {
+                    if matches_component(pattern, name) {
+                        let fact = listing.facts.entry(i).or_insert_with(|| {
+                            #[cfg(test)]
+                            {
+                                self.looks += 1;
+                            }
+                            Rc::new(look(root, &key.join(name)))
+                        });
+                        hits.push((dir.join(name), Some(Rc::clone(fact))));
+                    }
+                }
+                let unjudged = listing.unjudged.iter().map(|n| dir.join(n)).collect();
+                Ok((hits, unjudged))
+            }
+        };
+        if left == 0 {
+            self.dirs.remove(&key);
+        }
+        found
+    }
+}
+
+/// The directory an entry's wildcard is matched in, and the pattern matched there; `None` for an
+/// entry without one. A wildcard sits only in the last component (the grammar guarantees it), so at
+/// most one directory is read per entry, and only when there is a wildcard to match.
+fn wildcard_dir<'a>(root: &Path, entry: &'a str) -> Option<(PathBuf, &'a str)> {
+    let body = entry.trim_end_matches('/');
+    match body.rsplit_once('/') {
+        Some((parent, last)) if has_wildcard(last) => Some((root.join(parent), last)),
+        None if has_wildcard(body) => Some((root.to_path_buf(), body)),
+        _ => None,
+    }
+}
+
+/// The path a directory is filed under in [`Looked`]: the canonical one it resolves to, or as
+/// spelled when it does not resolve.
+fn dir_key(dir: &Path) -> PathBuf {
+    dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())
+}
+
+/// Match `pattern` in `dir` as it is read, keeping only the paths that match and the ones whose
+/// name cannot be matched: a directory no other entry names is not worth more of the memory.
+///
+/// The names [`matches_component`] cannot judge are kept apart because a Linux filename is
+/// arbitrary non-NUL bytes while the matcher compares `str`s: a name that is not valid UTF-8 can
+/// never match any pattern, so folding it into "did not match" would turn a path the entry could
+/// not cover into one it deliberately left out. The caller warns about each, which is the whole
+/// difference between a mask with a known gap and a mask that reports success it did not achieve.
+fn stream(dir: &Path, pattern: &str) -> io::Result<Matched> {
+    let (mut hits, mut unjudged) = (Vec::new(), Vec::new());
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        match name.to_str() {
+            Some(n) if matches_component(pattern, n) => hits.push((entry.path(), None)),
+            Some(_) => {}
+            None => unjudged.push(entry.path()),
+        }
+    }
+    hits.sort_by(|a, b| a.0.cmp(&b.0));
+    unjudged.sort();
+    Ok((hits, unjudged))
+}
+
+/// Read `dir` into a [`Listing`] kept for the entries that name it, the names apart as [`stream`]
+/// keeps them and in byte order, which is the order of the paths spelled from one directory.
+fn read_listing(dir: &Path) -> io::Result<Listing> {
+    let mut listing = Listing::default();
+    for entry in std::fs::read_dir(dir)? {
+        match entry?.file_name().into_string() {
+            Ok(name) => listing.names.push(name),
+            Err(raw) => listing.unjudged.push(raw),
+        }
+    }
+    listing.names.sort_unstable();
+    listing.unjudged.sort_unstable();
+    Ok(listing)
+}
+
+/// Look at one candidate path: whether it is there, and if so what it resolves to.
+///
+/// "Not there" and "cannot be looked at" are different answers, and `Path::exists` gives the same
+/// one to both: it is `metadata(..).is_ok()`, false for an absent path and equally false for a path
+/// whose parent the caller cannot traverse, including when the caller owns that parent. The cage
+/// runs as the user's own uid and holds the project tree writable, so it can `chmod 000` a
+/// directory and have the next launch read its own masked path as absent: the entry matches
+/// nothing, the launch says so as a warning about a seemingly stale config entry, no mount is laid,
+/// and the session after that puts the mode back and reads the file. That is the mask switched off
+/// by the thing it exists to close, so only `NotFound` is "not there".
+fn look(root: &Path, candidate: &Path) -> Fact {
+    match std::fs::symlink_metadata(candidate) {
+        Ok(_) => Fact::Seen(resolve_candidate(root, candidate)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Fact::Absent,
+        Err(e) => Fact::Unseen(e),
+    }
+}
+
 /// Resolve one list of entries into the paths it covers, warning on each entry that yields none and
-/// on each candidate the matcher could not judge.
+/// on each candidate the matcher could not judge. `looked` holds what the expansion has already
+/// read, shared by every list it resolves.
 fn resolve_list(
     root: &Path,
     entries: &[String],
     field: &str,
+    looked: &mut Looked,
     warnings: &mut Vec<String>,
     refused: &mut Option<String>,
 ) -> Vec<Masked> {
@@ -3759,47 +3991,37 @@ fn resolve_list(
     let mut seen: HashSet<PathBuf> = HashSet::new();
     for entry in entries {
         let dir_only = entry.ends_with('/');
-        let body = entry.trim_end_matches('/');
         let mut unresolvable = false;
-        let listing = match body.rsplit_once('/') {
-            // A wildcard sits only in the last component (the grammar guarantees it), so at most
-            // one directory is read, and only when there is a wildcard to match.
-            Some((parent, last)) if has_wildcard(last) => match_in_dir(&root.join(parent), last),
-            None if has_wildcard(body) => match_in_dir(root, body),
-            _ => Ok((vec![root.join(body)], Vec::new())),
+        let (hits, unjudged) = match wildcard_dir(root, entry) {
+            None => (
+                vec![(root.join(entry.trim_end_matches('/')), None)],
+                Vec::new(),
+            ),
+            Some((dir, pattern)) => match looked.matches(root, &dir, pattern) {
+                Ok(found) => found,
+                // A directory that is not there covers nothing, and neither does a pattern under a
+                // path that is a file: both are entries their author can read and correct, and the
+                // "matches nothing" warning below is what says so.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    (Vec::new(), Vec::new())
+                }
+                Err(e) => {
+                    refused.get_or_insert_with(|| {
+                        format!(
+                            "`[fs] {field}` entry `{entry}`: {}",
+                            unreadable_refusal("list", &dir, &e)
+                        )
+                    });
+                    unresolvable = true;
+                    (Vec::new(), Vec::new())
+                }
+            },
         };
-        let (mut hits, mut unjudged) = match listing {
-            Ok(both) => both,
-            // A directory that is not there covers nothing, and neither does a pattern under a
-            // path that is a file: both are entries their author can read and correct, and the
-            // "matches nothing" warning below is what says so.
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                (Vec::new(), Vec::new())
-            }
-            Err(e) => {
-                let dir = match body.rsplit_once('/') {
-                    Some((parent, _)) => root.join(parent),
-                    None => root.to_path_buf(),
-                };
-                refused.get_or_insert_with(|| {
-                    format!(
-                        "`[fs] {field}` entry `{entry}`: {}",
-                        unreadable_refusal("list", &dir, &e)
-                    )
-                });
-                unresolvable = true;
-                (Vec::new(), Vec::new())
-            }
-        };
-        hits.sort();
-        // Sorted for the same reason the hits are: the warning list a launch prints must not depend
-        // on the order the kernel happened to hand back the directory.
-        unjudged.sort();
         // A candidate the matcher could not compare against the pattern is reported, never dropped.
         // `[fs]` may only take access away, so its one intolerable failure mode is a quiet one: an
         // entry that covered three of four files reads exactly like one that covered all four.
@@ -3812,44 +4034,48 @@ fn resolve_list(
             ));
         }
         let mut matched = 0;
-        for candidate in hits {
-            // "Not there" and "cannot be looked at" are different answers, and `Path::exists` gives
-            // the same one to both: it is `metadata(..).is_ok()`, false for an absent path and
-            // equally false for a path whose parent the caller cannot traverse — including when the
-            // caller owns that parent. The cage runs as the user's own uid and holds the project
-            // tree writable, so it can `chmod 000` a directory and have the next launch read its own
-            // masked path as absent: the entry matches nothing, the launch says so as a warning
-            // about a seemingly stale config entry, no mount is laid, and the session after that
-            // puts the mode back and reads the file. That is the mask switched off by the thing it
-            // exists to close.
-            //
-            // `NotFound` alone is "not there". Every other error refuses the launch, because an
-            // entry that cannot be resolved is indistinguishable from one hidden to defeat it, and
-            // the whole point of the entry is that the path not be reachable. The first refusal is
-            // the one reported: they are all the same failure, and a launch stops on any of them.
-            match std::fs::symlink_metadata(&candidate) {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => {
+        for (candidate, shared) in hits {
+            let looked_here;
+            let fact = match &shared {
+                Some(fact) => &**fact,
+                None => {
+                    looked_here = look(root, &candidate);
+                    &looked_here
+                }
+            };
+            // Every answer but "not there" that leaves the path unresolved refuses the launch,
+            // because an entry that cannot be resolved is indistinguishable from one hidden to
+            // defeat it, and the whole point of the entry is that the path not be reachable
+            // ([`look`]). The first refusal is the one reported: they are all the same failure,
+            // and a launch stops on any of them.
+            let found = match fact {
+                Fact::Absent => continue,
+                Fact::Unseen(e) => {
                     refused.get_or_insert_with(|| {
                         format!(
                             "`[fs] {field}` entry `{entry}`: {}",
-                            unreadable_refusal("look at", &candidate, &e)
+                            unreadable_refusal("look at", &candidate, e)
                         )
                     });
                     unresolvable = true;
                     continue;
                 }
-            }
-            match admit(root, &candidate, entry, dir_only) {
-                Ok(Some(masked)) => {
+                Fact::Seen(found) => found,
+            };
+            match judge(found, &candidate, dir_only) {
+                Ok((path, is_dir)) => {
                     matched += 1;
                     // A path already covered by an earlier entry needs no second mount.
-                    if seen.insert(masked.path.clone()) {
-                        out.push(masked);
+                    if !seen.contains(path) {
+                        seen.insert(path.to_path_buf());
+                        out.push(Masked {
+                            path: path.to_path_buf(),
+                            is_dir,
+                            pattern: entry.to_string(),
+                            builtin: false,
+                        });
                     }
                 }
-                Ok(None) => {}
                 Err(NotMasked::Warn(reason)) => warnings.push(format!(
                     "`[fs] {field}` entry `{entry}`: {reason} — that path stays open to the cage"
                 )),
@@ -3872,34 +4098,10 @@ fn resolve_list(
     out
 }
 
-/// The entries of `dir` whose name matches `pattern`, and — separately — the entries that could not
-/// be matched at all. The error of a directory that cannot be read is handed back rather than
-/// folded into "no entries": the caller is the one that knows an absent directory covers nothing
-/// while an unreadable one is the mask being switched off from inside the cage.
-///
-/// The second list exists because a Linux filename is arbitrary non-NUL bytes while
-/// [`matches_component`] compares `str`s: a name that is not valid UTF-8 can never match any pattern,
-/// so folding it into "did not match" would turn a path the entry could not cover into one it
-/// deliberately left out. The caller warns about each, which is the whole difference between a mask
-/// with a known gap and a mask that reports success it did not achieve.
-fn match_in_dir(dir: &Path, pattern: &str) -> std::io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
-    let (mut hits, mut unjudged) = (Vec::new(), Vec::new());
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        match name.to_str() {
-            Some(n) if matches_component(pattern, n) => hits.push(entry.path()),
-            Some(_) => {}
-            None => unjudged.push(entry.path()),
-        }
-    }
-    Ok((hits, unjudged))
-}
-
 /// Judge one candidate path that is known to be there: it must resolve inside the project and match
-/// the entry's file/directory intent. Whether the path is there at all is [`resolve_list`]'s
-/// question, because the two ways to answer "no" have different consequences and only one of them
-/// is a warning. `Ok(None)` is left for a candidate that vanished between the two calls.
+/// the entry's file/directory intent. Whether the path is there at all is [`look`]'s question,
+/// because the two ways to answer "no" have different consequences and only one of them is a
+/// warning.
 ///
 /// The containment check is on the **canonical** path, and it is the load-bearing one. `[fs]` is
 /// honored from any source, including an untrusted project, on the grounds that it can only take
@@ -3912,50 +4114,78 @@ fn admit(
     entry: &str,
     dir_only: bool,
 ) -> Result<Option<Masked>, NotMasked> {
-    // Resolving follows the path, so it answers about the target rather than about the link
-    // `resolve_list` has already looked at. A dangling link is a stale entry; a target behind a
-    // directory this launch may not traverse is the same answer as one hidden to defeat the mask,
-    // and is refused for the same reason.
-    let canon = candidate.canonicalize().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            NotMasked::Warn(format!("cannot resolve `{}` ({e})", candidate.display()))
-        } else {
-            NotMasked::Refuse(unreadable_refusal("resolve", candidate, &e))
-        }
-    })?;
-    if !canon.starts_with(root) {
-        return Err(NotMasked::Warn(format!(
-            "`{}` resolves to `{}`, outside the project — `[fs]` closes paths of the project it is \
-             declared in, and nothing else",
-            candidate.display(),
-            canon.display()
-        )));
-    }
-    if canon == root {
-        return Err(NotMasked::Warn(
-            "names the project root itself, which would close the whole tree".to_string(),
-        ));
-    }
-    let meta = std::fs::metadata(&canon).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            NotMasked::Warn(format!("cannot stat `{}` ({e})", canon.display()))
-        } else {
-            NotMasked::Refuse(unreadable_refusal("stat", &canon, &e))
-        }
-    })?;
-    let is_dir = meta.is_dir();
-    if dir_only && !is_dir {
-        return Err(NotMasked::Warn(format!(
-            "`{}` is not a directory, but the entry ends in `/`",
-            canon.display()
-        )));
-    }
+    let found = resolve_candidate(root, candidate);
+    let (path, is_dir) = judge(&found, candidate, dir_only)?;
     Ok(Some(Masked {
-        path: canon,
+        path: path.to_path_buf(),
         is_dir,
         pattern: entry.to_string(),
         builtin: false,
     }))
+}
+
+/// Resolve `candidate` and look at what it resolves to, stopping where [`judge`] has its answer:
+/// a path outside the project, or the project itself, is not looked at further.
+fn resolve_candidate(root: &Path, candidate: &Path) -> Resolution {
+    // Resolving follows the path, so it answers about the target rather than about the link
+    // [`look`] has already looked at.
+    let canon = match candidate.canonicalize() {
+        Ok(canon) => canon,
+        Err(e) => return Resolution::Unresolved(e),
+    };
+    if !canon.starts_with(root) {
+        return Resolution::Outside(canon);
+    }
+    if canon == root {
+        return Resolution::Root;
+    }
+    match std::fs::metadata(&canon) {
+        Ok(meta) => Resolution::Inside(canon, meta.is_dir()),
+        Err(e) => Resolution::Unstated(canon, e),
+    }
+}
+
+/// What [`admit`] makes of a resolution: the canonical path to mask and whether it is a directory,
+/// or why the candidate yields no mask. A dangling link is a stale entry; a target behind a
+/// directory this launch may not traverse is the same answer as one hidden to defeat the mask, and
+/// is refused for the same reason.
+fn judge<'a>(
+    found: &'a Resolution,
+    candidate: &Path,
+    dir_only: bool,
+) -> Result<(&'a Path, bool), NotMasked> {
+    match found {
+        Resolution::Unresolved(e) if e.kind() == io::ErrorKind::NotFound => Err(NotMasked::Warn(
+            format!("cannot resolve `{}` ({e})", candidate.display()),
+        )),
+        Resolution::Unresolved(e) => Err(NotMasked::Refuse(unreadable_refusal(
+            "resolve", candidate, e,
+        ))),
+        Resolution::Outside(canon) => Err(NotMasked::Warn(format!(
+            "`{}` resolves to `{}`, outside the project — `[fs]` closes paths of the project it is \
+             declared in, and nothing else",
+            candidate.display(),
+            canon.display()
+        ))),
+        Resolution::Root => Err(NotMasked::Warn(
+            "names the project root itself, which would close the whole tree".to_string(),
+        )),
+        Resolution::Unstated(canon, e) if e.kind() == io::ErrorKind::NotFound => Err(
+            NotMasked::Warn(format!("cannot stat `{}` ({e})", canon.display())),
+        ),
+        Resolution::Unstated(canon, e) => {
+            Err(NotMasked::Refuse(unreadable_refusal("stat", canon, e)))
+        }
+        Resolution::Inside(canon, is_dir) => {
+            if dir_only && !is_dir {
+                return Err(NotMasked::Warn(format!(
+                    "`{}` is not a directory, but the entry ends in `/`",
+                    canon.display()
+                )));
+            }
+            Ok((canon, *is_dir))
+        }
+    }
 }
 
 /// Warn about a masked file reachable under a second name.
@@ -5107,6 +5337,107 @@ mod tests {
         );
     }
 
+    /// The entries naming one directory read it once, and look once at each path in it they match,
+    /// however they spell the directory and whichever list they sit in: many wildcards over one
+    /// large directory cost one read of it, not one per entry.
+    #[test]
+    fn the_entries_naming_one_directory_read_it_once_and_look_once_at_each_path() {
+        let tmp = TmpDir::new();
+        let root = project(&tmp).canonicalize().unwrap();
+        std::os::unix::fs::symlink("certs", root.join("link")).unwrap();
+        let mut looked = Looked::default();
+        let e = expand_against(
+            &root,
+            &policy(
+                &["certs/*.pem", "certs/s*", "link/c*"],
+                &["certs/*", "nothing/*"],
+            ),
+            &[],
+            None,
+            |_| Vec::new(),
+            &mut looked,
+        );
+        assert!(e.refused.is_none(), "{:?}", e.refused);
+        let denied: Vec<&Path> = e.denied.iter().map(|m| m.path.as_path()).collect();
+        assert_eq!(
+            denied,
+            [root.join("certs/client.pem"), root.join("certs/server.pem")],
+            "what the entries close does not change"
+        );
+        // `certs` and the absent `nothing`, each read once; the two certificates, each looked at
+        // once, for the three entries that match them.
+        assert_eq!((looked.reads, looked.looks), (2, 2));
+    }
+
+    /// A listing is kept while an entry still to resolve names its directory, and no longer: one a
+    /// single entry names costs no more memory than reading it, and one several name is read once.
+    #[test]
+    fn a_listing_is_kept_only_while_an_entry_still_names_its_directory() {
+        let tmp = TmpDir::new();
+        let root = project(&tmp).canonicalize().unwrap();
+        let mut looked = Looked::default();
+        let e = expand_against(
+            &root,
+            &policy(&["secrets/*", "certs/*.pem", "certs/s*"], &[]),
+            &[],
+            None,
+            |_| Vec::new(),
+            &mut looked,
+        );
+        assert!(e.refused.is_none(), "{:?}", e.refused);
+        assert_eq!(e.denied.len(), 3);
+        // `secrets` read as it is matched, `certs` read once and kept for its second entry; neither
+        // is held once the expansion is done.
+        assert_eq!((looked.reads, looked.kept), (2, 1));
+        assert!(
+            looked.dirs.is_empty(),
+            "{:?}",
+            looked.dirs.keys().collect::<Vec<_>>()
+        );
+    }
+
+    /// A directory that cannot be read answers every entry naming it the way it answered the first:
+    /// an unreadable one refuses the launch and none of its entries reads as matching nothing, an
+    /// absent one has each of them say it matches nothing.
+    #[test]
+    fn a_directory_read_once_answers_each_entry_naming_it_as_it_answered_the_first() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = TmpDir::new();
+        let root = project(&tmp);
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.env"), b"SECRET").unwrap();
+        let entries = &["sub/*.env", "sub/*.key", "gone/*.env", "gone/*.key"][..];
+        std::fs::set_permissions(&sub, std::os::unix::fs::PermissionsExt::from_mode(0o000))
+            .unwrap();
+        let mut looked = Looked::default();
+        let hidden = expand_against(
+            &root,
+            &policy(entries, &[]),
+            &[],
+            None,
+            |_| Vec::new(),
+            &mut looked,
+        );
+        std::fs::set_permissions(&sub, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        assert!(hidden.refused.is_some(), "{:?}", hidden.warnings);
+        let nothing: Vec<&String> = hidden
+            .warnings
+            .iter()
+            .filter(|w| w.contains("matches nothing"))
+            .collect();
+        assert!(
+            nothing.len() == 2 && nothing.iter().all(|w| w.contains("`gone/")),
+            "the unreadable directory's entries must not read as stale, the absent one's must: \
+             {:?}",
+            hidden.warnings
+        );
+        assert_eq!(looked.reads, 2);
+    }
+
     #[test]
     fn an_entry_naming_a_link_into_an_unreadable_directory_refuses_the_launch() {
         // The third site: the link itself is there, so `symlink_metadata` succeeds and the entry
@@ -5820,7 +6151,15 @@ mod tests {
             (
                 "a commondir in the project's own repository",
                 "is present: git writes this file only",
-                expand_against(&root, &FsPolicy::default(), &[], None, |_| Vec::new()).refused,
+                expand_against(
+                    &root,
+                    &FsPolicy::default(),
+                    &[],
+                    None,
+                    |_| Vec::new(),
+                    &mut Looked::default(),
+                )
+                .refused,
             ),
             (
                 "a commondir that cannot be looked at",
@@ -9461,9 +9800,14 @@ mod tests {
         // otherwise.
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::write(root.join(".git/config"), b"[core]\n").unwrap();
-        let e = expand_against(&root, &FsPolicy::default(), &[], None, |root| {
-            vec![root.join("global.cfg")]
-        });
+        let e = expand_against(
+            &root,
+            &FsPolicy::default(),
+            &[],
+            None,
+            |root| vec![root.join("global.cfg")],
+            &mut Looked::default(),
+        );
         assert!(
             e.readonly
                 .iter()
@@ -9475,9 +9819,14 @@ mod tests {
             git_writable: Some(true),
             ..FsPolicy::default()
         };
-        let e = expand_against(&root, &lifted, &[], None, |root| {
-            vec![root.join("global.cfg")]
-        });
+        let e = expand_against(
+            &root,
+            &lifted,
+            &[],
+            None,
+            |root| vec![root.join("global.cfg")],
+            &mut Looked::default(),
+        );
         assert!(!e.readonly.iter().any(|m| m.path == root.join("global.cfg")));
     }
 
@@ -9498,9 +9847,14 @@ mod tests {
             let link = root.join(".gitconfig");
             let _ = std::fs::remove_file(&link);
             std::os::unix::fs::symlink(&target, &link).unwrap();
-            let e = expand_against(&root, &FsPolicy::default(), &[], None, |root| {
-                vec![root.join(".gitconfig")]
-            });
+            let e = expand_against(
+                &root,
+                &FsPolicy::default(),
+                &[],
+                None,
+                |root| vec![root.join(".gitconfig")],
+                &mut Looked::default(),
+            );
             let why = e.refused.expect("a link the cage can repoint refuses");
             assert!(why.contains(".gitconfig` is a symbolic link"), "{why}");
         }
