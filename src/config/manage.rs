@@ -83,9 +83,6 @@ pub(crate) enum NotTable {
     List,
     /// An array of tables, `[[header]]`, whose entries a dotted key does not reach.
     ArrayOfTables,
-    /// A table written inline, `app = { … }`, under which a verb that writes a table of its own
-    /// ([`layer_parent`]) has nowhere to put it.
-    Inline,
 }
 
 impl NotTable {
@@ -104,7 +101,6 @@ impl NotTable {
         match item {
             Some(Item::Value(Value::Array(_))) => Self::List,
             Some(Item::ArrayOfTables(_)) => Self::ArrayOfTables,
-            Some(Item::Value(Value::InlineTable(_))) => Self::Inline,
             Some(Item::Value(Value::String(mode))) => match promoter {
                 Some(by) if by.takes(mode.value()) => Self::Posture(by),
                 _ => Self::Value,
@@ -437,13 +433,6 @@ impl std::fmt::Display for ManageError {
                 parent = crate::diag::visible(parent),
                 k = crate::diag::visible(k),
                 verb = by.verb()
-            ),
-            ManageError::ParentNotTable(parent, k, NotTable::Inline) => write!(
-                f,
-                "{parent} is a table written inline, where {k} cannot be written as a table of its \
-                 own — give {parent} a header with `sbx config edit`",
-                parent = crate::diag::visible(parent),
-                k = crate::diag::visible(k)
             ),
             ManageError::ParentNotTable(parent, k, NotTable::List) => write!(
                 f,
@@ -1657,8 +1646,9 @@ pub(crate) fn add_egress_rule(
         NetCase::BareNonFiltering(p) => return Err(ManageError::NonFilteringPosture(p)),
         NetCase::Malformed(m) => return Err(ManageError::MalformedNetwork(m)),
         NetCase::Table => {
-            let t = parent["network"]
-                .as_table_mut()
+            let t = parent
+                .get_mut("network")
+                .and_then(Item::as_table_mut)
                 .expect("inspected as a regular table");
             // A `[network] mode = "shared"/"none"` table ignores the allow/deny lists at
             // resolution, so appending a rule would be inert — refuse it like the bare-string path,
@@ -1674,8 +1664,9 @@ pub(crate) fn add_egress_rule(
             push_outcome(arr, rule)
         }
         NetCase::Inline => {
-            let it = parent["network"]
-                .as_value_mut()
+            let it = parent
+                .get_mut("network")
+                .and_then(Item::as_value_mut)
                 .and_then(Value::as_inline_table_mut)
                 .expect("inspected as an inline table");
             refuse_non_filtering(it.get("mode").and_then(Value::as_str))?;
@@ -1764,8 +1755,9 @@ pub(crate) fn add_proc_rule(
         }
         ProcCase::Malformed(m) => return Err(ManageError::MalformedProc(m)),
         ProcCase::Table => {
-            let t = parent["proc"]
-                .as_table_mut()
+            let t = parent
+                .get_mut("proc")
+                .and_then(Item::as_table_mut)
                 .expect("inspected as a regular table");
             guard_proc_mode(t.get("mode").and_then(Item::as_str), list)?;
             let arr = t
@@ -1778,8 +1770,9 @@ pub(crate) fn add_proc_rule(
             push_outcome(arr, rule)
         }
         ProcCase::Inline => {
-            let it = parent["proc"]
-                .as_value_mut()
+            let it = parent
+                .get_mut("proc")
+                .and_then(Item::as_value_mut)
                 .and_then(Value::as_inline_table_mut)
                 .expect("inspected as an inline table");
             guard_proc_mode(it.get("mode").and_then(Value::as_str), list)?;
@@ -1913,8 +1906,9 @@ pub(crate) fn add_learned_proc_rules(
         }
     };
     // Every shape is normalised to the table form, which is the one that can carry a list. A bare
-    // `proc = "enforce"` and an inline table both become `[proc]` with the learned posture; whatever
-    // else they held is carried over, so a `deny` list written by hand survives the promotion.
+    // `proc = "enforce"` and an inline table both become `[proc]` with the learned posture (inline
+    // itself under an app written inline, where `insert` converts it); whatever else they held is
+    // carried over, so a `deny` list written by hand survives the promotion.
     let existing = match parent.get("proc") {
         Some(Item::Value(v)) if v.is_inline_table() => v
             .as_inline_table()
@@ -2079,8 +2073,9 @@ pub(crate) fn add_fs_mask(
             AddOutcome::Added { created_mode: None }
         }
         Some(Item::Table(_)) => {
-            let t = parent["fs"]
-                .as_table_mut()
+            let t = parent
+                .get_mut("fs")
+                .and_then(Item::as_table_mut)
                 .expect("inspected as a regular table");
             let arr = t
                 .entry(list.key())
@@ -2092,8 +2087,9 @@ pub(crate) fn add_fs_mask(
             push_outcome(arr, entry)
         }
         Some(Item::Value(v)) if v.is_inline_table() => {
-            let it = parent["fs"]
-                .as_value_mut()
+            let it = parent
+                .get_mut("fs")
+                .and_then(Item::as_value_mut)
                 .and_then(Value::as_inline_table_mut)
                 .expect("inspected as an inline table");
             let arr = it
@@ -2286,20 +2282,23 @@ fn refuse_non_filtering(mode: Option<&str>) -> Result<(), ManageError> {
 }
 
 /// The table where a baseline-or-app field (`network`, `proc`, …) lives: the document root for the
-/// baseline, or the `[app.<name>]` table (created if absent) for an app overlay.
+/// baseline, or the `[app.<name>]` table (created if absent, under a header or written inline) for
+/// an app overlay.
 fn layer_parent<'a>(
     doc: &'a mut DocumentMut,
     app: Option<&str>,
     field: &str,
-) -> Result<&'a mut Table, ManageError> {
+) -> Result<&'a mut dyn TableLike, ManageError> {
     match app {
         None => Ok(doc.as_table_mut()),
         Some(name) => {
             // Create the `[app]` and `[app.<name>]` parents as *implicit* tables so a fresh one
             // prints no empty header — only the `[app.<name>.network]` we fill renders. An existing
-            // table is left as-is (its own contents decide whether its header shows). One that is
-            // no table under a header is refused by what it holds ([`NotTable`]), naming the field
-            // the verb was writing.
+            // table is left as-is (its own contents decide whether its header shows), and one
+            // written inline is descended like a header one, as the loader reads both: what is
+            // written under it is converted to the inline form by [`TableLike::insert`]. One that
+            // is no table is refused by what it holds ([`NotTable`]), naming the field the verb
+            // was writing.
             let target = format!("app.{name}.{field}");
             let root = doc.as_table_mut();
             if !root.contains_key("app") {
@@ -2308,14 +2307,14 @@ fn layer_parent<'a>(
             let held = NotTable::of(root.get("app"), &["app".to_string()]);
             let apps = root
                 .get_mut("app")
-                .and_then(Item::as_table_mut)
+                .and_then(Item::as_table_like_mut)
                 .ok_or_else(|| ManageError::ParentNotTable("app".into(), target.clone(), held))?;
             if !apps.contains_key(name) {
                 apps.insert(name, Item::Table(implicit_table()));
             }
             let held = NotTable::of(apps.get(name), &["app".to_string(), name.to_string()]);
             apps.get_mut(name)
-                .and_then(Item::as_table_mut)
+                .and_then(Item::as_table_like_mut)
                 .ok_or_else(|| ManageError::ParentNotTable(format!("app.{name}"), target, held))
         }
     }
@@ -4156,7 +4155,8 @@ mod tests {
     /// learned rule set, `sbx fs deny -a`) refuses an `app` or an `app.<name>` that is no table
     /// under a header by what it holds and the field it was writing, sending the user to the
     /// editor: a refusal that called a single value "not a single value", or that named the verb
-    /// the user had just run, sent them nowhere.
+    /// the user had just run, sent them nowhere. A table written inline is no such refusal: see
+    /// [`a_rule_verb_writes_under_an_app_written_inline`].
     #[test]
     fn an_app_layer_that_is_no_table_is_named_by_what_it_holds() {
         let tmp = crate::testutil::TmpDir::new();
@@ -4164,15 +4164,9 @@ mod tests {
             ("app = 3\n", "app", NotTable::Value),
             ("app = [1]\n", "app", NotTable::List),
             ("[[app]]\nx = 1\n", "app", NotTable::ArrayOfTables),
-            ("app = { foo = { cmd = \"x\" } }\n", "app", NotTable::Inline),
             ("[app]\nfoo = 3\n", "app.foo", NotTable::Value),
             ("[app]\nfoo = [1]\n", "app.foo", NotTable::List),
             ("[[app.foo]]\nx = 1\n", "app.foo", NotTable::ArrayOfTables),
-            (
-                "[app]\nfoo = { cmd = \"x\" }\n",
-                "app.foo",
-                NotTable::Inline,
-            ),
         ];
         let rules = ["curl".to_string()];
         for (text, at, held) in shapes {
@@ -4199,7 +4193,7 @@ mod tests {
                 ),
                 (
                     "fs",
-                    add_fs_mask(&p, Some("foo"), FsList::Deny, "/srv/x").map(drop),
+                    add_fs_mask(&p, Some("foo"), FsList::Deny, ".env").map(drop),
                 ),
             ];
             for (field, refused) in writes {
@@ -4221,8 +4215,6 @@ mod tests {
                     !said.contains("sbx proc") && !said.contains("sbx fs"),
                     "{said}"
                 );
-                let inline = said.contains("written inline");
-                assert_eq!(inline, held == NotTable::Inline, "{said}");
                 assert!(!said.contains("not a single value"), "{said}");
             }
             assert_eq!(
@@ -4230,6 +4222,61 @@ mod tests {
                 text,
                 "nothing written"
             );
+        }
+    }
+
+    /// A rule verb aimed at an app declared inline, `[app]` with `foo = { cmd = "x" }` or
+    /// `app = { foo = { … } }`, writes its field under it in the inline form, keeping what the app
+    /// held: the loader reads such an app, so refusing it left a declared app no rule verb could
+    /// reach.
+    #[test]
+    fn a_rule_verb_writes_under_an_app_written_inline() {
+        let tmp = crate::testutil::TmpDir::new();
+        let rules = ["curl".to_string()];
+        for text in [
+            "[app]\nfoo = { cmd = \"x\" }\n",
+            "app = { foo = { cmd = \"x\" } }\n",
+        ] {
+            type Writer = fn(&Path, &[String]) -> Result<(), ManageError>;
+            let writers: [(&str, &str, &str, Writer); 4] = [
+                ("network", "allow", "a.example", |p, _| {
+                    add_egress_rule(
+                        p,
+                        Some("foo"),
+                        EgressList::Allow,
+                        "a.example",
+                        Inherited::Nothing,
+                    )
+                    .map(drop)
+                }),
+                ("proc", "deny", "curl", |p, _| {
+                    add_proc_rule(p, Some("foo"), ProcList::Deny, "curl").map(drop)
+                }),
+                ("proc", "allow", "curl", |p, rules| {
+                    add_learned_proc_rules(p, Some("foo"), rules).map(drop)
+                }),
+                ("fs", "deny", ".env", |p, _| {
+                    add_fs_mask(p, Some("foo"), FsList::Deny, ".env").map(drop)
+                }),
+            ];
+            for (field, list, entry, write) in writers {
+                let p = doc_at(tmp.path(), text);
+                write(&p, &rules).unwrap_or_else(|e| panic!("{text:?} {field}: {e}"));
+                let after = std::fs::read_to_string(&p).unwrap();
+                let doc: DocumentMut = after.parse().expect("the written file parses");
+                let app = doc["app"]["foo"]
+                    .as_table_like()
+                    .expect("app foo is a table");
+                assert_eq!(app.get("cmd").and_then(Item::as_str), Some("x"), "{after}");
+                let held = app
+                    .get(field)
+                    .and_then(Item::as_table_like)
+                    .and_then(|t| t.get(list))
+                    .and_then(Item::as_array)
+                    .unwrap_or_else(|| panic!("{field}.{list} under app foo:\n{after}"));
+                assert!(held.iter().any(|v| v.as_str() == Some(entry)), "{after}");
+                assert!(!after.contains("[app.foo"), "kept inline:\n{after}");
+            }
         }
     }
 
@@ -6047,8 +6094,6 @@ mod tests {
             ManageError::ParentNotTable("p".into(), odd(), NotTable::Posture(Promoter::Egress)),
             ManageError::ParentNotTable(odd(), "k".into(), NotTable::Posture(Promoter::Exec)),
             ManageError::ParentNotTable("p".into(), odd(), NotTable::Posture(Promoter::Exec)),
-            ManageError::ParentNotTable(odd(), "k".into(), NotTable::Inline),
-            ManageError::ParentNotTable("p".into(), odd(), NotTable::Inline),
             ManageError::ParentNotTable(odd(), "k".into(), NotTable::List),
             ManageError::ParentNotTable("p".into(), odd(), NotTable::List),
             ManageError::ParentNotTable(odd(), "k".into(), NotTable::ArrayOfTables),
