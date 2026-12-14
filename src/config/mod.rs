@@ -3818,6 +3818,80 @@ fn warn_unknown_task_keys(
     }
 }
 
+/// The notes the loader prints for the unknown keys of the layer `raw`, read from the file labelled
+/// `file`, through its own reporters rather than a second list of fields: what a write names when
+/// it introduces such a key ([`crate::config::manage`]), since the load that would say so comes
+/// later and to a reader who may not run it.
+///
+/// It reaches the reporters the loader calls as functions: [`warn_unknown_keys`] for the top level
+/// and the tables it covers, [`warn_unknown_proc_keys`], [`warn_unknown_notify_keys`], the host
+/// secrets ([`secrets::warn_unknown_secret_keys`]), the tasks and their `inject`
+/// ([`warn_unknown_task_keys`]), and each inline app's own keys and tables
+/// ([`unknown_app_key_notes`]). It does not reach the ones written inside a validator: the
+/// `[network]` table's keys, `[apps]`, a `[broker.<name>]` table and a `[network.reserve]` entry.
+/// An inline `[bundle.<name>]` is left out because the loader ignores the whole table, and an
+/// unknown key under `[fs]` is no note: the loader stops a launch on it.
+fn unknown_key_notes(raw: &schema::RawConfig, file: &str) -> Vec<String> {
+    let mut notes = Vec::new();
+    warn_unknown_keys(&mut notes, file, raw);
+    if let Some(proc) = &raw.proc {
+        warn_unknown_proc_keys(&mut notes, file, proc);
+    }
+    if let Some(notify) = &raw.notify {
+        warn_unknown_notify_keys(&mut notes, file, notify);
+    }
+    if let Some(secret) = &raw.secret {
+        secrets::warn_unknown_secret_keys(&mut notes, file, "secret", &secret.hosts);
+    }
+    if let Some(task) = &raw.task {
+        warn_unknown_task_keys(&mut notes, file, task);
+    }
+    for (name, app) in &raw.app {
+        let source = apps::app_source(file, &crate::diag::visible(name));
+        notes.extend(unknown_app_key_notes(app, &source));
+    }
+    notes
+}
+
+/// [`unknown_key_notes`] for the bundle file `name` labelled `file`: the key a bundle does not have
+/// as the loader names it where an app pulls the bundle in ([`load::unknown_bundle_key`]), and its
+/// host secrets and tasks as any layer's.
+fn unknown_bundle_key_notes(bundle: &schema::RawBundle, name: &str, file: &str) -> Vec<String> {
+    let mut notes: Vec<String> = bundle
+        .rest
+        .keys()
+        .map(|key| load::unknown_bundle_key(name, key))
+        .collect();
+    if let Some(secret) = &bundle.secret {
+        secrets::warn_unknown_secret_keys(&mut notes, file, "secret", &secret.hosts);
+    }
+    if let Some(task) = &bundle.task {
+        warn_unknown_task_keys(&mut notes, file, task);
+    }
+    notes
+}
+
+/// [`unknown_key_notes`] for one app labelled `source`: an app declared inline in a config, or a
+/// global app's profile, whose fields sit at the top level of its file and whose own keys
+/// ([`apps::warn_unknown_app_keys`]) are not the baseline's.
+fn unknown_app_key_notes(app: &schema::RawApp, source: &str) -> Vec<String> {
+    let mut notes = Vec::new();
+    apps::warn_unknown_app_keys(&mut notes, source, &app.rest);
+    if let Some(proc) = &app.proc {
+        warn_unknown_proc_keys(&mut notes, source, proc);
+    }
+    if let Some(notify) = &app.notify {
+        warn_unknown_notify_keys(&mut notes, source, notify);
+    }
+    if let Some(secret) = &app.secret {
+        secrets::warn_unknown_secret_keys(&mut notes, source, "secret", &secret.hosts);
+    }
+    if let Some(task) = &app.task {
+        warn_unknown_task_keys(&mut notes, source, task);
+    }
+    notes
+}
+
 /// Fold one layer's `[ssh_agent] confirm` into the value and its origin, layers taken lowest
 /// first. The value ORs: a layer may ask for the prompt, none may remove it. The origin names the
 /// layer that decided the value: one asking for the prompt always does, one writing `false` does

@@ -1217,7 +1217,12 @@ fn global_app_source(name: &str) -> String {
 /// so a dropped app field reads as clearly as a baseline one. A project app is inline by
 /// construction: the profile directory is a sibling of the global config, never of a project's.
 pub(super) fn project_app_source(name: &str) -> String {
-    format!("{PROJECT_CONFIG} [app.{name}]")
+    app_source(PROJECT_CONFIG, name)
+}
+
+/// The warning source label for a field of an app declared inline in the config labelled `file`.
+pub(super) fn app_source(file: &str, name: &str) -> String {
+    format!("{file} [app.{name}]")
 }
 
 /// Add the project's `[apps.network]` rules to every app's network policy.

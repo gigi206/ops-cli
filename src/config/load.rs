@@ -986,7 +986,21 @@ pub(crate) fn profiles_dir() -> Option<PathBuf> {
 /// as they exist ([`crate::trust::canonicalize_existing_prefix`]), so a profile about to be written
 /// into a directory not made yet is still recognised as one.
 pub(crate) fn is_profile_file(path: &Path) -> bool {
-    match (profiles_dir(), path.parent()) {
+    in_config_dir(profiles_dir(), path)
+}
+
+/// The bundle `path` is when it names a file of [`bundles_dir`], by its file stem as the loader
+/// keys it, and `None` for any other file: the counterpart of [`is_profile_file`] for a bundle,
+/// asked the same way of the directory the path resolves to.
+pub(crate) fn bundle_file_name(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    in_config_dir(bundles_dir(), path).then(|| stem.to_string())
+}
+
+/// Whether `path` is a file of `dir`, resolved on both sides as far as they exist, for
+/// [`is_profile_file`] and [`bundle_file_name`].
+fn in_config_dir(dir: Option<PathBuf>, path: &Path) -> bool {
+    match (dir, path.parent()) {
         (Some(dir), Some(parent)) => {
             crate::trust::canonicalize_existing_prefix(&dir)
                 == crate::trust::canonicalize_existing_prefix(parent)

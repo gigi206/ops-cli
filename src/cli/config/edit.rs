@@ -412,6 +412,9 @@ pub(super) fn config_set(args: &[OsString]) -> ExitCode {
             };
             let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
             outln!("{}", render_config_write(verb, &key, &path, &pal));
+            for note in &written.notes {
+                diag::note(note);
+            }
             report_write_trust(
                 &path,
                 &key,
@@ -502,6 +505,9 @@ pub(super) fn config_list_edit(args: &[OsString], op: ListEdit) -> ExitCode {
                 "{}",
                 render_list_edit(done, preposition, entry, &key, &path, &pal)
             );
+            for note in &written.notes {
+                diag::note(note);
+            }
             report_write_trust(
                 &path,
                 &key,

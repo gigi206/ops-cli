@@ -363,6 +363,10 @@ impl AddOutcome {
 pub(crate) struct Written<T> {
     pub(crate) outcome: T,
     pub(crate) text: String,
+    /// The notes the load will print for the keys sbx does not know that this write introduced
+    /// ([`introduced_notes`]), for the caller to print now: empty for a write that introduced none,
+    /// and for every verb but `set` and `add`, the two that can write a key of the caller's naming.
+    pub(crate) notes: Vec<String>,
     /// The file's writer guard, held until the caller has attested to `text` ([`WriteGuard`]).
     pub(crate) writing: WriteGuard,
 }
@@ -848,8 +852,11 @@ fn commit(
             writing,
             outcome: SetOutcome::Unchanged,
             text: before.to_string(),
+            notes: Vec::new(),
         });
     }
+    let profile = super::load::is_profile_file(path);
+    let notes = introduced_notes(path, before, doc, profile);
     let text = write_doc(path, doc)?;
     Ok(Written {
         writing,
@@ -859,6 +866,7 @@ fn commit(
             SetOutcome::Updated
         },
         text,
+        notes,
     })
 }
 
@@ -889,6 +897,7 @@ pub(crate) fn add(path: &Path, key: &str, entry: &str) -> Result<Written<bool>, 
             writing,
             outcome: false,
             text: doc.to_string(),
+            notes: Vec::new(),
         });
     }
     // The entry takes its natural type, the same guess `set` makes for a single value: `forward` is
@@ -917,11 +926,13 @@ pub(crate) fn add(path: &Path, key: &str, entry: &str) -> Result<Written<bool>, 
             ));
         }
     }
+    let notes = introduced_notes(path, &before, &doc, profile);
     let text = write_doc(path, &doc)?;
     Ok(Written {
         writing,
         outcome: true,
         text,
+        notes,
     })
 }
 
@@ -946,6 +957,7 @@ pub(crate) fn remove(path: &Path, key: &str, entry: &str) -> Result<Written<bool
             writing,
             outcome: false,
             text: before,
+            notes: Vec::new(),
         });
     };
     remove_entry(list, idx);
@@ -957,6 +969,7 @@ pub(crate) fn remove(path: &Path, key: &str, entry: &str) -> Result<Written<bool
                 writing,
                 outcome: true,
                 text,
+                notes: Vec::new(),
             })
         }
         Err(detail) => Err(refusal_of(path, &before, &doc, key, detail)),
@@ -1375,6 +1388,47 @@ fn read_layer(
         ))
     })?;
     Ok((raw, Some(app)))
+}
+
+/// The notes the load will print for keys sbx does not know that `doc` holds and `before` did not:
+/// what this write introduced, for its caller to name now rather than leave to a load the writer
+/// may not run. A note, never a refusal: an unknown key is ignored so that a file written for a
+/// newer sbx still loads. The notes are the loader's own ([`super::unknown_key_notes`]), labelled
+/// with `path`. A profile's are its app's, whose `cmd` or `use` the baseline would call unknown,
+/// and a bundle file's its bundle's ([`super::unknown_bundle_key_notes`]), for the same reason: a
+/// bundle's `allow` or `provision` sits at the top level of its file.
+///
+/// What `before` already held is not repeated, so a key from a newer sbx is not named again at
+/// every write; the two are counted rather than compared as sets, since one note can stand twice
+/// (two entries of a `[[secret."host"]]` with the same misspelling) and the second is still new. A
+/// `before` that does not read had no load to name its keys, so every note of `doc` is new.
+fn introduced_notes(path: &Path, before: &str, doc: &DocumentMut, profile: bool) -> Vec<String> {
+    let file = crate::diag::visible_path(path);
+    let bundle = super::load::bundle_file_name(path).map(|name| crate::diag::visible(&name));
+    let notes = |doc: &DocumentMut| {
+        let (raw, app) = read_layer(before, doc, profile).ok()?;
+        Some(match (&bundle, app) {
+            (Some(name), _) => super::schema::parse_bundle(doc.to_string().as_bytes())
+                .map(|bundle| super::unknown_bundle_key_notes(&bundle, name, &file))
+                .unwrap_or_default(),
+            (None, Some(app)) => super::unknown_app_key_notes(&app, &file),
+            (None, None) => super::unknown_key_notes(&raw, &file),
+        })
+    };
+    let Some(mut introduced) = notes(doc) else {
+        return Vec::new();
+    };
+    let held = before
+        .parse::<DocumentMut>()
+        .ok()
+        .and_then(|was| notes(&was))
+        .unwrap_or_default();
+    for note in held {
+        if let Some(at) = introduced.iter().position(|n| *n == note) {
+            introduced.remove(at);
+        }
+    }
+    introduced
 }
 
 /// One try of an edit that [`validate_layer`] turned down: the refusal, and whether the document
@@ -1920,6 +1974,7 @@ pub(crate) fn unset(path: &Path, key: &str) -> Result<Written<bool>, ManageError
             writing,
             outcome: false,
             text: doc.to_string(),
+            notes: Vec::new(),
         });
     };
     let existed = table.remove(leaf[0].as_str()).is_some();
@@ -1928,6 +1983,7 @@ pub(crate) fn unset(path: &Path, key: &str) -> Result<Written<bool>, ManageError
             writing,
             outcome: false,
             text: doc.to_string(),
+            notes: Vec::new(),
         });
     }
     let profile = super::load::is_profile_file(path);
@@ -1939,6 +1995,7 @@ pub(crate) fn unset(path: &Path, key: &str) -> Result<Written<bool>, ManageError
         writing,
         outcome: true,
         text,
+        notes: Vec::new(),
     })
 }
 
@@ -2096,6 +2153,7 @@ pub(crate) fn add_egress_rule(
         outcome,
         text,
         writing,
+        notes: Vec::new(),
     })
 }
 
@@ -2200,6 +2258,7 @@ pub(crate) fn add_proc_rule(
         outcome,
         text,
         writing,
+        notes: Vec::new(),
     })
 }
 
@@ -2357,6 +2416,7 @@ pub(crate) fn add_learned_proc_rules(
         outcome,
         text,
         writing,
+        notes: Vec::new(),
     })
 }
 
@@ -2515,6 +2575,7 @@ pub(crate) fn add_fs_mask(
         outcome,
         text,
         writing,
+        notes: Vec::new(),
     })
 }
 
@@ -5289,6 +5350,192 @@ mod tests {
                 "{err:?}"
             );
         }
+    }
+
+    /// A key sbx does not know is named by the write that introduces it, with the note the load
+    /// will print, in every table the loader names one for; a key the file already held is not
+    /// named again, and a write that introduces none says nothing.
+    #[test]
+    fn a_write_names_the_unknown_key_it_introduces_with_the_loaders_note() {
+        let tmp = crate::testutil::TmpDir::new();
+        let base = "[secret.\"h.example\"]\nfrom = \"env://Y\"\n[task.t]\ncmd = [\"true\"]\n\
+                    [task.t.inject.\"h.example\"]\nfrom = \"env://Y\"\n[app.my]\ncmd = \"my\"\n\
+                    [app.my.secret.\"h.example\"]\nfrom = \"env://Y\"\n\
+                    [app.my.task.at]\ncmd = [\"true\"]\n";
+        let cases = [
+            ("gpuu", "true", "unknown key `gpuu` — sbx does not know"),
+            (
+                "limits.memory_maxx",
+                "\"1G\"",
+                "unknown key `memory_maxx` under `[limits]`",
+            ),
+            (
+                "secret.defaults.typo",
+                "1",
+                "unknown key `typo` under `[secret.defaults]`",
+            ),
+            ("proc.mdoe", "enforce", "unknown key `mdoe` in `[proc]`"),
+            ("notify.typo", "1", "unknown key `typo` in `[notify]`"),
+            (
+                r#"secret."h.example".heder"#,
+                "X",
+                r#"`heder` under `[secret."h.example"]`"#,
+            ),
+            ("task.t.cmdd", "x", "unknown key `cmdd` under `[task.t]`"),
+            (
+                r#"task.t.inject."h.example".heder"#,
+                "X",
+                r#"`heder` under `[task.t.inject."h.example"]`"#,
+            ),
+            (
+                "app.my.cmdd",
+                "z",
+                "[app.my]: ignoring unknown key `cmdd` — sbx does not know",
+            ),
+            (
+                "app.my.notify.typo",
+                "1",
+                "[app.my]: ignoring unknown key `typo` in `[notify]`",
+            ),
+            (
+                "app.my.task.at.cmdd",
+                "x",
+                "[app.my]: ignoring unknown key `cmdd` under `[task.at]`",
+            ),
+            (
+                "app.my.proc.mdoe",
+                "enforce",
+                "[app.my]: ignoring unknown key `mdoe` in `[proc]`",
+            ),
+            (
+                r#"app.my.secret."h.example".heder"#,
+                "X",
+                r#"[app.my]: ignoring unknown key `heder` under `[secret."h.example"]`"#,
+            ),
+        ];
+        for (key, value, note) in cases {
+            let p = doc_at(tmp.path(), base);
+            let written = set(&p, key, value).unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert_eq!(written.notes.len(), 1, "{key}: {:?}", written.notes);
+            assert!(
+                written.notes[0].contains(note),
+                "{key}: {:?}",
+                written.notes
+            );
+            let file = crate::diag::visible_path(&p);
+            assert!(
+                written.notes[0].starts_with(&file),
+                "{key}: {:?}",
+                written.notes
+            );
+            // The key the file now holds is not named again by the next write.
+            let again = set(&p, "gpu", "true").unwrap();
+            assert!(again.notes.is_empty(), "{key}: {:?}", again.notes);
+        }
+        let p = doc_at(tmp.path(), "");
+        let added = add(&p, "gpuu", "x").unwrap();
+        assert!(added.outcome);
+        assert_eq!(added.notes.len(), 1, "{:?}", added.notes);
+        assert!(
+            added.notes[0].contains("unknown key `gpuu`"),
+            "{:?}",
+            added.notes
+        );
+        let p = doc_at(tmp.path(), "");
+        assert!(set(&p, "gpu", "true").unwrap().notes.is_empty());
+        assert!(add(&p, "binds", "/srv").unwrap().notes.is_empty());
+    }
+
+    /// A bundle file is read as its bundle and a profile as its app, at their place in the config
+    /// directory: a field only they carry is no note, and a key they do not have is named the way
+    /// the loader names it.
+    #[test]
+    fn a_bundle_file_and_a_profile_are_noted_as_the_loader_reads_them() {
+        let home = crate::testutil::TmpDir::new();
+        let _lock = crate::testutil::env_lock();
+        let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let base = "[packages]\nx = \"mise:x\"\n[secret.\"h.example\"]\nfrom = \"env://Y\"\n\
+                    [task.t]\ncmd = [\"true\"]\n";
+        let bundles = home.path().join("sbx/bundles");
+        std::fs::create_dir_all(&bundles).unwrap();
+        let p = bundles.join("b.toml");
+        let file = crate::diag::visible_path(&p);
+        for key in ["allow", "deny", "accepts_fresh_releases"] {
+            std::fs::write(&p, base).unwrap();
+            let added = add(&p, key, "x.test").unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert!(added.notes.is_empty(), "{key}: {:?}", added.notes);
+        }
+        for (key, note) in [
+            ("cmd", "bundle `b`: ignoring unknown key `cmd`".to_string()),
+            (
+                r#"secret."h.example".heder"#,
+                format!(r#"{file}: ignoring unknown key `heder` under `[secret."h.example"]`"#),
+            ),
+            (
+                "task.t.cmdd",
+                format!("{file}: ignoring unknown key `cmdd` under `[task.t]`"),
+            ),
+        ] {
+            std::fs::write(&p, base).unwrap();
+            let written = set(&p, key, "x").unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert_eq!(written.notes.len(), 1, "{key}: {:?}", written.notes);
+            assert!(
+                written.notes[0].starts_with(&note),
+                "{key}: {:?}",
+                written.notes
+            );
+        }
+
+        let apps = home.path().join("sbx/apps");
+        std::fs::create_dir_all(&apps).unwrap();
+        let p = apps.join("my.toml");
+        std::fs::write(&p, "cmd = \"my\"\n").unwrap();
+        assert!(set(&p, "home_scope", "project").unwrap().notes.is_empty());
+        let written = set(&p, "cmdd", "z").unwrap();
+        assert_eq!(written.notes.len(), 1, "{:?}", written.notes);
+        let file = crate::diag::visible_path(&p);
+        assert!(
+            written.notes[0].starts_with(&format!("{file}: ignoring unknown key `cmdd`")),
+            "{:?}",
+            written.notes
+        );
+    }
+
+    /// The notes are counted, not compared as sets: a second entry carrying a misspelling the first
+    /// already had introduces one. A profile is read as its app, so its own fields are known; and a
+    /// file the loader refused before the write had no load to name its keys, so the write names
+    /// them all.
+    #[test]
+    fn the_notes_a_write_introduces_are_counted_and_read_the_way_the_loader_reads_the_file() {
+        let doc = |text: &str| text.parse::<DocumentMut>().unwrap();
+        let one = "[[secret.\"h.example\"]]\nfrom = \"env://A\"\ntypo = 1\n\
+                   [[secret.\"h.example\"]]\nfrom = \"env://B\"\n";
+        let two = "[[secret.\"h.example\"]]\nfrom = \"env://A\"\ntypo = 1\n\
+                   [[secret.\"h.example\"]]\nfrom = \"env://B\"\ntypo = 1\n";
+        let new = introduced_notes(Path::new("f.toml"), one, &doc(two), false);
+        assert_eq!(new.len(), 1, "{new:?}");
+        assert!(new[0].contains("`typo`"), "{new:?}");
+        assert!(introduced_notes(Path::new("f.toml"), two, &doc(two), false).is_empty());
+
+        let profile = "cmd = \"my\"\nuse = [\"b\"]\ncmdd = \"z\"\n";
+        let new = introduced_notes(
+            Path::new("apps/my.toml"),
+            "cmd = \"my\"\n",
+            &doc(profile),
+            true,
+        );
+        assert_eq!(new.len(), 1, "{new:?}");
+        assert!(
+            new[0].starts_with("apps/my.toml: ignoring unknown key `cmdd`"),
+            "{new:?}"
+        );
+        assert!(new[0].contains("on an app"), "{new:?}");
+
+        let refused = "gpuu = 1\n[fs]\nreadonly = \"x\"\n";
+        let repaired = "gpuu = 1\n[fs]\nreadonly = [\"x\"]\n";
+        let new = introduced_notes(Path::new("f.toml"), refused, &doc(repaired), false);
+        assert_eq!(new.len(), 1, "{new:?}");
+        assert!(new[0].contains("`gpuu`"), "{new:?}");
     }
 
     /// A `from` the file alone shows the loader cannot read is refused at the write, in every table
