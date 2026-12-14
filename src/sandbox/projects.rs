@@ -316,25 +316,36 @@ fn registry_or_note(
 /// host-side filesystem work — no sandbox, no nix.
 ///
 /// A data directory with no `projects/` yet holds no tree, and answers with none. One that cannot
-/// be read is an error: an empty listing would say there is nothing to reclaim.
+/// be read or listed whole, or holds an entry whose type cannot be read, is an error naming the
+/// place: a short listing would say there is less to reclaim
+/// ([`super::inspect::project_trees_read_by`]).
 fn collect_project_trees(layout: &crate::store::Layout) -> std::io::Result<Vec<ProjectTreeView>> {
+    collect_project_trees_read_by(layout, |dir| std::fs::read_dir(dir))
+}
+
+/// [`collect_project_trees`], with `read_dir` listing `projects/`: where a test cuts the listing
+/// short, as std's `ReadDir` does on an error, or makes the type of an entry fail to be read.
+fn collect_project_trees_read_by<I, E>(
+    layout: &crate::store::Layout,
+    read_dir: impl Fn(&std::path::Path) -> std::io::Result<I>,
+) -> std::io::Result<Vec<ProjectTreeView>>
+where
+    I: Iterator<Item = std::io::Result<E>>,
+    E: super::gc::ListedEntry,
+{
     // A listing answers rather than deletes, so an unreadable registry is reported and the rows are
     // still rendered — with the liveness column saying `unknown` instead of claiming `idle`, which
     // is what nothing checked. The error goes to stderr, where `sbx projects --json | jq` does not
     // read it.
     let live_ids = registry_or_note(super::launch::session_housekeeping(layout), "projects");
     let current = crate::current_project_id();
-    let projects_dir = layout.data_dir().join("projects");
     // Read once for every tree: each one is sized against the same shared store and on the same
     // filesystem.
     let reclaim = super::gc::Reclaim::for_layout(layout);
-    let mut rows: Vec<ProjectTreeView> = match std::fs::read_dir(&projects_dir) {
-        Ok(rd) => rd
-            .flatten()
-            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-            .map(|e| {
-                let dir = e.path();
-                let id = e.file_name().to_string_lossy().into_owned();
+    let mut rows: Vec<ProjectTreeView> =
+        super::inspect::project_trees_read_by(layout.data_dir(), read_dir)?
+            .into_iter()
+            .map(|(id, dir)| {
                 let class = super::gc::classify_tree(&dir, live_ids.as_ref());
                 let (total, parts) =
                     super::gc::tree_usage_parts(&dir, &[super::gc::seeded_store(&dir)]);
@@ -351,10 +362,7 @@ fn collect_project_trees(layout: &crate::store::Layout) -> std::io::Result<Vec<P
                     project: class.project_path.map(|p| p.display().to_string()),
                 }
             })
-            .collect(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(e),
-    };
+            .collect();
     rows.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(rows)
 }
@@ -827,7 +835,7 @@ pub(crate) fn projects_list(json: bool, pal: &crate::style::Palette) -> ExitCode
         Ok(rows) => rows,
         Err(e) => {
             crate::diag::error(&format!(
-                "sbx projects: cannot read {} ({e}), so the trees in it cannot be listed.",
+                "sbx projects: {e}, so the trees in {} cannot be listed.",
                 crate::diag::visible_path(&layout.data_dir().join("projects"))
             ));
             return ExitCode::FAILURE;
@@ -1483,6 +1491,42 @@ mod projects_rm_tests {
 
 #[cfg(test)]
 mod projects_list_tests {
+    /// A listing of `projects/` cut short, as std's `ReadDir` ends at its first error, and an entry
+    /// whose type cannot be read fail the listing by name, rather than leave the trees behind them
+    /// out of it; an entry gone since it was listed is passed over.
+    #[test]
+    fn a_projects_listing_not_read_whole_fails_by_name() {
+        use crate::sandbox::gc::listing_doubles::{listing_cut_in, listing_untyped_at};
+        let data = crate::testutil::TmpDir::new();
+        let layout = crate::store::Layout::under(data.path());
+        let projects = data.path().join("projects");
+        for id in ["p1", "p2"] {
+            std::fs::create_dir_all(projects.join(id)).unwrap();
+        }
+        let named = |read: std::io::Result<Vec<super::ProjectTreeView>>, at: &std::path::Path| {
+            let place = format!("cannot read {}", crate::diag::visible_path(at));
+            match read {
+                Ok(rows) => panic!("listed {} trees over {at:?}", rows.len()),
+                Err(e) => assert!(e.to_string().contains(&place), "{e}"),
+            }
+        };
+        let ids = |rows: Vec<super::ProjectTreeView>| -> Vec<String> {
+            rows.into_iter().map(|row| row.id).collect()
+        };
+        named(
+            super::collect_project_trees_read_by(&layout, listing_cut_in(projects.clone(), 1)),
+            &projects,
+        );
+        let p1 = projects.join("p1");
+        let denied = listing_untyped_at(p1.clone(), std::io::ErrorKind::PermissionDenied);
+        named(super::collect_project_trees_read_by(&layout, denied), &p1);
+        let gone = listing_untyped_at(p1, std::io::ErrorKind::NotFound);
+        let rows = super::collect_project_trees_read_by(&layout, gone).unwrap();
+        assert_eq!(ids(rows), ["p2"]);
+        let rows = super::collect_project_trees(&layout).unwrap();
+        assert_eq!(ids(rows), ["p1", "p2"]);
+    }
+
     /// A `projects/` directory that cannot be read fails the listing, rather than reading as a data
     /// directory with no trees in it; one that does not exist yet still lists none.
     #[test]

@@ -27,6 +27,10 @@ recorded project path, richer than [`sbx path`](path)'s `projects/` section, whi
 the size. The tree of the directory you are in is marked `*`. `sbx projects ls` is an
 accepted alias.
 
+When `projects/` cannot be read or listed whole, or an entry of it cannot be looked at, the
+listing names the place and fails, rather than show a table with trees missing from it and from
+its total.
+
 The project path is the one the tree's marker records, and a directory can be named anything.
 The listing, `show`, and the `rm --dead` and `--markerless` sweeps write it as
 [`sbx config show`](config) writes a value: a control character, a character that reorders a

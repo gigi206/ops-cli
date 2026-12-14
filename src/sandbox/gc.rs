@@ -1097,6 +1097,23 @@ pub(super) mod listing_doubles {
             Ok(entries.into_iter())
         }
     }
+
+    /// A `read_dir` that lists each directory as it is, except `failing`, whose listing gives its
+    /// first `kept` entries, then an entry that cannot be read (EIO), and nothing after it: the
+    /// shape std's `ReadDir` gives, which ends at its first error.
+    pub(in crate::sandbox) fn listing_cut_in(
+        failing: PathBuf,
+        kept: usize,
+    ) -> impl Fn(&Path) -> io::Result<std::vec::IntoIter<io::Result<std::fs::DirEntry>>> {
+        move |dir: &Path| {
+            let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect();
+            if dir == failing {
+                entries.truncate(kept);
+                entries.push(Err(io::Error::from_raw_os_error(libc::EIO)));
+            }
+            Ok(entries.into_iter())
+        }
+    }
 }
 
 /// The entries `read_dir` lists in `dir`, with an entry it could not read as an error naming `dir`,
@@ -3344,6 +3361,7 @@ fn sweep_runtime_dirs_with(
 
 #[cfg(test)]
 mod tests {
+    use super::listing_doubles::listing_cut_in;
     use super::*;
     use crate::testutil::TmpDir;
 
@@ -6693,23 +6711,6 @@ done"#,
             if dir == failing {
                 let at = entries.len().min(1);
                 entries.insert(at, Err(io::Error::from_raw_os_error(libc::EIO)));
-            }
-            Ok(entries.into_iter())
-        }
-    }
-
-    /// A `read_dir` that lists each directory as it is, except `failing`, whose listing gives its
-    /// first `kept` entries, then an entry that cannot be read (EIO), and nothing after it: the
-    /// shape std's `ReadDir` gives, which ends at its first error.
-    fn listing_cut_in(
-        failing: PathBuf,
-        kept: usize,
-    ) -> impl Fn(&Path) -> io::Result<std::vec::IntoIter<io::Result<std::fs::DirEntry>>> {
-        move |dir: &Path| {
-            let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect();
-            if dir == failing {
-                entries.truncate(kept);
-                entries.push(Err(io::Error::from_raw_os_error(libc::EIO)));
             }
             Ok(entries.into_iter())
         }

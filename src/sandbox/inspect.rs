@@ -307,7 +307,7 @@ fn project_trees(data_dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
 
 /// [`project_trees`], with `read_dir` listing `projects/`: where a test makes the type of an entry
 /// fail to be read, which std reads from the listing itself on every filesystem a test can set up.
-fn project_trees_read_by<I, E>(
+pub(super) fn project_trees_read_by<I, E>(
     data_dir: &Path,
     read_dir: impl Fn(&Path) -> io::Result<I>,
 ) -> io::Result<Vec<(String, PathBuf)>>
