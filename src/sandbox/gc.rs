@@ -2697,7 +2697,9 @@ fn runtime_entry_pid(name: &str, prefixes: &[&str]) -> Option<u32> {
 /// Best-effort throughout: an unreadable directory is skipped and a failed removal is not an error,
 /// because this is housekeeping and never a reason to fail the caller. A distribution lock that
 /// cannot be read is the exception that frees less, not more: no published tree is freed then
-/// ([`locked_distro_digests`]), and the warning says why. A removal that failed is
+/// ([`locked_distro_digests`]), and the warning says why. A tree whose markers cannot be read, or
+/// listed whole, is the other: it is not freed, since a live session's may be among them
+/// ([`sweep_distro_roots`]), and the warning names the directory. A removal that failed is
 /// left out of the returned vector instead, on the rule [`prune_rev_dirs`] states — these bytes are
 /// the freed total `sbx gc` prints, and a tree still on the disk must not be counted into it.
 pub(crate) fn sweep_distro_trees(
@@ -2763,7 +2765,16 @@ pub(crate) fn sweep_distro_trees(
             freed.push((name, usage.bytes));
             continue;
         }
-        let held = sweep_distro_roots(&path.join(distro_store::ROOTS_DIR), live_projects, prune);
+        let held =
+            match sweep_distro_roots(&path.join(distro_store::ROOTS_DIR), live_projects, prune) {
+                Ok(held) => held,
+                Err(e) => {
+                    crate::diag::warn(&format!(
+                        "sbx gc: {e}, so the unpacked distribution tree it is in is not freed"
+                    ));
+                    true
+                }
+            };
         let Some(locked) = &locked else {
             continue;
         };
@@ -2850,16 +2861,35 @@ fn locked_distro_digests(data_dir: &Path) -> io::Result<BTreeSet<String>> {
 
 /// Whether any marker in `roots` belongs to a project with a live session, removing the ones that
 /// do not when `prune` is set.
+///
+/// No `roots` directory holds nothing. One that cannot be read, or listed whole, is an error that
+/// names it ([`listed`]), which the caller reads as held: the marker it could not see may be a
+/// live session's, and the tree is then the one that session is running on.
 fn sweep_distro_roots(
     roots: &Path,
     live_projects: &std::collections::BTreeSet<String>,
     prune: bool,
-) -> bool {
-    let Ok(entries) = std::fs::read_dir(roots) else {
-        return false;
+) -> io::Result<bool> {
+    sweep_distro_roots_read_by(roots, live_projects, prune, |dir| std::fs::read_dir(dir))
+}
+
+/// [`sweep_distro_roots`], with `read_dir` listing `roots`: where a test cuts the listing short
+/// on an error, as std's `ReadDir` does, which no filesystem a test can set up yields.
+fn sweep_distro_roots_read_by<I>(
+    roots: &Path,
+    live_projects: &std::collections::BTreeSet<String>,
+    prune: bool,
+    read_dir: impl Fn(&Path) -> io::Result<I>,
+) -> io::Result<bool>
+where
+    I: Iterator<Item = io::Result<std::fs::DirEntry>>,
+{
+    let Some(entries) = listed(&read_dir, roots.to_path_buf())? else {
+        return Ok(false);
     };
     let mut held = false;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry?;
         let holder = entry.file_name().to_string_lossy().into_owned();
         if live_projects.contains(&holder) {
             held = true;
@@ -2867,7 +2897,7 @@ fn sweep_distro_roots(
             let _ = std::fs::remove_file(entry.path());
         }
     }
-    held
+    Ok(held)
 }
 
 /// The pid in a staging name built by [`distro_store::partial_staging_name`], or `None` for
@@ -6325,22 +6355,34 @@ done"#,
     }
 
     /// A `read_dir` that lists each directory as it is, except `failing`, in which an entry that
-    /// cannot be read (EIO) stands after the first real entry, or after the last when `last`: std's
-    /// `ReadDir` lists nothing after an error, which is that second shape. No filesystem a test can
-    /// set up yields such an entry.
+    /// cannot be read (EIO) stands after the first real entry, the rest listed after it. No
+    /// filesystem a test can set up yields such an entry, and std's `ReadDir` lists nothing after
+    /// one ([`listing_cut_in`]): this shape is the one a reader that skips an error gets right.
     fn listing_failing_in(
         failing: PathBuf,
-        last: bool,
     ) -> impl Fn(&Path) -> io::Result<std::vec::IntoIter<io::Result<std::fs::DirEntry>>> {
         move |dir: &Path| {
             let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect();
             if dir == failing {
-                let at = if last {
-                    entries.len()
-                } else {
-                    entries.len().min(1)
-                };
+                let at = entries.len().min(1);
                 entries.insert(at, Err(io::Error::from_raw_os_error(libc::EIO)));
+            }
+            Ok(entries.into_iter())
+        }
+    }
+
+    /// A `read_dir` that lists each directory as it is, except `failing`, whose listing gives its
+    /// first `kept` entries, then an entry that cannot be read (EIO), and nothing after it: the
+    /// shape std's `ReadDir` gives, which ends at its first error.
+    fn listing_cut_in(
+        failing: PathBuf,
+        kept: usize,
+    ) -> impl Fn(&Path) -> io::Result<std::vec::IntoIter<io::Result<std::fs::DirEntry>>> {
+        move |dir: &Path| {
+            let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect();
+            if dir == failing {
+                entries.truncate(kept);
+                entries.push(Err(io::Error::from_raw_os_error(libc::EIO)));
             }
             Ok(entries.into_iter())
         }
@@ -6378,25 +6420,24 @@ done"#,
             "projects/p2/apps/demo",
         ];
         let (trees, unlisted) =
-            app_trees_found_read_by(d, "demo", listing_failing_in(d.join("nowhere"), false));
+            app_trees_found_read_by(d, "demo", listing_failing_in(d.join("nowhere")));
         assert_eq!(
             (found(&trees), unlisted.len()),
             (all.map(String::from).to_vec(), 0)
         );
-        for last in [false, true] {
-            let (trees, unlisted) =
-                app_trees_found_read_by(d, "demo", listing_failing_in(projects.clone(), last));
-            assert_eq!(
-                found(&trees),
-                all,
-                "the trees found are kept (last: {last})"
-            );
+        for cut in [false, true] {
+            let (trees, unlisted) = if cut {
+                app_trees_found_read_by(d, "demo", listing_cut_in(projects.clone(), usize::MAX))
+            } else {
+                app_trees_found_read_by(d, "demo", listing_failing_in(projects.clone()))
+            };
+            assert_eq!(found(&trees), all, "the trees found are kept (cut: {cut})");
             let said: Vec<String> = unlisted.iter().map(ToString::to_string).collect();
             assert!(
                 said.len() == 1
                     && said[0].contains(&projects.display().to_string())
                     && said[0].contains(&eio),
-                "the listing is named with its error (last: {last}): {said:?}"
+                "the listing is named with its error (cut: {cut}): {said:?}"
             );
         }
         // A listing that cannot be started is named the same way, the global home still found.
@@ -6422,7 +6463,7 @@ done"#,
             d,
             "demo",
             &|_| {},
-            listing_failing_in(projects.clone(), true),
+            listing_cut_in(projects.clone(), usize::MAX),
         );
         let removed: Vec<PathBuf> = report.removed.iter().map(|h| h.path.clone()).collect();
         assert_eq!(found(&removed), all);
@@ -6447,7 +6488,7 @@ done"#,
         ] {
             mk_home(&d.join(home));
         }
-        let read = installed_app_homes_read_by(d, listing_failing_in(d.join("nowhere"), false))
+        let read = installed_app_homes_read_by(d, listing_failing_in(d.join("nowhere")))
             .expect("every entry was read");
         assert_eq!(
             read.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
@@ -6459,7 +6500,7 @@ done"#,
             d.join("projects"),
             d.join("projects/p1/apps"),
         ] {
-            match installed_app_homes_read_by(d, listing_failing_in(dir.clone(), false)) {
+            match installed_app_homes_read_by(d, listing_failing_in(dir.clone())) {
                 Err(e)
                     if e.to_string().contains(&dir.display().to_string())
                         && e.to_string()
@@ -6580,6 +6621,75 @@ done"#,
         let freed = sweep_distro_trees(data.path(), &BTreeSet::new(), true);
         assert_eq!(freed.len(), 1, "{freed:?}");
         assert!(!running.exists());
+    }
+
+    /// A tree whose markers cannot be read is neither freed nor reported as one a prune would free:
+    /// the marker it cannot see may be a live session's, on a tree no lock names any more.
+    #[test]
+    fn a_tree_whose_markers_cannot_be_read_is_not_freed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let data = TmpDir::new();
+        let running = distro_tree(data.path(), "a", &["proj0001"]);
+        distro_lock_at(&data.path().join("distro.lock"), "oci:x.io/a/b:latest", "d");
+        let live: BTreeSet<String> = ["proj0001".to_string()].into_iter().collect();
+        let roots = running.join("roots");
+        let set = |m| std::fs::set_permissions(&roots, std::fs::Permissions::from_mode(m));
+        set(0o000).unwrap();
+        if std::fs::read_dir(&roots).is_ok() {
+            set(0o700).unwrap();
+            skip_incapable!("running as root, which reads a directory its mode refuses");
+            return;
+        }
+        let previewed = sweep_distro_trees(data.path(), &live, false);
+        let freed = sweep_distro_trees(data.path(), &live, true);
+        set(0o700).unwrap();
+        assert!(previewed.is_empty(), "{previewed:?}");
+        assert!(freed.is_empty(), "{freed:?}");
+        assert!(running.join("rootfs/bin/sh").is_file());
+        assert!(roots.join("proj0001").exists());
+    }
+
+    /// The markers of a tree are read whole, or the tree is held: a listing cut short by an error,
+    /// before any marker or after all of them, and one that cannot be started, are an error that
+    /// names `roots/`. No `roots/` holds nothing.
+    #[test]
+    fn the_markers_of_a_tree_are_read_whole_or_it_is_held() {
+        let data = TmpDir::new();
+        let tree = distro_tree(data.path(), "a", &["dead0001", "live0001"]);
+        let roots = tree.join("roots");
+        let live: BTreeSet<String> = ["live0001".to_string()].into_iter().collect();
+        let eio = io::Error::from_raw_os_error(libc::EIO).to_string();
+        let names = |read: &io::Result<bool>, also: &str| {
+            read.as_ref().is_err_and(|e| {
+                e.to_string().contains(&roots.display().to_string()) && e.to_string().contains(also)
+            })
+        };
+        for kept in [0, 2] {
+            for prune in [false, true] {
+                let reader = listing_cut_in(roots.clone(), kept);
+                let read = sweep_distro_roots_read_by(&roots, &live, prune, reader);
+                assert!(
+                    names(&read, &eio),
+                    "cut after {kept} (prune: {prune}): {read:?}"
+                );
+                std::fs::write(roots.join("dead0001"), b"").unwrap();
+            }
+        }
+        let unopened =
+            |dir: &Path| -> io::Result<std::vec::IntoIter<io::Result<std::fs::DirEntry>>> {
+                if dir == roots {
+                    return Err(io::Error::from_raw_os_error(libc::EIO));
+                }
+                Ok(std::fs::read_dir(dir)?.collect::<Vec<_>>().into_iter())
+            };
+        let read = sweep_distro_roots_read_by(&roots, &live, true, unopened);
+        assert!(names(&read, &eio), "{read:?}");
+
+        // Read whole, the live marker holds the tree and the dead one goes on a prune.
+        assert!(sweep_distro_roots(&roots, &live, true).is_ok_and(|held| held));
+        assert!(!roots.join("dead0001").exists() && roots.join("live0001").exists());
+        let bare = distro_tree(data.path(), "b", &[]);
+        assert!(sweep_distro_roots(&bare.join("roots"), &live, true).is_ok_and(|held| !held));
     }
 
     #[test]

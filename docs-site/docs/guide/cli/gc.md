@@ -179,6 +179,9 @@ is kept when either of two things still points at it:
   against the set of live sessions, so one left by a cage that crashed holds nothing and is
   swept on the same pass.
 
+A tree whose markers cannot be read, or not all of them, is kept, and `sbx gc` names their
+directory on stderr: the marker of a live session may be the one it could not see.
+
 The consequence worth stating: rolling an image with [`sbx upgrade distro`](upgrade) during
 a long session never puts that session at risk. The tree it moved past is freed by the
 first reclaim after the session ends.
