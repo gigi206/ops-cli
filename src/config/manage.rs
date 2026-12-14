@@ -943,7 +943,8 @@ pub(crate) const RULE_LISTS: &[(&str, &str, &[&str])] = &[
 ];
 
 /// The `sbx` verb owning a rule list ([`RULE_LISTS`]), if `key` names one — matched on the tail so
-/// an app's own list (`app.demo.network.allow`) is caught alongside the baseline's.
+/// an app's own list (`app.demo.network.allow`) is caught alongside the baseline's. An app's list
+/// is named with the app (`net allow -a demo`), since the verb without it writes the baseline's.
 fn rule_list_verb(key: &str) -> Option<String> {
     for &(table, namespace, verbs) in RULE_LISTS {
         // The table name must be a whole segment: `anetwork.allow` names no `[network]` list.
@@ -953,7 +954,16 @@ fn rule_list_verb(key: &str) -> Option<String> {
             .map(|(_, tail)| tail)
             && let Some(verb) = verbs.iter().find(|v| **v == tail)
         {
-            return Some(format!("{namespace} {verb}"));
+            let app = split_key(key)
+                .ok()
+                .and_then(|segments| match segments.as_slice() {
+                    [app, name, _, _] if app == "app" => Some(name.clone()),
+                    _ => None,
+                });
+            return Some(match app {
+                Some(name) => format!("{namespace} {verb} -a {name}"),
+                None => format!("{namespace} {verb}"),
+            });
         }
     }
     None
@@ -4036,6 +4046,49 @@ mod tests {
         }
     }
 
+    /// `add` aimed at an app's rule list names the rule verb with that app: the verb without `-a`
+    /// writes the baseline's list, so the refusal sent the user to a rule for every app. The verb
+    /// it names is run on the same file and lands under the app.
+    #[test]
+    fn an_apps_rule_list_is_sent_to_the_rule_verb_with_its_app() {
+        let tmp = crate::testutil::TmpDir::new();
+        let text = "[app.demo]\ncmd = \"x\"\n[app.\"my.app\"]\ncmd = \"y\"\n";
+        for (key, verb) in [
+            ("network.allow", "net allow"),
+            ("app.demo.network.allow", "net allow -a demo"),
+            ("app.demo.proc.deny", "proc deny -a demo"),
+            ("app.\"my.app\".network.mute", "net mute -a my.app"),
+        ] {
+            let p = doc_at(tmp.path(), text);
+            let err = add(&p, key, "a.example").unwrap_err();
+            let ManageError::UseRuleVerb(_, named) = &err else {
+                panic!("{key}: {err}");
+            };
+            assert_eq!(named, verb, "{key}");
+            assert!(
+                err.to_string().contains(&format!("`sbx {verb} <rule>`")),
+                "{err}"
+            );
+        }
+        let p = doc_at(tmp.path(), text);
+        add_egress_rule(
+            &p,
+            Some("demo"),
+            EgressList::Allow,
+            "a.example",
+            Inherited::Nothing,
+        )
+        .expect("the verb it names, with its app");
+        let doc: DocumentMut = std::fs::read_to_string(&p).unwrap().parse().unwrap();
+        let allow = doc["app"]["demo"]["network"]["allow"]
+            .as_array()
+            .expect("under the app");
+        assert_eq!(
+            allow.iter().filter_map(Value::as_str).collect::<Vec<_>>(),
+            ["a.example"]
+        );
+    }
+
     /// A key on the way to the leaf that holds a single value is sent to the verb that promotes it
     /// only where one does: a bare `network` posture to `sbx net allow`, a bare `proc` mode to
     /// `sbx proc deny`, at the root or under an app, and any other single value to
@@ -5868,7 +5921,12 @@ mod tests {
         );
         assert_eq!(
             rule_list_verb("app.x.proc.deny").as_deref(),
-            Some("proc deny")
+            Some("proc deny -a x")
+        );
+        // Only an app's table names an app: another table's list keeps the bare verb.
+        assert_eq!(
+            rule_list_verb("x.y.network.allow").as_deref(),
+            Some("net allow")
         );
         assert_eq!(rule_list_verb("anetwork.allow"), None);
         assert_eq!(rule_list_verb("app.myproc.deny"), None);
