@@ -5951,6 +5951,22 @@ fn a_malformed_env_key_is_dropped() {
     assert!(r.warnings[0].contains("malformed env key"));
 }
 
+/// An `[env]` key and an `env://` source are held to what an environment can carry as a name, not
+/// to a shell's: a name no shell exports passes both, as the doc of each check says.
+#[test]
+fn a_name_no_shell_exports_passes_an_env_key_and_an_env_source() {
+    let r = resolve_no_plugins(raw(&[("1BAD", "x"), ("A B", "y")], &[]), None);
+    assert_eq!(get(&r.env, "1BAD"), Some("x"));
+    assert_eq!(get(&r.env, "A B"), Some("y"));
+    for name in ["1BAD", "A B"] {
+        let reff = format!("env://{name}");
+        assert!(
+            secrets::parse_secret_ref(&reff, &PluginRegistry::default()).is_ok(),
+            "{reff}"
+        );
+    }
+}
+
 #[test]
 fn is_valid_env_key_rejects_empty_equals_and_control() {
     assert!(is_valid_env_key("FOO_BAR"));

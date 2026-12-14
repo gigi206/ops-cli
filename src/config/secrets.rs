@@ -839,7 +839,10 @@ fn validate_plugin_locator(scheme: &str, locator: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// An `env` source from a variable name, validated as a usable shell variable name.
+/// An `env` source from a variable name, held to what an environment can carry as a name
+/// ([`is_valid_env_key`], the check an `[env]` key meets): non-empty, without `=` or a control
+/// character. A name no shell exports (`1BAD`, `A B`) passes, and resolves only when the host's
+/// environment carries it.
 fn env_source(var: &str) -> Result<SecretSource, String> {
     if !is_valid_env_key(var) {
         return Err(format!("`{var}` is not a valid environment variable name"));

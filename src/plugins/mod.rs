@@ -1685,10 +1685,11 @@ fn not_binding(raw: &str, var: &str) -> String {
     )
 }
 
-/// A POSIX-ish environment variable name: a non-empty run of letters, digits, and `_` not
-/// starting with a digit. Mirrors the config layer's env-key check so `allow_env` entries are
-/// held to the same bar — intentionally duplicated to keep the module self-contained; the two
-/// are simple and stable, and a drift would only loosen `allow_env`, not the security boundary.
+/// A POSIX-ish environment variable name: a non-empty run of letters, digits, and `_` not starting
+/// with a digit, what `allow_env`, `allow_env_paths` and a broker's `cage_env` and `cage_env_dir`
+/// are held to. Stricter than the config layer's check of an `[env]` key or an `env://` source,
+/// which refuses only what an environment cannot carry as a name (an empty one, `=`, a control
+/// character), so a name such as `1BAD` passes there and not here.
 fn is_valid_env_key(key: &str) -> bool {
     let mut chars = key.chars();
     match chars.next() {
