@@ -39,10 +39,10 @@ pub(crate) use gate::{is_trust_drop, untrusted_reason};
 pub(crate) use grants::{Grant, Risk, grants, mise_grants, sort_grants};
 pub(crate) use load::{
     Source, apps_using_bundle, bundles, bundles_dir, control_plane_pins, control_plane_root_of,
-    export_profile, is_profile_file, is_valid_bundle_name, load, load_as, load_scoped, net_groups,
-    net_groups_dir, nothing_to_export, profile_path, profiles_dir, read_bundle_fragment,
-    read_net_groups_fragment, sbx_control_plane_roots, undeclarable_app, undeclarable_apps,
-    validate_bundle, validate_group_file, validate_profile,
+    export_profile, is_global_config, is_profile_file, is_valid_bundle_name, load, load_as,
+    load_scoped, net_groups, net_groups_dir, nothing_to_export, profile_path, profiles_dir,
+    read_bundle_fragment, read_net_groups_fragment, sbx_control_plane_roots, undeclarable_app,
+    undeclarable_apps, validate_bundle, validate_group_file, validate_profile,
 };
 pub(crate) use overrides::{CliOverrides, Override};
 /// The command form a bundle's install step is written in. Named here only where a test
@@ -2678,11 +2678,7 @@ fn resolve(
                     // Only the global tables reach `resolve_brokers`, which reports its own
                     // unknown keys; a project table is folded into the bound one field by field,
                     // so a key misspelled here would otherwise be seen by nothing.
-                    for key in table.rest.keys() {
-                        warnings.push(format!(
-                            "{PROJECT_CONFIG}: ignoring unknown key `{key}` in `[broker.{name}]`"
-                        ));
-                    }
+                    warn_unknown_broker_keys(&mut warnings, PROJECT_CONFIG, &name, &table);
                     match broker_cfg.get_mut(&name) {
                         Some(bound) => {
                             // Only a project that actually wrote `allow` replaces the global
@@ -3833,17 +3829,27 @@ fn warn_unknown_task_keys(
 /// it introduces such a key ([`crate::config::manage`]), since the load that would say so comes
 /// later and to a reader who may not run it.
 ///
-/// It reaches the reporters the loader calls as functions: [`warn_unknown_keys`] for the top level
-/// and the tables it covers, [`warn_unknown_proc_keys`], [`warn_unknown_notify_keys`], the host
-/// secrets ([`secrets::warn_unknown_secret_keys`]), the tasks and their `inject`
+/// It reaches the reporters the loader calls: [`warn_unknown_keys`] for the top level and the
+/// tables it covers, the `[network]` table's keys and its reservations'
+/// ([`unknown_network_key_notes`]), each `[broker.<name>]` table ([`warn_unknown_broker_keys`]),
+/// `[apps]` ([`apps::warn_apps_section`], dropped whole from the `global` config and read key by
+/// key from any other), [`warn_unknown_proc_keys`], [`warn_unknown_notify_keys`], the host secrets
+/// ([`secrets::warn_unknown_secret_keys`]), the tasks and their `inject`
 /// ([`warn_unknown_task_keys`]), and each inline app's own keys and tables
-/// ([`unknown_app_key_notes`]). It does not reach the ones written inside a validator: the
-/// `[network]` table's keys, `[apps]`, a `[broker.<name>]` table and a `[network.reserve]` entry.
-/// An inline `[bundle.<name>]` is left out because the loader ignores the whole table, and an
-/// unknown key under `[fs]` is no note: the loader stops a launch on it.
-fn unknown_key_notes(raw: &schema::RawConfig, file: &str) -> Vec<String> {
+/// ([`unknown_app_key_notes`]). An inline `[bundle.<name>]` is left out because the loader ignores
+/// the whole table, and an unknown key under `[fs]` is no note: the loader stops a launch on it.
+fn unknown_key_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec<String> {
     let mut notes = Vec::new();
     warn_unknown_keys(&mut notes, file, raw);
+    if let Some(schema::NetworkField::Table(table)) = &raw.network {
+        unknown_network_key_notes(&mut notes, file, table);
+    }
+    for (name, table) in &raw.broker {
+        warn_unknown_broker_keys(&mut notes, file, name, table);
+    }
+    if let Some(section) = &raw.apps {
+        apps::warn_apps_section(&mut notes, file, section, global);
+    }
     if let Some(proc) = &raw.proc {
         warn_unknown_proc_keys(&mut notes, file, proc);
     }
@@ -3863,9 +3869,26 @@ fn unknown_key_notes(raw: &schema::RawConfig, file: &str) -> Vec<String> {
     notes
 }
 
+/// The notes the loader prints for the unknown keys of a `[network]` table labelled `source`: its
+/// own ([`validate::warn_unknown_network_keys`]), and each `[network.reserve."<entry>"]` key other
+/// than `by` ([`warn_unknown_reserve_keys`]), unless the table's own `mode` is `none` or `shared`,
+/// where the loader names the whole `reserve` table as inert instead.
+fn unknown_network_key_notes(notes: &mut Vec<String>, source: &str, table: &schema::NetworkTable) {
+    validate::warn_unknown_network_keys(notes, source, table);
+    if matches!(table.mode.as_deref(), Some("none" | "shared")) {
+        return;
+    }
+    for (entry, reserve) in &table.reserve {
+        warn_unknown_reserve_keys(notes, source, entry, reserve);
+    }
+}
+
 /// [`unknown_key_notes`] for the bundle file `name`, each note as the loader prints it where an app
 /// pulls the bundle in: the key a bundle does not have ([`load::unknown_bundle_key`]), and its host
-/// secrets' and tasks' unknown keys under the bundle's label ([`load::bundle_source`]).
+/// secrets' and tasks' unknown keys under the bundle's label ([`load::bundle_source`]). A key of
+/// one of the bundle's `reserve` entries is not named: the loader folds those entries into each app
+/// that pulls the bundle in and names the key under that app's label, which a write to the bundle
+/// cannot know.
 fn unknown_bundle_key_notes(bundle: &schema::RawBundle, name: &str) -> Vec<String> {
     let label = load::bundle_source(name);
     let mut notes: Vec<String> = bundle
@@ -3888,6 +3911,9 @@ fn unknown_bundle_key_notes(bundle: &schema::RawBundle, name: &str) -> Vec<Strin
 fn unknown_app_key_notes(app: &schema::RawApp, source: &str) -> Vec<String> {
     let mut notes = Vec::new();
     apps::warn_unknown_app_keys(&mut notes, source, &app.rest);
+    if let Some(schema::NetworkField::Table(table)) = &app.network {
+        unknown_network_key_notes(&mut notes, source, table);
+    }
     if let Some(proc) = &app.proc {
         warn_unknown_proc_keys(&mut notes, source, proc);
     }
@@ -4080,15 +4106,6 @@ fn mark_limit_origins(
     }
 }
 
-/// The global config's path, for a caller that has to recognise it rather than read it.
-///
-/// The one file trusted by location, alongside the profiles under [`profiles_dir`]: a verb that
-/// records or reports trust has to tell that pair apart from a project config, or it writes a
-/// marker no reader consults.
-pub(crate) fn global_config_path() -> Option<std::path::PathBuf> {
-    global_path()
-}
-
 /// The global config's resource limits, for the two answers that have no project context. Reads
 /// the global config — trusted by location — and validates its `[limits]`, discarding warnings:
 /// `doctor` surfaces availability, while `sbx config` is the project-aware, warning-bearing view.
@@ -4276,10 +4293,30 @@ fn parse_tcp_endpoint(endpoint: &str) -> Result<BrokerTarget, String> {
     Ok(BrokerTarget::Tcp { host, port })
 }
 
+/// Name each key a `[broker.<name>]` table carries that sbx does not know: the load's note, from
+/// the global config and from a project, and the one a write that introduces such a key prints
+/// ([`unknown_key_notes`]). The key and the table's name are written as [`crate::diag::visible`]
+/// writes them, so one that carries a line break cannot start a line.
+fn warn_unknown_broker_keys(
+    warnings: &mut Vec<String>,
+    source: &str,
+    name: &str,
+    table: &schema::RawBrokerConfig,
+) {
+    let name = crate::diag::visible(name);
+    for key in table.rest.keys() {
+        warnings.push(format!(
+            "{source}: ignoring unknown key `{}` in `[broker.{name}]`",
+            crate::diag::visible(key)
+        ));
+    }
+}
+
 /// Turn the layered `[broker.<name>]` tables into the bindings a launch acts on.
 ///
-/// Fail-closed and named at every step: a table that binds no socket, one whose socket does not
-/// expand or is not absolute, and one carrying an unknown key are each dropped with the reason.
+/// Fail-closed and named at every step: a table that binds no socket, and one whose socket does not
+/// expand or is not absolute, are each dropped with the reason. A key the table does not know is
+/// named ([`warn_unknown_broker_keys`]) and the broker kept, as an unknown key is everywhere else.
 /// Dropping is the safe direction here — a broker that does not start is a cage without that host
 /// resource, while a broker started against the wrong path is one pointed somewhere nobody chose.
 fn resolve_brokers(
@@ -4294,11 +4331,7 @@ fn resolve_brokers(
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     let mut out = Vec::new();
     for (name, table) in tables {
-        for key in table.rest.keys() {
-            warnings.push(format!(
-                "{GLOBAL_CONFIG}: ignoring unknown key `{key}` in `[broker.{name}]`"
-            ));
-        }
+        warn_unknown_broker_keys(warnings, GLOBAL_CONFIG, &name, &table);
         // The name reaches a filesystem path: a launch binds `<data>/broker/<pid>/<name>.sock`, and
         // that is the one socket family under the data directory whose width a user chooses. The
         // data-directory cap reserves a fixed budget for every family, so a name past this length
@@ -4560,6 +4593,24 @@ fn parse_shared_credential(
     kept
 }
 
+/// Name each key a `[network.reserve."<entry>"]` table carries other than `by`: the load's note,
+/// and the one a write that introduces such a key prints ([`unknown_key_notes`]).
+fn warn_unknown_reserve_keys(
+    warnings: &mut Vec<String>,
+    source_label: &str,
+    entry: &str,
+    table: &schema::RawReserve,
+) {
+    let shown = crate::diag::visible(entry);
+    for key in table.rest.keys() {
+        warnings.push(format!(
+            "{source_label}: ignoring unknown key `{}` under `[network.reserve.\"{shown}\"]` — a \
+             reservation reads `by` only",
+            crate::diag::visible(key)
+        ));
+    }
+}
+
 /// Parse the `[network.reserve]` table into the destinations it reserves for named programs. Each
 /// key classifies as an egress entry (`@group` included, one reservation per rule it expands to)
 /// and each `by` as a `[secret] by` does.
@@ -4583,13 +4634,7 @@ fn parse_reservations(
     let mut reserved: Vec<(String, crate::allowlist::Reservation)> = Vec::new();
     for (entry, table) in raw {
         let shown = crate::diag::visible(&entry);
-        for key in table.rest.keys() {
-            warnings.push(format!(
-                "{source_label}: ignoring unknown key `{}` under `[network.reserve.\"{shown}\"]` — \
-                 a reservation reads `by` only",
-                crate::diag::visible(key)
-            ));
-        }
+        warn_unknown_reserve_keys(warnings, source_label, &entry, &table);
         let mut reasons = Vec::new();
         match reservation_by(&table) {
             Err(reason) => reasons.push(reason),

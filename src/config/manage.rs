@@ -1549,12 +1549,13 @@ fn introduced_notes(
     shape: ConfigShape,
 ) -> Vec<String> {
     let file = crate::diag::visible_path(path);
+    let global = super::load::is_global_config(path);
     // A bundle and a group are keyed by the file stem, the name the loader's own note gives them.
     let name = crate::diag::visible(&path.file_stem().unwrap_or_default().to_string_lossy());
     let notes = |doc: &DocumentMut| {
         let (raw, read) = read_layer(before, doc, shape).ok()?;
         Some(match read {
-            ReadAs::Layer => super::unknown_key_notes(&raw, &file),
+            ReadAs::Layer => super::unknown_key_notes(&raw, &file, global),
             ReadAs::App(app) => super::unknown_app_key_notes(&app, &file),
             ReadAs::Bundle(bundle) => super::unknown_bundle_key_notes(&bundle, &name),
             ReadAs::Group(group) => group
@@ -5881,14 +5882,35 @@ mod tests {
 
     /// A key sbx does not know is named by the write that introduces it, with the note the load
     /// will print, in every table the loader names one for; a key the file already held is not
-    /// named again, and a write that introduces none says nothing.
+    /// named again, and a write that introduces none says nothing. The note is the one a trusted
+    /// load of the written file prints, and an `[apps]` written into the global config is named as
+    /// the whole table the global load drops.
     #[test]
     fn a_write_names_the_unknown_key_it_introduces_with_the_loaders_note() {
         let tmp = crate::testutil::TmpDir::new();
+        let _lock = crate::testutil::env_lock();
+        let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", tmp.path());
         let base = "[secret.\"h.example\"]\nfrom = \"env://Y\"\n[task.t]\ncmd = [\"true\"]\n\
                     [task.t.inject.\"h.example\"]\nfrom = \"env://Y\"\n[app.my]\ncmd = \"my\"\n\
                     [app.my.secret.\"h.example\"]\nfrom = \"env://Y\"\n\
-                    [app.my.task.at]\ncmd = [\"true\"]\n";
+                    [app.my.task.at]\ncmd = [\"true\"]\n[network]\nmode = \"allow\"\n\
+                    [network.reserve.\"e.example\"]\nby = [\"/usr/bin/x\"]\n";
+        let tail = |said: &str| said.split_once(": ").map(|(_, t)| t.to_string());
+        // What a trusted project's load of the file at `p` prints, each warning without its label.
+        let said_by_load = |p: &std::path::Path| -> Vec<String> {
+            let raw = super::super::schema::parse(&std::fs::read(p).unwrap()).unwrap();
+            let loaded = super::super::resolve(
+                Default::default(),
+                Some((raw, crate::trust::TrustState::Trusted)),
+                &crate::plugins::PluginRegistry::default(),
+            );
+            loaded
+                .warnings
+                .iter()
+                .chain(loaded.apps.values().flat_map(|app| app.warnings.iter()))
+                .filter_map(|w| tail(w))
+                .collect()
+        };
         let cases = [
             ("gpuu", "true", "unknown key `gpuu` — sbx does not know"),
             (
@@ -5939,6 +5961,28 @@ mod tests {
                 "X",
                 r#"[app.my]: ignoring unknown key `heder` under `[secret."h.example"]`"#,
             ),
+            (
+                "network.alow",
+                "x",
+                "ignoring unknown key `alow` under `[network]`",
+            ),
+            (
+                r#"network.reserve."e.example".byy"#,
+                "1",
+                r#"unknown key `byy` under `[network.reserve."e.example"]`"#,
+            ),
+            ("broker.b.typo", "1", "unknown key `typo` in `[broker.b]`"),
+            ("apps.netwrok", "x", "unknown key `netwrok` under `[apps]`"),
+            (
+                "apps.network.mode",
+                "allow",
+                "ignoring `mode` under `[apps.network]`",
+            ),
+            (
+                "app.my.network.alow",
+                "x",
+                "[app.my]: ignoring unknown key `alow` under `[network]`",
+            ),
         ];
         for (key, value, note) in cases {
             let p = doc_at(tmp.path(), base);
@@ -5955,10 +5999,101 @@ mod tests {
                 "{key}: {:?}",
                 written.notes
             );
+            // The note is the one the load of the written file prints, a trusted project's.
+            let said = said_by_load(&p);
+            assert!(
+                said.contains(&tail(&written.notes[0]).unwrap()),
+                "{key}: {:?} not among {said:?}",
+                written.notes
+            );
             // The key the file now holds is not named again by the next write.
             let again = set(&p, "gpu", "true").unwrap();
             assert!(again.notes.is_empty(), "{key}: {:?}", again.notes);
         }
+        // Under a posture that carries no rules the loader names the whole `reserve` table as
+        // inert, not its keys one by one, and neither does the write.
+        let p = doc_at(
+            tmp.path(),
+            "[network]\nmode = \"none\"\n[network.reserve.\"e.example\"]\nby = [\"/usr/bin/x\"]\n",
+        );
+        let written = set(&p, r#"network.reserve."e.example".byy"#, "1").unwrap();
+        assert!(written.notes.is_empty(), "{:?}", written.notes);
+        // A table that writes no `mode` of its own is read key by key, as the loader reads it.
+        let p = doc_at(
+            tmp.path(),
+            "[network.reserve.\"e.example\"]\nby = [\"/usr/bin/x\"]\n",
+        );
+        let written = set(&p, r#"network.reserve."e.example".byy"#, "1").unwrap();
+        assert_eq!(written.notes.len(), 1, "{:?}", written.notes);
+        assert!(
+            said_by_load(&p).contains(&tail(&written.notes[0]).unwrap()),
+            "{:?}",
+            written.notes
+        );
+        // A key, and a broker's name, are cited the way `diag::visible` writes them, so one that
+        // carries a line break starts no line of its own, in the note or in the load's warning.
+        let forged = "a\nsbx: note: forged";
+        for key in [
+            format!("apps.\"{forged}\""),
+            format!("apps.network.\"{forged}\""),
+            format!("network.\"{forged}\""),
+            format!("broker.\"{forged}\".typo"),
+            format!("broker.b.\"{forged}\""),
+        ] {
+            let p = doc_at(tmp.path(), base);
+            let written = set(&p, &key, "1").unwrap_or_else(|e| panic!("{key:?}: {e}"));
+            assert_eq!(written.notes.len(), 1, "{key:?}: {:?}", written.notes);
+            assert!(
+                written.notes[0].contains(r"a\x0asbx: note: forged")
+                    && !written.notes[0].contains('\n'),
+                "{key:?}: {:?}",
+                written.notes
+            );
+            assert!(
+                said_by_load(&p).contains(&tail(&written.notes[0]).unwrap()),
+                "{key:?}: {:?}",
+                written.notes
+            );
+        }
+        let global = tmp.path().join("sbx/sbx.toml");
+        let written = set(&global, "apps.netwrok", "x").unwrap();
+        let raw = super::super::schema::parse(&std::fs::read(&global).unwrap()).unwrap();
+        let loaded = super::super::resolve(raw, None, &crate::plugins::PluginRegistry::default());
+        assert_eq!(written.notes.len(), 1, "{:?}", written.notes);
+        assert!(
+            written.notes[0]
+                .contains("ignoring `[apps]` — it is read from a project's config only")
+                && loaded
+                    .warnings
+                    .iter()
+                    .any(|w| tail(w) == tail(&written.notes[0])),
+            "{:?} {:?}",
+            written.notes,
+            loaded.warnings
+        );
+        // The global config is told by the directory its path resolves to and by its own name, as
+        // the trust verb tells it: another spelling of it is the global config, and another file
+        // beside it is a layer like any other. The earlier write's guard is released first: a unit
+        // test roots the guard in the directory as spelled, and two spellings of it would each open
+        // the guard of the one file and wait on each other.
+        drop(written);
+        std::fs::remove_file(&global).unwrap();
+        let spelled = tmp.path().join("sbx/../sbx/sbx.toml");
+        let written = set(&spelled, "apps.netwrok", "x").unwrap();
+        assert!(
+            written.notes.len() == 1
+                && written.notes[0].contains("ignoring `[apps]` — it is read from a project's"),
+            "{:?}",
+            written.notes
+        );
+        let beside = tmp.path().join("sbx/other.toml");
+        let written = set(&beside, "apps.netwrok", "x").unwrap();
+        assert!(
+            written.notes.len() == 1
+                && written.notes[0].contains("ignoring unknown key `netwrok` under `[apps]`"),
+            "{:?}",
+            written.notes
+        );
         let p = doc_at(tmp.path(), "");
         let added = add(&p, "gpuu", "x").unwrap();
         assert!(added.outcome);

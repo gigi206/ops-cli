@@ -1040,8 +1040,20 @@ pub(crate) fn config_shape(path: &Path) -> ConfigShape {
     }
 }
 
+/// Whether `path` is the global config: a file of the directory it resolves to, as
+/// [`is_profile_file`] asks it, under the global config's own name. The one file trusted by
+/// location beside the profiles, so a verb that records or reports trust tells that pair apart from
+/// a project config rather than writing a marker no reader consults; and the one layer that reads
+/// no `[apps]` table.
+pub(crate) fn is_global_config(path: &Path) -> bool {
+    global_path().is_some_and(|global| {
+        global.file_name() == path.file_name()
+            && in_config_dir(global.parent().map(Path::to_path_buf), path)
+    })
+}
+
 /// Whether `path` is a file of `dir`, resolved on both sides as far as they exist, for
-/// [`is_profile_file`] and [`config_shape`].
+/// [`is_profile_file`], [`is_global_config`] and [`config_shape`].
 fn in_config_dir(dir: Option<PathBuf>, path: &Path) -> bool {
     match (dir, path.parent()) {
         (Some(dir), Some(parent)) => {

@@ -70,27 +70,10 @@ pub(crate) fn trust_cmd(args: Vec<OsString>) -> ExitCode {
 }
 
 /// Whether this path is one the loader trusts for being where it is: the global config, or a
-/// profile under the imported-app directory. Compared on the canonical parent, like the trust store
-/// keys, so a path reached through a symlinked home answers the same.
+/// profile under the imported-app directory. Each is asked of the directory the path resolves to,
+/// like the trust store keys, so a path reached through a symlinked home answers the same.
 fn trusted_by_location(path: &Path) -> bool {
-    // The parent goes through `trust::canonicalize_existing_prefix`, which names the current
-    // directory explicitly: the parent of a bare `claude.toml` is the empty path, which
-    // `canonicalize` refuses, so a name given from inside the config or `apps/` directory would
-    // otherwise stay relative and match neither location.
-    let canon = |p: &Path| {
-        p.parent()
-            .map(|d| trust::canonicalize_existing_prefix(d).join(p.file_name().unwrap_or_default()))
-    };
-    let this = canon(path);
-    if this.is_none() {
-        return false;
-    }
-    if let Some(global) = crate::config::global_config_path()
-        && canon(&global) == this
-    {
-        return true;
-    }
-    crate::config::is_profile_file(path)
+    config::is_global_config(path) || config::is_profile_file(path)
 }
 
 /// `sbx trust`'s parsed arguments.

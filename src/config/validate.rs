@@ -880,6 +880,23 @@ fn replaced_deny_fact(source_label: &str, whose: &str, whom: &str, entries: &[St
     )
 }
 
+/// Name each key a `[network]` table carries that sbx does not know: the load's note, and the one a
+/// write that introduces such a key prints ([`super::unknown_key_notes`]). The key is written as
+/// [`crate::diag::visible`] writes it, so one that carries a line break cannot start a line.
+pub(super) fn warn_unknown_network_keys(
+    warnings: &mut Vec<String>,
+    source_label: &str,
+    table: &NetworkTable,
+) {
+    for key in table.rest.keys() {
+        warnings.push(format!(
+            "{source_label}: ignoring unknown key `{}` under `[network]` — sbx does not know \
+             this field (check the spelling; a newer sbx's fields are ignored here on purpose)",
+            crate::diag::visible(key)
+        ));
+    }
+}
+
 /// Name every `[network]` field a non-filtering posture leaves inert, so a table that reads like a
 /// restriction is not taken for one.
 ///
@@ -967,12 +984,7 @@ pub(super) fn validate_network_table(
              in the global config; reference one from this layer with `@<name>`"
         ));
     }
-    for key in table.rest.keys() {
-        warnings.push(format!(
-            "{source_label}: ignoring unknown key `{key}` under `[network]` — sbx does not know \
-             this field (check the spelling; a newer sbx's fields are ignored here on purpose)"
-        ));
-    }
+    warn_unknown_network_keys(warnings, source_label, &table);
     // The default action: from an explicit `mode`, or — when omitted — inherited from the parent
     // layer. `none`/`shared` are non-filtering postures that carry no rules, so they return early.
     let action = match table.mode.as_deref() {

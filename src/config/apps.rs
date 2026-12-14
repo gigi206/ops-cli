@@ -1225,6 +1225,42 @@ pub(super) fn app_source(file: &str, name: &str) -> String {
     format!("{file} [app.{name}]")
 }
 
+/// Name what an `[apps]` table carries that is not applied: in the `global` config the whole table,
+/// read from a project's config only, and in a project each key the table and its `[apps.network]`
+/// do not take. The load's notes, and the ones a write that introduces such a key prints
+/// ([`super::unknown_key_notes`]). A key is written as [`crate::diag::visible`] writes it, so one
+/// that carries a line break cannot start a line.
+pub(super) fn warn_apps_section(
+    warnings: &mut Vec<String>,
+    source: &str,
+    section: &schema::RawApps,
+    global: bool,
+) {
+    if global {
+        warnings.push(format!(
+            "{source}: ignoring `[apps]` — it is read from a project's config only: a rule \
+             written there reaches every app launched from that project, so it belongs to the \
+             project that asks for it"
+        ));
+        return;
+    }
+    for key in section.rest.keys() {
+        warnings.push(format!(
+            "{source}: ignoring unknown key `{}` under `[apps]` — sbx does not know this \
+             field (check the spelling)",
+            crate::diag::visible(key)
+        ));
+    }
+    for key in section.network.iter().flat_map(|table| table.rest.keys()) {
+        warnings.push(format!(
+            "{source}: ignoring `{}` under `[apps.network]` — only `allow`, `deny` and \
+             `mute` are added to every app; an app's posture is its own, set in its profile or in \
+             `[app.<name>.network]`",
+            crate::diag::visible(key)
+        ));
+    }
+}
+
 /// Add the project's `[apps.network]` rules to every app's network policy.
 ///
 /// Applied once every app is resolved, so the addition lands on the policy the app ends up with:
@@ -1253,12 +1289,8 @@ pub(super) fn apply_apps_section(
     net_groups: &NetGroups,
     baseline_network: &NetworkPolicy,
 ) -> Vec<String> {
-    if global.is_some() {
-        warnings.push(format!(
-            "{GLOBAL_CONFIG}: ignoring `[apps]` — it is read from a project's config only: a rule \
-             written there reaches every app launched from that project, so it belongs to the \
-             project that asks for it"
-        ));
+    if let Some(global) = &global {
+        warn_apps_section(warnings, GLOBAL_CONFIG, global, true);
     }
     // `[app.network]` parses as an app named `network`, and an app reports against itself, so the
     // slip from `[apps.network]` would surface on a launch nobody makes. With no command from any
@@ -1272,22 +1304,10 @@ pub(super) fn apply_apps_section(
     let Some((section, state)) = project else {
         return Vec::new();
     };
-    for key in section.rest.keys() {
-        warnings.push(format!(
-            "{PROJECT_CONFIG}: ignoring unknown key `{key}` under `[apps]` — sbx does not know \
-             this field (check the spelling)"
-        ));
-    }
+    warn_apps_section(warnings, PROJECT_CONFIG, &section, false);
     let Some(table) = section.network else {
         return Vec::new();
     };
-    for key in table.rest.keys() {
-        warnings.push(format!(
-            "{PROJECT_CONFIG}: ignoring `{key}` under `[apps.network]` — only `allow`, `deny` and \
-             `mute` are added to every app; an app's posture is its own, set in its profile or in \
-             `[app.<name>.network]`"
-        ));
-    }
     if table.allow.is_empty() && table.deny.is_empty() && table.mute.is_empty() {
         return Vec::new();
     }
