@@ -138,6 +138,20 @@ impl Promoter {
     }
 }
 
+/// What a refused value's message sends the user to instead ([`ManageError::InvalidValue`]). A
+/// refusal never names the verb that produced it: `config add` refused an entry, so naming
+/// `config add` again sent the user round in a circle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Retry {
+    /// The editor, to see the type the field takes: no verb is known to take the value.
+    Edit,
+    /// `config add`: the key takes a list, and one holding the value alone passed the validation
+    /// (only `set` says so, by trial).
+    Add,
+    /// The rule verb that owns the list ([`RULE_LISTS`]), the one way a rule joins it.
+    RuleVerb(String),
+}
+
 /// A typed failure from a management operation. The CLI renders it (and picks an exit code); a
 /// front-end maps it to its own error shape.
 #[derive(Debug)]
@@ -184,7 +198,8 @@ pub(crate) enum ManageError {
     UseRuleVerb(String, String),
     /// The value would make the whole layer unparseable (a type the schema rejects), so the write
     /// was refused rather than committed — a committed invalid layer is silently dropped at load.
-    InvalidValue(String, String),
+    /// It carries what to do instead ([`Retry`]), which the verb that refused it chooses.
+    InvalidValue(String, String, Retry),
     /// The file is no longer what the admission of this trust-gated write read ([`admit_write`]),
     /// so the write was refused before anything was written or trusted.
     ChangedSinceChecked(PathBuf),
@@ -455,13 +470,24 @@ impl std::fmt::Display for ManageError {
                  `sbx config rm {k} <rule>` still removes one.",
                 k = crate::diag::visible(k)
             ),
-            ManageError::InvalidValue(k, detail) => write!(
-                f,
-                "the value for {k} is not valid there ({detail}) — nothing was written; \
-                 check the expected type with `sbx config edit`, or add one entry to a list with \
-                 `sbx config add`",
-                k = crate::diag::visible(k)
-            ),
+            ManageError::InvalidValue(k, detail, retry) => {
+                let k = crate::diag::visible(k);
+                write!(
+                    f,
+                    "the value for {k} is not valid there ({detail}) — nothing was written; "
+                )?;
+                match retry {
+                    Retry::Edit => write!(f, "check the expected type with `sbx config edit`"),
+                    Retry::Add => write!(
+                        f,
+                        "{k} takes a list: add the value as one entry with \
+                         `sbx config add {k} <entry>`"
+                    ),
+                    Retry::RuleVerb(verb) => {
+                        write!(f, "{k} is a rule list: add to it with `sbx {verb} <rule>`")
+                    }
+                }
+            }
             ManageError::DenyNeedsPosture => write!(
                 f,
                 "no filtering network posture is set, and a `deny` rule must not open one — set a \
@@ -766,15 +792,21 @@ pub(crate) fn set(path: &Path, key: &str, val: &str) -> Result<Written<SetOutcom
         let created = put_value(&mut doc, key, array)?;
         return match validate_layer(&before, &doc, super::load::is_profile_file(path)) {
             Ok(()) => commit(path, &doc, &before, created, writing),
-            Err(detail) => Err(ManageError::InvalidValue(key.to_string(), detail)),
+            Err(detail) => Err(ManageError::InvalidValue(
+                key.to_string(),
+                detail,
+                rule_list_verb(key).map_or(Retry::Edit, Retry::RuleVerb),
+            )),
         };
     }
     let created = put_value(&mut doc, key, scalar_value(val))?;
     if validate_layer(&before, &doc, super::load::is_profile_file(path)).is_err() {
         // The natural type broke the layer — write the value as a string instead.
         put_value(&mut doc, key, Value::from(val))?;
-        if let Err(detail) = validate_layer(&before, &doc, super::load::is_profile_file(path)) {
-            return Err(ManageError::InvalidValue(key.to_string(), detail));
+        let profile = super::load::is_profile_file(path);
+        if let Err(detail) = validate_layer(&before, &doc, profile) {
+            let retry = set_retry(&mut doc, &before, key, val, profile);
+            return Err(ManageError::InvalidValue(key.to_string(), detail, retry));
         }
     }
     commit(path, &doc, &before, created, writing)
@@ -851,7 +883,11 @@ pub(crate) fn add(path: &Path, key: &str, entry: &str) -> Result<Written<bool>, 
         let last = list.len() - 1;
         list.replace(last, entry);
         if let Err(detail) = validate_layer(&before, &doc, super::load::is_profile_file(path)) {
-            return Err(ManageError::InvalidValue(key.to_string(), detail));
+            return Err(ManageError::InvalidValue(
+                key.to_string(),
+                detail,
+                Retry::Edit,
+            ));
         }
     }
     let text = write_doc(path, &doc)?;
@@ -895,7 +931,11 @@ pub(crate) fn remove(path: &Path, key: &str, entry: &str) -> Result<Written<bool
                 text,
             })
         }
-        Err(detail) => Err(ManageError::InvalidValue(key.to_string(), detail)),
+        Err(detail) => Err(ManageError::InvalidValue(
+            key.to_string(),
+            detail,
+            Retry::Edit,
+        )),
     }
 }
 
@@ -941,6 +981,27 @@ pub(crate) const RULE_LISTS: &[(&str, &str, &[&str])] = &[
     ("network", "net", &["allow", "deny", "mute"]),
     ("proc", "proc", &["allow", "deny"]),
 ];
+
+/// What a refused `set` of `val` at `key` sends the user to ([`Retry`]): the rule verb that owns
+/// the list, `config add` when a list holding `val` alone is one the key takes, and the editor
+/// otherwise. The trial is made on the refused document, which is never written, with the same
+/// two guesses `add` makes for an entry: its natural type, then a string.
+fn set_retry(doc: &mut DocumentMut, before: &str, key: &str, val: &str, profile: bool) -> Retry {
+    if let Some(verb) = rule_list_verb(key) {
+        return Retry::RuleVerb(verb);
+    }
+    let mut takes = |entry: Value| {
+        let mut list = Array::new();
+        list.push(entry);
+        put_value(doc, key, Value::Array(list)).is_ok()
+            && validate_layer(before, doc, profile).is_ok()
+    };
+    if takes(scalar_value(val)) || takes(Value::from(val)) {
+        Retry::Add
+    } else {
+        Retry::Edit
+    }
+}
 
 /// The `sbx` verb owning a rule list ([`RULE_LISTS`]), if `key` names one — matched on the tail so
 /// an app's own list (`app.demo.network.allow`) is caught alongside the baseline's. An app's list
@@ -1538,7 +1599,11 @@ pub(crate) fn unset(path: &Path, key: &str) -> Result<Written<bool>, ManageError
         });
     }
     if let Err(detail) = validate_layer(&before, &doc, super::load::is_profile_file(path)) {
-        return Err(ManageError::InvalidValue(key.to_string(), detail));
+        return Err(ManageError::InvalidValue(
+            key.to_string(),
+            detail,
+            Retry::Edit,
+        ));
     }
     let text = write_doc(path, &doc)?;
     Ok(Written {
@@ -1697,6 +1762,7 @@ pub(crate) fn add_egress_rule(
         return Err(ManageError::InvalidValue(
             format!("[network] {}", list.key()),
             detail,
+            Retry::Edit,
         ));
     }
     let text = commit_rule(path, &doc, &before, &outcome)?;
@@ -1803,6 +1869,7 @@ pub(crate) fn add_proc_rule(
         return Err(ManageError::InvalidValue(
             format!("[proc] {}", list.key()),
             detail,
+            Retry::Edit,
         ));
     }
     let text = commit_rule(path, &doc, &before, &outcome)?;
@@ -1956,7 +2023,11 @@ pub(crate) fn add_learned_proc_rules(
     // nothing (an inline `proc = { … }` becomes a `[proc]` table).
     let text = if outcome.wrote_anything() {
         admit_rule_edit(path, &before, &doc).map_err(|detail| {
-            ManageError::InvalidValue(format!("[proc] {}", ProcList::Allow.key()), detail)
+            ManageError::InvalidValue(
+                format!("[proc] {}", ProcList::Allow.key()),
+                detail,
+                Retry::Edit,
+            )
         })?;
         write_doc(path, &doc)?
     } else {
@@ -2118,6 +2189,7 @@ pub(crate) fn add_fs_mask(
         return Err(ManageError::InvalidValue(
             format!("[fs] {}", list.key()),
             detail,
+            Retry::Edit,
         ));
     }
     let text = commit_rule(path, &doc, &before, &outcome)?;
@@ -3574,7 +3646,7 @@ mod tests {
         let before = std::fs::read_to_string(&p).unwrap();
         assert!(matches!(
             set(&p, "network.stats", "maybe"),
-            Err(ManageError::InvalidValue(_, _))
+            Err(ManageError::InvalidValue(..))
         ));
         assert_eq!(
             std::fs::read_to_string(&p).unwrap(),
@@ -3604,7 +3676,7 @@ mod tests {
                 .err()
                 .unwrap_or_else(|| panic!("`{key} = {value}` must be refused"));
             assert!(
-                matches!(err, ManageError::InvalidValue(_, _)),
+                matches!(err, ManageError::InvalidValue(..)),
                 "`{key}`: {err}"
             );
             assert_eq!(
@@ -3676,7 +3748,7 @@ mod tests {
                 .err()
                 .unwrap_or_else(|| panic!("`{key} = {value}` must be refused"));
             assert!(
-                matches!(err, ManageError::InvalidValue(_, _)),
+                matches!(err, ManageError::InvalidValue(..)),
                 "`{key}`: {err}"
             );
             assert_eq!(
@@ -3724,7 +3796,7 @@ mod tests {
                 .err()
                 .unwrap_or_else(|| panic!("`{key} = {value}` must be refused"));
             assert!(
-                matches!(err, ManageError::InvalidValue(_, _)),
+                matches!(err, ManageError::InvalidValue(..)),
                 "`{key}`: {err}"
             );
             assert_eq!(
@@ -4043,6 +4115,117 @@ mod tests {
                 text,
                 "nothing written"
             );
+        }
+    }
+
+    /// A value the validation refuses is sent to what takes it, and never back to the verb that
+    /// refused it: a refused `set` to `config add` only when a list holding the value alone is
+    /// valid there (run on the same file), to the rule verb that owns a rule list, and otherwise to
+    /// the editor; `add`, `unset` and the rule writers to the editor alone. A refusal that named
+    /// `config add` whatever the key sent `config add env zz` back to itself.
+    #[test]
+    fn a_refused_value_is_sent_to_what_takes_it_and_never_to_its_own_verb() {
+        let tmp = crate::testutil::TmpDir::new();
+        let app = "[app.demo]\ncmd = \"x\"\n";
+        let set_shapes = [
+            ("", "fs.deny", ".env", Retry::Add),
+            // A string entry that reads as a number: only the second guess, a string, is valid.
+            ("", "fs.deny", "80", Retry::Add),
+            ("", "forward", "80", Retry::Add),
+            (
+                "",
+                "network.allow",
+                "x.example",
+                Retry::RuleVerb("net allow".into()),
+            ),
+            (
+                app,
+                "app.demo.network.allow",
+                "x.example",
+                Retry::RuleVerb("net allow -a demo".into()),
+            ),
+            (
+                "",
+                "network.allow",
+                "[\"*\"]",
+                Retry::RuleVerb("net allow".into()),
+            ),
+            ("", "forward", "abc", Retry::Edit),
+            ("", "forward", "[\"abc\"]", Retry::Edit),
+            (app, "app.x", "y", Retry::Edit),
+            ("", "gpu", "maybe", Retry::Edit),
+        ];
+        for (text, key, val, expected) in set_shapes {
+            let p = doc_at(tmp.path(), text);
+            let err = set(&p, key, val).unwrap_err();
+            let ManageError::InvalidValue(_, _, retry) = &err else {
+                panic!("{key}: {err}");
+            };
+            assert_eq!(retry, &expected, "{key} {val}");
+            assert_eq!(
+                std::fs::read_to_string(&p).unwrap(),
+                text,
+                "nothing written"
+            );
+            let said = err.to_string();
+            match expected {
+                Retry::Add => {
+                    assert!(
+                        said.contains(&format!("`sbx config add {key} <entry>`")),
+                        "{said}"
+                    );
+                    add(&p, key, val).expect("the add it recommends");
+                }
+                Retry::RuleVerb(verb) => {
+                    assert!(said.contains(&format!("`sbx {verb} <rule>`")), "{said}");
+                    let app = key.strip_prefix("app.").map(|_| "demo");
+                    add_egress_rule(&p, app, EgressList::Allow, "x.example", Inherited::Nothing)
+                        .expect("the rule verb it recommends");
+                }
+                Retry::Edit => {
+                    assert!(!said.contains("config add"), "{said}");
+                    assert!(said.contains("`sbx config edit`"), "{said}");
+                }
+            }
+        }
+        // Every other producer: the editor alone, never `config add`.
+        let p = doc_at(tmp.path(), "");
+        let flake = "[flakes.hello]\nflake = \"{ outputs = _: {}; }\"\nattr = \"default\"\n";
+        let other = tmp.path().join("q");
+        std::fs::create_dir_all(&other).unwrap();
+        let q = doc_at(&other, flake);
+        let rules = [String::new()];
+        let refusals = [
+            ("add env", add(&p, "env", "zz").map(drop)),
+            ("add forward", add(&p, "forward", "abc").map(drop)),
+            ("unset", unset(&q, "flakes.hello.flake").map(drop)),
+            (
+                "net allow",
+                add_egress_rule(&p, None, EgressList::Allow, "*", Inherited::Nothing).map(drop),
+            ),
+            (
+                "proc deny",
+                add_proc_rule(&p, None, ProcList::Deny, "a\nb").map(drop),
+            ),
+            (
+                "learned",
+                add_learned_proc_rules(&p, None, &rules).map(drop),
+            ),
+            (
+                "fs deny",
+                add_fs_mask(&p, None, FsList::Deny, "/etc").map(drop),
+            ),
+        ];
+        for (what, refused) in refusals {
+            let Err(err @ ManageError::InvalidValue(_, _, Retry::Edit)) = refused else {
+                panic!("{what}: {refused:?}");
+            };
+            let said = err.to_string();
+            assert!(
+                !said.contains("config add") && !said.contains("sbx net"),
+                "{said}"
+            );
+            assert!(said.contains("`sbx config edit`"), "{said}");
         }
     }
 
@@ -4403,7 +4586,7 @@ mod tests {
         let before = std::fs::read_to_string(&p).unwrap();
         assert!(matches!(
             add(&p, "forward", "not-a-port"),
-            Err(ManageError::InvalidValue(_, _))
+            Err(ManageError::InvalidValue(..))
         ));
         assert_eq!(
             std::fs::read_to_string(&p).unwrap(),
@@ -4431,10 +4614,7 @@ mod tests {
         let before = std::fs::read_to_string(&p).unwrap();
         for bad in ["9200:nope", "9200:9119:8787", "9200:0"] {
             assert!(
-                matches!(
-                    add(&p, "forward", bad),
-                    Err(ManageError::InvalidValue(_, _))
-                ),
+                matches!(add(&p, "forward", bad), Err(ManageError::InvalidValue(..))),
                 "`{bad}` must be refused"
             );
         }
@@ -4465,21 +4645,21 @@ mod tests {
             ("fs.readonly", "*/etc/x"),
         ] {
             assert!(
-                matches!(add(&p, key, bad), Err(ManageError::InvalidValue(_, _))),
+                matches!(add(&p, key, bad), Err(ManageError::InvalidValue(..))),
                 "`{key} += {bad}` must be refused rather than dropped at load"
             );
         }
         // A pattern that does not compile closes no file for carrying that shape.
         assert!(matches!(
             add(&p, "fs.scan", "sk-[A-Za-z"),
-            Err(ManageError::InvalidValue(_, _))
+            Err(ManageError::InvalidValue(..))
         ));
         // A ceiling that reads nothing, and one that is not a length.
         for bad in ["0", "-1"] {
             assert!(
                 matches!(
                     set(&p, "fs.scan_max_kb", bad),
-                    Err(ManageError::InvalidValue(_, _))
+                    Err(ManageError::InvalidValue(..))
                 ),
                 "`scan_max_kb = {bad}` must be refused"
             );
@@ -4512,7 +4692,7 @@ mod tests {
         let p = doc_at(tmp.path(), "[app.demo]\ncmd = [\"demo\"]\n");
         assert!(matches!(
             add(&p, "app.demo.fs.deny", "/etc/shadow"),
-            Err(ManageError::InvalidValue(_, _))
+            Err(ManageError::InvalidValue(..))
         ));
         assert!(add(&p, "app.demo.fs.deny", ".env").unwrap().outcome);
     }
@@ -4822,7 +5002,7 @@ mod tests {
         // it.
         let err = unset(&p, "flakes.hello.flake").expect_err("the removal must be refused");
         assert!(
-            matches!(&err, ManageError::InvalidValue(key, _) if key == "flakes.hello.flake"),
+            matches!(&err, ManageError::InvalidValue(key, ..) if key == "flakes.hello.flake"),
             "got {err:?}"
         );
         assert_eq!(
@@ -4881,7 +5061,7 @@ mod tests {
         let other = crate::testutil::TmpDir::new();
         let clean = doc_at(other.path(), "[network]\nmode = \"deny\"\n");
         let err = set(&clean, "network.allow", "github.com").expect_err("a new drop is refused");
-        let ManageError::InvalidValue(_, detail) = &err else {
+        let ManageError::InvalidValue(_, detail, _) = &err else {
             panic!("got {err:?}");
         };
         assert!(detail.contains("network.allow"), "{detail}");
@@ -5361,7 +5541,7 @@ mod tests {
             ("network.http2", "*."),
         ] {
             assert!(
-                matches!(add(&p, key, bad), Err(ManageError::InvalidValue(_, _))),
+                matches!(add(&p, key, bad), Err(ManageError::InvalidValue(..))),
                 "`{key} += {bad}` must be refused rather than dropped at load"
             );
         }
@@ -5408,7 +5588,7 @@ mod tests {
             assert!(
                 matches!(
                     add_fs_mask(&p, app, list, bad),
-                    Err(ManageError::InvalidValue(_, _))
+                    Err(ManageError::InvalidValue(..))
                 ),
                 "`{bad}` must be refused rather than reported as written"
             );
@@ -6157,7 +6337,9 @@ mod tests {
             ManageError::ParentNotTable(odd(), "k".into(), NotTable::ArrayOfTables),
             ManageError::ParentNotTable("p".into(), odd(), NotTable::ArrayOfTables),
             ManageError::UseRuleVerb(odd(), "net allow".into()),
-            ManageError::InvalidValue(odd(), "d".into()),
+            ManageError::InvalidValue(odd(), "d".into(), Retry::Edit),
+            ManageError::InvalidValue(odd(), "d".into(), Retry::Add),
+            ManageError::InvalidValue(odd(), "d".into(), Retry::RuleVerb("net allow".into())),
             ManageError::MuteNeedsPosture(Some(odd())),
             ManageError::NonFilteringPosture(odd()),
             ManageError::MalformedNetwork(odd()),
