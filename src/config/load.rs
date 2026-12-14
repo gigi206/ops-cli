@@ -711,9 +711,30 @@ pub(crate) fn bundles() -> (BTreeMap<String, RawBundle>, Vec<String>) {
 /// whether something happens to reference it.
 pub(crate) fn unknown_bundle_key(name: &str, key: &str) -> String {
     format!(
-        "bundle `{name}`: ignoring unknown key `{key}` — sbx does not know this field on a bundle \
-         (a bundle carries no `cmd` and no posture; those belong to the app)"
+        "{}: ignoring unknown key `{key}` — sbx does not know this field on a bundle (a bundle \
+         carries no `cmd` and no posture; those belong to the app)",
+        bundle_source(name)
     )
+}
+
+/// How a warning names a bundle, `` bundle `<name>` ``: in the notes of an app that pulls it in,
+/// for what the bundle brings, and at a write into the bundle's file, so the two say one sentence.
+pub(crate) fn bundle_source(name: &str) -> String {
+    format!("bundle `{name}`")
+}
+
+/// The label a warning about an entry starts with: the bundle that brought the entry, when it was
+/// folded into an app from one ([`bundle_source`]), and `source`, what the app is read from,
+/// otherwise. The fold leaves the two indistinguishable but for that stamp, and a note sending the
+/// reader to the app's file would send them where the entry is not written.
+pub(crate) fn entry_source<'a>(
+    source: &'a str,
+    from_bundle: Option<&str>,
+) -> std::borrow::Cow<'a, str> {
+    match from_bundle {
+        Some(name) => std::borrow::Cow::Owned(bundle_source(name)),
+        None => std::borrow::Cow::Borrowed(source),
+    }
 }
 
 /// Read a bundle file from `path` (the file `sbx bundle import` is given, or a sibling a reference
@@ -1823,8 +1844,9 @@ fn merge_config_dirs(
 ) {
     for name in global.bundle.keys() {
         warnings.push(format!(
-            "bundle `{name}`: an inline [bundle.{name}] in {GLOBAL_CONFIG} is ignored — a bundle \
-             lives as a file under {BUNDLES_DIR}/<name>.toml"
+            "{}: an inline [bundle.{name}] in {GLOBAL_CONFIG} is ignored — a bundle lives as a \
+             file under {BUNDLES_DIR}/<name>.toml",
+            bundle_source(name)
         ));
     }
     global.bundle = bundles;
@@ -1896,12 +1918,24 @@ pub(super) fn expand_bundles(
             for key in bundle.rest.keys() {
                 notes.push(unknown_bundle_key(name, key));
             }
-            // Stamp each declared operation with the bundle it came from, here — the fold below
-            // makes a bundle's entry indistinguishable from one the app wrote itself, which is the
-            // point everywhere except when a reader asks where an operation is declared.
+            // Stamp each declared operation and each host secret with the bundle it came from,
+            // here — the fold below makes a bundle's entry indistinguishable from one the app wrote
+            // itself, which is the point everywhere except when a reader asks where an entry is
+            // declared, or a warning that drops it names its file ([`entry_source`]).
             if let Some(section) = bundle.task.as_mut() {
                 for task in section.tasks.values_mut() {
                     task.from_bundle = Some(name.clone());
+                }
+            }
+            if let Some(section) = bundle.secret.as_mut() {
+                for entry in section.hosts.values_mut() {
+                    let entries = match entry {
+                        schema::RawHostSecrets::One(one) => std::slice::from_mut(one),
+                        schema::RawHostSecrets::Many(many) => many.as_mut_slice(),
+                    };
+                    for raw in entries {
+                        raw.from_bundle = Some(name.clone());
+                    }
                 }
             }
             // An install step does not merge like a key: two bundles each finish their own tool, so
@@ -1914,7 +1948,8 @@ pub(super) fn expand_bundles(
                 let argv = provision.into_argv();
                 if argv.first().is_none_or(String::is_empty) {
                     notes.push(format!(
-                        "bundle `{name}`: ignoring `provision` — it names no program to run"
+                        "{}: ignoring `provision` — it names no program to run",
+                        bundle_source(name)
                     ));
                 } else {
                     provisions.push(crate::config::BundleProvision {
@@ -2154,7 +2189,7 @@ fn settle_bundles(resolved: &mut Resolved, fold: BundleFold) {
 /// on.
 fn shadowed_task_note(name: &str, dropped: &RawTask, kept: &RawTask) -> String {
     let whose = |t: &RawTask| match &t.from_bundle {
-        Some(bundle) => format!("bundle `{bundle}`"),
+        Some(bundle) => bundle_source(bundle),
         None => "this app".to_string(),
     };
     format!(

@@ -1550,7 +1550,7 @@ fn introduced_notes(
         Some(match read {
             ReadAs::Layer => super::unknown_key_notes(&raw, &file),
             ReadAs::App(app) => super::unknown_app_key_notes(&app, &file),
-            ReadAs::Bundle(bundle) => super::unknown_bundle_key_notes(&bundle, &name, &file),
+            ReadAs::Bundle(bundle) => super::unknown_bundle_key_notes(&bundle, &name),
             ReadAs::Group(group) => group
                 .rest
                 .keys()
@@ -6071,7 +6071,6 @@ mod tests {
         let bundles = home.path().join("sbx/bundles");
         std::fs::create_dir_all(&bundles).unwrap();
         let p = bundles.join("b.toml");
-        let file = crate::diag::visible_path(&p);
         for key in ["allow", "deny", "accepts_fresh_releases"] {
             std::fs::write(&p, base).unwrap();
             let added = add(&p, key, "x.test").unwrap_or_else(|e| panic!("{key}: {e}"));
@@ -6081,11 +6080,12 @@ mod tests {
             ("cmd", "bundle `b`: ignoring unknown key `cmd`".to_string()),
             (
                 r#"secret."h.example".heder"#,
-                format!(r#"{file}: ignoring unknown key `heder` under `[secret."h.example"]`"#),
+                r#"bundle `b`: ignoring unknown key `heder` under `[secret."h.example"]`"#
+                    .to_string(),
             ),
             (
                 "task.t.cmdd",
-                format!("{file}: ignoring unknown key `cmdd` under `[task.t]`"),
+                "bundle `b`: ignoring unknown key `cmdd` under `[task.t]`".to_string(),
             ),
         ] {
             std::fs::write(&p, base).unwrap();

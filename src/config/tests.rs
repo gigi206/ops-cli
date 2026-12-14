@@ -1215,6 +1215,7 @@ fn raw_with_app(name: &str, app: RawApp) -> RawConfig {
 /// dependence on the default resolver order).
 fn a_header_secret() -> HeaderSecret {
     let raw = RawHostSecret {
+        from_bundle: None,
         by_other: None,
         rest: Default::default(),
         by: None,
@@ -9596,6 +9597,7 @@ fn raw_secret(
     (
         to.into(),
         RawHostSecret {
+            from_bundle: None,
             by_other: None,
             rest: Default::default(),
             by: None,
@@ -9674,6 +9676,7 @@ fn raw_secrets(allow: &[&str], secrets: Vec<(String, RawHostSecret)>) -> RawConf
 /// A `RawHostSecret` whose `from` is the given resolver-ref list, for the validation tests.
 fn raw_secret_from(from: Vec<&str>) -> RawHostSecret {
     RawHostSecret {
+        from_bundle: None,
         by_other: None,
         rest: Default::default(),
         by: None,
@@ -11438,6 +11441,7 @@ fn an_apps_network_stats_toggle_is_warned_and_ignored() {
 /// A terse `RawHostSecret` — `key` only, no explicit `from` — for the expansion tests.
 fn terse(key: &str) -> RawHostSecret {
     RawHostSecret {
+        from_bundle: None,
         by_other: None,
         rest: Default::default(),
         by: None,
@@ -11458,6 +11462,7 @@ fn terse(key: &str) -> RawHostSecret {
 /// `[secret.defaults]` — for the default-header/type tests.
 fn terse_bare(key: &str) -> RawHostSecret {
     RawHostSecret {
+        from_bundle: None,
         by_other: None,
         rest: Default::default(),
         by: None,
@@ -11928,6 +11933,7 @@ fn signer_reading(name: &str, env: &[&str]) -> crate::plugins::signer::SignerPlu
 /// A credential formed by a signer, for the host-config tests.
 fn secret_signed_by(name: &str) -> RawHostSecret {
     RawHostSecret {
+        from_bundle: None,
         by_other: None,
         rest: Default::default(),
         by: None,
@@ -12891,6 +12897,7 @@ fn an_untrusted_project_secret_section_steers_nothing() {
         hosts.insert(
             "api.github.com".to_string(),
             RawHostSecrets::One(RawHostSecret {
+                from_bundle: None,
                 by_other: None,
                 rest: Default::default(),
                 by: None,
@@ -16016,4 +16023,184 @@ fn reading_the_project_pool_is_on_by_default_for_a_trusted_project() {
 
     let r = resolve_no_plugins(RawConfig::default(), None);
     assert!(!r.apps_read_project_pool, "no project config, no grant");
+}
+
+/// What a bundle brings an app is named by the bundle when the loader ignores a key of it or
+/// drops it, in the app's notes, at both app layers: a host secret's unknown key and its drop (in
+/// both table forms), a task's unknown key, an `inject` entry's, and the task's drop. The same
+/// written in the app keeps the app's file; a host or a task the app declares itself shadows the
+/// bundle's, which then says nothing of its own; of two bundles declaring one host, the later's
+/// entry is the one named. A write into the bundle file notes an unknown key in the words the
+/// loader then prints.
+#[test]
+fn what_a_bundle_brings_is_named_by_the_bundle_when_the_loader_drops_it() {
+    use crate::testutil::{EnvVar, TmpDir, env_lock};
+    let _lock = env_lock();
+    let (cfg_home, data, state, proj) =
+        (TmpDir::new(), TmpDir::new(), TmpDir::new(), TmpDir::new());
+    let _cfg = EnvVar::set("XDG_CONFIG_HOME", cfg_home.path());
+    let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+    let _state = EnvVar::set("XDG_STATE_HOME", state.path());
+    let apps = cfg_home.path().join("sbx/apps");
+    let bundles = cfg_home.path().join("sbx/bundles");
+    std::fs::create_dir_all(&apps).unwrap();
+    std::fs::create_dir_all(&bundles).unwrap();
+    // A sound secret's fields, from the environment variable `var` into the header `header`.
+    let sound = |var: &str, header: &str| {
+        format!("from = \"env://{var}\"\nheader = \"{header}\"\ntype = \"bearer\"\n")
+    };
+    // The five cells, under the host prefix `h` and the task names `t` and `{t}drop`.
+    let cells = |h: &str, t: &str| {
+        format!(
+            "[secret.\"{h}.example\"]\n{}{h}typo = 1\n\
+             [[secret.\"{h}drop.example\"]]\nheader = \"X-A\"\n\
+             [task.{t}]\ncmd = [\"true\"]\n{t}typo = 1\n\
+             [task.{t}.inject.\"i.example\"]\n{}{t}ityp = 1\n\
+             [task.{t}drop]\ncmd = [\"true\"]\nstdout = \"bogus\"\n",
+            sound("B", "X-A"),
+            sound("I", "X-I"),
+        )
+    };
+    let shadowed = "[secret.\"shadow.example\"]\nheader = \"X-S\"\n\
+                    [task.shadowed]\ncmd = [\"true\"]\nstdout = \"bogus\"\n";
+    // Two entries writing one header, the later overriding the earlier.
+    let dup = format!(
+        "[[secret.\"dup.example\"]]\n{}[[secret.\"dup.example\"]]\n{}",
+        sound("D", "X-D"),
+        sound("E", "X-D")
+    );
+    std::fs::write(
+        bundles.join("b.toml"),
+        format!(
+            "{}{shadowed}[secret.\"both.example\"]\n{}{dup}",
+            cells("b", "bt"),
+            sound("B", "X-B")
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        bundles.join("c.toml"),
+        format!(
+            "[secret.\"both.example\"]\n{}ctypo = 1\n",
+            sound("C", "X-C")
+        ),
+    )
+    .unwrap();
+    let own = format!(
+        "[secret.\"shadow.example\"]\n{}[task.shadowed]\ncmd = [\"true\"]\n",
+        sound("S", "X-S")
+    );
+    std::fs::write(
+        apps.join("usesb.toml"),
+        format!(
+            "cmd = [\"true\"]\nuse = [\"b\", \"c\"]\n{}{own}[task.global]\ncmd = [\"false\"]\n",
+            cells("a", "at")
+        ),
+    )
+    .unwrap();
+    let said = |label: &str, h: &str, t: &str| {
+        [
+            format!("{label}: ignoring unknown key `{h}typo` under `[secret.\"{h}.example\"]`"),
+            format!("{label}: ignoring secret for `{h}drop.example`"),
+            format!("{label}: ignoring unknown key `{t}typo` under `[task.{t}]`"),
+            format!(
+                "{label}: ignoring unknown key `{t}ityp` under `[task.{t}.inject.\"i.example\"]`"
+            ),
+            format!("{label}: ignoring task `{t}drop`"),
+        ]
+    };
+    let expect = |warnings: &[String], app_label: &str| {
+        let mut wanted = said("bundle `b`", "b", "bt").to_vec();
+        wanted.extend(said(app_label, "a", "at"));
+        wanted.push(
+            "bundle `c`: ignoring unknown key `ctypo` under `[secret.\"both.example\"]`".into(),
+        );
+        wanted.push("bundle `b`: a later secret overrides an earlier one for `X-D`".into());
+        for line in &wanted {
+            assert!(
+                warnings.iter().any(|w| w.starts_with(line.as_str())),
+                "{line:?} in {warnings:#?}"
+            );
+        }
+        for w in warnings {
+            assert!(
+                !(w.starts_with(app_label) && (w.contains("bt") || w.contains("b.example"))),
+                "a bundle's entry named by the app: {w}"
+            );
+            assert!(
+                !w.contains("ignoring task `shadowed`") && !w.contains("`shadow.example` —"),
+                "a shadowed entry of the bundle said something: {w}"
+            );
+        }
+    };
+    let resolved = crate::config::load(proj.path());
+    expect(&resolved.apps["usesb"].warnings, "apps/usesb.toml");
+
+    // A project app pulling the same bundles, resolved as a trusted project's.
+    let project = format!(
+        "[app.proj]\ncmd = [\"true\"]\nuse = [\"b\", \"c\"]\n{}{}",
+        cells("a", "at")
+            .replace("[secret.", "[app.proj.secret.")
+            .replace("[task.", "[app.proj.task."),
+        own.replace("[secret.", "[app.proj.secret.")
+            .replace("[task.", "[app.proj.task."),
+    )
+    .replace("[[secret.", "[[app.proj.secret.");
+    let resolved = crate::config::load_as(
+        proj.path(),
+        project.as_bytes(),
+        crate::trust::TrustState::Trusted,
+    )
+    .expect("the project parses");
+    expect(&resolved.apps["proj"].warnings, ".sbx.toml [app.proj]");
+
+    // A trusted project's overlay of the profile pulling a bundle whose task replaces the
+    // profile's own: the replacing task is the bundle's, and so is the label.
+    std::fs::write(bundles.join("g.toml"), "[task.global]\ncmd = [\"true\"]\n").unwrap();
+    let resolved = crate::config::load_as(
+        proj.path(),
+        b"[app.usesb]\nuse = [\"g\"]\n",
+        crate::trust::TrustState::Trusted,
+    )
+    .expect("the project parses");
+    let replaced = "bundle `g`: task `global` overrides an earlier declaration";
+    assert!(
+        resolved.apps["usesb"]
+            .warnings
+            .iter()
+            .any(|w| w.starts_with(replaced)),
+        "{replaced:?} in {:#?}",
+        resolved.apps["usesb"].warnings
+    );
+
+    // A write into a bundle file notes an unknown key in the words the loader prints where an app
+    // pulls the bundle in.
+    let w = bundles.join("w.toml");
+    std::fs::write(
+        &w,
+        "[secret.\"w.example\"]\nfrom = \"env://W\"\nheader = \"X-W\"\ntype = \"bearer\"\n\
+         [task.wt]\ncmd = [\"true\"]\n",
+    )
+    .unwrap();
+    std::fs::write(apps.join("usesw.toml"), "cmd = [\"true\"]\nuse = [\"w\"]\n").unwrap();
+    let mut notes = Vec::new();
+    for key in ["secret.\"w.example\".wtypo", "task.wt.wttypo"] {
+        let written = crate::config::manage::set(&w, key, "1")
+            .unwrap_or_else(|e| panic!("{key}: an unknown key is written with a note: {e}"));
+        assert_eq!(written.notes.len(), 1, "{key}: {:?}", written.notes);
+        assert!(
+            written.notes[0].starts_with("bundle `w`: "),
+            "{:?}",
+            written.notes
+        );
+        notes.extend(written.notes);
+    }
+    let resolved = crate::config::load(proj.path());
+    for note in &notes {
+        assert!(
+            resolved.apps["usesw"].warnings.contains(note),
+            "{note:?} in {:#?}",
+            resolved.apps["usesw"].warnings
+        );
+    }
 }

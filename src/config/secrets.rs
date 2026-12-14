@@ -26,9 +26,10 @@ pub(super) fn apply_secret_section(
             RawHostSecrets::Many(v) => v,
         };
         for raw in list {
+            let label = super::load::entry_source(source, raw.from_bundle.as_deref()).into_owned();
             match validate_host_secret(&host, &raw, defaults, plugins) {
-                Ok(secret) => upsert_secret(out, warnings, source, secret),
-                Err(e) => warnings.push(format!("{source}: ignoring secret for `{host}` — {e}")),
+                Ok(secret) => upsert_secret(out, warnings, &label, secret),
+                Err(e) => warnings.push(format!("{label}: ignoring secret for `{host}` — {e}")),
             }
         }
     }
@@ -49,13 +50,17 @@ pub(super) fn warn_unknown_secret_keys(
             RawHostSecrets::One(one) => std::slice::from_ref(one),
             RawHostSecrets::Many(many) => many.as_slice(),
         };
-        for key in entries.iter().flat_map(|raw| raw.rest.keys()) {
-            warnings.push(format!(
-                "{source}: ignoring unknown key `{}` under `[{table}.\"{}\"]` — sbx does not know \
-                 this field (check the spelling; a newer sbx's fields are ignored here on purpose)",
-                crate::diag::visible(key),
-                crate::diag::visible(host),
-            ));
+        for raw in entries {
+            let label = super::load::entry_source(source, raw.from_bundle.as_deref());
+            for key in raw.rest.keys() {
+                warnings.push(format!(
+                    "{label}: ignoring unknown key `{}` under `[{table}.\"{}\"]` — sbx does not \
+                     know this field (check the spelling; a newer sbx's fields are ignored here on \
+                     purpose)",
+                    crate::diag::visible(key),
+                    crate::diag::visible(host),
+                ));
+            }
         }
     }
 }

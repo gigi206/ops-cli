@@ -1657,6 +1657,11 @@ pub(crate) struct RawHostSecret {
     /// and only the name says which key that was.
     #[serde(flatten)]
     pub(crate) rest: BTreeMap<String, RawIgnored>,
+    /// The bundle this entry came from, stamped when a bundle is folded into an app that names it
+    /// in `use`, so a warning about the entry names the bundle and not the app. Never read from or
+    /// written to a config file, as the task's own stamp is not.
+    #[serde(skip)]
+    pub(crate) from_bundle: Option<String>,
 }
 
 /// The defaults declared once under `[secret.defaults]`: the resolver order and per-resolver

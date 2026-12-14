@@ -3807,14 +3807,15 @@ fn warn_unknown_task_keys(
     section: &schema::RawTaskSection,
 ) {
     for (name, task) in &section.tasks {
+        let label = load::entry_source(source, task.from_bundle.as_deref());
         for key in task.rest.keys() {
             warnings.push(format!(
-                "{source}: ignoring unknown key `{key}` under `[task.{name}]` — sbx does not know \
+                "{label}: ignoring unknown key `{key}` under `[task.{name}]` — sbx does not know \
                  this field (check the spelling; a newer sbx's fields are ignored here on purpose)"
             ));
         }
         let table = format!("task.{}.inject", crate::diag::visible(name));
-        secrets::warn_unknown_secret_keys(warnings, source, &table, &task.inject);
+        secrets::warn_unknown_secret_keys(warnings, &label, &table, &task.inject);
     }
 }
 
@@ -3853,20 +3854,21 @@ fn unknown_key_notes(raw: &schema::RawConfig, file: &str) -> Vec<String> {
     notes
 }
 
-/// [`unknown_key_notes`] for the bundle file `name` labelled `file`: the key a bundle does not have
-/// as the loader names it where an app pulls the bundle in ([`load::unknown_bundle_key`]), and its
-/// host secrets and tasks as any layer's.
-fn unknown_bundle_key_notes(bundle: &schema::RawBundle, name: &str, file: &str) -> Vec<String> {
+/// [`unknown_key_notes`] for the bundle file `name`, each note as the loader prints it where an app
+/// pulls the bundle in: the key a bundle does not have ([`load::unknown_bundle_key`]), and its host
+/// secrets' and tasks' unknown keys under the bundle's label ([`load::bundle_source`]).
+fn unknown_bundle_key_notes(bundle: &schema::RawBundle, name: &str) -> Vec<String> {
+    let label = load::bundle_source(name);
     let mut notes: Vec<String> = bundle
         .rest
         .keys()
         .map(|key| load::unknown_bundle_key(name, key))
         .collect();
     if let Some(secret) = &bundle.secret {
-        secrets::warn_unknown_secret_keys(&mut notes, file, "secret", &secret.hosts);
+        secrets::warn_unknown_secret_keys(&mut notes, &label, "secret", &secret.hosts);
     }
     if let Some(task) = &bundle.task {
-        warn_unknown_task_keys(&mut notes, file, task);
+        warn_unknown_task_keys(&mut notes, &label, task);
     }
     notes
 }

@@ -57,6 +57,7 @@ pub(super) fn apply_task_section(
 ) {
     let source = layer.source;
     for (name, raw) in section.tasks {
+        let label = super::load::entry_source(source, raw.from_bundle.as_deref()).into_owned();
         match validate_task(
             &name,
             raw,
@@ -65,15 +66,17 @@ pub(super) fn apply_task_section(
             secret_defaults,
             plugins,
         ) {
-            Ok(task) => upsert_task(out, warnings, source, task),
-            Err(e) => warnings.push(format!("{source}: ignoring task `{name}` — {e}")),
+            Ok(task) => upsert_task(out, warnings, &label, task),
+            Err(e) => warnings.push(format!("{label}: ignoring task `{name}` — {e}")),
         }
     }
 }
 
 /// Which config layer a `[task]` section came from — the same question asked twice: `source` names
 /// it to a person reading a warning, `origin` is what each operation the layer declares is stamped
-/// with. One value, because a layer that answered the two differently would be a bug.
+/// with. One value, because a layer that answered the two differently would be a bug. A task a
+/// bundle brought into the layer answers both by that bundle instead: its warnings are labelled by
+/// [`super::load::entry_source`], its origin by its `from_bundle` stamp.
 pub(super) struct TaskLayer<'a> {
     pub(super) source: &'a str,
     pub(super) origin: TaskOrigin,
@@ -2266,6 +2269,7 @@ mod tests {
         raw.inject = [(
             "api.example.com".to_string(),
             RawHostSecrets::One(RawHostSecret {
+                from_bundle: None,
                 by_other: None,
                 rest: Default::default(),
                 by: None,
@@ -2330,6 +2334,7 @@ mod tests {
     /// `env://DEMO_<name>`, set as a bearer value on `header`.
     fn host_secret(name: &str, header: &str) -> RawHostSecret {
         RawHostSecret {
+            from_bundle: None,
             by_other: None,
             rest: Default::default(),
             by: None,
@@ -2458,6 +2463,7 @@ mod tests {
             host: Default::default(),
         };
         let signed = |name: &str| RawHostSecret {
+            from_bundle: None,
             by_other: None,
             rest: Default::default(),
             by: None,
