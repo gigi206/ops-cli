@@ -66,12 +66,54 @@ impl NotList {
 /// What a key on the way to a leaf holds instead of a table, for the refusal to name it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NotTable {
-    /// A single value, which may have a table form to give it.
+    /// A single value no verb promotes to a table.
     Value,
+    /// A bare posture, `network = "deny"` or `proc = "enforce"`: it has a table form, and the
+    /// verb that adds a rule to it ([`Promoter`]) writes that form.
+    Posture(Promoter),
     /// A list of values, under which no key can be.
     List,
     /// An array of tables, `[[header]]`, whose entries a dotted key does not reach.
     ArrayOfTables,
+}
+
+impl NotTable {
+    /// What `item`, met at `path` on the way to a leaf, holds instead of a table. A string is a
+    /// bare posture where a rule verb writes one, `network` or `proc` at the root or under
+    /// `[app.<name>]` ([`layer_parent`]); any other single value is one no verb promotes.
+    fn of(item: Option<&Item>, path: &[String]) -> Self {
+        let at: Vec<&str> = path.iter().map(String::as_str).collect();
+        let promoter = match at.as_slice() {
+            ["network"] | ["app", _, "network"] => Some(Promoter::Egress),
+            ["proc"] | ["app", _, "proc"] => Some(Promoter::Exec),
+            _ => None,
+        };
+        match item {
+            Some(Item::Value(Value::Array(_))) => Self::List,
+            Some(Item::ArrayOfTables(_)) => Self::ArrayOfTables,
+            Some(Item::Value(Value::String(_))) => promoter.map_or(Self::Value, Self::Posture),
+            _ => Self::Value,
+        }
+    }
+}
+
+/// The verb that writes a bare posture's table form while adding a rule to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Promoter {
+    /// `sbx net allow`/`deny` ([`add_egress_rule`]), for `network`.
+    Egress,
+    /// `sbx proc allow`/`deny` ([`add_proc_rule`]), for `proc`.
+    Exec,
+}
+
+impl Promoter {
+    /// The verb, as a refusal names it.
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Egress => "`sbx net allow` for an egress rule",
+            Self::Exec => "`sbx proc deny` for an exec rule",
+        }
+    }
 }
 
 /// A typed failure from a management operation. The CLI renders it (and picks an exit code); a
@@ -350,11 +392,18 @@ impl std::fmt::Display for ManageError {
             ),
             ManageError::ParentNotTable(parent, k, NotTable::Value) => write!(
                 f,
-                "{parent} holds a single value, so {k} cannot be reached — give {parent} its table \
-                 form first (`sbx config edit`), or use the verb that promotes it (`sbx net allow` \
-                 for an egress rule)",
+                "{parent} holds a single value, so {k} cannot be reached — edit it with \
+                 `sbx config edit`",
                 parent = crate::diag::visible(parent),
                 k = crate::diag::visible(k)
+            ),
+            ManageError::ParentNotTable(parent, k, NotTable::Posture(by)) => write!(
+                f,
+                "{parent} holds a single value, so {k} cannot be reached — give {parent} its table \
+                 form first (`sbx config edit`), or use the verb that promotes it ({verb})",
+                parent = crate::diag::visible(parent),
+                k = crate::diag::visible(k),
+                verb = by.verb()
             ),
             ManageError::ParentNotTable(parent, k, NotTable::List) => write!(
                 f,
@@ -2343,18 +2392,14 @@ fn parent_table_mut<'d>(
     key: &str,
 ) -> Result<&'d mut dyn TableLike, ManageError> {
     let mut table: &mut dyn TableLike = doc.as_table_mut();
-    for seg in parents.iter().map(String::as_str) {
+    for (depth, seg) in parents.iter().map(String::as_str).enumerate() {
         if !table.contains_key(seg) {
             let mut created = Table::new();
             created.set_implicit(true);
             table.insert(seg, Item::Table(created));
         }
         // What `seg` holds, should it be no table: the refusal names it.
-        let held = match table.get(seg) {
-            Some(Item::Value(Value::Array(_))) => NotTable::List,
-            Some(Item::ArrayOfTables(_)) => NotTable::ArrayOfTables,
-            _ => NotTable::Value,
-        };
+        let held = NotTable::of(table.get(seg), &parents[..=depth]);
         table = table
             .get_mut(seg)
             .and_then(Item::as_table_like_mut)
@@ -3928,6 +3973,85 @@ mod tests {
         }
     }
 
+    /// A key on the way to the leaf that holds a single value is sent to the verb that promotes it
+    /// only where one does: a bare `network` posture to `sbx net allow`, a bare `proc` mode to
+    /// `sbx proc deny`, at the root or under an app, and any other single value to
+    /// `sbx config edit`. The promotion a refusal recommends is run on the same file; a refusal
+    /// that named `sbx net allow` for `gpu` or `proc` sent the user to a verb that does not
+    /// write them.
+    #[test]
+    fn a_single_value_on_the_way_is_sent_to_the_verb_that_promotes_it_if_any() {
+        let tmp = crate::testutil::TmpDir::new();
+        let shapes = [
+            ("gpu = true\n", "gpu.x", None),
+            ("network = 3\n", "network.stats", None),
+            (
+                "[x.demo]\nnetwork = \"deny\"\n",
+                "x.demo.network.stats",
+                None,
+            ),
+            (
+                "[app.demo]\ncmd = \"x\"\ngpu = true\n",
+                "app.demo.gpu.x",
+                None,
+            ),
+            (
+                "network = \"deny\"\n",
+                "network.stats",
+                Some(Promoter::Egress),
+            ),
+            ("proc = \"enforce\"\n", "proc.mode", Some(Promoter::Exec)),
+            (
+                "[app.demo]\ncmd = \"x\"\nnetwork = \"deny\"\n",
+                "app.demo.network.stats",
+                Some(Promoter::Egress),
+            ),
+            (
+                "[app.demo]\ncmd = \"x\"\nproc = \"enforce\"\n",
+                "app.demo.proc.mode",
+                Some(Promoter::Exec),
+            ),
+        ];
+        for (text, key, by) in shapes {
+            let p = doc_at(tmp.path(), text);
+            let err = set(&p, key, "1").unwrap_err();
+            let ManageError::ParentNotTable(_, _, held) = &err else {
+                panic!("{text:?}: {err}");
+            };
+            let said = err.to_string();
+            assert_eq!(
+                std::fs::read_to_string(&p).unwrap(),
+                text,
+                "nothing written"
+            );
+            let Some(by) = by else {
+                assert_eq!(*held, NotTable::Value, "{text:?}");
+                assert!(!said.contains("promotes"), "{said}");
+                assert!(said.contains("`sbx config edit`"), "{said}");
+                continue;
+            };
+            assert_eq!(*held, NotTable::Posture(by), "{text:?}");
+            let app = key.strip_prefix("app.").and_then(|k| k.split('.').next());
+            match by {
+                Promoter::Egress => {
+                    assert!(said.contains("`sbx net allow`"), "{said}");
+                    add_egress_rule(&p, app, EgressList::Allow, "a.example", Inherited::Nothing)
+                        .expect("the promotion it recommends");
+                }
+                Promoter::Exec => {
+                    assert!(said.contains("`sbx proc deny`"), "{said}");
+                    add_proc_rule(&p, app, ProcList::Deny, "curl")
+                        .expect("the promotion it recommends");
+                }
+            }
+            assert!(
+                set(&p, key, "1")
+                    .err()
+                    .is_none_or(|e| !matches!(e, ManageError::ParentNotTable(..)))
+            );
+        }
+    }
+
     #[test]
     fn a_parent_holding_a_single_value_is_named_as_the_obstacle() {
         // `network = "deny"` on the way to `network.allow`: the leaf is not the problem, the posture
@@ -3936,7 +4060,10 @@ mod tests {
         let p = doc_at(tmp.path(), "network = \"deny\"\n");
         let err = remove(&p, "network.allow", "example.com").unwrap_err();
         assert!(
-            matches!(err, ManageError::ParentNotTable(_, _, NotTable::Value)),
+            matches!(
+                err,
+                ManageError::ParentNotTable(_, _, NotTable::Posture(Promoter::Egress))
+            ),
             "{err}"
         );
         assert!(
@@ -5343,7 +5470,10 @@ mod tests {
         let p = doc_at(tmp.path(), "network = \"deny\"\n");
         let err = set(&p, "network.stats", "false").unwrap_err();
         assert!(
-            matches!(err, ManageError::ParentNotTable(_, _, NotTable::Value)),
+            matches!(
+                err,
+                ManageError::ParentNotTable(_, _, NotTable::Posture(Promoter::Egress))
+            ),
             "{err}"
         );
         assert!(
@@ -5731,6 +5861,10 @@ mod tests {
             ManageError::NotAList(odd(), NotList::ArrayOfTables),
             ManageError::ParentNotTable(odd(), "k".into(), NotTable::Value),
             ManageError::ParentNotTable("p".into(), odd(), NotTable::Value),
+            ManageError::ParentNotTable(odd(), "k".into(), NotTable::Posture(Promoter::Egress)),
+            ManageError::ParentNotTable("p".into(), odd(), NotTable::Posture(Promoter::Egress)),
+            ManageError::ParentNotTable(odd(), "k".into(), NotTable::Posture(Promoter::Exec)),
+            ManageError::ParentNotTable("p".into(), odd(), NotTable::Posture(Promoter::Exec)),
             ManageError::ParentNotTable(odd(), "k".into(), NotTable::List),
             ManageError::ParentNotTable("p".into(), odd(), NotTable::List),
             ManageError::ParentNotTable(odd(), "k".into(), NotTable::ArrayOfTables),
