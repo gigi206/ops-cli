@@ -37,8 +37,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::secrets::{
-    expand_key, from_refs, parse_secret_ref, sanitize_description, validate_host_secret,
-    validate_secret_name,
+    SourceForm, expand_key, from_refs, from_shape, parse_secret_ref, ref_shape,
+    sanitize_description, source_form_of, validate_host_secret, validate_secret_name,
 };
 use super::*;
 
@@ -892,33 +892,22 @@ fn validate_task_secrets(
     plugins: &PluginRegistry,
 ) -> Result<Vec<TaskSecret>, String> {
     let mut out = Vec::with_capacity(raw.len());
-    for (var, secret) in raw {
-        validate_env_name(&var)?;
-        let (sources, encode, description) = match secret {
-            RawTaskSecret::Ref(reff) => (
-                secret_sources(Some(&reff), None, defaults, plugins)?,
-                Encoding::Raw,
-                None,
-            ),
-            RawTaskSecret::Table(t) => {
-                let encode = match t.encode.as_deref() {
-                    None => Encoding::Raw,
-                    Some(e) => Encoding::parse(e).ok_or_else(|| {
-                        format!(
-                            "credential `{var}` has an unknown `encode` `{e}` \
-                             (raw, base64, url, json-string)"
-                        )
-                    })?,
-                };
-                (
-                    secret_sources(t.key.as_deref(), t.from.as_ref(), defaults, plugins)?,
-                    encode,
-                    t.description.as_deref().map(sanitize_description),
-                )
-            }
+    for (var, secret) in &raw {
+        let (source, encode) = credential_form(var, secret)?;
+        let sources = match source {
+            CredentialSource::Key(key) => expand_key(key, defaults, plugins)?,
+            CredentialSource::Ref(reff) => vec![parse_secret_ref(reff, plugins)?],
+            CredentialSource::From(from) => from_refs(from)?
+                .iter()
+                .map(|r| parse_secret_ref(r, plugins))
+                .collect::<Result<_, _>>()?,
+        };
+        let description = match secret {
+            RawTaskSecret::Ref(_) => None,
+            RawTaskSecret::Table(t) => t.description.as_deref().map(sanitize_description),
         };
         out.push(TaskSecret {
-            var,
+            var: var.clone(),
             sources,
             encode,
             description,
@@ -927,33 +916,55 @@ fn validate_task_secrets(
     Ok(out)
 }
 
-/// The resolver chain for a task credential: the terse form is a bare key expanded through
-/// `[secret.defaults]` *or* an explicit `scheme://locator` ref — a task's one-liner accepts both, so
-/// the common `PGPASSWORD = "sops://f#k"` needs no table. The table form may set `key` or `from`,
-/// never both.
-fn secret_sources(
-    terse: Option<&str>,
-    from: Option<&SecretFrom>,
-    defaults: &SecretDefaults,
-    plugins: &PluginRegistry,
-) -> Result<Vec<SecretSource>, String> {
-    match (terse, from) {
-        (Some(_), Some(_)) => {
-            Err("set `key` or `from`, not both — a credential has one source form".to_string())
+/// Where a task credential's value comes from, as its declaration states it ([`credential_form`]).
+pub(super) enum CredentialSource<'a> {
+    /// A terse key, expanded through `[secret.defaults]`.
+    Key(&'a str),
+    /// One explicit `scheme://locator` ref.
+    Ref(&'a str),
+    /// The explicit `from`: one ref or a fallback chain.
+    From(&'a SecretFrom),
+}
+
+/// The credential `var` as far as its declaration alone answers, for the loader and for the write
+/// gate ([`super::manage`]) alike: a name a credential may take ([`validate_env_name`]), an
+/// `encode` the renderer knows, one source form ([`source_form_of`]), and a scheme on each ref and
+/// a well-formed locator on a built-in one ([`ref_shape`]). What is left reads more than the
+/// declaration: a terse key expands through the `[secret.defaults]` a project's file inherits from
+/// the global one, and a scheme no built-in resolver claims is the installed plugins' to answer.
+///
+/// The terse form takes both spellings a one-liner plausibly carries, so the common `PGPASSWORD =
+/// "sops://f#k"` needs no table: a value holding `://` is a ref, any other a key. A table's `key`
+/// is read the same way.
+pub(super) fn credential_form<'a>(
+    var: &str,
+    secret: &'a RawTaskSecret,
+) -> Result<(CredentialSource<'a>, Encoding), String> {
+    validate_env_name(var)?;
+    let (key, from, encode) = match secret {
+        RawTaskSecret::Ref(reff) => (Some(reff.as_str()), None, None),
+        RawTaskSecret::Table(t) => (t.key.as_deref(), t.from.as_ref(), t.encode.as_deref()),
+    };
+    let encode = match encode {
+        None => Encoding::Raw,
+        Some(e) => Encoding::parse(e).ok_or_else(|| {
+            format!(
+                "credential `{var}` has an unknown `encode` `{e}` (raw, base64, url, json-string)"
+            )
+        })?,
+    };
+    let source = match source_form_of(key, from).map_err(|missing| missing.why().to_string())? {
+        SourceForm::Key(one) if one.contains("://") => {
+            ref_shape(one)?;
+            CredentialSource::Ref(one)
         }
-        (None, None) => Err("set `key` or `from` — a credential needs a source".to_string()),
-        (Some(one), None) => {
-            if one.contains("://") {
-                Ok(vec![parse_secret_ref(one, plugins)?])
-            } else {
-                expand_key(one, defaults, plugins)
-            }
+        SourceForm::Key(one) => CredentialSource::Key(one),
+        SourceForm::From(from) => {
+            from_shape(from)?;
+            CredentialSource::From(from)
         }
-        (None, Some(from)) => from_refs(from)?
-            .iter()
-            .map(|r| parse_secret_ref(r, plugins))
-            .collect(),
-    }
+    };
+    Ok((source, encode))
 }
 
 /// Validate the task's wire-injected credentials, reusing the host-keyed secret validator so a

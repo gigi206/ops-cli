@@ -1339,6 +1339,12 @@ fn dropped_path(notice: &str) -> &str {
 /// ref with no scheme, a built-in one's malformed locator), is dropped by the loader along with
 /// the credential it declares, and one in a task's `inject` takes the whole task with it.
 ///
+/// A task credential is the ninth, through the same function: a name a credential may not take, an
+/// `encode` the renderer does not know, no source or two, or a ref the file alone shows unreadable
+/// takes its whole task with it at the next load. Without it, `sbx config set
+/// task.t.secret.PG.encode base64` on a credential not declared yet would answer `set` and the
+/// task would be gone.
+///
 /// What the list does not yet reach, so that the next field added is added knowingly rather than
 /// assumed covered: a `binds` entry is checked below for the command line's `:ro`/`:rw` spelling
 /// and not for the absoluteness [`super::apply_binds`] requires, so `sbx config add binds
@@ -1349,8 +1355,10 @@ fn dropped_path(notice: &str) -> &str {
 /// file's `allow`, `deny`, `mute` and `shared_credential` entries and a group file's `entries` are
 /// held to their shape and not to what the third and fifth entries hold the `[network]` table's
 /// to, so `sbx config add allow 'bad!!!' -c <config>/sbx/bundles/b.toml` still commits and the
-/// entry is still dropped where an app pulls the bundle in; and a `[packages]` name is not held to
-/// the charset [`super::tools::apply_packages`] admits. Each of those writes reports success and
+/// entry is still dropped where an app pulls the bundle in; a task's `stdout` and `stderr` are not
+/// held to the two values the loader reads, so `sbx config set task.t.stdout bogus` still commits
+/// and the loader then drops the whole task; and a `[packages]` name is not held to the charset
+/// [`super::tools::apply_packages`] admits. Each of those writes reports success and
 /// changes nothing, which is what a check here would end.
 fn validate_layer(before: &str, doc: &DocumentMut, shape: ConfigShape) -> Result<(), String> {
     let (raw, read) = read_layer(before, doc, shape)?;
@@ -1603,28 +1611,38 @@ fn key_path(segments: &[&str]) -> String {
         .join(".")
 }
 
-/// A table of host secrets, by the key path that addresses it.
-type HostSecretTable<'a> = (
-    Vec<&'a str>,
-    &'a std::collections::BTreeMap<String, super::schema::RawHostSecrets>,
-);
+/// A table of secrets, by the key path that addresses it.
+type SecretTable<'a> = (Vec<&'a str>, Secrets<'a>);
 
-/// Every table of host secrets a parsed layer holds, by the key path that addresses it: the
-/// `[secret]` section and each task's `inject`, at the top level and under every app and every
+/// What a [`SecretTable`] holds.
+enum Secrets<'a> {
+    /// Host secrets, keyed by host: a `[secret]` section or a task's `inject`.
+    Hosts(&'a std::collections::BTreeMap<String, super::schema::RawHostSecrets>),
+    /// A task's credentials, keyed by the variable each is injected as.
+    Credentials(&'a std::collections::BTreeMap<String, super::schema::RawTaskSecret>),
+}
+
+/// Every table of secrets a parsed layer holds, by the key path that addresses it: the `[secret]`
+/// section, and each task's `inject` and `secret`, at the top level and under every app and every
 /// bundle. The loader reads each of them through the same validation, so the gate reads them all.
-fn host_secret_tables(raw: &super::schema::RawConfig) -> Vec<HostSecretTable<'_>> {
+fn secret_tables(raw: &super::schema::RawConfig) -> Vec<SecretTable<'_>> {
     fn scope<'a>(
-        out: &mut Vec<HostSecretTable<'a>>,
+        out: &mut Vec<SecretTable<'a>>,
         prefix: &[&'a str],
         secret: Option<&'a super::schema::RawSecretSection>,
         task: Option<&'a super::schema::RawTaskSection>,
     ) {
         if let Some(section) = secret {
-            out.push(([prefix, &["secret"]].concat(), &section.hosts));
+            out.push((
+                [prefix, &["secret"]].concat(),
+                Secrets::Hosts(&section.hosts),
+            ));
         }
         for (name, task) in task.iter().flat_map(|t| &t.tasks) {
             let path = [prefix, &["task", name.as_str(), "inject"]].concat();
-            out.push((path, &task.inject));
+            out.push((path, Secrets::Hosts(&task.inject)));
+            let path = [prefix, &["task", name.as_str(), "secret"]].concat();
+            out.push((path, Secrets::Credentials(&task.secret)));
         }
     }
     let mut out = Vec::new();
@@ -1645,7 +1663,7 @@ fn host_secret_tables(raw: &super::schema::RawConfig) -> Vec<HostSecretTable<'_>
     out
 }
 
-/// Every host secret of a parsed layer ([`host_secret_tables`]) held to the one source form the
+/// Every host secret of a parsed layer ([`secret_tables`]) held to the one source form the
 /// loader reads it by ([`super::secrets::source_form`]), and a `from` to the checks of it the file
 /// alone answers ([`super::secrets::from_shape`]): at least one ref, each with a scheme, and the
 /// locator of a built-in one. The loader drops an entry that fails either, warning about a file the
@@ -1653,6 +1671,10 @@ fn host_secret_tables(raw: &super::schema::RawConfig) -> Vec<HostSecretTable<'_>
 /// loader checks is not read here: a terse `key` expands through the `[secret.defaults]` a
 /// project's file inherits from the global one, and a scheme no built-in resolver claims is the
 /// installed plugins' to answer.
+///
+/// Every task credential is held to the loader's own reading of it
+/// ([`super::tasks::credential_form`]): its name, its `encode`, and the same source form and refs.
+/// The loader drops the whole task over one that fails, so the refusal says so.
 ///
 /// The usual way to reach a host with no source is an unquoted host: it splits on its dots, so
 /// `secret.api.example.com.from` declares the host `api` with a table `example` in it, and the
@@ -1664,7 +1686,19 @@ fn admit_secret_sources(
     doc: &DocumentMut,
     before: Option<&DocumentMut>,
 ) -> Result<(), String> {
-    for (prefix, hosts) in host_secret_tables(raw) {
+    for (prefix, table) in secret_tables(raw) {
+        let hosts = match table {
+            Secrets::Hosts(hosts) => hosts,
+            Secrets::Credentials(credentials) => {
+                for (var, secret) in credentials {
+                    super::tasks::credential_form(var, secret).map_err(|why| {
+                        let path = [prefix.as_slice(), &[var.as_str()]].concat();
+                        format!("`{}`: {why} — {TASK_DROPPED}", key_path(&path))
+                    })?;
+                }
+                continue;
+            }
+        };
         for (host, entry) in hosts {
             let entries = match entry {
                 super::schema::RawHostSecrets::One(one) => std::slice::from_ref(one),
@@ -1690,6 +1724,10 @@ fn admit_secret_sources(
     }
     Ok(())
 }
+
+/// What the loader does with a task credential the gate refuses, said in every such refusal: the
+/// task goes with it, its command and every other credential.
+const TASK_DROPPED: &str = "the loader would drop the whole task, not only this credential";
 
 /// What the loader does with a host secret the gate refuses, said in every such refusal.
 const SECRET_DROPPED: &str = "the loader would drop it, and the credential never be sent";
@@ -5495,6 +5533,132 @@ mod tests {
         assert!(add(&p, "binds", "/srv").unwrap().notes.is_empty());
     }
 
+    /// A task credential the declaration alone shows the loader cannot read is refused at the
+    /// write, with the reason the loader would give and the task it would take with it; one that
+    /// only the `[secret.defaults]` or the plugins can judge is written. The verbs still reach
+    /// every shape in some order, and a file already broken is repaired by the write that repairs
+    /// it.
+    #[test]
+    fn a_task_credential_the_loader_would_drop_is_refused_with_its_task() {
+        let tmp = crate::testutil::TmpDir::new();
+        let base = "[task.t]\ncmd = [\"true\"]\n[app.my]\ncmd = \"my\"\n\
+                    [app.my.task.t]\ncmd = [\"true\"]\n";
+        let refused = |key: &str, value: &str| {
+            let p = doc_at(tmp.path(), base);
+            let detail = match set(&p, key, value) {
+                Err(ManageError::InvalidValue(_, detail, _)) => detail,
+                other => panic!("{key} = {value}: {:?}", other.map(|w| w.outcome)),
+            };
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), base, "{key}");
+            detail
+        };
+        for (key, value, why) in [
+            (
+                "task.t.secret.PG.encode",
+                "base64",
+                "a secret needs a source",
+            ),
+            (
+                "task.t.secret.PG",
+                "env://",
+                "not a valid environment variable name",
+            ),
+            ("task.t.secret.PG.from", "[]", "`from` is an empty list"),
+            (
+                "task.t.secret.PG",
+                "sops://#k",
+                "a sops source needs a file path",
+            ),
+            (
+                "task.t.secret.1BAD",
+                "env://X",
+                "`1BAD` starts with a digit",
+            ),
+            ("task.t.secret.LD_PRELOAD", "env://X", "LD_PRELOAD"),
+            (
+                "app.my.task.t.secret.PG.encode",
+                "base64",
+                "a secret needs a source",
+            ),
+        ] {
+            let detail = refused(key, value);
+            let entry = key.trim_end_matches(".encode").trim_end_matches(".from");
+            assert!(
+                detail.contains(&format!("`{entry}`: "))
+                    && detail.contains(why)
+                    && detail.contains(TASK_DROPPED),
+                "{key} = {value}: {detail}"
+            );
+        }
+        // Only the defaults or the plugins can judge these, so they are written.
+        for (key, value) in [
+            ("task.t.secret.PG", "nokey"),
+            ("task.t.secret.PG", "k@env"),
+            ("task.t.secret.PG", "vault://x"),
+            ("task.t.secret.PG.key", "k"),
+        ] {
+            let p = doc_at(tmp.path(), base);
+            set(&p, key, value).unwrap_or_else(|e| panic!("{key} = {value}: {e}"));
+        }
+
+        // The source first, then the rest; a source taken out from under an encoding is refused,
+        // and the form changes by taking the whole credential out.
+        let p = doc_at(tmp.path(), base);
+        set(&p, "task.t.secret.PG.from", "env://Y").unwrap();
+        set(&p, "task.t.secret.PG.encode", "base64").unwrap();
+        let held = std::fs::read_to_string(&p).unwrap();
+        match set(&p, "task.t.secret.PG.key", "k") {
+            Err(ManageError::InvalidValue(_, detail, _)) => {
+                assert!(detail.contains("not both"), "{detail}")
+            }
+            other => panic!("{:?}", other.map(|w| w.outcome)),
+        }
+        assert!(unset(&p, "task.t.secret.PG.from").is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), held);
+        match set(&p, "task.t.secret.PG.encode", "true") {
+            Err(ManageError::InvalidValue(_, detail, _)) => {
+                assert!(detail.contains("unknown `encode` `true`"), "{detail}")
+            }
+            other => panic!("{:?}", other.map(|w| w.outcome)),
+        }
+        unset(&p, "task.t.secret.PG").unwrap();
+        set(&p, "task.t.secret.PG.key", "k").unwrap();
+
+        let broken = format!("{base}[task.t.secret.PG]\nencode = \"base64\"\n");
+        let p = doc_at(tmp.path(), &broken);
+        assert!(matches!(
+            set(&p, "task.t.description", "x"),
+            Err(ManageError::LayerRefused(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), broken);
+        set(&p, "task.t.secret.PG.from", "env://Y").unwrap();
+    }
+
+    /// A profile and a bundle file declare their tasks at the top level, where the layer reading
+    /// finds them, so a task credential in either is held to the same reading.
+    #[test]
+    fn a_task_credential_in_a_profile_or_a_bundle_file_is_held_to_the_same_reading() {
+        let home = crate::testutil::TmpDir::new();
+        let _lock = crate::testutil::env_lock();
+        let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", home.path());
+        for (dir, text) in [
+            ("apps", "cmd = \"my\"\n[task.t]\ncmd = [\"true\"]\n"),
+            ("bundles", "[task.t]\ncmd = [\"true\"]\n"),
+        ] {
+            let at = home.path().join("sbx").join(dir);
+            std::fs::create_dir_all(&at).unwrap();
+            let p = at.join("my.toml");
+            std::fs::write(&p, text).unwrap();
+            match set(&p, "task.t.secret.PG.encode", "base64") {
+                Err(ManageError::InvalidValue(_, detail, _)) => {
+                    assert!(detail.contains(TASK_DROPPED), "{dir}: {detail}")
+                }
+                other => panic!("{dir}: {:?}", other.map(|w| w.outcome)),
+            }
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), text, "{dir}");
+        }
+    }
+
     /// A file of `bundles/` or `net-groups/` is read whole by the loader, which drops it whole when
     /// it does not read, so a write that would leave it unreadable is refused with the parser's
     /// reason and the file left as it was; the same key in a file elsewhere is a layer's unknown
@@ -5585,13 +5749,14 @@ mod tests {
         assert!(set(&elsewhere, "allow", "x").is_ok());
     }
 
-    /// Every shipped bundle and egress group passes the gate read as what it is: the layer reading
-    /// a bundle or group file also goes through must refuse nothing a sound one carries.
+    /// Every shipped app profile, bundle and egress group passes the gate read as what it is: the
+    /// layer reading each of them also goes through must refuse nothing a sound one carries.
     #[test]
-    fn every_shipped_bundle_and_group_passes_the_write_gate() {
+    fn every_shipped_profile_bundle_and_group_passes_the_write_gate() {
         for (dir, shape) in [
             ("examples/bundle", ConfigShape::Bundle),
             ("examples/net-groups", ConfigShape::Group),
+            ("examples/app", ConfigShape::Profile),
         ] {
             let files = super::super::catalogue_tests::shipped_files(dir);
             assert!(!files.is_empty(), "{dir} ships files");

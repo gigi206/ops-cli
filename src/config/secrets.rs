@@ -403,7 +403,16 @@ impl NoSourceForm {
 
 /// The one source form `raw` names, or why it names none.
 pub(super) fn source_form(raw: &RawHostSecret) -> Result<SourceForm<'_>, NoSourceForm> {
-    match (raw.key.as_deref(), &raw.from) {
+    source_form_of(raw.key.as_deref(), raw.from.as_ref())
+}
+
+/// The one source form a `key` and a `from` name together, or why they name none: the rule a host
+/// secret and a task credential share.
+pub(super) fn source_form_of<'a>(
+    key: Option<&'a str>,
+    from: Option<&'a SecretFrom>,
+) -> Result<SourceForm<'a>, NoSourceForm> {
+    match (key, from) {
         (Some(_), Some(_)) => Err(NoSourceForm::Both),
         (None, None) => Err(NoSourceForm::Neither),
         (Some(key), None) => Ok(SourceForm::Key(key)),
@@ -796,11 +805,15 @@ pub(super) fn from_refs(from: &SecretFrom) -> Result<&[String], String> {
 /// that the file alone answers them: at least one ref, each with a scheme, and the locator of each
 /// built-in one. A scheme only a plugin claims is the registry's to answer ([`parse_secret_ref`]).
 pub(super) fn from_shape(from: &SecretFrom) -> Result<(), String> {
-    for reff in from_refs(from)? {
-        let (scheme, locator) = split_ref(reff)?;
-        if let Some(source) = builtin_source(scheme, locator) {
-            source?;
-        }
+    from_refs(from)?.iter().try_for_each(|reff| ref_shape(reff))
+}
+
+/// The checks of one resolver ref the file alone answers: a scheme, and the locator of a built-in
+/// one. A scheme only a plugin claims is the registry's to answer ([`parse_secret_ref`]).
+pub(super) fn ref_shape(reff: &str) -> Result<(), String> {
+    let (scheme, locator) = split_ref(reff)?;
+    if let Some(source) = builtin_source(scheme, locator) {
+        source?;
     }
     Ok(())
 }

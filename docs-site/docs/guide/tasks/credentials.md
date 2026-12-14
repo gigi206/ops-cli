@@ -33,6 +33,14 @@ in a spelling sbx does not recognise.
 Sources are the ones the rest of the product speaks: `env://`, `file://`, `sops://file#key`, and any
 installed resolver plugin's scheme. They are resolved **per invocation**, never held for the session.
 
+A credential sbx cannot read takes its whole task with it: the load ignores the task, with a warning
+that names it. `sbx config set` and `sbx config add` therefore refuse to write one whose declaration
+alone shows it: a name a credential may not take, an unknown `encode`, neither or both of `key` and
+`from`, an empty `from` list, or a ref with no scheme or with a malformed `env://`, `file://` or
+`sops://` locator. Write the source first (`…secret.API_TOKEN.from`), then the `encode`. A bare key
+and a plugin's scheme are written as given: they depend on `[secret.defaults]` and on the installed
+plugins, which the next load reads.
+
 ## Wire-injected credentials (the strongest form)
 
 When the operation is an HTTP call, the credential need not enter the task cage at all: this task's
