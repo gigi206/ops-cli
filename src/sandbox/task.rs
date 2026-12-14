@@ -799,28 +799,13 @@ impl TaskEngine {
             cage_env.push((k.clone(), v.clone()));
         }
         cage_env.extend(caller_env);
-        cage_env.push(("HOME".to_string(), TASK_HOME.to_string()));
-        // A tool that caches beside `$HOME` must land on the tmpfs, not fail writing into the
-        // read-only pool it was installed in.
-        cage_env.push(("XDG_CACHE_HOME".to_string(), format!("{TASK_HOME}/.cache")));
-        // The task's own mise tools, ahead of the base userland: a declared tool wins over a base
-        // one of the same name, matching how a project's declared packages sit on the agent's PATH.
-        // The pool's shims resolve through mise, so its environment comes with them.
-        if let Some(dirs) = self.pool_bins(task) {
-            prepend_path(&mut cage_env, &dirs);
-            cage_env.extend(super::taskpool::task_env(TASK_HOME));
-        }
-        // The operation's own name, so a command that runs both by hand and as a declared operation
-        // can tell which it is. What actually stops a tool from prompting is the closed stdin
-        // `exec` gives it (`Stdio::null`): a prompt then reads EOF and the tool fails fast rather
-        // than hanging until the timeout. This variable is a label, not the mechanism — nothing
-        // reads it for interactivity, and the comment here used to claim it did.
-        cage_env.push(("SBX_TASK".to_string(), name.to_string()));
-        // The same directory by name, for a command that takes its destination from the environment
-        // rather than from an argument.
-        if output.is_some() {
-            cage_env.push((TASK_OUT_ENV.to_string(), TASK_OUT_INCAGE.to_string()));
-        }
+        push_sbx_owned_env(
+            &mut cage_env,
+            name,
+            self.pool_bins(task).as_deref(),
+            &self.project,
+            output.is_some(),
+        );
 
         // Egress, when the task declares any: a proxy of its **own**, for this invocation only.
         //
@@ -2052,6 +2037,63 @@ fn lexical_join(base: &Path, target: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// What sbx sets in a task's environment after the declaration's `env` and the caller's variables,
+/// so that each name here is sbx's whatever either of them wrote: the cage keeps the last value it
+/// is given for a name.
+fn push_sbx_owned_env(
+    env: &mut Vec<(String, String)>,
+    name: &str,
+    pool_bins: Option<&[PathBuf]>,
+    project: &Path,
+    output: bool,
+) {
+    env.push(("HOME".to_string(), TASK_HOME.to_string()));
+    // A tool that caches beside `$HOME` must land on the tmpfs, not fail writing into the
+    // read-only pool it was installed in.
+    env.push(("XDG_CACHE_HOME".to_string(), format!("{TASK_HOME}/.cache")));
+    // The task's own mise tools, ahead of the base userland: a declared tool wins over a base
+    // one of the same name, matching how a project's declared packages sit on the agent's PATH.
+    // The pool's shims resolve through mise, so its environment comes with them.
+    if let Some(dirs) = pool_bins {
+        prepend_path(env, dirs);
+        env.extend(super::taskpool::task_env(TASK_HOME));
+    }
+    env.push(project_mise_guard(project));
+    // The operation's own name, so a command that runs both by hand and as a declared operation
+    // can tell which it is. What actually stops a tool from prompting is the closed stdin
+    // `exec` gives it (`Stdio::null`): a prompt then reads EOF and the tool fails fast rather
+    // than hanging until the timeout. This variable is a label, not the mechanism — nothing
+    // reads it for interactivity, and the comment here used to claim it did.
+    env.push(("SBX_TASK".to_string(), name.to_string()));
+    // The same directory by name, for a command that takes its destination from the environment
+    // rather than from an argument.
+    if output {
+        env.push((TASK_OUT_ENV.to_string(), TASK_OUT_INCAGE.to_string()));
+    }
+}
+
+/// The variable that keeps a task's mise off the project's own mise files.
+///
+/// The project is mounted in the task's cage at its real path and is the cage's working directory,
+/// and mise walks the working directory on every invocation: a pool tool's shim, or a command that
+/// runs the `mise` the base userland puts on `PATH`, reads a `mise.toml`, `.mise.toml` or
+/// `.tool-versions` there. With approval given in advance, `MISE_YES` for a pool or a `CI` the
+/// caller may set, mise trusts such a file without asking and runs its `_.source` and hooks beside
+/// the task's credentials, and the agent writes the project. A task's tools come from its own
+/// declaration and its environment from its `env`, so the project's mise files are not the task's
+/// to read: the project is named to mise as ignored.
+///
+/// A path that is not UTF-8 text, or that holds the `:` the list is separated by, cannot be named
+/// that way. Such a project gets `MISE_PARANOID` instead, under which mise refuses a project file
+/// it was not told to trust rather than reading it, so a task that reaches one fails instead of
+/// running it.
+fn project_mise_guard(project: &Path) -> (String, String) {
+    match project.to_str().filter(|path| !path.contains(':')) {
+        Some(path) => ("MISE_IGNORED_CONFIG_PATHS".to_string(), path.to_string()),
+        None => ("MISE_PARANOID".to_string(), "1".to_string()),
+    }
 }
 
 /// Put `dirs` at the front of the environment's `PATH`, preserving the rest. Upserts, so a `PATH`

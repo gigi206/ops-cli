@@ -247,6 +247,14 @@ mise resolved for it. Changing the declared version re-pins the pool even when t
 still on disk, so what runs is always what the declaration says. A tool whose runtime is another tool
 (an `npm:` CLI needs node) means declaring both: the pool holds what you ask for, nothing implicit.
 
+The project's own mise files are not the task's to read. The project is the task cage's working
+directory, so the cage names it to mise as ignored (`MISE_IGNORED_CONFIG_PATHS`): neither a pool
+tool's shim nor a command that runs `mise` reads a `mise.toml`, `.mise.toml` or `.tool-versions`
+there, and their `[env]`, hooks and versions never reach the task, whose environment is what its
+declaration fixes in `env`. A project whose path cannot be named that way, because it is not UTF-8
+text or holds a `:`, gets `MISE_PARANOID` instead, under which mise refuses such a file rather
+than reading it, and a pool tool then fails with mise's message.
+
 `sbx upgrade mise` rolls the pool forward with everything else, under a `task pool` line. A pinned
 `mise:node@22` stays where you pinned it; a bare `mise:node` moves to the current release. An
 app's launch fills the same pool with the tools of the app's own tasks, so the roll covers them
