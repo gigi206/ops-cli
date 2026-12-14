@@ -68,8 +68,8 @@ impl NotList {
 pub(crate) enum NotTable {
     /// A single value no verb promotes to a table.
     Value,
-    /// A bare posture, `network = "deny"` or `proc = "enforce"`: it has a table form, and the
-    /// verb that adds a rule to it ([`Promoter`]) writes that form.
+    /// A bare posture, `network = "deny"` or `proc = "enforce"`, in a mode the verb that adds a
+    /// rule to it ([`Promoter`]) takes: it has a table form, and that verb writes it.
     Posture(Promoter),
     /// A list of values, under which no key can be.
     List,
@@ -83,7 +83,9 @@ pub(crate) enum NotTable {
 impl NotTable {
     /// What `item`, met at `path` on the way to a leaf, holds instead of a table. A string is a
     /// bare posture where a rule verb writes one, `network` or `proc` at the root or under
-    /// `[app.<name>]` ([`layer_parent`]); any other single value is one no verb promotes.
+    /// `[app.<name>]` ([`layer_parent`]), in a mode that verb takes ([`Promoter::takes`]); any
+    /// other single value is one no verb promotes, `network = "shared"` and `proc = "off"` among
+    /// them, since the verb refuses to add a rule there.
     fn of(item: Option<&Item>, path: &[String]) -> Self {
         let at: Vec<&str> = path.iter().map(String::as_str).collect();
         let promoter = match at.as_slice() {
@@ -95,7 +97,10 @@ impl NotTable {
             Some(Item::Value(Value::Array(_))) => Self::List,
             Some(Item::ArrayOfTables(_)) => Self::ArrayOfTables,
             Some(Item::Value(Value::InlineTable(_))) => Self::Inline,
-            Some(Item::Value(Value::String(_))) => promoter.map_or(Self::Value, Self::Posture),
+            Some(Item::Value(Value::String(mode))) => match promoter {
+                Some(by) if by.takes(mode.value()) => Self::Posture(by),
+                _ => Self::Value,
+            },
             _ => Self::Value,
         }
     }
@@ -111,6 +116,15 @@ pub(crate) enum Promoter {
 }
 
 impl Promoter {
+    /// Whether the verb adds a rule to a bare posture in `mode`, by the guard it runs itself
+    /// ([`refuse_non_filtering`], [`guard_proc_mode`] for a deny).
+    fn takes(self, mode: &str) -> bool {
+        match self {
+            Self::Egress => refuse_non_filtering(Some(mode)).is_ok(),
+            Self::Exec => guard_proc_mode(Some(mode), ProcList::Deny).is_ok(),
+        }
+    }
+
     /// The verb, as a refusal names it.
     fn verb(self) -> &'static str {
         match self {
@@ -4019,6 +4033,23 @@ mod tests {
             ),
             ("proc = \"enforce\"\n", "proc.mode", Some(Promoter::Exec)),
             (
+                "network = \"ask\"\n",
+                "network.stats",
+                Some(Promoter::Egress),
+            ),
+            ("proc = \"ask\"\n", "proc.mode", Some(Promoter::Exec)),
+            // Postures in a mode the promoting verb refuses to add a rule to.
+            ("network = \"shared\"\n", "network.stats", None),
+            ("network = \"none\"\n", "network.stats", None),
+            ("network = \"bogus\"\n", "network.stats", None),
+            ("proc = \"off\"\n", "proc.mode", None),
+            ("proc = \"observe\"\n", "proc.mode", None),
+            (
+                "[app.demo]\ncmd = \"x\"\nproc = \"off\"\n",
+                "app.demo.proc.mode",
+                None,
+            ),
+            (
                 "[app.demo]\ncmd = \"x\"\nnetwork = \"deny\"\n",
                 "app.demo.network.stats",
                 Some(Promoter::Egress),
@@ -4041,14 +4072,33 @@ mod tests {
                 text,
                 "nothing written"
             );
+            let app = key.strip_prefix("app.").and_then(|k| k.split('.').next());
             let Some(by) = by else {
                 assert_eq!(*held, NotTable::Value, "{text:?}");
                 assert!(!said.contains("promotes"), "{said}");
                 assert!(said.contains("`sbx config edit`"), "{said}");
+                // Where the key is a posture, the verb a promotion advice would name refuses it.
+                let segments: Vec<&str> = key.split('.').collect();
+                let rule_verb = match &segments[..segments.len() - 1] {
+                    ["network"] | ["app", _, "network"] => Some(
+                        add_egress_rule(
+                            &p,
+                            app,
+                            EgressList::Allow,
+                            "a.example",
+                            Inherited::Nothing,
+                        )
+                        .map(drop),
+                    ),
+                    ["proc"] | ["app", _, "proc"] => {
+                        Some(add_proc_rule(&p, app, ProcList::Deny, "curl").map(drop))
+                    }
+                    _ => None,
+                };
+                assert!(rule_verb.is_none_or(|r| r.is_err()), "{text:?}");
                 continue;
             };
             assert_eq!(*held, NotTable::Posture(by), "{text:?}");
-            let app = key.strip_prefix("app.").and_then(|k| k.split('.').next());
             match by {
                 Promoter::Egress => {
                     assert!(said.contains("`sbx net allow`"), "{said}");
