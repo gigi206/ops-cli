@@ -5760,6 +5760,10 @@ fn reserved_key_predicate_covers_the_ld_family_and_startup_hooks() {
         "PATH",
         "NIX_LD",
         "NIX_LD_LIBRARY_PATH",
+        // nix-ld's per-system spellings, which outrank the bare names sbx sets.
+        "NIX_LD_x86_64_linux",
+        "NIX_LD_LIBRARY_PATH_x86_64_linux",
+        "NIX_LD_aarch64_linux",
         "NIX_CONFIG",
         "NIX_USER_CONF_FILES",
         "NIX_CONF_DIR",
@@ -5890,6 +5894,9 @@ fn reserved_key_predicate_covers_the_ld_family_and_startup_hooks() {
         "RUST_LOG",
         "MY_TOKEN",
         "LDFLAGS",
+        // nix-ld's prefix stops at its underscore: the linker flags of nixpkgs' compiler wrapper
+        // are as free as `LDFLAGS`.
+        "NIX_LDFLAGS",
         "NIX_PATH",
         "PROXY_HOST",
         // git's identity names choose no program and no repository.

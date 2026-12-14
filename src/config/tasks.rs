@@ -1198,7 +1198,9 @@ const REFUSED_ENV_NAMES: &[&str] = &[
 /// The list here and [`crate::config::is_reserved_env_key`]'s are not meant to match: they answer
 /// different questions about different populations. One way holds all the same, and a test keeps
 /// it: a name refused here or to a caller by name is one an untrusted project may not set either,
-/// since a value that chooses code chooses it in the user's own session too. They share four facts,
+/// since a value that chooses code chooses it in the user's own session too. The prefixes are not
+/// held to it: `NIX_LD` refuses `NIX_LDFLAGS` here, a linker setting an untrusted project keeps as
+/// it keeps `LDFLAGS`. They share four facts,
 /// each written once: a search path an interpreter imports from
 /// ([`super::INTERPRETER_IMPORT_PATHS`]) runs code the value chose before the program's own,
 /// `NODE_PATH` for a module absent from `node_modules` and `CLASSPATH` for a `java` given no `-cp`,

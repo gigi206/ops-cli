@@ -43,7 +43,7 @@ The two *free* fields are free for the same reason: neither reads anything from 
 and neither reaches past the cage the project declares. [`timezone`](../configuration/timezone)
 says what clock the cage displays; [`env`](../configuration/env) sets a variable an untrusted
 project can only harm itself with, with one exception: a **reserved-key
-denylist** blocks loader-control variables (`LD_*`, `NIX_LD`, `GCONV_PATH`, `PATH`,
+denylist** blocks loader-control variables (`LD_*`, `NIX_LD*`, `GCONV_PATH`, `PATH`,
 `HOME`, the proxy-control variables, …) so an untrusted project cannot subvert your
 later interactive sessions. See [`env`](../configuration/env).
 

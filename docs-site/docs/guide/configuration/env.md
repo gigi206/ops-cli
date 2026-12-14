@@ -68,9 +68,10 @@ From an **untrusted** project, `env` keys that could subvert your later interact
 sessions are dropped. The denylist is the glibc `AT_SECURE` loader-control set plus a
 few structural keys:
 
-- Loader control: `LD_*` (e.g. `LD_PRELOAD`, `LD_LIBRARY_PATH`), `NIX_LD`,
-  `NIX_LD_LIBRARY_PATH`, `GCONV_PATH`, `GLIBC_TUNABLES`, `LOCPATH`, `NLSPATH`,
-  `RESOLV_HOST_CONF`, `HOSTALIASES`.
+- Loader control: `LD_*` (e.g. `LD_PRELOAD`, `LD_LIBRARY_PATH`), `NIX_LD` and every
+  `NIX_LD_*` name (`NIX_LD_LIBRARY_PATH`, and the per-system `NIX_LD_x86_64_linux` and
+  `NIX_LD_LIBRARY_PATH_x86_64_linux`, which outrank the bare names), `GCONV_PATH`,
+  `GLIBC_TUNABLES`, `LOCPATH`, `NLSPATH`, `RESOLV_HOST_CONF`, `HOSTALIASES`.
 - Shell/exec hooks: `BASH_ENV`, `ENV`, `IFS`, and the interactive-prompt hooks
   `PROMPT_COMMAND` and `PS1` (bash evaluates `$(...)` in both before each prompt).
 - Exported shell functions, whole: anything starting with `BASH_FUNC_`. Bash runs a

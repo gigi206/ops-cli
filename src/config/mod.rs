@@ -257,8 +257,9 @@ const MODULE_LOAD_PATHS: &[&str] = &[
 /// `RESOLV_HOST_CONF`, `HOSTALIASES`), glibc's tunables (`GLIBC_TUNABLES`), and
 /// the shell startup hooks (`BASH_ENV`, `ENV`, `IFS`); plus the structural
 /// userland sbx owns (`HOME`, `PATH`) and the loader the sandbox routes foreign
-/// binaries through (`NIX_LD`, `NIX_LD_LIBRARY_PATH` — the same `AT_SECURE` concern
-/// as `LD_*`, since they steer what code a foreign binary loads). A trusted config
+/// binaries through (`NIX_LD`, `NIX_LD_LIBRARY_PATH` and every other `NIX_LD_*` name
+/// nix-ld reads — the same `AT_SECURE` concern as `LD_*`, since they steer what code a
+/// foreign binary loads). A trusted config
 /// is exempt — vouching for it honors the whole schema, and overriding these harms
 /// only its own sandbox.
 ///
@@ -305,7 +306,6 @@ pub(crate) fn is_reserved_env_key(key: &str) -> bool {
             "HOME"
                 | "PATH"
                 | "NIX_LD"
-                | "NIX_LD_LIBRARY_PATH"
                 | "NIX_CONFIG"
                 | "NIX_USER_CONF_FILES"
                 | "NIX_CONF_DIR"
@@ -439,6 +439,12 @@ pub(crate) fn is_reserved_env_key(key: &str) -> bool {
         // cover it.
         || key.starts_with("GIT_CONFIG_KEY_")
         || key.starts_with("GIT_CONFIG_VALUE_")
+        // nix-ld's own names, whole. Beside `NIX_LD_LIBRARY_PATH` it reads a per-system spelling
+        // of both its names (`NIX_LD_x86_64_linux`, `NIX_LD_LIBRARY_PATH_x86_64_linux`), and that
+        // spelling outranks the bare name sbx sets: reserving only the names sbx sets would leave
+        // the loader of every foreign binary to whoever spells the system. The underscore keeps
+        // `NIX_LDFLAGS`, a linker setting free like `LDFLAGS`, out of it.
+        || key.starts_with("NIX_LD_")
         // mise's own namespace, whole, for the reason `SBX_` is: sbx sets part of it into the cage
         // and mise reads the rest to decide **which files it executes**. `MISE_TRUSTED_CONFIG_PATHS`
         // is the sharpest — it is mise's own trust gate, and a value of `/` opens every config file
