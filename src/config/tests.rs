@@ -13553,12 +13553,9 @@ fn an_unknown_key_is_named_rather_than_passed_over_in_silence() {
     assert_eq!(r.limits.memory_max.as_deref(), Some("8G"));
 }
 
-/// Two tables that kept their unknown keys and reported them to nobody.
-///
-/// `[mise]` and `[plugin.<name>]` collect what sbx does not know, the way every other table does,
-/// and the sweep that names them walked past both. A misspelling there is the same thing it is
-/// anywhere else: a field the writer believes is in effect. The `[plugin.<name>]` warning names
-/// the plugin, since two of them can misspell different things.
+/// An unknown key of `[mise]` or of a `[plugin.<name>]` is named once, with the file and the table
+/// that hold it: a misspelling there is a field the writer believes is in effect. The
+/// `[plugin.<name>]` warning names the plugin, since two of them can misspell different things.
 #[test]
 fn an_unknown_key_under_mise_or_a_plugin_table_is_named() {
     let raw = RawConfig {
@@ -13589,15 +13586,54 @@ fn an_unknown_key_under_mise_or_a_plugin_table_is_named() {
         .find(|w| w.contains("`engne`"))
         .unwrap_or_else(|| panic!("{:?}", r.warnings));
     assert!(mise.contains("[mise]"), "placed in its table: {mise}");
-    let plugin = r
-        .warnings
-        .iter()
-        .find(|w| w.contains("`evn`"))
-        .unwrap_or_else(|| panic!("{:?}", r.warnings));
+    let plugin: Vec<_> = r.warnings.iter().filter(|w| w.contains("`evn`")).collect();
     assert!(
-        plugin.contains("[plugin.vault]"),
-        "and named with its plugin: {plugin}"
+        plugin.len() == 1
+            && plugin[0].starts_with(GLOBAL_CONFIG)
+            && plugin[0].contains("under `[plugin.vault]`")
+            && plugin[0].contains("the table supplies `env` and `programs`"),
+        "named once, with its file and its plugin: {plugin:?}"
     );
+}
+
+/// A `[plugin.<name>]` table a trusted project writes over the global one replaces it, and each
+/// file's unknown keys are still named once, under that file: the merged table holds only the
+/// project's. A name or a key that carries a line break is written out, so it starts no line.
+#[test]
+fn an_unknown_plugin_key_is_named_once_for_each_file_that_holds_it() {
+    let read = |text: &str| toml::from_str::<RawConfig>(text).expect("the document parses");
+    let r = resolve_no_plugins(
+        read("[plugin.vault]\nglobl = 1\n"),
+        Some((read("[plugin.vault]\nprojct = 1\n"), TrustState::Trusted)),
+    );
+    for (key, file) in [("globl", GLOBAL_CONFIG), ("projct", PROJECT_CONFIG)] {
+        let said: Vec<_> = r
+            .warnings
+            .iter()
+            .filter(|w| w.contains(&format!("`{key}`")))
+            .collect();
+        assert!(
+            said.len() == 1 && said[0].starts_with(&format!("{file}: ")),
+            "`{key}`: {said:?}"
+        );
+    }
+    for text in [
+        "[plugin.\"a\\nforged\"]\nkey = 1\n",
+        "[plugin.vault]\n\"a\\nforged\" = 1\n",
+    ] {
+        let r = resolve_no_plugins(read(text), None);
+        let said: Vec<_> = r
+            .warnings
+            .iter()
+            .filter(|w| w.contains("unknown key"))
+            .collect();
+        assert!(
+            said.len() == 1
+                && said[0].contains(r"a\x0aforged")
+                && !said[0].chars().any(char::is_control),
+            "{text:?}: {said:?}"
+        );
+    }
 }
 
 /// The three tables the sweep still walked past, and for a sharper reason than `[mise]`.

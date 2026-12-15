@@ -1967,15 +1967,10 @@ fn apply_plugin_host_config(
         apply_to_header_secrets(&mut app.secrets, cfg, matched, warnings);
         apply_to_tasks(&mut app.tasks, cfg, matched, warnings);
     }
-    for (name, table) in cfg {
-        // Named, not refused at the parse layer: `deny_unknown_fields` here failed the whole
-        // config file over one mistyped key, taking every declaration written beside it.
-        for key in table.rest.keys() {
-            warnings.push(format!(
-                "`[plugin.{name}]`: ignoring unknown key `{key}` — the table supplies `env` and \
-                 `programs`, and the plugin reads nothing else from it"
-            ));
-        }
+    // The keys sbx does not know in these tables are named layer by layer ([`warn_unknown_keys`]):
+    // `cfg` is the merged table, where a project's replaces the global's and no file is left to
+    // cite.
+    for name in cfg.keys() {
         if !matched.contains(name) {
             warnings.push(format!(
                 "`[plugin.{name}]`: no secret uses a plugin by that name — check the spelling \
@@ -3788,12 +3783,18 @@ pub(super) fn warn_unknown_keys(warnings: &mut Vec<String>, source: &str, raw: &
         report(" under `[secret.defaults]`", &defaults.rest);
     }
     // A `[plugin.<name>]` table names the variables one plugin reads, so an unknown key there is
-    // named with the plugin it was written under: two plugins can misspell different things.
+    // named with the plugin it was written under: two plugins can misspell different things. The
+    // reason says what the table supplies, since a setting written there for the plugin to read is
+    // the likelier mistake, and one no version of sbx hands over.
     for (name, plugin) in &raw.plugin {
-        report(
-            &format!(" under `[plugin.{}]`", crate::diag::visible(name)),
-            &plugin.rest,
-        );
+        for key in plugin.rest.keys() {
+            warnings.push(format!(
+                "{source}: ignoring unknown key `{}` under `[plugin.{}]` — the table supplies \
+                 `env` and `programs`, and the plugin reads nothing else from it",
+                crate::diag::visible(key),
+                crate::diag::visible(name)
+            ));
+        }
     }
     // `[network]` is reported where it is validated, not here: its table form is one variant of an
     // untagged enum, so the bare-string posture must stay a parse success, and the unknown keys are

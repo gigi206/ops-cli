@@ -7208,6 +7208,11 @@ mod tests {
                 r#"unknown key `byy` under `[network.reserve."e.example"]`"#,
             ),
             ("broker.b.typo", "1", "unknown key `typo` in `[broker.b]`"),
+            (
+                "plugin.x.typo",
+                "1",
+                "unknown key `typo` under `[plugin.x]` — the table supplies `env` and `programs`",
+            ),
             ("apps.netwrok", "x", "unknown key `netwrok` under `[apps]`"),
             (
                 "apps.network.mode",
@@ -7236,12 +7241,16 @@ mod tests {
                 written.notes
             );
             // The note is the one the load of the written file prints, a trusted project's.
+            // It is the one warning that names the key.
             let said = said_by_load(&p);
             assert!(
                 said.contains(&tail(&written.notes[0]).unwrap()),
                 "{key}: {:?} not among {said:?}",
                 written.notes
             );
+            let cited = format!("`{}`", note.split('`').nth(1).unwrap());
+            let naming: Vec<_> = said.iter().filter(|w| w.contains(&cited)).collect();
+            assert_eq!(naming.len(), 1, "{key}: {naming:?}");
             // The key the file now holds is not named again by the next write.
             let again = set(&p, "gpu", "true").unwrap();
             assert!(again.notes.is_empty(), "{key}: {:?}", again.notes);
@@ -7281,6 +7290,8 @@ mod tests {
             format!("network.\"{forged}\""),
             format!("broker.\"{forged}\".typo"),
             format!("broker.b.\"{forged}\""),
+            format!("plugin.\"{forged}\".typo"),
+            format!("plugin.x.\"{forged}\""),
             format!("proc.\"{forged}\""),
             format!("notify.\"{forged}\""),
             format!("limits.\"{forged}\""),

@@ -28,6 +28,9 @@ configuration.
 - **A path-valued variable is bound as well as passed.** `PASSWORD_STORE_DIR` above both tells
   `pass` where the store is and gives the sandbox access to it, since the manifest declares that
   name in `allow_env_paths`.
+- **`env` and `programs` are the whole table.** Any other key is ignored, with a warning naming it
+  under its table and the file that holds it, since the plugin reads nothing else from here; the
+  `sbx config set` that writes such a key says so too.
 - **A value here wins over the same name in sbx's environment.** A config that names a value is
   more deliberate than whatever the invoking shell happened to export.
 - **It is a security field**, gated like `[packages]`: honored from the global config or a
