@@ -5609,6 +5609,27 @@ fn an_app_bind_overrides_a_baseline_binds_mode_by_path() {
     );
 }
 
+/// Each bind is recorded with the layer that declared it, under the path it is bound at: the one
+/// `~` expands to, and the last layer to name a path both declare. A bind that is dropped is
+/// recorded under none.
+#[test]
+fn a_bind_is_recorded_with_the_layer_that_declared_it() {
+    let _lock = crate::testutil::env_lock();
+    let _home = crate::testutil::EnvVar::set("HOME", "/home/u");
+    let paths = |of: &[&str]| of.iter().map(|p| RawBind::Path((*p).into())).collect();
+    let global = raw_with_binds(paths(&["~/x", "/both", "rel"]));
+    let project = raw_with_binds(paths(&["/both", "/own"]));
+    let r = resolve_no_plugins(global, Some((project, TrustState::Trusted)));
+    assert_eq!(
+        r.bind_layer,
+        BTreeMap::from([
+            (PathBuf::from("/home/u/x"), Provenance::Global),
+            (PathBuf::from("/both"), Provenance::Project),
+            (PathBuf::from("/own"), Provenance::Project),
+        ])
+    );
+}
+
 #[test]
 fn an_app_bind_can_flip_a_baseline_rw_bind_back_to_read_only_in_place() {
     // The reverse of the previous test — the flip must work in *both* directions (an
