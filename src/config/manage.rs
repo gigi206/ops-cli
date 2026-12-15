@@ -1542,6 +1542,12 @@ enum ReadAs {
 /// every write; the two are counted rather than compared as sets, since one note can stand twice
 /// (two entries of a `[[secret."host"]]` with the same misspelling) and the second is still new. A
 /// `before` that does not read had no load to name its keys, so every note of `doc` is new.
+///
+/// Each note is returned as [`crate::diag::visible`] writes it. It names a key the file spelled,
+/// and its caller prints it as it is ([`Written::notes`]), where the load folds its own warnings to
+/// one line ([`crate::diag::warn_config`]): a line break in the key would otherwise start a line
+/// that reads as sbx's own, and the file that chose it may be a project's that did not read before
+/// the write.
 fn introduced_notes(
     path: &Path,
     before: &str,
@@ -1579,6 +1585,9 @@ fn introduced_notes(
         }
     }
     introduced
+        .into_iter()
+        .map(|note| crate::diag::visible(&note))
+        .collect()
 }
 
 /// One try of an edit that [`validate_layer`] turned down: the refusal, and whether the document
@@ -5884,7 +5893,8 @@ mod tests {
     /// will print, in every table the loader names one for; a key the file already held is not
     /// named again, and a write that introduces none says nothing. The note is the one a trusted
     /// load of the written file prints, and an `[apps]` written into the global config is named as
-    /// the whole table the global load drops.
+    /// the whole table the global load drops. Each note is written out as `diag::visible` writes
+    /// it, so a key spelled to forge a line starts none, whichever table names it.
     #[test]
     fn a_write_names_the_unknown_key_it_introduces_with_the_loaders_note() {
         let tmp = crate::testutil::TmpDir::new();
@@ -5896,7 +5906,8 @@ mod tests {
                     [app.my.task.at]\ncmd = [\"true\"]\n[network]\nmode = \"allow\"\n\
                     [network.reserve.\"e.example\"]\nby = [\"/usr/bin/x\"]\n";
         let tail = |said: &str| said.split_once(": ").map(|(_, t)| t.to_string());
-        // What a trusted project's load of the file at `p` prints, each warning without its label.
+        // What a trusted project's load of the file at `p` prints, each warning written out as the
+        // note is and without its label.
         let said_by_load = |p: &std::path::Path| -> Vec<String> {
             let raw = super::super::schema::parse(&std::fs::read(p).unwrap()).unwrap();
             let loaded = super::super::resolve(
@@ -5908,7 +5919,7 @@ mod tests {
                 .warnings
                 .iter()
                 .chain(loaded.apps.values().flat_map(|app| app.warnings.iter()))
-                .filter_map(|w| tail(w))
+                .filter_map(|w| tail(&crate::diag::visible(w)))
                 .collect()
         };
         let cases = [
@@ -6033,19 +6044,32 @@ mod tests {
         // A key, and a broker's name, are cited the way `diag::visible` writes them, so one that
         // carries a line break starts no line of its own, in the note or in the load's warning.
         let forged = "a\nsbx: note: forged";
+        let drives_nothing = |note: &str| {
+            note.contains(r"a\x0asbx: note: forged")
+                && !note
+                    .chars()
+                    .any(|c| c.is_control() || crate::diag::reorders(c))
+        };
         for key in [
             format!("apps.\"{forged}\""),
             format!("apps.network.\"{forged}\""),
             format!("network.\"{forged}\""),
             format!("broker.\"{forged}\".typo"),
             format!("broker.b.\"{forged}\""),
+            format!("proc.\"{forged}\""),
+            format!("notify.\"{forged}\""),
+            format!("limits.\"{forged}\""),
+            format!("secret.\"h.example\".\"{forged}\""),
+            format!("task.t.\"{forged}\""),
+            format!("task.t.inject.\"h.example\".\"{forged}\""),
+            format!("task.\"{forged}\".cmdd"),
+            format!("app.my.\"{forged}\""),
         ] {
             let p = doc_at(tmp.path(), base);
             let written = set(&p, &key, "1").unwrap_or_else(|e| panic!("{key:?}: {e}"));
             assert_eq!(written.notes.len(), 1, "{key:?}: {:?}", written.notes);
             assert!(
-                written.notes[0].contains(r"a\x0asbx: note: forged")
-                    && !written.notes[0].contains('\n'),
+                drives_nothing(&written.notes[0]),
                 "{key:?}: {:?}",
                 written.notes
             );
@@ -6055,6 +6079,44 @@ mod tests {
                 written.notes
             );
         }
+        // An app under a name the loader refuses is dropped whole, its keys unnamed, so only the
+        // form of the note is held here.
+        let p = doc_at(tmp.path(), base);
+        let written = set(&p, &format!("app.\"{forged}\".cmdd"), "1").unwrap();
+        assert!(
+            written.notes.len() == 1 && drives_nothing(&written.notes[0]),
+            "{:?}",
+            written.notes
+        );
+        // A bundle's and a group's notes are their files' own, written out the same way.
+        for (dir, body) in [
+            ("bundles", "allow = [\"a.test\"]\n"),
+            ("net-groups", "entries = [\"a.test\"]\n"),
+        ] {
+            let p = tmp.path().join("sbx").join(dir).join("b.toml");
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, body).unwrap();
+            let written =
+                set(&p, &format!("\"{forged}\""), "1").unwrap_or_else(|e| panic!("{dir}: {e}"));
+            assert_eq!(written.notes.len(), 1, "{dir}: {:?}", written.notes);
+            assert!(
+                drives_nothing(&written.notes[0]),
+                "{dir}: {:?}",
+                written.notes
+            );
+        }
+        // A file that did not read before the write had no load to name its keys, so each is new to
+        // the write that repairs it, the one a project spelled to forge a line included.
+        let p = doc_at(
+            tmp.path(),
+            "gpu = 5\n[proc]\n\"a\\nsbx: note: forged\" = 1\n",
+        );
+        let written = set(&p, "gpu", "true").unwrap();
+        assert!(
+            written.notes.len() == 1 && drives_nothing(&written.notes[0]),
+            "{:?}",
+            written.notes
+        );
         let global = tmp.path().join("sbx/sbx.toml");
         let written = set(&global, "apps.netwrok", "x").unwrap();
         let raw = super::super::schema::parse(&std::fs::read(&global).unwrap()).unwrap();
