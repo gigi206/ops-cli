@@ -1294,6 +1294,38 @@ pub(super) fn parse_output_cap(raw: &str) -> Result<u64, String> {
     Ok(bytes)
 }
 
+/// A task's two output dispositions and two ceilings, each read by the function [`validate_task`]
+/// reads it by. One that fails costs the loader the whole task, so the write gate of
+/// [`super::manage`] holds a task to this. The error names the field.
+pub(super) fn value_form(raw: &RawTask) -> Result<(), (&'static str, String)> {
+    for (field, value) in [("stdout", &raw.stdout), ("stderr", &raw.stderr)] {
+        parse_disposition(field, value.as_deref()).map_err(|why| (field, why))?;
+    }
+    ceilings_form(raw.timeout.as_deref(), raw.max_output.as_deref())
+}
+
+/// The ceilings of a `[task.defaults]` table, each read by the function
+/// [`TaskDefaults::merged_with`] reads it by. The loader ignores one that fails and keeps the
+/// ceiling inherited from below. The error names the field.
+pub(super) fn defaults_form(raw: &RawTaskDefaults) -> Result<(), (&'static str, String)> {
+    ceilings_form(raw.timeout.as_deref(), raw.max_output.as_deref())
+}
+
+/// A `timeout` and a `max_output` read as a task or its `[task.defaults]` reads them, for
+/// [`value_form`] and [`defaults_form`].
+fn ceilings_form(
+    timeout: Option<&str>,
+    max_output: Option<&str>,
+) -> Result<(), (&'static str, String)> {
+    if let Some(timeout) = timeout {
+        parse_task_timeout(timeout).map_err(|why| ("timeout", why))?;
+    }
+    if let Some(max_output) = max_output {
+        parse_output_cap(max_output).map_err(|why| ("max_output", why))?;
+    }
+    Ok(())
+}
+
 /// Parse an output disposition, defaulting to `show`. An unknown spelling is an error rather than a
 /// silent default: `stdout = "mask"` (a spelling that no longer exists, since substitution is now
 /// unconditional) must say so instead of quietly showing everything.

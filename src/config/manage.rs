@@ -1452,6 +1452,12 @@ fn dropped_path(notice: &str) -> &str {
 /// task.t.secret.PG.encode base64` on a credential not declared yet would answer `set` and the task
 /// would be gone.
 ///
+/// A task's `stdout`, `stderr`, `timeout` and `max_output` are the tenth ([`admit_task_values`]):
+/// a disposition other than the two the loader reads, or a ceiling that is not a positive duration
+/// or size, takes the whole task with it at the next load, and a `[task.defaults]` ceiling the
+/// loader reads is ignored for the one inherited from below. Without it, `sbx config set
+/// task.t.stdout bogus` would answer `set` and the task would be gone.
+///
 /// What the list does not yet reach, so that the next field added is added knowingly rather than
 /// assumed covered: a `binds` entry is checked below for the command line's `:ro`/`:rw` spelling
 /// and not for the absoluteness [`super::apply_binds`] requires, so `sbx config add binds
@@ -1460,11 +1466,13 @@ fn dropped_path(notice: &str) -> &str {
 /// source alone and not to the rest of what [`super::secrets::validate_host_secret`] checks, so a
 /// `header` that is not an HTTP token still commits and is still dropped at the next load; a
 /// bundle's `shared_credential` group is judged on the file alone, so one that overlaps a group of
-/// an app that names the bundle is left to the load that unites them; a task's `stdout` and
-/// `stderr` are not held to the two values the loader reads, so `sbx config set task.t.stdout
-/// bogus` still commits and the loader then drops the whole task; and a `[packages]` name is not
-/// held to the charset [`super::tools::apply_packages`] admits. Each of those writes reports
-/// success and changes nothing, which is what a check here would end.
+/// an app that names the bundle is left to the load that unites them; a task's other declarations,
+/// its `cmd`, its `params`, the names in its `env` and `env_allow`, its `network` and `packages`,
+/// and an `allow` or `deny` it may not carry, are not held to what [`super::tasks::validate_task`]
+/// reads them by, so `sbx config add task.t.network 'bad!!!'` still commits and the loader then
+/// drops the whole task; and a `[packages]` name is not held to the charset
+/// [`super::tools::apply_packages`] admits. Each of those writes reports success and changes
+/// nothing, which is what a check here would end.
 fn validate_layer(before: &str, doc: &DocumentMut, shape: ConfigShape) -> Result<(), String> {
     let (raw, read) = read_layer(before, doc, shape)?;
     admit_entries(&raw).map_err(|e| crate::diag::visible(&e))?;
@@ -1473,6 +1481,7 @@ fn validate_layer(before: &str, doc: &DocumentMut, shape: ConfigShape) -> Result
     }
     let before_doc = before.parse::<DocumentMut>().ok();
     admit_secret_sources(&raw, doc, before_doc.as_ref()).map_err(|e| crate::diag::visible(&e))?;
+    admit_task_values(&raw, &read).map_err(|e| crate::diag::visible(&e))?;
     match &read {
         ReadAs::Bundle(bundle) => admit_egress_lists(
             &bundle.allow,
@@ -1815,45 +1824,81 @@ enum Secrets<'a> {
     Credentials(&'a std::collections::BTreeMap<String, super::schema::RawTaskSecret>),
 }
 
+/// The places a parsed layer holds a `[secret]` and a `[task]` section, by the key path that
+/// addresses each: the top level, every app and every bundle.
+type SectionScope<'a> = (
+    Vec<&'a str>,
+    Option<&'a super::schema::RawSecretSection>,
+    Option<&'a super::schema::RawTaskSection>,
+);
+
+/// Every [`SectionScope`] of a parsed layer. The loader reads the sections of each through the
+/// same validation, so the gate walks them all, for the secrets ([`secret_tables`]) and the tasks
+/// ([`admit_task_values`]) alike.
+fn section_scopes(raw: &super::schema::RawConfig) -> Vec<SectionScope<'_>> {
+    let mut out = vec![(Vec::new(), raw.secret.as_ref(), raw.task.as_ref())];
+    out.extend(raw.app.iter().map(|(name, app)| {
+        (
+            vec!["app", name.as_str()],
+            app.secret.as_ref(),
+            app.task.as_ref(),
+        )
+    }));
+    out.extend(raw.bundle.iter().map(|(name, bundle)| {
+        (
+            vec!["bundle", name.as_str()],
+            bundle.secret.as_ref(),
+            bundle.task.as_ref(),
+        )
+    }));
+    out
+}
+
 /// Every table of secrets a parsed layer holds, by the key path that addresses it: the `[secret]`
-/// section, and each task's `inject` and `secret`, at the top level and under every app and every
-/// bundle. The loader reads each of them through the same validation, so the gate reads them all.
+/// section, and each task's `inject` and `secret`, in every [`SectionScope`].
 fn secret_tables(raw: &super::schema::RawConfig) -> Vec<SecretTable<'_>> {
-    fn scope<'a>(
-        out: &mut Vec<SecretTable<'a>>,
-        prefix: &[&'a str],
-        secret: Option<&'a super::schema::RawSecretSection>,
-        task: Option<&'a super::schema::RawTaskSection>,
-    ) {
+    let mut out = Vec::new();
+    for (prefix, secret, task) in section_scopes(raw) {
         if let Some(section) = secret {
             out.push((
-                [prefix, &["secret"]].concat(),
+                [prefix.as_slice(), &["secret"]].concat(),
                 Secrets::Hosts(&section.hosts),
             ));
         }
         for (name, task) in task.iter().flat_map(|t| &t.tasks) {
-            let path = [prefix, &["task", name.as_str(), "inject"]].concat();
+            let path = [prefix.as_slice(), &["task", name.as_str(), "inject"]].concat();
             out.push((path, Secrets::Hosts(&task.inject)));
-            let path = [prefix, &["task", name.as_str(), "secret"]].concat();
+            let path = [prefix.as_slice(), &["task", name.as_str(), "secret"]].concat();
             out.push((path, Secrets::Credentials(&task.secret)));
         }
     }
-    let mut out = Vec::new();
-    scope(&mut out, &[], raw.secret.as_ref(), raw.task.as_ref());
-    for (name, app) in &raw.app {
-        let prefix = ["app", name.as_str()];
-        scope(&mut out, &prefix, app.secret.as_ref(), app.task.as_ref());
-    }
-    for (name, bundle) in &raw.bundle {
-        let prefix = ["bundle", name.as_str()];
-        scope(
-            &mut out,
-            &prefix,
-            bundle.secret.as_ref(),
-            bundle.task.as_ref(),
-        );
-    }
     out
+}
+
+/// Every task's two output dispositions and two ceilings, held to the loader's own reading of them
+/// ([`super::tasks::value_form`]): `stdout` and `stderr` to the two dispositions, `timeout` and
+/// `max_output` to a positive duration and size. The loader drops the whole task over one that
+/// fails, so the refusal says so. The `[task.defaults]` ceilings are held the same way
+/// ([`super::tasks::defaults_form`]) where the loader reads them, at the top level of a file read
+/// as a layer: there it ignores one that fails for the ceiling inherited from below, and an app's,
+/// a bundle's or a profile's `[task.defaults]` it does not read at all.
+fn admit_task_values(raw: &super::schema::RawConfig, read: &ReadAs) -> Result<(), String> {
+    for (prefix, _, section) in section_scopes(raw) {
+        for (name, task) in section.iter().flat_map(|t| &t.tasks) {
+            super::tasks::value_form(task).map_err(|(field, why)| {
+                let path = [prefix.as_slice(), &["task", name.as_str(), field]].concat();
+                format!("`{}`: {why} — {TASK_VALUE_DROPPED}", key_path(&path))
+            })?;
+        }
+    }
+    if matches!(read, ReadAs::Layer)
+        && let Some(defaults) = raw.task.as_ref().and_then(|t| t.defaults.as_ref())
+    {
+        super::tasks::defaults_form(defaults).map_err(|(field, why)| {
+            format!("`task.defaults.{field}`: {why} — {TASK_DEFAULT_IGNORED}")
+        })?;
+    }
+    Ok(())
 }
 
 /// Every host secret of a parsed layer ([`secret_tables`]) held to the one source form the
@@ -1921,6 +1966,14 @@ fn admit_secret_sources(
 /// What the loader does with a task credential the gate refuses, said in every such refusal: the
 /// task goes with it, its command and every other credential.
 const TASK_DROPPED: &str = "the loader would drop the whole task, not only this credential";
+
+/// What the loader does with a task whose value the gate refuses, said in every such refusal.
+const TASK_VALUE_DROPPED: &str = "the loader would drop the whole task, not only this value";
+
+/// What the loader does with a `[task.defaults]` ceiling the gate refuses, said in every such
+/// refusal.
+const TASK_DEFAULT_IGNORED: &str =
+    "the loader would ignore it and keep the ceiling inherited from below";
 
 /// What the loader does with a host secret the gate refuses, said in every such refusal.
 const SECRET_DROPPED: &str = "the loader would drop it, and the credential never be sent";
@@ -6381,6 +6434,137 @@ mod tests {
                 "{text}: {err:?}"
             );
         }
+    }
+
+    /// A task's output dispositions and ceilings are held to the loader's reading of them, in every
+    /// place a task is read: one that fails costs the whole task at the next load. A
+    /// `[task.defaults]` ceiling is held where the loader reads one, the top level of a file read
+    /// as a layer, and nowhere else. A file already carrying a refused value may lose or repair it,
+    /// and any other edit is refused naming it.
+    #[test]
+    fn a_task_value_is_held_to_the_rule_the_load_reads_it_by() {
+        let gate = |before: &str, text: &str, shape: ConfigShape| {
+            validate_layer(before, &text.parse().unwrap(), shape)
+        };
+        let task = |line: &str| format!("[task.t]\ncmd = [\"true\"]\n{line}\n");
+        for (text, shape, needle) in [
+            (
+                task("stdout = \"bogus\""),
+                ConfigShape::Layer,
+                "`task.t.stdout`",
+            ),
+            (
+                task("stderr = \"bogus\""),
+                ConfigShape::Layer,
+                "`task.t.stderr`",
+            ),
+            (
+                task("timeout = \"bogus\""),
+                ConfigShape::Layer,
+                "`task.t.timeout`",
+            ),
+            (
+                task("timeout = \"0\""),
+                ConfigShape::Layer,
+                "`task.t.timeout`",
+            ),
+            (
+                task("max_output = \"plenty\""),
+                ConfigShape::Layer,
+                "`task.t.max_output`",
+            ),
+            (
+                task("max_output = \"0\""),
+                ConfigShape::Layer,
+                "`task.t.max_output`",
+            ),
+            (
+                format!("cmd = \"true\"\n{}", task("stdout = \"bogus\"")),
+                ConfigShape::Profile,
+                "`task.t.stdout`",
+            ),
+            (
+                task("stderr = \"bogus\""),
+                ConfigShape::Bundle,
+                "`task.t.stderr`",
+            ),
+            (
+                "[app.a.task.t]\ncmd = [\"true\"]\ntimeout = \"0\"\n".to_string(),
+                ConfigShape::Layer,
+                "`app.a.task.t.timeout`",
+            ),
+            (
+                "[bundle.b.task.t]\ncmd = [\"true\"]\nmax_output = \"0\"\n".to_string(),
+                ConfigShape::Layer,
+                "`bundle.b.task.t.max_output`",
+            ),
+            (
+                "[task.defaults]\ntimeout = \"bogus\"\n".to_string(),
+                ConfigShape::Layer,
+                "`task.defaults.timeout`",
+            ),
+            (
+                "[task.defaults]\nmax_output = \"0\"\n".to_string(),
+                ConfigShape::Layer,
+                "`task.defaults.max_output`",
+            ),
+        ] {
+            let err = gate("", &text, shape).expect_err(&text);
+            assert!(err.contains(needle), "{shape:?}: {text}: {err}");
+        }
+        for (text, shape) in [
+            (
+                task(
+                    "stdout = \"hide\"\nstderr = \"show\"\n\
+                     timeout = \"5m\"\nmax_output = \"64KiB\"",
+                ),
+                ConfigShape::Layer,
+            ),
+            (
+                "[task.t]\nstdout = \"hide\"\n".to_string(),
+                ConfigShape::Layer,
+            ),
+            (
+                format!("{}[task.t.secret.PG]\nkey = \"pg\"\n", task("")),
+                ConfigShape::Layer,
+            ),
+            (
+                "[task.defaults]\ntimeout = \"2m\"\nmax_output = \"1MiB\"\n".to_string(),
+                ConfigShape::Layer,
+            ),
+            (
+                "cmd = \"true\"\n[task.defaults]\ntimeout = \"bogus\"\n".to_string(),
+                ConfigShape::Profile,
+            ),
+            (
+                "[task.defaults]\nmax_output = \"0\"\n".to_string(),
+                ConfigShape::Bundle,
+            ),
+            (
+                "[app.a.task.defaults]\ntimeout = \"bogus\"\n".to_string(),
+                ConfigShape::Layer,
+            ),
+        ] {
+            assert!(gate("", &text, shape).is_ok(), "{shape:?}: {text}");
+        }
+        let held = task("stdout = \"bogus\"");
+        assert!(gate(&held, &task(""), ConfigShape::Layer).is_ok());
+        assert!(gate(&held, &task("stdout = \"hide\""), ConfigShape::Layer).is_ok());
+        let err = gate(&held, &format!("gpu = true\n{held}"), ConfigShape::Layer).unwrap_err();
+        assert!(err.contains("`task.t.stdout`"), "{err}");
+        // The refusal quotes the value, which a file someone else wrote chose, so a line break or a
+        // reordering character in it is written out rather than printed.
+        let err = gate(
+            "",
+            &task("stdout = \"a\\u202E\\nsbx: note: forged\""),
+            ConfigShape::Layer,
+        )
+        .unwrap_err();
+        assert!(
+            !err.chars()
+                .any(|c| c.is_control() || crate::diag::reorders(c)),
+            "{err:?}"
+        );
     }
 
     /// A write is called ignored only when it changed nothing a load reads: a key the loader names
