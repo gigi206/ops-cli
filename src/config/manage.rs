@@ -2209,16 +2209,9 @@ fn written_key_notes(
         None => !notes.is_empty(),
     };
     let named = format!("`{}`", super::schema::render_path(&segments));
-    let file = crate::diag::visible_path(path);
-    let repair = (held_at(doc, key) == Some(NotList::Value)
-        && a_list_repairs(&doc.to_string(), key, shape))
-    .then(|| ManageError::NotAList(key.to_string(), NotList::ValueOfAList).to_string());
     for drop in drops_beyond(doc, &without, shape) {
         ignored |= drop.contains(&named);
-        notes.push(match &repair {
-            Some(repair) => format!("{file}: {drop} — {repair}"),
-            None => format!("{file}: {drop}"),
-        });
+        notes.push(drop_note(path, doc, key, &drop, shape));
     }
     let notes = notes.iter().map(|note| crate::diag::visible(note));
     (notes.collect(), ignored)
@@ -2350,6 +2343,49 @@ fn drops_beyond(doc: &DocumentMut, without: &DocumentMut, shape: ConfigShape) ->
                 None => true,
             }
         })
+        .collect()
+}
+
+/// The note of `drop`, one the load gives `doc` for the value at `key`, labelled with `path`: with
+/// the array that repairs it when the key holds a single value ([`held_at`]) where the field takes
+/// a list ([`a_list_repairs`]).
+fn drop_note(path: &Path, doc: &DocumentMut, key: &str, drop: &str, shape: ConfigShape) -> String {
+    let file = crate::diag::visible_path(path);
+    if held_at(doc, key) == Some(NotList::Value) && a_list_repairs(&doc.to_string(), key, shape) {
+        let repair = ManageError::NotAList(key.to_string(), NotList::ValueOfAList);
+        return format!("{file}: {drop} — {repair}");
+    }
+    format!("{file}: {drop}")
+}
+
+/// The notes of the values `doc` holds that the load drops for their type and that the edit from
+/// `before` brought: a drop `before` did not give, or one over another value than it held at that
+/// key, which the edit changed for one no better. A value left as it was is not named again,
+/// whatever line it now sits on. A `before` that does not read had no load to name its drops, so
+/// each of `doc` is named.
+fn introduced_drops(
+    path: &Path,
+    before: &str,
+    doc: &DocumentMut,
+    shape: ConfigShape,
+) -> Vec<String> {
+    let was = before.parse::<DocumentMut>().unwrap_or_default();
+    let value_at = |doc: &DocumentMut, key: &str| {
+        let segments = split_key(key).ok()?;
+        let (leaf, parents) = segments.split_last()?;
+        let held = existing_parent(doc, parents)?.get(leaf)?;
+        Some(held.to_string().trim().to_string())
+    };
+    let held = layer_drops(&was, shape);
+    layer_drops(doc, shape)
+        .iter()
+        .filter(|drop| {
+            let key = dropped_path(drop);
+            !held.iter().any(|had| dropped_path(had) == key)
+                || value_at(doc, key) != value_at(&was, key)
+        })
+        .map(|drop| drop_note(path, doc, dropped_path(drop), drop, shape))
+        .map(|note| crate::diag::visible(&note))
         .collect()
 }
 
@@ -2489,8 +2525,9 @@ pub(crate) fn import_notes(path: &Path, installed: &[u8]) -> Vec<String> {
 /// as new only for the line the edit moved it to. A fault the edit brought is not named a second
 /// time when one of the `launch` notes names it; a launch note about another fault leaves it to be
 /// named. A file the gate admits gets the notes of the keys the edit introduced that the load
-/// ignores ([`introduced_notes`]); a key the file already held is not named again. None of this
-/// refuses the edit: the editor is the way such a file is repaired, so what it saved stands.
+/// ignores ([`introduced_notes`]), and of the values it brought that the load drops for their type
+/// ([`introduced_drops`]); what the file already held is not named again. None of this refuses the
+/// edit: the editor is the way such a file is repaired, so what it saved stands.
 pub(crate) fn edit_notes(
     path: &Path,
     before: &str,
@@ -2507,7 +2544,11 @@ pub(crate) fn edit_notes(
         });
     let (refusal, held, fault) = match read {
         Ok((text, doc)) => match validate_layer(text, &doc, shape) {
-            Ok(()) => return introduced_notes(path, before, &doc, shape),
+            Ok(()) => {
+                let mut notes = introduced_notes(path, before, &doc, shape);
+                notes.extend(introduced_drops(path, before, &doc, shape));
+                return notes;
+            }
             Err(detail) => {
                 let held = before
                     .parse::<DocumentMut>()

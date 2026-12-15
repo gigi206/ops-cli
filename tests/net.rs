@@ -4864,6 +4864,82 @@ fn a_save_into_another_project_recommends_commands_that_reach_it() {
     }
 }
 
+/// `sbx config edit` names each value the edit left that the load drops for its type, as a write of
+/// its key does, with the command that repairs one a list field was given alone: run as a shell
+/// reads it, the load keeps the value. A value the file already held so is not named again, though
+/// the edit moved it to another line; one changed for another the load drops as well is, and so is
+/// the one left of two, which had the file refused whole.
+#[test]
+fn a_config_edit_names_the_values_the_load_drops_for_their_type() {
+    let reserve = "[network]\nmode = \"deny\"\nreserve = [\"bad\"]\n";
+    for (before, after, named) in [
+        (Some("gpu = true\n"), reserve, &["network.reserve"][..]),
+        (Some("gpu = true\n"), "binds = \"/srv\"\n", &["binds"]),
+        (
+            Some("binds = \"/srv\"\n[network]\nmode = \"deny\"\nreserve = [\"bad\"]\n"),
+            reserve,
+            &["network.reserve"],
+        ),
+        (None, reserve, &["network.reserve"]),
+        (Some("[network\n"), reserve, &["network.reserve"]),
+        (
+            Some(reserve),
+            "gpu = true\n\n[network]\nmode = \"deny\"\nreserve = [\"bad\"]\n",
+            &[],
+        ),
+        (
+            Some(reserve),
+            "[network]\nmode = \"deny\"\nreserve = 3\n",
+            &["network.reserve"],
+        ),
+    ] {
+        let at = format!("{before:?} to {after:?}");
+        let fx = Project::new("net");
+        let file = fx.config_home.path().join("sbx/sbx.toml");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        if let Some(text) = before {
+            std::fs::write(&file, text).unwrap();
+        }
+        let edited = fx
+            .cmd(&["config", "edit", "-g"])
+            .env("VISUAL", "sh -c 'printf %s \"$FIX_BODY\" > \"$1\"' sh")
+            .env("FIX_BODY", after)
+            .output()
+            .expect("spawn sbx");
+        let said = String::from_utf8_lossy(&edited.stderr);
+        assert!(edited.status.success(), "{at}: {said}");
+        let dropped: Vec<&str> = said
+            .lines()
+            .filter(|line| line.contains("it is not the type this field takes"))
+            .collect();
+        assert_eq!(dropped.len(), named.len(), "{at}: {said}");
+        for key in named {
+            assert!(
+                dropped.iter().any(|line| {
+                    line.starts_with(&format!("sbx: note: {}: ", file.display()))
+                        && line.contains(&format!("ignoring `{key}` (line "))
+                }),
+                "{at}: {said}"
+            );
+        }
+        if named == ["binds"] {
+            let Some(repair) = said
+                .split('`')
+                .find(|span| span.starts_with("sbx config set binds "))
+            else {
+                panic!("{at}: no repair recommended: {said}");
+            };
+            run_as_a_shell_reads_it(&fx, &repair.replace("<entry>", "/srv"), "", &at);
+            let kept = std::fs::read_to_string(&file).unwrap();
+            assert!(
+                kept.contains("binds = [\"/srv\"]"),
+                "{at}: {repair}: {kept}"
+            );
+            assert!(!fx.proj.path().join(".sbx.toml").exists(), "{at}");
+        }
+    }
+}
+
 /// Run `command`, a command a message recommended, as a shell reads it: in the project of `fx`,
 /// under its config, state and data homes, `sbx` standing for the binary under test. An editor
 /// the command opens writes `body` over the file it is given; it is a shell line rather than a
