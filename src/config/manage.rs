@@ -18,6 +18,7 @@
 )]
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::load::ConfigShape;
@@ -1757,6 +1758,47 @@ fn dropped_fault(dropped: &str) -> String {
     format!("{why} — it would be dropped at load, and the value never applied")
 }
 
+/// The refusals of what `read`, one of the loader's readers, drops ([`dropped_fault`]): each of its
+/// warnings is one.
+fn dropped_by(read: impl FnOnce(&mut Vec<String>)) -> Vec<String> {
+    let mut dropped = Vec::new();
+    read(&mut dropped);
+    dropped_faults(&dropped).collect()
+}
+
+/// [`dropped_by`] for a reader that also remarks on a value it applies: only what it says it
+/// ignores is dropped.
+fn ignored_by(read: impl FnOnce(&mut Vec<String>)) -> Vec<String> {
+    dropped_by(|dropped| {
+        read(dropped);
+        dropped.retain(|said| said.trim_start_matches(':').trim().starts_with("ignoring "));
+    })
+}
+
+/// The refusals of what `read`, one of the loader's readers, stops a launch on, which say so
+/// themselves.
+fn stopped_by(read: impl FnOnce(&mut Vec<String>)) -> Vec<String> {
+    let mut stopped = Vec::new();
+    read(&mut stopped);
+    let words = stopped.iter().map(|said| resolver_words(said).to_string());
+    words.collect()
+}
+
+/// `faults`, each led by the key that holds what it is about, `key` in the table at `at`, in
+/// backticks and before a colon, which [`split_fault`] reads back. It is the key `unset` takes the
+/// value out by, which the refusal of a file as it stands sends to ([`REPAIR_AS_IT_STANDS`]).
+fn under_key(at: &[&str], key: &[&str], faults: Vec<String>) -> Vec<String> {
+    let path: Vec<String> = at.iter().chain(key).map(ToString::to_string).collect();
+    let path = super::schema::render_path(&path);
+    let led = faults.iter().map(|why| format!("`{path}`: {why}"));
+    led.collect()
+}
+
+/// The key a refusal is led by and its reason, when it is led by one ([`under_key`]).
+fn split_fault(refusal: &str) -> Option<(&str, &str)> {
+    refusal.strip_prefix('`')?.split_once("`: ")
+}
+
 /// Every warning of `dropped` as a [`dropped_fault`], in order.
 fn dropped_faults(dropped: &[String]) -> impl Iterator<Item = String> + '_ {
     dropped.iter().map(|why| dropped_fault(why))
@@ -1799,10 +1841,12 @@ fn dropped_path(notice: &str) -> &str {
 /// follows is the fields it holds, and, at the end, the ones it does not yet reach.
 ///
 /// A layer's own tables, the baseline's and each app's, are held where the file is read as a layer
-/// or a profile ([`ReadAs`]), through [`entry_faults`] and [`fs_key_faults`]. A bundle or a group
-/// file reads none of them, and its loader names each as a key it does not know: such a write is
-/// noted, with the key it leaves ignored ([`write_notes`]), rather than refused over a value no
-/// launch reads.
+/// or a profile ([`ReadAs`]), one [`Place`] at a time, through [`entry_faults`],
+/// [`known_value_faults`] and [`fs_key_faults`]. A bundle or a group file reads none of them, and
+/// its loader names each as a key it does not know: such a write is noted, with the key it leaves
+/// ignored ([`write_notes`]), rather than refused over a value no launch reads. A refusal leads
+/// with the key that holds the fault ([`under_key`]), since the file may hold it under any of its
+/// apps.
 ///
 /// `forward` is the first field on the list. `[fs]` is the second, and the one where a gap costs
 /// the most: its lists are plain strings too, so without the check `sbx config add fs.deny
@@ -1837,9 +1881,10 @@ fn dropped_path(notice: &str) -> &str {
 /// ([`known_value_faults`]): a `network`, `proc`, `gui` or `notify` posture, the `[limits]`, the
 /// `ask_timeout`, `idle_timeout`, `max_connections`, `body_max_mb`, `capture` and
 /// `websocket_secret` of a `[network]`, an app's `home_scope` and `default_methods`
-/// ([`app_value_faults`]), `[redact] min_len`, `timezone`, `nixpkgs`, a `distro` locator and the
-/// global config's `[mise] engine`. Without it, `sbx config set network.mode bogus` would answer
-/// `set` and the next launch would refuse to start over it.
+/// ([`app_value_faults`]), and what only a top level holds ([`layer_value_faults`]):
+/// `[redact] min_len`, `timezone`, `nixpkgs`, a `distro` locator and the global config's
+/// `[mise] engine`. Without it, `sbx config set network.mode bogus` would answer `set` and the next
+/// launch would refuse to start over it.
 ///
 /// The entries of an `[open]` and of a `[service]` are held to what the load drops one of them for
 /// by one value alone ([`super::validate::open_dropped`], [`super::validate::service_dropped`]).
@@ -1945,36 +1990,35 @@ fn rule_faults(
     }
     let mut faults = Vec::new();
     if matches!(read, ReadAs::Layer | ReadAs::App(_)) {
-        faults.extend(entry_faults(&raw));
-        faults.extend(fs_key_faults(&raw));
+        for place in places(&raw) {
+            faults.extend(entry_faults(&place));
+            faults.extend(known_value_faults(&place));
+            faults.extend(fs_key_faults(&place));
+        }
+        faults.extend(layer_value_faults(&raw));
+        let apps = raw.app.iter();
+        faults.extend(apps.flat_map(|(name, app)| app_value_faults(&["app", name], app)));
     }
     let before_doc = before.parse::<DocumentMut>().ok();
     faults.extend(secret_source_faults(&raw, doc, before_doc.as_ref()));
     faults.extend(task_value_faults(&raw, read));
     // A bundle holds both tables too, and a file read as a layer names them as it does.
-    let app_open = raw.app.values().map(|a| &a.open);
-    for open in std::iter::once(&raw.open).chain(app_open) {
-        faults.extend(dropped_faults(&super::validate::open_dropped(open)));
-    }
-    let app_service = raw.app.values().map(|a| &a.service);
-    for service in std::iter::once(&raw.service).chain(app_service) {
-        faults.extend(dropped_faults(&super::validate::service_dropped(service)));
+    for place in places(&raw) {
+        faults.extend(handler_faults(&place));
     }
     match read {
         ReadAs::Bundle(bundle) => {
+            let shared = &bundle.shared_credential;
             faults.extend(egress_list_faults(
-                &bundle.allow,
-                &bundle.deny,
-                &bundle.mute,
-                &bundle.shared_credential,
+                &[],
+                [&bundle.allow, &bundle.deny, &bundle.mute],
+                shared,
             ));
-            faults.extend(fresh_release_faults(&bundle.accepts_fresh_releases));
-            faults.extend(dropped_faults(&super::tools::packages_dropped(
-                &bundle.packages,
-            )));
+            faults.extend(fresh_release_faults(&[], &bundle.accepts_fresh_releases));
+            faults.extend(package_faults(&[], &bundle.packages));
         }
         ReadAs::Group(group) => faults.extend(group_entry_faults(group)),
-        ReadAs::App(app) => faults.extend(app_value_faults(app)),
+        ReadAs::App(app) => faults.extend(app_value_faults(&[], app)),
         ReadAs::Layer => {}
     }
     faults
@@ -2620,14 +2664,16 @@ impl Refused {
 }
 
 /// What a refusal is named by in a note about the same fault, any one of them naming it: its first
-/// line, up to the parenthesis that opens its explanation. A rule the gate refuses
-/// ([`admit_egress_rule`]) is quoted ahead of the reason its parser gave, and the loader's note of
-/// the same entry leads with words of its own, so the reason is a mark too, and so is the entry as
-/// the loader quotes it, in backticks. The loader's note of a fault and the gate's refusal of it
-/// are worded from one reading of one file, and share at least one of these.
+/// line, without the key it is led by ([`split_fault`]), up to the parenthesis that opens its
+/// explanation. A rule the gate refuses ([`admit_egress_rule`]) is quoted ahead of the reason its
+/// parser gave, and the loader's note of the same entry leads with words of its own, so the reason
+/// is a mark too, and so is the entry as the loader quotes it, in backticks. The loader's note of a
+/// fault and the gate's refusal of it are worded from one reading of one file, and share at least
+/// one of these.
 fn fault_marks(refusal: &str) -> Vec<String> {
     let head = |line: &str| line.split(" (").next().unwrap_or(line).trim().to_string();
     let line = refusal.lines().next().unwrap_or_default();
+    let line = split_fault(line).map_or(line, |(_, why)| why);
     let mut marks = vec![head(line)];
     if let Some((rule, reason)) = quoted_rule(line) {
         marks.push(head(reason));
@@ -2856,6 +2902,11 @@ fn edit_refusal(
         Retry::Edit if read => Retry::Named,
         retry => retry,
     };
+    // The refusal leads with the key, so a reason led by the same one does not repeat it.
+    let detail = match split_fault(&detail) {
+        Some((at, why)) if at_key(at, key) => why.to_string(),
+        _ => detail,
+    };
     ManageError::InvalidValue(key.to_string(), detail, retry)
 }
 
@@ -2875,25 +2926,28 @@ fn refusal_of(
 
 /// The values only an app has that the resolver reads out of a fixed set or by a fixed form, each
 /// held to the resolver's own reading of it, for an inline app and for a profile: its `home_scope`,
-/// and the verbs of its `default_methods`. [`known_value_faults`] holds the values an app shares
-/// with a config.
+/// and the verbs of its `default_methods`, written in the table at `at`. [`known_value_faults`]
+/// holds the values an app shares with a config.
 ///
 /// A profile is read by the loader as one app, whole or not at all ([`super::schema::parse_app`]),
 /// where the rest of [`validate_layer`] reads a config layer. A field only an app has (`cmd`,
 /// `contract`, `use`) means nothing to that reading, so a value of the wrong shape in one would be
 /// written and the loader would then drop the whole profile, the app with it: [`read_layer`] reads
 /// the profile as `app` first.
-fn app_value_faults(app: &super::schema::RawApp) -> Vec<String> {
-    let mut dropped = Vec::new();
-    if let Some(scope) = app.home_scope.as_deref() {
-        let _ = super::validate::validate_home_scope(&mut dropped, "", scope);
-    }
-    let verbs = app
-        .network
-        .as_ref()
-        .and_then(super::network_default_methods_of);
-    let _ = super::apps::resolve_app_default_methods(&mut dropped, "", verbs.cloned());
-    dropped_faults(&dropped).collect()
+fn app_value_faults(at: &[&str], app: &super::schema::RawApp) -> Vec<String> {
+    let scope = dropped_by(|dropped| {
+        if let Some(scope) = app.home_scope.as_deref() {
+            let _ = super::validate::validate_home_scope(dropped, "", scope);
+        }
+    });
+    let verbs = app.network.as_ref();
+    let verbs = verbs.and_then(super::network_default_methods_of).cloned();
+    let methods = dropped_by(|dropped| {
+        let _ = super::apps::resolve_app_default_methods(dropped, "", verbs);
+    });
+    let mut faults = under_key(at, &["home_scope"], scope);
+    faults.extend(under_key(at, &["network", "default_methods"], methods));
+    faults
 }
 
 /// Whether `name` is written as a bare TOML key, without quotes.
@@ -2923,49 +2977,83 @@ type SecretTable<'a> = (Vec<&'a str>, Secrets<'a>);
 /// What a [`SecretTable`] holds.
 enum Secrets<'a> {
     /// Host secrets, keyed by host: a `[secret]` section or a task's `inject`.
-    Hosts(&'a std::collections::BTreeMap<String, super::schema::RawHostSecrets>),
+    Hosts(&'a BTreeMap<String, super::schema::RawHostSecrets>),
     /// A task's credentials, keyed by the variable each is injected as.
-    Credentials(&'a std::collections::BTreeMap<String, super::schema::RawTaskSecret>),
+    Credentials(&'a BTreeMap<String, super::schema::RawTaskSecret>),
 }
 
-/// The places a parsed layer holds a `[secret]` and a `[task]` section, by the key path that
-/// addresses each: the top level and every app.
-type SectionScope<'a> = (
-    Vec<&'a str>,
-    Option<&'a super::schema::RawSecretSection>,
-    Option<&'a super::schema::RawTaskSection>,
-);
+/// The fields a config layer and each of its apps both hold, at the key path of the table they are
+/// written in. The loader reads those of each through the same functions, so the gate walks every
+/// [`Place`] of a file ([`places`]) and names the one a fault is in.
+struct Place<'a> {
+    at: Vec<&'a str>,
+    network: Option<&'a super::schema::NetworkField>,
+    proc: Option<&'a super::schema::ProcField>,
+    gui: Option<&'a str>,
+    notify: Option<&'a super::schema::NotifyField>,
+    limits: Option<&'a super::schema::RawLimits>,
+    fs: Option<&'a super::schema::RawFs>,
+    seccomp: Option<&'a super::schema::RawSeccomp>,
+    devices: Option<&'a super::schema::RawDevices>,
+    ssh_agent: Option<&'a super::schema::RawSshAgent>,
+    forward: &'a [super::schema::RawForward],
+    binds: &'a [super::schema::RawBind],
+    packages: &'a BTreeMap<String, String>,
+    accepts_fresh_releases: &'a [String],
+    open: &'a BTreeMap<String, super::schema::RawOpen>,
+    service: &'a BTreeMap<String, super::schema::RawService>,
+    secret: Option<&'a super::schema::RawSecretSection>,
+    task: Option<&'a super::schema::RawTaskSection>,
+}
 
-/// Every [`SectionScope`] of a parsed layer. The loader reads the sections of each through the
-/// same validation, so the gate walks them all, for the secrets ([`secret_tables`]) and the tasks
-/// ([`task_value_faults`]) alike.
-fn section_scopes(raw: &super::schema::RawConfig) -> Vec<SectionScope<'_>> {
-    let mut out = vec![(Vec::new(), raw.secret.as_ref(), raw.task.as_ref())];
-    out.extend(raw.app.iter().map(|(name, app)| {
-        (
-            vec!["app", name.as_str()],
-            app.secret.as_ref(),
-            app.task.as_ref(),
-        )
-    }));
-    out
+/// The [`Place`] of `$raw`, a layer or an app, at the key path `$at`: the two spell every field
+/// alike.
+macro_rules! place {
+    ($at:expr, $raw:expr) => {
+        Place {
+            at: $at,
+            network: $raw.network.as_ref(),
+            proc: $raw.proc.as_ref(),
+            gui: $raw.gui.as_deref(),
+            notify: $raw.notify.as_ref(),
+            limits: $raw.limits.as_ref(),
+            fs: $raw.fs.as_ref(),
+            seccomp: $raw.seccomp.as_ref(),
+            devices: $raw.devices.as_ref(),
+            ssh_agent: $raw.ssh_agent.as_ref(),
+            forward: $raw.forward.as_deref().unwrap_or_default(),
+            binds: &$raw.binds,
+            packages: &$raw.packages,
+            accepts_fresh_releases: &$raw.accepts_fresh_releases,
+            open: &$raw.open,
+            service: &$raw.service,
+            secret: $raw.secret.as_ref(),
+            task: $raw.task.as_ref(),
+        }
+    };
+}
+
+/// Every [`Place`] of a parsed layer: its top level, then each app.
+fn places(raw: &super::schema::RawConfig) -> Vec<Place<'_>> {
+    let apps = raw.app.iter();
+    std::iter::once(place!(Vec::new(), raw))
+        .chain(apps.map(|(name, app)| place!(vec!["app", name.as_str()], app)))
+        .collect()
 }
 
 /// Every table of secrets a parsed layer holds, by the key path that addresses it: the `[secret]`
-/// section, and each task's `inject` and `secret`, in every [`SectionScope`].
+/// section, and each task's `inject` and `secret`, in every [`Place`].
 fn secret_tables(raw: &super::schema::RawConfig) -> Vec<SecretTable<'_>> {
     let mut out = Vec::new();
-    for (prefix, secret, task) in section_scopes(raw) {
-        if let Some(section) = secret {
-            out.push((
-                [prefix.as_slice(), &["secret"]].concat(),
-                Secrets::Hosts(&section.hosts),
-            ));
+    for place in places(raw) {
+        let at = place.at.as_slice();
+        if let Some(section) = place.secret {
+            out.push(([at, &["secret"]].concat(), Secrets::Hosts(&section.hosts)));
         }
-        for (name, task) in task.iter().flat_map(|t| &t.tasks) {
-            let path = [prefix.as_slice(), &["task", name.as_str(), "inject"]].concat();
+        for (name, task) in place.task.iter().flat_map(|t| &t.tasks) {
+            let path = [at, &["task", name.as_str(), "inject"]].concat();
             out.push((path, Secrets::Hosts(&task.inject)));
-            let path = [prefix.as_slice(), &["task", name.as_str(), "secret"]].concat();
+            let path = [at, &["task", name.as_str(), "secret"]].concat();
             out.push((path, Secrets::Credentials(&task.secret)));
         }
     }
@@ -2983,9 +3071,9 @@ fn secret_tables(raw: &super::schema::RawConfig) -> Vec<SecretTable<'_>> {
 /// and an app's, a bundle's or a profile's `[task.defaults]` it does not read at all.
 fn task_value_faults(raw: &super::schema::RawConfig, read: &ReadAs) -> Vec<String> {
     let mut faults = Vec::new();
-    for (prefix, _, section) in section_scopes(raw) {
-        for (name, task) in section.iter().flat_map(|t| &t.tasks) {
-            let path = [prefix.as_slice(), &["task", name.as_str()]].concat();
+    for place in places(raw) {
+        for (name, task) in place.task.iter().flat_map(|t| &t.tasks) {
+            let path = [place.at.as_slice(), &["task", name.as_str()]].concat();
             for (field, why) in super::tasks::value_faults(task) {
                 let path = [path.as_slice(), &[field]].concat();
                 faults.push(format!(
@@ -3179,30 +3267,31 @@ fn nested_source(host: &dyn TableLike) -> Option<(Vec<&str>, &'static str)> {
 /// leaves the tripwire with the per-host exemption it had. Each is silent once written, and a
 /// value the writer was told had been set.
 fn egress_list_faults(
-    allow: &[String],
-    deny: &[String],
-    mute: &[String],
+    at: &[&str],
+    [allow, deny, mute]: [&[String]; 3],
     shared_credential: &[Vec<String>],
 ) -> Vec<String> {
     let mut faults = Vec::new();
-    for (slot, entries) in [
-        (crate::allowlist::Slot::Allow, allow),
-        (crate::allowlist::Slot::Deny, deny),
-        (crate::allowlist::Slot::Mute, mute),
+    for (key, slot, entries) in [
+        ("allow", crate::allowlist::Slot::Allow, allow),
+        ("deny", crate::allowlist::Slot::Deny, deny),
+        ("mute", crate::allowlist::Slot::Mute, mute),
     ] {
-        for entry in entries {
-            let refused = admit_egress_rule(entry, slot).err();
-            faults.extend(refused.map(|why| rule_left_out(&why, slot)));
-        }
+        let refused = entries.iter().filter_map(|entry| {
+            let why = admit_egress_rule(entry, slot).err()?;
+            Some(rule_left_out(&why, slot))
+        });
+        faults.extend(under_key(at, &[key], refused.collect()));
     }
-    let mut dropped = Vec::new();
-    super::parse_shared_credential(
-        &mut dropped,
-        "",
-        &super::load::FoldOrigin::NONE,
-        shared_credential.to_vec(),
-    );
-    faults.extend(dropped_faults(&dropped));
+    let groups = dropped_by(|dropped| {
+        super::parse_shared_credential(
+            dropped,
+            "",
+            &super::load::FoldOrigin::NONE,
+            shared_credential.to_vec(),
+        );
+    });
+    faults.extend(under_key(at, &["shared_credential"], groups));
     faults
 }
 
@@ -3219,76 +3308,102 @@ fn rule_left_out(why: &str, slot: crate::allowlist::Slot) -> String {
 /// a group is built before any list references it, so every entry is read as a destination to
 /// open, and a nested `@reference` is refused rather than admitted on its name as a list's is.
 fn group_entry_faults(group: &super::schema::RawGroupFile) -> Vec<String> {
-    group
-        .entries
-        .iter()
-        .filter_map(|entry| super::group_rule(entry).err())
-        .map(|why| rule_left_out(&why, crate::allowlist::Slot::Allow))
-        .collect()
+    let refused = group.entries.iter().filter_map(|entry| {
+        let why = super::group_rule(entry).err()?;
+        Some(rule_left_out(&why, crate::allowlist::Slot::Allow))
+    });
+    under_key(&[], &["entries"], refused.collect())
 }
 
 /// Every name of an `accepts_fresh_releases` list, a layer's, an app's or a bundle's, held to the
 /// resolver's own reading of it ([`super::apply_fresh_releases`]), which drops one no package can
 /// carry.
-fn fresh_release_faults(names: &[String]) -> Vec<String> {
-    let mut dropped = Vec::new();
-    let trusted = crate::trust::TrustState::Trusted;
-    let written = &super::load::FoldOrigin::NONE;
-    let names = names.to_vec();
-    super::apply_fresh_releases(&mut Vec::new(), &mut dropped, "", written, names, trusted);
-    dropped_faults(&dropped).collect()
+fn fresh_release_faults(at: &[&str], names: &[String]) -> Vec<String> {
+    let dropped = dropped_by(|dropped| {
+        let trusted = crate::trust::TrustState::Trusted;
+        let written = &super::load::FoldOrigin::NONE;
+        let names = names.to_vec();
+        super::apply_fresh_releases(&mut Vec::new(), dropped, "", written, names, trusted);
+    });
+    under_key(at, &["accepts_fresh_releases"], dropped)
 }
 
-/// Each entry of a parsed layer held to the rule the resolver reads it by, the half of
+/// The entries of the `[packages]` of the table at `at`, each held to what the load drops one for
+/// ([`super::tools::packages_dropped`]).
+fn package_faults(at: &[&str], packages: &BTreeMap<String, String>) -> Vec<String> {
+    let held = alone(packages).flat_map(|(name, package)| {
+        let dropped = super::tools::packages_dropped(&package);
+        under_key(at, &["packages", name], dropped_faults(&dropped).collect())
+    });
+    held.collect()
+}
+
+/// The entries of the `[open]` and the `[service]` of `place`, each held to what the load drops one
+/// for by one of its values alone ([`super::validate::open_dropped`],
+/// [`super::validate::service_dropped`]).
+fn handler_faults(place: &Place<'_>) -> Vec<String> {
+    let at = place.at.as_slice();
+    let open = alone(place.open).flat_map(|(name, entry)| {
+        let dropped = super::validate::open_dropped(&entry);
+        under_key(at, &["open", name], dropped_faults(&dropped).collect())
+    });
+    let service = alone(place.service).flat_map(|(name, entry)| {
+        let dropped = super::validate::service_dropped(&entry);
+        under_key(at, &["service", name], dropped_faults(&dropped).collect())
+    });
+    open.chain(service).collect()
+}
+
+/// Each entry of `table` as a table of its own, beside its name: a reader of a whole table then
+/// says what it makes of that one.
+fn alone<V: Clone>(
+    table: &BTreeMap<String, V>,
+) -> impl Iterator<Item = (&str, BTreeMap<String, V>)> {
+    table.iter().map(|(name, entry)| {
+        (
+            name.as_str(),
+            BTreeMap::from([(name.clone(), entry.clone())]),
+        )
+    })
+}
+
+/// Each entry of the lists of `place` held to the rule the resolver reads it by, the half of
 /// [`validate_layer`] that walks the lists. It builds its refusals as they read; the caller escapes
 /// what they quote.
-fn entry_faults(raw: &super::schema::RawConfig) -> Vec<String> {
-    let mut faults = Vec::new();
-    // The rule lists, baseline and per app. `sbx net allow` and `sbx proc allow` admit a rule
-    // against the resolver's own grammar before writing it; `sbx config set network.allow '[…]'`
-    // writes the same list in one go, so it is held to the same grammar here. Admitted unread,
-    // `"*"`, an uncompilable `re:[` or a control byte would be written, reported as set, blessed by
-    // `--trust`, and then dropped at load with a warning about a file the user had just been told
-    // was written.
-    let app_nets = raw.app.values().filter_map(|a| a.network.as_ref());
-    for field in raw.network.iter().chain(app_nets) {
-        let super::schema::NetworkField::Table(t) = field else {
-            continue;
-        };
-        faults.extend(egress_list_faults(
-            &t.allow,
-            &t.deny,
-            &t.mute,
+fn entry_faults(place: &Place<'_>) -> Vec<String> {
+    let at = place.at.as_slice();
+    // The rule lists. `sbx net allow` and `sbx proc allow` admit a rule against the resolver's own
+    // grammar before writing it; `sbx config set network.allow '[…]'` writes the same list in one
+    // go, so it is held to the same grammar here. Admitted unread, `"*"`, an uncompilable `re:[` or
+    // a control byte would be written, reported as set, blessed by `--trust`, and then dropped at
+    // load with a warning about a file the user had just been told was written.
+    let mut faults = match place.network {
+        Some(super::schema::NetworkField::Table(t)) => egress_list_faults(
+            &[at, &["network"]].concat(),
+            [&t.allow, &t.deny, &t.mute],
             &t.shared_credential,
-        ));
+        ),
+        _ => Vec::new(),
+    };
+    let mut hold = |key: &[&str], found: Vec<String>| faults.extend(under_key(at, key, found));
+    if let Some(super::schema::NetworkField::Table(t)) = place.network {
         // The table's `http2` list, through the resolver that reads it: an entry it cannot read as
         // a host leaves that host on HTTP/1.1, silent once written, a value the writer was told had
         // been set.
-        let mut dropped = Vec::new();
-        super::parse_http2_hosts(&mut dropped, "", t.http2.clone());
-        faults.extend(dropped_faults(&dropped));
+        hold(
+            &["network", "http2"],
+            dropped_by(|dropped| {
+                super::parse_http2_hosts(dropped, "", t.http2.clone());
+            }),
+        );
     }
-    faults.extend(known_value_faults(raw));
-    faults.extend(raw.app.values().flat_map(app_value_faults));
-    let app_fresh = raw.app.values().map(|a| &a.accepts_fresh_releases);
-    for names in std::iter::once(&raw.accepts_fresh_releases).chain(app_fresh) {
-        faults.extend(fresh_release_faults(names));
-    }
-    let app_packages = raw.app.values().map(|a| &a.packages);
-    for packages in std::iter::once(&raw.packages).chain(app_packages) {
-        faults.extend(dropped_faults(&super::tools::packages_dropped(packages)));
-    }
-    let app_procs = raw.app.values().filter_map(|a| a.proc.as_ref());
-    for field in raw.proc.iter().chain(app_procs) {
-        let super::schema::ProcField::Table(t) = field else {
-            continue;
-        };
-        for entries in [&t.allow, &t.deny] {
-            for entry in entries {
-                if let Err(why) = crate::proc_policy::validate_rule(entry) {
-                    faults.push(format!("`[proc]` rule `{entry}`: {why}"));
-                }
-            }
+    if let Some(super::schema::ProcField::Table(t)) = place.proc {
+        for (key, entries) in [("allow", &t.allow), ("deny", &t.deny)] {
+            let refused = entries.iter().filter_map(|entry| {
+                let why = crate::proc_policy::validate_rule(entry).err()?;
+                Some(format!("`[proc]` rule `{entry}`: {why}"))
+            });
+            hold(&["proc", key], refused.collect());
         }
     }
     // `[seccomp] allow` is a list of plain strings too, dropped entry by entry by
@@ -3296,42 +3411,42 @@ fn entry_faults(raw: &super::schema::RawConfig) -> Vec<String> {
     // direction: a syscall the user believes they reopened stays denied, and the cage refuses work
     // the config says it permits. The entries are comma-splittable there, so they are split the
     // same way here rather than being held to a shape the loader does not require.
-    let app_seccomp = raw.app.values().filter_map(|a| a.seccomp.as_ref());
-    for sc in raw.seccomp.iter().chain(app_seccomp) {
-        for entry in &sc.allow {
-            for token in entry.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-                if let Err(why) = crate::sandbox::seccomp::resolve_allow(token) {
-                    faults.push(format!(
-                        "`[seccomp] allow` entry `{token}`: {why} — it would be dropped at load, \
-                         and the syscall never reopened"
-                    ));
-                }
+    if let Some(seccomp) = place.seccomp {
+        let tokens = seccomp.allow.iter().flat_map(|entry| entry.split(','));
+        let tokens = tokens.map(str::trim).filter(|token| !token.is_empty());
+        let refused = tokens.filter_map(|token| {
+            let why = crate::sandbox::seccomp::resolve_allow(token).err()?;
+            Some(format!(
+                "`[seccomp] allow` entry `{token}`: {why} — it would be dropped at load, and the \
+                 syscall never reopened"
+            ))
+        });
+        hold(&["seccomp", "allow"], refused.collect());
+    }
+    // `[devices] allow` and `[ssh_agent] allow`, through the two resolvers that read them. Both
+    // grant host access and both drop a malformed entry with a warning, so without this a device
+    // the cage never gets and a key it can never sign with would be written, reported, and — for a
+    // `--local` file — re-trusted, with nothing to show for it at the next launch.
+    hold(
+        &["devices", "allow"],
+        dropped_by(|dropped| {
+            super::apply_devices(dropped, "", place.devices.cloned());
+        }),
+    );
+    hold(
+        &["ssh_agent", "allow"],
+        dropped_by(|dropped| {
+            super::apply_ssh_agent(dropped, "", place.ssh_agent.cloned());
+        }),
+    );
+    hold(
+        &["forward"],
+        dropped_by(|dropped| {
+            for entry in place.forward {
+                let _ = super::parse_forward_entry(dropped, "", entry);
             }
-        }
-    }
-    // `[devices] allow` and `[ssh_agent] allow`, baseline and per app, through the two resolvers
-    // that read them. Both grant host access and both drop a malformed entry with a warning, so
-    // without this a device the cage never gets and a key it can never sign with would be written,
-    // reported, and — for a `--local` file — re-trusted, with nothing to show for it at the next
-    // launch.
-    let app_devices = raw.app.values().filter_map(|a| a.devices.as_ref());
-    for devices in raw.devices.iter().chain(app_devices) {
-        let mut dropped = Vec::new();
-        super::apply_devices(&mut dropped, "", Some(devices.clone()));
-        faults.extend(dropped_faults(&dropped));
-    }
-    let app_ssh = raw.app.values().filter_map(|a| a.ssh_agent.as_ref());
-    for ssh in raw.ssh_agent.iter().chain(app_ssh) {
-        let mut dropped = Vec::new();
-        super::apply_ssh_agent(&mut dropped, "", Some(ssh.clone()));
-        faults.extend(dropped_faults(&dropped));
-    }
-    let apps = raw.app.values().filter_map(|a| a.forward.as_ref());
-    for entry in raw.forward.iter().chain(apps).flatten() {
-        let mut dropped = Vec::new();
-        let _ = super::parse_forward_entry(&mut dropped, "", entry);
-        faults.extend(dropped_faults(&dropped));
-    }
+        }),
+    );
     // A bare-string `binds` entry carrying `:ro`/`:rw`. That suffix is the *command line's*
     // spelling — `sbx run --bind /data:rw` takes it apart — and a config file does not read it: a
     // bare string is a path, whole. Admitted, `sbx config add binds /data:rw` would write a path
@@ -3339,49 +3454,50 @@ fn entry_faults(raw: &super::schema::RawConfig) -> Vec<String> {
     // that is not there while the user's directory stays unbound. Refused with the shape a file
     // does read, rather than translated, because a config's two forms are already the whole
     // grammar.
-    let app_binds = raw.app.values().map(|a| &a.binds);
-    for entry in std::iter::once(&raw.binds).chain(app_binds).flatten() {
+    for entry in place.binds {
         // An entry the load drops for its form, or whose `mode` it reads as `ro` for want of
         // knowing it. The launch expands `~` and the two variables in its own environment, so here
         // each stands for a directory that is always there: whether it is set where the write is
         // made says nothing of the entry.
-        let mut dropped = Vec::new();
         let set = Some(Path::new("/"));
-        let _ = super::read_bind(&mut dropped, "", entry.clone(), set, set);
-        faults.extend(dropped_faults(&dropped));
+        hold(
+            &["binds"],
+            dropped_by(|dropped| {
+                let _ = super::read_bind(dropped, "", entry.clone(), set, set);
+            }),
+        );
         let super::schema::RawBind::Path(path) = entry else {
             continue;
         };
         for suffix in [":rw", ":ro"] {
             if let Some(base) = path.strip_suffix(suffix) {
                 let mode = &suffix[1..];
-                faults.push(format!(
+                let why = format!(
                     "`binds` entry `{path}` ends in `{suffix}`, which is the command line's \
                      spelling and not a config's: a bare string here is a path, whole, so this \
                      would bind a directory of that name and be dropped as missing. Write it as \
                      `{{ path = \"{base}\", mode = \"{mode}\" }}`"
-                ));
+                );
+                hold(&["binds"], vec![why]);
             }
         }
     }
-    // The baseline `[fs]` and every app's, since an app's table is loaded through the same
-    // `apply_fs` and dropped by it on the same grounds.
-    let app_fs = raw.app.values().filter_map(|a| a.fs.as_ref());
-    for fs in raw.fs.iter().chain(app_fs) {
+    if let Some(fs) = place.fs {
         for (field, entries) in [("deny", &fs.deny), ("readonly", &fs.readonly)] {
-            for entry in entries {
-                if let Err(reason) = super::fspolicy::validate_entry(entry) {
-                    faults.push(format!(
-                        "cannot apply `[fs] {field}` entry `{entry}` ({reason}), and a launch \
-                         would stop rather than leave that path open to the cage"
-                    ));
-                }
-            }
+            let refused = entries.iter().filter_map(|entry| {
+                let reason = super::fspolicy::validate_entry(entry).err()?;
+                Some(format!(
+                    "cannot apply `[fs] {field}` entry `{entry}` ({reason}), and a launch would \
+                     stop rather than leave that path open to the cage"
+                ))
+            });
+            hold(&["fs", field], refused.collect());
         }
         let mut compiled = Vec::new();
+        let mut refused = Vec::new();
         for pattern in &fs.scan {
             if let Err(reason) = crate::open_policy::validate_pattern(pattern) {
-                faults.push(format!(
+                refused.push(format!(
                     "cannot apply `[fs] scan` pattern `{pattern}` ({}), and a launch would stop \
                      rather than let a file of that shape through",
                     crate::diag::one_line(&reason)
@@ -3393,34 +3509,34 @@ fn entry_faults(raw: &super::schema::RawConfig) -> Vec<String> {
         // Each of these patterns compiles on its own; the set the load builds of them has a ceiling
         // of its own, and past it the load keeps none of them.
         if let Err(reason) = super::layer_scan_set(compiled) {
-            faults.push(format!(
+            refused.push(format!(
                 "cannot apply `[fs] scan` ({}), and a launch would stop rather than scan no file \
                  for those shapes; a list of fewer patterns, or shorter ones, fits, and \
                  `sbx config set` writes one whole",
                 crate::diag::one_line(&reason)
             ));
         }
+        hold(&["fs", "scan"], refused);
         // The same two values `apply_fs` refuses, and for its reasons: zero reads nothing and calls
         // every file clean, while `config show` still lists the shapes — the protection reads as
         // present either way. A negative is not a length at all.
-        match fs.scan_max_kb {
-            None => {}
-            Some(kb) if kb > 0 => {}
-            Some(0) => {
-                faults.push(
-                    "`[fs] scan_max_kb = 0` would read nothing and pass every file — leave it \
-                     unset for the built-in ceiling"
-                        .to_string(),
-                );
-            }
-            Some(kb) => {
-                faults.push(format!(
-                    "`[fs] scan_max_kb = {kb}` is no ceiling at all — a scan reads a length; leave \
-                     it unset for the built-in one"
-                ));
-            }
-        }
+        let ceiling = match fs.scan_max_kb {
+            None => None,
+            Some(kb) if kb > 0 => None,
+            Some(0) => Some(
+                "`[fs] scan_max_kb = 0` would read nothing and pass every file — leave it unset \
+                 for the built-in ceiling"
+                    .to_string(),
+            ),
+            Some(kb) => Some(format!(
+                "`[fs] scan_max_kb = {kb}` is no ceiling at all — a scan reads a length; leave it \
+                 unset for the built-in one"
+            )),
+        };
+        hold(&["fs", "scan_max_kb"], ceiling.into_iter().collect());
     }
+    faults.extend(fresh_release_faults(at, place.accepts_fresh_releases));
+    faults.extend(package_faults(at, place.packages));
     faults
 }
 
@@ -3430,137 +3546,262 @@ fn entry_faults(raw: &super::schema::RawConfig) -> Vec<String> {
 /// applies `[fs]`: a bundle or a group file has no `[fs]`, and its loader names the whole table as
 /// an unknown key. The refusal names the `unset` that takes the key out, since the gate refuses
 /// an edit of such a file that repairs nothing in it.
-fn fs_key_faults(raw: &super::schema::RawConfig) -> Vec<String> {
-    let mut faults = Vec::new();
-    let base = raw.fs.iter().map(|fs| (Vec::new(), fs));
-    let apps = raw.app.iter().filter_map(|(name, app)| {
-        app.fs
-            .as_ref()
-            .map(|fs| (vec!["app".to_string(), name.clone()], fs))
+fn fs_key_faults(place: &Place<'_>) -> Vec<String> {
+    let at = place.at.as_slice();
+    let unknown = place.fs.into_iter().flat_map(|fs| fs.rest.keys());
+    let held = unknown.flat_map(|key| {
+        let path: Vec<String> = [at, &["fs", key]]
+            .concat()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let why = format!(
+            "{}, and a launch would stop rather than run without it; `sbx config unset {}` takes \
+             it out of a file that holds it",
+            super::unknown_fs_key(key),
+            command_key(&super::schema::render_path(&path), "")
+        );
+        under_key(at, &["fs", key], vec![why])
     });
-    for (mut path, fs) in base.chain(apps) {
-        path.push("fs".to_string());
-        for key in fs.rest.keys() {
-            let path = [path.as_slice(), std::slice::from_ref(key)].concat();
-            faults.push(format!(
-                "{}, and a launch would stop rather than run without it; `sbx config unset {}` \
-                 takes it out of a file that holds it",
-                super::unknown_fs_key(key),
-                command_key(&super::schema::render_path(&path), "")
-            ));
-        }
-    }
-    faults
+    held.collect()
 }
 
-/// The values the resolver reads out of a fixed set or by a fixed form, each held to the resolver's
-/// own reading of it, baseline and per app: the half of [`entry_faults`] for scalars.
+/// The values of `place` the resolver reads out of a fixed set or by a fixed form, each held to the
+/// resolver's own reading of it: the half of [`entry_faults`] for scalars.
 ///
 /// A `network`, `proc` or `gui` posture the resolver does not know stops a launch, and a `notify`
 /// mode, event or period it cannot read, one of the `[limits]` systemd would not take, or a bound
 /// of the `[network]` that is a zero or no duration, is dropped for the layer below; a `capture`
-/// level or a `websocket_secret` it does not know is read as the strictest of its set. Dropped too
-/// is a redaction floor of zero, a `timezone`, a `nixpkgs` source, a `distro` locator or a
-/// `[mise] engine` not of the form each is read by, which only a config's top level holds. Either
-/// way a write that admitted it would report a value that never applies. Each is read against a
-/// default layer below, which none of these refusals depends on, and only what the resolver refuses
-/// or drops counts: its notes on a value it does apply are not this check's business.
-fn known_value_faults(raw: &super::schema::RawConfig) -> Vec<String> {
-    let mut refused = Vec::new();
-    let mut dropped = Vec::new();
-    // Each read as the strictest of its set rather than ignored, so no warning says "ignoring".
-    let mut replaced = Vec::new();
-    let baseline = (&raw.network, &raw.proc, &raw.gui, &raw.notify, &raw.limits);
-    let apps = raw
-        .app
-        .values()
-        .map(|a| (&a.network, &a.proc, &a.gui, &a.notify, &a.limits));
-    for (network, proc, gui, notify, limits) in std::iter::once(baseline).chain(apps) {
-        if let Some(super::schema::NetworkField::Table(table)) = network {
+/// level or a `websocket_secret` it does not know is read as the strictest of its set. Either way a
+/// write that admitted it would report a value that never applies. Each is read against a default
+/// layer below, which none of these refusals depends on, and only what the resolver refuses or
+/// drops counts: its notes on a value it does apply are not this check's business.
+///
+/// A reader of a whole table leaves the rest of it unread past an unknown `mode`, so the mode is
+/// asked of it alone and the rest without it: a fault beside it would otherwise come to light only
+/// in the write that repairs the mode, and be refused as one that write brings.
+fn known_value_faults(place: &Place<'_>) -> Vec<String> {
+    use super::schema::{NetworkField, NetworkTable, NotifyField, NotifyTable, ProcField};
+    use super::validate;
+    let mut faults = Vec::new();
+    let at = place.at.as_slice();
+    let mut hold = |key: &[&str], found: Vec<String>| faults.extend(under_key(at, key, found));
+    let groups = place.network.map(|_| super::load::built_net_groups());
+    let groups = groups.unwrap_or_default();
+    let network = |field: NetworkField| {
+        stopped_by(|stopped| {
+            let _ = validate::validate_network(
+                &mut Vec::new(),
+                stopped,
+                "",
+                field,
+                &groups,
+                &super::NetworkPolicy::default(),
+            );
+        })
+    };
+    match place.network {
+        Some(NetworkField::Table(table)) => {
+            let unknown = network(NetworkField::Table(NetworkTable {
+                mode: table.mode.clone(),
+                ..NetworkTable::default()
+            }));
+            let mode = match unknown.is_empty() {
+                true => table.mode.clone(),
+                false => Some("deny".to_string()),
+            };
+            hold(&["network", "mode"], unknown);
+            let reserved = NetworkTable {
+                mode: mode.clone(),
+                reserve: table.reserve.clone(),
+                ..NetworkTable::default()
+            };
+            hold(
+                &["network", "reserve"],
+                network(NetworkField::Table(reserved)),
+            );
+            // A `deny` rule that reads on its own ([`egress_list_faults`]) may still name a group
+            // that is not defined, or that left one of its entries out.
+            let denied = NetworkTable {
+                mode,
+                deny: table.deny.clone(),
+                ..NetworkTable::default()
+            };
+            hold(&["network", "deny"], network(NetworkField::Table(denied)));
             // A duration is held to its form whatever posture stands beside it: the load reads
             // `ask_timeout` under `ask` alone, and the posture is a key of its own to write.
             if let Some(raw) = &table.ask_timeout {
-                let _ = super::validate::validate_ask_timeout(&mut dropped, "", raw);
+                hold(
+                    &["network", "ask_timeout"],
+                    ignored_by(|w| {
+                        let _ = validate::validate_ask_timeout(w, "", raw);
+                    }),
+                );
             }
             if let Some(raw) = &table.idle_timeout {
-                let _ = super::validate::validate_idle_timeout(&mut dropped, "", raw);
+                hold(
+                    &["network", "idle_timeout"],
+                    ignored_by(|w| {
+                        let _ = validate::validate_idle_timeout(w, "", raw);
+                    }),
+                );
             }
             if let Some(max) = table.max_connections {
-                let _ = super::validate::validate_max_connections(&mut dropped, "", max);
+                hold(
+                    &["network", "max_connections"],
+                    ignored_by(|w| {
+                        let _ = validate::validate_max_connections(w, "", max);
+                    }),
+                );
             }
             if let Some(mb) = table.body_max_mb {
-                let _ = super::validate::validate_body_max_mb(&mut dropped, "", mb);
+                hold(
+                    &["network", "body_max_mb"],
+                    ignored_by(|w| {
+                        let _ = validate::validate_body_max_mb(w, "", mb);
+                    }),
+                );
             }
+            // Each read as the strictest of its set rather than ignored, so every warning counts.
             if let Some(level) = &table.capture {
-                let _ = super::validate::validate_capture(&mut replaced, "", level);
+                hold(
+                    &["network", "capture"],
+                    dropped_by(|w| {
+                        let _ = validate::validate_capture(w, "", level);
+                    }),
+                );
             }
             if let Some(action) = &table.websocket_secret {
-                let _ = super::validate::validate_websocket_secret(&mut replaced, "", action);
+                hold(
+                    &["network", "websocket_secret"],
+                    dropped_by(|w| {
+                        let _ = validate::validate_websocket_secret(w, "", action);
+                    }),
+                );
             }
         }
-        if let Some(field) = network {
-            let _ = super::validate::validate_network(
-                &mut Vec::new(),
-                &mut refused,
-                "",
-                field.clone(),
-                &super::load::built_net_groups(),
-                &super::NetworkPolicy::default(),
-            );
-        }
-        if let Some(field) = proc {
-            let _ = super::validate::validate_proc(
-                &mut Vec::new(),
-                &mut refused,
-                "",
-                field.clone(),
-                &crate::proc_policy::ProcPolicy::default(),
-            );
-        }
-        if let Some(value) = gui {
-            let _ = super::validate::validate_gui(&mut Vec::new(), &mut refused, "", value);
-        }
-        if let Some(field) = notify {
-            let _ = super::validate::validate_notify(
-                &mut dropped,
-                "",
-                field.clone(),
-                &crate::notify::NotifyPolicy::default(),
-            );
-        }
-        let _ = super::validate::validate_limits(&mut dropped, "", limits.clone());
+        Some(posture) => hold(&["network"], network(posture.clone())),
+        None => {}
     }
+    if let Some(field) = place.proc {
+        let key: &[&str] = match field {
+            ProcField::Mode(_) => &["proc"],
+            ProcField::Table(_) => &["proc", "mode"],
+        };
+        hold(
+            key,
+            stopped_by(|stopped| {
+                let below = crate::proc_policy::ProcPolicy::default();
+                let _ =
+                    validate::validate_proc(&mut Vec::new(), stopped, "", field.clone(), &below);
+            }),
+        );
+    }
+    if let Some(value) = place.gui {
+        hold(
+            &["gui"],
+            stopped_by(|stopped| {
+                let _ = validate::validate_gui(&mut Vec::new(), stopped, "", value);
+            }),
+        );
+    }
+    let notify = |field: NotifyField| {
+        ignored_by(|ignored| {
+            let below = crate::notify::NotifyPolicy::default();
+            let _ = validate::validate_notify(ignored, "", field, &below);
+        })
+    };
+    match place.notify {
+        Some(NotifyField::Table(table)) => {
+            let only = |mode, events, repeat_after| {
+                notify(NotifyField::Table(NotifyTable {
+                    mode,
+                    events,
+                    repeat_after,
+                    rest: BTreeMap::new(),
+                }))
+            };
+            hold(&["notify", "mode"], only(table.mode.clone(), None, None));
+            hold(
+                &["notify", "events"],
+                only(None, table.events.clone(), None),
+            );
+            let period = only(None, None, table.repeat_after.clone());
+            hold(&["notify", "repeat_after"], period);
+        }
+        Some(mode) => hold(&["notify"], notify(mode.clone())),
+        None => {}
+    }
+    if let Some(limits) = place.limits {
+        for (field, limit) in [
+            ("memory_high", &limits.memory_high),
+            ("memory_max", &limits.memory_max),
+        ] {
+            hold(
+                &["limits", field],
+                ignored_by(|w| {
+                    let _ = validate::validate_memory_limit(w, "", field, limit.clone());
+                }),
+            );
+        }
+        hold(
+            &["limits", "tasks_max"],
+            ignored_by(|w| {
+                let _ = validate::validate_tasks_limit(w, "", limits.tasks_max.clone());
+            }),
+        );
+    }
+    faults
+}
+
+/// The values only a config's top level holds that the resolver reads by a fixed form, each held to
+/// its own reading of it ([`known_value_faults`] holds those an app has too): a redaction floor of
+/// zero, a `timezone`, a `nixpkgs` source, a `distro` locator or a `[mise] engine` not of the form
+/// each is read by is dropped for the layer below.
+fn layer_value_faults(raw: &super::schema::RawConfig) -> Vec<String> {
+    use super::schema::DistroField;
+    use super::validate;
+    let mut faults = Vec::new();
+    let mut hold = |key: &[&str], read: &dyn Fn(&mut Vec<String>)| {
+        faults.extend(under_key(&[], key, ignored_by(read)));
+    };
     if let Some(floor) = raw.redact.as_ref().and_then(|redact| redact.min_len) {
-        let _ = super::validate::validate_redact_min_len(&mut dropped, "", floor);
+        hold(&["redact", "min_len"], &|w| {
+            let _ = validate::validate_redact_min_len(w, "", floor);
+        });
     }
     if let Some(zone) = &raw.timezone {
-        let _ = super::validate::validate_timezone(&mut dropped, "", zone.clone());
+        hold(&["timezone"], &|w| {
+            let _ = validate::validate_timezone(w, "", zone.clone());
+        });
     }
     if let Some(source) = &raw.nixpkgs {
-        let _ = super::validate::validate_nixpkgs(&mut dropped, "", source.clone());
+        hold(&["nixpkgs"], &|w| {
+            let _ = validate::validate_nixpkgs(w, "", source.clone());
+        });
     }
     // Each locator on its own: which of a table's keys stand together is a note's to say
     // ([`table_notes`]), since they are written one at a time.
-    let locators = match &raw.distro {
-        Some(super::schema::DistroField::Locator(locator)) => vec![locator],
-        Some(super::schema::DistroField::Table(table)) => {
-            table.image.iter().chain(&table.from).collect()
+    let locators: Vec<(&[&str], &String)> = match &raw.distro {
+        Some(DistroField::Locator(locator)) => vec![(&["distro"], locator)],
+        Some(DistroField::Table(table)) => {
+            let image = table.image.iter().map(|at| (&["distro", "image"][..], at));
+            let from = table.from.iter().map(|at| (&["distro", "from"][..], at));
+            image.chain(from).collect()
         }
         None => Vec::new(),
     };
-    for locator in locators {
-        let locator = super::schema::DistroField::Locator(locator.clone());
-        let _ = super::validate::validate_distro(&mut dropped, "", locator);
+    for (key, locator) in locators {
+        hold(key, &|w| {
+            let _ = validate::validate_distro(w, "", DistroField::Locator(locator.clone()));
+        });
     }
     if let Some(engine) = raw.mise.as_ref().and_then(|mise| mise.engine.as_ref()) {
-        let _ = super::validate::validate_mise_engine(&mut dropped, "", engine.clone());
+        hold(&["mise", "engine"], &|w| {
+            let _ = validate::validate_mise_engine(w, "", engine.clone());
+        });
     }
-    dropped.retain(|note| note.trim_start_matches(':').trim().starts_with("ignoring "));
-    let refused = refused.iter().map(|said| resolver_words(said).to_string());
-    refused
-        .chain(dropped_faults(&replaced))
-        .chain(dropped_faults(&dropped))
-        .collect()
+    faults
 }
 
 /// Remove a dotted key. Returns whether it existed, with the document text a caller re-trusts
@@ -6078,6 +6319,175 @@ mod tests {
         }
     }
 
+    /// A file refused as it stands names the key at fault, whichever table holds it: a layer's own,
+    /// an inline app's or a profile's. The key is the one `unset` takes the value out by, which is
+    /// what the refusal sends to, so taking out what each refusal names repairs a file in which two
+    /// apps and the layer share a fault.
+    #[test]
+    fn a_file_refused_as_it_stands_names_the_key_at_fault() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let layer = home.path().join(".sbx.toml");
+        let profile = home.path().join("sbx/apps/p.toml");
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        let shared = [
+            ("network", "network = \"zz\""),
+            ("network.mode", "network.mode = \"zz\""),
+            ("network.allow", "network.allow = [\"*\"]"),
+            ("network.deny", "network.deny = [\"*\"]"),
+            ("network.mute", "network.mute = [\"*\"]"),
+            ("network.http2", "network.http2 = [\"a b\"]"),
+            (
+                "network.shared_credential",
+                "network.shared_credential = [[\"a b\"]]",
+            ),
+            ("network.reserve", "network.reserve.\"a.b\".by = []"),
+            ("network.capture", "network.capture = \"zz\""),
+            (
+                "network.websocket_secret",
+                "network.websocket_secret = \"zz\"",
+            ),
+            ("network.ask_timeout", "network.ask_timeout = \"zz\""),
+            ("network.idle_timeout", "network.idle_timeout = \"zz\""),
+            ("network.max_connections", "network.max_connections = 0"),
+            ("network.body_max_mb", "network.body_max_mb = 0"),
+            ("proc", "proc = \"zz\""),
+            ("proc.mode", "proc.mode = \"zz\""),
+            ("proc.allow", "proc.allow = [\"\"]"),
+            ("proc.deny", "proc.deny = [\"\"]"),
+            ("gui", "gui = \"zz\""),
+            ("notify", "notify = \"zz\""),
+            ("notify.mode", "notify.mode = \"zz\""),
+            ("notify.events", "notify.events = [\"zz\"]"),
+            ("notify.repeat_after", "notify.repeat_after = \"zz\""),
+            ("limits.memory_high", "limits.memory_high = \"zz\""),
+            ("limits.memory_max", "limits.memory_max = \"zz\""),
+            ("limits.tasks_max", "limits.tasks_max = \"zz\""),
+            ("fs.deny", "fs.deny = [\"\"]"),
+            ("fs.readonly", "fs.readonly = [\"\"]"),
+            ("fs.scan", "fs.scan = [\"(\"]"),
+            ("fs.scan_max_kb", "fs.scan_max_kb = 0"),
+            ("fs.zz", "fs.zz = 1"),
+            ("seccomp.allow", "seccomp.allow = [\"zz\"]"),
+            ("devices.allow", "devices.allow = [\"zz\"]"),
+            ("ssh_agent.allow", "ssh_agent.allow = [\"*\"]"),
+            ("forward", "forward = [\"x:y\"]"),
+            ("binds", "binds = [\"rel\"]"),
+            ("binds", "binds = [\"/opt:rw\"]"),
+            ("packages.jq", "packages.jq = \"zz\""),
+            ("packages.\"a b\"", "packages.\"a b\" = \"nix:jq\""),
+            (
+                "accepts_fresh_releases",
+                "accepts_fresh_releases = [\"a b\"]",
+            ),
+            ("open.web", "open.web.cmd = [\"\"]"),
+            ("service.s", "service.s.cmd = [\"\"]"),
+        ];
+        let of_app = [
+            ("home_scope", "home_scope = \"zz\""),
+            (
+                "network.default_methods",
+                "network.default_methods = [\"a b\"]",
+            ),
+        ];
+        let of_layer = [
+            ("redact.min_len", "redact.min_len = 0"),
+            ("timezone", "timezone = \"../x\""),
+            ("nixpkgs", "nixpkgs = \"a b\""),
+            ("distro", "distro = \"zz\""),
+            ("distro.image", "distro.image = \"zz\""),
+            ("distro.from", "distro.from = \"zz\""),
+        ];
+        let write = |path: &Path| set(path, "env.other", "1");
+        let refusal = |path: &Path| match write(path) {
+            Err(ManageError::LayerRefused(why)) => why,
+            other => panic!("{}: {other:?}", std::fs::read_to_string(path).unwrap()),
+        };
+        let apps = ["app.a", "app.\"b.c\""];
+        for (key, body) in shared.iter().chain(&of_app).chain(&of_layer) {
+            let in_app = shared.iter().chain(&of_app).any(|(_, held)| held == body);
+            let in_layer = shared.iter().chain(&of_layer).any(|(_, held)| held == body);
+            let mut text = String::new();
+            let mut keys = Vec::new();
+            if in_layer {
+                text.push_str(&format!("{body}\n"));
+                keys.push((*key).to_string());
+            }
+            for app in apps.iter().filter(|_| in_app) {
+                text.push_str(&format!("[{app}]\ncmd = \"x\"\n{body}\n"));
+                keys.push(format!("{app}.{key}"));
+            }
+            std::fs::write(&layer, &text).unwrap();
+            for at in &keys {
+                let why = refusal(&layer);
+                assert!(why.starts_with(&format!("`{at}`: ")), "{text}: {why}");
+                unset(&layer, at).unwrap_or_else(|e| panic!("{at} taken out: {e}"));
+            }
+            write(&layer).unwrap_or_else(|e| panic!("{text} is whole: {e}"));
+
+            if in_app {
+                std::fs::write(&profile, format!("cmd = \"x\"\n{body}\n")).unwrap();
+                let why = refusal(&profile);
+                assert!(why.starts_with(&format!("`{key}`: ")), "{body}: {why}");
+                unset(&profile, key).unwrap_or_else(|e| panic!("{key} taken out: {e}"));
+                write(&profile).unwrap_or_else(|e| panic!("{body} is whole: {e}"));
+            }
+        }
+    }
+
+    /// The refusal of the value an edit writes names its key once, ahead of the reason: the reason
+    /// is not led by the same key again, where one about another key of the file is.
+    #[test]
+    fn the_refusal_of_a_value_names_its_key_once() {
+        let home = crate::testutil::TmpDir::new();
+        let path = home.path().join(".sbx.toml");
+        for (key, value) in [
+            ("network.mode", "zz"),
+            ("app.my.network.mode", "zz"),
+            ("app.my.packages.jq", "zz"),
+            ("task.t.stdout", "zz"),
+        ] {
+            std::fs::write(&path, "[app.my]\ncmd = \"x\"\n[task.t]\ncmd = [\"x\"]\n").unwrap();
+            let said = set(&path, key, value).expect_err(key).to_string();
+            assert_eq!(said.matches(&format!("{key} ")).count(), 1, "{said}");
+            assert!(!said.contains(&format!("`{key}`")), "{said}");
+        }
+        std::fs::write(&path, "open.web.cmd = [\"x\"]\n").unwrap();
+        let said = set(&path, "open.web.cmd", "[\"\"]")
+            .expect_err("no program")
+            .to_string();
+        assert!(
+            said.contains("open.web.cmd is not valid there (`open.web`: "),
+            "{said}"
+        );
+    }
+
+    /// A fault another one hides is held with it, so the edit that repairs the first is not refused
+    /// for bringing the second: the rules, the reservations and the events written beside an
+    /// unknown mode are judged without it.
+    #[test]
+    fn a_fault_behind_an_unknown_mode_does_not_hold_its_repair() {
+        let home = crate::testutil::TmpDir::new();
+        let path = home.path().join(".sbx.toml");
+        for (table, held, mode) in [
+            ("network", "deny = [\"*\"]", "deny"),
+            ("network", "reserve.\"a.b\".by = []", "deny"),
+            ("notify", "events = [\"zz\"]", "once"),
+            ("notify", "repeat_after = \"zz\"", "always"),
+        ] {
+            for app in ["", "app.my."] {
+                let text = format!("[{app}{table}]\nmode = \"zz\"\n{held}\n");
+                std::fs::write(&path, &text).unwrap();
+                let key = format!("{app}{table}.mode");
+                set(&path, &key, mode).unwrap_or_else(|e| panic!("{text}: {e}"));
+                let left = set(&path, "env.other", "1").expect_err(&text).to_string();
+                assert!(left.contains("refused as it stands"), "{left}");
+            }
+        }
+    }
+
     /// A value a launch stops on is refused at the write as one it stops on, in a layer, an inline
     /// app and a profile, and for a rule of a bundle too: an unknown posture, a `deny` rule and a
     /// reservation that cannot be read. A rule whose list only widens is refused as dropped, which
@@ -7087,6 +7497,14 @@ mod tests {
             (
                 "cannot apply unknown key `denny` under `[fs]` (why), and a launch would stop",
                 "f: cannot apply unknown key `denny` under `[fs]` (why), and a launch stops",
+            ),
+            (
+                "`app.my.network.deny`: invalid rule \"*\": `*` matches every host: (why)",
+                "app `my`: ignoring deny entry — `*` matches every host: (cost)",
+            ),
+            (
+                "`network.mode`: unknown network mode `zz` (expected), and a launch stops",
+                "f: ignoring unknown network mode `zz` (expected), and a launch stops",
             ),
         ] {
             assert!(paired(refusal, note), "{refusal}\n{note}");
@@ -10399,7 +10817,7 @@ mod tests {
             (
                 both.as_str(),
                 ("set", "task.t.timeout", "zz"),
-                "`task.t.timeout`",
+                "`zz` is not a duration",
             ),
             (
                 "[fs]\ndenny = []\n[task.t]\ncmd = [\"sh\"]\n[task.t.params.x]\nmatch = \"y\"\n",
@@ -11501,10 +11919,9 @@ mod tests {
         ] {
             let detail = refused(key, value);
             let entry = key.trim_end_matches(".encode").trim_end_matches(".from");
+            let led = detail.starts_with(&format!("`{entry}`: "));
             assert!(
-                detail.contains(&format!("`{entry}`: "))
-                    && detail.contains(why)
-                    && detail.contains(TASK_DROPPED),
+                led == (entry != key) && detail.contains(why) && detail.contains(TASK_DROPPED),
                 "{key} = {value}: {detail}"
             );
         }
@@ -12025,10 +12442,7 @@ mod tests {
                 let err = set(&p, &key, value).unwrap_err();
                 let said = err.to_string();
                 assert!(said.contains(why), "{key} = {value}: {said}");
-                assert!(
-                    said.contains(&format!("`{key}`")),
-                    "{key} = {value}: {said}"
-                );
+                assert_eq!(said.matches(key.as_str()).count(), 1, "{value}: {said}");
                 assert!(
                     said.contains("the loader would drop it"),
                     "{key} = {value}: {said}"
