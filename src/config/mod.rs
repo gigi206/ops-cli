@@ -3592,6 +3592,20 @@ pub(super) fn unknown_fs_key(key: &str) -> String {
     )
 }
 
+/// One layer's `[fs] scan` list as [`apply_fs`] keeps it, `kept` being its patterns that compile on
+/// their own, built into one scanner: the list once each, or why no scanner is built. The set has a
+/// ceiling of its own, past what each pattern clears, and only building it answers whether a list
+/// fits under it. The write gate asks it of the list a write leaves, so the two cannot disagree.
+///
+/// The scan ceiling passed is the built-in one: it bounds how many bytes a scan *reads* and has no
+/// bearing on whether the set compiles, which is the only question asked.
+pub(super) fn layer_scan_set(kept: Vec<String>) -> Result<Vec<String>, String> {
+    let mut set = Vec::new();
+    fspolicy::union_entries(&mut set, kept);
+    crate::open_policy::OpenPolicy::compile(&set, crate::open_policy::MAX_SCAN_DEFAULT)?;
+    Ok(set)
+}
+
 /// Read one layer's `[fs]` table into the resolved policy, leaving out each entry the grammar
 /// refuses, and recording in `refusals` why a launch may not go on without it.
 ///
@@ -3657,26 +3671,18 @@ fn apply_fs(
             )),
         }
     }
-    fspolicy::union_entries(&mut policy.scan, kept);
-    // Each pattern compiles on its own above; the *set* has its own ceiling, and only building it
-    // answers whether this layer's list clears it. It is built here, per layer, so the refusal
-    // names the layer whose list does not fit. `[fs]` is the one table an untrusted project may
-    // fill, so a cloned repo's `.sbx.toml` carrying a few thousand patterns stops every launch in
-    // its own directory until the file is fixed: the scan it asks for would otherwise not run.
-    // What is bounded here is one layer's contribution: the launch compiles the union of the
-    // layers, and a union that does not fit is refused there.
-    //
-    // The scan ceiling passed here is the built-in one: it bounds how many bytes a scan *reads* and
-    // has no bearing on whether the set compiles, which is the only question asked.
-    if let Err(reason) =
-        crate::open_policy::OpenPolicy::compile(&policy.scan, crate::open_policy::MAX_SCAN_DEFAULT)
-    {
-        unapplied(format!(
+    // Built here, per layer, so the refusal names the layer whose list does not fit. `[fs]` is the
+    // one table an untrusted project may fill, so a cloned repo's `.sbx.toml` carrying a few
+    // thousand patterns stops every launch in its own directory until the file is fixed: the scan
+    // it asks for would otherwise not run. What is bounded here is one layer's contribution: the
+    // launch compiles the union of the layers, and a union that does not fit is refused there.
+    match layer_scan_set(kept) {
+        Ok(set) => policy.scan = set,
+        Err(reason) => unapplied(format!(
             "{source}: cannot apply `[fs] scan` ({}), and a launch stops rather than scan no file \
              for those shapes",
             crate::diag::one_line(&reason)
-        ));
-        policy.scan.clear();
+        )),
     }
     // Zero would read nothing and call every file clean, which is worse than not scanning at all:
     // `config show` lists the shapes either way, so the protection would read as present. A

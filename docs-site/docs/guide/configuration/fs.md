@@ -580,7 +580,9 @@ cost of a scan does not grow with the length of the list; that scanner has a siz
 and a list too large to fit it compiles into nothing. Such a list stops the launch, named with the
 layer that wrote it, since a scan that compiled into nothing would let every file through. That
 holds for a project you have not trusted too: its `[fs]` applies without trust, so a project that
-piles on patterns is fixed in its own file.
+piles on patterns is fixed in its own file. The config verbs build the list the same way before
+they write it: `sbx config add fs.scan` of a pattern that would carry the list past the ceiling,
+or `set` of such a list, is refused and leaves the file as it was, naming that a shorter list fits.
 
 **What it costs you.** Every open of a project file goes through the supervisor, so a build is
 slower than it is without a scan. `scan` also brings that supervisor up on its own, without

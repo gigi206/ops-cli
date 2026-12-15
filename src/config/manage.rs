@@ -1512,7 +1512,9 @@ fn dropped_path(notice: &str) -> &str {
 /// mask the user is told has been written, over a path the cage goes on reading. A key the table
 /// does not know is held with it ([`admit_fs_keys`]) where the file is read as a layer or a
 /// profile: without it, `sbx config set fs.denny '[".env"]'` would answer `set`, and the next
-/// launch would stop over the key.
+/// launch would stop over the key. Its `scan` list is held as the load builds it, into one scanner
+/// ([`super::layer_scan_set`]): patterns that each compile can still overflow the set, and the
+/// load then keeps none of them.
 ///
 /// The rule lists are the third: `network.allow`/`deny`/`mute` and `proc.allow`/`deny` hold plain
 /// strings the resolver drops entry by entry, and the verbs that write one rule admit it first, so
@@ -2475,6 +2477,16 @@ fn admit_entries(raw: &super::schema::RawConfig) -> Result<(), String> {
                      would be dropped at load, and no file closed for carrying that shape"
                 ));
             }
+        }
+        // Each pattern compiles on its own; the set the load builds of them has a ceiling of its
+        // own, and past it the load keeps none of them.
+        if let Err(reason) = super::layer_scan_set(fs.scan.clone()) {
+            return Err(format!(
+                "`[fs] scan` is not usable as one scanner ({}) — the load would drop the whole \
+                 list, and no file closed for any of its shapes; a list of fewer patterns, or \
+                 shorter ones, fits, and `sbx config set` writes one whole",
+                crate::diag::one_line(&reason)
+            ));
         }
         // The same two values `apply_fs` refuses, and for its reasons: zero reads nothing and calls
         // every file clean, while `config show` still lists the shapes — the protection reads as
@@ -5144,8 +5156,9 @@ mod tests {
     /// A key `[fs]` does not know is refused a write wherever the loader applies `[fs]` (a layer,
     /// an app's table, a profile), in the words `apply_fs` refuses a launch with, on one line
     /// whatever the key holds; it is left to the loader's note in a bundle or a group file, which
-    /// has no `[fs]`. Over each shape of the table here, the gate refuses exactly what `apply_fs`
-    /// refuses a launch over.
+    /// has no `[fs]`. Over each shape of the table here, a `scan` list whose patterns compile alone
+    /// and not as one scanner included, the gate refuses exactly what `apply_fs` refuses a launch
+    /// over.
     #[test]
     fn an_unknown_fs_key_is_refused_where_the_loader_applies_fs() {
         let home = crate::testutil::TmpDir::new();
@@ -5220,6 +5233,8 @@ mod tests {
             "readonly = [\"../x\"]",
             "scan = [\"[\"]",
             "scan = [\"ghp_[A-Za-z0-9]{36}\"]",
+            // Two patterns that each compile and do not build one scanner together.
+            "scan = [\"(?:a{500}){2000}\", \"(?:b{500}){2000}\"]",
             "git_writable = true",
         ] {
             for text in [
@@ -6560,6 +6575,24 @@ mod tests {
             after.contains("config/prod.key") && after.contains("scan_max_kb = 64"),
             "the valid edits landed: {after}"
         );
+
+        // A pattern that compiles on its own and not into one scanner with the list it joins: the
+        // load would keep none of the list.
+        assert!(add(&p, "fs.scan", "(?:a{500}){2000}").unwrap().outcome);
+        let held = std::fs::read_to_string(&p).unwrap();
+        let said = add(&p, "fs.scan", "(?:b{500}){2000}")
+            .map(drop)
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains("not usable as one scanner"), "{said}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), held);
+        // The same pattern twice is built once, as the load keeps it.
+        set(
+            &p,
+            "fs.scan",
+            "[\"(?:a{500}){2000}\", \"(?:a{500}){2000}\"]",
+        )
+        .unwrap();
     }
 
     /// The same gate on an app's own `[fs]`, which is loaded through the same `apply_fs` and
