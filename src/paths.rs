@@ -1198,6 +1198,7 @@ mod tests {
         // An unrelated tree, so the test is discriminating: only `hereid` should be `current`.
         std::fs::create_dir_all(projects.join("otherid")).unwrap();
 
+        let _lock = crate::testutil::env_lock();
         let prev = std::env::current_dir().expect("cwd");
         std::env::set_current_dir(&here).expect("chdir into the project");
         // Compute the id sbx will derive for `here`, so the tree's directory name matches it —

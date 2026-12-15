@@ -2520,6 +2520,7 @@ mod tests {
         // separate " under app" suffix. A project other than the one of the current directory is
         // named by its file, since "the project config" would be read as this one's.
         use config::manage::Scope;
+        let _lock = crate::testutil::env_lock();
         let cwd = &std::env::current_dir().unwrap();
 
         let (path, key, target) = egress_write_target(&Scope::Local, Some("demo"), cwd).unwrap();
@@ -2557,6 +2558,7 @@ mod tests {
     #[test]
     fn egress_write_target_writes_the_app_and_the_file_out() {
         use config::manage::Scope;
+        let _lock = crate::testutil::env_lock();
         let cwd = std::env::current_dir().unwrap();
         let odd = "o\nsbx: note: forged\u{1b}[31m";
         let file = std::path::PathBuf::from(format!("/x/{odd}.toml"));

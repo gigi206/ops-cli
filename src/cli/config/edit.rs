@@ -1400,10 +1400,12 @@ fn record_trust(
                 Err(ExitCode::FAILURE)
             }
             TrustOutcome::Failed(e) => {
-                // What stopped this trust stops `sbx trust` as well while it stands.
+                // A file the gate refuses, or a store that cannot be written, stops `sbx trust` as
+                // well while it stands. A file that changed under the write does not, once it has
+                // been looked at.
                 diag::error(&format!("sbx: could not trust {e}"));
                 diag::hint(&format!(
-                    "       {saved} but does not apply; fix that, then run `sbx trust {word}`"
+                    "       {saved} but does not apply; see to that, then run `sbx trust {word}`"
                 ));
                 Err(ExitCode::FAILURE)
             }

@@ -5018,7 +5018,7 @@ fn a_write_over_a_file_no_trust_can_cover_names_the_file_and_not_sbx_trust() {
             let err = String::from_utf8_lossy(&out.stderr);
             assert!(!out.status.success(), "{at}: {err}");
             assert!(
-                err.contains(wrong) && err.contains("fix that, then run `sbx trust "),
+                err.contains(wrong) && err.contains("see to that, then run `sbx trust "),
                 "{at}: {err}"
             );
         }

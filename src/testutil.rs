@@ -8,7 +8,8 @@ use std::sync::{Mutex, MutexGuard};
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
-/// Held for the whole body of any test that pins an environment variable.
+/// Held for the whole body of any test that pins an environment variable, and while a test changes
+/// the current directory or compares with it, which is one slot of the process as well.
 ///
 /// The environment is one slot shared by every thread of the test binary, and the tests run
 /// in parallel: `setenv` may reallocate `environ` while another thread is inside `getenv`.
