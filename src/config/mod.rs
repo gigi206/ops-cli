@@ -3849,8 +3849,10 @@ fn warn_unknown_task_keys(
 /// key from any other), [`warn_unknown_proc_keys`], [`warn_unknown_notify_keys`], the host secrets
 /// ([`secrets::warn_unknown_secret_keys`]), the tasks and their `inject`
 /// ([`warn_unknown_task_keys`]), and each inline app's own keys and tables
-/// ([`unknown_app_key_notes`]). An inline `[bundle.<name>]` is left out because the loader ignores
-/// the whole table, and an unknown key under `[fs]` is no note: the loader stops a launch on it.
+/// ([`unknown_app_key_notes`]), or the app itself where its name has a config other than the
+/// `global` one ignore it whole ([`apps::app_name_ignored`]). An inline `[bundle.<name>]` is left
+/// out because the loader ignores the whole table, and an unknown key under `[fs]` is no note: the
+/// loader stops a launch on it.
 fn unknown_key_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec<String> {
     let mut notes = Vec::new();
     warn_unknown_keys(&mut notes, file, raw);
@@ -3882,6 +3884,10 @@ fn unknown_key_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec<S
         warn_unknown_task_keys(&mut notes, file, task);
     }
     for (name, app) in &raw.app {
+        if !global && !is_valid_app_name(name) {
+            notes.push(apps::app_name_ignored(file, name));
+            continue;
+        }
         let source = apps::app_source(file, &crate::diag::visible(name));
         notes.extend(unknown_app_key_notes(app, &source));
     }

@@ -337,11 +337,13 @@ pub(super) fn resolve_apps(
     let mut out = BTreeMap::new();
     for name in names {
         if !is_valid_app_name(&name) {
-            warnings.push(format!(
-                "ignoring app `{name}`: a name must be 1–64 of [A-Za-z0-9._-], not begin with \
-                 `-` and not be `.`/`..` \
-                 (it keys an on-disk home directory)"
-            ));
+            let held = [
+                (GLOBAL_CONFIG, global_apps.contains_key(&name)),
+                (PROJECT_CONFIG, project_apps.contains_key(&name)),
+            ];
+            for (file, _) in held.into_iter().filter(|(_, holds)| *holds) {
+                warnings.push(app_name_ignored(file, &name));
+            }
             continue;
         }
         let global = global_apps.remove(&name);
@@ -363,6 +365,16 @@ pub(super) fn resolve_apps(
         out.insert(name, resolved);
     }
     out
+}
+
+/// The warning for an app the config labelled `file` declares under a name no app can carry
+/// ([`is_valid_app_name`]), which takes its whole table with it: the load's, and the note an edit
+/// that introduces such a table prints ([`super::unknown_key_notes`]).
+pub(super) fn app_name_ignored(file: &str, name: &str) -> String {
+    format!(
+        "{file}: ignoring app `{}`: a name must be {NAME_RULE} (it keys an on-disk home directory)",
+        crate::diag::visible(name)
+    )
 }
 
 /// Whether an app name is safe to use as a single on-disk path component (it keys the app's

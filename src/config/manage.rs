@@ -212,6 +212,11 @@ pub(crate) enum ManageError {
     /// profile is named instead. Taking such a key out is not refused: it is the repair the
     /// loader's warning names.
     GlobalInlineApp(String, &'static str),
+    /// `set` or `add` was aimed at a key under `app.<name>` of a config layer, where `<name>` is
+    /// one no app can carry ([`super::is_valid_app_name`]): the loader ignores that table whole, so
+    /// the write would report success and change nothing a launch reads. `--app` refuses the same
+    /// name. Taking such a key out is not refused: it is the repair the loader's warning calls for.
+    UnusableAppName(String),
     /// The value would make the whole layer unparseable (a type the schema rejects), so the write
     /// was refused rather than committed — a committed invalid layer is silently dropped at load.
     /// It carries what to do instead ([`Retry`]), which the verb that refused it chooses.
@@ -675,6 +680,18 @@ impl std::fmt::Display for ManageError {
                 }
                 write!(f, "; nothing was written")
             }
+            ManageError::UnusableAppName(key) => {
+                let segments = split_key(key).unwrap_or_default();
+                let table = super::schema::render_path(&segments[..segments.len().min(2)]);
+                write!(
+                    f,
+                    "{k} is under an app name the loader refuses, so it would ignore [{table}] \
+                     whole: a name must be {rule}; nothing was written",
+                    k = crate::diag::visible(key),
+                    table = crate::diag::visible(&table),
+                    rule = super::NAME_RULE
+                )
+            }
             ManageError::InvalidValue(key, detail, retry) => {
                 let k = crate::diag::visible(key);
                 write!(
@@ -875,12 +892,11 @@ pub(crate) fn keys_for(
     let Ok(doc) = read_or_empty(path) else {
         return Vec::new();
     };
-    // `set` and `add` refuse a key of an inline app in the global config
-    // ([`ManageError::GlobalInlineApp`]), so none is offered to them there.
+    // `set` and `add` refuse a key of an app table the loader ignores whole, so none is offered to
+    // them there.
     let refused = |key: &str| {
         matches!(verb, KeyVerb::Set | KeyVerb::Add)
-            && split_key(key).is_ok_and(|segments| names_inline_app(&segments))
-            && super::load::is_global_config(path)
+            && refuse_ignored_app_table(path, key, "set").is_err()
     };
     let root = match under {
         None => Some(doc.as_table() as &dyn TableLike),
@@ -992,20 +1008,29 @@ pub(crate) enum SetOutcome {
     Unchanged,
 }
 
-/// Refuse a write of `key` into `path` when the key is under `app.<name>` and the file is the
-/// global config ([`ManageError::GlobalInlineApp`]), whichever scope named it: `-g`, or `-c` with
-/// the global config's path, which `--app <name>` addresses inline.
-fn refuse_global_inline_app(path: &Path, key: &str, verb: &'static str) -> Result<(), ManageError> {
+/// Refuse a write of `key` into `path` when the key is under an `app.<name>` table the loader
+/// ignores whole. In the global config that is any of them ([`ManageError::GlobalInlineApp`]),
+/// whichever scope named the file: `-g`, or `-c` with the global config's path, which `--app
+/// <name>` addresses inline. In another layer it is one whose name no app can carry
+/// ([`ManageError::UnusableAppName`]). A file read as one app, bundle or group holds no such table:
+/// `app` is a key it does not know, which the write's note says.
+fn refuse_ignored_app_table(path: &Path, key: &str, verb: &'static str) -> Result<(), ManageError> {
     let segments = split_key(key)?;
-    if names_inline_app(&segments) && super::load::is_global_config(path) {
+    let [app, name, ..] = segments.as_slice() else {
+        return Ok(());
+    };
+    if app != "app" {
+        return Ok(());
+    }
+    if super::load::is_global_config(path) {
         return Err(ManageError::GlobalInlineApp(key.to_string(), verb));
     }
+    if !super::is_valid_app_name(name)
+        && super::load::config_shape(path) == super::load::ConfigShape::Layer
+    {
+        return Err(ManageError::UnusableAppName(key.to_string()));
+    }
     Ok(())
-}
-
-/// Whether a key's `segments` lead under `app.<name>`, an inline app's table.
-fn names_inline_app(segments: &[String]) -> bool {
-    segments.len() >= 2 && segments[0] == "app"
 }
 
 /// Set a value at a dotted key, preserving the rest of the file. Creates the file and any
@@ -1023,7 +1048,7 @@ fn names_inline_app(segments: &[String]) -> bool {
 /// reverting to open egress), so this fails closed and loud rather than reporting success over a
 /// broken file.
 pub(crate) fn set(path: &Path, key: &str, val: &str) -> Result<Written<SetOutcome>, ManageError> {
-    refuse_global_inline_app(path, key, "set")?;
+    refuse_ignored_app_table(path, key, "set")?;
     let writing = hold_for_write(path)?;
     let (mut doc, existed) = read_existing(path)?;
     // Rendered rather than read off disk, so the comparison below asks the question that matters —
@@ -1126,7 +1151,7 @@ fn commit(
 /// (paths, hosts, syscall tokens, key names) except `forward` (ports) and `binds` (which also takes
 /// tables) — the layer validation catches the mismatch and refuses, rather than this guessing.
 pub(crate) fn add(path: &Path, key: &str, entry: &str) -> Result<Written<bool>, ManageError> {
-    refuse_global_inline_app(path, key, "add")?;
+    refuse_ignored_app_table(path, key, "add")?;
     if let Some(verb) = rule_list_verb(key) {
         return Err(ManageError::UseRuleVerb(key.to_string(), verb));
     }
@@ -6795,6 +6820,113 @@ mod tests {
         assert!(unset(&global, "app.my").unwrap().outcome);
     }
 
+    /// A key under an app name the loader refuses is refused in a config layer, whose load ignores
+    /// that table whole, and the file is left as it was. A name an app can carry is written, the
+    /// two verbs that take such a table out stay open, another key of the file is still written
+    /// beside it, and completion offers `set` and `add` none of the keys they refuse.
+    #[test]
+    fn a_key_under_an_app_name_the_loader_refuses_is_refused() {
+        let _lock = crate::testutil::env_lock();
+        let home = crate::testutil::TmpDir::new();
+        let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let global = home.path().join("sbx/sbx.toml");
+        let profile = home.path().join("sbx/apps/demo.toml");
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        let (longest, too_long) = ("a".repeat(64), "a".repeat(65));
+        let base = "gpu = true\n";
+        let write = |verb: &str, path: &Path, key: &str| match verb {
+            "set" => set(path, key, "/opt").map(drop),
+            _ => add(path, key, "/opt").map(drop),
+        };
+        let drives_nothing = |said: &str| {
+            !said
+                .chars()
+                .any(|c| c.is_control() || crate::diag::reorders(c))
+        };
+        // What a trusted project's load makes of the app `name`, and what it says of it.
+        let loads = |name: &str| {
+            let path = super::super::schema::render_path(&["app".to_string(), name.to_string()]);
+            let table = format!("[{path}]\ncmd = \"x\"\n");
+            let raw = super::super::schema::parse(table.as_bytes()).unwrap();
+            let loaded = super::super::resolve(
+                Default::default(),
+                Some((raw, crate::trust::TrustState::Trusted)),
+                &crate::plugins::PluginRegistry::default(),
+            );
+            let dropped = loaded
+                .warnings
+                .iter()
+                .any(|w| w.starts_with(".sbx.toml: ignoring app `") && drives_nothing(w));
+            (loaded.apps.contains_key(name), dropped)
+        };
+        for name in [
+            "a b",
+            "a/b",
+            "-x",
+            ".",
+            "..",
+            &too_long,
+            "a\nsbx: note: forged",
+            "a\u{202e}b",
+        ] {
+            assert_eq!(loads(name), (false, true), "{name:?}");
+            for (verb, rest) in [
+                ("set", ".cmd"),
+                ("set", ""),
+                ("add", ".binds"),
+                ("add", ".network.allow"),
+            ] {
+                let key = format!("app.\"{name}\"{rest}");
+                let p = doc_at(home.path(), base);
+                let err = write(verb, &p, &key).unwrap_err();
+                assert!(
+                    matches!(err, ManageError::UnusableAppName(..)),
+                    "{verb} {key:?}: {err}"
+                );
+                let said = err.to_string();
+                assert!(
+                    said.contains(super::super::NAME_RULE) && drives_nothing(&said),
+                    "{verb} {key:?}: {said:?}"
+                );
+                assert_eq!(std::fs::read_to_string(&p).unwrap(), base, "{key:?}");
+                // The global config reads no inline app, whatever its name.
+                assert!(
+                    matches!(
+                        write(verb, &global, &key),
+                        Err(ManageError::GlobalInlineApp(..))
+                    ),
+                    "{verb} {key:?}"
+                );
+            }
+            // A profile reads no `app` table of any name, and its note says so.
+            std::fs::write(&profile, "cmd = \"x\"\n").unwrap();
+            let written = set(&profile, &format!("app.\"{name}\".gpu"), "true").unwrap();
+            assert!(
+                written.notes.len() == 1 && written.notes[0].contains("unknown key `app`"),
+                "{:?}",
+                written.notes
+            );
+        }
+        for name in ["demo", "my.app", "a-_2", &longest] {
+            assert_eq!(loads(name), (true, false), "{name:?}");
+            let p = doc_at(home.path(), base);
+            set(&p, &format!("app.\"{name}\".cmd"), "x").unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        // A key of another table, whatever its second segment, is no app's.
+        let p = doc_at(home.path(), base);
+        set(&p, "env.\"a b\"", "x").unwrap();
+        let held = "[app.-x]\ncmd = \"x\"\nbinds = [\"/opt\"]\n";
+        let p = doc_at(home.path(), held);
+        set(&p, "gpu", "true").unwrap();
+        let offered = |verb| keys_for(&p, None, verb, "app.");
+        assert!(offered(KeyVerb::Set).is_empty());
+        assert!(offered(KeyVerb::Add).is_empty());
+        assert_eq!(offered(KeyVerb::Remove), ["app.-x.binds"]);
+        assert!(offered(KeyVerb::Unset).contains(&"app.-x.cmd".to_string()));
+        assert!(remove(&p, "app.-x.binds", "/opt").unwrap().outcome);
+        assert!(unset(&p, "app.-x").unwrap().outcome);
+    }
+
     #[test]
     fn add_sends_a_rule_to_its_own_verb_while_rm_stays_open() {
         // `sbx net allow` carries a posture matrix this generic path has no idea about (bootstrap a
@@ -7315,15 +7447,27 @@ mod tests {
                 written.notes
             );
         }
-        // An app under a name the loader refuses is dropped whole, its keys unnamed, so only the
-        // form of the note is held here.
-        let p = doc_at(tmp.path(), base);
-        let written = set(&p, &format!("app.\"{forged}\".cmdd"), "1").unwrap();
-        assert!(
-            written.notes.len() == 1 && drives_nothing(&written.notes[0]),
-            "{:?}",
-            written.notes
-        );
+        // An app under a name the loader refuses is dropped whole: the app is named once and its
+        // keys are not, by the load and by the note of the edit that leaves it there.
+        for name in [forged, "a b"] {
+            let edited = format!("{base}[app.\"{}\"]\ncmdd = 1\n", name.escape_default());
+            let p = doc_at(tmp.path(), &edited);
+            let notes = edit_notes(&p, base, edited.as_bytes(), &mut Vec::new());
+            assert_eq!(notes.len(), 1, "{name:?}: {notes:?}");
+            assert!(
+                notes[0].contains("ignoring app `a")
+                    && notes[0].starts_with(&crate::diag::visible_path(&p))
+                    && !notes[0].contains("cmdd")
+                    && !notes[0].contains(char::is_control),
+                "{name:?}: {notes:?}"
+            );
+            let said = said_by_load(&p);
+            let naming: Vec<_> = said
+                .iter()
+                .filter(|w| w.contains("app `a") || w.contains("cmdd"))
+                .collect();
+            assert_eq!(naming, [&tail(&notes[0]).unwrap()], "{name:?}");
+        }
         // A bundle's and a group's notes are their files' own, written out the same way.
         for (dir, body) in [
             ("bundles", "allow = [\"a.test\"]\n"),

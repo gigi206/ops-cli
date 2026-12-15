@@ -4078,8 +4078,10 @@ fn an_app_with_an_unsafe_name_is_dropped_before_it_can_key_a_directory() {
             "app `{bad}` must be dropped, not resolved"
         );
         assert!(
-            r.warnings.iter().any(|w| w.contains("ignoring app")),
-            "a dropped app `{bad}` must warn"
+            r.warnings
+                .iter()
+                .any(|w| w.starts_with(&format!("{GLOBAL_CONFIG}: ignoring app `{bad}`"))),
+            "a dropped app `{bad}` must warn, under its file"
         );
     }
     // A conventional name survives.
