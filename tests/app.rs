@@ -635,6 +635,15 @@ fn a_profile_with_no_command_is_told_where_the_command_goes() {
         err.contains("apps/ghost.toml"),
         "the refusal must name the file that carries the profile:\n{s}"
     );
+
+    // The project's table is named as TOML reads it: a dot in the name is the name's own.
+    fx.write_profile("my.ghost", "[network]\nmode = \"deny\"\n");
+    let out = fx.run(&["app", "run", "my.ghost"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("declares no command") && err.contains("`[app.\"my.ghost\"]` table"),
+        "{err}"
+    );
 }
 
 /// A learning flag does not soften a refusal. A learning run that ran exits with what its learning
@@ -1957,8 +1966,16 @@ fn app_rm_tells_an_absent_profile_from_one_it_cannot_remove() {
     assert_eq!(absent.status.code(), Some(2), "{}", text(&absent));
     let err = String::from_utf8_lossy(&absent.stderr);
     assert!(
-        err.contains("no imported profile 'never-there'") && !err.contains("cannot remove"),
+        err.contains("no imported profile 'never-there'")
+            && err.contains("a project [app.never-there] overlay")
+            && !err.contains("cannot remove"),
         "{err}"
+    );
+    let dotted = fx.run(&["app", "rm", "never.there"]);
+    let err = String::from_utf8_lossy(&dotted.stderr);
+    assert!(
+        err.contains("a project [app.\"never.there\"] overlay"),
+        "the table is named as TOML reads it: {err}"
     );
 
     std::fs::create_dir_all(fx.profile_path("in-the-way")).unwrap();

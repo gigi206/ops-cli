@@ -1195,9 +1195,10 @@ fn app_rm_profiles(names: &[&str]) -> ExitCode {
             }
             _ => {
                 diag::error(&format!(
-                    "sbx: no imported profile '{name}' (a project [app.{name}] overlay lives in a \
-                     project's .sbx.toml — edit it there). To also remove an app's home/tools, use \
-                     `sbx app rm {name} --purge`."
+                    "sbx: no imported profile '{name}' (a project {} overlay lives in a project's \
+                     .sbx.toml — edit it there). To also remove an app's home/tools, use `sbx app \
+                     rm {name} --purge`.",
+                    config::app_table(name)
                 ));
                 absent = true;
             }

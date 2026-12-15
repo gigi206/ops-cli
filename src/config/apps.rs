@@ -1277,7 +1277,16 @@ pub(super) fn project_app_source(name: &str) -> String {
 
 /// The warning source label for a field of an app declared inline in the config labelled `file`.
 pub(super) fn app_source(file: &str, name: &str) -> String {
-    format!("{file} [app.{name}]")
+    format!("{file} {}", app_table(name))
+}
+
+/// The header of the table that declares the app `name` in a config, as TOML spells it: a name that
+/// is not a bare key is quoted, so `[app."my.app"]` is one app where `[app.my.app]` would be a
+/// table of an app `my`. Shown as [`crate::diag::visible`] writes it, once it is quoted, since the
+/// name is whatever the file holds.
+pub(crate) fn app_table(name: &str) -> String {
+    let key = toml_edit::Key::new(name);
+    crate::diag::visible(&format!("[app.{}]", key.display_repr()))
 }
 
 /// Name what an `[apps]` table carries that is not applied: in the `global` config the whole table,

@@ -16513,6 +16513,71 @@ fn a_project_config_beside_the_profiles_is_no_profile_bundle_or_group() {
     );
 }
 
+/// Every message that names the table an app is declared in spells its header as TOML reads it, so
+/// one copied into a file declares that app: `[app.my.app]` would be a table of an app `my`.
+#[test]
+fn every_message_spells_an_apps_table_as_toml_reads_it() {
+    use crate::testutil::{EnvVar, TmpDir, env_lock};
+    /// The app each `[app.…]` header of `said` declares, read back as TOML: the shortest text that
+    /// closes on a bracket and parses, or nothing for one that never does.
+    fn declared(said: &str) -> Vec<String> {
+        let headers = said.match_indices("[app.").map(|(at, _)| &said[at..]);
+        headers
+            .filter_map(|from| {
+                let ends = from.match_indices(']').map(|(end, _)| &from[..=end]);
+                ends.filter_map(|header| header.parse::<toml::Table>().ok())
+                    .find_map(|doc| {
+                        let (name, held) = doc["app"].as_table()?.iter().next()?;
+                        held.as_table()?.is_empty().then(|| name.clone())
+                    })
+            })
+            .collect()
+    }
+    let _lock = env_lock();
+    let (cfg_home, proj) = (TmpDir::new(), TmpDir::new());
+    let _cfg = EnvVar::set("XDG_CONFIG_HOME", cfg_home.path());
+    let sbx = cfg_home.path().join("sbx");
+    for dir in ["apps", "bundles"] {
+        std::fs::create_dir_all(sbx.join(dir)).unwrap();
+    }
+    std::fs::write(sbx.join("bundles/b.toml"), "deny = [\"x.test\"]\n").unwrap();
+    std::fs::write(sbx.join("apps/in.way.toml"), "cmd = [\"x\"\n").unwrap();
+
+    // An inline app of the global config, whatever its name, under each remedy: a name no profile
+    // carries, one a loaded profile provides, one whose profile does not load, one to export.
+    let held = BTreeMap::from([("he.ld".to_string(), RawApp::default())]);
+    for name in ["a/b", "[0]", "a\"b", "he.ld", "in.way", "my.app", "demo"] {
+        let inline = BTreeMap::from([(name.to_string(), RawApp::default())]);
+        let said = load::inline_apps_ignored(&inline, &held);
+        assert_eq!(said.len(), 1, "{said:?}");
+        let found = declared(&said[0]);
+        assert!(
+            found.len() >= 2 && found.iter().all(|n| n == name),
+            "{said:?}"
+        );
+    }
+    for name in ["my.app", ".sbx", "demo"] {
+        assert_eq!(declared(&load::nothing_to_export(name)), [name]);
+        // A project's app: the label of a warning, and where a refusal says to write a table.
+        let project = format!(
+            "[app.\"{name}\"]\ncmd = \"x\"\nbnds = 1\nuse = [\"b\"]\nnetwork = \"allow\"\n"
+        );
+        let resolved = crate::config::load_as(
+            proj.path(),
+            project.as_bytes(),
+            crate::trust::TrustState::Trusted,
+        )
+        .expect("the project parses");
+        let app = &resolved.apps[name];
+        for (said, what) in [(&app.warnings, "`bnds`"), (&app.refusals, "have no table")] {
+            let said = said.iter().find(|w| w.contains(what)).expect(what);
+            assert_eq!(declared(said), [name], "{said}");
+        }
+    }
+    assert!(load::nothing_to_export("demo").contains("an inline [app.demo] in"));
+    assert!(!apps::app_source("f", "a\u{202e}\u{1b}b").contains(['\u{202e}', '\u{1b}']));
+}
+
 /// A task that may run an interpreter is warned about where its layer's warnings are kept: the
 /// configuration's for a file's own task, the app's for an app's and for one a bundle brings it,
 /// labelled by the file or the bundle, once for each list that holds one. Another app's are free of

@@ -34,7 +34,8 @@ pub(crate) mod view;
 pub(crate) use types::*;
 
 pub(crate) use apps::{
-    AppContract, AppHomeScope, NAME_RULE, ResolvedApp, ends_with_shell_payload, is_valid_app_name,
+    AppContract, AppHomeScope, NAME_RULE, ResolvedApp, app_table, ends_with_shell_payload,
+    is_valid_app_name,
 };
 pub(crate) use below::LayersBelow;
 pub(crate) use gate::{applies_untrusted, is_trust_drop, untrusted_reason};
@@ -4144,7 +4145,7 @@ fn unknown_key_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec<S
             notes.push(apps::app_name_ignored(file, name));
             continue;
         }
-        let source = apps::app_source(file, &crate::diag::visible(name));
+        let source = apps::app_source(file, name);
         notes.extend(unknown_app_key_notes(app, &source));
     }
     notes
@@ -4164,7 +4165,7 @@ fn ignored_table_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec
         .collect();
     for (name, app) in &raw.app {
         if !global && is_valid_app_name(name) {
-            let source = apps::app_source(file, &crate::diag::visible(name));
+            let source = apps::app_source(file, name);
             notes.extend(ignored_app_table_notes(app, &source));
         }
     }
@@ -4189,7 +4190,7 @@ fn interpreter_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec<S
     let read = |name: &str| !global && is_valid_app_name(name);
     let apps = raw.app.iter().filter(|(name, _)| read(name));
     let apps = apps.filter_map(|(name, app)| {
-        let source = apps::app_source(file, &crate::diag::visible(name));
+        let source = apps::app_source(file, name);
         Some((source, app.task.as_ref()?))
     });
     own.chain(apps)

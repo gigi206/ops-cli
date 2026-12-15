@@ -7832,7 +7832,7 @@ mod tests {
                 "apps/held.toml already provides it",
                 true,
             ),
-            (&global, "app.\"a/b\"", "[app.a/b]", true),
+            (&global, "app.\"a/b\"", "[app.\"a/b\"]", true),
             (&global, "bundle.b", "[bundle.b]", true),
             (&project, "app.\"a/b\"", "ignoring app `a/b`", true),
             (&project, "bundle.b", "ignoring `[bundle.*]`", true),

@@ -2333,7 +2333,9 @@ fn settle_bundles(resolved: &mut Resolved, fold: BundleFold) {
             };
             let place = match lost.layer {
                 FoldLayer::Profile => format!("its profile, `apps/{name}.toml`"),
-                FoldLayer::Project => format!("`[app.{name}]` in {PROJECT_CONFIG}"),
+                FoldLayer::Project => {
+                    format!("`{}` in {PROJECT_CONFIG}", super::app_table(&name))
+                }
             };
             let (shape, fix) = match lost.posture.as_deref().map(crate::diag::visible) {
                 Some(posture) => (
@@ -2726,6 +2728,7 @@ pub(super) fn inline_apps_ignored(
         .unwrap_or_else(|| format!("<config>/{PROFILES_DIR}"));
     let mut notes = Vec::new();
     for name in inline.keys() {
+        let table = super::app_table(name);
         // Each shape of the forbidden state needs its own remedy. A name no file can carry has no
         // profile to migrate to, and `export` refuses it. When a profile of the same name was
         // loaded it is the one that runs, so the inline block is pure dead weight — say to delete
@@ -2735,27 +2738,27 @@ pub(super) fn inline_apps_ignored(
         let remedy = if !is_valid_file_name(name) {
             format!(
                 "no profile can carry that name, which must be {FILE_NAME_RULE} — rename the \
-                 app and migrate it, or delete the inline [app.{name}] from {GLOBAL_CONFIG}"
+                 app and migrate it, or delete the inline {table} from {GLOBAL_CONFIG}"
             )
         } else if profiles.contains_key(name) {
             format!(
                 "the profile {PROFILES_DIR}/{name}.toml already provides it — delete the inline \
-                 [app.{name}] from {GLOBAL_CONFIG}"
+                 {table} from {GLOBAL_CONFIG}"
             )
         } else if profiles_dir().is_some_and(|dir| unloaded_profile(&dir, name).is_some()) {
             // Exporting would hand the file back as it is, and it would still not load.
             format!(
                 "the profile {PROFILES_DIR}/{name}.toml could not be loaded — fix it, then delete \
-                 the inline [app.{name}] from {GLOBAL_CONFIG}"
+                 the inline {table} from {GLOBAL_CONFIG}"
             )
         } else {
             format!(
                 "migrate it with `sbx app export {name} --out {apps_dir}/{name}.toml`, then delete \
-                 the inline [app.{name}] from {GLOBAL_CONFIG}"
+                 the inline {table} from {GLOBAL_CONFIG}"
             )
         };
         notes.push(format!(
-            "app `{name}`: an inline [app.{name}] in {GLOBAL_CONFIG} is forbidden — global apps \
+            "app `{name}`: an inline {table} in {GLOBAL_CONFIG} is forbidden — global apps \
              live as profile files under {PROFILES_DIR}/<name>.toml. The inline declaration is \
              ignored; {remedy}."
         ));
@@ -2837,8 +2840,9 @@ pub(crate) fn export_profile(cwd: &Path, name: &str) -> Result<Option<Vec<u8>>, 
 /// What `sbx app export` says when [`export_profile`] finds no app of that name.
 pub(crate) fn nothing_to_export(name: &str) -> String {
     format!(
-        "no app `{name}` to export (not an imported profile, nor an inline [app.{name}] in \
-         {PROJECT_CONFIG} or {GLOBAL_CONFIG})"
+        "no app `{name}` to export (not an imported profile, nor an inline {} in \
+         {PROJECT_CONFIG} or {GLOBAL_CONFIG})",
+        super::app_table(name)
     )
 }
 

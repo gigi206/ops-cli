@@ -646,7 +646,8 @@ pub(crate) fn app(
         warn_before_refusal(pc.cfg.warnings.iter().chain(&app.warnings));
         crate::diag::error(&format!(
             "sbx: app `{name}` declares no command — add a `cmd` to its declaration (at the top \
-             level of `apps/{name}.toml`, or in the `[app.{name}]` table of a project config)."
+             level of `apps/{name}.toml`, or in the `{}` table of a project config).",
+            crate::config::app_table(name)
         ));
         return AppOutcome::plain(ExitCode::FAILURE);
     }
