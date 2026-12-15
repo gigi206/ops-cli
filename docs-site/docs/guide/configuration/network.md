@@ -685,7 +685,8 @@ sbx: note: /srv/demo/.sbx.toml: a `network` posture laid over this one replaces 
 
 A rule added to the global config is checked against the project you are in, once you have trusted
 it, and against every app profile; a rule added to a profile, against the project's
-`[app.<name>.network]`. Past three apps, the others are counted.
+`[app.<name>.network]`. Past three apps, the others are counted. Where the layer over it is
+`shared`, no command is named, since no rule is read there: the posture is to be changed first.
 
 Re-declare the ones you want in the table that replaced them. Three things stand outside this:
 the mode, inherited when omitted (above); `stats`, which is read outside the table and applies

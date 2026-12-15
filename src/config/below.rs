@@ -132,10 +132,11 @@ impl LayersBelow {
     /// a profile. The load says it at every launch of each; the write says it once, for all of
     /// them, with the commands that add the rule there.
     ///
-    /// One note for each set of rules that misses the same ones, which is one for a rule verb. An
-    /// app the file itself declares is left to the note of its own table. A project not approved is
-    /// weighed as a launch reads it, without its posture. An `allow` left behind is not noted, as
-    /// the load notes none: what it would have opened is refused, which is seen.
+    /// One note for each set of rules that misses the same ones, which is one for a rule verb, and
+    /// another for those under `shared`, where a rule verb is refused. An app the file itself
+    /// declares is left to the note of its own table. A project not approved is weighed as a launch
+    /// reads it, without its posture. An `allow` left behind is not noted, as the load notes none:
+    /// what it would have opened is refused, which is seen.
     fn not_reaching(&self, was: &DocumentMut, now: &DocumentMut) -> Vec<String> {
         let directory = directory_of(&self.path);
         let here = || std::env::current_dir().ok().map(|cwd| load(&cwd));
@@ -178,28 +179,33 @@ impl LayersBelow {
             }
             _ => return Vec::new(),
         };
-        let mut missed: BTreeMap<Vec<String>, Vec<Option<String>>> = BTreeMap::new();
+        let mut missed: BTreeMap<(Vec<String>, bool), Vec<Option<String>>> = BTreeMap::new();
         for who in over {
-            let rules = added.missed_by(policy_of(&laid, who.as_deref()));
+            let posture = policy_of(&laid, who.as_deref());
+            let rules = added.missed_by(posture);
             if !rules.is_empty() {
-                missed.entry(rules).or_default().push(who);
+                let filters = !matches!(posture, NetworkPolicy::Shared);
+                missed.entry((rules, filters)).or_default().push(who);
             }
         }
         let file = crate::diag::visible_path(&self.path);
         missed
             .iter()
-            .map(|(rules, who)| self.not_reaching_note(&file, rules, who, &laid))
+            .map(|((rules, filters), who)| {
+                let laid = filters.then_some(&laid);
+                self.not_reaching_note(&file, rules, who, laid)
+            })
             .collect()
     }
 
     /// [`Self::not_reaching`] for `rules` that miss `who`, the project under `None`, as `laid`
-    /// resolves them.
+    /// resolves them, or with no `laid` where `shared` reads no rule.
     fn not_reaching_note(
         &self,
         file: &str,
         rules: &[String],
         who: &[Option<String>],
-        laid: &Resolved,
+        laid: Option<&Resolved>,
     ) -> String {
         let apps: Vec<&str> = who.iter().flatten().map(String::as_str).collect();
         let project = who.contains(&None).then(|| "this project".to_string());
@@ -221,6 +227,19 @@ impl LayersBelow {
             }
         };
         let whom: Vec<String> = project.iter().cloned().chain(named).collect();
+        let shown: Vec<String> = rules.iter().map(|rule| format!("`{rule}`")).collect();
+        let missed = format!(
+            "{file}: a `network` posture laid over this one replaces it rather than adding to it, \
+             so `deny` rules added here do not apply to {}: {}",
+            whom.join(" and "),
+            shown.join(", ")
+        );
+        let Some(laid) = laid else {
+            return format!(
+                "{missed}. `shared` reads no rule: to close them there, set `network` to `deny`, \
+                 `ask` or `allow` first"
+            );
+        };
 
         // The layer whose posture each app runs under takes the rule: a project's overlay, or the
         // app's profile.
@@ -243,14 +262,7 @@ impl LayersBelow {
             .chain(for_apps(&overlays, ""))
             .chain(for_apps(&profiles, " -g"))
             .collect();
-        let rules: Vec<String> = rules.iter().map(|rule| format!("`{rule}`")).collect();
-        format!(
-            "{file}: a `network` posture laid over this one replaces it rather than adding to it, \
-             so `deny` rules added here do not apply to {}: {}. To add them there: {}",
-            whom.join(" and "),
-            rules.join(", "),
-            commands.join(", ")
-        )
+        format!("{missed}. To add them there: {}", commands.join(", "))
     }
 
     /// The load's note for each `[broker.<name>]` of a project config, now holding `written`, that

@@ -5156,6 +5156,70 @@ fn a_deny_names_what_it_does_not_reach_and_the_command_that_does() {
     }
 }
 
+/// Under `network = "shared"`, which reads no rule, `sbx net deny` is refused: the note of a `deny`
+/// that does not reach it names no command, and says to change the posture first. What filters
+/// beside it keeps its own note and its command.
+#[test]
+fn a_deny_over_a_shared_network_names_no_command_that_is_refused_there() {
+    let opens = "network = \"allow\"\n";
+    let shared = "network = \"shared\"\n";
+    for (project, profile, write, whom, there, filtered) in [
+        (shared, "", &["-g"][..], "this project: ", &[][..], None),
+        (
+            opens,
+            shared,
+            &[],
+            "the app `my`: ",
+            &["-a", "my", "-g"],
+            None,
+        ),
+        (
+            "[app.my]\nnetwork = \"shared\"\n",
+            opens,
+            &["-a", "my", "-g"],
+            "this app in this project: ",
+            &["-a", "my"],
+            None,
+        ),
+        (
+            opens,
+            shared,
+            &["-g"],
+            "the app `my`: ",
+            &["-a", "my", "-g"],
+            Some("sbx net deny https://bad.test"),
+        ),
+    ] {
+        let at = format!("{project:?}, {profile:?}, {write:?}");
+        let fx = Project::new("net");
+        fx.write_global("[network]\nmode = \"allow\"\n");
+        fx.write_profile("my", &format!("cmd = \"x\"\n{profile}"));
+        fx.write_project(project);
+        assert!(fx.run(&["trust", "--yes"]).status.success(), "{at}");
+        let out = fx.run(&[&["net", "deny", "bad.test"], write].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{at}: {err}");
+        let (open, rest): (Vec<&str>, Vec<&str>) = err
+            .lines()
+            .filter(|l| l.contains("posture laid over this one"))
+            .partition(|l| l.contains("`shared` reads no rule"));
+        let [open] = open[..] else {
+            panic!("{at}: not one line for `shared`: {err}");
+        };
+        assert!(
+            open.contains(&format!("{whom}`https://bad.test`")) && !open.contains("`sbx "),
+            "{at}: {open}"
+        );
+        let refused = fx.run(&[&["net", "deny", "bad.test"], there].concat());
+        assert!(!refused.status.success(), "{at}: the rule is taken there");
+        assert_eq!(rest.len(), usize::from(filtered.is_some()), "{at}: {err}");
+        for (line, command) in rest.iter().zip(filtered) {
+            let (_, named) = denies_not_reaching(line).unwrap();
+            assert_eq!(named, [command], "{at}: {line}");
+        }
+    }
+}
+
 /// A `deny` that reaches every launch from here is written with no note: what lies over it lays no
 /// posture, or one that takes it up, closes the host itself or admits nothing. Neither is a project
 /// not approved, whose posture no launch applies, nor a rule the file already held, nor an `allow`.
