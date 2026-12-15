@@ -16492,6 +16492,81 @@ fn a_project_config_beside_the_profiles_is_no_profile_bundle_or_group() {
     );
 }
 
+/// A task that may run an interpreter is warned about where its layer's warnings are kept: the
+/// configuration's for a file's own task, the app's for an app's and for one a bundle brings it,
+/// labelled by the file or the bundle, once for each list that holds one. Another app's are free of
+/// it, and so is a task the load leaves out.
+#[test]
+fn a_task_that_may_run_an_interpreter_is_warned_about_in_its_own_layer() {
+    use crate::testutil::{EnvVar, TmpDir, env_lock};
+    let _lock = env_lock();
+    let (cfg_home, data, state, proj) =
+        (TmpDir::new(), TmpDir::new(), TmpDir::new(), TmpDir::new());
+    let _cfg = EnvVar::set("XDG_CONFIG_HOME", cfg_home.path());
+    let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+    let _state = EnvVar::set("XDG_STATE_HOME", state.path());
+    let sbx = cfg_home.path().join("sbx");
+    for dir in ["apps", "bundles"] {
+        std::fs::create_dir_all(sbx.join(dir)).unwrap();
+    }
+    let task = |at: &str, name: &str| {
+        format!(
+            "[{at}task.{name}]\ncmd = [\"make\"]\nspawn = [\"ls\", \"/bin/bash\"]\n\
+             [{at}task.{name}.exec.ls]\nspawn = [\"python3\"]\n\
+             [{at}task.{name}out]\nspawn = [\"sh\"]\n"
+        )
+    };
+    std::fs::write(sbx.join("sbx.toml"), task("", "g")).unwrap();
+    std::fs::write(sbx.join("bundles/b.toml"), task("", "b")).unwrap();
+    let profile = format!("cmd = \"x\"\nuse = [\"b\"]\n{}", task("", "a"));
+    std::fs::write(sbx.join("apps/my.toml"), profile).unwrap();
+    std::fs::write(sbx.join("apps/other.toml"), "cmd = \"x\"\n").unwrap();
+    let project = format!(
+        "{}[app.in]\ncmd = \"x\"\n{}",
+        task("", "p"),
+        task("app.in.", "i")
+    );
+    let resolved = crate::config::load_as(
+        proj.path(),
+        project.as_bytes(),
+        crate::trust::TrustState::Trusted,
+    )
+    .expect("the project parses");
+    let expect = |warnings: &[String], tasks: &[(&str, &str)]| {
+        let mut wanted: Vec<String> = tasks
+            .iter()
+            .flat_map(|(label, name)| {
+                [
+                    "`spawn` lists `bash`",
+                    "`[exec.ls]`'s `spawn` lists `python3`",
+                ]
+                .map(|list| format!("{label}: task `{name}`: {list}"))
+            })
+            .collect();
+        let mut said: Vec<String> = warnings
+            .iter()
+            .filter_map(|w| w.split_once(" — an interpreter concedes"))
+            .map(|(list, _)| list.to_string())
+            .collect();
+        wanted.sort();
+        said.sort();
+        assert_eq!(said, wanted);
+    };
+    expect(
+        &resolved.warnings,
+        &[(GLOBAL_CONFIG, "g"), (PROJECT_CONFIG, "p")],
+    );
+    expect(
+        &resolved.apps["my"].warnings,
+        &[("apps/my.toml", "a"), ("bundle `b`", "b")],
+    );
+    expect(
+        &resolved.apps["in"].warnings,
+        &[(".sbx.toml [app.in]", "i")],
+    );
+    expect(&resolved.apps["other"].warnings, &[]);
+}
+
 /// Every table that is one entry among others, or one form of an entry, names a key it does not
 /// know: a bind, an `[open]` handler, a `[service]` with its `enable` and `ready`, an inline flake,
 /// a package source, a `[secret.defaults]` with each resolver's binding, a task's parameter and its

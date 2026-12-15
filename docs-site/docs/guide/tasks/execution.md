@@ -74,9 +74,10 @@ returned nothing.
 program run by a program run by the command traps the same supervisor. What decides is then *who is
 running*, which is what the next section is about.
 
-**Listing an interpreter concedes most of the guard**, and sbx says so at load. `sh`, `python`, `awk`
-and the like can take a credential apart and put it back together with builtins alone, and nothing
-they do that way is an `execve` to decide. The same is true if `cmd` is itself a shell script.
+**Listing an interpreter concedes most of the guard**, and sbx says so at load, at the write that
+adds one, and in the review `sbx trust` shows. `sh`, `python`, `awk` and the like can take a
+credential apart and put it back together with builtins alone, and nothing they do that way is an
+`execve` to decide. The same is true if `cmd` is itself a shell script.
 (The warned set is `sh`, `bash`, `dash`, `zsh`, `ksh`, `fish`, `env`, `python`, `python3`,
 `perl`, `ruby`, `node`, `awk`, `gawk`, `xargs`, each under a versioned name too, such as
 `python3.14`, `perl5.40.1` or `ruby3.3`, and a pattern that admits one, such as `python3.*` or

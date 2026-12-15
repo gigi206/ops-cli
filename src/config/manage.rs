@@ -2138,7 +2138,8 @@ enum ReadAs {
 /// and a bundle file's its bundle's ([`super::unknown_bundle_key_notes`]), for the same reason: a
 /// bundle's `allow` or `provision` sits at the top level of its file. A group file's is the
 /// loader's note for its group ([`super::load::unknown_group_key`]), whose one known key is
-/// `entries`.
+/// `entries`. With them come the notes for the tables the load leaves out whole ([`table_notes`])
+/// and for the interpreters a task may run ([`interpreter_notes`]).
 ///
 /// What `before` already held is not repeated, so a key from a newer sbx is not named again at
 /// every write of another key (the key a write wrote is named on each write to it, by
@@ -2161,6 +2162,7 @@ fn introduced_notes(
     let notes = |doc: &DocumentMut| {
         let mut notes = unknown_notes(path, before, doc, shape)?;
         notes.extend(table_notes(path, before, doc, shape));
+        notes.extend(interpreter_notes(path, before, doc, shape));
         Some(notes)
     };
     let Some(introduced) = notes(doc) else {
@@ -2223,6 +2225,37 @@ fn table_notes(path: &Path, before: &str, doc: &DocumentMut, shape: ConfigShape)
             tasks
                 .flat_map(|section| super::tasks::tasks_left_out(&label, section))
                 .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The load's warnings for the interpreters the tasks of `doc` may run, read and labelled as
+/// [`unknown_notes`] reads it. Apart from it, whose notes each say that a key is ignored: such a
+/// list is applied as written. Apart from [`table_notes`], which a write of a key gives again for
+/// all it holds: an entry added to a `spawn` is noted for itself.
+fn interpreter_notes(
+    path: &Path,
+    before: &str,
+    doc: &DocumentMut,
+    shape: ConfigShape,
+) -> Vec<String> {
+    let file = crate::diag::visible_path(path);
+    let of = |label: &str, section: &Option<super::schema::RawTaskSection>| {
+        let tasks = section.iter();
+        tasks
+            .flat_map(|section| super::tasks::tasks_running_interpreters(label, section))
+            .collect()
+    };
+    match read_layer(before, doc, shape) {
+        Ok((raw, ReadAs::Layer)) => {
+            super::interpreter_notes(&raw, &file, shape == ConfigShape::Global)
+        }
+        Ok((_, ReadAs::App(app))) => of(&file, &app.task),
+        Ok((_, ReadAs::Bundle(bundle))) => {
+            let name =
+                crate::diag::visible(&path.file_stem().unwrap_or_default().to_string_lossy());
+            of(&super::load::bundle_source(&name), &bundle.task)
         }
         _ => Vec::new(),
     }
@@ -2654,7 +2687,8 @@ fn refused_as_it_stands(path: &Path, detail: &str) -> String {
 /// What an import notes of the file it installed at `path`, one of `apps/`, `bundles/` or
 /// `net-groups/`, holding `installed`: the fault a key-writing verb would refuse the file for
 /// ([`validate_layer`]), which a launch drops or stops on, or, for a file it would write to, the
-/// keys the load ignores ([`unknown_notes`]). An import copies the bytes verbatim and refuses only
+/// keys the load ignores ([`unknown_notes`]) and the interpreters its tasks may run
+/// ([`interpreter_notes`]). An import copies the bytes verbatim and refuses only
 /// a file of another kind, so nothing else says it of a file its user did not write. A group's
 /// fault is one of its entries, each shown with its reason by the verb the note names. A profile's
 /// ignored `contract` is left to the posture the import prints ([`super::validate_profile`]).
@@ -2670,6 +2704,7 @@ pub(crate) fn import_notes(path: &Path, installed: &[u8]) -> Vec<String> {
         Ok(()) => unknown_notes(path, text, &doc, shape)
             .unwrap_or_default()
             .iter()
+            .chain(&interpreter_notes(path, text, &doc, shape))
             .map(|note| crate::diag::visible(note))
             .collect(),
         Err(_) if shape == ConfigShape::Group => {
@@ -8900,6 +8935,93 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&at).unwrap(), bounds);
         assert!(unset(&at, param).unwrap().outcome);
         set(&at, choices, "[\"y\"]").expect(choices);
+    }
+
+    /// A write that lets a task run an interpreter says so with the load's own warning, for that
+    /// interpreter alone, and stays one the load reads; so does the write that completes a task
+    /// listing one, an edit and an import. A write that leaves the lists as they were says nothing,
+    /// nor does one of an app the load ignores.
+    #[test]
+    fn a_write_that_lets_a_task_run_an_interpreter_says_so() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let layer = home.path().join(".sbx.toml");
+        let profile = home.path().join("sbx/apps/p.toml");
+        let bundle = home.path().join("sbx/bundles/b.toml");
+        let shown = crate::diag::visible_path;
+        let places = [
+            (&layer, "task", "", shown(&layer)),
+            (
+                &layer,
+                "app.a.task",
+                "[app.a]\ncmd = \"x\"\n",
+                super::super::apps::app_source(&shown(&layer), "a"),
+            ),
+            (&profile, "task", "cmd = \"x\"\n", shown(&profile)),
+            (&bundle, "task", "", "bundle `b`".to_string()),
+        ];
+        for (path, at, head, label) in places {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let says = |notes: &[String], lists: &[&str]| {
+                assert_eq!(notes.len(), lists.len(), "{label}: {notes:?}");
+                for (note, list) in notes.iter().zip(lists) {
+                    let wanted = format!("{label}: task `t`: {list} — an interpreter concedes");
+                    assert!(note.starts_with(&wanted), "{wanted}: {notes:?}");
+                }
+            };
+            let text = format!("{head}[{at}.t]\ncmd = [\"make\"]\nspawn = [\"ls\", \"bash\"]\n");
+            std::fs::write(path, &text).unwrap();
+            let key = format!("{at}.t.spawn");
+            let added = add(path, &key, "zsh").unwrap();
+            says(&added.notes, &["`spawn` lists `zsh`"]);
+            assert!(!added.ignored, "{label}");
+            let timeout = set(path, &format!("{at}.t.timeout"), "1m").unwrap();
+            says(&timeout.notes, &[]);
+            let node = format!("{at}.t.exec.ls.spawn");
+            let node = set(path, &node, "[\"perl\"]").unwrap();
+            says(&node.notes, &["`[exec.ls]`'s `spawn` lists `perl`"]);
+            assert!(!node.ignored, "{label}");
+            says(&remove(path, &key, "bash").unwrap().notes, &[]);
+
+            // A task the load leaves out may run nothing: the write that completes it says so.
+            std::fs::write(path, format!("{head}[{at}.t]\nspawn = [\"bash\"]\n")).unwrap();
+            let complete = set(path, &format!("{at}.t.cmd"), "[\"make\"]").unwrap();
+            says(&complete.notes, &["`spawn` lists `bash`"]);
+
+            let edited = edit_notes(path, head, text.as_bytes(), &mut Vec::new());
+            says(&edited, &["`spawn` lists `bash`"]);
+            if path != &layer {
+                says(
+                    &import_notes(path, text.as_bytes()),
+                    &["`spawn` lists `bash`"],
+                );
+            }
+        }
+
+        // An app the load ignores runs no task: one of the global config, or with no name an app
+        // can carry.
+        for (path, app) in [
+            (home.path().join("sbx/sbx.toml"), "a"),
+            (layer.clone(), "\"a/b\""),
+        ] {
+            let text = format!(
+                "[app.{app}]\ncmd = \"x\"\n\
+                 [app.{app}.task.t]\ncmd = [\"make\"]\nspawn = [\"bash\"]\n"
+            );
+            let notes = edit_notes(&path, "", text.as_bytes(), &mut Vec::new());
+            assert!(
+                !notes.is_empty(),
+                "{app}: the app itself is named as ignored"
+            );
+            assert!(
+                !notes
+                    .iter()
+                    .any(|note| note.contains("an interpreter concedes")),
+                "{app}: {notes:?}"
+            );
+        }
     }
 
     /// A write that leaves a task one of whose fields owes another something is taken, and says

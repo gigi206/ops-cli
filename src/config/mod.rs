@@ -4181,6 +4181,22 @@ fn ignored_app_table_notes(app: &schema::RawApp, source: &str) -> Vec<String> {
     notes
 }
 
+/// The load's warnings for the interpreters the tasks of the config `file` may run
+/// ([`tasks::tasks_running_interpreters`]): its own tasks', and those of each inline app the load
+/// reads, which a `global` config has none of.
+fn interpreter_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec<String> {
+    let own = raw.task.iter().map(|section| (file.to_string(), section));
+    let read = |name: &str| !global && is_valid_app_name(name);
+    let apps = raw.app.iter().filter(|(name, _)| read(name));
+    let apps = apps.filter_map(|(name, app)| {
+        let source = apps::app_source(file, &crate::diag::visible(name));
+        Some((source, app.task.as_ref()?))
+    });
+    own.chain(apps)
+        .flat_map(|(source, section)| tasks::tasks_running_interpreters(&source, section))
+        .collect()
+}
+
 /// The notes the loader prints for the unknown keys of a `[network]` table labelled `source`: each
 /// group it declares inline, whatever its `mode` ([`inline_group_ignored`]), its own keys
 /// ([`validate::warn_unknown_network_keys`]), and each `[network.reserve."<entry>"]` key other

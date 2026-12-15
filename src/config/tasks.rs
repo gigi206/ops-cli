@@ -67,7 +67,10 @@ pub(super) fn apply_task_section(
             secret_defaults,
             plugins,
         ) {
-            Ok(task) => upsert_task(out, warnings, &label, task),
+            Ok(task) => {
+                warnings.extend(interpreters_noted(&label, &name, &task.spawn, &task.exec));
+                upsert_task(out, warnings, &label, task);
+            }
             Err(e) => warnings.push(task_left_out(&label, &name, &e)),
         }
     }
@@ -92,6 +95,19 @@ pub(super) fn tasks_left_out(source: &str, section: &RawTaskSection) -> Vec<Stri
             Some(task_left_out(source, name, &why))
         })
         .collect()
+}
+
+/// The load's warning for each interpreter a task of `section`, labelled `source`, may run
+/// ([`interpreters_noted`]), for the tasks the load does not leave out for what their own fields
+/// show: what a write that lets a task run one is told.
+pub(super) fn tasks_running_interpreters(source: &str, section: &RawTaskSection) -> Vec<String> {
+    let noted = |(name, raw): (&String, &RawTask)| {
+        let own = declared_form(name, raw).ok()?;
+        fields_agree(raw, &own).ok()?;
+        let (spawn, exec) = exec_graph(&raw.cmd, raw.spawn.clone(), raw.exec.clone()).ok()?;
+        Some(interpreters_noted(source, name, &spawn, &exec))
+    };
+    section.tasks.iter().filter_map(noted).flatten().collect()
 }
 
 /// Which config layer a `[task]` section came from — the same question asked twice: `source` names
@@ -401,12 +417,6 @@ pub(super) fn validate_task(
     };
 
     let (spawn, exec) = exec_graph(&raw.cmd, raw.spawn, raw.exec)?;
-    if let Some(entries) = &spawn {
-        warn_interpreters(name, ROOT_SPAWN, entries);
-    }
-    for (program, entries) in &exec {
-        warn_interpreters(name, &node_spawn(program), entries);
-    }
 
     Ok(TaskSpec {
         name: name.to_string(),
@@ -583,19 +593,53 @@ pub(super) fn exec_faults(raw: &RawTask) -> Vec<String> {
     faults
 }
 
-/// Warn of each of a task's `entries` that admits an interpreter ([`names_an_interpreter`]): it is
-/// applied as written, and bounds less than it reads. `whose` names the list.
-fn warn_interpreters(name: &str, whose: &str, entries: &[String]) {
-    for entry in entries {
-        let base = entry.rsplit('/').next().unwrap_or(entry);
-        if names_an_interpreter(base) {
-            crate::diag::warn(&format!(
-                "task `{name}`: {whose} lists `{base}` — an interpreter concedes most of this \
-                 guard, since what it does with its own builtins never reaches an `execve` to \
+/// Each entry of a task's `spawn` and of its `[exec.<program>]` lists that admits an interpreter
+/// ([`names_an_interpreter`]), by the name it is run under, with how a message names the list.
+fn interpreters_listed<'a>(
+    spawn: &'a Option<Vec<String>>,
+    exec: &'a ExecNodes,
+) -> impl Iterator<Item = (String, &'a str)> {
+    let own = spawn
+        .iter()
+        .map(|entries| (ROOT_SPAWN.to_string(), entries));
+    let nodes = exec
+        .iter()
+        .map(|(program, entries)| (node_spawn(program), entries));
+    own.chain(nodes).flat_map(|(whose, entries)| {
+        let names = entries
+            .iter()
+            .map(|entry| entry.rsplit('/').next().unwrap_or(entry));
+        names
+            .filter(|base| names_an_interpreter(base))
+            .map(move |base| (whose.clone(), base))
+    })
+}
+
+/// The load's warning for each interpreter the task `name` of `source` may run
+/// ([`interpreters_listed`]): the list is applied as written, and bounds less than it reads.
+fn interpreters_noted(
+    source: &str,
+    name: &str,
+    spawn: &Option<Vec<String>>,
+    exec: &ExecNodes,
+) -> Vec<String> {
+    let listed = interpreters_listed(spawn, exec);
+    listed
+        .map(|(whose, base)| {
+            format!(
+                "{source}: task `{name}`: {whose} lists `{base}` — an interpreter concedes most of \
+                 this guard, since what it does with its own builtins never reaches an `execve` to \
                  decide"
-            ));
-        }
-    }
+            )
+        })
+        .collect()
+}
+
+/// The interpreters `task` may run ([`interpreters_listed`]), each once, for a reader who is shown
+/// the task rather than its lists.
+pub(super) fn interpreters_of(task: &TaskSpec) -> std::collections::BTreeSet<&str> {
+    let listed = interpreters_listed(&task.spawn, &task.exec);
+    listed.map(|(_, base)| base).collect()
 }
 
 /// The entries of one `spawn` list — the task's own or a node's — trimmed, with empty ones dropped,

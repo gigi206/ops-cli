@@ -460,6 +460,9 @@ The trees a package is built in are read from the data directory's `projects/` a
 When one of those, or a tree in it, cannot be read, `show` names it and exits 1 rather than
 report a built package `not installed`.
 
+The warnings the app's own declarations were read with come first, on stderr: a key sbx does not
+know, a field dropped for want of trust, an operation that may run an interpreter.
+
 A name nothing declares is refused with the apps that are declared, after the warnings the
 configuration was read with: an app whose profile cannot be read or parsed is not declared, and
 the warning says why. When such an app has a home, `show` reports it and says that no package was

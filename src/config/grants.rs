@@ -527,12 +527,15 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
     }
     for task in tasks {
         if !before.tasks.contains(task) {
-            push(
-                "task",
-                task.name.clone(),
-                Risk::Notable,
-                "a declared operation",
-            );
+            let open: Vec<String> = super::tasks::interpreters_of(task)
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect();
+            let mut why = "a declared operation".to_string();
+            if !open.is_empty() {
+                why += &format!(", may run an interpreter ({})", open.join(", "));
+            }
+            push("task", task.name.clone(), Risk::Notable, &why);
         }
     }
 }
@@ -971,6 +974,32 @@ mod tests {
             &resolved(before, TrustState::Trusted),
             &resolved(after, TrustState::Trusted),
         )
+    }
+
+    /// A task the review of a project shows says which interpreters it may run, each once, whatever
+    /// the list that names it.
+    #[test]
+    fn a_task_that_may_run_an_interpreter_is_shown_as_such() {
+        let task = |spawn: &str| format!("[task.t]\ncmd = [\"make\"]\n{spawn}");
+        let why = |before: &str, after: &str| -> Vec<String> {
+            let granted = over(before, after).into_iter();
+            granted
+                .filter(|g| g.field == "task")
+                .map(|g| g.why)
+                .collect()
+        };
+        let plain = task("spawn = [\"ls\"]\n");
+        assert_eq!(why("", &plain), ["a declared operation"]);
+        let open = task(
+            "spawn = [\"ls\", \"/bin/bash\", \"perl\"]\n[task.t.exec.ls]\nspawn = [\"bash\"]\n",
+        );
+        for before in ["", plain.as_str()] {
+            assert_eq!(
+                why(before, &open),
+                ["a declared operation, may run an interpreter (`bash`, `perl`)"]
+            );
+        }
+        assert!(why(&open, &open).is_empty());
     }
 
     /// The grants as `(field, what, risk)`, the shape the assertions read.

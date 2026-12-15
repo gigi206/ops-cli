@@ -186,8 +186,9 @@ fn demo_profile() -> String {
     )
 }
 
-/// A task that lists an interpreter is loaded and warned about, once for each list that holds one:
-/// the task's own `spawn`, and a program's in its `[exec.<program>]` section.
+/// A task that lists an interpreter is loaded and warned about where its app is shown, once for
+/// each list that holds one: the task's own `spawn`, and a program's in its `[exec.<program>]`
+/// section.
 #[test]
 fn an_interpreter_a_task_may_run_is_warned_about_under_the_list_that_holds_it() {
     let fx = Project::new("app");
@@ -212,6 +213,12 @@ fn an_interpreter_a_task_may_run_is_warned_about_under_the_list_that_holds_it() 
         ],
         "{stderr}"
     );
+
+    // It is that app's alone.
+    fx.write_profile("other", "cmd = \"other\"\n");
+    let other = fx.run_ok(&["app", "show", "other"]);
+    let stderr = String::from_utf8_lossy(&other.stderr);
+    assert!(!stderr.contains("an interpreter concedes"), "{stderr}");
 }
 
 #[test]

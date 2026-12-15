@@ -343,7 +343,7 @@ fn render_approval(approval: &Result<Approval, String>, pal: &style::Palette) ->
         let why = if g.why.is_empty() {
             String::new()
         } else {
-            format!(" {dim}— {}{r}", g.why)
+            format!(" {dim}— {}{r}", visible(&g.why))
         };
         out.push_str(&format!(
             "  {mark} {scope}{}: {}{why}\n",
@@ -780,6 +780,18 @@ mod tests {
             "  no security field changes\n  \
              a launch then stops: one\\x0a!! forged\\u{202e}\n  \
              a launch then stops: two\n"
+        );
+        // A reason can name what the config wrote, as that of a task which may run an interpreter.
+        let open = grant(
+            None,
+            "task",
+            "t",
+            config::Risk::Notable,
+            "may run `bash*\n!! forged\u{202e}`",
+        );
+        assert_eq!(
+            render_approval(&approval(vec![open], &[]), &p),
+            "  !  task: t — may run `bash*\\x0a!! forged\\u{202e}`\n"
         );
         assert_eq!(
             render_approval(&Err("bad \x1b[31mtoml\nline".to_string()), &p),

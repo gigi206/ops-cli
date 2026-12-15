@@ -1865,6 +1865,10 @@ fn app_show(args: &[OsString]) -> ExitCode {
         Err(code) => return code,
     };
     let app = resolved.apps.get(name);
+    // What the load warned of in this app, whose page is where its declarations are read.
+    for w in app.iter().flat_map(|app| &app.warnings) {
+        diag::warn_config(w);
+    }
 
     let view = match build_app_show(name, app, &resolved.network, &homes, layout.data_dir()) {
         Ok(view) => {
