@@ -1534,9 +1534,12 @@ fn the_trae_install_step_reinstalls_a_tool_whose_interpreter_is_gone() {
         "the step re-installed over the stale venv instead of removing it first"
     );
 
-    // 2. A sound install is left alone on an ordinary launch.
+    // 2. A sound install is left alone on an ordinary launch. Its interpreter is a script of the
+    // fixture's own: a host program linked under another name may refuse to run, as a multi-call
+    // binary does.
     std::fs::create_dir_all(venv.join("bin")).unwrap();
-    std::os::unix::fs::symlink(program_on_path("true"), &interpreter).unwrap();
+    stub("interpreter", "exit 0\n");
+    std::os::unix::fs::symlink(stubs.join("interpreter"), &interpreter).unwrap();
     assert!(
         !installs(false),
         "an ordinary launch re-installed a tool whose interpreter runs"
