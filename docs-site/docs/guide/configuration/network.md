@@ -116,6 +116,10 @@ optional `s`, `m` or `h` suffix, where a bare number is seconds. A value above o
 past every deadline sbx can hold, and each field then falls back the way it does for any
 other malformed value.
 
+`sbx config set` refuses to write a value of this table the load would ignore: an `ask_timeout`
+or an `idle_timeout` that is no duration, whatever the `mode`, and a zero for `idle_timeout`,
+`max_connections` or `body_max_mb`.
+
 The `allow`/`deny` entries follow the [rule grammar](../networking/rules): a host,
 `*.domain`, `host/path`, an IP, `re:<regex>`, `http://host` (inspected cleartext),
 `tcp://host:port` (raw), an optional `{GET,POST}` verb prefix, or `@<group>`
@@ -902,7 +906,7 @@ A Mode-B app's unscoped (`{...}`-less) `allow` rules default to `["GET", "HEAD"]
 agent reads but does not write unless a rule opts a host out with `{*}`/`{VERB}`. This
 field overrides that default for the app (e.g. `["GET", "POST"]`, or `["*"]` for all
 verbs). It is **ignored on the baseline `[network]`**: `sbx run` (Mode A)
-stays all-verbs.
+stays all-verbs, and a `sbx config set` that writes it there says so.
 
 ## Editing
 

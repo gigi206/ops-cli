@@ -261,7 +261,7 @@ pub(super) fn builtin_app_default_methods() -> crate::allowlist::Methods {
 /// built-in `{GET,HEAD}`) on a malformed value. `None` (the layer set none) leaves the running
 /// default unchanged. Called only when the layer's network was honored, so an invalid value is not
 /// warned about for a dropped/untrusted network.
-fn resolve_app_default_methods(
+pub(super) fn resolve_app_default_methods(
     warnings: &mut Vec<String>,
     source: &str,
     raw: Option<Vec<String>>,
@@ -282,7 +282,11 @@ fn resolve_app_default_methods(
 /// baseline-only (it applies to every launch), so an `[app.<name>.network] stats = …` is parsed but
 /// has no effect. Surfacing it (rather than silently dropping it) keeps a profile author from
 /// believing they disabled an agent's audit when they did not.
-fn warn_if_app_sets_stats(warnings: &mut Vec<String>, source: &str, field: &NetworkField) {
+pub(super) fn warn_if_app_sets_stats(
+    warnings: &mut Vec<String>,
+    source: &str,
+    field: &NetworkField,
+) {
     if network_stats_of(field).is_some() {
         warnings.push(format!(
             "{source}: ignoring `stats` under `[network]` — the egress-stats toggle is baseline-only; \

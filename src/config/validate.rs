@@ -981,6 +981,84 @@ fn warn_inert_under_posture(
     ));
 }
 
+/// Read `[network] idle_timeout`: how long an idle connection is kept, on either leg. `None`, with
+/// a warning, for a value that is ignored, which leaves the bound already in force: one that is no
+/// duration, and a zero. "Hold nothing" is what `pool = false` says, and reading a zero here as an
+/// idle bound would leave a launch reusing connections it closes immediately.
+pub(super) fn validate_idle_timeout(
+    warnings: &mut Vec<String>,
+    source_label: &str,
+    raw: &str,
+) -> Option<std::time::Duration> {
+    match parse_duration(raw) {
+        Ok(Some(idle)) => return Some(idle),
+        Ok(None) => warnings.push(format!(
+            "{source_label}: ignoring `idle_timeout = \"{raw}\"` — a zero idle bound is \
+             `pool = false`, which turns connection reuse off on both legs"
+        )),
+        Err(reason) => warnings.push(format!(
+            "{source_label}: ignoring invalid `idle_timeout` — {reason}; the bound already in \
+             force stays"
+        )),
+    }
+    None
+}
+
+/// Read `[network] max_connections`: how many client connections the proxy serves at once. A zero
+/// would refuse every connection and is far likelier a typo than an intent, so it is warned and
+/// ignored, leaving the cap already in force: the built-in one under a table that replaces, the
+/// layer below's under one that amends. Not called fail-closed: a wider cap inherited from below is
+/// not a narrowing.
+pub(super) fn validate_max_connections(
+    warnings: &mut Vec<String>,
+    source_label: &str,
+    max: usize,
+) -> Option<usize> {
+    if max == 0 {
+        warnings.push(format!(
+            "{source_label}: ignoring `max_connections = 0` — it would refuse every connection; \
+             use `network = \"none\"` for a cage with no egress"
+        ));
+        return None;
+    }
+    Some(max)
+}
+
+/// Read `[network] body_max_mb`: the most of one request body the proxy holds. A zero would refuse
+/// every `chunked` request and every signed one, which is a typo rather than a posture, so it is
+/// warned and ignored.
+pub(super) fn validate_body_max_mb(
+    warnings: &mut Vec<String>,
+    source_label: &str,
+    mb: u64,
+) -> Option<u64> {
+    if mb == 0 {
+        warnings.push(format!(
+            "{source_label}: ignoring `body_max_mb = 0` — it would refuse every streamed upload \
+             and every request a signer digests"
+        ));
+        return None;
+    }
+    Some(mb)
+}
+
+/// Read `[network] ask_timeout`, which bounds the wait of a parked request: `None` for an
+/// indefinite one. A value that is no duration falls back to that, warned, never a hard config
+/// failure.
+pub(super) fn validate_ask_timeout(
+    warnings: &mut Vec<String>,
+    source_label: &str,
+    raw: &str,
+) -> Option<std::time::Duration> {
+    parse_duration(raw).unwrap_or_else(|reason| {
+        warnings.push(format!(
+            "{source_label}: ignoring invalid `ask_timeout` — {reason}; \
+             parked requests will wait indefinitely"
+        ));
+        None
+    })
+}
+
 /// Validate the table form of `network`: `none`/`shared` behave as the string form; `deny`/`allow`/
 /// `ask` classify each declared entry (a malformed one is left out with a note that names what that
 /// costs: an `allow` entry leaves its host unreachable, while a `deny` entry would leave the host
@@ -1139,18 +1217,10 @@ pub(super) fn validate_network_table(
             .with_reserved(reserved),
     };
     if action == DefaultAction::Ask {
-        // A configured `ask_timeout` bounds the parked wait; a malformed value falls back to
-        // indefinite (warned), never a hard config failure.
-        let timeout = match &table.ask_timeout {
-            None => None,
-            Some(raw) => parse_duration(raw).unwrap_or_else(|reason| {
-                warnings.push(format!(
-                    "{source_label}: ignoring invalid `ask_timeout` — {reason}; \
-                     parked requests will wait indefinitely"
-                ));
-                None
-            }),
-        };
+        let timeout = table
+            .ask_timeout
+            .as_deref()
+            .and_then(|raw| validate_ask_timeout(warnings, source_label, raw));
         // Declared-only when amending: an overlay that says nothing about the parked wait keeps
         // the wait the layer below chose, rather than resetting it to the built-in.
         if !amends_below || table.ask_timeout.is_some() {
@@ -1186,46 +1256,20 @@ pub(super) fn validate_network_table(
     if let Some(pool) = table.pool {
         policy = policy.with_pool(pool);
     }
-    // How long an idle connection is kept, on either leg. A zero is refused rather than honored:
-    // "hold nothing" is what `pool = false` says, and reading it here as an idle bound would leave
-    // a launch reusing connections it closes immediately. Malformed falls back to the default,
-    // warned, never a hard config failure — the same shape as `ask_timeout`.
-    if let Some(raw) = &table.idle_timeout {
-        match parse_duration(raw) {
-            Ok(Some(idle)) => policy = policy.with_idle_timeout(Some(idle)),
-            Ok(None) => warnings.push(format!(
-                "{source_label}: ignoring `idle_timeout = \"{raw}\"` — a zero idle bound is \
-                 `pool = false`, which turns connection reuse off on both legs"
-            )),
-            Err(reason) => warnings.push(format!(
-                "{source_label}: ignoring invalid `idle_timeout` — {reason}; the bound already in \
-                 force stays"
-            )),
-        }
+    if let Some(raw) = &table.idle_timeout
+        && let Some(idle) = validate_idle_timeout(warnings, source_label, raw)
+    {
+        policy = policy.with_idle_timeout(Some(idle));
     }
-    // How many client connections the proxy serves at once. Zero would refuse every connection and
-    // is far likelier a typo than an intent, so it is warned and dropped, leaving the cap already
-    // in force — the built-in one under a table that replaces, the layer below's under one that
-    // amends. Not called fail-closed: a wider cap inherited from below is not a narrowing.
-    match table.max_connections {
-        Some(0) => warnings.push(format!(
-            "{source_label}: ignoring `max_connections = 0` — it would refuse every connection; \
-             use `network = \"none\"` for a cage with no egress"
-        )),
-        Some(max) => policy = policy.with_max_connections(Some(max)),
-        None => {}
+    if let Some(value) = table.max_connections
+        && let Some(max) = validate_max_connections(warnings, source_label, value)
+    {
+        policy = policy.with_max_connections(Some(max));
     }
-    // The most of one request body the proxy holds. Zero would refuse every `chunked` request and
-    // every signed one, which is a typo rather than a posture.
-    match table.body_max_mb {
-        Some(0) => warnings.push(format!(
-            "{source_label}: ignoring `body_max_mb = 0` — it would refuse every streamed upload \
-             and every request a signer digests"
-        )),
-        Some(mb) => {
-            policy = policy.with_body_max(Some(mb.saturating_mul(1024 * 1024)));
-        }
-        None => {}
+    if let Some(value) = table.body_max_mb
+        && let Some(mb) = validate_body_max_mb(warnings, source_label, value)
+    {
+        policy = policy.with_body_max(Some(mb.saturating_mul(1024 * 1024)));
     }
     // What the cage's CA bundle contains. Never a verdict — it decides which anchors the cage trusts,
     // not which requests are permitted, and dropping the roots only ever narrows that trust. The one

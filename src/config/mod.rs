@@ -4089,7 +4089,9 @@ fn task_defaults_unread(source: &str, section: &schema::RawTaskSection) -> Optio
 /// It reaches the reporters the loader calls: [`warn_unknown_keys`] for the top level and the
 /// tables it covers, each `[open]` entry ignored for its name ([`name_ignored_open_keys`]), the
 /// `[network]` table's keys, its inline groups and its reservations'
-/// ([`unknown_network_key_notes`]), each `[broker.<name>]` table ([`warn_unknown_broker_keys`]),
+/// ([`unknown_network_key_notes`]) with the `default_methods` only an app's table sets
+/// ([`warn_if_baseline_sets_default_methods`]), each `[broker.<name>]` table
+/// ([`warn_unknown_broker_keys`]),
 /// with the `socket` and the `secret` a config other than the `global` one names there
 /// ([`project_broker_socket_ignored`], [`project_broker_secret_ignored`]), `[apps]`
 /// ([`apps::warn_apps_section`], dropped whole from the `global` config and read key by key from
@@ -4105,8 +4107,11 @@ fn unknown_key_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec<S
     let mut notes = Vec::new();
     warn_unknown_keys(&mut notes, file, raw);
     name_ignored_open_keys(&mut notes, file, &raw.open);
-    if let Some(schema::NetworkField::Table(table)) = &raw.network {
-        unknown_network_key_notes(&mut notes, file, table);
+    if let Some(network) = &raw.network {
+        warn_if_baseline_sets_default_methods(&mut notes, file, network);
+        if let schema::NetworkField::Table(table) = network {
+            unknown_network_key_notes(&mut notes, file, table);
+        }
     }
     for (name, table) in &raw.broker {
         if !global && table.socket.is_some() {
@@ -4247,14 +4252,18 @@ fn unknown_bundle_key_notes(bundle: &schema::RawBundle, name: &str) -> Vec<Strin
 
 /// [`unknown_key_notes`] for one app labelled `source`: an app declared inline in a config, or a
 /// global app's profile, whose fields sit at the top level of its file and whose own keys
-/// ([`apps::warn_unknown_app_keys`]) are not the baseline's, nor its `[task.defaults]`, which no
-/// app reads ([`task_defaults_unread`]).
+/// ([`apps::warn_unknown_app_keys`]) are not the baseline's, nor its `[network] stats`, which a
+/// config alone sets ([`apps::warn_if_app_sets_stats`]), nor its `[task.defaults]`, which no app
+/// reads ([`task_defaults_unread`]).
 fn unknown_app_key_notes(app: &schema::RawApp, source: &str) -> Vec<String> {
     let mut notes = Vec::new();
     apps::warn_unknown_app_keys(&mut notes, source, app);
     name_ignored_open_keys(&mut notes, source, &app.open);
-    if let Some(schema::NetworkField::Table(table)) = &app.network {
-        unknown_network_key_notes(&mut notes, source, table);
+    if let Some(network) = &app.network {
+        apps::warn_if_app_sets_stats(&mut notes, source, network);
+        if let schema::NetworkField::Table(table) = network {
+            unknown_network_key_notes(&mut notes, source, table);
+        }
     }
     if let Some(proc) = &app.proc {
         warn_unknown_proc_keys(&mut notes, source, proc);

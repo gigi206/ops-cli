@@ -1827,12 +1827,14 @@ fn dropped_path(notice: &str) -> &str {
 /// copy of those rules lives here either.
 ///
 /// The values the resolver reads out of a fixed set or by a fixed form are the sixth
-/// ([`known_value_faults`]): a `network`, `proc`, `gui` or `notify` posture, the `[limits]`, an
-/// app's `home_scope`, `[redact] min_len`, `timezone`, `nixpkgs`, a `distro` locator and the global
-/// config's `[mise] engine`. Without it, `sbx config set network.mode bogus` would answer `set` and
-/// the next launch would refuse to start over it.
+/// ([`known_value_faults`]): a `network`, `proc`, `gui` or `notify` posture, the `[limits]`, the
+/// `ask_timeout`, `idle_timeout`, `max_connections` and `body_max_mb` of a `[network]`, an app's
+/// `home_scope` and `default_methods` ([`app_value_faults`]), `[redact] min_len`, `timezone`,
+/// `nixpkgs`, a `distro` locator and the global config's `[mise] engine`. Without it,
+/// `sbx config set network.mode bogus` would answer `set` and the next launch would refuse to start
+/// over it.
 ///
-/// A global app's profile is the seventh ([`profile_faults`]): the loader reads it as one app,
+/// A global app's profile is the seventh ([`app_value_faults`]): the loader reads it as one app,
 /// whole or not at all, so it is also read that way here. Without it, `sbx config set contract
 /// bogus --app <name> -g` would answer `set`, and the loader would then drop the profile and the
 /// app with it. A file of `bundles/` or `net-groups/` is read the same way, as the one bundle or
@@ -1863,18 +1865,17 @@ fn dropped_path(notice: &str) -> &str {
 /// assumed covered: a `binds` entry is checked below for the command line's `:ro`/`:rw` spelling
 /// and not for the absoluteness [`super::apply_binds`] requires, so `sbx config add binds
 /// relative/dir` still commits and is still dropped at the next load; nor is a `[service]` entry
-/// held to the program it must name, or a `[network]` table's `ask_timeout`, `idle_timeout`,
-/// `max_connections`, `body_max_mb` and `default_methods` to what the resolver takes; a host secret
-/// is held to its source alone and not to the rest of what [`super::secrets::validate_host_secret`]
-/// checks, so a `header` that is not an HTTP token still commits and is still dropped at the next
-/// load; a bundle's `shared_credential` group is judged on the file alone, so one that overlaps a
-/// group of an app that names the bundle is left to the load that unites them; what one field of a
-/// task owes another (a `cmd` at all, a parameter and the placeholder that uses it, an `inject` and
-/// the `network` that reaches its host) is left to [`super::tasks::validate_task`], since a task
-/// written one key at a time owes it until its last key, and a write that leaves one so is told
-/// that the loader drops it ([`table_notes`]); and a `[packages]` name is not held to the charset
-/// [`super::tools::apply_packages`] admits. Each of those writes but the task's reports success and
-/// changes nothing, which is what a check here would end.
+/// held to the program it must name; a host secret is held to its source alone and not to the rest
+/// of what [`super::secrets::validate_host_secret`] checks, so a `header` that is not an HTTP token
+/// still commits and is still dropped at the next load; a bundle's `shared_credential` group is
+/// judged on the file alone, so one that overlaps a group of an app that names the bundle is left
+/// to the load that unites them; what one field of a task owes another (a `cmd` at all, a parameter
+/// and the placeholder that uses it, an `inject` and the `network` that reaches its host) is left
+/// to [`super::tasks::validate_task`], since a task written one key at a time owes it until its
+/// last key, and a write that leaves one so is told that the loader drops it ([`table_notes`]); and
+/// a `[packages]` name is not held to the charset [`super::tools::apply_packages`] admits. Each of
+/// those writes but the task's reports success and changes nothing, which is what a check here
+/// would end.
 ///
 /// A table the loader ignores whole is not judged, since no value in it costs a load anything and a
 /// refusal over one would hold every other key of the file: an inline `[bundle.<name>]` anywhere,
@@ -1953,7 +1954,7 @@ fn rule_faults(
             faults.extend(fresh_release_faults(&bundle.accepts_fresh_releases));
         }
         ReadAs::Group(group) => faults.extend(group_entry_faults(group)),
-        ReadAs::App(app) => faults.extend(profile_faults(app)),
+        ReadAs::App(app) => faults.extend(app_value_faults(app)),
         ReadAs::Layer => {}
     }
     faults
@@ -2848,17 +2849,26 @@ fn refusal_of(
     edit_refusal(key, before, shape, tried, None, Retry::Edit)
 }
 
-/// The half of [`validate_layer`] for a profile, which the loader reads as one app, whole or not at
-/// all ([`super::schema::parse_app`]), where the rest of this check reads a config layer. A field
-/// only an app has (`cmd`, `contract`, `use`) means nothing to that reading, so a value of the
-/// wrong shape in one would be written and the loader would then drop the whole profile, the app
-/// with it, so [`validate_layer`] reads the profile as `app` first. `home_scope`, the one such
-/// field read out of a fixed set, is held to it here.
-fn profile_faults(app: &super::schema::RawApp) -> Vec<String> {
+/// The values only an app has that the resolver reads out of a fixed set or by a fixed form, each
+/// held to the resolver's own reading of it, for an inline app and for a profile: its `home_scope`,
+/// and the verbs of its `default_methods`. [`known_value_faults`] holds the values an app shares
+/// with a config.
+///
+/// A profile is read by the loader as one app, whole or not at all ([`super::schema::parse_app`]),
+/// where the rest of [`validate_layer`] reads a config layer. A field only an app has (`cmd`,
+/// `contract`, `use`) means nothing to that reading, so a value of the wrong shape in one would be
+/// written and the loader would then drop the whole profile, the app with it: [`read_layer`] reads
+/// the profile as `app` first.
+fn app_value_faults(app: &super::schema::RawApp) -> Vec<String> {
     let mut dropped = Vec::new();
     if let Some(scope) = app.home_scope.as_deref() {
         let _ = super::validate::validate_home_scope(&mut dropped, "", scope);
     }
+    let verbs = app
+        .network
+        .as_ref()
+        .and_then(super::network_default_methods_of);
+    let _ = super::apps::resolve_app_default_methods(&mut dropped, "", verbs.cloned());
     dropped_faults(&dropped).collect()
 }
 
@@ -3229,6 +3239,7 @@ fn entry_faults(raw: &super::schema::RawConfig) -> Vec<String> {
         faults.extend(dropped_faults(&dropped));
     }
     faults.extend(known_value_faults(raw));
+    faults.extend(raw.app.values().flat_map(app_value_faults));
     let app_fresh = raw.app.values().map(|a| &a.accepts_fresh_releases);
     for names in std::iter::once(&raw.accepts_fresh_releases).chain(app_fresh) {
         faults.extend(fresh_release_faults(names));
@@ -3409,13 +3420,13 @@ fn fs_key_faults(raw: &super::schema::RawConfig) -> Vec<String> {
 /// own reading of it, baseline and per app: the half of [`entry_faults`] for scalars.
 ///
 /// A `network`, `proc` or `gui` posture the resolver does not know stops a launch, and a `notify`
-/// mode, event or period it cannot read, one of the `[limits]` systemd would not take, or an app's
-/// `home_scope`, is dropped for the layer below. So is a redaction floor of zero, a `timezone`, a
-/// `nixpkgs` source, a `distro` locator or a `[mise] engine` not of the form each is read by, which
-/// only a config's top level holds. Either way a write that admitted it would report a value that
-/// never applies. Each is read against a default layer below, which none of these
-/// refusals depends on, and only what the resolver refuses or drops counts: its notes on a value it
-/// does apply are not this check's business.
+/// mode, event or period it cannot read, one of the `[limits]` systemd would not take, or a bound
+/// of the `[network]` that is a zero or no duration, is dropped for the layer below. So is a
+/// redaction floor of zero, a `timezone`, a `nixpkgs` source, a `distro` locator or a `[mise]
+/// engine` not of the form each is read by, which only a config's top level holds. Either way a
+/// write that admitted it would report a value that never applies. Each is read against a default
+/// layer below, which none of these refusals depends on, and only what the resolver refuses or
+/// drops counts: its notes on a value it does apply are not this check's business.
 fn known_value_faults(raw: &super::schema::RawConfig) -> Vec<String> {
     let mut refused = Vec::new();
     let mut dropped = Vec::new();
@@ -3425,6 +3436,22 @@ fn known_value_faults(raw: &super::schema::RawConfig) -> Vec<String> {
         .values()
         .map(|a| (&a.network, &a.proc, &a.gui, &a.notify, &a.limits));
     for (network, proc, gui, notify, limits) in std::iter::once(baseline).chain(apps) {
+        if let Some(super::schema::NetworkField::Table(table)) = network {
+            // A duration is held to its form whatever posture stands beside it: the load reads
+            // `ask_timeout` under `ask` alone, and the posture is a key of its own to write.
+            if let Some(raw) = &table.ask_timeout {
+                let _ = super::validate::validate_ask_timeout(&mut dropped, "", raw);
+            }
+            if let Some(raw) = &table.idle_timeout {
+                let _ = super::validate::validate_idle_timeout(&mut dropped, "", raw);
+            }
+            if let Some(max) = table.max_connections {
+                let _ = super::validate::validate_max_connections(&mut dropped, "", max);
+            }
+            if let Some(mb) = table.body_max_mb {
+                let _ = super::validate::validate_body_max_mb(&mut dropped, "", mb);
+            }
+        }
         if let Some(field) = network {
             let _ = super::validate::validate_network(
                 &mut Vec::new(),
@@ -3456,9 +3483,6 @@ fn known_value_faults(raw: &super::schema::RawConfig) -> Vec<String> {
             );
         }
         let _ = super::validate::validate_limits(&mut dropped, "", limits.clone());
-    }
-    for scope in raw.app.values().filter_map(|a| a.home_scope.as_deref()) {
-        let _ = super::validate::validate_home_scope(&mut dropped, "", scope);
     }
     if let Some(floor) = raw.redact.as_ref().and_then(|redact| redact.min_len) {
         let _ = super::validate::validate_redact_min_len(&mut dropped, "", floor);
@@ -5925,6 +5949,158 @@ mod tests {
                         .outcome
                 );
             }
+        }
+    }
+
+    /// A `[network]` bound the resolver ignores is refused at the write with the load's own reason,
+    /// in a layer, an inline app and a profile: a zero where zero turns everything off, a duration
+    /// that does not read, whichever posture stands beside it, and an app's verbs that are none. A
+    /// file already holding one takes the write that repairs it, or takes it out, and no other.
+    #[test]
+    fn a_network_bound_the_resolver_would_ignore_is_refused_at_the_write() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let layer = home.path().join(".sbx.toml");
+        let profile = home.path().join("sbx/apps/p.toml");
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        let rows = [
+            (
+                "idle_timeout",
+                "\"0\"",
+                "60s",
+                "a zero idle bound is `pool = false`",
+            ),
+            ("idle_timeout", "\"zz\"", "5m", "`zz` is not a duration"),
+            (
+                "max_connections",
+                "0",
+                "1024",
+                "it would refuse every connection",
+            ),
+            (
+                "body_max_mb",
+                "0",
+                "256",
+                "it would refuse every streamed upload",
+            ),
+            ("ask_timeout", "\"zz\"", "0", "`zz` is not a duration"),
+            (
+                "default_methods",
+                "[\"G T\"]",
+                "[\"POST\"]",
+                "invalid `default_methods`",
+            ),
+        ];
+        for (field, bad, good, why) in rows {
+            for (path, table, head) in [
+                (&layer, "network", ""),
+                (&layer, "app.my.network", "[app.my]\ncmd = \"x\"\n"),
+                (&profile, "network", "cmd = \"x\"\n"),
+            ] {
+                // A layer's own `default_methods` is ignored whole, whatever it holds.
+                if field == "default_methods" && table == "network" && path == &layer {
+                    continue;
+                }
+                let key = format!("{table}.{field}");
+                for mode in ["deny", "ask", "none"] {
+                    let clean = format!("{head}[{table}]\nmode = \"{mode}\"\n");
+                    std::fs::write(path, &clean).unwrap();
+                    let said = set(path, &key, bad.trim_matches('"'))
+                        .err()
+                        .unwrap_or_else(|| panic!("{key} = {bad} under {mode}"))
+                        .to_string();
+                    assert!(
+                        said.contains(why) && said.contains("dropped at load"),
+                        "{said}"
+                    );
+                    assert_eq!(std::fs::read_to_string(path).unwrap(), clean, "{key}");
+
+                    let held = format!("{clean}{field} = {bad}\n");
+                    std::fs::write(path, &held).unwrap();
+                    assert!(set(path, "gpu", "true").is_err(), "{key}");
+                    assert_eq!(std::fs::read_to_string(path).unwrap(), held, "{key}");
+                    set(path, &key, good).unwrap_or_else(|e| panic!("{key} repaired: {e}"));
+                    set(path, "gpu", "true").unwrap_or_else(|e| panic!("{key} is whole: {e}"));
+                    std::fs::write(path, &held).unwrap();
+                    unset(path, &key).unwrap_or_else(|e| panic!("{key} taken out: {e}"));
+                }
+            }
+        }
+    }
+
+    /// `default_methods` is an app's and `stats` a config's own: written in the other's `network`,
+    /// by `set` or by `add`, each is noted with the load's own warning as a key that is ignored,
+    /// whatever it holds. Where it is read, it is written without a word. A write that creates the
+    /// table is noted too, but its key is not ignored whole, since the load reads the table.
+    #[test]
+    fn a_network_key_of_the_other_scope_is_noted_as_ignored() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let global = home.path().join("sbx/sbx.toml");
+        let profile = home.path().join("sbx/apps/p.toml");
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        std::fs::write(&global, "").unwrap();
+        std::fs::write(&profile, "cmd = \"x\"\n").unwrap();
+        let layer = doc_at(home.path(), "");
+        for path in [&layer, &global] {
+            let file = crate::diag::visible_path(path);
+            let note = format!("{file}: ignoring `default_methods` under the baseline `[network]`");
+            std::fs::write(path, "").unwrap();
+            let created = set(path, "network.default_methods", "[\"GET\"]").unwrap();
+            assert!(created.notes[0].starts_with(&note), "{:?}", created.notes);
+            assert!(!created.ignored, "{:?}", created.notes);
+            std::fs::write(path, "[network]\nmode = \"deny\"\n").unwrap();
+            for verbs in ["[\"GET\"]", "[\"G T\"]"] {
+                let written = set(path, "network.default_methods", verbs).unwrap();
+                assert!(written.ignored, "{verbs}");
+                assert!(
+                    written.notes.len() == 1 && written.notes[0].starts_with(&note),
+                    "{verbs}: {:?}",
+                    written.notes
+                );
+            }
+            assert!(set(path, "gpu", "true").unwrap().notes.is_empty());
+            assert!(
+                unset(path, "network.default_methods")
+                    .unwrap()
+                    .notes
+                    .is_empty()
+            );
+            let added = add(path, "network.default_methods", "GET").unwrap();
+            assert!(
+                added.ignored && added.notes[0].starts_with(&note),
+                "{:?}",
+                added.notes
+            );
+        }
+        for (path, table) in [(&layer, "app.my.network"), (&profile, "network")] {
+            let written = set(path, &format!("{table}.default_methods"), "[\"POST\"]").unwrap();
+            assert!(
+                !written.ignored && written.notes.is_empty(),
+                "{:?}",
+                written.notes
+            );
+            let written = set(path, &format!("{table}.stats"), "false").unwrap();
+            assert!(
+                written.ignored
+                    && written.notes.len() == 1
+                    && written.notes[0].contains("ignoring `stats` under `[network]`"),
+                "{table}: {:?}",
+                written.notes
+            );
+            assert!(set(path, "gpu", "true").unwrap().notes.is_empty());
+        }
+        for path in [&layer, &global] {
+            let written = set(path, "network.stats", "false").unwrap();
+            assert!(
+                !written.ignored && written.notes.is_empty(),
+                "{:?}",
+                written.notes
+            );
         }
     }
 
