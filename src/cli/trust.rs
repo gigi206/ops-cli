@@ -498,7 +498,10 @@ fn render_trust_verdict(path: &Path, state: trust::TrustState, pal: &style::Pale
         trust::TrustState::Trusted => format!("{ok}trusted{r}"),
         trust::TrustState::Untrusted => format!("{warn}untrusted{r}"),
         trust::TrustState::Changed => {
-            format!("{err}changed{r} since it was trusted — re-run `sbx trust` to re-approve")
+            let word = config::manage::path_word(path);
+            format!(
+                "{err}changed{r} since it was trusted — re-run `sbx trust {word}` to re-approve"
+            )
         }
     };
     format!("sbx: {} is {verdict}", visible_path(path))
@@ -591,8 +594,10 @@ mod tests {
             "sbx: /p/.sbx.toml is untrusted"
         );
         assert_eq!(
-            render_trust_verdict(path, trust::TrustState::Changed, &p),
-            "sbx: /p/.sbx.toml is changed since it was trusted — re-run `sbx trust` to re-approve"
+            render_trust_verdict(Path::new("/p q/x.toml"), trust::TrustState::Changed, &p),
+            "sbx: /p q/x.toml is changed since it was trusted — re-run `sbx trust '/p q/x.toml'` \
+             to re-approve",
+            "the command names the file shown, one word to a shell"
         );
     }
 
