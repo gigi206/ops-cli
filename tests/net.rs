@@ -4810,8 +4810,8 @@ fn a_command_a_note_or_a_read_recommends_reaches_its_file() {
 /// every read of it, the one a launch note compares and the one after an editor saved it as much
 /// as the write's own, goes through the safety gate, whose open does not block and which refuses a
 /// file that is not a regular one. For each verb on a project config, `config edit` on the global
-/// config and on a `-c` file, and `set -g` beside them: the editor runs and the edit succeeds, and
-/// a write is refused naming the file as not a regular one.
+/// config and on a `-c` file, and `set -g` beside them: the editor runs and the edit succeeds
+/// with a note naming the file as not a regular one, and a write is refused saying so.
 #[test]
 fn a_config_verb_does_not_wait_on_a_config_that_is_a_fifo() {
     use std::os::unix::ffi::OsStrExt as _;
@@ -4854,14 +4854,211 @@ fn a_config_verb_does_not_wait_on_a_config_that_is_a_fifo() {
             panic!("{target} {args:?}: still waiting on the FIFO after 20 s");
         };
         let err = String::from_utf8_lossy(&out.stderr);
-        if args[1] == "edit" {
-            assert!(out.status.success(), "{target} {args:?}: {err}");
-        } else {
-            assert!(!out.status.success(), "{target} {args:?}: {err}");
-            assert!(
-                err.contains("not a regular file"),
-                "{target} {args:?}: {err}"
-            );
-        }
+        assert_eq!(
+            out.status.success(),
+            args[1] == "edit",
+            "{target} {args:?}: {err}"
+        );
+        assert!(
+            err.contains("not a regular file"),
+            "{target} {args:?}: {err}"
+        );
     }
+}
+
+/// `sbx config edit` says of the file an editor saved what a key-writing verb would say of it, as
+/// notes over an edit that succeeds. A fault the file held is named as refused as it stands, with
+/// the commands that repair it reaching the file edited, whether the edit kept it where it was,
+/// moved it, or changed nothing; so is a fault the edit brought to a profile no launch from here
+/// reads. A fault the edit brought that a launch now stops on is named by the launch's note alone,
+/// even where the file held another one before. A key the load ignores is named when the edit
+/// brings it and not on the next edit; a file the safety gate refuses is named as `set` names it; a
+/// file that is not TOML, or not text, is named with the one command that repairs it. Two faults
+/// brought at once are each named once; a sound file, or one the editor did not save, gets no note,
+/// whatever another layer holds; and under `--trust` the note comes before the review.
+#[test]
+fn a_config_edit_notes_what_a_write_would_refuse_or_ignore() {
+    const STANDS: &str = "is refused as it stands";
+    const NOT_TOML: &str = "is not valid TOML";
+    let edit = |fx: &Project, args: &[&str], body: Option<&str>| -> String {
+        let mut cmd = fx.cmd(args);
+        match body {
+            Some(body) => cmd
+                .env("VISUAL", "sh -c 'printf %s \"$FIX_BODY\" > \"$1\"' sh")
+                .env("FIX_BODY", body),
+            None => cmd.env("VISUAL", "true"),
+        };
+        let out = cmd.output().expect("spawn sbx");
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{args:?} {body:?}:\n{err}");
+        err
+    };
+    let naming = |err: &str, word: &str| err.lines().filter(|l| l.contains(word)).count();
+    let global = |held: &str| {
+        let fx = Project::new("net");
+        let path = fx.config_home.path().join("sbx/sbx.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, held).unwrap();
+        fx
+    };
+    let denny = "[fs]\ndenny = [\".env\"]\n";
+    let moved = |body: &str| format!("# edited\n{body}");
+
+    // Held by the global config: named on an edit that keeps it, on one that moves it, and on one
+    // that changes nothing, with commands that reach the global config.
+    for (held, body) in [
+        (denny.to_string(), Some(moved(denny))),
+        (denny.to_string(), None),
+        (
+            "gpu = \"yes\"\n".to_string(),
+            Some(moved("gpu = \"yes\"\n")),
+        ),
+    ] {
+        let fx = global(&held);
+        let err = edit(&fx, &["config", "edit", "-g"], body.as_deref());
+        assert_eq!(naming(&err, STANDS), 1, "{held:?} {body:?}:\n{err}");
+        assert!(
+            err.contains("`sbx config unset <key> -g`") && err.contains("`sbx config edit -g`"),
+            "{held:?} {body:?}:\n{err}"
+        );
+    }
+    let err = edit(&global(denny), &["config", "edit", "-g"], None);
+    assert_eq!(naming(&err, "`denny`"), 1, "{err}");
+
+    // Held by the project config, whose commands take no flag.
+    let fx = Project::new("net");
+    fx.write_project(denny);
+    let err = edit(&fx, &["config", "edit"], None);
+    assert_eq!(naming(&err, STANDS), 1, "{err}");
+    assert!(err.contains("`sbx config unset <key>` takes"), "{err}");
+
+    // Brought by the edit, and stopping a launch from here: the launch's note alone, whether the
+    // file was sound or held another fault the edit took out.
+    for held in ["", "gpu = \"yes\"\n"] {
+        let err = edit(&global(held), &["config", "edit", "-g"], Some(denny));
+        assert_eq!(naming(&err, "`denny`"), 1, "{held:?}:\n{err}");
+        assert_eq!(naming(&err, STANDS), 0, "{held:?}:\n{err}");
+    }
+
+    // Brought to an app's profile, which no launch from here reads.
+    let fx = Project::new("net");
+    fx.write_profile("my", "cmd = \"true\"\n");
+    let profile = fx.profile_path("my");
+    let err = edit(
+        &fx,
+        &["config", "edit", "-c", profile.to_str().unwrap()],
+        Some("cmd = \"true\"\ncontract = \"bogus\"\n"),
+    );
+    assert_eq!(naming(&err, STANDS), 1, "{err}");
+    assert!(
+        err.contains(&format!("`sbx config edit -c {}`", profile.display())),
+        "{err}"
+    );
+
+    // A key the load ignores: named when the edit brings it, not on the next edit.
+    let fx = global("");
+    let err = edit(&fx, &["config", "edit", "-g"], Some("gpuu = true\n"));
+    assert_eq!(naming(&err, "`gpuu`"), 1, "{err}");
+    let err = edit(&fx, &["config", "edit", "-g"], None);
+    assert!(err.trim().is_empty(), "{err}");
+
+    // Not TOML. Held, whether the edit moved it or changed nothing: the one command that repairs
+    // it. Brought by the edit: the launch's note alone.
+    for body in [Some(moved("gpu = \n")), None] {
+        let err = edit(
+            &global("gpu = \n"),
+            &["config", "edit", "-g"],
+            body.as_deref(),
+        );
+        assert_eq!(naming(&err, NOT_TOML), 1, "{body:?}:\n{err}");
+        assert!(
+            err.contains("until `sbx config edit -g` repairs it"),
+            "{body:?}:\n{err}"
+        );
+    }
+    let err = edit(&global(""), &["config", "edit", "-g"], Some("gpu = \n"));
+    assert_eq!(naming(&err, NOT_TOML), 0, "{err}");
+    assert_eq!(naming(&err, "cannot be read"), 1, "{err}");
+
+    // Refused by the safety gate, as `set` refuses it.
+    let fx = Project::new("net");
+    let loose = fx.scratch().join("loose.toml");
+    std::fs::write(&loose, "gpu = true\n").unwrap();
+    std::fs::set_permissions(&loose, std::os::unix::fs::PermissionsExt::from_mode(0o666)).unwrap();
+    let err = edit(
+        &fx,
+        &["config", "edit", "-c", loose.to_str().unwrap()],
+        None,
+    );
+    assert!(
+        err.contains("cannot read") && err.contains("world-writable"),
+        "{err}"
+    );
+
+    // Two faults brought to a bundle: the one a launch now stops on, named by its note, and the one
+    // only the gate sees, named as refused as it stands.
+    let fx = Project::new("net");
+    fx.write_profile("my", "cmd = \"true\"\nnetwork = \"allow\"\nuse = [\"b\"]\n");
+    fx.write_bundle("b", "allow = [\"ok.example\"]\n");
+    let bundle = fx.bundle_path("b");
+    let err = edit(
+        &fx,
+        &["config", "edit", "-c", bundle.to_str().unwrap()],
+        Some("deny = [\"evil.example\"]\nallow = [\"bad!!!\"]\n"),
+    );
+    assert_eq!(
+        naming(&err, "uses a bundle whose `deny` entries"),
+        1,
+        "{err}"
+    );
+    assert_eq!(naming(&err, STANDS), 1, "{err}");
+    assert_eq!(naming(&err, "`bad!!!`"), 1, "{err}");
+
+    // A sound bundle edited under a global config that holds a fault: nothing about the global.
+    let fx = global(denny);
+    fx.write_bundle("b", "allow = [\"ok.example\"]\n");
+    let bundle = fx.bundle_path("b");
+    let err = edit(
+        &fx,
+        &["config", "edit", "-c", bundle.to_str().unwrap()],
+        Some("allow = [\"ok2.example\"]\n"),
+    );
+    assert!(err.trim().is_empty(), "{err}");
+
+    // A project config the editor did not save: nothing to say.
+    let fx = Project::new("net");
+    let err = edit(&fx, &["config", "edit"], None);
+    assert!(err.trim().is_empty(), "{err}");
+    assert!(!fx.proj.path().join(".sbx.toml").exists());
+
+    // Saved as bytes that are not text: not TOML.
+    let fx = global("");
+    let out = fx
+        .cmd(&["config", "edit", "-g"])
+        .env("VISUAL", r#"sh -c 'printf "\377gpu = true\n" > "$1"' sh"#)
+        .output()
+        .expect("spawn sbx");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(
+        naming(&err, "is not valid TOML: not UTF-8 text"),
+        1,
+        "{err}"
+    );
+
+    // Trusted with `--trust --yes`: the note comes before the review of what trusting it grants.
+    let fx = Project::new("net");
+    fx.write_project(denny);
+    let err = edit(&fx, &["config", "edit", "--trust", "--yes"], None);
+    let stands = err.find(STANDS).expect(&err);
+    let review = err.find("trusting it grants").expect(&err);
+    assert!(stands < review, "{err}");
+
+    // Sound before and after.
+    let err = edit(
+        &global("gpu = true\n"),
+        &["config", "edit", "-g"],
+        Some("gpu = false\n"),
+    );
+    assert!(err.trim().is_empty(), "{err}");
 }

@@ -492,7 +492,9 @@ The config verbs refuse to write either one: `sbx config add fs.deny /etc/shadow
 file that already holds one, edited by hand, they refuse every other edit until it is repaired:
 the entry with `sbx config rm`, or a `set` of the whole list, the key with
 `sbx config unset fs.denny`. `sbx config edit` stays open either way, and the refusal names
-both commands for the file it was given, `-g` or `-c <file>` included.
+both commands for the file it was given, `-g` or `-c <file>` included. Once the editor has saved,
+`sbx config edit` names such a key in a note with the same two commands, and never refuses what
+the editor saved.
 
 ## Prefer a directory
 

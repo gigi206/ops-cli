@@ -476,6 +476,13 @@ struct LaunchRefusals {
 impl LaunchRefusals {
     /// Read what a launch from `cwd` stops on before a write to `path`.
     fn before(cwd: &Path, path: &Path) -> Self {
+        Self::over(cwd, path, &config::safety::read_safe_bytes(path))
+    }
+
+    /// [`Self::before`] over `read`, what a read of `path` through the safety gate found: a verb
+    /// that reads the file for itself before writing hands that read over, so that both weigh the
+    /// same bytes.
+    fn over(cwd: &Path, path: &Path, read: &std::io::Result<Vec<u8>>) -> Self {
         let project_path = cwd.join(config::PROJECT_CONFIG);
         let project = path == project_path
             || matches!(
@@ -483,8 +490,8 @@ impl LaunchRefusals {
                 (Ok(a), Ok(b)) if a == b
             );
         let before = if project {
-            match config::safety::read_safe_bytes(path) {
-                Ok(bytes) => Self::approved(cwd, &bytes),
+            match read {
+                Ok(bytes) => Self::approved(cwd, bytes),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::approved(cwd, b""),
                 Err(_) => None,
             }
@@ -505,22 +512,28 @@ impl LaunchRefusals {
     }
 
     /// Note each refusal a launch stops on once the file holds `written` that it did not stop on
-    /// before.
+    /// before ([`Self::introduced`]).
     fn note_introduced(&self, written: &str) {
+        for note in self.introduced(written) {
+            diag::note(&note);
+        }
+    }
+
+    /// The note of each refusal a launch stops on once the file holds `written` that it did not
+    /// stop on before.
+    fn introduced(&self, written: &str) -> Vec<String> {
         let Some(before) = &self.before else {
-            return;
+            return Vec::new();
         };
         let after = if self.project {
             match Self::approved(&self.cwd, written.as_bytes()) {
                 Some(after) => after,
-                None => return,
+                None => return Vec::new(),
             }
         } else {
             config::load(&self.cwd)
         };
-        for note in refusals_introduced(before, &after) {
-            diag::note(&note);
-        }
+        refusals_introduced(before, &after)
     }
 }
 
@@ -1100,7 +1113,16 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
         && store_dir
             .as_deref()
             .is_some_and(|d| trust::state(d, &path) == trust::TrustState::Trusted);
-    let launch = LaunchRefusals::before(&cwd, &path);
+    // The file as the key-writing verbs read it before they write, through the safety gate: what
+    // the edit brought is told from what the file already held by it.
+    let was = config::safety::read_safe_bytes(&path);
+    let launch = LaunchRefusals::over(&cwd, &path, &was);
+    let before = was
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .unwrap_or_default();
+    // The flags a command a note below recommends needs to reach the file edited.
+    let reach = config::manage::Reach::of(&scope, None, &path);
 
     let editor_os = editor_from(|key| std::env::var_os(key));
     let editor = editor_os.to_string_lossy();
@@ -1187,13 +1209,27 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
         ));
         return ExitCode::FAILURE;
     }
-    // Read as the load reads it: through the safety gate, which refuses a FIFO rather than wait on
-    // it, and a file it refuses is compared not at all.
-    if let Some(saved) = config::safety::read_safe_bytes(&path)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-    {
-        launch.note_introduced(&saved);
+    // The file the editor left, read as the load and the key-writing verbs read it: through the
+    // safety gate, which refuses a FIFO rather than wait on it. The refusals a launch now stops on
+    // come first, then what a key-writing verb would say of the file
+    // ([`config::manage::edit_notes`]); a read the gate refuses is named as those verbs name it,
+    // and a file not there was not saved.
+    match config::safety::read_safe_bytes(&path) {
+        Ok(saved) => {
+            let stops = std::str::from_utf8(&saved)
+                .map(|text| launch.introduced(text))
+                .unwrap_or_default();
+            for note in &stops {
+                diag::note(note);
+            }
+            for note in config::manage::edit_notes(&path, &before, &saved, &stops) {
+                diag::note(&reach.commands_in(&note));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => diag::note(&format!(
+            "cannot read {e}; `sbx config set`, `add`, `rm` and `unset` refuse it the same way"
+        )),
     }
 
     if !gated {

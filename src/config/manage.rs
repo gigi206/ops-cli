@@ -706,8 +706,7 @@ impl std::fmt::Display for ManageError {
             ManageError::LayerRefused(detail) => write!(
                 f,
                 "the file is refused as it stands, before this edit ({detail}) — nothing was \
-                 written; repair that first: `sbx config unset <key>` takes the value at fault \
-                 out, and `sbx config edit` changes it"
+                 written; repair that first: {REPAIR_AS_IT_STANDS}"
             ),
             ManageError::DenyNeedsPosture => write!(
                 f,
@@ -2068,6 +2067,15 @@ impl Refused {
     }
 }
 
+/// What a refusal is named by in a note about the same fault: its first line, up to the parenthesis
+/// that opens its explanation. The loader's note of a fault and the gate's refusal of it are worded
+/// from one reading of one file, and share that much: the parser's position, or the key and table a
+/// rule turned down.
+fn fault_head(refusal: &str) -> String {
+    let line = refusal.lines().next().unwrap_or_default();
+    line.split(" (").next().unwrap_or(line).trim().to_string()
+}
+
 /// The value a refusal names as at fault, when the parser names one: its path, without the line,
 /// which moves with any edit above it.
 fn named_fault(refusal: &str) -> Option<&str> {
@@ -2087,6 +2095,73 @@ fn fault_of(refusal: &str) -> &str {
 /// then, whatever the file held there before.
 fn at_key(fault: &str, key: &str) -> bool {
     split_key(key).is_ok_and(|segments| super::schema::render_path(&segments) == fault)
+}
+
+/// The commands a file refused as it stands is repaired with, whichever key is at fault: the
+/// refusal of a write to it ([`ManageError::LayerRefused`]) and the note `sbx config edit` gives
+/// it ([`edit_notes`]) name the same two.
+const REPAIR_AS_IT_STANDS: &str =
+    "`sbx config unset <key>` takes the value at fault out, and `sbx config edit` changes it";
+
+/// What `sbx config edit` notes of the file an editor left at `path`, holding `saved` where it held
+/// `before`: what a key-writing verb would say of it, so a file saved by hand is held to what `set`
+/// says of a file rather than to nothing.
+///
+/// A file that does not read, or that the gate refuses ([`validate_layer`]), is named as refused as
+/// it stands, with the commands that repair it ([`REPAIR_AS_IT_STANDS`]); a fault the file already
+/// held before the edit is named on every edit, as every write of another key refuses it. A fault
+/// the edit brought is not named a second time when one of the `launch` notes, those of the
+/// refusals a launch now stops on, names it ([`fault_head`]); a launch note about another fault
+/// leaves it to be named. A file the gate admits gets the notes of the keys the edit introduced
+/// that the load ignores ([`introduced_notes`]); a key the file already held is not named again.
+/// None of this refuses the edit: the editor is the way such a file is repaired, so what it saved
+/// stands.
+pub(crate) fn edit_notes(
+    path: &Path,
+    before: &str,
+    saved: &[u8],
+    launch: &[String],
+) -> Vec<String> {
+    let shape = super::load::config_shape(path);
+    let read = std::str::from_utf8(saved)
+        .map_err(|_| "not UTF-8 text".to_string())
+        .and_then(|text| {
+            text.parse::<DocumentMut>()
+                .map(|doc| (text, doc))
+                .map_err(|e| crate::diag::visible_lines(&e.to_string()))
+        });
+    let (refusal, held, fault) = match read {
+        Ok((text, doc)) => match validate_layer(text, &doc, shape) {
+            Ok(()) => return introduced_notes(path, before, &doc, shape),
+            Err(detail) => {
+                let held = before
+                    .parse::<DocumentMut>()
+                    .ok()
+                    .and_then(|was| validate_layer(before, &was, shape).err())
+                    .is_some_and(|was| fault_of(&was) == fault_of(&detail));
+                let file = crate::diag::visible_path(path);
+                let refusal = format!(
+                    "{file} is refused as it stands ({detail}): every write of another key to it \
+                     stops until that is repaired; {REPAIR_AS_IT_STANDS}"
+                );
+                (refusal, held, fault_head(&detail))
+            }
+        },
+        Err(e) => {
+            let fault = fault_head(&e);
+            let parse = ManageError::Parse(path.to_path_buf(), e).to_string();
+            let refusal = format!(
+                "{}; every write to it stops until `sbx config edit` repairs it",
+                parse.trim_end()
+            );
+            (refusal, before.parse::<DocumentMut>().is_err(), fault)
+        }
+    };
+    if held || !launch.iter().any(|note| note.contains(&fault)) {
+        vec![refusal]
+    } else {
+        Vec::new()
+    }
 }
 
 /// The refusal of an edit at `key`, worded by what is at fault, from its `first` try and the one it
