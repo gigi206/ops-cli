@@ -3504,7 +3504,7 @@ fn known_value_faults(raw: &super::schema::RawConfig) -> Vec<String> {
                 &mut refused,
                 "",
                 field.clone(),
-                &super::NetGroups::default(),
+                &super::load::built_net_groups(),
                 &super::NetworkPolicy::default(),
             );
         }
@@ -9120,11 +9120,14 @@ mod tests {
     /// written: the next launch would otherwise stop on a value the writer was told had been set.
     #[test]
     fn a_reservation_is_admitted_as_the_load_reads_it() {
+        use crate::testutil::{EnvVar, env_lock};
+        let _lock = env_lock();
         let tmp = crate::testutil::TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", tmp.path());
         let net = "[network]\nmode = \"deny\"\n";
         for (reserve, kept) in [
             ("[network.reserve.\"a.com\"]\nby = [\"git\"]\n", true),
-            // Undefined here, so the launch would stop on it, as on a `deny` naming it.
+            // No such group, so the launch would stop on it, as on a `deny` naming it.
             ("[network.reserve.\"@hosts\"]\nby = [\"git\"]\n", false),
             ("[network.reserve.\"a.com\"]\nby = []\n", false),
             ("[network.reserve.\"a.com/x\"]\nby = [\"git\"]\n", false),
@@ -9133,6 +9136,70 @@ mod tests {
             let p = doc_at(tmp.path(), &format!("{net}{reserve}"));
             let got = add(&p, "fs.deny", ".env");
             assert_eq!(got.is_ok(), kept, "{reserve}: {got:?}");
+        }
+    }
+
+    /// A `deny` rule and a reservation may name a group: the gate asks whether one is defined where
+    /// the load does, in `net-groups/`, by every verb that writes one and for a file that already
+    /// holds one. One that names no group there, or a group that left one of its own entries out,
+    /// is still refused, since a launch stops on either.
+    #[test]
+    fn a_reference_to_a_defined_group_is_admitted_where_losing_it_stops_a_launch() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let groups = home.path().join("sbx/net-groups");
+        let profile = home.path().join("sbx/apps/p.toml");
+        for dir in [&groups, profile.parent().unwrap()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(groups.join("known.toml"), "entries = [\"a.example\"]\n").unwrap();
+        std::fs::write(
+            groups.join("short.toml"),
+            "entries = [\"b.example\", \"*\"]\n",
+        )
+        .unwrap();
+        let layer = home.path().join(".sbx.toml");
+        let held = "[network]\nmode = \"deny\"\n";
+        for (path, app, prefix, head) in [
+            (&layer, None, "", String::new()),
+            (
+                &layer,
+                Some("my"),
+                "app.my.",
+                "[app.my]\ncmd = \"x\"\n".to_string(),
+            ),
+            (&profile, None, "", "cmd = \"x\"\n".to_string()),
+        ] {
+            let net = held.replace("[network]", &format!("[{prefix}network]"));
+            let base = format!("{head}{net}");
+            for (group, why) in [
+                ("known", None),
+                ("ghost", Some("undefined group `@ghost`")),
+                ("short", Some("group `@short`, which left out 1")),
+            ] {
+                let deny = format!("{prefix}network.deny");
+                let by = format!("{prefix}network.reserve.\"@{group}\".by");
+                let rule = format!("@{group}");
+                let wrote = |write: &dyn Fn() -> Result<(), ManageError>| {
+                    std::fs::write(path, &base).unwrap();
+                    let said = write().err().map(|e| e.to_string());
+                    match why {
+                        None => assert_eq!(said, None, "{base}"),
+                        Some(why) => assert!(said.is_some_and(|s| s.contains(why)), "{group}"),
+                    }
+                };
+                wrote(&|| set(path, &deny, &format!("[\"{rule}\"]")).map(drop));
+                wrote(&|| set(path, &by, "[\"git\"]").map(drop));
+                wrote(&|| {
+                    add_egress_rule(path, app, EgressList::Deny, &rule, Inherited::Nothing)
+                        .map(drop)
+                });
+                std::fs::write(path, format!("{base}deny = [\"{rule}\"]\n")).unwrap();
+                let other = set(path, &format!("{prefix}gpu"), "true");
+                assert_eq!(other.is_ok(), why.is_none(), "{group}: {other:?}");
+            }
         }
     }
 

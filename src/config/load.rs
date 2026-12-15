@@ -680,6 +680,14 @@ pub(crate) fn net_groups() -> (BTreeMap<String, Vec<String>>, Vec<String>) {
     (groups, warnings)
 }
 
+/// The egress groups of `net-groups/` as the resolver builds them, for the write gate
+/// ([`super::manage`]) to ask whether a rule names one. What is wrong with a group is its file's to
+/// say, so the warnings are dropped here: a group that left an entry out still counts it.
+pub(super) fn built_net_groups() -> super::NetGroups {
+    let declared = read_dir_net_groups(&mut Vec::new());
+    super::build_net_groups(&mut Vec::new(), declared)
+}
+
 /// The tool bundles declared in the global config (`[bundle.<name>]`), plus any load warnings.
 ///
 /// Global-only — matching the fold, which honors bundles only from the global config — so this

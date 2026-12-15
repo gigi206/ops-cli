@@ -89,8 +89,10 @@ that costs depends on the list:
   naming the reference, until it is fixed. A plain `deny` entry sbx cannot parse
   stops the launch on the same terms.
 
-Always check `sbx config` (or [`sbx net rules`](observability)) after editing
-groups so an undefined reference is caught before a launch.
+`sbx net deny` and `sbx config set` refuse to write a `deny` entry or a `reserve` key that
+names no defined group, so define or import the group first. Always check `sbx config` (or
+[`sbx net rules`](observability)) after editing groups so an undefined reference is caught
+before a launch.
 
 A group is a **flat list**: a group entry may **not** itself be a `@other`
 reference. A nested reference is rejected with a warning (the offending entry is
