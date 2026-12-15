@@ -1484,21 +1484,19 @@ pub(super) fn open_dropped(open: &BTreeMap<String, schema::RawOpen>) -> Vec<Stri
     dropped
 }
 
-/// The load's warning for each entry of the `[open]` table of `source` that has no `cmd`: what a
-/// write that leaves one so is told, since an entry is written one key at a time.
+/// The load's warnings for the `[open]` table of `source` over what its entries lack or cost one
+/// another: one that has no `cmd`, since an entry is written one key at a time, and one whose
+/// scheme another spelling takes. What a write that leaves the table so is told. One ignored for
+/// its key is named with the keys the load ignores.
 pub(super) fn open_left_out(source: &str, open: &BTreeMap<String, schema::RawOpen>) -> Vec<String> {
+    let mut named = open.clone();
+    named.retain(|key, _| is_valid_uri_scheme(&open_scheme(key)));
     let mut left_out = Vec::new();
-    let mut without = open.clone();
-    without.retain(|key, entry| {
-        is_valid_uri_scheme(&open_scheme(key))
-            && matches!(entry, schema::RawOpen::Detailed(table) if table.cmd.is_none())
-    });
-    validate_open(&mut left_out, source, &load::FoldOrigin::NONE, without);
+    validate_open(&mut left_out, source, &load::FoldOrigin::NONE, named);
     left_out
 }
 
-/// A `cmd` that stands in an entry where none is written, or where the one there is not in
-/// question, so that the rest of the entry is read.
+/// A `cmd` that stands in an entry where none is written, so that the rest of the entry is read.
 fn any_program() -> schema::RawCmd {
     schema::RawCmd::Line("program".to_string())
 }
@@ -1586,17 +1584,9 @@ pub(super) fn service_left_out(
     source: &str,
     service: &BTreeMap<String, schema::RawService>,
 ) -> Vec<String> {
-    let mut judged = service.clone();
-    judged.retain(|name, _| has_name_charset(name));
-    for entry in judged.values_mut() {
-        if let schema::RawService::Detailed(table) = entry {
-            table.cmd = table.cmd.take().map(|_| any_program());
-            table.ready = None;
-        }
-    }
-    judged.retain(|_, entry| matches!(entry, schema::RawService::Detailed(_)));
     let mut left_out = Vec::new();
-    validate_service(&mut left_out, source, &load::FoldOrigin::NONE, judged);
+    let none = load::FoldOrigin::NONE;
+    validate_service(&mut left_out, source, &none, service.clone());
     left_out
 }
 

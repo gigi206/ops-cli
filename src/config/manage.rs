@@ -6406,6 +6406,10 @@ mod tests {
             silent(set("packages.other", "nix:jq"), "another entry");
             silent(set("open.web.cmd", "[\"x\"]"), "open.web.cmd");
             says(
+                set("open.WEB", "[\"y\"]"),
+                "entry `web` replaces the handler `WEB` set",
+            );
+            says(
                 set("service.s.ready.tcp", "81"),
                 "ignoring `[service]` entry `s` — it names no",
             );

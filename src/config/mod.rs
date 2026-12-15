@@ -4160,12 +4160,12 @@ fn unknown_key_notes(mut raw: schema::RawConfig, file: &str, global: bool) -> Ve
 /// The notes the loader prints for a table of a config labelled `file` that it leaves out whole
 /// over what the table holds, or over what stands beside it: each task whose fields owe one another
 /// something ([`tasks::tasks_left_out`]), a `[distro]` that names no single base
-/// ([`validate::distro_table_ignored`]), each `[open]` or `[service]` entry that has no `cmd`
-/// ([`validate::open_left_out`], [`validate::service_left_out`]), and each inline app's tables
-/// ([`ignored_app_table_notes`]). Apart from [`unknown_key_notes`], each of whose notes says that
-/// one key is ignored and nothing more: what is at fault here costs its whole table. None for an
-/// app the loader ignores whole, which is every one the `global` config declares inline and one
-/// whose name no app can carry.
+/// ([`validate::distro_table_ignored`]), each `[open]` or `[service]` entry that has no `cmd` or
+/// that another one displaces ([`validate::open_left_out`], [`validate::service_left_out`]), and
+/// each inline app's tables ([`ignored_app_table_notes`]). Apart from [`unknown_key_notes`], each
+/// of whose notes says that one key is ignored and nothing more: what is at fault here costs its
+/// whole table. None for an app the loader ignores whole, which is every one the `global` config
+/// declares inline and one whose name no app can carry.
 fn ignored_table_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec<String> {
     let tasks = raw.task.iter();
     let mut notes: Vec<String> = tasks
