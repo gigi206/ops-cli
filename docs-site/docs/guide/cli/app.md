@@ -302,6 +302,10 @@ each file it writes, once all of them are there. Last, it names
 the profile and a bundle it uses do not fit together. The fault of the profile already named is not
 named again for the launch it stops.
 
+It names as well what the profile's `network` leaves behind of the global config: the settings and
+the `deny` rules it replaces, and the posture a table with no `mode` does not take up
+([what a table does not inherit](../configuration/network#what-a-table-does-not-inherit)).
+
 ### Importing what it references, in one gesture
 
 `--with-deps` follows those references instead of naming them, taking each from the file

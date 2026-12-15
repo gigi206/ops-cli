@@ -50,6 +50,17 @@ impl LayersBelow {
         Self::over(path, &super::safety::read_safe_bytes(path))
     }
 
+    /// [`Self::before`] for a profile an import installs whole at `path`: as if the app had none
+    /// yet, whatever one it replaces, since the import answers for all that the app launches with.
+    pub(crate) fn installing(path: &Path) -> Self {
+        let mut below = Self::over(path, &Err(io::ErrorKind::NotFound.into()));
+        let name = below.app_name();
+        if let Some(global) = &mut below.global {
+            global.apps.remove(&name);
+        }
+        below
+    }
+
     /// [`Self::before`] over `read`, what the verb read of `path` for itself before writing.
     pub(crate) fn over(path: &Path, read: &io::Result<Vec<u8>>) -> Self {
         let before = match read {

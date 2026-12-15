@@ -634,6 +634,7 @@ fn app_import(args: &[OsString]) -> ExitCode {
     // block, a package they swapped. The write, the refusal and the copy kept beside it are the
     // same for all three imported kinds, so they have one definition.
     let launches = super::LaunchesBefore::read(Some(&name));
+    let below = config::LayersBelow::installing(&dir.join(format!("{name}.toml")));
     let installed = match crate::cli::install_named_file(&dir, &name, &bytes, force, "profile") {
         Ok(i) => i,
         Err(code) => return code,
@@ -685,6 +686,11 @@ fn app_import(args: &[OsString]) -> ExitCode {
     installed.warn_of_faults(&bytes, &mut own);
     for (dep, bytes) in &deps {
         dep.warn_of_faults(bytes, &mut Vec::new());
+    }
+    // What its `network` leaves behind is read off the app as it resolves, its bundles' rules
+    // included, so once they are there too.
+    for note in below.replaced(&String::from_utf8_lossy(&bytes)) {
+        diag::warn(&note);
     }
     for stop in own.iter().chain(&others) {
         diag::warn(stop);

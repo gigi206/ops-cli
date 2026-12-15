@@ -1558,7 +1558,7 @@ fn describe_app_posture(app: &RawApp) -> Vec<String> {
                 "network: {}",
                 t.mode
                     .as_deref()
-                    .unwrap_or("(mode inherited from the parent layer)")
+                    .unwrap_or("(no `mode`: the global config's `deny` or `ask`, else `deny`)")
             );
             if !t.allow.is_empty() {
                 s.push_str(&format!(" — allow {}", t.allow.join(", ")));

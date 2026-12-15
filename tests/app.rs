@@ -2444,6 +2444,95 @@ fn an_import_says_which_tables_the_load_leaves_out() {
     assert!(!said.contains("ignoring `contract`"), "{said}");
 }
 
+/// An import says what the profile's `network` leaves behind of the global config, in the words
+/// `sbx config show -a` gives it: the settings and the `deny` rules a posture laid over it
+/// replaces, and the posture a table with no `mode` does not take up. It is said of the app as it
+/// now stands, so again by `--force` over the same file, and once the bundles `--with-deps` brings
+/// are there, whose `deny` may close the same hosts. Nothing is said where nothing is left behind.
+#[test]
+fn an_import_says_what_its_network_leaves_behind() {
+    let open = "[network]\nmode = \"allow\"\ndeny = [\"bad.test\"]\ncapture = \"headers\"\n";
+    let no_mode = "[network]\nallow = [\"x.test\"]\n";
+    let table = "[network]\nmode = \"allow\"\ncapture = \"headers\"\n";
+    let (mode, setting) = ("names no `mode`", "the setting it carried");
+    let deny = "`https://bad.test`";
+    let closes = "use = [\"b\"]\n[network]\nmode = \"allow\"\ncapture = \"headers\"\n";
+    let deps = &["--with-deps"][..];
+    for (global, profile, flags, says) in [
+        (open, no_mode, &[][..], &[mode, setting, deny][..]),
+        (open, "network = \"shared\"\n", &[], &[deny]),
+        (open, table, &[], &[deny]),
+        (open, "network = \"none\"\n", &[], &[]),
+        (open, "", &[], &[]),
+        (open, closes, deps, &[]),
+        ("network = \"shared\"\n", no_mode, &[], &[mode]),
+        ("network = \"ask\"\n", no_mode, &[], &[]),
+        ("", no_mode, &[], &[]),
+    ] {
+        let fx = Project::new("app");
+        fx.write_global(global);
+        fx.catalogue("bundle", "b", "deny = [\"bad.test\"]\n");
+        let file = fx.catalogue("app", "my", &format!("cmd = \"x\"\n{profile}"));
+        let again = [flags, &["--force"]].concat();
+        for flags in [flags, &again] {
+            let at = format!("{global:?}, {profile:?}, {flags:?}");
+            let out = fx.run_with_path(&["app", "import"], &file, flags);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{at}: {err}");
+            let path = fx.profile_path("my").display().to_string();
+            let label = format!("sbx: warning: {path}: ");
+            let said: Vec<&str> = err.lines().filter_map(|l| l.strip_prefix(&label)).collect();
+            assert_eq!(said.len(), says.len(), "{at}: {err}");
+            for (said, says) in said.iter().zip(says) {
+                assert!(said.contains(says), "{at}: {said}");
+            }
+            let shown = text(&fx.run(&["config", "show", "-a", "my"]));
+            for said in said.iter().filter(|said| !said.contains(mode)) {
+                assert!(shown.contains(said), "{at}: {said}\n{shown}");
+            }
+            // Where the posture printed is the rule for a table with no `mode`, what runs is in it.
+            let printed = text(&out);
+            let printed = printed
+                .lines()
+                .find(|l| l.contains("    network: "))
+                .unwrap_or("");
+            assert!(!printed.contains("inherited"), "{at}: {printed}");
+            if profile == no_mode {
+                let runs = if global.contains("ask") {
+                    "ask"
+                } else {
+                    "deny"
+                };
+                assert!(shown.contains(&format!("network: {runs}")), "{at}: {shown}");
+                assert!(
+                    printed.contains(&format!("`{runs}`")) && printed.contains("x.test"),
+                    "{at}: {printed}"
+                );
+            }
+        }
+    }
+}
+
+/// An import run in a project whose approved `[app.<name>]` lays a posture over the profile says
+/// which `deny` rules of the profile do not apply to the app there, with the command that adds one.
+#[test]
+fn an_import_says_which_deny_the_project_leaves_behind() {
+    let fx = Project::new("app");
+    fx.write_project("[app.my]\nnetwork = \"allow\"\n");
+    assert!(fx.run(&["trust", "--yes"]).status.success());
+    let body = "cmd = \"x\"\n[network]\nmode = \"allow\"\ndeny = [\"bad.test\"]\n";
+    let file = fx.catalogue("app", "my", body);
+    for flags in [&[][..], &["--force"]] {
+        let err = fx.run_with_path(&["app", "import"], &file, flags).stderr;
+        let err = String::from_utf8_lossy(&err);
+        assert!(
+            err.contains("do not apply to this app in this project: `https://bad.test`")
+                && err.contains("`sbx net deny https://bad.test -a my`"),
+            "{flags:?}: {err}"
+        );
+    }
+}
+
 /// A profile at fault on its own is said so once, by the warning that names the key and the
 /// commands that repair it: the launch it stops is its own, and is not named again for that fault.
 /// A second fault, which that warning leaves out, is, and so is another app that the import stops

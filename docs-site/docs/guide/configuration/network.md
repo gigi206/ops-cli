@@ -666,8 +666,9 @@ whose host the table's own `allow` does not name is still said: a layer laid ove
 project's `[app.<name>.network]` with no `mode` or a one-shot override, may add one that does.
 
 The command that lays the table says all of this at once, as notes: `sbx config set`, `add`,
-`rm`, `unset` and `edit`, and the `sbx net` verbs that write or remove a rule. It also names the
-posture, when the table has no `mode` and the one below is not inherited. Over a global
+`rm`, `unset` and `edit`, and the `sbx net` verbs that write or remove a rule. `sbx app import` says
+it of the profile it installs, as warnings. It also names the posture, when the table has no `mode`
+and the one below is not inherited. Over a global
 `network = "allow"`, `sbx config set network.stats false --local` answers:
 
 ```text
