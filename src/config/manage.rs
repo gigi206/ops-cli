@@ -3850,8 +3850,9 @@ fn wait_note(path: &Path, held: &Path) -> String {
 /// (`-c <fifo>` hanging until killed).
 ///
 /// `sbx config edit` is unaffected and remains the way to open a file that has not been vetted: it
-/// never reads the file itself, it hands the path to `$EDITOR`. What the gate refuses here is a
-/// *silent* edit of a file whose owner or mode says its content is not exclusively yours.
+/// hands the path to `$EDITOR`, and each read it makes of the file itself, before the editor runs
+/// and once it has saved, goes through this gate. What the gate refuses here is a *silent* edit of
+/// a file whose owner or mode says its content is not exclusively yours.
 fn read_or_empty(path: &Path) -> Result<DocumentMut, ManageError> {
     read_existing(path).map(|(doc, _)| doc)
 }

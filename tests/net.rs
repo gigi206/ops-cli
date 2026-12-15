@@ -4805,3 +4805,63 @@ fn a_command_a_note_or_a_read_recommends_reaches_its_file() {
     );
     assert!(!project.exists(), "{edit}: the project was written");
 }
+
+/// A config verb that meets a config file that is a FIFO ends rather than waiting for a writer:
+/// every read of it, the one a launch note compares and the one after an editor saved it as much
+/// as the write's own, goes through the safety gate, whose open does not block and which refuses a
+/// file that is not a regular one. For each verb on a project config, `config edit` on the global
+/// config and on a `-c` file, and `set -g` beside them: the editor runs and the edit succeeds, and
+/// a write is refused naming the file as not a regular one.
+#[test]
+fn a_config_verb_does_not_wait_on_a_config_that_is_a_fifo() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mkfifo = |path: &std::path::Path| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `mkfifo` only creates a FIFO at the given path.
+        assert_eq!(
+            unsafe { libc::mkfifo(name.as_ptr(), 0o600) },
+            0,
+            "{}",
+            path.display()
+        );
+    };
+    let rows: [(&str, &[&str]); 8] = [
+        ("project", &["config", "set", "gpu", "true"]),
+        ("project", &["config", "add", "fs.deny", "/x"]),
+        ("project", &["config", "rm", "fs.deny", "/x"]),
+        ("project", &["config", "unset", "gpu"]),
+        ("project", &["config", "edit"]),
+        ("global", &["config", "edit", "-g"]),
+        ("global", &["config", "set", "gpu", "true", "-g"]),
+        ("file", &["config", "edit", "-c"]),
+    ];
+    for (target, args) in rows {
+        let fx = Project::new("net");
+        let fifo = match target {
+            "project" => fx.proj.path().join(".sbx.toml"),
+            "global" => fx.config_home.path().join("sbx/sbx.toml"),
+            _ => fx.scratch().join("f.toml"),
+        };
+        mkfifo(&fifo);
+        let mut cmd = fx.cmd(args);
+        if target == "file" {
+            cmd.arg(&fifo);
+        }
+        cmd.env("VISUAL", "true");
+        let Some(out) = common::procs::output_within(&mut cmd, std::time::Duration::from_secs(20))
+        else {
+            panic!("{target} {args:?}: still waiting on the FIFO after 20 s");
+        };
+        let err = String::from_utf8_lossy(&out.stderr);
+        if args[1] == "edit" {
+            assert!(out.status.success(), "{target} {args:?}: {err}");
+        } else {
+            assert!(!out.status.success(), "{target} {args:?}: {err}");
+            assert!(
+                err.contains("not a regular file"),
+                "{target} {args:?}: {err}"
+            );
+        }
+    }
+}

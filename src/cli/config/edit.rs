@@ -462,7 +462,9 @@ pub(super) fn config_set(args: &[OsString]) -> ExitCode {
 /// which the verb reports on its own, and a file not approved, or no longer, holds back its
 /// security fields, hiding what they stop once it is approved. Any other file is compared through
 /// the load a launch makes, so an app with no table of its own is weighed under the posture of the
-/// project the verb runs from.
+/// project the verb runs from. Every read goes through the safety gate the load reads through
+/// ([`config::safety::read_safe_bytes`]), whose open does not wait on a FIFO: a file it refuses is
+/// compared not at all.
 struct LaunchRefusals {
     cwd: PathBuf,
     /// Whether the write lands in the project config a launch from `cwd` reads.
@@ -481,7 +483,7 @@ impl LaunchRefusals {
                 (Ok(a), Ok(b)) if a == b
             );
         let before = if project {
-            match std::fs::read(path) {
+            match config::safety::read_safe_bytes(path) {
                 Ok(bytes) => Self::approved(cwd, &bytes),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::approved(cwd, b""),
                 Err(_) => None,
@@ -1185,7 +1187,12 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
         ));
         return ExitCode::FAILURE;
     }
-    if let Ok(saved) = std::fs::read_to_string(&path) {
+    // Read as the load reads it: through the safety gate, which refuses a FIFO rather than wait on
+    // it, and a file it refuses is compared not at all.
+    if let Some(saved) = config::safety::read_safe_bytes(&path)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+    {
         launch.note_introduced(&saved);
     }
 
@@ -1236,10 +1243,13 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
 
 /// Whether the config at `path` holds a field outside the free `env` table, one that applies only
 /// once the file is trusted ([`is_security_key`]). A file that cannot be read or parsed holds none
-/// worth this note: the loader says what it makes of it.
+/// worth this note: the loader says what it makes of it. It is read through the safety gate
+/// ([`config::safety::read_safe_bytes`]), as the loader reads it, which refuses a FIFO rather than
+/// wait on it.
 fn holds_security_fields(path: &Path) -> bool {
-    std::fs::read_to_string(path)
+    config::safety::read_safe_bytes(path)
         .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|text| text.parse::<toml::Table>().ok())
         .is_some_and(|table| table.keys().any(|key| is_security_key(key)))
 }
