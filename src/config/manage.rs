@@ -1714,7 +1714,9 @@ fn dropped_path(notice: &str) -> &str {
 /// disposition other than the two the loader reads, or a ceiling that is not a positive duration or
 /// size, takes the whole task with it at the next load, and a `[task.defaults]` ceiling the loader
 /// reads is ignored for the one inherited from below. Without it, `sbx config set task.t.stdout
-/// bogus` would answer `set` and the task would be gone.
+/// bogus` would answer `set` and the task would be gone. Every other field of a task that answers
+/// alone is held there too: its name, its program, its `params`, `env`, `env_allow`, `network`,
+/// `packages` and `unmask`, and the `allow` and `deny` a task may not carry.
 ///
 /// What the list does not yet reach, so that the next field added is added knowingly rather than
 /// assumed covered: a `binds` entry is checked below for the command line's `:ro`/`:rw` spelling
@@ -1724,11 +1726,11 @@ fn dropped_path(notice: &str) -> &str {
 /// source alone and not to the rest of what [`super::secrets::validate_host_secret`] checks, so a
 /// `header` that is not an HTTP token still commits and is still dropped at the next load; a
 /// bundle's `shared_credential` group is judged on the file alone, so one that overlaps a group of
-/// an app that names the bundle is left to the load that unites them; a task's other declarations,
-/// its `cmd`, its `params`, the names in its `env` and `env_allow`, its `network` and `packages`,
-/// and an `allow` or `deny` it may not carry, are not held to what [`super::tasks::validate_task`]
-/// reads them by, so `sbx config add task.t.network 'bad!!!'` still commits and the loader then
-/// drops the whole task; and a `[packages]` name is not held to the charset
+/// an app that names the bundle is left to the load that unites them; what one field of a task owes
+/// another (a `cmd` at all, a parameter and the placeholder that uses it, an `inject` and the
+/// `network` that reaches its host) is left to [`super::tasks::validate_task`], since a task
+/// written one key at a time owes it until its last key, and the loader drops the whole task that
+/// still does; and a `[packages]` name is not held to the charset
 /// [`super::tools::apply_packages`] admits. Each of those writes reports success and changes
 /// nothing, which is what a check here would end.
 fn validate_layer(before: &str, doc: &DocumentMut, shape: ConfigShape) -> Result<(), String> {
@@ -2517,12 +2519,12 @@ fn secret_tables(raw: &super::schema::RawConfig) -> Vec<SecretTable<'_>> {
 /// Every task's two output dispositions and two ceilings, held to the loader's own reading of them
 /// ([`super::tasks::value_form`]): `stdout` and `stderr` to the two dispositions, `timeout` and
 /// `max_output` to a positive duration and size; and its `spawn` and `[exec.<program>]` sections
-/// ([`super::tasks::exec_form`]), which are refused together since each is read by the others. The
-/// loader drops the whole task over one that fails, so the refusal says so. The `[task.defaults]`
-/// ceilings are held the same way ([`super::tasks::defaults_form`]) where the loader reads them, at
-/// the top level of a file read as a layer: there it ignores one that fails for the ceiling
-/// inherited from below, and an app's, a bundle's or a profile's `[task.defaults]` it does not read
-/// at all.
+/// ([`super::tasks::exec_form`]), which are refused together since each is read by the others; and
+/// the rest of its fields, each read alone ([`super::tasks::task_form`]). The loader drops the
+/// whole task over one that fails, so the refusal says so. The `[task.defaults]` ceilings are held
+/// the same way ([`super::tasks::defaults_form`]) where the loader reads them, at the top level of
+/// a file read as a layer: there it ignores one that fails for the ceiling inherited from below,
+/// and an app's, a bundle's or a profile's `[task.defaults]` it does not read at all.
 fn admit_task_values(raw: &super::schema::RawConfig, read: &ReadAs) -> Result<(), String> {
     for (prefix, _, section) in section_scopes(raw) {
         for (name, task) in section.iter().flat_map(|t| &t.tasks) {
@@ -2533,6 +2535,10 @@ fn admit_task_values(raw: &super::schema::RawConfig, read: &ReadAs) -> Result<()
             super::tasks::exec_form(task).map_err(|why| {
                 let path = [prefix.as_slice(), &["task", name.as_str()]].concat();
                 let why = why.trim_end_matches('.');
+                format!("`{}`: {why} — {TASK_VALUE_DROPPED}", key_path(&path))
+            })?;
+            super::tasks::task_form(name, task).map_err(|why| {
+                let path = [prefix.as_slice(), &["task", name.as_str()]].concat();
                 format!("`{}`: {why} — {TASK_VALUE_DROPPED}", key_path(&path))
             })?;
         }
@@ -7651,7 +7657,6 @@ mod tests {
             format!("secret.\"h.example\".\"{forged}\""),
             format!("task.t.\"{forged}\""),
             format!("task.t.inject.\"h.example\".\"{forged}\""),
-            format!("task.\"{forged}\".cmdd"),
             format!("app.my.\"{forged}\""),
             format!("app.my.contract.\"{forged}\""),
         ] {
@@ -7669,6 +7674,15 @@ mod tests {
                 written.notes
             );
         }
+        // An operation under such a name is refused at the write, and named as refused in the note
+        // of the edit that leaves it there.
+        let p = doc_at(tmp.path(), base);
+        let refused = set(&p, &format!("task.\"{forged}\".cmdd"), "1").unwrap_err();
+        assert!(drives_nothing(&refused.to_string()), "{refused}");
+        let edited = format!("{base}[task.\"{}\"]\ncmdd = 1\n", forged.escape_default());
+        let notes = edit_notes(&p, base, edited.as_bytes(), &mut Vec::new());
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(drives_nothing(&notes[0]), "{notes:?}");
         // An app under a name the loader refuses is dropped whole: the app is named once and its
         // keys are not, by the load and by the note of the edit that leaves it there.
         for name in [forged, "a b"] {
@@ -7854,6 +7868,106 @@ mod tests {
                 "{text}: {err:?}"
             );
         }
+    }
+
+    /// Each field of a task the loader drops the whole task over is refused at the write, whatever
+    /// file holds the task, and the file is left as it was. What one field owes another is not: a
+    /// task is written one key at a time, in any order that names a parameter by its bound.
+    #[test]
+    fn a_task_field_the_load_drops_the_task_over_is_refused_at_the_write() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let layer = home.path().join(".sbx.toml");
+        let files = [
+            (layer.clone(), "task"),
+            (layer.clone(), "app.a.task"),
+            (home.path().join("sbx/apps/p.toml"), "task"),
+            (home.path().join("sbx/bundles/b.toml"), "task"),
+        ];
+        let write = |at: &Path, verb: &str, key: &str, value: &str| match verb {
+            "add" => add(at, key, value).map(|_| ()),
+            _ => set(at, key, value).map(|_| ()),
+        };
+        for (verb, field, value, says) in [
+            ("add", "t.network", "bad!!!", "`network` entry `bad!!!`"),
+            ("add", "t.env_allow", "A B", "`A B` contains"),
+            ("add", "t.env_allow", "LD_PRELOAD", "`LD_PRELOAD`"),
+            ("add", "t.env_allow", "MISE_X", "a caller may not set it"),
+            ("add", "t.env_allow", "HELD", "also fixed in `env`"),
+            ("set", "t.env.\"A B\"", "1", "`A B` contains"),
+            ("set", "t.env.NUL", "a\0b", "`NUL` contains a NUL byte"),
+            ("add", "t.packages", "nix:jq", "takes `mise:` entries only"),
+            ("add", "t.unmask", "../x", "`unmask` entry `../x`"),
+            ("set", "t.cmd", "[\" \"]", "`cmd[0]` is blank"),
+            ("set", "t.cmd", "[\"{x}\"]", "never caller-supplied"),
+            (
+                "set",
+                "t.cmd",
+                "[\"a\", \"\\u0000\"]",
+                "`cmd[1]` contains a NUL",
+            ),
+            ("set", "t.allow", "[\"x\"]", "`allow` is not a task control"),
+            ("set", "t.deny", "[\"x\"]", "`deny` is not a task control"),
+            ("set", "t.params.x.match", "[", "invalid `match` regex"),
+            ("set", "t.params.\"a b\".match", "y", "parameter name `a b`"),
+            (
+                "set",
+                "t.params.x.default",
+                "y",
+                "parameter `x` is unbounded",
+            ),
+            ("set", "\"-t\".description", "y", "begins with `-`"),
+        ] {
+            for (at, table) in &files {
+                std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+                let head = if at.ends_with("p.toml") {
+                    "cmd = \"x\"\n"
+                } else {
+                    ""
+                };
+                let text =
+                    format!("{head}[{table}.t]\ncmd = [\"true\"]\n[{table}.t.env]\nHELD = \"1\"\n");
+                std::fs::write(at, &text).unwrap();
+                let key = format!("{table}.{field}");
+                let said = match write(at, verb, &key, value) {
+                    Err(e) => e.to_string(),
+                    Ok(()) => panic!("{verb} {key} {value:?} was written to {}", at.display()),
+                };
+                assert!(
+                    said.contains(says) && said.contains(TASK_VALUE_DROPPED),
+                    "{verb} {key} {value:?}: {said}"
+                );
+                assert_eq!(std::fs::read_to_string(at).unwrap(), text, "{verb} {key}");
+            }
+        }
+        // Written key by key, its command last: each write stands on its own.
+        let fresh = doc_at(home.path(), "");
+        for (verb, field, value) in [
+            ("set", "params.x.match", "[a-z]+"),
+            ("set", "params.x.default", "y"),
+            ("set", "env.A", "1"),
+            ("add", "env_allow", "B"),
+            ("set", "inject.\"api.test\".from", "env://T"),
+            ("set", "inject.\"api.test\".header", "X-T"),
+            ("add", "network", "api.test"),
+            ("add", "packages", "mise:jq"),
+            ("set", "cmd", "[\"echo\", \"{x}\"]"),
+        ] {
+            write(&fresh, verb, &format!("task.n.{field}"), value)
+                .unwrap_or_else(|e| panic!("{verb} {field}: {e}"));
+        }
+        // One kind of bound cannot stand beside the other, nor a parameter without either, so the
+        // parameter goes out first and the new bound is written on its own.
+        let bounds = "[task.t]\ncmd = [\"true\"]\n[task.t.params.x]\nmatch = \"y\"\n";
+        let at = doc_at(home.path(), bounds);
+        let (param, choices) = ("task.t.params.x", "task.t.params.x.enum");
+        assert!(set(&at, choices, "[\"y\"]").is_err());
+        assert!(unset(&at, "task.t.params.x.match").is_err());
+        assert_eq!(std::fs::read_to_string(&at).unwrap(), bounds);
+        assert!(unset(&at, param).unwrap().outcome);
+        set(&at, choices, "[\"y\"]").expect(choices);
     }
 
     /// A task's output dispositions and ceilings are held to the loader's reading of them, in every

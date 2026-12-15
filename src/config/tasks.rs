@@ -200,58 +200,44 @@ pub(super) fn parse_task_timeout(raw: &str) -> Result<std::time::Duration, Strin
     }
 }
 
-/// Validate one `[task.<name>]` entry into a [`TaskSpec`].
-pub(super) fn validate_task(
-    name: &str,
-    raw: RawTask,
-    origin: &TaskOrigin,
-    defaults: &TaskDefaults,
-    secret_defaults: &SecretDefaults,
-    plugins: &PluginRegistry,
-) -> Result<TaskSpec, String> {
+/// What [`declared_form`] reads of a task: each of these fields, judged and parsed on its own.
+struct Declared {
+    params: Vec<TaskParam>,
+    network: Vec<Rule>,
+    packages: Vec<String>,
+    unmask: Vec<String>,
+}
+
+/// The task `name` as far as its own fields answer one by one: its name, its program, its `params`,
+/// its `env`, `network`, `packages` and `unmask`, and the two keys it may not carry. What is left
+/// to [`validate_task`] reads more than that: the defaults a task inherits, the secrets and the
+/// plugins its credentials resolve through, and what one field owes another (a `cmd` at all, a
+/// placeholder and the parameter it names, an `inject` and the `network` that reaches its host),
+/// which a task written one key at a time does not hold until its last key.
+fn declared_form(name: &str, raw: &RawTask) -> Result<Declared, String> {
     validate_task_name(name)?;
-    if raw.cmd.is_empty() {
-        return Err("set `cmd` — the argv list sbx runs (never a shell string)".to_string());
-    }
-    // A blank program names nothing to run, and left to the invocation it would surface as the
-    // cage's failed `execve` rather than as this declaration's mistake.
-    if raw.cmd[0].trim().is_empty() {
-        return Err("`cmd[0]` is blank — it names the program sbx runs".to_string());
+    if let Some(program) = raw.cmd.first() {
+        // A blank program names nothing to run, and left to the invocation it would surface as the
+        // cage's failed `execve` rather than as this declaration's mistake.
+        if program.trim().is_empty() {
+            return Err("`cmd[0]` is blank — it names the program sbx runs".to_string());
+        }
+        // The program must be sbx's choice alone: a placeholder in argv0 would let a caller steer
+        // which binary runs, which is the one thing a declared task exists to prevent.
+        if placeholders(program).next().is_some() {
+            return Err(
+                "`cmd[0]` carries a `{param}` placeholder — the program is never caller-supplied"
+                    .to_string(),
+            );
+        }
     }
     // No argument can hold a NUL, so an element carrying one could never be passed: refused with
     // the declaration, which names it, as a parameter's value is when a caller supplies it.
     if let Some(i) = raw.cmd.iter().position(|arg| arg.contains('\0')) {
         return Err(format!("`cmd[{i}]` contains a NUL byte"));
     }
-    // The program must be sbx's choice alone: a placeholder in argv0 would let a caller steer which
-    // binary runs, which is the one thing a declared task exists to prevent.
-    if placeholders(&raw.cmd[0]).next().is_some() {
-        return Err(
-            "`cmd[0]` carries a `{param}` placeholder — the program is never caller-supplied"
-                .to_string(),
-        );
-    }
-
-    let params = validate_params(raw.params)?;
-    check_placeholders_declared(&raw.cmd, &params, raw.output)?;
-
-    let secrets = validate_task_secrets(raw.secret, secret_defaults, plugins)?;
-    let injections = validate_task_injections(raw.inject, secret_defaults, plugins)?;
+    let params = validate_params(&raw.params)?;
     let network = validate_task_network(&raw.network)?;
-    if !injections.is_empty() && network.is_empty() {
-        return Err(
-            "an `[inject]` credential needs `network` reaching that host — the injection happens \
-             in this task's own proxy, which only exists when the task has egress"
-                .to_string(),
-        );
-    }
-    if let Some(stranded) = stranded_injection(&injections, &network) {
-        return Err(format!(
-            "`inject` names {stranded}, which this task's `network` does not reach over an \
-             inspected TLS rule — the injection happens in the task's own proxy, on a request that \
-             rule admits, so as written the credential is resolved and never sent"
-        ));
-    }
     // A NUL cannot be part of an environment entry, so a fixed value carrying one could never be
     // set: refused with the declaration, which names it, rather than when an invocation starts.
     if let Some(var) = raw
@@ -265,12 +251,6 @@ pub(super) fn validate_task(
     }
     for var in raw.env.keys().chain(raw.env_allow.iter()) {
         validate_env_name(var)?;
-        if secrets.iter().any(|s| &s.var == var) {
-            return Err(format!(
-                "`{var}` is both a credential and a plain environment variable — one name, one \
-                 source"
-            ));
-        }
     }
     for var in &raw.env_allow {
         validate_caller_env_name(var)?;
@@ -283,19 +263,6 @@ pub(super) fn validate_task(
              declaration's or the caller's"
         ));
     }
-
-    // Each ceiling with where it came from: the block itself, or whichever layer's `[task.defaults]`
-    // the merged defaults last took it from. An operation really is composed of two layers, and a
-    // reader shown only the block would go and edit a file that does not contain the value.
-    let (timeout, timeout_from) = match &raw.timeout {
-        Some(t) => (parse_task_timeout(t)?, Ceiling::Declared),
-        None => (defaults.timeout, defaults.timeout_from.clone()),
-    };
-    let (max_output, max_output_from) = match &raw.max_output {
-        Some(m) => (parse_output_cap(m)?, Ceiling::Declared),
-        None => (defaults.max_output, defaults.max_output_from.clone()),
-    };
-
     // `[proc]`'s key names on a task, refused rather than parsed into silence: what a task's command
     // may run is declared by `spawn`, whose semantics are a task's (a fixed command plus what it may
     // run) and not a session's denylist. Accepting these as aliases would make two spellings of one
@@ -315,6 +282,79 @@ pub(super) fn validate_task(
         }
     }
 
+    Ok(Declared {
+        params,
+        network,
+        packages: validate_task_packages(&raw.packages)?,
+        unmask: validate_unmask(&raw.unmask)?,
+    })
+}
+
+/// The task `name` held to [`declared_form`], the function [`validate_task`] reads its fields by.
+/// One that fails costs the loader the whole task, so the write gate of [`super::manage`] holds a
+/// task to this, as it does to [`value_form`].
+pub(super) fn task_form(name: &str, raw: &RawTask) -> Result<(), String> {
+    declared_form(name, raw).map(drop)
+}
+
+/// Validate one `[task.<name>]` entry into a [`TaskSpec`].
+pub(super) fn validate_task(
+    name: &str,
+    raw: RawTask,
+    origin: &TaskOrigin,
+    defaults: &TaskDefaults,
+    secret_defaults: &SecretDefaults,
+    plugins: &PluginRegistry,
+) -> Result<TaskSpec, String> {
+    if raw.cmd.is_empty() {
+        return Err("set `cmd` — the argv list sbx runs (never a shell string)".to_string());
+    }
+    let Declared {
+        params,
+        network,
+        packages,
+        unmask,
+    } = declared_form(name, &raw)?;
+    check_placeholders_declared(&raw.cmd, &params, raw.output)?;
+
+    let secrets = validate_task_secrets(raw.secret, secret_defaults, plugins)?;
+    let injections = validate_task_injections(raw.inject, secret_defaults, plugins)?;
+    if !injections.is_empty() && network.is_empty() {
+        return Err(
+            "an `[inject]` credential needs `network` reaching that host — the injection happens \
+             in this task's own proxy, which only exists when the task has egress"
+                .to_string(),
+        );
+    }
+    if let Some(stranded) = stranded_injection(&injections, &network) {
+        return Err(format!(
+            "`inject` names {stranded}, which this task's `network` does not reach over an \
+             inspected TLS rule — the injection happens in the task's own proxy, on a request that \
+             rule admits, so as written the credential is resolved and never sent"
+        ));
+    }
+    for var in raw.env.keys().chain(raw.env_allow.iter()) {
+        if secrets.iter().any(|s| &s.var == var) {
+            return Err(format!(
+                "`{var}` is both a credential and a plain environment variable — one name, one \
+                 source"
+            ));
+        }
+    }
+
+    // Each ceiling with where it came from: the block itself, or whichever layer's
+    // `[task.defaults]` the merged defaults last took it from. An operation really is composed of
+    // two layers, and a reader shown only the block would go and edit a file that does not contain
+    // the value.
+    let (timeout, timeout_from) = match &raw.timeout {
+        Some(t) => (parse_task_timeout(t)?, Ceiling::Declared),
+        None => (defaults.timeout, defaults.timeout_from.clone()),
+    };
+    let (max_output, max_output_from) = match &raw.max_output {
+        Some(m) => (parse_output_cap(m)?, Ceiling::Declared),
+        None => (defaults.max_output, defaults.max_output_from.clone()),
+    };
+
     let (spawn, exec) = exec_graph(&raw.cmd, raw.spawn, raw.exec)?;
     if let Some(entries) = &spawn {
         warn_interpreters(name, ROOT_SPAWN, entries);
@@ -322,8 +362,6 @@ pub(super) fn validate_task(
     for (program, entries) in &exec {
         warn_interpreters(name, &node_spawn(program), entries);
     }
-    let packages = validate_task_packages(&raw.packages)?;
-    let unmask = validate_unmask(&raw.unmask)?;
 
     Ok(TaskSpec {
         name: name.to_string(),
@@ -725,24 +763,24 @@ fn validate_task_name(name: &str) -> Result<(), String> {
 /// depends on it — a parameter is addressed by name — but the promise has to match what is
 /// delivered. Each declaration must carry exactly one bound (`match` or `enum`): an unbounded
 /// parameter is what turns a fixed command into an oracle.
-fn validate_params(raw: BTreeMap<String, RawTaskParam>) -> Result<Vec<TaskParam>, String> {
+fn validate_params(raw: &BTreeMap<String, RawTaskParam>) -> Result<Vec<TaskParam>, String> {
     let mut out = Vec::with_capacity(raw.len());
     for (name, param) in raw {
-        validate_param_name(&name)?;
+        validate_param_name(name)?;
         let (bound, default) = match param {
-            RawTaskParam::Pattern(pattern) => (compile_bound(&name, Some(&pattern), &[])?, None),
+            RawTaskParam::Pattern(pattern) => (compile_bound(name, Some(pattern), &[])?, None),
             RawTaskParam::Table(t) => (
-                compile_bound(&name, t.pattern.as_deref(), &t.choices)?,
-                t.default,
+                compile_bound(name, t.pattern.as_deref(), &t.choices)?,
+                t.default.clone(),
             ),
         };
         // A default must itself satisfy the bound, or the task ships a value it would refuse from a
         // caller — a contradiction that would surface only at invocation.
         if let Some(d) = &default {
-            check_value(&name, d, &bound)?;
+            check_value(name, d, &bound)?;
         }
         out.push(TaskParam {
-            name,
+            name: name.clone(),
             bound,
             default,
         });
