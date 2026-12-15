@@ -113,6 +113,49 @@ impl NotTable {
     }
 }
 
+/// Where the posture a refused rule needs is set ([`ManageError::DenyNeedsPosture`]): the key, as
+/// the file the rule was written to spells it, and whether that file's security fields wait on
+/// trust. An inline app's key is named whole, under `app.<name>`, since the bare one would set the
+/// posture of the layer and leave the app's as it was; and a posture a `[network]` table holds is
+/// its `mode`, which a value for the table itself does not replace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PostureAt {
+    key: String,
+    gated: bool,
+}
+
+impl PostureAt {
+    /// The posture of `app`'s `[network]`, or of the layer's own, in the file at `path`, held as a
+    /// `table` or to be written as a bare string.
+    fn of(path: &Path, app: Option<&str>, table: bool) -> Self {
+        let mut key = match app {
+            Some(name) => vec!["app", name, "network"],
+            None => vec!["network"],
+        };
+        if table {
+            key.push("mode");
+        }
+        PostureAt {
+            key: key_path(&key),
+            gated: !super::load::trusted_by_location(path),
+        }
+    }
+
+    /// The command that sets the posture to `mode`.
+    fn command(&self, mode: &str) -> String {
+        format!("`sbx config set {} {mode}`", command_key(&self.key, ""))
+    }
+
+    /// What is left to do after the command. A project's config is trusted again first, or the rule
+    /// is refused for that.
+    fn then_retry(&self) -> String {
+        match self.gated {
+            true => format!(", then `sbx trust {}`, then retry", super::PROJECT_CONFIG),
+            false => ", then retry".to_string(),
+        }
+    }
+}
+
 /// The verb that writes a bare posture's table form while adding a rule to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Promoter {
@@ -124,10 +167,10 @@ pub(crate) enum Promoter {
 
 impl Promoter {
     /// Whether the verb adds a rule to a bare posture in `mode`, by the guard it runs itself
-    /// ([`refuse_non_filtering`], [`guard_proc_mode`] for a deny).
+    /// ([`filtering_mode`], [`guard_proc_mode`] for a deny).
     fn takes(self, mode: &str) -> bool {
         match self {
-            Self::Egress => refuse_non_filtering(Some(mode)).is_ok(),
+            Self::Egress => matches!(filtering_mode(Some(mode)), Ok(None)),
             Self::Exec => guard_proc_mode(Some(mode), ProcList::Deny).is_ok(),
         }
     }
@@ -240,18 +283,15 @@ pub(crate) enum ManageError {
     ChangedSinceChecked(PathBuf),
     /// A `deny` rule was added but there is no filtering posture to carry it (and a `deny` must
     /// not silently create an open denylist) — the user must set a posture first.
-    DenyNeedsPosture,
+    DenyNeedsPosture(PostureAt),
     /// A `mute` rule was added but there is no filtering posture to carry it — a mute suppresses a
     /// *denied* request's log line, so with no proxy (a non-filtering posture) there is nothing to
-    /// mute; refuse rather than write an inert rule.
-    ///
-    /// Carries the app name when the write targets one, because the remedy differs there: a
-    /// baseline genuinely has no posture and needs one set, while an app usually has one from its
-    /// profile and needs the rule written where that posture lives.
-    MuteNeedsPosture(Option<String>),
+    /// mute; refuse rather than write an inert rule. An app that inherits a filtering posture is
+    /// not refused: the rule joins it ([`Inherited::FilteringPosture`]).
+    MuteNeedsPosture(PostureAt),
     /// The target's network is explicitly `shared`/`none` (a non-filtering posture); adding a rule
     /// would silently flip a deliberate choice, so refuse and let the user change it explicitly.
-    NonFilteringPosture(String),
+    NonFilteringPosture(String, PostureAt),
     /// The `network` field is neither a posture string nor a table (a malformed config) — refuse
     /// rather than guess.
     MalformedNetwork(String),
@@ -680,7 +720,7 @@ impl std::fmt::Display for ManageError {
                     k = crate::diag::visible(key),
                     table = crate::diag::visible(&table)
                 )?;
-                if !super::is_valid_app_name(name) {
+                if !super::is_valid_file_name(name) {
                     return write!(f, " under {}/; nothing was written", super::PROFILES_DIR);
                 }
                 write!(f, ", {}/{name}.toml", super::PROFILES_DIR)?;
@@ -772,34 +812,28 @@ impl std::fmt::Display for ManageError {
                 "the file is refused as it stands, before this edit ({detail}) — nothing was \
                  written; repair that first: {REPAIR_AS_IT_STANDS}"
             ),
-            ManageError::DenyNeedsPosture => write!(
+            ManageError::DenyNeedsPosture(at) => write!(
                 f,
                 "no filtering network posture is set, and a `deny` rule must not open one — set a \
-                 posture first: `sbx config set network allow` (a denylist) then `sbx trust`"
+                 posture first: {} (a denylist){}",
+                at.command("allow"),
+                at.then_retry()
             ),
-            ManageError::MuteNeedsPosture(None) => write!(
+            ManageError::MuteNeedsPosture(at) => write!(
                 f,
                 "no filtering network posture is set, so a `mute` rule would be inert (there is no \
-                 proxy to suppress a refusal from) — set a posture first \
-                 (`sbx config set network deny|allow`), then `sbx net mute`"
+                 proxy to suppress a refusal from) — set a posture first: {} or {}{}",
+                at.command("deny"),
+                at.command("allow"),
+                at.then_retry()
             ),
-            // An app usually HAS a posture: an imported profile declares its own, which is why the
-            // launch filters at all. What this layer has is no posture of its own, and writing one
-            // here would not add a rule to that profile — a `[network]` table replaces the one
-            // below it rather than amending it, so the app would trade its whole allow list for one
-            // mute line. The remedy is therefore the profile, not a posture.
-            ManageError::MuteNeedsPosture(Some(app)) => write!(
+            ManageError::NonFilteringPosture(p, at) => write!(
                 f,
-                "this layer declares no network posture of its own, and a `[network]` table written \
-                 here would REPLACE the one app `{app}` inherits — its allow rules with it. Write it \
-                 where that posture lives instead: the same command with `--global` amends the app's \
-                 own profile. The refusal it suppresses stays refused either way",
-                app = crate::diag::visible(app)
-            ),
-            ManageError::NonFilteringPosture(p) => write!(
-                f,
-                "the network is explicitly `{p}`; change the posture first \
-                 (`sbx config set network deny|allow`) before adding rules",
+                "the network is explicitly `{p}`, which reads no rule — change the posture first: \
+                 {} or {}{}",
+                at.command("deny"),
+                at.command("allow"),
+                at.then_retry(),
                 p = crate::diag::visible(p)
             ),
             ManageError::MalformedNetwork(s) => {
@@ -3223,6 +3257,7 @@ pub(crate) fn add_egress_rule(
         Malformed(String),
     }
 
+    let at = |table| PostureAt::of(path, app, table);
     let writing = hold_for_write(path)?;
     let mut doc = read_or_empty(path)?;
     let before = doc.to_string();
@@ -3255,10 +3290,8 @@ pub(crate) fn add_egress_rule(
             // `deny` must not silently open a denylist, and a `mute` with no filtering posture is
             // inert (nothing to suppress) — each needs the user to set a posture first.
             match list {
-                EgressList::Deny => return Err(ManageError::DenyNeedsPosture),
-                EgressList::Mute => {
-                    return Err(ManageError::MuteNeedsPosture(app.map(str::to_string)));
-                }
+                EgressList::Deny => return Err(ManageError::DenyNeedsPosture(at(false))),
+                EgressList::Mute => return Err(ManageError::MuteNeedsPosture(at(false))),
                 EgressList::Allow => {}
             }
             parent.insert(
@@ -3279,7 +3312,7 @@ pub(crate) fn add_egress_rule(
                 created_mode: Some(mode),
             }
         }
-        NetCase::BareNonFiltering(p) => return Err(ManageError::NonFilteringPosture(p)),
+        NetCase::BareNonFiltering(p) => return Err(ManageError::NonFilteringPosture(p, at(false))),
         NetCase::Malformed(m) => return Err(ManageError::MalformedNetwork(m)),
         NetCase::Table => {
             let t = parent
@@ -3289,7 +3322,7 @@ pub(crate) fn add_egress_rule(
             // A `[network] mode = "shared"/"none"` table ignores the allow/deny lists at
             // resolution, so appending a rule would be inert — refuse it like the bare-string path,
             // rather than report a rule "added" that never takes effect.
-            refuse_non_filtering(t.get("mode").and_then(Item::as_str))?;
+            refuse_non_filtering(t.get("mode").and_then(Item::as_str), at(true))?;
             let arr = t
                 .entry(list.key())
                 .or_insert_with(|| value(Array::new()))
@@ -3305,7 +3338,7 @@ pub(crate) fn add_egress_rule(
                 .and_then(Item::as_value_mut)
                 .and_then(Value::as_inline_table_mut)
                 .expect("inspected as an inline table");
-            refuse_non_filtering(it.get("mode").and_then(Value::as_str))?;
+            refuse_non_filtering(it.get("mode").and_then(Value::as_str), at(true))?;
             let arr = it
                 .entry(list.key())
                 .or_insert_with(|| Value::Array(Array::new()))
@@ -3911,10 +3944,19 @@ fn remove_from_array(arr: &mut Array, rule: &str) -> bool {
 /// non-filtering `shared`/`none` is refused (its lists are ignored at resolution); and an unknown
 /// mode is refused too — it is dropped at resolution, so appending to it would report a rule "added"
 /// that never takes effect.
-fn refuse_non_filtering(mode: Option<&str>) -> Result<(), ManageError> {
+fn refuse_non_filtering(mode: Option<&str>, at: PostureAt) -> Result<(), ManageError> {
+    match filtering_mode(mode)? {
+        None => Ok(()),
+        Some(mode) => Err(ManageError::NonFilteringPosture(mode.to_string(), at)),
+    }
+}
+
+/// The non-filtering `mode` of a `[network]`, or `None` for one that takes a rule; an error for a
+/// mode sbx does not know.
+fn filtering_mode(mode: Option<&str>) -> Result<Option<&str>, ManageError> {
     match mode {
-        None | Some("deny" | "allow" | "ask") => Ok(()),
-        Some(m @ ("shared" | "none")) => Err(ManageError::NonFilteringPosture(m.to_string())),
+        None | Some("deny" | "allow" | "ask") => Ok(None),
+        Some(m @ ("shared" | "none")) => Ok(Some(m)),
         Some(other) => Err(ManageError::MalformedNetwork(format!(
             "unknown mode {other:?}"
         ))),
@@ -4647,6 +4689,25 @@ mod tests {
         let p = dir.join(".sbx.toml");
         std::fs::write(&p, body).unwrap();
         p
+    }
+
+    /// The words a shell splits a command a message recommends into, its placeholders filled first.
+    fn shell_words(command: &str) -> Vec<String> {
+        let filled = ["<value>", "<entry>", "<rule>"]
+            .iter()
+            .fold(command.to_string(), |text, p| {
+                text.replace(p, &p[1..p.len() - 1])
+            });
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("printf '%s\\n' {filled}"))
+            .output()
+            .expect("/bin/sh runs");
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect()
     }
 
     /// The file of a bundle `b` holding `body`, under the config home `home`.
@@ -7010,24 +7071,6 @@ mod tests {
         let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", home.path());
         let global = home.path().join("sbx/sbx.toml");
         let project = home.path().join("proj/.sbx.toml");
-        // The words a shell splits a command into, its placeholders filled first.
-        let words = |cmd: &str| -> Vec<String> {
-            let filled = ["<value>", "<entry>", "<rule>"]
-                .iter()
-                .fold(cmd.to_string(), |text, p| {
-                    text.replace(p, &p[1..p.len() - 1])
-                });
-            let out = std::process::Command::new("/bin/sh")
-                .arg("-c")
-                .arg(format!("printf '%s\\n' {filled}"))
-                .output()
-                .expect("/bin/sh runs");
-            String::from_utf8(out.stdout)
-                .unwrap()
-                .lines()
-                .map(String::from)
-                .collect()
-        };
         let write = |verb: &str, path: &Path, key: &str, value: &str| match verb {
             "set" => set(path, key, value).map(drop),
             _ => add(path, key, value).map(drop),
@@ -7067,6 +7110,9 @@ mod tests {
             ),
             ("set", "app.my", "x", None),
             ("set", r#"app."a/b".gpu"#, "true", None),
+            // A name an app may carry and a profile file may not.
+            ("set", r#"app.".sbx".gpu"#, "true", None),
+            ("add", r#"app.".sbx".network.allow"#, "x.example", None),
         ];
         for (verb, key, value, command) in rows {
             let err = write(verb, &global, key, value).unwrap_err();
@@ -7081,7 +7127,7 @@ mod tests {
                 continue;
             };
             assert!(shown.contains(&format!("`{command}`")), "{key}: {shown}");
-            let said = words(command);
+            let said = shell_words(command);
             if said[1] == "config" {
                 // What `--app <name> -g` writes: the app's profile, the key as it is.
                 let profile = super::super::profile_path(&said[6]).unwrap();
@@ -10302,7 +10348,7 @@ mod tests {
                 "evil.test",
                 Inherited::Nothing
             ),
-            Err(ManageError::DenyNeedsPosture)
+            Err(ManageError::DenyNeedsPosture(_))
         ));
         assert!(matches!(
             add_egress_rule(
@@ -10338,51 +10384,97 @@ mod tests {
         let p = tmp.path().join(".sbx.toml");
         assert!(matches!(
             add_egress_rule(&p, None, EgressList::Mute, "x.test", Inherited::Nothing),
-            Err(ManageError::MuteNeedsPosture(None))
+            Err(ManageError::MuteNeedsPosture(_))
         ));
         assert!(!p.exists(), "a refused mute writes nothing");
     }
 
-    /// The same refusal for an app says something else, because the cause is not the same one.
-    ///
-    /// An app whose profile declares `deny` HAS a posture — the launch filters, which is why there
-    /// is a refusal to suppress in the first place. What this layer has is no posture of its own,
-    /// and a `[network]` table written here replaces the one below rather than amending it. Telling
-    /// that user to "set a posture first" sends them to write the very table that would cost the app
-    /// its allow rules, so the message names the profile instead.
+    /// A rule refused for want of a filtering posture names the commands that set one, and each,
+    /// run as a shell reads it, has the same rule pass: it names the file the rule is written to
+    /// and the key that holds the posture there, an inline app's under the app, whose layer keeps
+    /// its own posture, and a table's as its `mode`. Trust is named where the file is a project's
+    /// and nowhere else.
     #[test]
-    fn the_refusal_for_an_app_names_its_profile_and_not_a_missing_posture() {
-        let tmp = crate::testutil::TmpDir::new();
-        let p = tmp.path().join(".sbx.toml");
-        let err = add_egress_rule(
-            &p,
-            Some("demo"),
-            EgressList::Mute,
-            "x.test",
-            Inherited::Nothing,
-        )
-        .expect_err("a mute on a posture-less app layer is refused");
-        assert!(
-            matches!(&err, ManageError::MuteNeedsPosture(Some(a)) if a == "demo"),
-            "the app is carried so the message can name it: {err:?}"
-        );
-        let text = err.to_string();
-        assert!(
-            text.contains("REPLACE") && text.contains("demo"),
-            "it says what writing here would cost, and to which app: {text}"
-        );
-        assert!(
-            !text.contains("set a posture first"),
-            "and it does not send the reader to write that very table: {text}"
-        );
-        // The remedy has to be a command that works. `--global` on this verb amends the app's own
-        // profile, measured; pointing at an editor instead would leave the reader to find that
-        // themselves.
-        assert!(
-            text.contains("--global"),
-            "it names the command that writes where the posture lives: {text}"
-        );
-        assert!(!p.exists(), "a refused mute writes nothing");
+    fn a_rule_refused_for_want_of_a_posture_names_commands_that_set_it() {
+        let _lock = crate::testutil::env_lock();
+        let home = crate::testutil::TmpDir::new();
+        let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let project = home.path().join("proj/.sbx.toml");
+        let global = home.path().join("sbx/sbx.toml");
+        let profile = home.path().join("sbx/apps/my.toml");
+        for path in [&project, &profile] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        let own = [
+            "",
+            "network = \"shared\"\n",
+            "[network]\nmode = \"none\"\n",
+            "network = { mode = \"none\" }\n",
+        ];
+        let inline = [
+            "",
+            "network = \"shared\"\n[app.my]\ncmd = \"x\"\n",
+            "network = \"none\"\n[app.my]\nnetwork = \"shared\"\n",
+            "[app.my.network]\nmode = \"none\"\n",
+        ];
+        let dotted = ["", "[app.\"my.app\"]\nnetwork = \"none\"\n"];
+        let rows = [
+            (Scope::Local, None, false, &project, own.as_slice()),
+            (Scope::Global, None, false, &global, &own),
+            (Scope::Global, Some("my"), false, &profile, &own),
+            (Scope::Local, Some("my"), true, &project, &inline),
+            (Scope::Local, Some("my.app"), true, &project, &dotted),
+        ];
+        for (scope, app, in_layer, path, texts) in rows {
+            let key = app.filter(|_| in_layer);
+            let write = |list| add_egress_rule(path, key, list, "e.test", Inherited::Nothing);
+            let base = || {
+                let doc = read_or_empty(path).unwrap();
+                doc.get("network").map(ToString::to_string)
+            };
+            for text in texts {
+                for list in [EgressList::Deny, EgressList::Mute, EgressList::Allow] {
+                    std::fs::write(path, text).unwrap();
+                    let held = base();
+                    let Err(refused) = write(list) else {
+                        assert!(list == EgressList::Allow, "{app:?} {text:?}");
+                        continue;
+                    };
+                    let said = Reach::of(&scope, app, path).commands_in(&refused.to_string());
+                    assert_eq!(
+                        said.contains("`sbx trust .sbx.toml`"),
+                        matches!(scope, Scope::Local),
+                        "{said}"
+                    );
+                    let commands: Vec<&str> = said
+                        .split('`')
+                        .filter(|span| span.starts_with("sbx config "))
+                        .collect();
+                    assert!(!commands.is_empty(), "{said}");
+                    for command in commands {
+                        std::fs::write(path, text).unwrap();
+                        let words = shell_words(command);
+                        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+                        let ["sbx", "config", "set", key, mode, flags @ ..] = words.as_slice()
+                        else {
+                            panic!("{command}");
+                        };
+                        let target = match flags {
+                            [] => &project,
+                            ["-g"] => &global,
+                            ["--app", "my", "-g"] => &profile,
+                            _ => panic!("{command}"),
+                        };
+                        assert_eq!(target, path, "{command}");
+                        set(target, key, mode).unwrap_or_else(|e| panic!("{command}: {e}"));
+                        write(list).unwrap_or_else(|e| panic!("{command} on {text:?}: {e}"));
+                        if in_layer {
+                            assert_eq!(base(), held, "{command}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -10410,7 +10502,7 @@ mod tests {
         let p = tmp.path().join(".sbx.toml");
         assert!(matches!(
             add_egress_rule(&p, None, EgressList::Deny, "evil.com", Inherited::Nothing),
-            Err(ManageError::DenyNeedsPosture)
+            Err(ManageError::DenyNeedsPosture(_))
         ));
         assert!(!p.exists(), "a refused deny must not create the file");
     }
@@ -10446,7 +10538,7 @@ mod tests {
         let p = doc_at(tmp.path(), "network = \"shared\"\n");
         assert!(matches!(
             add_egress_rule(&p, None, EgressList::Allow, "x.com", Inherited::Nothing),
-            Err(ManageError::NonFilteringPosture(s)) if s == "shared"
+            Err(ManageError::NonFilteringPosture(s, _)) if s == "shared"
         ));
     }
 
@@ -10464,7 +10556,7 @@ mod tests {
             assert!(
                 matches!(
                     add_egress_rule(&p, None, EgressList::Deny, "evil.com", Inherited::Nothing),
-                    Err(ManageError::NonFilteringPosture(_))
+                    Err(ManageError::NonFilteringPosture(..))
                 ),
                 "expected a non-filtering refusal for {body:?}"
             );
@@ -11436,6 +11528,10 @@ mod tests {
     fn every_value_a_config_edit_refusal_quotes_is_written_out() {
         let forged = "sbx: note: forged";
         let odd = || format!("x\n{forged}");
+        let at = || PostureAt {
+            key: odd(),
+            gated: true,
+        };
         let path = || PathBuf::from(odd());
         let said = [
             ManageError::ChangedSinceChecked(path()),
@@ -11466,8 +11562,9 @@ mod tests {
             ManageError::InvalidValue(odd(), "d".into(), Retry::RuleVerb("net allow".into())),
             ManageError::InvalidValue(odd(), "d".into(), Retry::Array),
             ManageError::InvalidValue(odd(), "d".into(), Retry::Named),
-            ManageError::MuteNeedsPosture(Some(odd())),
-            ManageError::NonFilteringPosture(odd()),
+            ManageError::DenyNeedsPosture(at()),
+            ManageError::MuteNeedsPosture(at()),
+            ManageError::NonFilteringPosture(odd(), at()),
             ManageError::MalformedNetwork(odd()),
             ManageError::ProcNonEnforcingPosture(odd()),
             ManageError::MalformedProc(odd()),
