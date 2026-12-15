@@ -1176,6 +1176,7 @@ fn format_log_time(at_epoch_ms: u128) -> String {
 /// or beside a file that cannot be ([`trust::Judged::untrustable`]), whose refusal names the file
 /// to repair.
 fn local_save_refusal(path: &Path, judged: &trust::Judged) -> String {
+    use config::manage::THEN_RETRY;
     if !trust::records_trust_for(path) {
         return format!(
             "{} can hold no trust, its path not being valid UTF-8, and a `--local` write \
@@ -1185,7 +1186,7 @@ fn local_save_refusal(path: &Path, judged: &trust::Judged) -> String {
         );
     }
     if let Some(why) = &judged.untrustable {
-        return format!("cannot trust {why}, then retry");
+        return format!("cannot trust {why}{THEN_RETRY}");
     }
     if !judged.read.exists() {
         let names = trust::mise_files_for(path)
@@ -1198,13 +1199,13 @@ fn local_save_refusal(path: &Path, judged: &trust::Judged) -> String {
             "this project has no {config} yet, and trusting the one a `--local` save would write \
              also trusts {names} beside it — content sbx did not write and you have not \
              reviewed. Create the config (`touch {word}` is enough), review {names}, run \
-             `sbx trust {word}`, then retry",
+             `sbx trust {word}`{THEN_RETRY}",
             config = config::PROJECT_CONFIG,
             word = config::manage::path_word(path),
         );
     }
     format!(
-        "{} is not trusted — review it and run `sbx trust {}`, then retry",
+        "{} is not trusted — review it and run `sbx trust {}`{THEN_RETRY}",
         diag::visible_path(path),
         config::manage::path_word(path)
     )
@@ -1624,27 +1625,100 @@ fn admit_egress_rule(rule: &str, slot: allowlist::Slot) -> Result<(), String> {
     config::manage::admit_egress_rule(rule, slot)
 }
 
+/// Why [`persist_egress_rule`] did not do all it was asked, with the exit code that says so.
+#[derive(Debug)]
+struct RuleWriteFailure {
+    code: u8,
+    message: String,
+    /// The rule is in the file all the same: what failed is the trust the file is read under, and
+    /// the message names the command that gives it.
+    written: bool,
+}
+
+impl From<(u8, String)> for RuleWriteFailure {
+    /// A refusal met before the write.
+    fn from((code, message): (u8, String)) -> Self {
+        RuleWriteFailure {
+            code,
+            message,
+            written: false,
+        }
+    }
+}
+
+impl RuleWriteFailure {
+    /// A failure met once the rule was written.
+    fn after_write((code, message): (u8, String)) -> Self {
+        RuleWriteFailure {
+            code,
+            message,
+            written: true,
+        }
+    }
+}
+
+/// `why`, the refusal of a write that left `rules` unwritten, as a verb tells it that cannot be run
+/// again: the request it answered is gone from its session, so the rule is all that is left to
+/// write. The commands that write it take the place of the retry the refusal ends on
+/// ([`config::manage::THEN_RETRY`]), or follow a refusal that ends on none. A rule the grammar
+/// refuses has no such command and is left out.
+///
+/// `base` is the directory the write resolved against ([`open_rule_write`]). A rule verb names no
+/// project but the one it is run in, so a `--local` rule of another is written from there.
+fn rules_left(
+    why: &str,
+    list: config::manage::EgressList,
+    rules: &[String],
+    scope: &config::manage::Scope,
+    app: Option<&str>,
+    base: &Path,
+) -> String {
+    use config::manage::{Reach, Scope, THEN_RETRY, path_word};
+    let reach = Reach::of(scope, app, base);
+    let Some(flags) = reach.rule_flags() else {
+        return why.to_string();
+    };
+    let there = match scope {
+        Scope::Local if !is_current_dir(base) => format!("cd {} && ", path_word(base)),
+        _ => String::new(),
+    };
+    let commands: Vec<String> = rules
+        .iter()
+        .filter(|rule| admit_egress_rule(rule, list.slot()).is_ok())
+        .map(|rule| {
+            let rule = config::view::shell_word(&diag::visible(rule));
+            format!("`{there}sbx net {} {rule}{flags}`", list.key())
+        })
+        .collect();
+    let left = match commands.len() {
+        0 => return why.to_string(),
+        1 => "the rule left to write",
+        _ => "the rules left to write",
+    };
+    let commands = commands.join(", ");
+    match why.strip_suffix(THEN_RETRY) {
+        Some(why) => format!("{why}, then run {commands}"),
+        None => format!("{why} — {left}: {commands}"),
+    }
+}
+
 /// Persist an egress `rule` to the scoped config file, trust-gating a project write and re-trusting
 /// it after — the shared writer behind `sbx net allow|deny <rule>` and the `--save` of
-/// `sbx net pending allow|deny`. Returns the success line to print, or `(exit-code, message)`: a
-/// refusal (a `-c` file scope, an untrusted project config, a posture conflict) is code `2`; an
-/// operational failure (no trust store, an unwritable path, a re-trust failure) is code `1`. The
-/// admission itself — and every refusal before the write — is [`open_rule_write`]'s. What the table
-/// the rule lands in leaves behind of the layers below is noted here
-/// ([`config::LayersBelow::replaced`]), so each caller says it, one that writes several rules once.
+/// `sbx net pending allow|deny`. Returns the success line to print, or why there is none: a refusal
+/// (a `-c` file scope, an untrusted project config, a posture conflict) is code `2`; an operational
+/// failure (no trust store, an unwritable path, a re-trust failure) is code `1`. The admission
+/// itself — and every refusal before the write — is [`open_rule_write`]'s. What the table the rule
+/// lands in leaves behind of the layers below is noted here ([`config::LayersBelow::replaced`]), so
+/// each caller says it, one that writes several rules once.
 fn persist_egress_rule(
     list: config::manage::EgressList,
     rule: &str,
     scope: &config::manage::Scope,
     app: Option<&str>,
     base: &Path,
-) -> Result<String, (u8, String)> {
+) -> Result<String, RuleWriteFailure> {
     use config::manage::{self, AddOutcome};
-    let verb = match list {
-        manage::EgressList::Allow => "allow",
-        manage::EgressList::Deny => "deny",
-        manage::EgressList::Mute => "mute",
-    };
+    let verb = list.key();
     // Admitted before anything is opened, so a refused rule touches no file, no trust marker and no
     // session — the property `open_rule_write` states for the refusals it owns, extended to the one
     // refusal that is about the rule itself.
@@ -1683,16 +1757,16 @@ fn persist_egress_rule(
     if let Some((store, mise, _)) = &store
         && written.outcome.wrote_anything()
     {
-        ensure_admitted(&path)?;
+        ensure_admitted(&path).map_err(RuleWriteFailure::after_write)?;
         trust::trust_written(store, &path, written.text.as_bytes(), mise).map_err(|e| {
-            (
+            RuleWriteFailure::after_write((
                 1,
                 format!(
                     "wrote the rule but could not re-trust {e} — run `sbx trust {}` so it \
                      takes effect",
                     config::manage::path_word(&path)
                 ),
-            )
+            ))
         })?;
     }
 

@@ -14,8 +14,8 @@ use std::time::Duration;
 use crate::{
     asked_sessions, config_cwd, egress_dir_or_fail, egress_write_target, in_scope,
     interval_seconds, pending_session_context, persist_egress_rule, precheck_local_save,
-    say_unread_registry, session, session_app_of, session_pids_for_app, session_pids_for_project,
-    split_scope_without_trust,
+    rules_left, say_unread_registry, session, session_app_of, session_pids_for_app,
+    session_pids_for_project, split_scope_without_trust,
 };
 use crate::{config, diag, help, sandbox, style};
 
@@ -759,22 +759,24 @@ pub(super) fn net_pending_answer(
             sandbox::control::Verdict::Allow => EgressList::Allow,
             sandbox::control::Verdict::Deny => EgressList::Deny,
         };
-        let base = match save_base(
-            asked_sessions(&data_dir),
-            pid,
-            &parsed.scope,
-            std::env::current_dir().ok(),
-        ) {
+        let rule = egress_rule_for(&host, port);
+        let (scope, app) = (&parsed.scope, parsed.app.as_deref());
+        let cwd = std::env::current_dir().ok();
+        let base = match save_base(asked_sessions(&data_dir), pid, scope, cwd.clone()) {
             Ok(base) => base,
             Err(why) => {
                 // The answer stuck, so this is the save failure the line below reports, not an
-                // error that would read as the answer undone.
-                diag::warn(&format!("answered, but could not save the rule: {why}"));
+                // error that would read as the answer undone. The command is the one to run in the
+                // project the reason says is not known, so it names no directory.
+                let here = cwd.unwrap_or_else(|| PathBuf::from("."));
+                let left = rules_left(&why, list, &[rule], scope, app, &here);
+                diag::warn(&format!(
+                    "answered, but could not save the rule: {left} (run in that project)"
+                ));
                 return ExitCode::FAILURE;
             }
         };
-        let rule = egress_rule_for(&host, port);
-        match persist_egress_rule(list, &rule, &parsed.scope, parsed.app.as_deref(), &base) {
+        match persist_egress_rule(list, &rule, scope, app, &base) {
             Ok(message) => outln!(
                 "{}",
                 style::prose(
@@ -782,15 +784,21 @@ pub(super) fn net_pending_answer(
                     &style::Palette::for_stream(std::io::stdout().is_terminal())
                 )
             ),
-            Err((code, message)) => {
+            Err(failed) => {
                 // The persister's own code, not a flat failure: a refusal (an unwritable scope, an
                 // untrusted project config, a rule the grammar does not admit) is a `2` and an
                 // operational problem is a `1`, exactly as `sbx net allow` reports them. A script
                 // that answers and saves can tell "this rule was refused" from "the write broke".
                 // Still a warning rather than an error line: the live answer stuck, and saying
                 // otherwise would read as if it had been undone.
-                diag::warn(&format!("answered, but could not save the rule: {message}"));
-                return ExitCode::from(code);
+                let message = if failed.written {
+                    format!("answered, and {}", failed.message)
+                } else {
+                    let left = rules_left(&failed.message, list, &[rule], scope, app, &base);
+                    format!("answered, but could not save the rule: {left}")
+                };
+                diag::warn(&message);
+                return ExitCode::from(failed.code);
             }
         }
     }
@@ -1227,18 +1235,21 @@ fn net_pending_drain_and_save(
                 "the global config".to_string()
             }
         });
+    let note_bare_hosts = || {
+        outln!(
+            "{}  each rule names its host alone, which covers port 443 — a destination \
+             answered on another port needs `sbx net {verb} <host>:<port>` as well{}",
+            pal.dim,
+            pal.reset
+        );
+    };
     match save_error {
         None => {
             outln!(
                 "  saved {saved} {verb} rule(s) to {target}{}",
                 if local { " (re-trusted)" } else { "" }
             );
-            outln!(
-                "{}  each rule names its host alone, which covers port 443 — a destination \
-                 answered on another port needs `sbx net {verb} <host>:<port>` as well{}",
-                pal.dim,
-                pal.reset
-            );
+            note_bare_hosts();
             if local {
                 outln!(
                     "{}  scoped to this project — other projects' sessions are untouched \
@@ -1249,13 +1260,18 @@ fn net_pending_drain_and_save(
             }
             drain.exit_code()
         }
-        Some((code, msg)) => {
-            // The persister's own code, for the reason the by-id save states.
+        Some(failed) => {
+            // The persister's own code, for the reason the by-id save states. What it stopped on
+            // and what follows is what the drain leaves to write, less a rule written but not yet
+            // trusted.
+            let left = &unique[saved + usize::from(failed.written)..];
+            let why = rules_left(&failed.message, list, left, scope, app, &cwd);
             diag::warn(&format!(
-                "answered {total} request(s) and saved {saved} of {} rule(s), then stopped: {msg}",
+                "answered {total} request(s) and saved {saved} of {} rule(s), then stopped: {why}",
                 unique.len()
             ));
-            ExitCode::from(code)
+            note_bare_hosts();
+            ExitCode::from(failed.code)
         }
     }
 }

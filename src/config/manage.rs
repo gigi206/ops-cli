@@ -151,8 +151,8 @@ impl PostureAt {
     /// is refused for that.
     fn then_retry(&self) -> String {
         match &self.gated {
-            Some(word) => format!(", then `sbx trust {word}`, then retry"),
-            None => ", then retry".to_string(),
+            Some(word) => format!(", then `sbx trust {word}`{THEN_RETRY}"),
+            None => THEN_RETRY.to_string(),
         }
     }
 }
@@ -336,7 +336,8 @@ pub(crate) enum EgressList {
 }
 
 impl EgressList {
-    fn key(self) -> &'static str {
+    /// The list's key under `[network]`, which is also the `sbx net` verb that writes it.
+    pub(crate) fn key(self) -> &'static str {
         match self {
             EgressList::Allow => "allow",
             EgressList::Deny => "deny",
@@ -507,6 +508,10 @@ pub(crate) struct Reach {
     rule: Option<String>,
 }
 
+/// What ends a refusal the same command gets past once the rest of it is done. A caller whose
+/// command cannot be run again puts what can in its place (`rules_left` in the crate root).
+pub(crate) const THEN_RETRY: &str = ", then retry";
+
 impl Reach {
     /// The flags for an invocation that named `scope` and `app`, and wrote `path`.
     pub(crate) fn of(scope: &Scope, app: Option<&str>, path: &Path) -> Self {
@@ -535,6 +540,11 @@ impl Reach {
                 rule: None,
             },
         }
+    }
+
+    /// The flags a rule verb takes to reach the file, `None` where none does, after a `-c`.
+    pub(crate) fn rule_flags(&self) -> Option<&str> {
+        self.rule.as_deref()
     }
 
     /// `refused` as it is told: with the commands it recommends given the flags that reach the file

@@ -2338,6 +2338,188 @@ fn net_pending_all_save_global_drains_and_persists_each_host() {
     );
 }
 
+/// A save that stops names each rule it leaves to write, by the command that writes it: the one it
+/// stopped on when that one can be written, and those after it, never one already in the file. The
+/// requests are answered by then, so no answer can be given again to save them. What the refusal
+/// asks for is done first, and the commands then leave no rule out.
+#[test]
+fn a_save_that_stops_names_the_rules_left_to_write() {
+    let posture = "[network]\nmode = \"deny\"\n";
+    let three = "answered host=a.test\nanswered host=b.test\nanswered host=c.test\nok\n";
+    let stray = "answered host=a.test\nanswered host=*\nanswered host=c.test\nok\n";
+    for (held, reply, scope, saved, left) in [
+        (
+            "network = \"shared\"\n",
+            three,
+            &["-g"][..],
+            0,
+            &[
+                "sbx net allow a.test -g",
+                "sbx net allow b.test -g",
+                "sbx net allow c.test -g",
+            ][..],
+        ),
+        (
+            "",
+            "answered host=a.test\nok\n",
+            &["-g", "-a", "my"],
+            0,
+            &["sbx net allow a.test -a my -g"],
+        ),
+        (posture, stray, &["-g"], 1, &["sbx net allow c.test -g"]),
+        (
+            posture,
+            "answered host=a.test\nanswered host=*\nok\n",
+            &["-g"],
+            1,
+            &[],
+        ),
+    ] {
+        let at = format!("{reply:?} {scope:?} over {held:?}");
+        let fx = Project::new("net");
+        let global = fx.config_home.path().join("sbx");
+        std::fs::create_dir_all(global.join("apps")).unwrap();
+        std::fs::write(global.join("sbx.toml"), held).unwrap();
+        std::fs::write(global.join("apps/my.toml"), "network = \"shared\"\n").unwrap();
+        let pid = std::process::id();
+        common::write_session_record(fx.data_home.path(), pid, "global-app:my", fx.proj.path());
+        let session = StandIn::serve(&fx, pid, &[reply]);
+        let out = fx.run(&[&["net", "pending", "allow", "--all", "--save"], scope].concat());
+        session.asked();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{at}: {err}");
+        assert!(err.contains(&format!("saved {saved} of ")), "{at}: {err}");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains("covers port 443"), "{at}: {said}");
+        assert!(!err.contains("retry"), "{at}: {err}");
+        let quoted: Vec<&str> = err.split('`').skip(1).step_by(2).collect();
+        let rules: Vec<&str> = quoted
+            .iter()
+            .copied()
+            .filter(|span| span.starts_with("sbx net "))
+            .collect();
+        assert_eq!(rules, left, "{at}: {err}");
+        if let Some(posture) = quoted.iter().find(|s| s.starts_with("sbx config set ")) {
+            run_as_a_shell_reads_it(&fx, posture, "", &at);
+        }
+        for rule in rules {
+            run_as_a_shell_reads_it(&fx, rule, "", &at);
+        }
+    }
+}
+
+/// A rule written into a project config whose trust could not be recorded is in the file: the
+/// answer says it was written and what trusts it, and only the rules after it are left to write.
+///
+/// A directory stands where the config's trust marker goes, which no marker can replace.
+#[test]
+fn a_saved_rule_that_could_not_be_trusted_is_not_left_to_write() {
+    let fx = Project::new("net");
+    let config = fx.proj.path().join(".sbx.toml");
+    std::fs::write(&config, "gpu = false\n").unwrap();
+    assert!(fx.run(&["trust", "--yes"]).status.success());
+    let store = fx.state_home.path().join("sbx/trusted");
+    let markers: Vec<_> = std::fs::read_dir(&store)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_file() && path.extension().is_none())
+        .collect();
+    let [marker] = &markers[..] else {
+        panic!("one marker, for the one config trusted: {markers:?}");
+    };
+    std::fs::remove_file(marker).unwrap();
+    std::fs::create_dir(marker).unwrap();
+    let pid = std::process::id();
+    common::write_session_record(
+        fx.data_home.path(),
+        pid,
+        "run",
+        &fx.proj.path().canonicalize().unwrap(),
+    );
+    let id = format!("{pid}.1");
+    let socket = fx.data_home.path().join("sbx/egress");
+    let socket = socket.join(format!("control-{pid}.sock"));
+    let mut failed = Vec::new();
+    for (args, replies, left) in [
+        (
+            &[&id, "--save"][..],
+            &[
+                "pending seq=1 port=443 waiting=3 host=a.test path=/\nok\n",
+                "ok host=a.test count=1\n",
+            ][..],
+            "",
+        ),
+        (
+            &["--all", "--save"],
+            &["answered host=a.test\nanswered host=b.test\nok\n"],
+            "the rule left to write: `sbx net allow b.test`",
+        ),
+    ] {
+        let _ = std::fs::remove_file(&config);
+        let _ = std::fs::remove_file(&socket);
+        let session = StandIn::serve(&fx, pid, replies);
+        let out = fx.run(&[&["net", "pending", "allow"][..], args].concat());
+        session.asked();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        let written = std::fs::read_to_string(&config).unwrap_or_default();
+        let told = out.status.code() == Some(1)
+            && written.contains("allow = [\"a.test\"]")
+            && err.contains("wrote the rule but could not re-trust")
+            && !err.contains("could not save")
+            && err.contains(left)
+            && err.matches("sbx net allow").count() == usize::from(!left.is_empty());
+        if !told {
+            failed.push(format!("{args:?}: {written}\n{err}"));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// The project of an answered session that the registry cannot name is not guessed at: the rule is
+/// not saved, and what is said names the command that writes it, the rule quoted where a shell
+/// would read it otherwise, and that it is run in that project. Saved globally, the rule names its
+/// file without the registry and is written.
+#[test]
+fn a_rule_saved_for_an_unknown_project_names_the_command_to_run_there() {
+    for (scope, host, port, rule) in [
+        (&[][..], "a.test", 80, "http://a.test"),
+        (&[], "::1", 8443, "'[::1]:8443'"),
+        (&["-g"], "a.test", 80, "http://a.test"),
+    ] {
+        let fx = Project::new("net");
+        let data = fx.data_home.path().join("sbx");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("sessions"), "").unwrap();
+        let pid = std::process::id();
+        let session = StandIn::serve(
+            &fx,
+            pid,
+            &[
+                &format!("pending seq=1 port={port} waiting=3 host={host} path=/\nok\n"),
+                &format!("ok host={host} count=1\n"),
+            ],
+        );
+        let id = format!("{pid}.1");
+        let out = fx.run(&[&["net", "pending", "allow", &id, "--save"], scope].concat());
+        session.asked();
+        let err = String::from_utf8_lossy(&out.stderr);
+        let global = fx.config_home.path().join("sbx/sbx.toml");
+        let global = std::fs::read_to_string(global).unwrap_or_default();
+        let written = !scope.is_empty();
+        assert_eq!(global.contains(rule), written, "{err}{global}");
+        if written {
+            assert!(out.status.success(), "{err}");
+        } else {
+            assert_eq!(out.status.code(), Some(1), "{err}");
+            let command = format!("`sbx net allow {rule}` (run in that project)");
+            for said in ["is not known", &command] {
+                assert!(err.contains(said), "{err}");
+            }
+        }
+        assert!(!fx.proj.path().join(".sbx.toml").exists(), "{scope:?}");
+    }
+}
+
 /// `sbx net pending --save` refuses exactly what `sbx net allow` refuses, and writes nothing.
 ///
 /// The rule this path saves is composed from a destination the cage named, not from anything a user
@@ -4813,8 +4995,9 @@ fn a_command_a_rule_verb_refusal_recommends_reaches_the_refused_file() {
 /// A rule saved with an answer goes to the project of the session answered, which may not be the
 /// one the user stands in. What is said of it then names that project's file, and each command a
 /// refusal recommends reaches it from where the user stands: the posture a deny needs, the trust of
-/// a config never approved, and the config to create beside a mise file. Run in turn as a shell
-/// reads them, they let the same save pass, and the project the user stands in is left alone.
+/// a config never approved, and the config to create beside a mise file. The last one writes the
+/// rule itself, since the request answered is no longer there to answer again. Run in turn as a
+/// shell reads them, they write it, and the project the user stands in is left alone.
 #[test]
 fn a_save_into_another_project_recommends_commands_that_reach_it() {
     let pid = std::process::id();
@@ -4822,7 +5005,7 @@ fn a_save_into_another_project_recommends_commands_that_reach_it() {
         (Some("network = \"deny\"\n"), false, true, "allow"),
         (Some("network = \"deny\"\n"), false, false, "allow"),
         (Some("gpu = false\n"), false, true, "deny"),
-        (None, true, false, "deny"),
+        (None, true, false, "allow"),
     ] {
         let at = format!("{verb} over {held:?}, mise file: {mise}, trusted: {trusted}");
         let fx = Project::new("net");
@@ -4842,31 +5025,23 @@ fn a_save_into_another_project_recommends_commands_that_reach_it() {
             );
         }
         common::write_session_record(fx.data_home.path(), pid, "run", config.parent().unwrap());
-        let socket = fx
-            .data_home
-            .path()
-            .join(format!("sbx/egress/control-{pid}.sock"));
-        let save = || {
-            let _ = std::fs::remove_file(&socket);
-            let session = StandIn::serve(
-                &fx,
-                pid,
-                &[
-                    "pending seq=1 port=443 waiting=3 host=e.test path=/\nok\n",
-                    "ok host=e.test count=1\n",
-                ],
-            );
-            let out = fx.run(&["net", "pending", verb, &format!("{pid}.1"), "--save"]);
-            session.asked();
-            out
-        };
-        let mut out = save();
+        let session = StandIn::serve(
+            &fx,
+            pid,
+            &[
+                "pending seq=1 port=8443 waiting=3 host=e.test path=/\nok\n",
+                "ok host=e.test count=1\n",
+            ],
+        );
+        let out = fx.run(&["net", "pending", verb, &format!("{pid}.1"), "--save"]);
+        session.asked();
+        let said = String::from_utf8_lossy(&out.stdout);
+        let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.success(), trusted && verb == "allow", "{at}");
-        for _ in 0..3 {
-            if out.status.success() {
-                break;
-            }
-            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        if out.status.success() {
+            assert!(said.contains(&config.display().to_string()), "{at}: {said}");
+        } else {
+            assert!(!err.contains("retry"), "{at}: {err}");
             let commands: Vec<String> = err
                 .split('`')
                 .skip(1)
@@ -4874,25 +5049,17 @@ fn a_save_into_another_project_recommends_commands_that_reach_it() {
                 .filter_map(|span| match span.split(' ').next() {
                     Some("touch") => Some(span.to_string()),
                     Some("sbx") if span.starts_with("sbx trust ") => Some(format!("{span} --yes")),
-                    Some("sbx") => Some(span.to_string()),
+                    Some("sbx" | "cd") => Some(span.to_string()),
                     _ => None,
                 })
                 .collect();
-            assert!(!commands.is_empty(), "{at}: {err}");
             for command in commands {
                 run_as_a_shell_reads_it(&fx, &command, "", &at);
             }
-            out = save();
         }
-        let said = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && said.contains(&config.display().to_string()),
-            "{at}: {said}\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
         let written = std::fs::read_to_string(&config).unwrap();
         assert!(
-            written.contains(&format!("{verb} = [\"e.test\"]")),
+            written.contains(&format!("{verb} = [\"e.test:8443\"]")),
             "{at}: {written}"
         );
         assert!(

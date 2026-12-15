@@ -503,13 +503,8 @@ pub(super) fn net_add_rule(list: config::manage::EgressList, args: &[OsString]) 
         Ok(d) => d,
         Err(code) => return code,
     };
-    report_rule_write(persist_egress_rule(
-        list,
-        &rule,
-        &parsed.scope,
-        parsed.app.as_deref(),
-        &cwd,
-    ))
+    let written = persist_egress_rule(list, &rule, &parsed.scope, parsed.app.as_deref(), &cwd);
+    report_rule_write(written.map_err(|failed| (failed.code, failed.message)))
 }
 
 /// `sbx net unallow|undeny|unmute <rule> [--local|--global] [-a <app>]`: remove one egress

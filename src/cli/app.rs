@@ -106,7 +106,7 @@ fn finish_learning(name: &str, learned: &sandbox::Learned, learn: &Learning) -> 
             for rule in rules {
                 match persist_egress_rule(EgressList::Allow, rule, &learn.scope, Some(name), &cwd) {
                     Ok(msg) => lines.push(msg),
-                    Err((_, msg)) => errs.push(msg),
+                    Err(failed) => errs.push(failed.message),
                 }
             }
             Written {
