@@ -4585,10 +4585,8 @@ fn bind_mode(mode: Option<&str>) -> (bool, Option<String>) {
     }
 }
 
-/// Fold a layer's binds into `out`, requiring each to be an absolute path. A
-/// relative bind is dropped with a warning: the project is already mounted in
-/// full, so an extra bind is by definition an out-of-project path, and resolving a
-/// relative one against the working directory would be a surprise.
+/// Fold a layer's binds into `out`, each read by [`read_bind`] in the environment of the user
+/// launching sbx.
 fn apply_binds(
     out: &mut Vec<Bind>,
     mut origin: Option<(Provenance, &mut BTreeMap<PathBuf, Provenance>)>,
@@ -4596,46 +4594,64 @@ fn apply_binds(
     source: &str,
     binds: Vec<RawBind>,
 ) {
-    // A leading `~`/`$HOME`/`$XDG_RUNTIME_DIR` is expanded from the environment of the user
-    // launching sbx, so a portable config need not hard-code an absolute home path. Read once.
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     for b in binds {
-        let (raw_path, writable) = match b {
-            RawBind::Path(p) => (p, false),
-            RawBind::Detailed(t) => {
-                // A table without a `path` is skipped with a warning — never dropped the whole
-                // layer (the parse layer keeps `path` optional exactly so one such typo cannot).
-                let Some(path) = t.path else {
-                    warnings.push(format!("{source}: ignoring a bind table without a `path`"));
-                    continue;
-                };
-                let (writable, reason) = bind_mode(t.mode.as_deref());
-                if let Some(reason) = reason {
-                    warnings.push(format!("{source}: bind `{path}` {reason}"));
-                }
-                (path, writable)
-            }
+        let read = read_bind(warnings, source, b, home.as_deref(), runtime.as_deref());
+        let Some(bind) = read else {
+            continue;
         };
-        let p = match expand_bind_path(&raw_path, home.as_deref(), runtime.as_deref()) {
-            Ok(p) => p,
-            Err(reason) => {
-                warnings.push(format!("{source}: ignoring bind `{raw_path}`: {reason}"));
-                continue;
-            }
-        };
-        if p.is_absolute() {
-            // Record the layer keyed by the expanded path; [`load`] re-keys it to the canonical
-            // form when it canonicalizes, so the displayed path is the lookup key. The `Bind` and
-            // the origin entry use the same `PathBuf` so a later `raw_layer.get(&bind.path)` hits.
-            if let Some((layer, map)) = origin.as_mut() {
-                map.insert(p.clone(), *layer);
-            }
-            out.push(Bind { path: p, writable });
-        } else {
-            warnings.push(format!("{source}: ignoring non-absolute bind `{raw_path}`"));
+        // Record the layer keyed by the expanded path; [`load`] re-keys it to the canonical form
+        // when it canonicalizes, so the displayed path is the lookup key. The `Bind` and the
+        // origin entry use the same `PathBuf` so a later `raw_layer.get(&bind.path)` hits.
+        if let Some((layer, map)) = origin.as_mut() {
+            map.insert(bind.path.clone(), *layer);
         }
+        out.push(bind);
     }
+}
+
+/// Read one `binds` entry, requiring it to be an absolute path once a leading
+/// `~`/`$HOME`/`$XDG_RUNTIME_DIR` is expanded to `home` or `runtime`, so a portable config need not
+/// hard-code an absolute home path. `None`, with a warning, for one that is dropped. A relative
+/// bind is: the project is already mounted in full, so an extra bind is by definition an
+/// out-of-project path, and resolving a relative one against the working directory would be a
+/// surprise.
+fn read_bind(
+    warnings: &mut Vec<String>,
+    source: &str,
+    bind: RawBind,
+    home: Option<&Path>,
+    runtime: Option<&Path>,
+) -> Option<Bind> {
+    let (raw_path, writable) = match bind {
+        RawBind::Path(p) => (p, false),
+        RawBind::Detailed(t) => {
+            // A table without a `path` is skipped with a warning — never dropped the whole
+            // layer (the parse layer keeps `path` optional exactly so one such typo cannot).
+            let Some(path) = t.path else {
+                warnings.push(format!("{source}: ignoring a bind table without a `path`"));
+                return None;
+            };
+            let (writable, reason) = bind_mode(t.mode.as_deref());
+            if let Some(reason) = reason {
+                warnings.push(format!("{source}: bind `{path}` {reason}"));
+            }
+            (path, writable)
+        }
+    };
+    let path = match expand_bind_path(&raw_path, home, runtime) {
+        Ok(path) => path,
+        Err(reason) => {
+            warnings.push(format!("{source}: ignoring bind `{raw_path}`: {reason}"));
+            return None;
+        }
+    };
+    if !path.is_absolute() {
+        warnings.push(format!("{source}: ignoring non-absolute bind `{raw_path}`"));
+        return None;
+    }
+    Some(Bind { path, writable })
 }
 
 /// Parse a `tcp://host:port` endpoint. The port is required: a broker stands in front of one

@@ -105,6 +105,8 @@ this, since the cage could name a program there that git runs anyway, and the la
   appears in the cage too: `~/.x` is your host `~/.x` at that same path, not a directory
   under the cage's `$HOME` (`/home/sandbox`), so a program that reads its settings from
   its home does not see it there.
+- The load drops a relative path, and one that starts with another variable, with a
+  warning. `sbx config set` and `add` refuse to write either.
 
 ## Editing binds
 

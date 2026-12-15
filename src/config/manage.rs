@@ -1862,20 +1862,17 @@ fn dropped_path(notice: &str) -> &str {
 /// `packages` and `unmask`, and the `allow` and `deny` a task may not carry.
 ///
 /// What the list does not yet reach, so that the next field added is added knowingly rather than
-/// assumed covered: a `binds` entry is checked below for the command line's `:ro`/`:rw` spelling
-/// and not for the absoluteness [`super::apply_binds`] requires, so `sbx config add binds
-/// relative/dir` still commits and is still dropped at the next load; nor is a `[service]` entry
-/// held to the program it must name; a host secret is held to its source alone and not to the rest
-/// of what [`super::secrets::validate_host_secret`] checks, so a `header` that is not an HTTP token
-/// still commits and is still dropped at the next load; a bundle's `shared_credential` group is
-/// judged on the file alone, so one that overlaps a group of an app that names the bundle is left
-/// to the load that unites them; what one field of a task owes another (a `cmd` at all, a parameter
-/// and the placeholder that uses it, an `inject` and the `network` that reaches its host) is left
-/// to [`super::tasks::validate_task`], since a task written one key at a time owes it until its
-/// last key, and a write that leaves one so is told that the loader drops it ([`table_notes`]); and
-/// a `[packages]` name is not held to the charset [`super::tools::apply_packages`] admits. Each of
-/// those writes but the task's reports success and changes nothing, which is what a check here
-/// would end.
+/// assumed covered: a `[service]` entry is not held to the program it must name; a host secret is
+/// held to its source alone and not to the rest of what [`super::secrets::validate_host_secret`]
+/// checks, so a `header` that is not an HTTP token still commits and is still dropped at the next
+/// load; a bundle's `shared_credential` group is judged on the file alone, so one that overlaps a
+/// group of an app that names the bundle is left to the load that unites them; what one field of a
+/// task owes another (a `cmd` at all, a parameter and the placeholder that uses it, an `inject` and
+/// the `network` that reaches its host) is left to [`super::tasks::validate_task`], since a task
+/// written one key at a time owes it until its last key, and a write that leaves one so is told
+/// that the loader drops it ([`table_notes`]); and a `[packages]` name is not held to the charset
+/// [`super::tools::apply_packages`] admits. Each of those writes but the task's reports success and
+/// changes nothing, which is what a check here would end.
 ///
 /// A table the loader ignores whole is not judged, since no value in it costs a load anything and a
 /// refusal over one would hold every other key of the file: an inline `[bundle.<name>]` anywhere,
@@ -3312,6 +3309,14 @@ fn entry_faults(raw: &super::schema::RawConfig) -> Vec<String> {
     // grammar.
     let app_binds = raw.app.values().map(|a| &a.binds);
     for entry in std::iter::once(&raw.binds).chain(app_binds).flatten() {
+        // An entry the load drops for its form. The launch expands `~` and the two variables in
+        // its own environment, so here each stands for a directory that is always there: whether
+        // it is set where the write is made says nothing of the entry.
+        let mut dropped = Vec::new();
+        let set = Some(Path::new("/"));
+        let _ = super::read_bind(&mut dropped, "", entry.clone(), set, set);
+        dropped.retain(|note| note.starts_with(": ignoring "));
+        faults.extend(dropped_faults(&dropped));
         let super::schema::RawBind::Path(path) = entry else {
             continue;
         };
@@ -6101,6 +6106,71 @@ mod tests {
                 "{:?}",
                 written.notes
             );
+        }
+    }
+
+    /// A `binds` entry the load drops for its form is refused at the write with the load's own
+    /// reason, by `add` and by `set`, in a layer, an inline app and a profile: a relative path, a
+    /// variable no load expands, a table that names no path. A path under the user's home or
+    /// runtime directory is taken whether or not the variable is set where the write is made, since
+    /// the launch reads it in its own environment. A file already holding such an entry takes the
+    /// removal that repairs it and no other write.
+    #[test]
+    fn a_bind_the_load_would_drop_for_its_form_is_refused_at_the_write() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let _home = EnvVar::unset("HOME");
+        let _runtime = EnvVar::unset("XDG_RUNTIME_DIR");
+        let layer = home.path().join(".sbx.toml");
+        let profile = home.path().join("sbx/apps/p.toml");
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        for (path, key, head) in [
+            (&layer, "binds", ""),
+            (&layer, "app.my.binds", "[app.my]\ncmd = \"x\"\n"),
+            (&profile, "binds", "cmd = \"x\"\n"),
+        ] {
+            for (bad, why) in [
+                ("rel/x", "non-absolute bind `rel/x`"),
+                ("~alice/x", "non-absolute bind `~alice/x`"),
+                ("$FOO/x", "bind `$FOO/x`: uses an unsupported variable"),
+            ] {
+                let table = format!("[{{ path = \"{bad}\", mode = \"rw\" }}]");
+                for list in [format!("[\"/opt\", \"{bad}\"]"), table] {
+                    std::fs::write(path, head).unwrap();
+                    let said = set(path, key, &list).expect_err(&list).to_string();
+                    assert!(
+                        said.contains(why) && said.contains("dropped at load"),
+                        "{said}"
+                    );
+                    assert_eq!(std::fs::read_to_string(path).unwrap(), head, "{list}");
+                }
+                let said = add(path, key, bad).expect_err(bad).to_string();
+                assert!(said.contains(why), "{said}");
+
+                std::fs::write(path, format!("{head}binds = [\"{bad}\"]\n")).unwrap();
+                assert!(add(path, key, "/opt").is_err(), "{bad}");
+                remove(path, key, bad).unwrap_or_else(|e| panic!("{bad} taken out: {e}"));
+                add(path, key, "/opt").unwrap_or_else(|e| panic!("{bad}: the file is whole: {e}"));
+            }
+            std::fs::write(path, head).unwrap();
+            let said = set(path, key, "[{ mode = \"rw\" }]")
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(said.contains("a bind table without a `path`"), "{said}");
+            for good in [
+                "/srv",
+                "~",
+                "~/x",
+                "$HOME/x",
+                "$XDG_RUNTIME_DIR/s",
+                "/mnt/$RECYCLE.BIN",
+            ] {
+                let written = add(path, key, good).unwrap_or_else(|e| panic!("{key} {good}: {e}"));
+                assert!(written.notes.is_empty(), "{good}: {:?}", written.notes);
+            }
         }
     }
 
