@@ -2447,19 +2447,25 @@ fn an_import_says_each_fault_of_its_profile_once() {
         }
     }
 
-    // A bundle already there holds a `deny` refused for the reason an `allow` of the profile is.
-    // The profile's stops no launch, so the one that is stopped is the bundle's to answer for.
-    let fx = Project::new("app");
-    let allows = "[network]\nmode = \"deny\"\nallow = [\"a.test:99999\"]\n";
-    fx.write_bundle("tool", "deny = [\"b.test:99999\"]\n");
-    let profile = format!("cmd = \"demo\"\nuse = [\"tool\"]\n{allows}");
-    let profile = fx.catalogue("app", "demo", &profile);
-    let out = fx.run_with_path(&["app", "import"], &profile, &[]);
-    assert!(out.status.success(), "{}", text(&out));
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(naming(&err, "is refused as it stands"), 1, "{err}");
-    assert_eq!(naming(&err, &app("demo")), 1, "{err}");
-    assert_eq!(naming(&err, "app `demo`: bundle `tool`: "), 1, "{err}");
+    // A bundle already there holds a `deny` refused for the reason an entry of the profile is: an
+    // `allow`, which stops no launch, or a reservation, which stops one of its own. The bundle's is
+    // another file's to answer for either way, and is named.
+    for body in [
+        "allow = [\"a.test:99999\"]\n",
+        "[network.reserve.\"a.test:99999\"]\nby = [\"git\"]\n",
+    ] {
+        let fx = Project::new("app");
+        fx.write_bundle("tool", "deny = [\"b.test:99999\"]\n");
+        let network = format!("[network]\nmode = \"deny\"\n{body}");
+        let profile = format!("cmd = \"demo\"\nuse = [\"tool\"]\n{network}");
+        let profile = fx.catalogue("app", "demo", &profile);
+        let out = fx.run_with_path(&["app", "import"], &profile, &[]);
+        assert!(out.status.success(), "{}", text(&out));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(naming(&err, "is refused as it stands"), 1, "{err}");
+        assert_eq!(naming(&err, &app("demo")), 1, "{err}");
+        assert_eq!(naming(&err, "app `demo`: bundle `tool`: "), 1, "{err}");
+    }
 
     // The group comes short of an entry: the app imported with it and one already there both stop.
     let fx = Project::new("app");
