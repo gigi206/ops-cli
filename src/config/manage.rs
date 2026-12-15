@@ -17,6 +17,7 @@
     reason = "each `expect` re-reads an item this function classified a few lines above (`Item::Table`, `Item::Value` + inline table) and nothing between the classification and the read mutates the document: the branch it stands in is the one that classification selected"
 )]
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use super::load::ConfigShape;
@@ -1125,10 +1126,10 @@ pub(crate) fn set(path: &Path, key: &str, val: &str) -> Result<Written<SetOutcom
     // of that type at `key`, a drop the gate leaves to the loader. The string form is then written
     // when the field takes it, as it would be over a file without the key; otherwise the natural
     // form stays, and the write's note names the drop ([`written_key_notes`]).
-    if key_is_dropped(&doc, key) && validate_layer(&before, &doc, shape).is_ok() {
+    if key_is_dropped(&doc, key, shape) && validate_layer(&before, &doc, shape).is_ok() {
         let mut string = doc.clone();
         put_value(&mut string, key, Value::from(val))?;
-        if validate_layer(&before, &string, shape).is_ok() && !key_is_dropped(&string, key) {
+        if validate_layer(&before, &string, shape).is_ok() && !key_is_dropped(&string, key, shape) {
             doc = string;
         }
     }
@@ -1778,11 +1779,12 @@ fn dropped_path(notice: &str) -> &str {
 /// A table the loader ignores whole is not judged, since no value in it costs a load anything and a
 /// refusal over one would hold every other key of the file: an inline `[bundle.<name>]` anywhere,
 /// an inline `[app.<name>]` of the global config, and one whose name no app can carry. A write
-/// into one is refused for that instead ([`refuse_ignored_table`]).
+/// into one is refused for that instead ([`refuse_ignored_table`]). Nor is a key that a profile, a
+/// bundle or a group does not carry ([`as_layer`]), which the write's note names.
 fn validate_layer(before: &str, doc: &DocumentMut, shape: ConfigShape) -> Result<(), String> {
     let (mut raw, read) = read_layer(before, doc, shape)?;
     raw.app
-        .retain(|name, _| shape == ConfigShape::Layer && super::is_valid_app_name(name));
+        .retain(|name, _| shape != ConfigShape::Global && super::is_valid_app_name(name));
     if matches!(read, ReadAs::Layer | ReadAs::App(_)) {
         admit_entries(&raw).map_err(|e| crate::diag::visible(&e))?;
         admit_fs_keys(&raw).map_err(|e| crate::diag::visible(&e))?;
@@ -1821,8 +1823,10 @@ fn read_layer(
     // The drops the layer already had are not this edit's doing. A `before` that does not parse at
     // all leaves the list empty, so an edit over an unrecoverable layer is judged on its result
     // alone — repairing such a file stays possible, and leaving it broken stays refused.
-    let mut before_dropped = Vec::new();
-    let _ = super::schema::parse_layer(before.as_bytes(), &mut before_dropped);
+    let before_dropped = match before.parse::<DocumentMut>() {
+        Ok(before) => layer_drops(&before, shape),
+        Err(_) => Vec::new(),
+    };
     let mut after_dropped = Vec::new();
     // A refusal quotes the value it refuses, and `sbx config` prints it through `diag::error`,
     // which keeps line breaks. The walk covers every entry in the file, so the value may be one the
@@ -1831,7 +1835,8 @@ fn read_layer(
     // in the value cannot start a line; here rather than where it is built, so a list checked later
     // is covered without anyone remembering to. The parser's own message spans lines on purpose,
     // drawing the line at fault, so it is escaped a line at a time.
-    let raw = super::schema::parse_layer(doc.to_string().as_bytes(), &mut after_dropped)
+    let text = as_layer(doc, shape).to_string();
+    let raw = super::schema::parse_layer(text.as_bytes(), &mut after_dropped)
         .map_err(|e| crate::diag::visible_lines(&e))?;
     if let Some(notice) = after_dropped.iter().find(|notice| {
         !before_dropped
@@ -1857,6 +1862,61 @@ fn read_layer(
             .map_err(|e| whole("group file would no longer read as an egress group", e))?,
     };
     Ok((raw, read))
+}
+
+/// `doc` as it is read for a layer: each top-level key a file of its `shape` does not carry
+/// ([`is_foreign_key`]) renamed to one no layer knows. The loader ignores such a key whatever it
+/// holds, a `binds` in a bundle or a `[redact]` in a profile, so a value a layer would refuse under
+/// its name is at no fault there. It is renamed rather than taken out because a message about
+/// another key gives its line.
+fn as_layer(doc: &DocumentMut, shape: ConfigShape) -> Cow<'_, DocumentMut> {
+    if !doc.iter().any(|(name, _)| is_foreign_key(name, shape)) {
+        return Cow::Borrowed(doc);
+    }
+    let mut out = DocumentMut::new();
+    for (name, item) in doc.iter() {
+        let mut key = match is_foreign_key(name, shape) {
+            true => toml_edit::Key::new(format!("{name} (ignored)")),
+            false => toml_edit::Key::new(name),
+        };
+        if let Some(held) = doc.key(name) {
+            *key.leaf_decor_mut() = held.leaf_decor().clone();
+        }
+        out.as_table_mut().insert_formatted(&key, item.clone());
+    }
+    Cow::Owned(out)
+}
+
+/// Whether a file read as `shape` does not know the top-level key `name`: its own parser keeps the
+/// key aside, whatever it holds. Never so in a layer, whose reader is [`read_layer`]'s own.
+fn is_foreign_key(name: &str, shape: ConfigShape) -> bool {
+    if matches!(shape, ConfigShape::Global | ConfigShape::Layer) {
+        return false;
+    }
+    let mut alone = DocumentMut::new();
+    alone.insert(name, value(0));
+    let text = alone.to_string();
+    let text = text.as_bytes();
+    match shape {
+        ConfigShape::Global | ConfigShape::Layer => false,
+        ConfigShape::Profile => {
+            super::schema::parse_app(text).is_ok_and(|app| app.rest.contains_key(name))
+        }
+        ConfigShape::Bundle => {
+            super::schema::parse_bundle(text).is_ok_and(|bundle| bundle.rest.contains_key(name))
+        }
+        ConfigShape::Group => {
+            super::schema::parse_group(text).is_ok_and(|group| group.rest.contains_key(name))
+        }
+    }
+}
+
+/// The drops [`super::schema::parse_layer`] gives `doc`, read for a layer ([`as_layer`]).
+fn layer_drops(doc: &DocumentMut, shape: ConfigShape) -> Vec<String> {
+    let mut dropped = Vec::new();
+    let text = as_layer(doc, shape).to_string();
+    let _ = super::schema::parse_layer(text.as_bytes(), &mut dropped);
+    dropped
 }
 
 /// The one item a file of the config directory holds, as [`read_layer`] reads it beside the layer
@@ -2080,7 +2140,7 @@ fn written_key_notes(
     let repair = (held_at(doc, key) == Some(NotList::Value)
         && a_list_repairs(&doc.to_string(), key, shape))
     .then(|| ManageError::NotAList(key.to_string(), NotList::ValueOfAList).to_string());
-    for drop in drops_beyond(doc, &without) {
+    for drop in drops_beyond(doc, &without, shape) {
         ignored |= drop.contains(&named);
         notes.push(match &repair {
             Some(repair) => format!("{file}: {drop} — {repair}"),
@@ -2199,17 +2259,11 @@ fn removal_notes(
     (notes, ignored)
 }
 
-/// The drops [`super::schema::parse_layer`] gives `doc` beyond those it gives `without`, compared
-/// by the key path each names ([`dropped_path`]): the line a drop names moves when a key above it
-/// goes.
-fn drops_beyond(doc: &DocumentMut, without: &DocumentMut) -> Vec<String> {
-    let drops = |d: &DocumentMut| {
-        let mut dropped = Vec::new();
-        let _ = super::schema::parse_layer(d.to_string().as_bytes(), &mut dropped);
-        dropped
-    };
-    let mut bare = drops(without);
-    drops(doc)
+/// The drops `doc` gives beyond those `without` does ([`layer_drops`]), compared by the key path
+/// each names ([`dropped_path`]): the line a drop names moves when a key above it goes.
+fn drops_beyond(doc: &DocumentMut, without: &DocumentMut, shape: ConfigShape) -> Vec<String> {
+    let mut bare = layer_drops(without, shape);
+    layer_drops(doc, shape)
         .into_iter()
         .filter(|notice| {
             match bare
@@ -2228,8 +2282,8 @@ fn drops_beyond(doc: &DocumentMut, without: &DocumentMut) -> Vec<String> {
 
 /// Whether the value at `key` in `doc` is one the load drops, a drop [`drops_beyond`] the file
 /// without the key does not have.
-fn key_is_dropped(doc: &DocumentMut, key: &str) -> bool {
-    without_key(doc, key).is_some_and(|without| !drops_beyond(doc, &without).is_empty())
+fn key_is_dropped(doc: &DocumentMut, key: &str, shape: ConfigShape) -> bool {
+    without_key(doc, key).is_some_and(|without| !drops_beyond(doc, &without, shape).is_empty())
 }
 
 /// One try of an edit that [`validate_layer`] turned down: the refusal, and whether the document
@@ -7322,6 +7376,91 @@ mod tests {
                 assert!(warned, "{text}: {saved:?}");
                 assert!(unset(path, table).unwrap().outcome, "{text}");
             }
+        }
+    }
+
+    /// A top-level key a profile, a bundle or a group does not carry is ignored by the loader
+    /// whatever it holds, so a value a layer refuses under that name is written there, with the
+    /// loader's note, and holds no other edit of the file. A key the file does carry, and any key
+    /// in a layer, is still held to its type, and the refusal gives its line in the file.
+    #[test]
+    fn a_key_a_file_does_not_carry_is_held_to_no_type_of_a_layer() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _cfg = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let at = |file: &str, text: &str| {
+            let path = home.path().join("sbx").join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let (profile, bundle, group) = ("apps/p.toml", "bundles/b.toml", "net-groups/g.toml");
+        let base = |file: &str| match file {
+            "apps/p.toml" => ("cmd = \"x\"\n", "gpu", "true"),
+            "bundles/b.toml" => ("allow = [\"a.test\"]\n", "allow", "[\"b.test\"]"),
+            _ => ("entries = [\"a.test\"]\n", "entries", "[\"b.test\"]"),
+        };
+        for (file, key, value) in [
+            (bundle, "binds", "5"),
+            (bundle, "limits.tasks_max", "[1]"),
+            (bundle, "gpu", "[1]"),
+            (bundle, "fs.deny", "5"),
+            (bundle, "network.mode", "[1]"),
+            (group, "binds", "5"),
+            (group, "gpu", "[1]"),
+            (group, "secret.h.from", "5"),
+            (profile, "mise", "5"),
+            (profile, "redact.min_len", "x"),
+            (profile, "nixpkgs", "[1]"),
+            (profile, "apps", "5"),
+            (profile, "app.my.fs.denny", "1"),
+            (profile, "bundle.b.gpu", "[1]"),
+        ] {
+            let (text, other, held) = base(file);
+            let path = at(file, text);
+            let written = set(&path, key, value).unwrap_or_else(|e| panic!("{file} {key}: {e}"));
+            let root = key.split('.').next().unwrap();
+            assert!(
+                written.notes.len() == 1
+                    && written.notes[0].contains(&format!("unknown key `{root}`")),
+                "{file} {key}: {:?}",
+                written.notes
+            );
+            let beside = set(&path, other, held).unwrap_or_else(|e| panic!("{file} {key}: {e}"));
+            assert!(beside.notes.is_empty(), "{file} {key}: {:?}", beside.notes);
+            let next = if value.starts_with('[') { "[2]" } else { "7" };
+            let again = set(&path, key, next).unwrap_or_else(|e| panic!("{file} {key}: {e}"));
+            assert!(again.ignored, "{file} {key}");
+            // The same value in a layer, where the key is read.
+            if !["app", "bundle", "secret"].contains(&root) {
+                let layer = doc_at(home.path(), "");
+                assert!(set(&layer, key, value).is_err(), "{key}");
+            }
+        }
+        for (file, key, value) in [
+            (profile, "binds", "5"),
+            (profile, "gpu", "[1]"),
+            (profile, "limits.tasks_max", "[1]"),
+            (bundle, "packages", "5"),
+            (bundle, "env", "5"),
+            (bundle, "task.t.cmd", "5"),
+            (group, "entries", "5"),
+        ] {
+            let path = at(file, "");
+            assert!(set(&path, key, value).is_err(), "{file} {key}");
+        }
+        // The keys not carried stand above the one at fault, whose line stays the file's.
+        let above = "# one\nmise = 5 # two\n\n# three\n\"nixpkgs\" = [1]\n[redact]\n# four\n\
+                     min_len = \"x\"\n";
+        for (key, fault) in [
+            ("env.A", "[env]\nA = [1]\n"),
+            ("limits.tasks_max", "[limits]\n# five\ntasks_max = [1]\n"),
+        ] {
+            let text = format!("{above}{fault}");
+            let line = format!("line {}", text.lines().count());
+            let err = validate_layer("", &text.parse().unwrap(), ConfigShape::Profile).unwrap_err();
+            assert!(err.contains(key) && err.contains(&line), "{line}: {err}");
         }
     }
 
