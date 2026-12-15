@@ -2214,7 +2214,7 @@ fn unknown_notes(
     let name = crate::diag::visible(&path.file_stem().unwrap_or_default().to_string_lossy());
     let (raw, read) = read_layer(before, doc, shape).ok()?;
     Some(match read {
-        ReadAs::Layer => super::unknown_key_notes(&raw, &file, global),
+        ReadAs::Layer => super::unknown_key_notes(raw, &file, global),
         ReadAs::App(app) => super::unknown_app_key_notes(&app, &file),
         ReadAs::Bundle(bundle) => super::unknown_bundle_key_notes(&bundle, &name),
         ReadAs::Group(group) => group
@@ -6429,6 +6429,47 @@ mod tests {
                 taken.notes
             );
         }
+    }
+
+    /// A project's `[mise]` is ignored whole, since the global config alone names the engine: a
+    /// write into one is noted with the load's own warning, once, as a key that is ignored,
+    /// whatever the key and whether the write created the table. The global config's says nothing.
+    #[test]
+    fn a_write_into_a_projects_mise_table_is_noted_as_ignored() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let global = home.path().join("sbx/sbx.toml");
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        std::fs::write(&global, "").unwrap();
+        let layer = doc_at(home.path(), "");
+        let note = format!(
+            "{}: ignoring `[mise]` — the engine",
+            crate::diag::visible_path(&layer)
+        );
+        for (held, key, value) in [
+            ("gpu = true\n", "mise.engine", "nixos-25.05"),
+            ("[mise]\n", "mise.engine", "a b"),
+            ("[mise]\nengine = \"x\"\n", "mise.engine", "nixos-25.05"),
+            ("[mise]\nengine = \"x\"\n", "mise.engin", "nixos-25.05"),
+        ] {
+            std::fs::write(&layer, held).unwrap();
+            let written = set(&layer, key, value).unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert!(written.ignored, "{held:?} {key}: {:?}", written.notes);
+            assert!(
+                written.notes.len() == 1 && written.notes[0].starts_with(&note),
+                "{held:?} {key}: {:?}",
+                written.notes
+            );
+            assert!(set(&layer, "audio", "true").unwrap().notes.is_empty());
+        }
+        let written = set(&global, "mise.engine", "nixos-25.05").unwrap();
+        assert!(
+            !written.ignored && written.notes.is_empty(),
+            "{:?}",
+            written.notes
+        );
     }
 
     /// A `[distro]` table whose keys do not go together is written, since it is written one key at

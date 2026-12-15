@@ -2360,10 +2360,7 @@ fn resolve(
     if let Some((proj, _)) = &mut project
         && proj.mise.take().is_some()
     {
-        warnings.push(format!(
-            "{PROJECT_CONFIG}: ignoring `[mise]` — the engine that installs every `mise:` tool is \
-             set in the global config only, and it governs every cage"
-        ));
+        warnings.push(project_mise_ignored(PROJECT_CONFIG));
     }
     // The network posture is trusted by location at the global layer; an invalid or
     // unset value falls back to the default (the deny-by-default allowlist). The origin is
@@ -4091,21 +4088,25 @@ fn task_defaults_unread(source: &str, section: &schema::RawTaskSection) -> Optio
 /// `[network]` table's keys, its inline groups and its reservations'
 /// ([`unknown_network_key_notes`]) with the `default_methods` only an app's table sets
 /// ([`warn_if_baseline_sets_default_methods`]), each `[broker.<name>]` table
-/// ([`warn_unknown_broker_keys`]),
-/// with the `socket` and the `secret` a config other than the `global` one names there
-/// ([`project_broker_socket_ignored`], [`project_broker_secret_ignored`]), `[apps]`
-/// ([`apps::warn_apps_section`], dropped whole from the `global` config and read key by key from
-/// any other), [`warn_unknown_proc_keys`], [`warn_unknown_notify_keys`], the host secrets
+/// ([`warn_unknown_broker_keys`]), with the `socket` and the `secret` a config other than the
+/// `global` one names there ([`project_broker_socket_ignored`], [`project_broker_secret_ignored`]),
+/// `[apps]` ([`apps::warn_apps_section`], dropped whole from the `global` config and read key by
+/// key from any other), [`warn_unknown_proc_keys`], [`warn_unknown_notify_keys`], the host secrets
 /// ([`secrets::warn_unknown_secret_keys`]), the tasks and their `inject`
 /// ([`warn_unknown_task_keys`]), and each inline app's own keys and tables
 /// ([`unknown_app_key_notes`]). A table the loader ignores whole is named itself, and no key in it:
-/// an inline app of the `global` config ([`load::inline_apps_ignored`]), one whose name no app can
-/// carry in any other ([`apps::app_name_ignored`]), and an inline `[bundle.<name>]`
+/// the `[mise]` of any other config than the `global` one ([`project_mise_ignored`]), an inline app
+/// of the `global` config ([`load::inline_apps_ignored`]), one whose name no app can carry in any
+/// other ([`apps::app_name_ignored`]), and an inline `[bundle.<name>]`
 /// ([`load::inline_bundles_ignored`]). An unknown key under `[fs]` is no note: the loader stops a
 /// launch on it.
-fn unknown_key_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec<String> {
+fn unknown_key_notes(mut raw: schema::RawConfig, file: &str, global: bool) -> Vec<String> {
     let mut notes = Vec::new();
-    warn_unknown_keys(&mut notes, file, raw);
+    // Taken out, as the load takes it, so that no key in it is named.
+    if !global && raw.mise.take().is_some() {
+        notes.push(project_mise_ignored(file));
+    }
+    warn_unknown_keys(&mut notes, file, &raw);
     name_ignored_open_keys(&mut notes, file, &raw.open);
     if let Some(network) = &raw.network {
         warn_if_baseline_sets_default_methods(&mut notes, file, network);
@@ -4670,6 +4671,16 @@ fn read_bind(
 fn parse_tcp_endpoint(endpoint: &str) -> Result<BrokerTarget, String> {
     let (host, port) = crate::allowlist::parse_tcp_target(&format!("tcp://{endpoint}"))?;
     Ok(BrokerTarget::Tcp { host, port })
+}
+
+/// The note for the `[mise]` of a config other than the global one, which no load reads: the engine
+/// is declared in the global config. Written by the load and by a write that brings such a table
+/// ([`unknown_key_notes`]).
+fn project_mise_ignored(source: &str) -> String {
+    format!(
+        "{source}: ignoring `[mise]` — the engine that installs every `mise:` tool is set in the \
+         global config only, and it governs every cage"
+    )
 }
 
 /// The note for the `socket` a project's `[broker.<name>]` names, which no load reads: which host
