@@ -120,7 +120,7 @@ fn record_trust(path: &Path, yes: bool) -> ExitCode {
         Ok(d) => d,
         Err(code) => return code,
     };
-    match review_and_trust(&store_dir, path, yes) {
+    match review_and_trust(&store_dir, path, yes, &[]) {
         TrustOutcome::Recorded => {
             let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
             outln!("{}", render_trust_recorded(path, &pal));
@@ -157,14 +157,31 @@ pub(crate) enum TrustOutcome {
 /// question would attest to whatever was written while the user was reading. A config that already
 /// matches its marker grants nothing new and is re-recorded without a question. The review goes to
 /// stderr; the caller says what came of it.
-pub(crate) fn review_and_trust(store_dir: &Path, path: &Path, yes: bool) -> TrustOutcome {
+///
+/// `stops` are the refusals a launch met since the caller wrote the file. The review shows those
+/// the approval brings ([`Approval::stops`]), and each other one is noted ahead of it, or alone
+/// when there is no review to show.
+pub(crate) fn review_and_trust(
+    store_dir: &Path,
+    path: &Path,
+    yes: bool,
+    stops: &[String],
+) -> TrustOutcome {
+    let note_but = |shown: &[String]| {
+        for stop in stops.iter().filter(|stop| !shown.contains(stop)) {
+            diag::note(stop);
+        }
+    };
     let read = crate::config::safety::read_safe_bytes(path).and_then(|sbx| {
         let covered = trust::trust_inputs_for(path, &sbx)?;
         Ok((sbx, covered))
     });
     let (sbx_bytes, mise) = match read {
         Ok(read) => read,
-        Err(e) => return TrustOutcome::Failed(e),
+        Err(e) => {
+            note_but(&[]);
+            return TrustOutcome::Failed(e);
+        }
     };
     let current = trust::content_hash(&sbx_bytes, &mise);
     if trust::verdict_for_hash(store_dir, path, &current) != trust::TrustState::Trusted {
@@ -175,6 +192,10 @@ pub(crate) fn review_and_trust(store_dir: &Path, path: &Path, yes: bool) -> Trus
             .as_ref()
             .map(|(sbx, mise)| contents_of(path, sbx, mise));
         let approval = approval_of(path, before.as_ref(), &sbx_bytes, &mise);
+        note_but(match &approval {
+            Some(Ok(approval)) => &approval.stops,
+            _ => &[],
+        });
         err!(
             "{}",
             render_trust_review(path, was.as_deref(), &now, approval.as_ref(), &epal)
@@ -183,6 +204,8 @@ pub(crate) fn review_and_trust(store_dir: &Path, path: &Path, yes: bool) -> Trus
         {
             return TrustOutcome::Declined;
         }
+    } else {
+        note_but(&[]);
     }
     match trust::trust_written(store_dir, path, &sbx_bytes, &mise) {
         Ok(()) => TrustOutcome::Recorded,

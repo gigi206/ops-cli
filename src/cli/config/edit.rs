@@ -1219,14 +1219,17 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
     // safety gate, which refuses a FIFO rather than wait on it. The refusals a launch now stops on
     // come first, then what a key-writing verb would say of the file
     // ([`config::manage::edit_notes`]); a read the gate refuses is named as those verbs name it,
-    // and a file not there was not saved.
+    // and a file not there was not saved. The refusals are left to the review of a file trusted
+    // here, which says what the approval stops a launch on.
+    let reviewed = gated && trust_flag && store_dir.is_some();
+    let mut stops = Vec::new();
     match config::safety::read_safe_bytes(&path) {
         Ok(saved) => {
-            let mut stops = std::str::from_utf8(&saved)
+            stops = std::str::from_utf8(&saved)
                 .map(|text| launch.introduced(text))
                 .unwrap_or_default();
             let notes = config::manage::edit_notes(&path, &before, &saved, &mut stops);
-            for note in &stops {
+            for note in stops.iter().filter(|_| !reviewed) {
                 diag::note(note);
             }
             for note in notes {
@@ -1264,7 +1267,7 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
         // ([`crate::cli::trust::review_and_trust`]); a write landing after that read leaves a file
         // that no longer matches its marker.
         if let Err(code) = record_trust(&path, store_dir.as_deref(), "the file was saved", |dir| {
-            crate::cli::trust::review_and_trust(dir, &path, yes)
+            crate::cli::trust::review_and_trust(dir, &path, yes, &stops)
         }) {
             return code;
         }

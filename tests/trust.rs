@@ -822,6 +822,95 @@ fn a_review_names_what_the_approval_stops_a_launch_on() {
     }
 }
 
+/// `config edit --trust` says once what a launch stops on since the edit: the review says it, as
+/// part of what the approval brings, and a note says it only where the review does not. That is a
+/// refusal the contents meet whether or not they are approved, or one of contents that need no
+/// review or cannot be given one.
+#[test]
+fn an_edit_that_trusts_names_a_launch_it_stops_once() {
+    use std::os::unix::fs::PermissionsExt;
+    const REVIEW: &str = "a launch then stops: ";
+    const NOTE: &str = "sbx: note: ";
+    let bogus = "network = \"bogus\"\n";
+    let denny = "[fs]\ndenny = [\".env\"]\n";
+    let both = format!("{bogus}{denny}");
+    // What the edit saves, what was approved before it, the mode of the project's `mise.toml`, the
+    // refusal, and the line that says it.
+    for (saved, approved, mise, refusal, said_by) in [
+        (bogus, None, 0o644, "policy `bogus`", REVIEW),
+        (denny, None, 0o644, "`denny`", NOTE),
+        (&both, None, 0o644, "policy `bogus`", REVIEW),
+        (&both, None, 0o644, "`denny`", NOTE),
+        (bogus, Some(bogus), 0o644, "policy `bogus`", NOTE),
+        (bogus, None, 0o666, "policy `bogus`", NOTE),
+    ] {
+        let (state, home, proj) = (
+            TmpDir::new("trust"),
+            TmpDir::new("trust"),
+            TmpDir::new("trust"),
+        );
+        let run = |args: &[&str]| {
+            let out = sbx()
+                .args(args)
+                .current_dir(proj.path())
+                .env("XDG_CONFIG_HOME", home.path())
+                .env("XDG_STATE_HOME", state.path())
+                .env("VISUAL", "sh -c 'printf %s \"$SAVED\" > \"$1\"' sh")
+                .env("SAVED", saved)
+                .output()
+                .expect("spawn sbx");
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+        let cfg = proj.path().join(".sbx.toml");
+        let tools = proj.path().join("mise.toml");
+        std::fs::write(&tools, "").unwrap();
+        if let Some(approved) = approved {
+            std::fs::write(&cfg, approved).unwrap();
+            run(&["trust", "--yes"]);
+        }
+        std::fs::write(&cfg, "gpu = true\n").unwrap();
+        std::fs::set_permissions(&tools, std::fs::Permissions::from_mode(mise)).unwrap();
+        let err = run(&["config", "edit", "--trust", "--yes"]);
+        let naming: Vec<&str> = err
+            .lines()
+            .filter(|line| line.contains(refusal) && !line.starts_with('+'))
+            .collect();
+        assert!(
+            matches!(naming[..], [line] if line.contains(said_by)),
+            "{saved:?} after {approved:?}, {mise:o}:\n{err}"
+        );
+    }
+
+    // No review follows: the global config is trusted by its place, and with no state directory
+    // there is no store to record a trust in.
+    for (scope, stored) in [(&["-g"][..], true), (&[], false)] {
+        let (state, home, proj) = (
+            TmpDir::new("trust"),
+            TmpDir::new("trust"),
+            TmpDir::new("trust"),
+        );
+        let saved = proj.path().join("saved.toml");
+        std::fs::write(&saved, bogus).unwrap();
+        let mut cmd = sbx();
+        cmd.args(["config", "edit", "--trust", "--yes"])
+            .args(scope)
+            .current_dir(proj.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .env("VISUAL", format!("cp {}", saved.display()));
+        match stored {
+            true => cmd.env("XDG_STATE_HOME", state.path()),
+            false => cmd.env_remove("XDG_STATE_HOME").env_remove("HOME"),
+        };
+        let out = cmd.output().expect("spawn sbx");
+        let err = String::from_utf8_lossy(&out.stderr);
+        let named = err.lines().filter(|line| line.contains("policy `bogus`"));
+        assert!(
+            matches!(named.collect::<Vec<_>>()[..], [line] if line.contains(NOTE)),
+            "{scope:?}, stored: {stored}:\n{err}"
+        );
+    }
+}
+
 /// Each `config` verb that says a file waits for trust prints the command that trusts that very
 /// file: run as a shell reads it, from where the verb ran, it records the one marker the file
 /// needs. After a `-c` the project's own `.sbx.toml` beside it stays untrusted, and a space in the
