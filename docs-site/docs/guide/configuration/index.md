@@ -120,7 +120,7 @@ location**; a project `.sbx.toml` is **trusted by content**.
 | `[plugin.<name>]` | security | [`[plugin.<name>]`](../plugins/configuring) |
 | egress groups, one file per group under `net-groups/` | security (global-only) | [Egress groups](../networking/groups) |
 | tool bundles, one file per bundle under `bundles/` | security (global-only) | [bundles](bundles) |
-| `[bundle.<name>]` written inline here | ignored, with a warning naming it | [bundles](bundles) |
+| `[bundle.<name>]` written inline here | ignored, with a warning naming it; `sbx config set` and `add` refuse to write one | [bundles](bundles) |
 | `use` | security | [bundles](bundles) |
 
 A project's mise files (`[tools]`, `.tool-versions`) are a related input: see

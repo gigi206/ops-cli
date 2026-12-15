@@ -215,6 +215,12 @@ pub(crate) enum ManageError {
     /// profile is named instead. Taking such a key out is not refused: it is the repair the
     /// loader's warning names.
     GlobalInlineApp(String, &'static str),
+    /// `set` or `add` (the verb it carries) was aimed at a key under `bundle.<name>` of a config
+    /// layer, global or not: the loader reads a bundle from its own file and ignores such a table
+    /// whole ([`super::load::inline_bundles_ignored`]), so the write would report success and
+    /// change nothing a launch reads. The command that writes the bundle's file is named instead.
+    /// Taking such a key out is not refused: it is the repair the loader's warning calls for.
+    InlineBundle(String, &'static str),
     /// `set` or `add` was aimed at a key under `app.<name>` of a config layer, where `<name>` is
     /// one no app can carry ([`super::is_valid_app_name`]): the loader ignores that table whole, so
     /// the write would report success and change nothing a launch reads. `--app` refuses the same
@@ -419,6 +425,16 @@ fn command_key(key: &str, suffix: &str) -> String {
     }
 }
 
+/// The flag that has a recommended `sbx config` command name the file at `path`, one word to a
+/// shell. A path a terminal cannot show as it is is shown escaped, as every path a message names
+/// is, and a command naming it does not run as shown.
+fn file_flag(path: &Path) -> String {
+    format!(
+        " -c {}",
+        super::view::shell_word(&crate::diag::visible_path(path))
+    )
+}
+
 /// How a command a message recommends reaches the file the invocation it answers wrote: the flags
 /// each kind of command needs, from the scope and the app that invocation named. A command copied
 /// from the message without them would edit the project's `.sbx.toml` instead.
@@ -428,8 +444,7 @@ fn command_key(key: &str, suffix: &str) -> String {
 /// under `app.<name>.`. An app name is one word to a shell as the loader admits it. `sbx config
 /// edit` takes no app: a global app's profile is reached by its path. A rule verb (`sbx net`, `sbx
 /// proc`, `sbx fs`) spells the app `-a` and takes no file, so a command of one is left as it is
-/// after a `-c`. A path a terminal cannot show as it is is shown escaped, as every path a message
-/// names is, and a command naming it does not run as shown.
+/// after a `-c` ([`file_flag`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Reach {
     /// After `sbx config set`, `add`, `rm` or `unset`.
@@ -443,12 +458,6 @@ pub(crate) struct Reach {
 impl Reach {
     /// The flags for an invocation that named `scope` and `app`, and wrote `path`.
     pub(crate) fn of(scope: &Scope, app: Option<&str>, path: &Path) -> Self {
-        let file = |p: &Path| {
-            format!(
-                " -c {}",
-                super::view::shell_word(&crate::diag::visible_path(p))
-            )
-        };
         match (scope, app) {
             (Scope::Local, None) => Reach {
                 rule: Some(String::new()),
@@ -465,12 +474,12 @@ impl Reach {
             },
             (Scope::Global, Some(name)) => Reach {
                 config: format!(" --app {name} -g"),
-                edit: file(path),
+                edit: file_flag(path),
                 rule: Some(format!(" -a {name} -g")),
             },
             (Scope::File(p), _) => Reach {
-                config: file(p),
-                edit: file(p),
+                config: file_flag(p),
+                edit: file_flag(p),
                 rule: None,
             },
         }
@@ -500,8 +509,8 @@ impl Reach {
 
     /// The flags the command quoted as `span` takes: none when it is no command of a kind
     /// [`Reach`] knows (a rule verb is one that writes a rule; `sbx net groups import` takes no
-    /// scope), or when it already names the file it writes, as the profile command of
-    /// [`ManageError::GlobalInlineApp`] does.
+    /// scope), or when it already names the file it writes, as the commands of
+    /// [`ManageError::GlobalInlineApp`] and [`ManageError::InlineBundle`] do.
     fn flags_for(&self, span: &str) -> &str {
         let words: Vec<&str> = span.split(' ').collect();
         let scoped = |w: &&str| {
@@ -687,6 +696,33 @@ impl std::fmt::Display for ManageError {
                 };
                 if let Some(command) = command {
                     write!(f, ", which `{command}` writes")?;
+                }
+                write!(f, "; nothing was written")
+            }
+            ManageError::InlineBundle(key, verb) => {
+                let segments = split_key(key).unwrap_or_default();
+                let name = segments.get(1).map(String::as_str).unwrap_or_default();
+                let table = super::schema::render_path(&segments[..segments.len().min(2)]);
+                write!(
+                    f,
+                    "{k} would write an inline [{table}], which the loader ignores whole in every \
+                     config — a bundle lives as a file beside the global config, under {dir}/",
+                    k = crate::diag::visible(key),
+                    table = crate::diag::visible(&table),
+                    dir = super::BUNDLES_DIR
+                )?;
+                if super::is_valid_bundle_name(name) {
+                    write!(f, "{name}.toml")?;
+                    let rest = super::schema::render_path(segments.get(2..).unwrap_or_default());
+                    if let (false, Some(dir)) = (rest.is_empty(), super::load::bundles_dir()) {
+                        write!(
+                            f,
+                            ", which `sbx config {verb} {} {}{}` writes",
+                            command_key(&rest, ""),
+                            if *verb == "add" { "<entry>" } else { "<value>" },
+                            file_flag(&dir.join(format!("{name}.toml")))
+                        )?;
+                    }
                 }
                 write!(f, "; nothing was written")
             }
@@ -905,11 +941,11 @@ pub(crate) fn keys_for(
     let Ok(doc) = read_or_empty(path) else {
         return Vec::new();
     };
-    // `set` and `add` refuse a key of an app table the loader ignores whole, so none is offered to
-    // them there.
+    // `set` and `add` refuse a key of a table the loader ignores whole, so none is offered to them
+    // there.
     let refused = |key: &str| {
         matches!(verb, KeyVerb::Set | KeyVerb::Add)
-            && refuse_ignored_app_table(path, key, "set").is_err()
+            && refuse_ignored_table(path, key, "set").is_err()
     };
     let root = match under {
         None => Some(doc.as_table() as &dyn TableLike),
@@ -1021,29 +1057,29 @@ pub(crate) enum SetOutcome {
     Unchanged,
 }
 
-/// Refuse a write of `key` into `path` when the key is under an `app.<name>` table the loader
-/// ignores whole. In the global config that is any of them ([`ManageError::GlobalInlineApp`]),
-/// whichever scope named the file: `-g`, or `-c` with the global config's path, which `--app
-/// <name>` addresses inline. In another layer it is one whose name no app can carry
-/// ([`ManageError::UnusableAppName`]). A file read as one app, bundle or group holds no such table:
-/// `app` is a key it does not know, which the write's note says.
-fn refuse_ignored_app_table(path: &Path, key: &str, verb: &'static str) -> Result<(), ManageError> {
+/// Refuse a write of `key` into `path` when the key is under a table the loader ignores whole. An
+/// `app.<name>` table is one in the global config, whatever its name
+/// ([`ManageError::GlobalInlineApp`]) and whichever scope named the file: `-g`, or `-c` with the
+/// global config's path, which `--app <name>` addresses inline. In another layer it is one when no
+/// app can carry its name ([`ManageError::UnusableAppName`]). A `bundle.<name>` table is one in
+/// every layer ([`ManageError::InlineBundle`]). A file read as one app, bundle or group holds no
+/// such table: `app` and `bundle` are keys it does not know, which the write's note says.
+fn refuse_ignored_table(path: &Path, key: &str, verb: &'static str) -> Result<(), ManageError> {
     let segments = split_key(key)?;
-    let [app, name, ..] = segments.as_slice() else {
+    let [table, name, ..] = segments.as_slice() else {
         return Ok(());
     };
-    if app != "app" {
-        return Ok(());
+    let key = || key.to_string();
+    match (table.as_str(), super::load::config_shape(path)) {
+        ("app", ConfigShape::Global) => Err(ManageError::GlobalInlineApp(key(), verb)),
+        ("app", ConfigShape::Layer) if !super::is_valid_app_name(name) => {
+            Err(ManageError::UnusableAppName(key()))
+        }
+        ("bundle", ConfigShape::Global | ConfigShape::Layer) => {
+            Err(ManageError::InlineBundle(key(), verb))
+        }
+        _ => Ok(()),
     }
-    if super::load::is_global_config(path) {
-        return Err(ManageError::GlobalInlineApp(key.to_string(), verb));
-    }
-    if !super::is_valid_app_name(name)
-        && super::load::config_shape(path) == super::load::ConfigShape::Layer
-    {
-        return Err(ManageError::UnusableAppName(key.to_string()));
-    }
-    Ok(())
 }
 
 /// Set a value at a dotted key, preserving the rest of the file. Creates the file and any
@@ -1061,7 +1097,7 @@ fn refuse_ignored_app_table(path: &Path, key: &str, verb: &'static str) -> Resul
 /// reverting to open egress), so this fails closed and loud rather than reporting success over a
 /// broken file.
 pub(crate) fn set(path: &Path, key: &str, val: &str) -> Result<Written<SetOutcome>, ManageError> {
-    refuse_ignored_app_table(path, key, "set")?;
+    refuse_ignored_table(path, key, "set")?;
     let writing = hold_for_write(path)?;
     let (mut doc, existed) = read_existing(path)?;
     // Rendered rather than read off disk, so the comparison below asks the question that matters —
@@ -1164,7 +1200,7 @@ fn commit(
 /// (paths, hosts, syscall tokens, key names) except `forward` (ports) and `binds` (which also takes
 /// tables) — the layer validation catches the mismatch and refuses, rather than this guessing.
 pub(crate) fn add(path: &Path, key: &str, entry: &str) -> Result<Written<bool>, ManageError> {
-    refuse_ignored_app_table(path, key, "add")?;
+    refuse_ignored_table(path, key, "add")?;
     if let Some(verb) = rule_list_verb(key) {
         return Err(ManageError::UseRuleVerb(key.to_string(), verb));
     }
@@ -1738,8 +1774,15 @@ fn dropped_path(notice: &str) -> &str {
 /// still does; and a `[packages]` name is not held to the charset [`super::tools::apply_packages`]
 /// admits. Each of those writes reports success and changes nothing, which is what a check here
 /// would end.
+///
+/// A table the loader ignores whole is not judged, since no value in it costs a load anything and a
+/// refusal over one would hold every other key of the file: an inline `[bundle.<name>]` anywhere,
+/// an inline `[app.<name>]` of the global config, and one whose name no app can carry. A write
+/// into one is refused for that instead ([`refuse_ignored_table`]).
 fn validate_layer(before: &str, doc: &DocumentMut, shape: ConfigShape) -> Result<(), String> {
-    let (raw, read) = read_layer(before, doc, shape)?;
+    let (mut raw, read) = read_layer(before, doc, shape)?;
+    raw.app
+        .retain(|name, _| shape == ConfigShape::Layer && super::is_valid_app_name(name));
     if matches!(read, ReadAs::Layer | ReadAs::App(_)) {
         admit_entries(&raw).map_err(|e| crate::diag::visible(&e))?;
         admit_fs_keys(&raw).map_err(|e| crate::diag::visible(&e))?;
@@ -1802,7 +1845,7 @@ fn read_layer(
     };
     let text = doc.to_string();
     let read = match shape {
-        ConfigShape::Layer => ReadAs::Layer,
+        ConfigShape::Global | ConfigShape::Layer => ReadAs::Layer,
         ConfigShape::Profile => super::schema::parse_app(text.as_bytes())
             .map(|app| ReadAs::App(Box::new(app)))
             .map_err(|e| whole("profile would no longer read as an app", e))?,
@@ -1887,7 +1930,7 @@ fn unknown_notes(
     shape: ConfigShape,
 ) -> Option<Vec<String>> {
     let file = crate::diag::visible_path(path);
-    let global = super::load::is_global_config(path);
+    let global = shape == ConfigShape::Global;
     // A bundle and a group are keyed by the file stem, the name the loader's own note gives them.
     let name = crate::diag::visible(&path.file_stem().unwrap_or_default().to_string_lossy());
     let (raw, read) = read_layer(before, doc, shape).ok()?;
@@ -1911,7 +1954,7 @@ fn table_notes(path: &Path, before: &str, doc: &DocumentMut, shape: ConfigShape)
     let file = crate::diag::visible_path(path);
     match read_layer(before, doc, shape) {
         Ok((raw, ReadAs::Layer)) => {
-            super::ignored_table_notes(&raw, &file, super::load::is_global_config(path))
+            super::ignored_table_notes(&raw, &file, shape == ConfigShape::Global)
         }
         Ok((_, ReadAs::App(app))) => super::apps::contract_ignored(&app, &file)
             .into_iter()
@@ -2138,8 +2181,8 @@ fn without_what_it_holds(doc: &DocumentMut, key: &str) -> Option<DocumentMut> {
 /// `before`, and whether the load ignored what it took out at `key` ([`Written::ignored`]). It
 /// introduces a note where what is left is read otherwise: a `contract` whose `cmd` is gone, or the
 /// keys of a table another key had the load pass over. The load ignored the key exactly when a
-/// write that put it back would be ignored, and an inline `groups` table whatever it held, since
-/// the load leaves that one out whole ([`super::is_inline_groups_table`]).
+/// write that put it back would be ignored, and an inline `groups` or `bundle` table whatever it
+/// held, since the load leaves those out whole ([`super::is_table_left_out_whole`]).
 fn removal_notes(
     path: &Path,
     before: &str,
@@ -2148,8 +2191,8 @@ fn removal_notes(
     shape: ConfigShape,
 ) -> (Vec<String>, bool) {
     let notes = introduced_notes(path, before, doc, shape);
-    let groups = split_key(key).is_ok_and(|segments| super::is_inline_groups_table(&segments));
-    let ignored = groups
+    let unread = split_key(key).is_ok_and(|segments| super::is_table_left_out_whole(&segments));
+    let ignored = unread
         || before
             .parse::<DocumentMut>()
             .is_ok_and(|was| written_key_notes(path, true, &doc.to_string(), &was, key, shape).1);
@@ -2472,7 +2515,7 @@ enum Secrets<'a> {
 }
 
 /// The places a parsed layer holds a `[secret]` and a `[task]` section, by the key path that
-/// addresses each: the top level, every app and every bundle.
+/// addresses each: the top level and every app.
 type SectionScope<'a> = (
     Vec<&'a str>,
     Option<&'a super::schema::RawSecretSection>,
@@ -2489,13 +2532,6 @@ fn section_scopes(raw: &super::schema::RawConfig) -> Vec<SectionScope<'_>> {
             vec!["app", name.as_str()],
             app.secret.as_ref(),
             app.task.as_ref(),
-        )
-    }));
-    out.extend(raw.bundle.iter().map(|(name, bundle)| {
-        (
-            vec!["bundle", name.as_str()],
-            bundle.secret.as_ref(),
-            bundle.task.as_ref(),
         )
     }));
     out
@@ -4555,6 +4591,14 @@ mod tests {
 
     fn doc_at(dir: &Path, body: &str) -> PathBuf {
         let p = dir.join(".sbx.toml");
+        std::fs::write(&p, body).unwrap();
+        p
+    }
+
+    /// The file of a bundle `b` holding `body`, under the config home `home`.
+    fn bundle_at(home: &Path, body: &str) -> PathBuf {
+        let p = home.join("sbx/bundles/b.toml");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, body).unwrap();
         p
     }
@@ -7081,7 +7125,8 @@ mod tests {
             }
         }
         // A contract the load keeps is written without a note, and one with no `cmd` beside it is
-        // told what it lacks. The global config reads no inline app, so its contract is not named.
+        // told what it lacks. The global config reads no inline app, so the app is named there and
+        // not its contract.
         let layer = doc_at(home.path(), "[app.my]\ncmd = \"my\"\n");
         let written = set(&layer, "app.my.contract.arg", "--sum").unwrap();
         assert!(written.notes.is_empty(), "{:?}", written.notes);
@@ -7095,7 +7140,10 @@ mod tests {
         let global = home.path().join("sbx/sbx.toml");
         let inline = inline.replace("--sum", "sum");
         let notes = edit_notes(&global, "", inline.as_bytes(), &mut Vec::new());
-        assert!(notes.is_empty(), "{notes:?}");
+        assert!(
+            notes.len() == 1 && notes[0].contains("an inline [app.my]"),
+            "{notes:?}"
+        );
     }
 
     /// A key under an app name the loader refuses is refused in a config layer, whose load ignores
@@ -7203,6 +7251,163 @@ mod tests {
         assert!(offered(KeyVerb::Unset).contains(&"app.-x.cmd".to_string()));
         assert!(remove(&p, "app.-x.binds", "/opt").unwrap().outcome);
         assert!(unset(&p, "app.-x").unwrap().outcome);
+    }
+
+    /// A table the load ignores whole holds no other key of its file to a rule of its own: a fault
+    /// in an inline bundle, an inline app of the global config or one whose name no app can carry
+    /// refuses no edit beside it, through `set` as through the editor, and the note names the table
+    /// with the load's own warning rather than a key in it. The same fault in an app the load reads
+    /// still refuses the edit.
+    #[test]
+    fn a_fault_in_a_table_the_load_ignores_whole_refuses_no_other_edit() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let (home, data, state) = (TmpDir::new(), TmpDir::new(), TmpDir::new());
+        let _cfg = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+        let _state = EnvVar::set("XDG_STATE_HOME", state.path());
+        let proj = home.path().join("proj");
+        let (global, project) = (home.path().join("sbx/sbx.toml"), proj.join(".sbx.toml"));
+        std::fs::create_dir_all(home.path().join("sbx/apps")).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(home.path().join("sbx/apps/held.toml"), "cmd = \"x\"\n").unwrap();
+        let faults = [
+            "[T.fs]\ndenny = 1\n",
+            "[T.task.t]\ncmd = [\"\"]\n",
+            "[T.secret.\"h.test\"]\nheader = \"X\"\n",
+            "[T.limits]\ntasks_max = \"x\"\n",
+            "[T.network]\nallow = [\"bad!!!\"]\n",
+        ];
+        let rows = [
+            (&global, "app.my", "[app.my]", true),
+            (
+                &global,
+                "app.held",
+                "apps/held.toml already provides it",
+                true,
+            ),
+            (&global, "app.\"a/b\"", "[app.a/b]", true),
+            (&global, "bundle.b", "[bundle.b]", true),
+            (&project, "app.\"a/b\"", "ignoring app `a/b`", true),
+            (&project, "bundle.b", "ignoring `[bundle.*]`", true),
+            (&project, "app.my", "", false),
+        ];
+        for (path, table, said, ignored) in rows {
+            for fault in faults {
+                let _ = std::fs::remove_file(&global);
+                let _ = std::fs::remove_file(&project);
+                let text = fault.replace('T', table);
+                let saved = edit_notes(path, "", text.as_bytes(), &mut Vec::new());
+                std::fs::write(path, &text).unwrap();
+                let wrote = set(path, "gpu", "true");
+                if !ignored {
+                    assert!(
+                        matches!(wrote, Err(ManageError::LayerRefused(_))),
+                        "{text}: {:?}",
+                        wrote.map(|w| w.notes)
+                    );
+                    continue;
+                }
+                let wrote = wrote.unwrap_or_else(|e| panic!("{text}: {e}"));
+                assert!(wrote.notes.is_empty(), "{text}: {:?}", wrote.notes);
+                assert!(
+                    saved.len() == 1 && saved[0].contains(said),
+                    "{text}: {saved:?}"
+                );
+                let warned = super::super::load(&proj).warnings;
+                let warned = warned.iter().any(|w| {
+                    let file = crate::diag::visible_path(path);
+                    saved[0].replace(&file, ".sbx.toml") == *w || saved[0] == *w
+                });
+                assert!(warned, "{text}: {saved:?}");
+                assert!(unset(path, table).unwrap().outcome, "{text}");
+            }
+        }
+    }
+
+    /// A key under an inline `bundle.<name>` is refused in every config layer, none of which reads
+    /// one, and the refusal names the command that writes the bundle's file, which writes the key
+    /// there. Taking an inline bundle out stays open, completion offers each verb the keys it
+    /// takes, and a bundle's own file is written.
+    #[test]
+    fn a_key_of_an_inline_bundle_is_refused_in_every_layer() {
+        let _lock = crate::testutil::env_lock();
+        let tmp = crate::testutil::TmpDir::new();
+        let home = tmp.path().join("a b");
+        let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", &home);
+        let file = home.join("sbx/bundles/b.toml");
+        let quoted = format!("'{}'", file.display());
+        let write = |verb: &str, path: &Path, key: &str, value: &str| match verb {
+            "set" => set(path, key, value).map(drop),
+            _ => add(path, key, value).map(drop),
+        };
+        for path in [
+            home.join("sbx/sbx.toml"),
+            tmp.path().join(".sbx.toml"),
+            tmp.path().join("x.toml"),
+        ] {
+            for (verb, key, value, command, rest) in [
+                (
+                    "set",
+                    "bundle.b.packages.jq",
+                    "nix:jq",
+                    Some("set packages.jq <value>"),
+                    "packages.jq",
+                ),
+                (
+                    "add",
+                    "bundle.b.allow",
+                    "a.test",
+                    Some("add allow <entry>"),
+                    "allow",
+                ),
+                (
+                    "set",
+                    r#"bundle.b.secret."h.test".from"#,
+                    "env://X",
+                    Some(r#"set 'secret."h.test".from' <value>"#),
+                    r#"secret."h.test".from"#,
+                ),
+                ("set", "bundle.b", "x", None, ""),
+                ("set", r#"bundle."a/b".gpu"#, "true", None, ""),
+            ] {
+                let err = write(verb, &path, key, value).unwrap_err();
+                assert!(matches!(err, ManageError::InlineBundle(..)), "{key}: {err}");
+                assert!(!path.exists(), "{key}: nothing is written");
+                let said = err.to_string();
+                let Some(command) = command else {
+                    assert!(!said.contains("`sbx"), "{key}: {said}");
+                    continue;
+                };
+                let command = format!("`sbx config {command} -c {quoted}`");
+                assert!(said.contains(&command), "{key}: {said}");
+                assert_eq!(
+                    Reach::of(&Scope::Global, None, &path).commands_in(&said),
+                    said
+                );
+                write(verb, &file, rest, value).unwrap_or_else(|e| panic!("{rest}: {e}"));
+                assert!(read_or_empty(&file).unwrap().to_string().contains(value));
+            }
+            let held = "[bundle.b]\nallow = [\"a.test\"]\npackages = { jq = \"nix:jq\" }\n";
+            std::fs::write(&path, held).unwrap();
+            let offered = |verb| keys_for(&path, None, verb, "bundle.");
+            assert!(offered(KeyVerb::Set).is_empty());
+            assert!(offered(KeyVerb::Add).is_empty());
+            assert_eq!(offered(KeyVerb::Remove), ["bundle.b.allow"]);
+            assert!(offered(KeyVerb::Unset).contains(&"bundle.b.packages.jq".to_string()));
+            assert!(remove(&path, "bundle.b.allow", "a.test").unwrap().outcome);
+            let taken = unset(&path, "bundle.b.packages.jq").unwrap();
+            assert!(taken.outcome && taken.ignored, "{}", path.display());
+            for (held, key) in [
+                ("[bundle.b]\nallow = [\"a.test\"]\n", "bundle.b"),
+                ("[bundle.b]\nallow = [\"a.test\"]\n", "bundle"),
+                ("[bundle.b]\ndeny = []\n[bundle.c]\ndeny = []\n", "bundle.b"),
+            ] {
+                std::fs::write(&path, held).unwrap();
+                let taken = unset(&path, key).unwrap();
+                assert!(taken.outcome && taken.ignored, "{key} of {held}");
+            }
+        }
     }
 
     #[test]
@@ -8095,11 +8300,6 @@ mod tests {
                 "`app.a.task.t.timeout`",
             ),
             (
-                "[bundle.b.task.t]\ncmd = [\"true\"]\nmax_output = \"0\"\n".to_string(),
-                ConfigShape::Layer,
-                "`bundle.b.task.t.max_output`",
-            ),
-            (
                 "[task.defaults]\ntimeout = \"bogus\"\n".to_string(),
                 ConfigShape::Layer,
                 "`task.defaults.timeout`",
@@ -8143,6 +8343,10 @@ mod tests {
             ),
             (
                 "[app.a.task.defaults]\ntimeout = \"bogus\"\n".to_string(),
+                ConfigShape::Layer,
+            ),
+            (
+                "[bundle.b.task.t]\ncmd = [\"true\"]\nmax_output = \"0\"\n".to_string(),
                 ConfigShape::Layer,
             ),
         ] {
@@ -9364,17 +9568,24 @@ mod tests {
     /// that already holds such a `from` is refused for it as it stands, and the repair passes.
     #[test]
     fn a_from_the_file_alone_shows_unreadable_is_refused_with_the_loaders_reason() {
+        let _lock = crate::testutil::env_lock();
         let tmp = crate::testutil::TmpDir::new();
-        let base = "[task.t]\ncmd = [\"true\"]\n[app.my]\ncmd = \"my\"\n[app.my.task.t]\n\
-                    cmd = [\"true\"]\n[bundle.b.task.t]\ncmd = [\"true\"]\n";
+        let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", tmp.path());
+        let layer = "[task.t]\ncmd = [\"true\"]\n[app.my]\ncmd = \"my\"\n[app.my.task.t]\n\
+                     cmd = [\"true\"]\n";
+        let bundle = "[task.t]\ncmd = [\"true\"]\n";
         let tables = [
-            r#"secret."h.example""#,
-            r#"task.t.inject."h.example""#,
-            r#"app.my.secret."h.example""#,
-            r#"app.my.task.t.inject."h.example""#,
-            r#"bundle.b.secret."h.example""#,
-            r#"bundle.b.task.t.inject."h.example""#,
+            (layer, r#"secret."h.example""#),
+            (layer, r#"task.t.inject."h.example""#),
+            (layer, r#"app.my.secret."h.example""#),
+            (layer, r#"app.my.task.t.inject."h.example""#),
+            (bundle, r#"secret."h.example""#),
+            (bundle, r#"task.t.inject."h.example""#),
         ];
+        let at = |text: &str| match text == bundle {
+            true => bundle_at(tmp.path(), text),
+            false => doc_at(tmp.path(), text),
+        };
         let refusals = [
             ("env:Y", "needs a scheme"),
             ("[]", "`from` is an empty list"),
@@ -9387,10 +9598,10 @@ mod tests {
             ("file://relative/path", "must be an absolute path"),
             ("sops://#k", "a sops source needs a file path"),
         ];
-        for table in tables {
+        for (base, table) in tables {
             let key = format!("{table}.from");
             for (value, why) in refusals {
-                let p = doc_at(tmp.path(), base);
+                let p = at(base);
                 let err = set(&p, &key, value).unwrap_err();
                 let said = err.to_string();
                 assert!(said.contains(why), "{key} = {value}: {said}");
@@ -9409,7 +9620,7 @@ mod tests {
                 );
             }
             // A scheme no built-in resolver claims is the installed plugins' to answer.
-            let p = doc_at(tmp.path(), base);
+            let p = at(base);
             set(&p, &key, "vault://x").expect("a plugin's scheme is not read here");
         }
         // The array-of-tables form is read entry by entry, and a file that holds such a `from` is
@@ -9489,8 +9700,8 @@ mod tests {
             set(&p, meant, val).expect(meant);
             assert_eq!(hosts(&p, app), [host], "{meant}:\n{}", read(&p));
         }
-        // The same refusal for every other table of host secrets the loader reads: a task's
-        // `inject`, at the top level and under an app, and a bundle's `[secret]`.
+        // The same refusal for every other table of host secrets the loader reads in a layer: a
+        // task's `inject`, at the top level and under an app.
         for (key, meant) in [
             (
                 "task.t.inject.h.example.from",
@@ -9499,10 +9710,6 @@ mod tests {
             (
                 "app.demo.task.t.inject.h.example.from",
                 r#"app.demo.task.t.inject."h.example".from"#,
-            ),
-            (
-                "bundle.b.secret.h.example.from",
-                r#"bundle.b.secret."h.example".from"#,
             ),
         ] {
             let p = doc_at(tmp.path(), "");

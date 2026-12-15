@@ -169,14 +169,8 @@ fn load_layers(
     let mut fold = BundleFold::default();
     expand_bundles(&mut global.app, &bundles, &mut fold, FoldLayer::Profile);
     if let Some((raw, state, _)) = project.as_mut() {
-        if !raw.bundle.is_empty() {
-            warnings.push(
-                "ignoring `[bundle.*]` in the project config: bundles are honored only from the \
-                 global config — bring it in with `sbx bundle import` and reference it with `use`"
-                    .to_string(),
-            );
-            raw.bundle.clear();
-        }
+        warnings.extend(inline_bundles_ignored(&raw.bundle, false));
+        raw.bundle.clear();
         // `use` is a *security* field: a bundle carries egress rules and credentials from the
         // trusted global config, so letting an untrusted project name one would let it graft that
         // reach onto its own app. An untrusted layer is simply not folded — the `uses` list is
@@ -1165,7 +1159,9 @@ pub(crate) fn is_profile_file(path: &Path) -> bool {
 /// ([`config_shape`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConfigShape {
-    /// A config layer: the global `sbx.toml`, a project's `.sbx.toml`, any other `-c` file.
+    /// The global `sbx.toml`, a config layer that reads no inline `[app.<name>]` table.
+    Global,
+    /// Any other config layer: a project's `.sbx.toml`, or another `-c` file.
     Layer,
     /// A global app's profile, a file of [`profiles_dir`], read as one app.
     Profile,
@@ -1177,10 +1173,12 @@ pub(crate) enum ConfigShape {
 
 /// What the loader reads `path` as: a file of `apps/`, `bundles/` or `net-groups/` beside the
 /// global config is the one app, bundle or egress group it holds, read whole or dropped whole, and
-/// any other file a config layer. Asked of the directory the path resolves to, as
-/// [`is_profile_file`] asks it.
+/// any other file a config layer, the global one or not. Asked of the directory the path resolves
+/// to, as [`is_profile_file`] asks it.
 pub(crate) fn config_shape(path: &Path) -> ConfigShape {
-    if is_profile_file(path) {
+    if is_global_config(path) {
+        ConfigShape::Global
+    } else if is_profile_file(path) {
         ConfigShape::Profile
     } else if in_config_dir(bundles_dir(), path) {
         ConfigShape::Bundle
@@ -1207,11 +1205,7 @@ pub(crate) fn is_global_config(path: &Path) -> bool {
 /// reports trust answers such a file as trusted by location rather than write a marker no reader
 /// consults, or report a gate a launch never stops at.
 pub(crate) fn trusted_by_location(path: &Path) -> bool {
-    is_global_config(path)
-        || matches!(
-            config_shape(path),
-            ConfigShape::Profile | ConfigShape::Bundle | ConfigShape::Group
-        )
+    config_shape(path) != ConfigShape::Layer
 }
 
 /// Whether `path` carries the name of a project's config, [`PROJECT_CONFIG`]. Such a file is the
@@ -1769,7 +1763,7 @@ fn describe_secret_source(s: &RawHostSecret) -> String {
 /// Delegates to [`read_profile_apps_from`] with the resolved [`profiles_dir`]; the split keeps the
 /// directory-reading logic unit-testable against an arbitrary directory, without depending on the
 /// process environment.
-fn read_profile_apps(warnings: &mut Vec<String>) -> BTreeMap<String, RawApp> {
+pub(super) fn read_profile_apps(warnings: &mut Vec<String>) -> BTreeMap<String, RawApp> {
     match profiles_dir() {
         Some(dir) => read_profile_apps_from(&dir, warnings),
         None => BTreeMap::new(),
@@ -2043,13 +2037,7 @@ fn merge_config_dirs(
     groups: BTreeMap<String, Vec<String>>,
     warnings: &mut Vec<String>,
 ) {
-    for name in global.bundle.keys() {
-        warnings.push(format!(
-            "{}: an inline [bundle.{name}] in {GLOBAL_CONFIG} is ignored — a bundle lives as a \
-             file under {BUNDLES_DIR}/<name>.toml",
-            bundle_source(name)
-        ));
-    }
+    warnings.extend(inline_bundles_ignored(&global.bundle, true));
     global.bundle = bundles;
     for name in take_net_groups(&mut global.network).keys() {
         warnings.push(inline_group_ignored(GLOBAL_CONFIG, name));
@@ -2708,10 +2696,24 @@ pub(super) fn merge_profile_apps(
     profiles: BTreeMap<String, RawApp>,
     warnings: &mut Vec<String>,
 ) {
+    warnings.extend(inline_apps_ignored(&global.app, &profiles));
+    global.app.clear();
+    for (name, app) in profiles {
+        global.app.insert(name, app);
+    }
+}
+
+/// The warning for each inline `[app.<name>]` of the global config's `inline` table, which the load
+/// ignores whole ([`merge_profile_apps`]), given the `profiles` that loaded.
+pub(super) fn inline_apps_ignored(
+    inline: &BTreeMap<String, RawApp>,
+    profiles: &BTreeMap<String, RawApp>,
+) -> Vec<String> {
     let apps_dir = profiles_dir()
         .map(|d| d.display().to_string())
         .unwrap_or_else(|| format!("<config>/{PROFILES_DIR}"));
-    for name in global.app.keys() {
+    let mut notes = Vec::new();
+    for name in inline.keys() {
         // Three shapes of the forbidden state need different remedies. When a profile of the same
         // name was loaded it is the one that runs, so the inline block is pure dead weight — say to
         // delete it. When it is there and was not, it is what has to be fixed. Otherwise the inline
@@ -2734,16 +2736,42 @@ pub(super) fn merge_profile_apps(
                  the inline [app.{name}] from {GLOBAL_CONFIG}"
             )
         };
-        warnings.push(format!(
+        notes.push(format!(
             "app `{name}`: an inline [app.{name}] in {GLOBAL_CONFIG} is forbidden — global apps \
              live as profile files under {PROFILES_DIR}/<name>.toml. The inline declaration is \
              ignored; {remedy}."
         ));
     }
-    global.app.clear();
-    for (name, app) in profiles {
-        global.app.insert(name, app);
+    notes
+}
+
+/// The warning for the inline `[bundle.<name>]` tables `inline` of a layer, each of which the load
+/// ignores whole: a bundle is read from its own file under [`bundles_dir`]. The `global` config's
+/// are named one by one, another layer's in one warning.
+pub(super) fn inline_bundles_ignored(
+    inline: &BTreeMap<String, RawBundle>,
+    global: bool,
+) -> Vec<String> {
+    if global {
+        return inline
+            .keys()
+            .map(|name| {
+                format!(
+                    "{}: an inline [bundle.{name}] in {GLOBAL_CONFIG} is ignored — a bundle lives \
+                     as a file under {BUNDLES_DIR}/<name>.toml",
+                    bundle_source(name)
+                )
+            })
+            .collect();
     }
+    if inline.is_empty() {
+        return Vec::new();
+    }
+    vec![
+        "ignoring `[bundle.*]` in the project config: bundles are honored only from the global \
+         config — bring it in with `sbx bundle import` and reference it with `use`"
+            .to_string(),
+    ]
 }
 
 /// Produce the portable profile bytes for `name`, for `sbx app export`. An **imported profile**

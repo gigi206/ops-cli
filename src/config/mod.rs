@@ -3865,10 +3865,11 @@ fn task_defaults_unread(source: &str, section: &schema::RawTaskSection) -> Optio
 /// key from any other), [`warn_unknown_proc_keys`], [`warn_unknown_notify_keys`], the host secrets
 /// ([`secrets::warn_unknown_secret_keys`]), the tasks and their `inject`
 /// ([`warn_unknown_task_keys`]), and each inline app's own keys and tables
-/// ([`unknown_app_key_notes`]), or the app itself where its name has a config other than the
-/// `global` one ignore it whole ([`apps::app_name_ignored`]). An inline `[bundle.<name>]` is left
-/// out because the loader ignores the whole table, and an unknown key under `[fs]` is no note: the
-/// loader stops a launch on it.
+/// ([`unknown_app_key_notes`]). A table the loader ignores whole is named itself, and no key in it:
+/// an inline app of the `global` config ([`load::inline_apps_ignored`]), one whose name no app can
+/// carry in any other ([`apps::app_name_ignored`]), and an inline `[bundle.<name>]`
+/// ([`load::inline_bundles_ignored`]). An unknown key under `[fs]` is no note: the loader stops a
+/// launch on it.
 fn unknown_key_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec<String> {
     let mut notes = Vec::new();
     warn_unknown_keys(&mut notes, file, raw);
@@ -3899,8 +3900,16 @@ fn unknown_key_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec<S
     if let Some(task) = &raw.task {
         warn_unknown_task_keys(&mut notes, file, task);
     }
+    notes.extend(load::inline_bundles_ignored(&raw.bundle, global));
+    if global {
+        if !raw.app.is_empty() {
+            let profiles = load::read_profile_apps(&mut Vec::new());
+            notes.extend(load::inline_apps_ignored(&raw.app, &profiles));
+        }
+        return notes;
+    }
     for (name, app) in &raw.app {
-        if !global && !is_valid_app_name(name) {
+        if !is_valid_app_name(name) {
             notes.push(apps::app_name_ignored(file, name));
             continue;
         }
@@ -5001,7 +5010,7 @@ fn take_net_groups(field: &mut Option<NetworkField>) -> BTreeMap<String, Vec<Str
 }
 
 /// The note for the egress group `name` a layer declares inline, in the `groups` table of a
-/// `[network]` ([`is_inline_groups_table`]), which no load reads: a group is declared in a file of
+/// `[network]` ([`is_table_left_out_whole`]), which no load reads: a group is declared in a file of
 /// its own. One note per group, written by the load of each layer that carries one (the global
 /// config, a project, an app) and by a write that brings one ([`unknown_key_notes`]), so that the
 /// two say the same thing.
@@ -5013,11 +5022,13 @@ fn inline_group_ignored(source: &str, name: &str) -> String {
     )
 }
 
-/// Whether `segments` name the `groups` table of a `[network]`, a layer's or an inline app's: a
-/// table no load reads, left out whole and named group by group ([`inline_group_ignored`]), so a
-/// key a write puts under it changes nothing a load reads.
-fn is_inline_groups_table(segments: &[String]) -> bool {
+/// Whether `segments` name a table no load reads, left out whole whatever it holds, so a key put
+/// under it or taken out changes nothing a load reads: the `groups` of a `[network]`, a layer's or
+/// an inline app's, named group by group ([`inline_group_ignored`]), and the inline bundles with
+/// what is under them ([`load::inline_bundles_ignored`]).
+fn is_table_left_out_whole(segments: &[String]) -> bool {
     match segments {
+        [bundle, ..] if bundle == "bundle" => true,
         [network, groups] => network == "network" && groups == "groups",
         [app, _, network, groups] => app == "app" && network == "network" && groups == "groups",
         _ => false,
@@ -5025,19 +5036,19 @@ fn is_inline_groups_table(segments: &[String]) -> bool {
 }
 
 /// Whether the table at `segments` is read as nothing while it holds no key a load reads: the
-/// inline groups of a `[network]`, left out whole whatever they hold ([`is_inline_groups_table`]),
-/// `[broker]` or a `[broker.<name>]`, which bind nothing without a `socket` the global config
-/// declares or an `allow` over one, `[app]`, which declares nothing but the apps it holds, and a
-/// `[task]` with its `defaults`, an app's as the layer's, which declares the operations it holds
-/// and no other. A `[network]` is read however bare: a project's replaces the posture of the layer
-/// below. So is an `[app.<name>]`, which declares that app, and an app's `[secret.defaults]`, which
-/// stands in place of a bundle's.
+/// inline groups of a `[network]` and an inline bundle, left out whole
+/// ([`is_table_left_out_whole`]), `[broker]` or a `[broker.<name>]`, which bind nothing without a
+/// `socket` the global config declares or an `allow` over one, `[app]`, which declares nothing but
+/// the apps it holds, and a `[task]` with its `defaults`, an app's as the layer's, which declares
+/// the operations it holds and no other. A `[network]` is read however bare: a project's replaces
+/// the posture of the layer below. So is an `[app.<name>]`, which declares that app, and an app's
+/// `[secret.defaults]`, which stands in place of a bundle's.
 fn read_as_nothing_when_bare(segments: &[String]) -> bool {
     let own = match segments {
         [app, _, own @ ..] if app == "app" => own,
         own => own,
     };
-    is_inline_groups_table(segments)
+    is_table_left_out_whole(segments)
         || matches!(segments, [broker] | [broker, _] if broker == "broker")
         || matches!(segments, [app] if app == "app")
         || matches!(own, [task] if task == "task")
