@@ -14328,6 +14328,54 @@ fn a_trusted_apps_field_lands_in_its_own_slot_and_moves_no_other() {
     }
 }
 
+/// What a write verb calls free is what the resolution applies from a file nobody trusted, and what
+/// it calls gated is what the resolution drops for want of trust, for the project's own fields and
+/// for an app's.
+#[test]
+fn a_field_is_called_free_exactly_where_an_untrusted_project_applies_it() {
+    for (key, value) in [
+        ("env.FOO", "\"v\""),
+        ("env.LD_PRELOAD", "\"/x\""),
+        ("app.my.env.PATH", "\"/x\""),
+        ("timezone", "\"UTC\""),
+        ("fs.deny", "[\".env\"]"),
+        ("fs.readonly", "[\"a\"]"),
+        ("fs.scan", "[\"sk-[a-z]{9}\"]"),
+        ("fs.scan_max_kb", "64"),
+        ("fs.git_writable", "true"),
+        ("binds", "[\"/opt\"]"),
+        ("network.mode", "\"none\""),
+        ("proc.deny", "[\"sh\"]"),
+        ("gpu", "true"),
+        ("forward", "[80]"),
+        ("limits.tasks_max", "64"),
+        ("nixpkgs", "\"nixos-unstable\""),
+        ("app.my.env.FOO", "\"v\""),
+        ("app.my.fs.deny", "[\".env\"]"),
+        ("app.my.fs.readonly", "[\"a\"]"),
+        ("app.my.fs.scan", "[\"sk-[a-z]{9}\"]"),
+        ("app.my.fs.scan_max_kb", "64"),
+        ("app.my.fs.git_writable", "true"),
+        ("app.my.binds", "[\"/opt\"]"),
+        ("app.my.network.mode", "\"none\""),
+        ("app.my.gpu", "true"),
+    ] {
+        let text = format!("app.my.cmd = \"x\"\n{key} = {value}\n");
+        let project: RawConfig = toml::from_str(&text).unwrap_or_else(|e| panic!("{key}: {e}"));
+        let r = resolve_no_plugins(RawConfig::default(), Some((project, TrustState::Untrusted)));
+        let said: Vec<&String> = r.warnings.iter().chain(&r.apps["my"].warnings).collect();
+        let dropped = said
+            .iter()
+            .any(|w| super::is_trust_drop(w) || w.contains("ignoring reserved env key"));
+        let segments = super::manage::split_key(key).unwrap();
+        assert_eq!(
+            super::applies_untrusted(&segments),
+            !dropped,
+            "{key}: {said:?}"
+        );
+    }
+}
+
 /// A real resolution of an untrusted project: every warning about a dropped security field is
 /// recognised, so the launch announces all of them and not merely the ones phrased one way.
 #[test]

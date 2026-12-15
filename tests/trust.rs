@@ -733,6 +733,13 @@ fn a_write_the_load_ignores_is_not_said_to_wait_for_trust() {
         ("gpu = true\n", "set", "gpu", "false", true),
         ("gpu = true\n", "set", "network.alow", "x", true),
         ("gpu = true\n", "add", "seccomp.allow", "ptrace", true),
+        ("gpu = true\n", "set", "timezone", "UTC", false),
+        ("gpu = true\n", "set", "env.FOO", "1", false),
+        ("gpu = true\n", "set", "env.LD_PRELOAD", "/x", true),
+        ("gpu = true\n", "add", "fs.deny", ".env", false),
+        ("gpu = true\n", "add", "fs.readonly", "a", false),
+        ("gpu = true\n", "set", "fs.scan_max_kb", "64", true),
+        ("[fs]\ndeny = [\".env\"]\n", "unset", "fs", "", false),
         ("forward = 80\n", "set", "forward", "81", false),
         ("forward = 80\n", "set", "forward", "[81]", true),
     ] {

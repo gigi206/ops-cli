@@ -221,6 +221,36 @@ pub(crate) fn is_trust_drop(warning: &str) -> bool {
         .any(|close| warning.ends_with(close))
 }
 
+/// Whether a project field applies from a file nobody has trusted, the field named by the key path
+/// `segments` a config write takes: an `env` variable, the project's `timezone`, and each `[fs]`
+/// mask, an app's as well as the project's. Gated beside them are the `env` names reserved from an
+/// untrusted project ([`is_reserved_env_key`]) and the two keys of `[fs]` that widen what a cage
+/// may do.
+///
+/// The bare `env` and `fs` are the tables that hold them, and apply. An app has no `timezone` of
+/// its own. What an untrusted project may say of an app no trusted layer defines, its `cmd` among
+/// them, depends on the other layers and not on the key, so it is answered as gated, as is any key
+/// not known here.
+///
+/// The lines of the resolution engine that gate each field are what decides; this is the same
+/// answer for a verb that has a key and no resolution, and a test holds the two together.
+pub(crate) fn applies_untrusted(segments: &[String]) -> bool {
+    let (field, of_app) = match segments {
+        [app, _, field @ ..] if app == "app" => (field, true),
+        field => (field, false),
+    };
+    let Some((table, under)) = field.split_first() else {
+        return false;
+    };
+    match (table.as_str(), under) {
+        ("env" | "fs", []) => true,
+        ("env", [name, ..]) => !is_reserved_env_key(name),
+        ("timezone", []) => !of_app,
+        ("fs", [key, ..]) => !matches!(key.as_str(), "scan_max_kb" | "git_writable"),
+        _ => false,
+    }
+}
+
 /// The warning for security binds dropped from an untrusted project, made actionable: a *changed*
 /// file points at re-approval, a never-trusted one at the first approval.
 ///

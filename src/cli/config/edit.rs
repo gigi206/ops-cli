@@ -1290,25 +1290,34 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Whether the config at `path` holds a field outside the free `env` table, one that applies only
-/// once the file is trusted ([`is_security_key`]). A file that cannot be read or parsed holds none
-/// worth this note: the loader says what it makes of it. It is read through the safety gate
-/// ([`config::safety::read_safe_bytes`]), as the loader reads it, which refuses a FIFO rather than
-/// wait on it.
+/// Whether the config at `path` holds a field that applies only once the file is trusted
+/// ([`config::applies_untrusted`]), the keys of its `[env]` and `[fs]` asked one by one: each table
+/// applies whoever wrote it, and holds keys that are gated. A file that cannot be read or parsed
+/// holds none worth this note: the loader says what it makes of it. It is read through the safety
+/// gate ([`config::safety::read_safe_bytes`]), as the loader reads it, which refuses a FIFO rather
+/// than wait on it.
 fn holds_security_fields(path: &Path) -> bool {
     config::safety::read_safe_bytes(path)
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|text| text.parse::<toml::Table>().ok())
-        .is_some_and(|table| table.keys().any(|key| is_security_key(key)))
+        .is_some_and(|table| {
+            let gated = |segments: &[String]| !config::applies_untrusted(segments);
+            table.iter().any(|(key, value)| match value.as_table() {
+                Some(held) if key == "fs" || key == "env" => {
+                    held.keys().any(|k| gated(&[key.clone(), k.clone()]))
+                }
+                _ => gated(std::slice::from_ref(key)),
+            })
+        })
 }
 
 /// Report the trust consequence of a write, the load-bearing UX of `set`/`unset`: the whole-file
 /// trust hash means any edit re-arms the gate. `--trust` re-trusts in one step (blessing the whole
 /// current file); otherwise a write to a previously-trusted file warns that a launch stops until
 /// `sbx trust`, and a write of a security field to an untrusted file notes it needs trust to take
-/// effect ([`trust_note_applies`]), unless the key is one the load ignores (`ignored`). A free
-/// `env` write to an untrusted file needs neither.
+/// effect ([`trust_note_applies`]), unless the key is one the load ignores (`ignored`). A write of
+/// a field that applies untrusted ([`config::applies_untrusted`]) needs neither.
 #[allow(clippy::too_many_arguments)]
 fn report_write_trust(
     path: &Path,
@@ -1436,40 +1445,16 @@ fn trust_note_applies(key: &str, ignored: bool) -> bool {
     is_security_key(key) && !ignored
 }
 
-/// Whether a dotted config key names a security-relevant field. The only field applied without
-/// trust (minus the untrusted-env denylist) is the free `env` table — both the baseline `env.*`
-/// and an app's `app.<name>.env.*`; everything else is gated, so setting one on an untrusted file
-/// is worth a note.
+/// Whether a dotted config key names a field trust gates, so that setting one on an untrusted file
+/// is worth a note: every field but those [`config::applies_untrusted`] names.
 ///
-/// The key is read the way the write read it, quotes included: an app name carrying a `.` is one
-/// quoted segment (`app."my.app".env.FOO`), so splitting on every dot would walk through the quotes
-/// and mistake an app's free `env` table for a gated field — sending the user to bless a whole file
-/// to fix a variable that already applies. Anything this cannot take apart is reported as gated,
-/// the answer that over-reports rather than under-reports.
+/// The key is taken apart as the write took it, quotes included ([`config::manage::split_key`]): an
+/// app name carrying a `.` is one quoted segment (`app."my.app".env.FOO`), and splitting on every
+/// dot would mistake that app's free `env` table for a gated field, sending the user to bless a
+/// whole file to fix a variable that already applies. A key that cannot be taken apart is reported
+/// as gated, the answer that over-reports rather than under-reports.
 fn is_security_key(key: &str) -> bool {
-    let field = strip_app_prefix(key).unwrap_or(key);
-    let free_env_table = field == "env" || field.starts_with("env.");
-    !free_env_table
-}
-
-/// Strip a leading `app.<name>.` from a dotted key, returning what it names inside that app's
-/// table, or `None` when the key does not address an app's field.
-///
-/// `<name>` may be quoted to carry dots, in either of the two spellings TOML allows (`"my.app"`,
-/// `'my.app'`) — the same rule `config::manage::split_key` applies when the write walks the same
-/// key, and the reason this cannot be a plain `split('.')`.
-fn strip_app_prefix(key: &str) -> Option<&str> {
-    let rest = key.strip_prefix("app.")?;
-    let after_name = match rest.chars().next() {
-        Some(quote @ ('"' | '\'')) => {
-            let opened = quote.len_utf8();
-            // An unbalanced quote is not a key any write accepted, so there is no app table here.
-            let closed = opened + rest[opened..].find(quote)?;
-            &rest[closed + quote.len_utf8()..]
-        }
-        _ => &rest[rest.find('.')?..],
-    };
-    after_name.strip_prefix('.')
+    !config::manage::split_key(key).is_ok_and(|segments| config::applies_untrusted(&segments))
 }
 
 #[cfg(test)]
@@ -1916,8 +1901,57 @@ mod tests {
         assert!(!trust_note_applies("env.FOO", false));
     }
 
+    /// A file is said to hold fields that wait for trust only when it holds one: masks and free
+    /// values apply as they are, and one gated key of `[fs]` beside them is enough.
     #[test]
-    fn is_security_key_treats_only_the_env_table_as_free() {
+    fn a_file_of_free_fields_holds_no_security_field() {
+        let tmp = crate::testutil::TmpDir::new();
+        let path = tmp.path().join("c.toml");
+        for (text, holds) in [
+            (
+                "timezone = \"UTC\"\n[env]\nA = \"b\"\n[fs]\ndeny = [\".env\"]\n",
+                false,
+            ),
+            ("[fs]\ndeny = [\".env\"]\nscan_max_kb = 64\n", true),
+            ("[fs]\ngit_writable = true\n", true),
+            ("[env]\nA = \"b\"\nLD_PRELOAD = \"/x\"\n", true),
+            (
+                "[fs]\ndeny = [\".env\"]\n[network]\nmode = \"none\"\n",
+                true,
+            ),
+            ("fs = 1\n", false),
+            ("[network]\n", true),
+            ("[fs]\n[env]\n", false),
+            ("\"fs.deny\" = 1\n", true),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(holds_security_fields(&path), holds, "{text}");
+        }
+    }
+
+    #[test]
+    fn is_security_key_reads_the_fields_that_apply_untrusted_as_free() {
+        for key in [
+            "timezone",
+            "fs",
+            "fs.deny",
+            "fs.\"deny\"",
+            "app.demo-app.fs.scan",
+        ] {
+            assert!(!is_security_key(key), "{key}");
+        }
+        for key in [
+            "fs.scan_max_kb",
+            "env.LD_PRELOAD",
+            "app.demo-app.env.PATH",
+            "app.demo-app.fs.git_writable",
+            "app.demo-app.timezone",
+            "fsx",
+            "envx",
+            "app",
+        ] {
+            assert!(is_security_key(key), "{key}");
+        }
         // the free `env` table — baseline and per-app — is not gated
         assert!(!is_security_key("env.FOO"));
         assert!(!is_security_key("env"));

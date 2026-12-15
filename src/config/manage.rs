@@ -3814,7 +3814,7 @@ fn push_outcome(arr: &mut Array, rule: &str) -> AddOutcome {
 }
 
 /// Split a dotted key into its segments, rejecting an empty key or an empty segment (`a..b`).
-fn split_key(key: &str) -> Result<Vec<String>, ManageError> {
+pub(crate) fn split_key(key: &str) -> Result<Vec<String>, ManageError> {
     if key.is_empty() {
         return Err(ManageError::BadKey(key.to_string()));
     }
