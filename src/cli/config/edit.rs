@@ -418,6 +418,7 @@ pub(super) fn config_set(args: &[OsString]) -> ExitCode {
             report_write_trust(
                 &path,
                 &key,
+                written.ignored,
                 was_trusted,
                 trust,
                 store_dir.as_deref(),
@@ -511,6 +512,7 @@ pub(super) fn config_list_edit(args: &[OsString], op: ListEdit) -> ExitCode {
             report_write_trust(
                 &path,
                 &key,
+                written.ignored,
                 was_trusted,
                 trust,
                 store_dir.as_deref(),
@@ -580,6 +582,7 @@ pub(super) fn config_unset(args: &[OsString]) -> ExitCode {
             report_write_trust(
                 &path,
                 &key,
+                false,
                 was_trusted,
                 trust,
                 store_dir.as_deref(),
@@ -1116,10 +1119,13 @@ fn holds_security_fields(path: &Path) -> bool {
 /// trust hash means any edit re-arms the gate. `--trust` re-trusts in one step (blessing the whole
 /// current file); otherwise a write to a previously-trusted file warns that a launch stops until
 /// `sbx trust`, and a write of a security field to an untrusted file notes it needs trust to take
-/// effect. A free `env` write to an untrusted file needs neither.
+/// effect ([`trust_note_applies`]), unless the key is one the load ignores (`ignored`). A free
+/// `env` write to an untrusted file needs neither.
+#[allow(clippy::too_many_arguments)]
 fn report_write_trust(
     path: &Path,
     key: &str,
+    ignored: bool,
     was_trusted: bool,
     trust_flag: bool,
     store_dir: Option<&Path>,
@@ -1163,7 +1169,7 @@ fn report_write_trust(
         diag::hint(&format!(
             "       a launch stops until you run `sbx trust {shown}`, which shows what changed"
         ));
-    } else if is_security_key(key) {
+    } else if trust_note_applies(key, ignored) {
         diag::note(&format!(
             "`{}` is a security field; it applies only once {shown} is trusted (`sbx trust`)",
             diag::visible(key)
@@ -1231,6 +1237,14 @@ fn record_trust(
             Err(ExitCode::FAILURE)
         }
     }
+}
+
+/// Whether a write of `key` earns the note that it applies only once its file is trusted: a field
+/// trust gates ([`is_security_key`]), unless the write is one the load ignores (`ignored`,
+/// [`config::manage::Written::ignored`]). Such a key applies trusted or not as little as it does
+/// now, and the write's own note has named it as ignored.
+fn trust_note_applies(key: &str, ignored: bool) -> bool {
+    is_security_key(key) && !ignored
 }
 
 /// Whether a dotted config key names a security-relevant field. The only field applied without
@@ -1633,6 +1647,7 @@ mod tests {
         let _ = report_write_trust(
             &path,
             "network.stats",
+            written.ignored,
             true,
             true,
             Some(&store),
@@ -1655,6 +1670,15 @@ mod tests {
             trust::TrustState::Trusted,
             "the bytes that were attested to must be the ones that verify"
         );
+    }
+
+    /// The note that a write applies once its file is trusted is left out for a key the load
+    /// ignores, which no trust makes apply, and kept for a gated field the load reads.
+    #[test]
+    fn the_trust_note_is_left_out_for_a_key_the_load_ignores() {
+        assert!(trust_note_applies("network.mode", false));
+        assert!(!trust_note_applies("network.alow", true));
+        assert!(!trust_note_applies("env.FOO", false));
     }
 
     #[test]

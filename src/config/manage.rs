@@ -376,6 +376,10 @@ pub(crate) struct Written<T> {
     /// ([`introduced_notes`]), for the caller to print now: empty for a write that introduced none,
     /// and for every verb but `set` and `add`, the two that can write a key of the caller's naming.
     pub(crate) notes: Vec<String>,
+    /// Whether the key this write wrote is one the load ignores, under tables the file already held
+    /// ([`writes_an_ignored_key`]): the write changed nothing a load reads, so no trust makes it
+    /// apply. `false` for every verb but `set` and `add`, and wherever that cannot be shown.
+    pub(crate) ignored: bool,
     /// The file's writer guard, held until the caller has attested to `text` ([`WriteGuard`]).
     pub(crate) writing: WriteGuard,
 }
@@ -816,7 +820,7 @@ pub(crate) enum SetOutcome {
 /// egress), so this fails closed and loud rather than reporting success over a broken file.
 pub(crate) fn set(path: &Path, key: &str, val: &str) -> Result<Written<SetOutcome>, ManageError> {
     let writing = hold_for_write(path)?;
-    let mut doc = read_or_empty(path)?;
+    let (mut doc, existed) = read_existing(path)?;
     // Rendered rather than read off disk, so the comparison below asks the question that matters —
     // "would writing this change the file?" — and not the one about how `toml_edit` happens to
     // re-render bytes it did not touch.
@@ -829,7 +833,7 @@ pub(crate) fn set(path: &Path, key: &str, val: &str) -> Result<Written<SetOutcom
     if let Some(array) = parsed_array(val) {
         let created = put_value(&mut doc, key, array)?;
         return match validate_layer(&before, &doc, shape) {
-            Ok(()) => commit(path, &doc, &before, created, writing),
+            Ok(()) => commit(path, &doc, &before, key, existed, created, writing),
             Err(detail) => {
                 let tried = Refused::of(&before, &doc, shape, detail);
                 let retry = rule_list_verb(key).map_or(Retry::Edit, Retry::RuleVerb);
@@ -855,7 +859,7 @@ pub(crate) fn set(path: &Path, key: &str, val: &str) -> Result<Written<SetOutcom
             ));
         }
     }
-    commit(path, &doc, &before, created, writing)
+    commit(path, &doc, &before, key, existed, created, writing)
 }
 
 /// Write `doc` unless it renders exactly as `before`, and name the outcome. The tail both arms of
@@ -865,6 +869,8 @@ fn commit(
     path: &Path,
     doc: &DocumentMut,
     before: &str,
+    key: &str,
+    existed: bool,
     created: bool,
     writing: WriteGuard,
 ) -> Result<Written<SetOutcome>, ManageError> {
@@ -874,10 +880,12 @@ fn commit(
             outcome: SetOutcome::Unchanged,
             text: before.to_string(),
             notes: Vec::new(),
+            ignored: false,
         });
     }
     let shape = super::load::config_shape(path);
     let notes = introduced_notes(path, before, doc, shape);
+    let ignored = writes_an_ignored_key(path, existed, before, doc, key, shape);
     let text = write_doc(path, doc)?;
     Ok(Written {
         writing,
@@ -888,6 +896,7 @@ fn commit(
         },
         text,
         notes,
+        ignored,
     })
 }
 
@@ -905,7 +914,7 @@ pub(crate) fn add(path: &Path, key: &str, entry: &str) -> Result<Written<bool>, 
         return Err(ManageError::UseRuleVerb(key.to_string(), verb));
     }
     let writing = hold_for_write(path)?;
-    let mut doc = read_or_empty(path)?;
+    let (mut doc, existed) = read_existing(path)?;
     // Captured before `list_at` materializes the array, so the gate below compares against the
     // file as it stands on disk.
     let before = doc.to_string();
@@ -921,6 +930,7 @@ pub(crate) fn add(path: &Path, key: &str, entry: &str) -> Result<Written<bool>, 
             outcome: false,
             text: doc.to_string(),
             notes: Vec::new(),
+            ignored: false,
         });
     }
     // The entry takes its natural type, the same guess `set` makes for a single value: `forward` is
@@ -949,12 +959,14 @@ pub(crate) fn add(path: &Path, key: &str, entry: &str) -> Result<Written<bool>, 
         }
     }
     let notes = introduced_notes(path, &before, &doc, shape);
+    let ignored = writes_an_ignored_key(path, existed, &before, &doc, key, shape);
     let text = write_doc(path, &doc)?;
     Ok(Written {
         writing,
         outcome: true,
         text,
         notes,
+        ignored,
     })
 }
 
@@ -982,6 +994,7 @@ pub(crate) fn remove(path: &Path, key: &str, entry: &str) -> Result<Written<bool
             outcome: false,
             text: before,
             notes: Vec::new(),
+            ignored: false,
         });
     };
     remove_entry(list, idx);
@@ -993,6 +1006,7 @@ pub(crate) fn remove(path: &Path, key: &str, entry: &str) -> Result<Written<bool
                 outcome: true,
                 text,
                 notes: Vec::new(),
+                ignored: false,
             })
         }
         Err(detail) => Err(refusal_of(path, &before, &doc, key, detail)),
@@ -1554,40 +1568,104 @@ fn introduced_notes(
     doc: &DocumentMut,
     shape: ConfigShape,
 ) -> Vec<String> {
-    let file = crate::diag::visible_path(path);
-    let global = super::load::is_global_config(path);
-    // A bundle and a group are keyed by the file stem, the name the loader's own note gives them.
-    let name = crate::diag::visible(&path.file_stem().unwrap_or_default().to_string_lossy());
-    let notes = |doc: &DocumentMut| {
-        let (raw, read) = read_layer(before, doc, shape).ok()?;
-        Some(match read {
-            ReadAs::Layer => super::unknown_key_notes(&raw, &file, global),
-            ReadAs::App(app) => super::unknown_app_key_notes(&app, &file),
-            ReadAs::Bundle(bundle) => super::unknown_bundle_key_notes(&bundle, &name),
-            ReadAs::Group(group) => group
-                .rest
-                .keys()
-                .map(|key| super::load::unknown_group_key(&name, key))
-                .collect(),
-        })
-    };
-    let Some(mut introduced) = notes(doc) else {
+    let Some(introduced) = unknown_notes(path, before, doc, shape) else {
         return Vec::new();
     };
     let held = before
         .parse::<DocumentMut>()
         .ok()
-        .and_then(|was| notes(&was))
+        .and_then(|was| unknown_notes(path, before, &was, shape))
         .unwrap_or_default();
-    for note in held {
-        if let Some(at) = introduced.iter().position(|n| *n == note) {
-            introduced.remove(at);
-        }
-    }
-    introduced
+    notes_beyond(introduced, held)
         .into_iter()
         .map(|note| crate::diag::visible(&note))
         .collect()
+}
+
+/// The notes the load prints for the keys sbx does not know that `doc` holds, read as `shape` and
+/// labelled with `path`, or `None` when `doc` does not read: the loader's own reporters
+/// ([`super::unknown_key_notes`]), the app's for a profile, the bundle's for a bundle file, and
+/// the loader's note for a group file's keys ([`super::load::unknown_group_key`]).
+fn unknown_notes(
+    path: &Path,
+    before: &str,
+    doc: &DocumentMut,
+    shape: ConfigShape,
+) -> Option<Vec<String>> {
+    let file = crate::diag::visible_path(path);
+    let global = super::load::is_global_config(path);
+    // A bundle and a group are keyed by the file stem, the name the loader's own note gives them.
+    let name = crate::diag::visible(&path.file_stem().unwrap_or_default().to_string_lossy());
+    let (raw, read) = read_layer(before, doc, shape).ok()?;
+    Some(match read {
+        ReadAs::Layer => super::unknown_key_notes(&raw, &file, global),
+        ReadAs::App(app) => super::unknown_app_key_notes(&app, &file),
+        ReadAs::Bundle(bundle) => super::unknown_bundle_key_notes(&bundle, &name),
+        ReadAs::Group(group) => group
+            .rest
+            .keys()
+            .map(|key| super::load::unknown_group_key(&name, key))
+            .collect(),
+    })
+}
+
+/// The notes of `notes` that `held` does not account for, counted rather than compared as sets:
+/// one note can stand twice, and the second is still one more.
+fn notes_beyond(mut notes: Vec<String>, held: Vec<String>) -> Vec<String> {
+    for note in held {
+        if let Some(at) = notes.iter().position(|n| *n == note) {
+            notes.remove(at);
+        }
+    }
+    notes
+}
+
+/// Whether writing `key` into the file at `path`, from `before` to `doc`, wrote a key the load
+/// ignores and changed nothing else a load reads ([`Written::ignored`]): the file was there before
+/// (`existed`, as the read found it), the tables that hold the key were already in it, and the key
+/// carries one of the loader's unknown-key notes in `doc` that `doc` without the key does not.
+///
+/// Each part is needed. A table the write creates is read even when the key inside it is not: a
+/// project's `[network]` replaces the posture of the layer below, an `[app.<name>]` declares an
+/// app, and a file that was not there is a project config once trusted. A key that carries no note
+/// may still change what the load keeps: the loader drops a whole `contract` or a whole task for a
+/// key it does not know, and says so with no unknown-key note. The comparison is with `doc` without
+/// the key rather than with `before`, so a key the file already held is ignored on every write and
+/// not only on the first. It holds because each note the reporters give says that a key is ignored
+/// and nothing more: a reporter whose key costs its table more than the key does not belong among
+/// them without revisiting this.
+fn writes_an_ignored_key(
+    path: &Path,
+    existed: bool,
+    before: &str,
+    doc: &DocumentMut,
+    key: &str,
+    shape: ConfigShape,
+) -> bool {
+    if !existed {
+        return false;
+    }
+    let (Ok(was), Ok(segments)) = (before.parse::<DocumentMut>(), split_key(key)) else {
+        return false;
+    };
+    let Some((leaf, parents)) = segments.split_last() else {
+        return false;
+    };
+    if existing_parent(&was, parents).is_none() {
+        return false;
+    }
+    let mut without = doc.clone();
+    let Ok(table) = parent_table_mut(&mut without, parents, key) else {
+        return false;
+    };
+    table.remove(leaf);
+    match (
+        unknown_notes(path, before, doc, shape),
+        unknown_notes(path, before, &without, shape),
+    ) {
+        (Some(with), Some(bare)) => !notes_beyond(with, bare).is_empty(),
+        _ => false,
+    }
 }
 
 /// One try of an edit that [`validate_layer`] turned down: the refusal, and whether the document
@@ -2191,6 +2269,7 @@ pub(crate) fn unset(path: &Path, key: &str) -> Result<Written<bool>, ManageError
             outcome: false,
             text: doc.to_string(),
             notes: Vec::new(),
+            ignored: false,
         });
     };
     let existed = table.remove(leaf[0].as_str()).is_some();
@@ -2200,6 +2279,7 @@ pub(crate) fn unset(path: &Path, key: &str) -> Result<Written<bool>, ManageError
             outcome: false,
             text: doc.to_string(),
             notes: Vec::new(),
+            ignored: false,
         });
     }
     let shape = super::load::config_shape(path);
@@ -2212,6 +2292,7 @@ pub(crate) fn unset(path: &Path, key: &str) -> Result<Written<bool>, ManageError
         outcome: true,
         text,
         notes: Vec::new(),
+        ignored: false,
     })
 }
 
@@ -2370,6 +2451,7 @@ pub(crate) fn add_egress_rule(
         text,
         writing,
         notes: Vec::new(),
+        ignored: false,
     })
 }
 
@@ -2475,6 +2557,7 @@ pub(crate) fn add_proc_rule(
         text,
         writing,
         notes: Vec::new(),
+        ignored: false,
     })
 }
 
@@ -2633,6 +2716,7 @@ pub(crate) fn add_learned_proc_rules(
         text,
         writing,
         notes: Vec::new(),
+        ignored: false,
     })
 }
 
@@ -2792,6 +2876,7 @@ pub(crate) fn add_fs_mask(
         text,
         writing,
         notes: Vec::new(),
+        ignored: false,
     })
 }
 
@@ -3297,8 +3382,15 @@ fn wait_note(path: &Path, held: &Path) -> String {
 /// never reads the file itself, it hands the path to `$EDITOR`. What the gate refuses here is a
 /// *silent* edit of a file whose owner or mode says its content is not exclusively yours.
 fn read_or_empty(path: &Path) -> Result<DocumentMut, ManageError> {
+    read_existing(path).map(|(doc, _)| doc)
+}
+
+/// [`read_or_empty`], with whether the file was there: the read that found it says so, rather than
+/// a second look at the path, which a cage that writes the project tree could answer differently.
+fn read_existing(path: &Path) -> Result<(DocumentMut, bool), ManageError> {
     let read = super::safety::read_safe_bytes(path);
     held_to_admission(path, &read)?;
+    let existed = read.is_ok();
     match read {
         // The gate hands back bytes, so the text conversion is explicit here. TOML is UTF-8 by
         // definition, so bytes that are not text are a malformed document rather than a read
@@ -3315,6 +3407,7 @@ fn read_or_empty(path: &Path) -> Result<DocumentMut, ManageError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DocumentMut::new()),
         Err(e) => Err(ManageError::Read(e.to_string())),
     }
+    .map(|doc| (doc, existed))
 }
 
 thread_local! {
@@ -6168,6 +6261,59 @@ mod tests {
         let p = doc_at(tmp.path(), "");
         assert!(set(&p, "gpu", "true").unwrap().notes.is_empty());
         assert!(add(&p, "binds", "/srv").unwrap().notes.is_empty());
+    }
+
+    /// A write is called ignored only when it changed nothing a load reads: a key the loader names
+    /// as unknown, in a file that was there, under tables it already held. A table the write
+    /// creates is read whatever it holds, a key that costs its table more than itself carries no
+    /// unknown-key note, and a key a load reads is never ignored; `add` answers as `set` does.
+    #[test]
+    fn a_write_is_ignored_only_where_it_changes_nothing_a_load_reads() {
+        let tmp = crate::testutil::TmpDir::new();
+        let _lock = crate::testutil::env_lock();
+        let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", tmp.path());
+        let cases = [
+            ("", "gpuu", "true", true),
+            ("gpuu = true\n", "gpuu", "false", true),
+            ("[network]\nmode = \"allow\"\n", "network.alow", "x", true),
+            ("[app.my]\ncmd = \"my\"\n", "app.my.cmdd", "x", true),
+            ("[task.t]\ncmd = [\"true\"]\n", "task.t.cmdd", "1", true),
+            ("[proc]\nmode = \"observe\"\n", "proc.mdoe", "enforce", true),
+            // The table the key lands in is created, and the load reads it.
+            ("gpu = true\n", "network.alow", "x", false),
+            ("gpu = true\n", "app.my.cmdd", "x", false),
+            // A key the loader answers by dropping its table, with no unknown-key note.
+            (
+                "[app.my]\ncmd = \"my\"\n[app.my.contract]\narg = \"--sum\"\n",
+                "app.my.contract.typo",
+                "1",
+                false,
+            ),
+            (
+                "[task.t]\ncmd = [\"sh\"]\nspawn = [\"ls\"]\n[task.t.exec.ls]\nspawn = [\"cat\"]\n",
+                "task.t.exec.ls.typo",
+                "1",
+                false,
+            ),
+            // Keys a load reads, the second one in a file that did not read before the write.
+            ("", "gpu", "true", false),
+            ("gpu = 5\n", "gpu", "true", false),
+            ("", "env.FOO", "x", false),
+        ];
+        for (start, key, value, ignored) in cases {
+            let p = doc_at(tmp.path(), start);
+            let written =
+                set(&p, key, value).unwrap_or_else(|e| panic!("{key} over {start:?}: {e}"));
+            assert_eq!(written.ignored, ignored, "{key} over {start:?}");
+        }
+        // A file the write creates is a config once trusted, whatever it holds.
+        let fresh = tmp.path().join("fresh.toml");
+        assert!(!set(&fresh, "gpuu", "true").unwrap().ignored);
+        let p = doc_at(tmp.path(), "listx = [\"a\"]\n");
+        assert!(add(&p, "listx", "b").unwrap().ignored);
+        let p = doc_at(tmp.path(), "gpu = true\n");
+        assert!(add(&p, "listy", "a").unwrap().ignored);
+        assert!(!add(&p, "fs.deny", ".env").unwrap().ignored);
     }
 
     /// A task credential the declaration alone shows the loader cannot read is refused at the

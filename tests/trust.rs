@@ -700,3 +700,38 @@ fn a_file_trusted_by_location_is_told_so_rather_than_given_a_marker() {
     assert!(out.status.success());
     assert_eq!(marker_count(state.path()), 1);
 }
+
+/// A config write says that its field waits for trust only where trusting the file would change
+/// what a load reads. A key the loader ignores, written under tables the file already held,
+/// applies no more once the file is trusted, and the write's own note has named it as ignored; a
+/// key the load reads, and a table the write creates, still wait for trust and say so. `set` and
+/// `add` answer alike.
+#[test]
+fn a_write_the_load_ignores_is_not_said_to_wait_for_trust() {
+    let state = TmpDir::new("trust");
+    let proj = TmpDir::new("trust");
+    let cfg = proj.path().join(".sbx.toml");
+    for (start, verb, key, value, waits) in [
+        ("gpu = true\n", "set", "gpuu", "1", false),
+        ("listx = [\"a\"]\n", "add", "listx", "b", false),
+        ("gpu = true\n", "set", "gpu", "false", true),
+        ("gpu = true\n", "set", "network.alow", "x", true),
+        ("gpu = true\n", "add", "seccomp.allow", "ptrace", true),
+    ] {
+        std::fs::write(&cfg, start).unwrap();
+        let out = sbx()
+            .args(["config", verb, key, value, "--local"])
+            .current_dir(proj.path())
+            .env("XDG_STATE_HOME", state.path())
+            .output()
+            .expect("spawn sbx config");
+        let said = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{verb} {key}: {said}");
+        assert_eq!(
+            said.contains("is a security field"),
+            waits,
+            "{verb} {key} over {start:?}: {said}"
+        );
+    }
+}
