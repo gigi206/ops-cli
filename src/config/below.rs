@@ -1,14 +1,15 @@
-//! What a `network` written into a file leaves behind of the layers below it, for the verb that
-//! writes it to say.
+//! What a write to a config file means for the layers below that file, for the verb that writes it
+//! to say: what a `network` leaves behind of them, and a project's broker none of them binds.
 //!
 //! A `[network]` table is rebuilt from its own keys, so one created to hold a single setting drops
 //! the rules and the settings the layer below carried, and with no `mode` it takes up only a
-//! `deny` or an `ask`. The load names the settings and the `deny` rules at the next launch; this
-//! module names them, and the posture, where the table is written.
+//! `deny` or an `ask`. A project's `[broker.<name>]` sets the policy of a broker the global config
+//! binds to a socket, and is left out whole where it binds none. The load names all of it but the
+//! posture at the next launch; this module names it where the table is written.
 //!
-//! Every answer compares two resolutions made by the load: the file as written, and the file
-//! without that `network`. Which table replaces and which amends is therefore the loader's own
-//! decision, never one restated here.
+//! Every answer is read off resolutions made by the load: the file as written against the file
+//! without that `network`, or the notes of the file as written. Which table replaces, which amends
+//! and which broker is bound is therefore the loader's own decision, never one restated here.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -17,15 +18,16 @@ use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item};
 
 use super::apps::app_source;
-use super::load::{ConfigShape, config_shape, is_project_config_file};
+use super::load::{ConfigShape, config_shape, is_project_config_file, read_global};
 use super::validate::{deny_rules_replaced, replaced_deny_note, replaced_settings_note};
-use super::{NetworkPolicy, Resolved, Source, load_as, load_scoped};
+use super::{
+    NetworkPolicy, PROJECT_CONFIG, Resolved, Source, load_as, load_scoped, unbound_broker_ignored,
+};
 use crate::allowlist::DefaultAction;
 use crate::trust::TrustState;
 
-/// A config file as it stood before a write, to tell what the `network` the write lays leaves
-/// behind of the layers below.
-pub(crate) struct ReplacedNetwork {
+/// A config file as it stood before a write, to tell what the write means for the layers below it.
+pub(crate) struct LayersBelow {
     path: PathBuf,
     /// What the file held, empty when it was not there, or `None` when it could not be read.
     before: Option<String>,
@@ -34,7 +36,7 @@ pub(crate) struct ReplacedNetwork {
     profiles: Option<Resolved>,
 }
 
-impl ReplacedNetwork {
+impl LayersBelow {
     /// Read the file at `path` before a write to it, through the safety gate the load reads
     /// through.
     pub(crate) fn before(path: &Path) -> Self {
@@ -50,7 +52,7 @@ impl ReplacedNetwork {
         };
         let profiles = (config_shape(path) == ConfigShape::Profile)
             .then(|| load_scoped(directory_of(path), Source::Global));
-        ReplacedNetwork {
+        LayersBelow {
             path: path.to_path_buf(),
             before,
             profiles,
@@ -63,7 +65,7 @@ impl ReplacedNetwork {
     /// `deny` added to a project's baseline is left behind by an app of the same file with a
     /// posture of its own. None for a write that changed no `network` of the file, nor for a file
     /// that lays no posture over another: the global config, a bundle, an egress group.
-    pub(crate) fn introduced(&self, written: &str) -> Vec<String> {
+    pub(crate) fn replaced(&self, written: &str) -> Vec<String> {
         let (Some(before), Ok(now)) = (&self.before, written.parse::<DocumentMut>()) else {
             return Vec::new();
         };
@@ -103,6 +105,52 @@ impl ReplacedNetwork {
                 }
             })
             .map(|note| crate::diag::visible(&note))
+            .collect()
+    }
+
+    /// The load's note for each `[broker.<name>]` of a project config, now holding `written`, that
+    /// no `socket` of the global config binds: the load leaves the table out, approved or not. One
+    /// the file already held so is not named again, unless the write set `key` in it. None while
+    /// the global config does not read: a launch stops on that, and whether it binds the broker is
+    /// not known.
+    pub(crate) fn unbound_brokers(&self, written: &str, key: Option<&str>) -> Vec<String> {
+        let (Some(before), true) = (&self.before, is_project_config_file(&self.path)) else {
+            return Vec::new();
+        };
+        let unbound = |text: &str| {
+            let brokers = text
+                .parse::<DocumentMut>()
+                .ok()
+                .map_or_else(Vec::new, |doc| {
+                    let tables = doc.get("broker").and_then(Item::as_table_like);
+                    let names = tables.into_iter().flat_map(|tables| tables.iter());
+                    names.map(|(name, _)| name.to_string()).collect()
+                });
+            if brokers.is_empty() {
+                return brokers;
+            }
+            let directory = directory_of(&self.path);
+            let said = load_as(directory, text.as_bytes(), TrustState::Trusted)
+                .map_or_else(|_| Vec::new(), |resolved| resolved.warnings);
+            brokers
+                .into_iter()
+                .filter(|name| said.contains(&unbound_broker_ignored(PROJECT_CONFIG, name)))
+                .collect()
+        };
+        let left = unbound(written);
+        if left.is_empty() || read_global(&mut Vec::new()).1.is_some() {
+            return Vec::new();
+        }
+        let had = unbound(before);
+        let set = key.and_then(|key| super::manage::split_key(key).ok());
+        let set_in = |name: &String| {
+            set.as_ref()
+                .is_some_and(|set| set.len() > 1 && set[0] == "broker" && set[1] == *name)
+        };
+        let file = crate::diag::visible_path(&self.path);
+        left.iter()
+            .filter(|name| !had.contains(name) || set_in(name))
+            .map(|name| crate::diag::visible(&unbound_broker_ignored(&file, name)))
             .collect()
     }
 }

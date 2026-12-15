@@ -1631,7 +1631,7 @@ fn admit_egress_rule(rule: &str, slot: allowlist::Slot) -> Result<(), String> {
 /// operational failure (no trust store, an unwritable path, a re-trust failure) is code `1`. The
 /// admission itself — and every refusal before the write — is [`open_rule_write`]'s. What the table
 /// the rule lands in leaves behind of the layers below is noted here
-/// ([`config::ReplacedNetwork`]), so each caller says it, one that writes several rules once.
+/// ([`config::LayersBelow::replaced`]), so each caller says it, one that writes several rules once.
 fn persist_egress_rule(
     list: config::manage::EgressList,
     rule: &str,
@@ -1659,7 +1659,7 @@ fn persist_egress_rule(
     } = open_rule_write("net", verb, NO_TRUST_STORE_ON_ADD, true, scope, app, base)?;
     let gated = store.is_some();
 
-    let replaced = config::ReplacedNetwork::before(&path);
+    let below = config::LayersBelow::before(&path);
     let written = manage::add_egress_rule(
         &path,
         app_key,
@@ -1696,7 +1696,7 @@ fn persist_egress_rule(
         })?;
     }
 
-    for note in replaced.introduced(&written.text) {
+    for note in below.replaced(&written.text) {
         diag::note(&note);
     }
 
@@ -1983,7 +1983,8 @@ fn previous_posture(previous: Option<&str>) -> String {
 /// text and takes no re-trust, which is one statement made once: nothing was written.
 ///
 /// A `deny` taken out may be one that restated a rule of the layer below, which the table it was in
-/// replaces: that the rule below does not stand in for it is noted ([`config::ReplacedNetwork`]).
+/// replaces: that the rule below does not stand in for it is noted
+/// ([`config::LayersBelow::replaced`]).
 fn persist_removal<E: std::fmt::Display>(
     family: &str,
     words: (&str, &str),
@@ -2012,7 +2013,7 @@ fn persist_removal<E: std::fmt::Display>(
     )?;
     let gated = store.is_some();
 
-    let replaced = config::ReplacedNetwork::before(&path);
+    let below = config::LayersBelow::before(&path);
     let outcome = remove(&path, app_key).map_err(|e| (2, reach.commands_in(&e.to_string())))?;
 
     let shown = diag::visible(rule);
@@ -2037,7 +2038,7 @@ fn persist_removal<E: std::fmt::Display>(
                     )
                 })?;
             }
-            for note in replaced.introduced(&text) {
+            for note in below.replaced(&text) {
                 diag::note(&note);
             }
             let mut msg = format!("removed {noun} {shown} from {target}");

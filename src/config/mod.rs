@@ -15,13 +15,13 @@
 //! on the same inode.
 
 mod apps;
+mod below;
 pub(crate) mod fspolicy;
 mod gate;
 mod grants;
 mod load;
 pub(crate) mod manage;
 pub(crate) mod overrides;
-mod replaced;
 pub(crate) mod safety;
 pub(crate) mod schema;
 mod secrets;
@@ -36,6 +36,7 @@ pub(crate) use types::*;
 pub(crate) use apps::{
     AppContract, AppHomeScope, NAME_RULE, ResolvedApp, ends_with_shell_payload, is_valid_app_name,
 };
+pub(crate) use below::LayersBelow;
 pub(crate) use gate::{applies_untrusted, is_trust_drop, untrusted_reason};
 pub(crate) use grants::{Grant, Risk, grants, mise_grants, refusals_introduced, sort_grants};
 pub(crate) use load::{
@@ -47,7 +48,6 @@ pub(crate) use load::{
     undeclared_use, validate_bundle, validate_group_file, validate_profile,
 };
 pub(crate) use overrides::{CliOverrides, Override};
-pub(crate) use replaced::ReplacedNetwork;
 /// The command form a bundle's install step is written in. Named here only where a test
 /// constructs one; the renderer reaches it through [`schema::RawCmd::into_argv`].
 #[cfg(test)]
@@ -2693,11 +2693,7 @@ fn resolve(
                                 broker_origin.insert(name, Provenance::Project);
                             }
                         }
-                        None => warnings.push(format!(
-                            "{PROJECT_CONFIG}: ignoring `[broker.{name}]` — no `[broker.{name}] \
-                             socket` in the global config, so nothing binds that broker to a host \
-                             resource"
-                        )),
+                        None => warnings.push(unbound_broker_ignored(PROJECT_CONFIG, &name)),
                     }
                 }
             } else {
@@ -4450,6 +4446,16 @@ fn project_broker_secret_ignored(source: &str, name: &str) -> String {
     format!(
         "{source}: ignoring `[broker.{name}] secret` — the credential a broker places on the wire \
          is declared in the global config, beside the plugin's installation"
+    )
+}
+
+/// The note for a project's `[broker.<name>]` that the global config holds no table for, which the
+/// load leaves out whole. Written by the load of a trusted project and by a write that brings one
+/// ([`LayersBelow::unbound_brokers`]).
+fn unbound_broker_ignored(source: &str, name: &str) -> String {
+    format!(
+        "{source}: ignoring `[broker.{name}]` — no `[broker.{name}] socket` in the global config, \
+         so nothing binds that broker to a host resource"
     )
 }
 

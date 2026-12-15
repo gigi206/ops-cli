@@ -68,7 +68,8 @@ is being brokered. That decision belongs beside the plugin's installation, not i
 project tree, so a `socket` written in a project config is dropped and named, by the load
 and by the `sbx config set` or `sbx config edit` that writes it. A project also cannot
 introduce a broker the global config never bound: naming `[broker.x]` with no global
-`[broker.x] socket` is reported and nothing is started.
+`[broker.x] socket` is reported, by the load and by the `sbx config set`, `add` or `edit` that
+writes it, and nothing is started.
 
 `allow` is handed to the plugin verbatim at the start of every connection. `sbx` does not
 interpret it: what an entry means belongs to the protocol the plugin speaks, exactly as

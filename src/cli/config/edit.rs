@@ -440,7 +440,7 @@ pub(super) fn config_set(args: &[OsString]) -> ExitCode {
             for note in &written.notes {
                 diag::note(&reach.commands_in(note));
             }
-            launch.note_introduced(&written.text);
+            launch.note_introduced(&written.text, Some(&key));
             report_write_trust(
                 &path,
                 &key,
@@ -479,8 +479,8 @@ struct LaunchRefusals {
     project: bool,
     /// What a launch stopped on before the write, or nothing when it could not be read.
     before: Option<config::Resolved>,
-    /// The file before the write, for what a `network` it lays leaves behind of the layers below.
-    network: config::ReplacedNetwork,
+    /// The file before the write, for what the write means for the layers below it.
+    below: config::LayersBelow,
 }
 
 impl LaunchRefusals {
@@ -520,7 +520,7 @@ impl LaunchRefusals {
             cwd: cwd.to_path_buf(),
             project,
             before,
-            network: config::ReplacedNetwork::over(path, read),
+            below: config::LayersBelow::over(path, read),
         }
     }
 
@@ -531,11 +531,23 @@ impl LaunchRefusals {
     }
 
     /// Note each refusal a launch stops on once the file holds `written` that it did not stop on
-    /// before ([`Self::introduced`]), then what a `network` the write laid leaves behind
-    /// ([`config::ReplacedNetwork::introduced`]).
-    fn note_introduced(&self, written: &str) {
-        let replaced = self.network.introduced(written);
-        for note in self.introduced(written).iter().chain(&replaced) {
+    /// before ([`Self::introduced`]), then what the write means for the layers below the file
+    /// ([`Self::below`]). `key` is the key the write set, for a verb that sets one.
+    fn note_introduced(&self, written: &str, key: Option<&str>) {
+        for note in self.introduced(written) {
+            diag::note(&note);
+        }
+        self.note_below(written, key);
+    }
+
+    /// Note what a `network` the write laid leaves behind of the layers below the file, and each
+    /// broker of a project none of them binds.
+    fn note_below(&self, written: &str, key: Option<&str>) {
+        let replaced = self.below.replaced(written);
+        for note in replaced
+            .iter()
+            .chain(&self.below.unbound_brokers(written, key))
+        {
             diag::note(note);
         }
     }
@@ -633,7 +645,8 @@ pub(super) fn config_list_edit(args: &[OsString], op: ListEdit) -> ExitCode {
             for note in &written.notes {
                 diag::note(&reach.commands_in(note));
             }
-            launch.note_introduced(&written.text);
+            let set = matches!(op, ListEdit::Add).then_some(key.as_str());
+            launch.note_introduced(&written.text, set);
             report_write_trust(
                 &path,
                 &key,
@@ -709,7 +722,7 @@ pub(super) fn config_unset(args: &[OsString]) -> ExitCode {
             for note in &written.notes {
                 diag::note(&reach.commands_in(note));
             }
-            launch.note_introduced(&written.text);
+            launch.note_introduced(&written.text, None);
             report_write_trust(
                 &path,
                 &key,
@@ -1220,9 +1233,7 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
                 diag::note(&reach.commands_in(&note));
             }
             if let Ok(text) = std::str::from_utf8(&saved) {
-                for note in launch.network.introduced(text) {
-                    diag::note(&note);
-                }
+                launch.note_below(text, None);
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

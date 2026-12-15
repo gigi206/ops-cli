@@ -5219,6 +5219,152 @@ fn a_write_says_what_the_network_it_lays_leaves_behind() {
     }
 }
 
+/// A write to a `[broker.<name>]` of a project says when the load leaves the table out because no
+/// `socket` of the global config binds it, whichever verb wrote it and wherever it was typed, and
+/// on every write to the table; a write of another key, one that takes a key out, and an edit that
+/// leaves the table as it was do not say it again. Nothing is said where the global config binds
+/// the broker, where it holds the table itself, or where it does not read, which is another fault.
+/// The note that the key waits for the trust of the file stands beside it.
+#[test]
+fn a_write_names_a_project_broker_no_socket_binds() {
+    const BOUND: &str = "[broker.x]\nsocket = \"/run/x.sock\"\n";
+    const HELD: &str = "[broker.x]\nallow = [\"a\"]\n";
+    let allow = ["config", "set", "broker.x.allow", "[\"b\"]", "-l"];
+    let elsewhere = [
+        "config",
+        "set",
+        "broker.x.allow",
+        "[\"b\"]",
+        "-c",
+        "other/.sbx.toml",
+    ];
+    let edit = ["config", "edit", "-l"];
+    let dotted = r#"broker."a.b".allow"#;
+    type Case<'a> = (&'a str, &'a str, &'a [&'a str], Option<&'a str>);
+    let cases: &[Case] = &[
+        ("", "gpu = false\n", &allow, Some("x")),
+        ("", "", &allow, Some("x")),
+        (
+            "[broker.y]\nsocket = \"/run/y.sock\"\n",
+            "",
+            &allow,
+            Some("x"),
+        ),
+        (
+            "",
+            "",
+            &["config", "add", "broker.x.allow", "a", "-l"],
+            Some("x"),
+        ),
+        (
+            "",
+            "",
+            &["config", "set", "broker.x.socket", "/run/x.sock", "-l"],
+            Some("x"),
+        ),
+        (
+            "",
+            "",
+            &["config", "set", dotted, "[\"b\"]", "-l"],
+            Some("a.b"),
+        ),
+        ("", "", &elsewhere, Some("x")),
+        ("", "gpu = false\n", &edit, Some("x")),
+        ("", HELD, &allow, Some("x")),
+        ("", HELD, &["config", "set", "env.A", "1", "-l"], None),
+        ("", HELD, &["config", "set", "env.x", "1", "-l"], None),
+        (
+            "",
+            HELD,
+            &["config", "set", "broker.y.allow", "[\"b\"]", "-l"],
+            Some("y"),
+        ),
+        (
+            "",
+            "[broker.x]\nallow = [\"a\", \"b\"]\n",
+            &["config", "rm", "broker.x.allow", "b", "-l"],
+            None,
+        ),
+        (
+            "",
+            "[broker.x]\nallow = [\"a\"]\nsocket = \"/s\"\n",
+            &["config", "unset", "broker.x.socket", "-l"],
+            None,
+        ),
+        ("", HELD, &edit, None),
+        (BOUND, "gpu = false\n", &allow, None),
+        (BOUND, "gpu = false\n", &edit, None),
+        (HELD, "gpu = false\n", &allow, None),
+        (
+            "",
+            HELD,
+            &["config", "add", "broker.x.allow", "c", "-l"],
+            Some("x"),
+        ),
+        (
+            "",
+            "",
+            &[
+                "config",
+                "set",
+                "broker.x.allow",
+                "[\"b\"]",
+                "-c",
+                "other/plain.toml",
+            ],
+            None,
+        ),
+        ("[broker.x\n", "gpu = false\n", &allow, None),
+        (
+            "",
+            "",
+            &["config", "set", "broker.x.allow", "[\"b\"]", "-g"],
+            None,
+        ),
+    ];
+    for (global, project, write, named) in cases {
+        let at = format!("{write:?} over {global:?}, {project:?}");
+        let fx = Project::new("net");
+        let config = fx.config_home.path().join("sbx");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir(fx.proj.path().join("other")).unwrap();
+        std::fs::write(config.join("sbx.toml"), global).unwrap();
+        if !project.is_empty() {
+            fx.write_project(project);
+        }
+        let out = fx
+            .cmd(write)
+            .env(
+                "VISUAL",
+                "sh -c 'printf \"# reworded\\n%s\" \"$FIX_BODY\" > \"$1\"' sh",
+            )
+            .env("FIX_BODY", HELD)
+            .output()
+            .expect("spawn sbx");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{at}: {stderr}");
+        let notes: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.contains("nothing binds that broker"))
+            .collect();
+        let file = match write.last() {
+            Some(&"other/.sbx.toml") => "other/.sbx.toml".to_string(),
+            _ => fx.proj.path().join(".sbx.toml").display().to_string(),
+        };
+        let expected: Vec<String> = named
+            .iter()
+            .map(|name| format!("sbx: note: {file}: ignoring `[broker.{name}]` — "))
+            .collect();
+        assert_eq!(notes.len(), expected.len(), "{at}: {stderr}");
+        for (note, expected) in notes.iter().zip(&expected) {
+            assert!(note.starts_with(expected), "{at}: {stderr}");
+        }
+        if *write == allow {
+            assert!(stderr.contains("is a security field"), "{at}: {stderr}");
+        }
+    }
+}
+
 /// Run `command`, a command a message recommended, as a shell reads it: in the project of `fx`,
 /// under its config, state and data homes, `sbx` standing for the binary under test. An editor
 /// the command opens writes `body` over the file it is given; it is a shell line rather than a
