@@ -3922,12 +3922,13 @@ fn task_defaults_unread(source: &str, section: &schema::RawTaskSection) -> Optio
 /// later and to a reader who may not run it.
 ///
 /// It reaches the reporters the loader calls: [`warn_unknown_keys`] for the top level and the
-/// tables it covers, the `[network]` table's keys, its inline groups and its reservations'
+/// tables it covers, each `[open]` entry ignored for its name ([`name_ignored_open_keys`]), the
+/// `[network]` table's keys, its inline groups and its reservations'
 /// ([`unknown_network_key_notes`]), each `[broker.<name>]` table ([`warn_unknown_broker_keys`]),
 /// with the `socket` and the `secret` a config other than the `global` one names there
-/// ([`project_broker_socket_ignored`], [`project_broker_secret_ignored`]),
-/// `[apps]` ([`apps::warn_apps_section`], dropped whole from the `global` config and read key by
-/// key from any other), [`warn_unknown_proc_keys`], [`warn_unknown_notify_keys`], the host secrets
+/// ([`project_broker_socket_ignored`], [`project_broker_secret_ignored`]), `[apps]`
+/// ([`apps::warn_apps_section`], dropped whole from the `global` config and read key by key from
+/// any other), [`warn_unknown_proc_keys`], [`warn_unknown_notify_keys`], the host secrets
 /// ([`secrets::warn_unknown_secret_keys`]), the tasks and their `inject`
 /// ([`warn_unknown_task_keys`]), and each inline app's own keys and tables
 /// ([`unknown_app_key_notes`]). A table the loader ignores whole is named itself, and no key in it:
@@ -3938,6 +3939,7 @@ fn task_defaults_unread(source: &str, section: &schema::RawTaskSection) -> Optio
 fn unknown_key_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec<String> {
     let mut notes = Vec::new();
     warn_unknown_keys(&mut notes, file, raw);
+    name_ignored_open_keys(&mut notes, file, &raw.open);
     if let Some(schema::NetworkField::Table(table)) = &raw.network {
         unknown_network_key_notes(&mut notes, file, table);
     }
@@ -4029,6 +4031,7 @@ fn unknown_network_key_notes(notes: &mut Vec<String>, source: &str, table: &sche
 fn unknown_bundle_key_notes(bundle: &schema::RawBundle, name: &str) -> Vec<String> {
     let label = load::bundle_source(name);
     let mut notes = load::unread_bundle_keys(name, bundle);
+    name_ignored_open_keys(&mut notes, &label, &bundle.open);
     if let Some(secret) = &bundle.secret {
         secrets::warn_unknown_secret_keys(&mut notes, &label, "secret", &secret.hosts);
     }
@@ -4048,6 +4051,7 @@ fn unknown_bundle_key_notes(bundle: &schema::RawBundle, name: &str) -> Vec<Strin
 fn unknown_app_key_notes(app: &schema::RawApp, source: &str) -> Vec<String> {
     let mut notes = Vec::new();
     apps::warn_unknown_app_keys(&mut notes, source, &app.rest);
+    name_ignored_open_keys(&mut notes, source, &app.open);
     if let Some(schema::NetworkField::Table(table)) = &app.network {
         unknown_network_key_notes(&mut notes, source, table);
     }
@@ -5114,10 +5118,10 @@ fn is_table_left_out_whole(segments: &[String]) -> bool {
 /// inline groups of a `[network]` and an inline bundle, left out whole
 /// ([`is_table_left_out_whole`]), `[broker]` or a `[broker.<name>]`, which bind nothing without a
 /// `socket` the global config declares or an `allow` over one, `[app]`, which declares nothing but
-/// the apps it holds, and a `[task]` with its `defaults`, an app's as the layer's, which declares
-/// the operations it holds and no other. A `[network]` is read however bare: a project's replaces
-/// the posture of the layer below. So is an `[app.<name>]`, which declares that app, and an app's
-/// `[secret.defaults]`, which stands in place of a bundle's.
+/// the apps it holds, `[open]`, an app's as the layer's, which declares the handlers it holds and
+/// no other, and a `[task]` with its `defaults`, likewise for its operations. A `[network]` is read
+/// however bare: a project's replaces the posture of the layer below. So is an `[app.<name>]`,
+/// which declares that app, and an app's `[secret.defaults]`, which stands in place of a bundle's.
 fn read_as_nothing_when_bare(segments: &[String]) -> bool {
     let own = match segments {
         [app, _, own @ ..] if app == "app" => own,
@@ -5126,7 +5130,7 @@ fn read_as_nothing_when_bare(segments: &[String]) -> bool {
     is_table_left_out_whole(segments)
         || matches!(segments, [broker] | [broker, _] if broker == "broker")
         || matches!(segments, [app] if app == "app")
-        || matches!(own, [task] if task == "task")
+        || matches!(own, [table] if table == "open" || table == "task")
         || matches!(own, [task, defaults] if task == "task" && defaults == "defaults")
 }
 
@@ -5198,6 +5202,31 @@ fn group_rule(entry: &str) -> Result<crate::allowlist::Rule, String> {
         ));
     }
     crate::allowlist::classify(entry).map_err(|e| format!("entry `{entry}` — {e}"))
+}
+
+/// The rule [`is_valid_uri_scheme`] holds an `[open]` key to, as the load's note and a write's
+/// refusal say it.
+const OPEN_KEY_RULE: &str = "a key is a URI scheme (a letter, then letters, digits, `+`, `-` or \
+     `.`), not a MIME type or a URL";
+
+/// The load's note for the `[open]` entry `scheme` of `source`, whose name is no URI scheme.
+fn open_key_ignored(source: &str, scheme: &str) -> String {
+    format!("{source}: ignoring `[open]` entry `{scheme}` — {OPEN_KEY_RULE}")
+}
+
+/// Name each entry of an `[open]` table the load ignores for its name ([`open_key_ignored`]), for
+/// a write that brings one.
+fn name_ignored_open_keys(
+    notes: &mut Vec<String>,
+    source: &str,
+    open: &BTreeMap<String, schema::RawOpen>,
+) {
+    let schemes = open.keys().map(|key| validate::open_scheme(key));
+    notes.extend(
+        schemes
+            .filter(|scheme| !is_valid_uri_scheme(scheme))
+            .map(|scheme| open_key_ignored(source, &scheme)),
+    );
 }
 
 /// A URI scheme usable as an `[open]` key: RFC 3986's `scheme` production — an ASCII letter

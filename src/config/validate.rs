@@ -1361,10 +1361,7 @@ pub(super) fn validate_open(
         // every match.
         let scheme = open_scheme(&key);
         if !is_valid_uri_scheme(&scheme) {
-            warnings.push(format!(
-                "{source}: ignoring `[open]` entry `{scheme}` — a key is a URI scheme (a letter, \
-                 then letters, digits, `+`, `-` or `.`), not a MIME type or a URL"
-            ));
+            warnings.push(open_key_ignored(source, &scheme));
             continue;
         }
         let (cmd, mode) = match entry {

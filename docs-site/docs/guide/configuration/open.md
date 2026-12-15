@@ -59,6 +59,8 @@ Scheme matching is case-insensitive, as URI schemes are, so a provider that redi
 The key is lowercased at load. A key that is not a scheme (a letter, then letters, digits,
 `+`, `-` or `.`: a MIME type or a URL is refused) drops that entry with a warning, as does
 an entry with an unrecognized `mode`, an empty `cmd`, or control characters.
+`sbx config set` and `add` refuse to write under a key that is not a scheme; `unset` and `rm`
+still take such an entry out.
 
 An entry is chosen by its scheme alone, whatever shape the rest of the URI takes:
 `cursor://callback`, `cursor:/callback` and `cursor:callback` all reach the same handler. The `//`

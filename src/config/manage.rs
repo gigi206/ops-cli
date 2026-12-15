@@ -274,6 +274,10 @@ pub(crate) enum ManageError {
     /// the write would report success and change nothing a launch reads. `--app` refuses the same
     /// name. Taking such a key out is not refused: it is the repair the loader's warning calls for.
     UnusableAppName(String),
+    /// `set` or `add` was aimed at a key under an `[open]` entry whose name is no URI scheme
+    /// ([`super::is_valid_uri_scheme`]): the loader ignores that entry whole, so the write would
+    /// report success and change nothing a launch reads. Taking such a key out is not refused.
+    OpenKeyNoScheme(String),
     /// The value would make the whole layer unparseable (a type the schema rejects), so the write
     /// was refused rather than committed — a committed invalid layer is silently dropped at load.
     /// It carries what to do instead ([`Retry`]), which the verb that refused it chooses.
@@ -812,6 +816,13 @@ impl std::fmt::Display for ManageError {
                     rule = super::NAME_RULE
                 )
             }
+            ManageError::OpenKeyNoScheme(key) => write!(
+                f,
+                "{k} is under an `[open]` entry the loader refuses, so it would ignore that entry \
+                 whole: {rule}; nothing was written",
+                k = crate::diag::visible(key),
+                rule = super::OPEN_KEY_RULE
+            ),
             ManageError::InvalidValue(key, detail, retry) => {
                 let k = crate::diag::visible(key);
                 write!(
@@ -1134,14 +1145,17 @@ pub(crate) enum SetOutcome {
 /// global config's path, which `--app <name>` addresses inline. In another layer it is one when no
 /// app can carry its name ([`ManageError::UnusableAppName`]). A `bundle.<name>` table is one in
 /// every layer ([`ManageError::InlineBundle`]). A file read as one app, bundle or group holds no
-/// such table: `app` and `bundle` are keys it does not know, which the write's note says.
+/// such table: `app` and `bundle` are keys it does not know, which the write's note says. An
+/// `[open]` entry is one when its name is no URI scheme ([`ManageError::OpenKeyNoScheme`]), in
+/// every file that holds the table and in an inline app of a layer; a group holds none.
 fn refuse_ignored_table(path: &Path, key: &str, verb: &'static str) -> Result<(), ManageError> {
     let segments = split_key(key)?;
-    let [table, name, ..] = segments.as_slice() else {
+    let [table, name, held @ ..] = segments.as_slice() else {
         return Ok(());
     };
     let key = || key.to_string();
-    match (table.as_str(), super::load::config_shape(path)) {
+    let shape = super::load::config_shape(path);
+    match (table.as_str(), shape) {
         ("app", ConfigShape::Global) => Err(ManageError::GlobalInlineApp(key(), verb)),
         ("app", ConfigShape::Layer) if !super::is_valid_app_name(name) => {
             Err(ManageError::UnusableAppName(key()))
@@ -1149,8 +1163,22 @@ fn refuse_ignored_table(path: &Path, key: &str, verb: &'static str) -> Result<()
         ("bundle", ConfigShape::Global | ConfigShape::Layer) => {
             Err(ManageError::InlineBundle(key(), verb))
         }
+        ("open", shape) if shape != ConfigShape::Group => refuse_unread_open_entry(name, key),
+        ("app", ConfigShape::Layer) => match held {
+            [table, name, ..] if table == "open" => refuse_unread_open_entry(name, key),
+            _ => Ok(()),
+        },
         _ => Ok(()),
     }
+}
+
+/// Refuse `key`, one under the `[open]` entry `name`, when the loader ignores that entry for its
+/// name, which it reads in any case ([`super::validate::open_scheme`]).
+fn refuse_unread_open_entry(name: &str, key: impl Fn() -> String) -> Result<(), ManageError> {
+    if super::is_valid_uri_scheme(&super::validate::open_scheme(name)) {
+        return Ok(());
+    }
+    Err(ManageError::OpenKeyNoScheme(key()))
 }
 
 /// Set a value at a dotted key, preserving the rest of the file. Creates the file and any
@@ -2220,9 +2248,10 @@ fn written_key_notes(
 /// Whether each table of `parents` that the file did not hold before the write (`was`) is one a
 /// load reads as nothing while it holds no key the load reads
 /// ([`super::read_as_nothing_when_bare`]): the inline `groups` of a `[network]`, a broker's table,
-/// or a `[task]`. What the write created holds the written key alone, so when the load ignores that
-/// key, creating the tables changed nothing a load reads, and the key is judged as if they had been
-/// there. One that is read whatever it holds, a `[network]` or an `[app.<name>]`, is such a change.
+/// `[open]`, or a `[task]`. What the write created holds the written key alone, so when the load
+/// ignores that key, creating the tables changed nothing a load reads, and the key is judged as if
+/// they had been there. One that is read whatever it holds, a `[network]` or an `[app.<name>]`, is
+/// such a change.
 fn created_tables_read_as_nothing(was: &DocumentMut, parents: &[String]) -> bool {
     (1..=parents.len())
         .filter(|&depth| existing_parent(was, &parents[..depth]).is_none())
@@ -7434,6 +7463,140 @@ mod tests {
         assert!(unset(&p, "app.-x").unwrap().outcome);
     }
 
+    /// A key under an `[open]` entry whose name is no URI scheme is refused wherever the table is
+    /// read, since the load ignores that entry whole: in the global config, a project's or an
+    /// inline app of one, a profile and a bundle. The file is left as it was. A scheme is written,
+    /// in any case; the verbs that take such an entry out stay open, another key is still written
+    /// beside it, completion offers `set` and `add` none of its keys, and an edit that brings one
+    /// is told of it with the load's own note.
+    #[test]
+    fn a_key_under_an_open_entry_that_is_no_scheme_is_refused() {
+        let _lock = crate::testutil::env_lock();
+        let home = crate::testutil::TmpDir::new();
+        let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let sbx = home.path().join("sbx");
+        let project = doc_at(home.path(), "");
+        for dir in ["apps", "bundles", "net-groups"] {
+            std::fs::create_dir_all(sbx.join(dir)).unwrap();
+        }
+        let base = "# kept\n";
+        let places = [
+            (sbx.join("sbx.toml"), ""),
+            (project.clone(), ""),
+            (project.clone(), "app.demo."),
+            (sbx.join("apps/my.toml"), ""),
+            (sbx.join("bundles/b.toml"), ""),
+        ];
+        // Whether a trusted project's load keeps the entry `name`.
+        let loads = |name: &str| {
+            let path = super::super::schema::render_path(&["open".to_string(), name.to_string()]);
+            let raw = format!("[{path}]\ncmd = [\"x\"]\n");
+            let raw = super::super::schema::parse(raw.as_bytes()).unwrap();
+            let loaded = super::super::resolve(
+                Default::default(),
+                Some((raw, crate::trust::TrustState::Trusted)),
+                &crate::plugins::PluginRegistry::default(),
+            );
+            loaded.open.len() == 1
+        };
+        let drives_nothing = |said: &str| {
+            !said
+                .chars()
+                .any(|c| c.is_control() || crate::diag::reorders(c))
+        };
+        let (longest, too_long) = ("a".repeat(64), "a".repeat(65));
+        for name in [
+            "a b",
+            "1x",
+            "text/html",
+            "https://a.test",
+            &too_long,
+            "a\nsbx: note: forged",
+            "a\u{202e}b",
+        ] {
+            assert!(!loads(name), "{name:?}");
+            for (path, under) in &places {
+                for (verb, rest) in [("set", ".cmd"), ("set", ""), ("add", ".cmd")] {
+                    std::fs::write(path, base).unwrap();
+                    let key = format!("{under}open.\"{name}\"{rest}");
+                    let at = format!("{verb} {key:?} in {path:?}");
+                    let err = match verb {
+                        "set" => set(path, &key, "[\"x\"]").map(drop),
+                        _ => add(path, &key, "x").map(drop),
+                    }
+                    .expect_err(&at);
+                    assert!(
+                        matches!(err, ManageError::OpenKeyNoScheme(..)),
+                        "{at}: {err}"
+                    );
+                    let said = err.to_string();
+                    assert!(
+                        said.contains(super::super::OPEN_KEY_RULE) && drives_nothing(&said),
+                        "{at}: {said:?}"
+                    );
+                    assert_eq!(std::fs::read_to_string(path).unwrap(), base, "{at}");
+                }
+                let entry = ["open".to_string(), name.to_string()];
+                let entry = super::super::schema::render_path(&entry);
+                let held = format!("[{under}{entry}]\ncmd = [\"x\"]\n");
+                let notes = edit_notes(path, "", held.as_bytes(), &mut Vec::new());
+                let said: Vec<_> = notes.iter().filter(|n| n.contains("`[open]`")).collect();
+                assert!(
+                    said.len() == 1 && drives_nothing(said[0]),
+                    "{name:?} in {path:?}: {notes:?}"
+                );
+            }
+        }
+        for name in ["https", "HTTPS", "x+y.z-1", &longest] {
+            assert!(loads(name), "{name:?}");
+            for (path, under) in &places {
+                std::fs::write(path, base).unwrap();
+                let key = format!("{under}open.\"{name}\".cmd");
+                set(path, &key, "[\"x\"]").unwrap_or_else(|e| panic!("{key} in {path:?}: {e}"));
+                let held = std::fs::read_to_string(path).unwrap();
+                let notes = edit_notes(path, base, held.as_bytes(), &mut Vec::new());
+                assert!(notes.is_empty(), "{key} in {path:?}: {notes:?}");
+            }
+        }
+        // `open` names the table only where the table stands: an app may carry the name.
+        std::fs::write(&project, base).unwrap();
+        set(&project, "app.open.env.\"a b\"", "x").unwrap();
+        // A group file reads no `open` table, and its note says so.
+        let group = sbx.join("net-groups/g.toml");
+        std::fs::write(&group, "entries = [\"a.test\"]\n").unwrap();
+        let written = set(&group, "open.\"a b\".cmd", "x").unwrap();
+        assert!(
+            written.notes.len() == 1 && written.notes[0].contains("unknown key `open`"),
+            "{:?}",
+            written.notes
+        );
+
+        for (path, under) in &places {
+            let entry = format!("{under}open.\"a b\"");
+            let held = format!("[{entry}]\ncmd = [\"x\", \"y\"]\n");
+            let notes = edit_notes(path, "", held.as_bytes(), &mut Vec::new());
+            let named = |note: &String| note.contains("ignoring `[open]` entry `a b`");
+            assert_eq!(
+                notes.iter().filter(|n| named(n)).count(),
+                1,
+                "{path:?}: {notes:?}"
+            );
+            let again = edit_notes(path, &held, held.as_bytes(), &mut Vec::new());
+            assert!(!again.iter().any(named), "{path:?}: {again:?}");
+
+            std::fs::write(path, &held).unwrap();
+            let offered = |verb| keys_for(path, None, verb, &format!("{under}open."));
+            assert!(offered(KeyVerb::Set).is_empty(), "{path:?}");
+            assert!(offered(KeyVerb::Add).is_empty(), "{path:?}");
+            assert!(!offered(KeyVerb::Unset).is_empty(), "{path:?}");
+            set(path, &format!("{under}env.A"), "1").unwrap_or_else(|e| panic!("{path:?}: {e}"));
+            let less = remove(path, &format!("{entry}.cmd"), "y").unwrap();
+            assert!(less.outcome && less.ignored, "{path:?}");
+            let gone = unset(path, &entry).unwrap();
+            assert!(gone.outcome && gone.ignored, "{path:?}");
+        }
+    }
+
     /// A table the load ignores whole holds no other key of its file to a rule of its own: a fault
     /// in an inline bundle, an inline app of the global config or one whose name no app can carry
     /// refuses no edit beside it, through `set` as through the editor, and the note names the table
@@ -8761,10 +8924,10 @@ mod tests {
     }
 
     /// A removal is called ignored exactly when what it took out was: a key or a table the loader
-    /// names as unknown, a value its field does not take, an app under a name the loader refuses,
-    /// an inline `groups`. A table the load reads is not ignored for a key it holds that the load
-    /// does not know, and an array of tables is judged the same way by a write. What is left once
-    /// the key is gone is told of as a write would be.
+    /// names as unknown, a value its field does not take, an app or an `[open]` entry under a name
+    /// the loader refuses, an inline `groups`. A table the load reads is not ignored for a key it
+    /// holds that the load does not know, and an array of tables is judged the same way by a write.
+    /// What is left once the key is gone is told of as a write would be.
     #[test]
     fn a_removal_is_ignored_exactly_where_what_it_took_out_was() {
         let tmp = crate::testutil::TmpDir::new();
@@ -8773,6 +8936,7 @@ mod tests {
         let contract = "[app.my]\ncmd = \"x\"\n[app.my.contract]\narg = \"--s\"\n";
         let none =
             "[network]\nmode = \"none\"\n[network.reserve.\"a.com\"]\nby = [\"git\"]\nbyy = 1\n";
+        let terse = "[open]\nhttps = [\"x\"]\n\"a b\" = [\"y\"]\n";
         let quiet: &[&str] = &[];
         for (text, key, ignored, notes) in [
             ("gpuu = true\n", "gpuu", true, quiet),
@@ -8818,6 +8982,28 @@ mod tests {
                 quiet,
             ),
             ("[app.my]\ncmdd = \"x\"\n", "app.my", false, quiet),
+            (
+                "[open.\"a b\"]\ncmd = [\"x\"]\n",
+                r#"open."a b""#,
+                true,
+                quiet,
+            ),
+            (
+                "[open.\"a b\"]\ncmd = [\"x\"]\n",
+                r#"open."a b".cmd"#,
+                true,
+                quiet,
+            ),
+            (
+                "[app.my]\ncmd = \"x\"\n[app.my.open.\"a b\"]\ncmd = [\"x\"]\n",
+                r#"app.my.open."a b""#,
+                true,
+                quiet,
+            ),
+            ("[open.https]\ncmd = [\"x\"]\n", "open.https", false, quiet),
+            (terse, "open", false, quiet),
+            (terse, "open.https", false, quiet),
+            (terse, r#"open."a b""#, true, quiet),
             (
                 "[flakes.x]\nflake = \"{ }\"\n[flakes.y]\nflake = \"{ }\"\n",
                 "flakes.x",
