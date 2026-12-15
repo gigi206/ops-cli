@@ -3054,7 +3054,13 @@ fn resolve(
             if !project_fs.declares_nothing() {
                 fs_origin = Provenance::Project;
             }
-            fs.union(project_fs);
+            union_fs(
+                &mut warnings,
+                &mut refusals,
+                PROJECT_CONFIG,
+                &mut fs,
+                project_fs,
+            );
         }
         // `[ssh_agent]` is a security field — a trusted project may grant a key the cage can sign
         // with; an untrusted or changed one may not, because that signature authenticates as the
@@ -3256,6 +3262,21 @@ fn resolve(
             "`timezone` has no effect under `distro`: the image supplies its own `/etc/localtime`"
                 .to_string(),
         );
+    }
+
+    // An app's masks are unioned onto the baseline's when it launches ([`Resolved::merge_app`]),
+    // past the point where a launch reads what refuses it, so the scan they make together is built
+    // here.
+    for app in apps.values_mut() {
+        if let Some(reason) = joined_scan_refusal(&fs.scan, &app.fs.scan) {
+            let said = format!(
+                "cannot apply `[fs] scan` with the patterns of the configuration it runs under \
+                 ({reason}): shorten either list; a launch stops rather than scan no file for \
+                 those shapes"
+            );
+            app.warnings.push(said.clone());
+            app.refusals.push(said);
+        }
     }
 
     let resolved = Resolved {
@@ -3591,6 +3612,38 @@ pub(super) fn layer_scan_set(kept: Vec<String>) -> Result<Vec<String>, String> {
     Ok(set)
 }
 
+/// Why the `[fs] scan` patterns of two layers, each a list that builds ([`layer_scan_set`]), build
+/// no scanner together, or `None` when they do or when one of the two lists none.
+fn joined_scan_refusal(below: &[String], above: &[String]) -> Option<String> {
+    if below.is_empty() || above.is_empty() {
+        return None;
+    }
+    let reason = layer_scan_set([below, above].concat()).err()?;
+    Some(crate::diag::one_line(&reason))
+}
+
+/// Union the masks `extra` of the layer `source` onto `fs`, those of the layers below it. Patterns
+/// that fit a scanner in each layer and not together refuse a launch here, as a list that fits none
+/// does in [`apply_fs`]: both lists are kept as declared, and the launch stops before it builds
+/// anything.
+fn union_fs(
+    warnings: &mut Vec<String>,
+    refusals: &mut Vec<String>,
+    source: &str,
+    fs: &mut FsPolicy,
+    extra: FsPolicy,
+) {
+    if let Some(reason) = joined_scan_refusal(&fs.scan, &extra.scan) {
+        let said = format!(
+            "{source}: cannot apply `[fs] scan` with the patterns of the layer below ({reason}): \
+             shorten either list; a launch stops rather than scan no file for those shapes"
+        );
+        warnings.push(said.clone());
+        refusals.push(said);
+    }
+    fs.union(extra);
+}
+
 /// Read one layer's `[fs]` table into the resolved policy, leaving out each entry the grammar
 /// refuses, and recording in `refusals` why a launch may not go on without it.
 ///
@@ -3659,8 +3712,9 @@ fn apply_fs(
     // Built here, per layer, so the refusal names the layer whose list does not fit. `[fs]` is the
     // one table an untrusted project may fill, so a cloned repo's `.sbx.toml` carrying a few
     // thousand patterns stops every launch in its own directory until the file is fixed: the scan
-    // it asks for would otherwise not run. What is bounded here is one layer's contribution: the
-    // launch compiles the union of the layers, and a union that does not fit is refused there.
+    // it asks for would otherwise not run. What is bounded here is one layer's contribution; the
+    // union of the layers is built as each joins ([`union_fs`]), and the one a one-shot override
+    // joins only where the launch builds its scanner, which refuses it too.
     match layer_scan_set(kept) {
         Ok(set) => policy.scan = set,
         Err(reason) => unapplied(format!(
@@ -5583,12 +5637,73 @@ mod bad_fields_cost_a_field {
         format!("[fs]\nscan = [{}]\n", patterns.join(", "))
     }
 
+    /// `[fs] scan` lists that each build a scanner and build none together stop the launch from the
+    /// load on, wherever two layers meet: the global config and the project, the two layers of one
+    /// app, and an app over the configuration it runs under, where that app alone stops. Both lists
+    /// are kept as declared. The same shape in both is built once, and stops nothing.
+    #[test]
+    fn scan_lists_that_fit_apart_and_not_together_stop_the_launch_where_the_layers_meet() {
+        // Over half of what one scanner holds, so two of them are too many: building one is slow,
+        // so each configuration below asks as much as it can.
+        let half =
+            |table: &str, c: char| format!("[{table}]\nscan = [\"(?:{c}{{500}}){{1400}}\"]\n");
+        let app = |name: &str, c| {
+            let table = format!("app.{name}");
+            format!(
+                "[{table}]\ncmd = \"x\"\n{}",
+                half(&format!("{table}.fs"), c)
+            )
+        };
+        let stops = |refusals: &[String], warnings: &[String], words: &[&str]| {
+            let [why] = refusals else {
+                panic!("{refusals:?}");
+            };
+            assert!(
+                words.iter().all(|w| why.contains(w))
+                    && why.contains("do not compile into one scanner")
+                    && warnings.contains(why),
+                "{why}\n{warnings:?}"
+            );
+        };
+
+        let r = layered(&half("fs", 'a'), &half("fs", 'b'), TrustState::Untrusted);
+        stops(
+            &r.refusals,
+            &r.warnings,
+            &[PROJECT_CONFIG, "of the layer below"],
+        );
+        assert_eq!(r.fs.scan.len(), 2, "both lists are kept");
+
+        let r = layered(&app("my", 'a'), &app("my", 'b'), TrustState::Trusted);
+        let my = &r.apps["my"];
+        stops(
+            &my.refusals,
+            &my.warnings,
+            &["[app.my]", "of the layer below"],
+        );
+        assert_eq!(my.fs.scan.len(), 2, "both lists are kept");
+        assert!(r.refusals.is_empty(), "{:?}", r.refusals);
+
+        let r = global(&[half("fs", 'a'), app("same", 'a'), app("other", 'b')].concat());
+        let other = &r.apps["other"];
+        stops(
+            &other.refusals,
+            &other.warnings,
+            &["of the configuration it runs under"],
+        );
+        let same = &r.apps["same"].refusals;
+        assert!(
+            r.refusals.is_empty() && same.is_empty(),
+            "{:?}\n{same:?}",
+            r.refusals
+        );
+    }
+
     #[test]
     fn an_over_budget_scan_set_costs_that_layer_its_scan_and_not_the_launch() {
-        // `[fs]` is the one table an untrusted project may fill, and the launch *refuses* when the
-        // scanner will not compile — so an over-budget list in a cloned repo's `.sbx.toml` could
-        // abort every launch in its own directory. It is compiled here instead, and dropped like
-        // every other bad `[fs]` entry.
+        // `[fs]` is the one table an untrusted project may fill. Its list is compiled where the
+        // layer is read, so the one that does not fit is named and the trusted layer's stands,
+        // rather than the union of the two failing where the scanner is built.
         let r = layered(
             "[fs]\nscan = [\"AKIA[0-9A-Z]{16}\"]\n",
             &scan_bomb(),

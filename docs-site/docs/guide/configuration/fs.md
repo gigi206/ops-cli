@@ -588,6 +588,12 @@ piles on patterns is fixed in its own file. The config verbs build the list the 
 they write it: `sbx config add fs.scan` of a pattern that would carry the list past the ceiling,
 or `set` of such a list, is refused and leaves the file as it was, naming that a shorter list fits.
 
+A launch scans for what every layer lists, so the lists that meet in one (the global config's and
+the project's, an app's and those of the configuration it runs under) are built together as well.
+Two that each fit and do not fit together stop the launch the same way: `sbx config show` names it,
+and so does the write that brings it about, which succeeds since the file it leaves is right on its
+own. Shorten either list.
+
 **What it costs you.** Every open of a project file goes through the supervisor, so a build is
 slower than it is without a scan. `scan` also brings that supervisor up on its own, without
 `[proc]`, because it is the same notification listener read for a different syscall.

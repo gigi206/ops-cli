@@ -1043,7 +1043,7 @@ fn resolve_app(
             if !project_fs.declares_nothing() {
                 fs_origin = Provenance::Project;
             }
-            fs.union(project_fs);
+            union_fs(&mut warnings, &mut refusals, &source, &mut fs, project_fs);
         }
         // `[ssh_agent]` mirrors `[devices]`: a trusted project may grant its own app a key to sign
         // with; an untrusted one may not, because such a key authenticates as the user on every host
