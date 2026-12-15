@@ -1300,11 +1300,12 @@ fn holds_security_fields(path: &Path) -> bool {
         .and_then(|text| text.parse::<toml::Table>().ok())
         .is_some_and(|table| {
             let gated = |segments: &[String]| !config::applies_untrusted(segments);
-            table.iter().any(|(key, value)| match value.as_table() {
-                Some(held) if key == "fs" || key == "env" => {
-                    held.keys().any(|k| gated(&[key.clone(), k.clone()]))
+            table.iter().any(|(key, value)| {
+                let by_key = ["env", "fs"].contains(&key.as_str());
+                match value.as_table().filter(|_| by_key) {
+                    Some(held) => held.keys().any(|k| gated(&[key.clone(), k.clone()])),
+                    None => gated(std::slice::from_ref(key)),
                 }
-                _ => gated(std::slice::from_ref(key)),
             })
         })
 }

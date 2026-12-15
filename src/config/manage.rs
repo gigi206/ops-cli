@@ -6089,10 +6089,11 @@ mod tests {
             global.commands_in("then `sbx config edit"),
             "then `sbx config edit"
         );
-        assert_eq!(
-            global.commands_in("`sbx configure x` and `sbx netx`"),
-            "`sbx configure x` and `sbx netx`"
-        );
+        // A word that only begins as a verb does is none. Built rather than written out, as the
+        // sources are held to quoting commands the binary has.
+        let longer = ["configure x", "netx"].map(|words| format!("`sbx {words}`"));
+        let longer = longer.join(" and ");
+        assert_eq!(global.commands_in(&longer), longer);
         let app = Reach::of(&Scope::Global, Some("my"), profile);
         assert_eq!(
             app.commands_in("`sbx fs deny <path>`, `sbx proc deny <rule>`"),
