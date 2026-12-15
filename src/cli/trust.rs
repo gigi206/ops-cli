@@ -174,10 +174,10 @@ pub(crate) fn review_and_trust(store_dir: &Path, path: &Path, yes: bool) -> Trus
         let was = before
             .as_ref()
             .map(|(sbx, mise)| contents_of(path, sbx, mise));
-        let grants = grants_of(path, before.as_ref(), &sbx_bytes, &mise);
+        let approval = approval_of(path, before.as_ref(), &sbx_bytes, &mise);
         err!(
             "{}",
-            render_trust_review(path, was.as_deref(), &now, grants.as_ref(), &epal)
+            render_trust_review(path, was.as_deref(), &now, approval.as_ref(), &epal)
         );
         if !yes && !crate::cli::confirm::ask("trust these contents?", "these contents are intended")
         {
@@ -190,20 +190,29 @@ pub(crate) fn review_and_trust(store_dir: &Path, path: &Path, yes: bool) -> Trus
     }
 }
 
-/// What approving `now` and the files its trust covers grants, read off the resolved configuration:
+/// What approving a config brings, as [`render_approval`] shows it.
+struct Approval {
+    /// What it grants ([`config::grants`]), and the tools the mise files it covers declare
+    /// ([`config::mise_grants`]).
+    grants: Vec<config::Grant>,
+    /// What a launch stops on once it is given, and does not without it
+    /// ([`config::refusals_introduced`]).
+    stops: Vec<String>,
+}
+
+/// What approving `now` and the files its trust covers brings, read off the resolved configuration:
 /// over the approved contents when a copy is on record and still resolves, else over the same
-/// contents left untrusted — which is what the project gets without the approval. The tools its mise
-/// files declare are compared beside it ([`config::mise_grants`]).
+/// contents left untrusted — which is what the project gets without the approval.
 ///
 /// `None` when `path` is not a file the loader reads as a project config, since resolving it would
 /// describe a configuration no launch applies. An error when `now` itself does not resolve: the
 /// text diff is then all the review can show.
-fn grants_of(
+fn approval_of(
     path: &Path,
     approved: Option<&(Vec<u8>, trust::TrustInputs)>,
     now: &[u8],
     covered: &trust::TrustInputs,
-) -> Option<Result<Vec<config::Grant>, String>> {
+) -> Option<Result<Approval, String>> {
     if path.file_name() != Some(std::ffi::OsStr::new(config::PROJECT_CONFIG)) {
         return None;
     }
@@ -225,7 +234,10 @@ fn grants_of(
         let mut grants = config::grants(&before, &after);
         grants.extend(config::mise_grants(approved.map(|(_, was)| was), covered));
         config::sort_grants(&mut grants);
-        grants
+        Approval {
+            grants,
+            stops: config::refusals_introduced(&before, &after),
+        }
     }))
 }
 
@@ -248,8 +260,8 @@ fn contents_of(path: &Path, sbx: &[u8], mise: &trust::TrustInputs) -> Vec<Shown>
     out
 }
 
-/// The review printed before a trust is recorded: what the approval grants, field by field
-/// ([`render_grants`]), then per file what changed since the approved contents — or, when none are
+/// The review printed before a trust is recorded: what the approval brings ([`render_approval`]),
+/// then per file what changed since the approved contents — or, when none are
 /// recorded, every line, since all of it is being granted. A file that appeared shows as all added,
 /// one that went away as all removed, and an unchanged file is not shown. A pure presenter (its
 /// layout is asserted in a test).
@@ -257,7 +269,7 @@ fn render_trust_review(
     path: &Path,
     approved: Option<&[Shown]>,
     now: &[Shown],
-    grants: Option<&Result<Vec<config::Grant>, String>>,
+    approval: Option<&Result<Approval, String>>,
     pal: &style::Palette,
 ) -> String {
     let (n, dim, r) = (pal.name, pal.dim, pal.reset);
@@ -270,8 +282,8 @@ fn render_trust_review(
             "sbx: {n}{shown_path}{r} {dim}(no approved contents on record){r}; trusting it grants:\n"
         ),
     };
-    if let Some(grants) = grants {
-        out.push_str(&render_grants(grants, pal));
+    if let Some(approval) = approval {
+        out.push_str(&render_approval(approval, pal));
     }
     let find = |set: &[Shown], name: &str| {
         set.iter()
@@ -296,15 +308,16 @@ fn render_trust_review(
     out
 }
 
-/// The grants of an approval, one per line, most serious first: `!!` in the error hue for a
+/// What an approval brings: its grants, one per line, most serious first, then each refusal a
+/// launch stops on once it is given. A grant is marked `!!` in the error hue for a
 /// [`config::Risk::High`] grant, `!` in the caution hue for a [`config::Risk::Notable`] one (two
-/// marks rather than two hues alone, so the difference survives a pipe), then the
-/// app it belongs to, the field, what is granted and why it is flagged. Every value a config wrote
-/// goes through [`visible`], since the config is the project's. A pure presenter.
-fn render_grants(grants: &Result<Vec<config::Grant>, String>, pal: &style::Palette) -> String {
+/// marks rather than two hues alone, so the difference survives a pipe), then the app it belongs
+/// to, the field, what is granted and why it is flagged. Every value a config wrote goes through
+/// [`visible`], since the config is the project's. A pure presenter.
+fn render_approval(approval: &Result<Approval, String>, pal: &style::Palette) -> String {
     let (dim, r) = (pal.dim, pal.reset);
-    let grants = match grants {
-        Ok(grants) => grants,
+    let Approval { grants, stops } = match approval {
+        Ok(approval) => approval,
         Err(e) => {
             return format!(
                 "  {dim}grants could not be computed: {}{r}\n",
@@ -312,10 +325,10 @@ fn render_grants(grants: &Result<Vec<config::Grant>, String>, pal: &style::Palet
             );
         }
     };
-    if grants.is_empty() {
-        return format!("  {dim}no security field changes{r}\n");
-    }
     let mut out = String::new();
+    if grants.is_empty() {
+        out.push_str(&format!("  {dim}no security field changes{r}\n"));
+    }
     for g in grants {
         let mark = match g.risk {
             config::Risk::High => format!("{}!!{r}", pal.err),
@@ -336,6 +349,13 @@ fn render_grants(grants: &Result<Vec<config::Grant>, String>, pal: &style::Palet
             "  {mark} {scope}{}: {}{why}\n",
             g.field,
             visible(&g.what)
+        ));
+    }
+    for why in stops {
+        out.push_str(&format!(
+            "  {}a launch then stops{r}: {}\n",
+            pal.err,
+            visible(why)
         ));
     }
     out
@@ -441,7 +461,7 @@ fn render_trust_recorded(path: &Path, pal: &style::Palette) -> String {
 }
 
 /// Report a config's current trust state and, when it is not trusted, what approving it would
-/// grant ([`render_grants`]). A query never changes anything, so it succeeds whatever the state —
+/// bring ([`render_approval`]). A query never changes anything, so it succeeds whatever the state —
 /// the verdict is the message, not the exit code. A config that cannot be read reports its verdict
 /// alone, since the verdict is what was asked.
 fn show_trust(path: &Path) -> ExitCode {
@@ -455,14 +475,14 @@ fn show_trust(path: &Path) -> ExitCode {
     if state != trust::TrustState::Trusted
         && let Ok(sbx) = crate::config::safety::read_safe_bytes(path)
         && let Ok(covered) = trust::trust_inputs_for(path, &sbx)
-        && let Some(grants) = grants_of(
+        && let Some(approval) = approval_of(
             path,
             trust::approved(&store_dir, path).as_ref(),
             &sbx,
             &covered,
         )
     {
-        out!("{}", render_grants(&grants, &pal));
+        out!("{}", render_approval(&approval, &pal));
     }
     ExitCode::SUCCESS
 }
@@ -702,7 +722,7 @@ mod tests {
             risk,
             why: why.to_string(),
         };
-        let grants = Ok(vec![
+        let grants = vec![
             grant(
                 None,
                 "secret",
@@ -724,24 +744,40 @@ mod tests {
                 config::Risk::Info,
                 "",
             ),
-        ]);
+        ];
+        let approval = |grants, stops: &[&str]| {
+            Ok(Approval {
+                grants,
+                stops: stops.iter().map(ToString::to_string).collect(),
+            })
+        };
         let now = shown(&[(".sbx.toml", "x = 1\n")]);
+        let said = approval(grants, &["app `demo`: refused"]);
         assert_eq!(
-            render_trust_review(Path::new(".sbx.toml"), None, &now, Some(&grants), &p),
+            render_trust_review(Path::new(".sbx.toml"), None, &now, Some(&said), &p),
             "sbx: .sbx.toml (no approved contents on record); trusting it grants:\n  \
              !! secret: https://api.example.com (Authorization) — a credential is injected here\n  \
              !  app demo, forward: 1455 — host loopback port\n     \
-             network: allow https://example.com\n\
+             network: allow https://example.com\n  \
+             a launch then stops: app `demo`: refused\n\
              --- .sbx.toml\n\
              @@ -1 +1 @@\n\
              +x = 1\n"
         );
         assert_eq!(
-            render_grants(&Ok(vec![]), &p),
+            render_approval(&approval(vec![], &[]), &p),
             "  no security field changes\n"
         );
+        // What stops is said where nothing is granted too, one line each, whatever the config wrote
+        // in it.
         assert_eq!(
-            render_grants(&Err("bad \x1b[31mtoml\nline".to_string()), &p),
+            render_approval(&approval(vec![], &["one\n!! forged\u{202e}", "two"]), &p),
+            "  no security field changes\n  \
+             a launch then stops: one\\x0a!! forged\\u{202e}\n  \
+             a launch then stops: two\n"
+        );
+        assert_eq!(
+            render_approval(&Err("bad \x1b[31mtoml\nline".to_string()), &p),
             format!(
                 "  grants could not be computed: {}\n",
                 visible(&diag::one_line("bad \x1b[31mtoml\nline"))

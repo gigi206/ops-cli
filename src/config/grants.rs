@@ -5,7 +5,8 @@
 //! The text diff `sbx trust` prints says which lines changed. It does not say what they open: a
 //! `*.amazonaws.com` reads like any other line, and a `[secret]` aimed at a new host reads like a
 //! comment. This module answers in the policy's own terms, through the resolution engine a launch
-//! uses, so the answer cannot describe a policy the launch would not apply.
+//! uses, so the answer cannot describe a policy the launch would not apply. Nor do the lines say
+//! that a launch stops on them: [`refusals_introduced`] compares the same two resolutions on that.
 //!
 //! Every [`Grant`] carries a [`Risk`]. The risks are heuristics over the shape of what is granted,
 //! never a verdict: nothing here refuses anything, and the decision stays with whoever approves.
@@ -51,6 +52,33 @@ const SERVICE_PORTS: [u16; 6] = [3306, 5432, 6379, 9200, 11211, 27017];
 
 /// The first port of the ephemeral range, past which a port rarely carries a public service.
 const EPHEMERAL_FROM: u16 = 49152;
+
+/// The launch refusals `after` carries that `before` did not, the configuration's own and each
+/// app's, in the words a launch prints them: an app's with its name before it. Counted rather than
+/// compared as sets, so a refusal standing twice after a write and once before it is one more.
+///
+/// A write the gate admits can still stop a launch through another file: a profile that starts
+/// using a bundle whose `deny` entries have no table to land in, or a bundle that gains one an app
+/// without a table relies on. Only a load of the configuration the write is read with sees it, so
+/// the verb that wrote names it rather than leave it to the launch it stops. An approval stops one
+/// the same way, when what it lets apply is what is refused.
+pub(crate) fn refusals_introduced(before: &Resolved, after: &Resolved) -> Vec<String> {
+    use super::manage::notes_beyond;
+    let mut out = notes_beyond(after.refusals.clone(), before.refusals.clone());
+    for (name, app) in &after.apps {
+        let had = before
+            .apps
+            .get(name)
+            .map(|app| app.refusals.clone())
+            .unwrap_or_default();
+        out.extend(
+            notes_beyond(app.refusals.clone(), had)
+                .into_iter()
+                .map(|why| format!("app `{name}`: {why}")),
+        );
+    }
+    out
+}
 
 /// What `after` grants that `before` did not, for the baseline and for every app overlay `after`
 /// declares, ordered by risk.
@@ -893,6 +921,48 @@ mod tests {
             Some((raw, state)),
             &PluginRegistry::default(),
         )
+    }
+
+    /// A write names each launch refusal the configuration carries after it and did not before: an
+    /// app's with its name, as a launch prints it, and the configuration's own. A refusal that
+    /// stood before is not the write's, however many times it stands, one the write lifted is not
+    /// named, and a bundle whose entries only narrow stops nothing.
+    #[test]
+    fn a_write_names_the_launch_refusals_it_introduces() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let (home, data, state, proj) =
+            (TmpDir::new(), TmpDir::new(), TmpDir::new(), TmpDir::new());
+        let _cfg = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+        let _state = EnvVar::set("XDG_STATE_HOME", state.path());
+        let bundles = home.path().join("sbx/bundles");
+        std::fs::create_dir_all(&bundles).unwrap();
+        std::fs::write(bundles.join("b.toml"), "deny = [\"evil.example\"]\n").unwrap();
+        std::fs::write(bundles.join("c.toml"), "allow = [\"ok.example\"]\n").unwrap();
+        let load = |uses: &str| {
+            let text = format!("[app.my]\ncmd = [\"true\"]\nnetwork = \"allow\"\n{uses}");
+            crate::config::load_as(proj.path(), text.as_bytes(), TrustState::Trusted)
+                .expect("the project parses")
+        };
+        let (without, with) = (load(""), load("use = [\"b\"]\n"));
+        let said = refusals_introduced(&without, &with);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with("app `my`: uses a bundle whose `deny` entries (`evil.example`)"),
+            "{said:?}"
+        );
+        assert!(refusals_introduced(&with, &without).is_empty());
+        assert!(refusals_introduced(&with, &with).is_empty());
+        assert!(refusals_introduced(&without, &load("use = [\"c\"]\n")).is_empty());
+        let mut once = with.clone();
+        once.refusals.push("the configuration's own".into());
+        let mut twice = once.clone();
+        twice.refusals.push("the configuration's own".into());
+        assert_eq!(
+            refusals_introduced(&once, &twice),
+            ["the configuration's own"]
+        );
     }
 
     /// What approving `after` grants over an approved `before`.

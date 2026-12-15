@@ -92,6 +92,19 @@ A change that touches no security field (a comment, `[env]`, `timezone`) says so
 security field changes`. When the contents do not resolve at all, the review says the
 grants could not be computed and shows the diff alone.
 
+Approving contents can also stop a launch, when what they let apply is refused there. The
+review then says so after the grants, for each refusal the contents bring that a launch did
+not already stop on:
+
+```text
+sbx: .sbx.toml changed since it was trusted; trusting it grants:
+  no security field changes
+  a launch then stops: app `my`: uses a bundle whose `deny` entries (`evil.example`) …
+```
+
+The line warns and does not refuse: you can approve the contents and repair the cause
+afterwards.
+
 A bind is named as declared, even when its path does not exist yet: a launch skips a path
 it cannot find, but the first launch after it appears mounts it, so the approval is what
 grants it. The tools a mise file declares are listed too, each new tool or new version as

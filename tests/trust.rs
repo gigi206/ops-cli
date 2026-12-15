@@ -775,6 +775,53 @@ fn a_write_the_load_ignores_is_not_said_to_wait_for_trust() {
     }
 }
 
+/// The review says what a launch stops on once the contents are approved, and did not stop on
+/// before: over the copy on record when there is one, and over the same contents left untrusted
+/// when there is none. `--show` says it too. The refusal a launch met before the approval is not
+/// named again, nor one the new contents lift.
+#[test]
+fn a_review_names_what_the_approval_stops_a_launch_on() {
+    const STOPS: &str = "a launch then stops: app `my`: uses a bundle whose `deny` entries";
+    let (state, home, proj) = (
+        TmpDir::new("trust"),
+        TmpDir::new("trust"),
+        TmpDir::new("trust"),
+    );
+    let bundles = home.path().join("sbx/bundles");
+    std::fs::create_dir_all(&bundles).unwrap();
+    std::fs::write(bundles.join("b.toml"), "deny = [\"evil.example\"]\n").unwrap();
+    let cfg = proj.path().join(".sbx.toml");
+    let sbx = |args: &[&str]| {
+        let out = sbx()
+            .args(args)
+            .arg(&cfg)
+            .env("XDG_CONFIG_HOME", home.path())
+            .env("XDG_STATE_HOME", state.path())
+            .output()
+            .expect("spawn sbx trust");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
+    };
+    let plain = "[app.my]\ncmd = \"true\"\nnetwork = \"allow\"\n";
+    let uses = format!("{plain}use = [\"b\"]\n");
+    let reworded = format!("# reworded\n{uses}");
+    // No copy on record, then over one that did not stop, over one that did, and back.
+    for (text, stops) in [
+        (&uses, true),
+        (&plain.to_string(), false),
+        (&uses, true),
+        (&reworded, false),
+    ] {
+        std::fs::write(&cfg, text).unwrap();
+        let shown = sbx(&["trust", "--show"]);
+        assert_eq!(shown.contains(STOPS), stops, "{text}: {shown}");
+        let said = sbx(&["trust", "--yes"]);
+        assert_eq!(said.contains(STOPS), stops, "{text}: {said}");
+        let lines = said.matches("a launch then stops").count();
+        assert_eq!(lines, usize::from(stops), "{text}: {said}");
+    }
+}
+
 /// Each `config` verb that says a file waits for trust prints the command that trusts that very
 /// file: run as a shell reads it, from where the verb ran, it records the one marker the file
 /// needs. After a `-c` the project's own `.sbx.toml` beside it stays untrusted, and a space in the

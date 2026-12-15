@@ -450,7 +450,7 @@ pub(super) fn config_set(args: &[OsString]) -> ExitCode {
 }
 
 /// What a launch from the working directory stops on, read before a write so the verb that writes
-/// can name each refusal its write adds ([`refusals_introduced`]).
+/// can name each refusal its write adds ([`config::refusals_introduced`]).
 ///
 /// The project config a launch from there reads is compared as its two contents resolved as
 /// approved ([`config::load_as`]), whatever its verdict: a write re-arms an approved file's gate,
@@ -537,34 +537,8 @@ impl LaunchRefusals {
         } else {
             config::load(&self.cwd)
         };
-        refusals_introduced(before, &after)
+        config::refusals_introduced(before, &after)
     }
-}
-
-/// The launch refusals `after` carries that `before` did not, the configuration's own and each
-/// app's, in the words a launch prints them: an app's with its name before it. Counted rather than
-/// compared as sets, so a refusal standing twice after a write and once before it is one more.
-///
-/// A write the gate admits can still stop a launch through another file: a profile that starts
-/// using a bundle whose `deny` entries have no table to land in, or a bundle that gains one an app
-/// without a table relies on. Only a load of the configuration the write is read with sees it, so
-/// the verb that wrote names it rather than leave it to the launch it stops.
-fn refusals_introduced(before: &config::Resolved, after: &config::Resolved) -> Vec<String> {
-    use config::manage::notes_beyond;
-    let mut out = notes_beyond(after.refusals.clone(), before.refusals.clone());
-    for (name, app) in &after.apps {
-        let had = before
-            .apps
-            .get(name)
-            .map(|app| app.refusals.clone())
-            .unwrap_or_default();
-        out.extend(
-            notes_beyond(app.refusals.clone(), had)
-                .into_iter()
-                .map(|why| format!("app `{name}`: {why}")),
-        );
-    }
-    out
 }
 
 /// Which end of a list `config add`/`config rm` works on. The two verbs differ only in the call and
@@ -1454,52 +1428,6 @@ fn is_security_key(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A write names each launch refusal the configuration carries after it and did not before: an
-    /// app's with its name, as a launch prints it, and the configuration's own. A refusal that
-    /// stood before is not the write's, however many times it stands, one the write lifted is not
-    /// named, and a bundle whose entries only narrow stops nothing.
-    #[test]
-    fn a_write_names_the_launch_refusals_it_introduces() {
-        use crate::testutil::{EnvVar, TmpDir, env_lock};
-        let _lock = env_lock();
-        let (home, data, state, proj) =
-            (TmpDir::new(), TmpDir::new(), TmpDir::new(), TmpDir::new());
-        let _cfg = EnvVar::set("XDG_CONFIG_HOME", home.path());
-        let _data = EnvVar::set("SBX_DATA_DIR", data.path());
-        let _state = EnvVar::set("XDG_STATE_HOME", state.path());
-        let bundles = home.path().join("sbx/bundles");
-        std::fs::create_dir_all(&bundles).unwrap();
-        std::fs::write(bundles.join("b.toml"), "deny = [\"evil.example\"]\n").unwrap();
-        std::fs::write(bundles.join("c.toml"), "allow = [\"ok.example\"]\n").unwrap();
-        let load = |uses: &str| {
-            let text = format!("[app.my]\ncmd = [\"true\"]\nnetwork = \"allow\"\n{uses}");
-            config::load_as(
-                proj.path(),
-                text.as_bytes(),
-                crate::trust::TrustState::Trusted,
-            )
-            .expect("the project parses")
-        };
-        let (without, with) = (load(""), load("use = [\"b\"]\n"));
-        let said = refusals_introduced(&without, &with);
-        assert_eq!(said.len(), 1, "{said:?}");
-        assert!(
-            said[0].starts_with("app `my`: uses a bundle whose `deny` entries (`evil.example`)"),
-            "{said:?}"
-        );
-        assert!(refusals_introduced(&with, &without).is_empty());
-        assert!(refusals_introduced(&with, &with).is_empty());
-        assert!(refusals_introduced(&without, &load("use = [\"c\"]\n")).is_empty());
-        let mut once = with.clone();
-        once.refusals.push("the configuration's own".into());
-        let mut twice = once.clone();
-        twice.refusals.push("the configuration's own".into());
-        assert_eq!(
-            refusals_introduced(&once, &twice),
-            ["the configuration's own"]
-        );
-    }
 
     /// A bare program name runs as itself; anything carrying a shell's grammar keeps the shell.
     ///
