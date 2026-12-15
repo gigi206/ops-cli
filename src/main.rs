@@ -1718,9 +1718,7 @@ fn rules_left(
 /// `sbx net pending allow|deny`. Returns the success line to print, or why there is none: a refusal
 /// (a `-c` file scope, an untrusted project config, a posture conflict) is code `2`; an operational
 /// failure (no trust store, an unwritable path, a re-trust failure) is code `1`. The admission
-/// itself — and every refusal before the write — is [`open_rule_write`]'s. What the table the rule
-/// lands in leaves behind of the layers below is noted here ([`config::LayersBelow::replaced`]), so
-/// each caller says it, one that writes several rules once.
+/// itself — and every refusal before the write — is [`open_rule_write`]'s.
 fn persist_egress_rule(
     list: config::manage::EgressList,
     rule: &str,
@@ -1728,6 +1726,56 @@ fn persist_egress_rule(
     app: Option<&str>,
     base: &Path,
 ) -> Result<String, RuleWriteFailure> {
+    let (mut said, failed) = persist_egress_rules(list, &[rule.to_string()], scope, app, base);
+    match failed {
+        Some(failed) => Err(failed),
+        None => Ok(said.pop().unwrap_or_default()),
+    }
+}
+
+/// [`persist_egress_rule`] for each of `rules` in turn, up to the first that fails: the success
+/// line of each one written, and why it stopped. What the table the rules land in means for the
+/// layers around it is noted here, once for all of them ([`config::LayersBelow::replaced`]).
+fn persist_egress_rules(
+    list: config::manage::EgressList,
+    rules: &[String],
+    scope: &config::manage::Scope,
+    app: Option<&str>,
+    base: &Path,
+) -> (Vec<String>, Option<RuleWriteFailure>) {
+    let (mut said, mut failed) = (Vec::new(), None);
+    let (mut below, mut text) = (None, None);
+    for rule in rules {
+        match write_egress_rule(list, rule, scope, app, base, &mut below) {
+            Ok((line, written)) => {
+                said.push(line);
+                text = Some(written);
+            }
+            Err(why) => {
+                failed = Some(why);
+                break;
+            }
+        }
+    }
+    if let Some((below, text)) = below.zip(text) {
+        for note in below.replaced(&text) {
+            diag::note(&note);
+        }
+    }
+    (said, failed)
+}
+
+/// The write of one rule for [`persist_egress_rules`]: its success line and what the file then
+/// holds. `below` is given the file as it stood before the first write, read once that write is
+/// admitted.
+fn write_egress_rule(
+    list: config::manage::EgressList,
+    rule: &str,
+    scope: &config::manage::Scope,
+    app: Option<&str>,
+    base: &Path,
+    below: &mut Option<config::LayersBelow>,
+) -> Result<(String, String), RuleWriteFailure> {
     use config::manage::{self, AddOutcome};
     let verb = list.key();
     // Admitted before anything is opened, so a refused rule touches no file, no trust marker and no
@@ -1744,7 +1792,7 @@ fn persist_egress_rule(
     } = open_rule_write("net", verb, NO_TRUST_STORE_ON_ADD, true, scope, app, base)?;
     let gated = store.is_some();
 
-    let below = config::LayersBelow::before(&path);
+    below.get_or_insert_with(|| config::LayersBelow::before(&path));
     let written = manage::add_egress_rule(
         &path,
         app_key,
@@ -1781,14 +1829,10 @@ fn persist_egress_rule(
         })?;
     }
 
-    for note in below.replaced(&written.text) {
-        diag::note(&note);
-    }
-
     // Shown escaped: a `re:` pattern may carry a character that reorders a line, which the grammar
     // admits and a terminal would act on. The rule is written and compared as given.
     let shown = diag::visible(rule);
-    Ok(match written.outcome {
+    let line = match written.outcome {
         AddOutcome::AlreadyPresent => {
             format!("{verb} {shown} is already present in {target} — no change")
         }
@@ -1804,7 +1848,8 @@ fn persist_egress_rule(
             }
             msg
         }
-    })
+    };
+    Ok((line, written.text))
 }
 
 /// Persist a process/exec `rule` to the scoped config file's `[proc]` list, trust-gating a project

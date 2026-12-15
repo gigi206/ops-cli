@@ -88,6 +88,11 @@ typed: a bare `*` is [rejected in every list](../networking/rules#no-catch-all),
 error names the posture *that* verb was reaching for (`allow` is pointed at opening the
 network, `deny` at closing it).
 
+A `deny` closes the host for the layer it is written in and for what inherits it. A project or
+an app profile that sets a `network` of its own does not, and the command names each one the
+rule misses, with the command that adds it there
+([what a table does not inherit](../configuration/network#what-a-table-does-not-inherit)).
+
 `--session` instead loads the rule into the **live overlay** of the running session(s),
 which the proxy folds into its effective policy: so it takes effect **immediately**, on an
 allowlist or denylist session as well as [`ask`](../networking/ask): a `--session allow` opens

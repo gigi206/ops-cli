@@ -1,5 +1,6 @@
-//! What a write to a config file means for the layers below that file, for the verb that writes it
-//! to say: what a `network` leaves behind of them, and a project's broker none of them binds.
+//! What a write to a config file means for the layers around that file, for the verb that writes it
+//! to say: what a `network` leaves behind of those below, the `deny` rules a posture laid over the
+//! file leaves behind of it, and a project's broker none of them binds.
 //!
 //! A `[network]` table is rebuilt from its own keys, so one created to hold a single setting drops
 //! the rules and the settings the layer below carried, and with no `mode` it takes up only a
@@ -20,20 +21,26 @@ use toml_edit::{DocumentMut, Item};
 use super::apps::app_source;
 use super::load::{ConfigShape, config_shape, is_project_config_file, read_global};
 use super::validate::{deny_rules_replaced, replaced_deny_note, replaced_settings_note};
+use super::view::shell_word;
 use super::{
-    NetworkPolicy, PROJECT_CONFIG, Resolved, Source, load_as, load_scoped, unbound_broker_ignored,
+    NetworkPolicy, PROJECT_CONFIG, Provenance, Resolved, Source, load, load_as, load_scoped,
+    unbound_broker_ignored,
 };
 use crate::allowlist::DefaultAction;
 use crate::trust::TrustState;
 
-/// A config file as it stood before a write, to tell what the write means for the layers below it.
+/// How many apps a note of a write names before it counts the others.
+const APPS_NAMED: usize = 3;
+
+/// A config file as it stood before a write, to tell what the write means for the layers around it.
 pub(crate) struct LayersBelow {
     path: PathBuf,
+    shape: ConfigShape,
     /// What the file held, empty when it was not there, or `None` when it could not be read.
     before: Option<String>,
-    /// For an app's profile, which the load reads from disk alone: the global config and its
-    /// profiles as they resolved before the write.
-    profiles: Option<Resolved>,
+    /// For the global config and an app's profile, which the load reads from disk alone: the two
+    /// as they resolved before the write.
+    global: Option<Resolved>,
 }
 
 impl LayersBelow {
@@ -50,12 +57,14 @@ impl LayersBelow {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Some(String::new()),
             Err(_) => None,
         };
-        let profiles = (config_shape(path) == ConfigShape::Profile)
+        let shape = config_shape(path);
+        let global = matches!(shape, ConfigShape::Global | ConfigShape::Profile)
             .then(|| load_scoped(directory_of(path), Source::Global));
         LayersBelow {
             path: path.to_path_buf(),
+            shape,
             before,
-            profiles,
+            global,
         }
     }
 
@@ -63,8 +72,10 @@ impl LayersBelow {
     /// did not before the write, labelled with the file's path as the other notes of a write are,
     /// and with the app's table when it is one. It may be of a table the write left as it was: a
     /// `deny` added to a project's baseline is left behind by an app of the same file with a
-    /// posture of its own. None for a write that changed no `network` of the file, nor for a file
-    /// that lays no posture over another: the global config, a bundle, an egress group.
+    /// posture of its own. Then one for the `deny` rules the write added that a posture laid over
+    /// the file leaves behind ([`Self::not_reaching`]). None for a write that changed no `network`
+    /// of the file, nor for a file whose rules no posture is laid over or under: a bundle, an
+    /// egress group.
     pub(crate) fn replaced(&self, written: &str) -> Vec<String> {
         let (Some(before), Ok(now)) = (&self.before, written.parse::<DocumentMut>()) else {
             return Vec::new();
@@ -75,8 +86,8 @@ impl LayersBelow {
         }
         let directory = directory_of(&self.path);
         let file = crate::diag::visible_path(&self.path);
-        let (had, left) = if let Some(before) = &self.profiles {
-            let name = self.path.file_stem().unwrap_or_default().to_string_lossy();
+        let (had, left) = if let (ConfigShape::Profile, Some(before)) = (self.shape, &self.global) {
+            let name = self.app_name();
             let left = |doc, resolved: &Resolved| {
                 let laid = policy_of(resolved, Some(&name));
                 LeftBehind::by(network_of(doc, None), &resolved.network, laid)
@@ -92,7 +103,7 @@ impl LayersBelow {
                 left_by_project(directory, &now),
             )
         } else {
-            return Vec::new();
+            (BTreeMap::new(), BTreeMap::new())
         };
         let nothing = LeftBehind::default();
         left.into_iter()
@@ -100,12 +111,146 @@ impl LayersBelow {
                 let left = left.beyond(had.get(&app).unwrap_or(&nothing));
                 match &app {
                     Some(name) => left.notes(&app_source(&file, name), "this app"),
-                    None if self.profiles.is_some() => left.notes(&file, "this app"),
+                    None if self.shape == ConfigShape::Profile => left.notes(&file, "this app"),
                     None => left.notes(&file, "this project"),
                 }
             })
+            .chain(self.not_reaching(&was, &now))
             .map(|note| crate::diag::visible(&note))
             .collect()
+    }
+
+    /// The app a profile is, by the name of its file.
+    fn app_name(&self) -> String {
+        let stem = self.path.file_stem().unwrap_or_default();
+        stem.to_string_lossy().into_owned()
+    }
+
+    /// A note of the `deny` rules the write added to the file's posture that do not reach what a
+    /// launch from the current directory lays a posture of its own over it with: the project and
+    /// each profile over the global config, each profile over a project, the project's overlay over
+    /// a profile. The load says it at every launch of each; the write says it once, for all of
+    /// them, with the commands that add the rule there.
+    ///
+    /// One note for each set of rules that misses the same ones, which is one for a rule verb. An
+    /// app the file itself declares is left to the note of its own table. A project not approved is
+    /// weighed as a launch reads it, without its posture. An `allow` left behind is not noted, as
+    /// the load notes none: what it would have opened is refused, which is seen.
+    fn not_reaching(&self, was: &DocumentMut, now: &DocumentMut) -> Vec<String> {
+        let directory = directory_of(&self.path);
+        let here = || std::env::current_dir().ok().map(|cwd| load(&cwd));
+        let with_posture = |laid: &Resolved| -> Vec<Option<String>> {
+            let apps = laid.apps.iter().filter(|(_, app)| app.network.is_some());
+            apps.map(|(name, _)| Some(name.clone())).collect()
+        };
+        let (added, laid, over) = match (self.shape, &self.global) {
+            (ConfigShape::Global, Some(before)) => {
+                let after = load_scoped(directory, Source::Global).network;
+                let added = Added::by(&before.network, after);
+                let Some(laid) = added.any().then(here).flatten() else {
+                    return Vec::new();
+                };
+                let over = std::iter::once(None).chain(with_posture(&laid)).collect();
+                (added, laid, over)
+            }
+            (ConfigShape::Profile, Some(before)) => {
+                let name = self.app_name();
+                let after = load_scoped(directory, Source::Global);
+                let added = Added::by(
+                    policy_of(before, Some(&name)),
+                    policy_of(&after, Some(&name)).clone(),
+                );
+                let Some(laid) = added.any().then(here).flatten() else {
+                    return Vec::new();
+                };
+                (added, laid, vec![Some(name)])
+            }
+            _ if is_project_config_file(&self.path) => {
+                let (Some(before), Some(laid)) =
+                    (approved(directory, was), approved(directory, now))
+                else {
+                    return Vec::new();
+                };
+                let added = Added::by(&before.network, laid.network.clone());
+                let mut over = with_posture(&laid);
+                over.retain(|app| network_of(now, app.as_deref()).is_none());
+                (added, laid, over)
+            }
+            _ => return Vec::new(),
+        };
+        let mut missed: BTreeMap<Vec<String>, Vec<Option<String>>> = BTreeMap::new();
+        for who in over {
+            let rules = added.missed_by(policy_of(&laid, who.as_deref()));
+            if !rules.is_empty() {
+                missed.entry(rules).or_default().push(who);
+            }
+        }
+        let file = crate::diag::visible_path(&self.path);
+        missed
+            .iter()
+            .map(|(rules, who)| self.not_reaching_note(&file, rules, who, &laid))
+            .collect()
+    }
+
+    /// [`Self::not_reaching`] for `rules` that miss `who`, the project under `None`, as `laid`
+    /// resolves them.
+    fn not_reaching_note(
+        &self,
+        file: &str,
+        rules: &[String],
+        who: &[Option<String>],
+        laid: &Resolved,
+    ) -> String {
+        let apps: Vec<&str> = who.iter().flatten().map(String::as_str).collect();
+        let project = who.contains(&None).then(|| "this project".to_string());
+        let named = match apps.as_slice() {
+            [] => None,
+            _ if self.shape == ConfigShape::Profile => Some("this app in this project".to_string()),
+            [app] => Some(format!("the app `{app}`")),
+            apps => {
+                let named: Vec<String> = apps
+                    .iter()
+                    .take(APPS_NAMED)
+                    .map(|app| format!("`{app}`"))
+                    .collect();
+                let more = match apps.len().saturating_sub(APPS_NAMED) {
+                    0 => String::new(),
+                    more => format!(" (and {more} more)"),
+                };
+                Some(format!("the apps {}{more}", named.join(", ")))
+            }
+        };
+        let whom: Vec<String> = project.iter().cloned().chain(named).collect();
+
+        // The layer whose posture each app runs under takes the rule: a project's overlay, or the
+        // app's profile.
+        let (overlays, profiles): (Vec<&str>, Vec<&str>) = apps.iter().partition(|app| {
+            let app = laid.apps.get(**app);
+            app.is_some_and(|app| app.network_origin == Provenance::Project)
+        });
+        let rule = match rules {
+            [rule] => shell_word(&crate::diag::visible(rule)),
+            _ => "<rule>".to_string(),
+        };
+        let for_apps = |apps: &[&str], scope: &str| match apps {
+            [] => None,
+            [app] => Some(format!("`sbx net deny {rule} -a {app}{scope}`")),
+            _ => Some(format!("`sbx net deny {rule} -a <app>{scope}`")),
+        };
+        let commands: Vec<String> = project
+            .map(|_| format!("`sbx net deny {rule}`"))
+            .into_iter()
+            .chain(for_apps(&overlays, ""))
+            .chain(for_apps(&profiles, " -g"))
+            .collect();
+        let rules: Vec<String> = rules.iter().map(|rule| format!("`{rule}`")).collect();
+        format!(
+            "{file}: a `network` posture laid over this one replaces it rather than adding to it, \
+             so `deny` rules added here do not apply to {}: {}. To add them there: {}",
+            whom.join(" and "),
+            rules.join(", "),
+            commands.join(", ")
+        )
     }
 
     /// The load's note for each `[broker.<name>]` of a project config, now holding `written`, that
@@ -152,6 +297,43 @@ impl LayersBelow {
             .filter(|name| !had.contains(name) || set_in(name))
             .map(|name| crate::diag::visible(&unbound_broker_ignored(&file, name)))
             .collect()
+    }
+}
+
+/// The `deny` rules a write added to a posture.
+struct Added {
+    posture: NetworkPolicy,
+    rules: Vec<String>,
+}
+
+impl Added {
+    /// The rules `after` closes a host with that `before` did not hold, as they render.
+    fn by(before: &NetworkPolicy, after: NetworkPolicy) -> Self {
+        let denies = |policy: &NetworkPolicy| match policy {
+            NetworkPolicy::Allowlist(policy) => policy.deny_rules().to_vec(),
+            NetworkPolicy::Isolated | NetworkPolicy::Shared => Vec::new(),
+        };
+        let had = denies(before);
+        let rules = denies(&after)
+            .iter()
+            .filter(|rule| !had.contains(rule))
+            .map(ToString::to_string)
+            .collect();
+        Added {
+            posture: after,
+            rules,
+        }
+    }
+
+    fn any(&self) -> bool {
+        !self.rules.is_empty()
+    }
+
+    /// Those of them `laid`, a posture laid over this one, leaves behind ([`deny_rules_replaced`]).
+    fn missed_by(&self, laid: &NetworkPolicy) -> Vec<String> {
+        let mut missed = deny_rules_replaced(&self.posture, laid);
+        missed.retain(|rule| self.rules.contains(rule));
+        missed
     }
 }
 
@@ -221,9 +403,7 @@ impl LeftBehind {
 /// an app's under its name. The file is resolved as approved: its trust decides when a table
 /// applies, not what it replaces.
 fn left_by_project(directory: &Path, doc: &DocumentMut) -> BTreeMap<Option<String>, LeftBehind> {
-    let approved = |doc: &DocumentMut| {
-        load_as(directory, doc.to_string().as_bytes(), TrustState::Trusted).ok()
-    };
+    let approved = |doc: &DocumentMut| approved(directory, doc);
     let (mut unposed, mut apps_unposed) = (doc.clone(), doc.clone());
     let baseline = unposed.remove("network").is_some();
     let apps: Vec<String> = apps_of(doc)
@@ -264,6 +444,11 @@ fn left_by_project(directory: &Path, doc: &DocumentMut) -> BTreeMap<Option<Strin
         }
     }
     left
+}
+
+/// The configuration of the project at `directory` once its config, holding `doc`, is approved.
+fn approved(directory: &Path, doc: &DocumentMut) -> Option<Resolved> {
+    load_as(directory, doc.to_string().as_bytes(), TrustState::Trusted).ok()
 }
 
 /// Every `network` the file `doc` writes, as text: its own, then each app's.

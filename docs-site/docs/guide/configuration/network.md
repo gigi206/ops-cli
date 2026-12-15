@@ -674,6 +674,19 @@ posture, when the table has no `mode` and the one below is not inherited. Over a
 sbx: note: /srv/demo/.sbx.toml: this `[network]` table names no `mode`, so this project runs under `deny` and not under the `allow` of the layer below — write `mode = "allow"` in it to keep that posture
 ```
 
+It says the other direction too. A `deny` rule you add to a layer does not reach what already lays
+a `network` of its own over it, so the host stays open there, and the write names where, with the
+command that closes it. With a profile `my` that sets `network = "allow"`, `sbx net deny bad.test`
+in a project answers:
+
+```text
+sbx: note: /srv/demo/.sbx.toml: a `network` posture laid over this one replaces it rather than adding to it, so `deny` rules added here do not apply to the app `my`: `https://bad.test`. To add them there: `sbx net deny https://bad.test -a my -g`
+```
+
+A rule added to the global config is checked against the project you are in, once you have trusted
+it, and against every app profile; a rule added to a profile, against the project's
+`[app.<name>.network]`. Past three apps, the others are counted.
+
 Re-declare the ones you want in the table that replaced them. Three things stand outside this:
 the mode, inherited when omitted (above); `stats`, which is read outside the table and applies
 to every launch; and one table that amends instead, below.

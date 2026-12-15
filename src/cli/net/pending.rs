@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use crate::{
     asked_sessions, config_cwd, egress_dir_or_fail, egress_write_target, in_scope,
-    interval_seconds, pending_session_context, persist_egress_rule, precheck_local_save,
-    rules_left, say_unread_registry, session, session_app_of, session_pids_for_app,
-    session_pids_for_project, split_scope_without_trust,
+    interval_seconds, pending_session_context, persist_egress_rule, persist_egress_rules,
+    precheck_local_save, rules_left, say_unread_registry, session, session_app_of,
+    session_pids_for_app, session_pids_for_project, split_scope_without_trust,
 };
 use crate::{config, diag, help, sandbox, style};
 
@@ -1201,17 +1201,8 @@ fn net_pending_drain_and_save(
         .into_iter()
         .filter(|h| seen.insert(h.clone()))
         .collect();
-    let mut saved = 0usize;
-    let mut save_error = None;
-    for host in &unique {
-        match persist_egress_rule(list, host, scope, app, &cwd) {
-            Ok(_) => saved += 1,
-            Err(refusal) => {
-                save_error = Some(refusal);
-                break;
-            }
-        }
-    }
+    let (said, save_error) = persist_egress_rules(list, &unique, scope, app, &cwd);
+    let saved = said.len();
 
     out!(
         "{}",

@@ -4958,7 +4958,8 @@ fn a_command_a_refusal_recommends_reaches_the_refused_file() {
 /// A rule written to an app's profile is weighed against the configuration the profile sits on, the
 /// global one, and not against what the project of the current directory gives the app: the same
 /// command gets the same answer and leaves the same profile from a project and from outside one.
-/// The app then runs under the posture it had, or the one the answer names.
+/// The app then runs under the posture it had, or the one the answer names. From the project, a
+/// note is added when its overlay leaves the `deny` behind, which changes nothing of the answer.
 #[test]
 fn a_rule_for_a_profile_is_weighed_without_the_project_it_is_written_from() {
     let mine = |posture: &str| format!("[app.my]\ncmd = \"x\"\nnetwork = \"{posture}\"\n");
@@ -4982,6 +4983,10 @@ fn a_rule_for_a_profile_is_weighed_without_the_project_it_is_written_from() {
                 let home = fx.config_home.path().display().to_string();
                 let said = String::from_utf8_lossy(&out.stdout).into_owned()
                     + &String::from_utf8_lossy(&out.stderr);
+                let opened = denies_not_reaching(&said).map(|(line, _)| format!("{line}\n"));
+                let opens = text.contains("shared") && verb == "deny" && joins;
+                assert_eq!(opened.is_some(), opens, "{at}: {said}");
+                let said = said.replace(&opened.unwrap_or_default(), "");
                 let profile = std::fs::read_to_string(fx.profile_path("my")).unwrap();
                 (out.status.code(), said.replace(&home, "~"), profile)
             };
@@ -5047,6 +5052,237 @@ fn a_command_a_rule_verb_refusal_recommends_reaches_the_refused_file() {
             !project.exists(),
             "{scope:?} {command}: the project was written"
         );
+    }
+}
+
+/// What a note of `err` says of `deny` rules that do not reach a posture laid over theirs: the line
+/// and the commands it names. Panics when more than one line says it.
+#[track_caller]
+fn denies_not_reaching(err: &str) -> Option<(&str, Vec<&str>)> {
+    let mut lines = err
+        .lines()
+        .filter(|l| l.contains("posture laid over this one"));
+    let line = lines.next()?;
+    assert!(lines.next().is_none(), "{err}");
+    let spans = line.split('`').skip(1).step_by(2);
+    Some((line, spans.filter(|s| s.starts_with("sbx ")).collect()))
+}
+
+/// A `deny` added to one config file does not close its host for what lays a `network` of its own
+/// over it: the project and the profiles over the global config, the profiles over a project, a
+/// project's overlay over a profile. The write names each, with the command that adds the rule
+/// there, which run as a shell reads it closes the host for it as well.
+#[test]
+fn a_deny_names_what_it_does_not_reach_and_the_command_that_does() {
+    let opens = "network = \"allow\"\n";
+    let table = "[network]\nmode = \"allow\"\n";
+    let overlay = "[app.my]\nnetwork = \"allow\"\n";
+    for (project, profile, write, whom, commands) in [
+        (
+            opens,
+            opens,
+            &["-g"][..],
+            "this project and the app `my`: ",
+            &[
+                "sbx net deny https://bad.test",
+                "sbx net deny https://bad.test -a my -g",
+            ][..],
+        ),
+        (
+            "gpu = false\n",
+            opens,
+            &["-g"],
+            "the app `my`: ",
+            &["sbx net deny https://bad.test -a my -g"],
+        ),
+        (
+            opens,
+            "",
+            &["-g"],
+            "this project: ",
+            &["sbx net deny https://bad.test"],
+        ),
+        (
+            table,
+            opens,
+            &[],
+            "the app `my`: ",
+            &["sbx net deny https://bad.test -a my -g"],
+        ),
+        (
+            overlay,
+            "[network]\nmode = \"allow\"\ndeny = [\"old.test\"]\n",
+            &["-a", "my", "-g"],
+            "this app in this project: ",
+            &["sbx net deny https://bad.test -a my"],
+        ),
+    ] {
+        let at = format!("{project:?}, {profile:?}, {write:?}");
+        let fx = Project::new("net");
+        let global = fx.config_home.path().join("sbx");
+        std::fs::create_dir_all(global.join("apps")).unwrap();
+        std::fs::write(global.join("sbx.toml"), table).unwrap();
+        std::fs::write(
+            global.join("apps/my.toml"),
+            format!("cmd = \"x\"\n{profile}"),
+        )
+        .unwrap();
+        fx.write_project(project);
+        assert!(fx.run(&["trust", "--yes"]).status.success(), "{at}");
+        let out = fx.run(&[&["net", "deny", "bad.test"], write].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{at}: {err}");
+        let Some((line, named)) = denies_not_reaching(&err) else {
+            panic!("{at}: nothing said: {err}");
+        };
+        assert!(
+            line.contains(&format!("{whom}`https://bad.test`")),
+            "{at}: {line}"
+        );
+        assert_eq!(named, commands, "{at}: {line}");
+        for command in named {
+            run_as_a_shell_reads_it(&fx, command, "", &at);
+        }
+        // A rule of the app alone is not one of the project's.
+        let views = [&["net", "rules", "--app", "my"][..], &["net", "rules"]];
+        for rules in &views[..if write.contains(&"my") { 1 } else { 2 }] {
+            let out = fx.run(rules);
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                said.contains("deny  https://bad.test"),
+                "{at} {rules:?}: {said}"
+            );
+        }
+    }
+}
+
+/// A `deny` that reaches every launch from here is written with no note: what lies over it lays no
+/// posture, or one that takes it up, closes the host itself or admits nothing. Neither is a project
+/// not approved, whose posture no launch applies, nor a rule the file already held, nor an `allow`.
+/// An app the same file declares is named by the note of its own table, and not again.
+#[test]
+fn a_deny_that_reaches_every_launch_is_written_without_a_note() {
+    let open = "network = \"allow\"\n";
+    let held = "[network]\nmode = \"allow\"\ndeny = [\"bad.test\"]\n";
+    let table = "[network]\nmode = \"allow\"\n";
+    for (global, project, trusted, profile, write) in [
+        (
+            table,
+            "gpu = false\n",
+            true,
+            "",
+            &["net", "deny", "bad.test", "-g"][..],
+        ),
+        (
+            table,
+            "gpu = false\n",
+            true,
+            "network = \"none\"\n",
+            &["net", "deny", "bad.test", "-g"],
+        ),
+        (table, held, true, "", &["net", "deny", "bad.test", "-g"]),
+        (
+            table,
+            "[network]\nmode = \"allow\"\ndeny = [\"*.test\"]\n",
+            true,
+            "",
+            &["net", "deny", "bad.test", "-g"],
+        ),
+        (table, open, false, "", &["net", "deny", "bad.test", "-g"]),
+        (held, open, true, open, &["net", "deny", "bad.test", "-g"]),
+        (table, open, true, open, &["net", "allow", "bad.test", "-g"]),
+        (
+            table,
+            "[network]\nmode = \"allow\"\n[app.my]\nnetwork = \"allow\"\n",
+            true,
+            "",
+            &["net", "deny", "bad.test"],
+        ),
+    ] {
+        let at = format!("{global:?}, {project:?}, {profile:?}, {write:?}");
+        let fx = Project::new("net");
+        let dir = fx.config_home.path().join("sbx");
+        std::fs::create_dir_all(dir.join("apps")).unwrap();
+        std::fs::write(dir.join("sbx.toml"), global).unwrap();
+        std::fs::write(dir.join("apps/my.toml"), format!("cmd = \"x\"\n{profile}")).unwrap();
+        fx.write_project(project);
+        if trusted {
+            assert!(fx.run(&["trust", "--yes"]).status.success(), "{at}");
+        }
+        let out = fx.run(write);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{at}: {err}");
+        assert_eq!(denies_not_reaching(&err), None, "{at}");
+    }
+}
+
+/// The note stays one line, whatever it has to name: past three apps the others are counted, and
+/// several rules or apps are named by a command to fill in. A drain that saves several rules says
+/// it once for all of them, those it saved before it stopped included, and an edit of the global
+/// config says it as the rule verbs do.
+#[test]
+fn a_deny_that_reaches_few_launches_is_noted_on_one_line() {
+    let fx = Project::new("net");
+    let dir = fx.config_home.path().join("sbx");
+    std::fs::create_dir_all(dir.join("apps")).unwrap();
+    let table = "[network]\nmode = \"allow\"\n";
+    std::fs::write(dir.join("sbx.toml"), table).unwrap();
+    for app in ["a", "b", "c", "d", "e"] {
+        let profile = "cmd = \"x\"\nnetwork = \"allow\"\n";
+        std::fs::write(dir.join(format!("apps/{app}.toml")), profile).unwrap();
+    }
+    let apps = "the apps `a`, `b`, `c` (and 2 more): ";
+    let pid = std::process::id();
+    let session = StandIn::serve(
+        &fx,
+        pid,
+        &[
+            "answered host=x.test\nanswered host=y.test\nanswered host=z.test\nok\n",
+            "answered host=p.test\nanswered host=*\nanswered host=q.test\nok\n",
+        ],
+    );
+    let drain = ["net", "pending", "deny", "--all", "--save", "-g"];
+    let three = "`https://x.test`, `https://y.test`, `https://z.test`";
+    let one = fx.run(&["net", "deny", "bad.test", "-g"]);
+    let all = fx.run(&drain);
+    let stopped = fx.run(&drain);
+    session.asked();
+    let edited = format!("{table}deny = [\"edited.test\"]\n");
+    let edited_to = fx.scratch().join("edited.toml");
+    std::fs::write(&edited_to, edited).unwrap();
+    let edit = fx
+        .cmd(&["config", "edit", "-g"])
+        .env("VISUAL", format!("cp {}", edited_to.display()))
+        .output()
+        .expect("spawn sbx");
+    for (out, code, rules, command) in [
+        (
+            one,
+            0,
+            "`https://bad.test`",
+            "sbx net deny https://bad.test -a <app> -g",
+        ),
+        (all, 0, three, "sbx net deny <rule> -a <app> -g"),
+        (
+            stopped,
+            2,
+            "`https://p.test`",
+            "sbx net deny https://p.test -a <app> -g",
+        ),
+        (
+            edit,
+            0,
+            "`https://edited.test`",
+            "sbx net deny https://edited.test -a <app> -g",
+        ),
+    ] {
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{err}");
+        let Some((line, named)) = denies_not_reaching(&err) else {
+            panic!("nothing said: {err}");
+        };
+        assert!(line.contains(&format!("{apps}{rules}. ")), "{line}");
+        assert_eq!(named, [command], "{line}");
     }
 }
 
