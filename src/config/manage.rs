@@ -8331,7 +8331,12 @@ mod tests {
                     [task.t.inject.\"h.example\"]\nfrom = \"env://Y\"\n[app.my]\ncmd = \"my\"\n\
                     [app.my.secret.\"h.example\"]\nfrom = \"env://Y\"\n\
                     [app.my.task.at]\ncmd = [\"true\"]\n[network]\nmode = \"allow\"\n\
-                    [network.reserve.\"e.example\"]\nby = [\"/usr/bin/x\"]\n";
+                    [network.reserve.\"e.example\"]\nby = [\"/usr/bin/x\"]\n\
+                    [packages]\n\"d.e\" = \"deb:resolve\"\n[deb.\"d.e\"]\nresolve = [\"x\"]\n\
+                    [open.web]\ncmd = [\"true\"]\n[service.s]\ncmd = [\"true\"]\n\
+                    [service.s.enable]\nenv = \"A\"\n[service.s.ready]\ntcp = 81\n\
+                    [task.t.params.x]\nmatch = \"a\"\n[app.my.open.web]\ncmd = [\"true\"]\n\
+                    [secret.defaults.sops]\nfile = \"a\"\n";
         let tail = |said: &str| said.split_once(": ").map(|(_, t)| t.to_string());
         // What a trusted project's load of the file at `p` prints, each warning written out as the
         // note is and without its label.
@@ -8398,6 +8403,41 @@ mod tests {
                 r#"app.my.secret."h.example".heder"#,
                 "X",
                 r#"[app.my]: ignoring unknown key `heder` under `[secret."h.example"]`"#,
+            ),
+            (
+                "binds",
+                r#"[{ path = "/usr", mod = "rw" }]"#,
+                "unknown key `mod` under the `binds` entry `/usr`",
+            ),
+            (
+                r#"deb."d.e".typo"#,
+                "1",
+                r#"ignoring unknown key `typo` under `[deb."d.e"]`"#,
+            ),
+            (
+                "open.web.typo",
+                "1",
+                "ignoring unknown key `typo` under `[open.web]`",
+            ),
+            (
+                "service.s.enable.typo",
+                "1",
+                "unknown key `typo` under `[service.s.enable]`",
+            ),
+            (
+                "secret.defaults.sops.typo",
+                "1",
+                "unknown key `typo` under `[secret.defaults.sops]`",
+            ),
+            (
+                "task.t.params.x.typo",
+                "1",
+                "unknown key `typo` under `[task.t.params.x]`",
+            ),
+            (
+                "app.my.open.web.typo",
+                "1",
+                "[app.my]: ignoring unknown key `typo` under `[open.web]`",
             ),
             (
                 "network.alow",
@@ -10580,7 +10620,7 @@ mod tests {
         let _lock = crate::testutil::env_lock();
         let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", home.path());
         let base = "[packages]\nx = \"mise:x\"\n[secret.\"h.example\"]\nfrom = \"env://Y\"\n\
-                    [task.t]\ncmd = [\"true\"]\n";
+                    [task.t]\ncmd = [\"true\"]\n[open.web]\ncmd = [\"true\"]\n";
         let bundles = home.path().join("sbx/bundles");
         std::fs::create_dir_all(&bundles).unwrap();
         let p = bundles.join("b.toml");
@@ -10599,6 +10639,10 @@ mod tests {
             (
                 "task.t.cmdd",
                 "bundle `b`: ignoring unknown key `cmdd` under `[task.t]`".to_string(),
+            ),
+            (
+                "open.web.typo",
+                "bundle `b`: ignoring unknown key `typo` under `[open.web]`".to_string(),
             ),
         ] {
             std::fs::write(&p, base).unwrap();

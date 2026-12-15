@@ -664,6 +664,9 @@ pub(crate) struct RawBindTable {
     /// read-only. Omitted on serialize when unset, so a plain read-only table stays minimal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mode: Option<String>,
+    /// Unknown keys in this table, kept so they can be reported.
+    #[serde(flatten)]
+    pub(crate) rest: BTreeMap<String, RawIgnored>,
 }
 
 /// The `[limits]` table: optional overrides for the cage's cgroup resource limits.
@@ -1364,6 +1367,9 @@ pub(crate) struct RawServiceTable {
     /// launch would turn a slow auxiliary process into a broken app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ready: Option<RawServiceReady>,
+    /// Unknown keys in this table, kept so they can be reported.
+    #[serde(flatten)]
+    pub(crate) rest: BTreeMap<String, RawIgnored>,
 }
 
 /// A `[service]`'s start condition: one environment comparison, or a list of them that must all
@@ -1421,6 +1427,9 @@ pub(crate) struct RawEnableCond {
     /// Start the service unless the variable holds this value, or any one of these values.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) not: Option<RawValues>,
+    /// Unknown keys in this table, kept so they can be reported.
+    #[serde(flatten)]
+    pub(crate) rest: BTreeMap<String, RawIgnored>,
 }
 
 /// One value, or several of which any may match: `not = "0"` and `not = ["0", "false", "no"]`.
@@ -1468,6 +1477,9 @@ pub(crate) struct RawServiceReady {
     /// the same grammar as `ask_timeout`. Omitted, [`super::types::READY_TIMEOUT_DEFAULT`] applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) timeout: Option<String>,
+    /// Unknown keys in this table, kept so they can be reported.
+    #[serde(flatten)]
+    pub(crate) rest: BTreeMap<String, RawIgnored>,
 }
 
 /// The table form of an `[open]` entry: `{ cmd = [...], mode = "exec" | "detach" }`.
@@ -1491,6 +1503,9 @@ pub(crate) struct RawOpenTable {
     /// expects it to have arrived wants `"exec"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mode: Option<String>,
+    /// Unknown keys in this table, kept so they can be reported.
+    #[serde(flatten)]
+    pub(crate) rest: BTreeMap<String, RawIgnored>,
 }
 
 /// An inline nix flake declared as a `[flakes.<name>]` table: the full `flake.nix` source plus
@@ -1508,6 +1523,9 @@ pub(crate) struct RawInlineFlake {
     /// default when unset) or a dotted path like `packages.x86_64-linux.hello`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) attr: Option<String>,
+    /// Unknown keys in this table, kept so they can be reported.
+    #[serde(flatten)]
+    pub(crate) rest: BTreeMap<String, RawIgnored>,
 }
 
 /// An auto-upgrade resolver declared as a `[tarball.<name>]` or `[deb.<name>]` table, paired with a
@@ -1552,6 +1570,9 @@ pub(crate) struct RawResolve {
     /// vendor's archive.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) main: String,
+    /// Unknown keys in this table, kept so they can be reported.
+    #[serde(flatten)]
+    pub(crate) rest: BTreeMap<String, RawIgnored>,
 }
 
 /// The `[secret]` section: a reserved `defaults` table plus one entry per destination host.
@@ -1712,6 +1733,10 @@ pub(crate) struct RawSecretDefaults {
     /// rather than leaving two mechanisms to disagree over the same expansion.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) resolver: BTreeMap<String, RawResolverDefaults>,
+    /// The bundle this table was folded into an app from, or `None` when the layer wrote it itself:
+    /// what [`RawHostSecret::from_bundle`] is to an entry beside it.
+    #[serde(skip)]
+    pub(crate) from_bundle: Option<String>,
     /// Unknown keys in this table, kept so they can be reported.
     #[serde(flatten)]
     pub(crate) rest: BTreeMap<String, RawIgnored>,
@@ -1721,6 +1746,9 @@ pub(crate) struct RawSecretDefaults {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct RawSopsDefaults {
     pub(crate) file: String,
+    /// Unknown keys in this table, kept so they can be reported.
+    #[serde(flatten)]
+    pub(crate) rest: BTreeMap<String, RawIgnored>,
 }
 
 /// The `env` resolver binding: a terse key `k` expands to `env://<case(k)>`.
@@ -1729,12 +1757,18 @@ pub(crate) struct RawEnvDefaults {
     /// `"upper"`, `"lower"`, or `"asis"` (the default) — how to case the key before using it as
     /// a variable name.
     pub(crate) case: Option<String>,
+    /// Unknown keys in this table, kept so they can be reported.
+    #[serde(flatten)]
+    pub(crate) rest: BTreeMap<String, RawIgnored>,
 }
 
 /// The `file` resolver binding: a terse key `k` expands to `file://<dir>/k`.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct RawFileDefaults {
     pub(crate) dir: String,
+    /// Unknown keys in this table, kept so they can be reported.
+    #[serde(flatten)]
+    pub(crate) rest: BTreeMap<String, RawIgnored>,
 }
 
 /// A resolver **plugin**'s binding: the locator a terse key expands to for that scheme.
@@ -1748,6 +1782,9 @@ pub(crate) struct RawResolverDefaults {
     /// A template that never writes `{key}` is refused: it would hand every terse key the same
     /// locator, so one entry's secret would silently answer for another's.
     pub(crate) locator: Option<String>,
+    /// Unknown keys in this table, kept so they can be reported.
+    #[serde(flatten)]
+    pub(crate) rest: BTreeMap<String, RawIgnored>,
 }
 
 /// The `[task]` section: a reserved `defaults` table plus one entry per named task. Mirrors
@@ -2030,6 +2067,9 @@ pub(crate) struct RawTaskParamTable {
     pub(crate) choices: Vec<String>,
     /// The value used when the caller supplies none, which also makes the parameter optional.
     pub(crate) default: Option<String>,
+    /// Unknown keys in this table, kept so they can be reported.
+    #[serde(flatten)]
+    pub(crate) rest: BTreeMap<String, RawIgnored>,
 }
 
 /// The two shapes a task credential accepts: the terse resolver ref (or terse key), or a table
@@ -2056,6 +2096,9 @@ pub(crate) struct RawTaskSecretTable {
     pub(crate) encode: Option<String>,
     /// A one-line description of the credential, for the inventory.
     pub(crate) description: Option<String>,
+    /// Unknown keys in this table, kept so they can be reported.
+    #[serde(flatten)]
+    pub(crate) rest: BTreeMap<String, RawIgnored>,
 }
 
 /// The two shapes a secret's `from` accepts: a single resolver ref string, or a list of refs
@@ -3852,10 +3895,12 @@ mod tests {
                 RawBind::Detailed(RawBindTable {
                     path: Some("/rw/path".into()),
                     mode: Some("rw".into()),
+                    rest: BTreeMap::new(),
                 }),
                 RawBind::Detailed(RawBindTable {
                     path: Some("/explicit/ro".into()),
                     mode: Some("ro".into()),
+                    rest: BTreeMap::new(),
                 }),
             ]
         );
@@ -3885,10 +3930,12 @@ mod tests {
                 RawBind::Detailed(RawBindTable {
                     path: None,
                     mode: Some("rw".into()),
+                    rest: BTreeMap::new(),
                 }),
                 RawBind::Detailed(RawBindTable {
                     path: Some("/ok".into()),
                     mode: None,
+                    rest: BTreeMap::new(),
                 }),
             ]
         );
@@ -3913,6 +3960,7 @@ mod tests {
                 RawBind::Detailed(RawBindTable {
                     path: Some("/rw/path".into()),
                     mode: Some("rw".into()),
+                    rest: BTreeMap::new(),
                 }),
             ]
         );
@@ -4168,6 +4216,33 @@ mod tests {
             app,
             "and what was written parses back to what was read"
         );
+    }
+
+    /// A key sbx does not know in a table inside another, or inside a list, is written back by the
+    /// export of the app and of the bundle that hold it, and what is written reads as what was
+    /// read.
+    #[test]
+    fn an_unknown_key_in_a_table_of_an_entry_still_exports() {
+        let tables = "[open.web]\ncmd = [\"true\"]\ntypo = 1\n\
+             [service.s]\ncmd = [\"true\"]\nenable = [{ env = \"A\", typo = 1 }]\n\
+             ready = { tcp = 81, typo = [1] }\ntypo = { a = 1 }\n\
+             [service.one]\ncmd = [\"true\"]\nenable = { env = \"A\", typo = 1 }\n\
+             [flakes.f]\nflake = \"{ }\"\ntypo = 1\n[deb.d]\nlibs = [\"x\"]\ntypo = 1\n\
+             [secret.defaults]\nsops = { file = \"a\", typo = 1 }\nenv = { typo = 1 }\n\
+             file = { dir = \"/a\", typo = 1 }\nresolver.zz = { typo = 1 }\n\
+             [task.t]\ncmd = [\"echo\"]\nparams.x = { match = \"a\", typo = 1 }\n\
+             secret.PG = { from = \"env://A\", typo = 1 }\n";
+        let held = tables.matches("typo").count();
+        let binds = "binds = [\"/a\", { path = \"/b\", typo = 1 }, { typo = 1 }]\n";
+        let app = parse_app(format!("cmd = \"demo\"\n{binds}{tables}").as_bytes()).unwrap();
+        let out = serialize_app(&app).expect("a parsed profile must be writable");
+        assert_eq!(out.matches("typo").count(), held + 2, "{out}");
+        assert_eq!(parse_app(out.as_bytes()).unwrap(), app, "{out}");
+
+        let bundle = parse_bundle(tables.as_bytes()).unwrap();
+        let out = serialize_bundle(&bundle).expect("a parsed bundle must be writable");
+        assert_eq!(out.matches("typo").count(), held, "{out}");
+        assert_eq!(parse_bundle(out.as_bytes()).unwrap(), bundle, "{out}");
     }
 
     #[test]

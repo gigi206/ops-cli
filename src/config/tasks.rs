@@ -1776,6 +1776,7 @@ mod tests {
                 pattern: Some("^a$".into()),
                 choices: vec!["a".into()],
                 default: None,
+                rest: BTreeMap::new(),
             }),
         )]
         .into_iter()
@@ -1811,6 +1812,7 @@ mod tests {
                 pattern: Some("^SELECT [a-z]+$".into()),
                 choices: vec![],
                 default: Some("DROP TABLE t".into()),
+                rest: BTreeMap::new(),
             }),
         )]
         .into_iter()
@@ -1890,6 +1892,7 @@ mod tests {
                 pattern: Some("prod|prod-eu|staging".into()),
                 choices: vec![],
                 default: Some("prod-eu".into()),
+                rest: BTreeMap::new(),
             }),
         )]
         .into_iter()

@@ -1218,6 +1218,7 @@ mod tests {
                 RawInlineFlake {
                     flake: "{ outputs = _: { }; }".to_string(),
                     attr: None,
+                    rest: BTreeMap::new(),
                 },
             )]),
             BTreeMap::from([(

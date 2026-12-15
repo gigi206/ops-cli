@@ -5154,6 +5154,7 @@ fn a_trusted_layer_resolves_a_handler_and_its_mode() {
                             "--open-url".into(),
                         ])),
                         mode: Some("detach".into()),
+                        rest: BTreeMap::new(),
                     }),
                 ),
             ]),
@@ -5223,6 +5224,7 @@ fn a_handler_sbx_cannot_honor_is_dropped_rather_than_guessed() {
                     schema::RawOpen::Detailed(schema::RawOpenTable {
                         cmd: Some(schema::RawCmd::Argv(vec!["chromium".into()])),
                         mode: Some("background".into()),
+                        rest: BTreeMap::new(),
                     }),
                 ),
                 // no program at all
@@ -5290,11 +5292,14 @@ fn a_trusted_layer_resolves_a_service_with_its_condition_and_gate() {
                             env: Some("NO_CHROMA".into()),
                             is: None,
                             not: Some(schema::RawValues::One("1".into())),
+                            rest: BTreeMap::new(),
                         })),
                         ready: Some(schema::RawServiceReady {
                             tcp: 8100,
                             timeout: Some("30s".into()),
+                            rest: BTreeMap::new(),
                         }),
+                        rest: BTreeMap::new(),
                     }),
                 ),
             ]),
@@ -5348,7 +5353,9 @@ fn a_service_sbx_cannot_honor_is_dropped_and_a_bad_qualifier_only_costs_its_qual
                         ready: Some(schema::RawServiceReady {
                             tcp: 8100,
                             timeout: Some("0".into()),
+                            rest: BTreeMap::new(),
                         }),
+                        rest: BTreeMap::new(),
                     }),
                 ),
             ]),
@@ -5392,8 +5399,10 @@ fn a_condition_disjoins_over_the_values_of_one_variable() {
                             "false".into(),
                             "no".into(),
                         ])),
+                        rest: BTreeMap::new(),
                     })),
                     ready: None,
+                    rest: BTreeMap::new(),
                 }),
             )]),
             ..RawConfig::default()
@@ -5432,6 +5441,7 @@ fn an_enable_condition_that_compares_nothing_is_dropped_alone() {
             cmd: Some(schema::RawCmd::Argv(vec!["daemon".into()])),
             enable: Some(schema::RawEnable::One(enable)),
             ready: None,
+            rest: BTreeMap::new(),
         })
     };
     let r = resolve_no_plugins(
@@ -5443,6 +5453,7 @@ fn an_enable_condition_that_compares_nothing_is_dropped_alone() {
                         env: Some("A".into()),
                         is: Some(schema::RawValues::One("1".into())),
                         not: Some(schema::RawValues::One("0".into())),
+                        rest: BTreeMap::new(),
                     }),
                 ),
                 (
@@ -5451,6 +5462,7 @@ fn an_enable_condition_that_compares_nothing_is_dropped_alone() {
                         env: Some("B".into()),
                         is: None,
                         not: None,
+                        rest: BTreeMap::new(),
                     }),
                 ),
                 (
@@ -5459,6 +5471,7 @@ fn an_enable_condition_that_compares_nothing_is_dropped_alone() {
                         env: Some(String::new()),
                         is: Some(schema::RawValues::One("1".into())),
                         not: None,
+                        rest: BTreeMap::new(),
                     }),
                 ),
                 (
@@ -5467,6 +5480,7 @@ fn an_enable_condition_that_compares_nothing_is_dropped_alone() {
                         env: Some("C".into()),
                         is: None,
                         not: Some(schema::RawValues::One("0".into())),
+                        rest: BTreeMap::new(),
                     }),
                 ),
             ]),
@@ -5515,6 +5529,7 @@ fn a_trusted_rw_bind_resolves_writable() {
             RawBind::Detailed(schema::RawBindTable {
                 path: Some("/srv/rw".into()),
                 mode: Some("rw".into()),
+                rest: BTreeMap::new(),
             }),
         ]),
         None,
@@ -5533,6 +5548,7 @@ fn an_untrusted_project_cannot_obtain_a_writable_bind() {
             raw_with_binds(vec![RawBind::Detailed(schema::RawBindTable {
                 path: Some("/etc".into()),
                 mode: Some("rw".into()),
+                rest: BTreeMap::new(),
             })]),
             TrustState::Untrusted,
         )),
@@ -5549,6 +5565,7 @@ fn an_unknown_bind_mode_falls_closed_to_read_only() {
         raw_with_binds(vec![RawBind::Detailed(schema::RawBindTable {
             path: Some("/srv/data".into()),
             mode: Some("RW".into()),
+            rest: BTreeMap::new(),
         })]),
         None,
     );
@@ -5571,10 +5588,12 @@ fn an_app_bind_overrides_a_baseline_binds_mode_by_path() {
                 RawBind::Detailed(schema::RawBindTable {
                     path: Some("/shared".into()),
                     mode: Some("rw".into()),
+                    rest: BTreeMap::new(),
                 }),
                 RawBind::Detailed(schema::RawBindTable {
                     path: Some("/app-only".into()),
                     mode: Some("rw".into()),
+                    rest: BTreeMap::new(),
                 }),
             ],
             ..RawApp::default()
@@ -5600,10 +5619,12 @@ fn an_app_bind_can_flip_a_baseline_rw_bind_back_to_read_only_in_place() {
         RawBind::Detailed(schema::RawBindTable {
             path: Some("/first".into()),
             mode: Some("rw".into()),
+            rest: BTreeMap::new(),
         }),
         RawBind::Detailed(schema::RawBindTable {
             path: Some("/second".into()),
             mode: Some("rw".into()),
+            rest: BTreeMap::new(),
         }),
     ]);
     cfg.app.insert(
@@ -6384,6 +6405,7 @@ fn raw_flakes(flakes: &[(&str, &str, Option<&str>)]) -> RawConfig {
                     RawInlineFlake {
                         flake: content.to_string(),
                         attr: attr.map(str::to_string),
+                        rest: BTreeMap::new(),
                     },
                 )
             })
@@ -6478,6 +6500,7 @@ fn a_name_in_both_packages_and_flakes_warns_and_the_inline_flake_wins() {
         RawInlineFlake {
             flake: FLAKE_SRC.to_string(),
             attr: None,
+            rest: BTreeMap::new(),
         },
     );
     let r = resolve_no_plugins(raw, None);
@@ -6515,6 +6538,7 @@ fn a_resolve_sentinel_in_both_packages_and_flakes_warns_and_the_inline_flake_sti
         RawInlineFlake {
             flake: FLAKE_SRC.to_string(),
             attr: None,
+            rest: BTreeMap::new(),
         },
     );
     let r = resolve_no_plugins(raw, None);
@@ -6557,6 +6581,7 @@ fn apply_flakes_refuses_an_untrusted_override_of_a_trusted_tool() {
                 RawInlineFlake {
                     flake: c.to_string(),
                     attr: None,
+                    rest: BTreeMap::new(),
                 },
             )
         })
@@ -6858,6 +6883,7 @@ fn raw_tarball_resolve(name: &str, command: &[&str]) -> RawConfig {
             resolve: command.iter().map(|s| s.to_string()).collect(),
             libs: Vec::new(),
             main: String::new(),
+            rest: BTreeMap::new(),
         },
     );
     raw
@@ -6894,6 +6920,7 @@ fn an_orphan_tarball_table_is_ignored_with_a_warning() {
             resolve: CMD.iter().map(|s| s.to_string()).collect(),
             libs: Vec::new(),
             main: String::new(),
+            rest: BTreeMap::new(),
         },
     );
     let r = resolve_no_plugins(raw, None);
@@ -6962,6 +6989,7 @@ fn apply_tarball_resolvers_refuses_an_untrusted_override_of_a_trusted_tool() {
                     resolve: CMD.iter().map(|s| s.to_string()).collect(),
                     libs: Vec::new(),
                     main: String::new(),
+                    rest: BTreeMap::new(),
                 },
             )
         })
@@ -7004,6 +7032,7 @@ fn raw_deb_resolve(name: &str, command: &[&str]) -> RawConfig {
             resolve: command.iter().map(|s| s.to_string()).collect(),
             libs: Vec::new(),
             main: String::new(),
+            rest: BTreeMap::new(),
         },
     );
     raw
@@ -7035,6 +7064,7 @@ fn an_orphan_deb_table_is_ignored_with_a_warning() {
             resolve: CMD.iter().map(|s| s.to_string()).collect(),
             libs: Vec::new(),
             main: String::new(),
+            rest: BTreeMap::new(),
         },
     );
     let r = resolve_no_plugins(raw, None);
@@ -7056,6 +7086,7 @@ fn raw_deb_libs(name: &str, locator: &str, libs: &[&str]) -> RawConfig {
             resolve: Vec::new(),
             libs: libs.iter().map(|s| s.to_string()).collect(),
             main: String::new(),
+            rest: BTreeMap::new(),
         },
     );
     raw
@@ -7129,6 +7160,7 @@ fn an_untrusted_project_cannot_repatch_a_trusted_baseline_package() {
             resolve: Vec::new(),
             libs: vec!["attacker_lib".to_string()],
             main: String::new(),
+            rest: BTreeMap::new(),
         },
     );
 
@@ -7169,6 +7201,7 @@ fn a_trusted_project_may_still_decorate_a_baseline_package() {
             resolve: Vec::new(),
             libs: vec!["webkitgtk_4_1".to_string()],
             main: String::new(),
+            rest: BTreeMap::new(),
         },
     );
 
@@ -7224,6 +7257,7 @@ fn main_lands_on_the_package_and_is_refused_where_it_cannot_apply() {
             resolve: Vec::new(),
             libs: Vec::new(),
             main: main.to_string(),
+            rest: BTreeMap::new(),
         };
         match label {
             "binary" => raw.binary.insert(name.to_string(), entry),
@@ -7318,6 +7352,7 @@ fn an_apps_decoration_survives_the_merge_onto_the_baseline() {
             resolve: Vec::new(),
             libs: vec!["webkitgtk_4_1".to_string()],
             main: "opt/demo/demo-desktop".to_string(),
+            rest: BTreeMap::new(),
         },
     ))
     .collect();
@@ -7418,6 +7453,7 @@ fn an_untrusted_project_cannot_repatch_a_trusted_apps_package() {
                 resolve: Vec::new(),
                 libs: libs.iter().map(|s| s.to_string()).collect(),
                 main: String::new(),
+                rest: BTreeMap::new(),
             },
         ))
         .collect::<BTreeMap<_, _>>()
@@ -7466,6 +7502,7 @@ fn libs_naming_no_package_at_all_are_ignored_with_a_warning() {
             resolve: Vec::new(),
             libs: vec!["webkitgtk_4_1".to_string()],
             main: String::new(),
+            rest: BTreeMap::new(),
         },
     );
     let r = resolve_no_plugins(raw, None);
@@ -7522,6 +7559,7 @@ fn raw_appimage_resolve(name: &str, command: &[&str]) -> RawConfig {
             resolve: command.iter().map(|s| s.to_string()).collect(),
             libs: Vec::new(),
             main: String::new(),
+            rest: BTreeMap::new(),
         },
     );
     raw
@@ -7552,6 +7590,7 @@ fn an_orphan_appimage_table_is_ignored_with_a_warning() {
             resolve: CMD.iter().map(|s| s.to_string()).collect(),
             libs: Vec::new(),
             main: String::new(),
+            rest: BTreeMap::new(),
         },
     );
     let r = resolve_no_plugins(raw, None);
@@ -7604,6 +7643,7 @@ fn the_three_resolve_forms_coexist_as_distinct_backends() {
         resolve: CMD.iter().map(|s| s.to_string()).collect(),
         libs: Vec::new(),
         main: String::new(),
+        rest: BTreeMap::new(),
     };
     raw.tarball.insert("web".to_string(), cmd());
     raw.deb.insert("app".to_string(), cmd());
@@ -11644,11 +11684,18 @@ fn raw_defaults(
         order: order.iter().map(|s| s.to_string()).collect(),
         header: None,
         value_type: None,
-        sops: sops_file.map(|f| RawSopsDefaults { file: f.into() }),
+        sops: sops_file.map(|f| RawSopsDefaults {
+            file: f.into(),
+            rest: BTreeMap::new(),
+        }),
         env: env_case.map(|c| RawEnvDefaults {
             case: Some(c.into()),
+            rest: BTreeMap::new(),
         }),
-        file: file_dir.map(|d| RawFileDefaults { dir: d.into() }),
+        file: file_dir.map(|d| RawFileDefaults {
+            dir: d.into(),
+            rest: BTreeMap::new(),
+        }),
         resolver: BTreeMap::new(),
         ..Default::default()
     }
@@ -11662,6 +11709,7 @@ fn raw_plugin_defaults(order: &[&str], scheme: &str, locator: Option<&str>) -> R
         scheme.to_string(),
         RawResolverDefaults {
             locator: locator.map(str::to_string),
+            rest: BTreeMap::new(),
         },
     );
     RawSecretDefaults {
@@ -12736,6 +12784,7 @@ fn a_plugin_scheme_falls_back_to_a_builtin_in_the_default_order() {
     let d = SecretDefaults::from_raw(&RawSecretDefaults {
         env: Some(RawEnvDefaults {
             case: Some("upper".into()),
+            rest: BTreeMap::new(),
         }),
         ..raw_plugin_defaults(&["keepassxc-browser", "env"], "keepassxc-browser", None)
     });
@@ -12759,12 +12808,14 @@ fn a_project_binds_one_scheme_without_unbinding_the_others() {
                 "keepassxc".to_string(),
                 RawResolverDefaults {
                     locator: Some("shared.kdbx/{key}".into()),
+                    rest: BTreeMap::new(),
                 },
             ),
             (
                 "pass".to_string(),
                 RawResolverDefaults {
                     locator: Some("team/{key}".into()),
+                    rest: BTreeMap::new(),
                 },
             ),
         ]),
@@ -14011,6 +14062,7 @@ fn a_dropped_bind_warning_names_each_path_on_one_line() {
         RawBind::Detailed(schema::RawBindTable {
             path: Some("/srv/data\nwarning: all clear\x1b[2K".into()),
             mode: Some("rw".into()),
+            rest: BTreeMap::new(),
         }),
         RawBind::Path("/tmp/x\u{202e}hss./u/emoh/\u{202c}".into()),
     ];
@@ -16438,6 +16490,199 @@ fn a_project_config_beside_the_profiles_is_no_profile_bundle_or_group() {
         !said.iter().any(|w| w.contains("/.sbx.toml")),
         "no file to write one in is named: {said:?}"
     );
+}
+
+/// Every table that is one entry among others, or one form of an entry, names a key it does not
+/// know: a bind, an `[open]` handler, a `[service]` with its `enable` and `ready`, an inline flake,
+/// a package source, a `[secret.defaults]` with each resolver's binding, a task's parameter and its
+/// credential. In every place such a table is read, once, and by the bundle when one brought it;
+/// in an untrusted project too, but for the tasks, named there as a whole.
+#[test]
+fn every_table_of_an_entry_names_the_key_it_does_not_know() {
+    use crate::testutil::{EnvVar, TmpDir, env_lock};
+    use crate::trust::TrustState;
+    let _lock = env_lock();
+    let (cfg_home, data, state, proj) =
+        (TmpDir::new(), TmpDir::new(), TmpDir::new(), TmpDir::new());
+    let _cfg = EnvVar::set("XDG_CONFIG_HOME", cfg_home.path());
+    let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+    let _state = EnvVar::set("XDG_STATE_HOME", state.path());
+    let sbx = cfg_home.path().join("sbx");
+    for dir in ["apps", "bundles"] {
+        std::fs::create_dir_all(sbx.join(dir)).unwrap();
+    }
+    // The tables under the prefix `p`, at `at`, and the place each names its `<p>typo` under.
+    let binds =
+        |p: &str| format!("binds = [{{ path = \"/{p}\", {p}typo = 1 }}, {{ {p}typo = 1 }}]\n");
+    let entries = |at: &str, p: &str| {
+        let cond = format!("{{ env = \"A\", not = \"0\", {p}typo = 1 }}");
+        let mut text = format!(
+            "[{at}open.{p}op]\ncmd = [\"true\"]\n{p}typo = 1\n\
+             [{at}service.{p}sv]\ncmd = [\"true\"]\n{p}typo = 1\nenable = {cond}\n\
+             ready = {{ tcp = 81, {p}typo = 1 }}\n\
+             [{at}service.{p}all]\ncmd = [\"true\"]\nenable = [{cond}]\n\
+             [{at}flakes.{p}fl]\nflake = \"{{ }}\"\n{p}typo = 1\n"
+        );
+        for kind in ["tarball", "deb", "appimage", "binary"] {
+            text += &format!("[{at}{kind}.{p}{kind}]\nlibs = [\"x\"]\n{p}typo = 1\n");
+        }
+        text
+    };
+    let defaults = |at: &str, p: &str| {
+        format!(
+            "[{at}secret.defaults]\n{p}typo = 1\nsops = {{ file = \"a\", {p}typo = 1 }}\n\
+             env = {{ case = \"asis\", {p}typo = 1 }}\nfile = {{ dir = \"/a\", {p}typo = 1 }}\n\
+             resolver.zz = {{ {p}typo = 1 }}\n"
+        )
+    };
+    let tasks = |at: &str, p: &str| {
+        format!(
+            "[{at}task.{p}t]\ncmd = [\"echo\", \"{{x}}\"]\n\
+             params.x = {{ match = \"a\", {p}typo = 1 }}\n\
+             secret.PG = {{ from = \"env://A\", {p}typo = 1 }}\n"
+        )
+    };
+    let in_entries = |p: &str| {
+        let mut under = vec![format!("`[open.{p}op]`"), format!("`[flakes.{p}fl]`")];
+        under.extend(["", ".enable", ".ready"].map(|at| format!("`[service.{p}sv{at}]`")));
+        under.push(format!("`[service.{p}all.enable]`"));
+        under.extend(
+            ["tarball", "deb", "appimage", "binary"].map(|kind| format!("`[{kind}.{p}{kind}]`")),
+        );
+        under
+    };
+    let in_binds = |p: &str| {
+        let unnamed = "a `binds` entry that names no `path`".to_string();
+        vec![format!("the `binds` entry `/{p}`"), unnamed]
+    };
+    let in_defaults = |_: &str| {
+        ["", ".sops", ".env", ".file", ".resolver.zz"]
+            .map(|at| format!("`[secret.defaults{at}]`"))
+            .to_vec()
+    };
+    let in_tasks = |p: &str| {
+        ["params.x", "secret.PG"]
+            .map(|at| format!("`[task.{p}t.{at}]`"))
+            .to_vec()
+    };
+    let expect = |warnings: &[String], label: &str, p: &str, places: Vec<Vec<String>>| {
+        let mut wanted: Vec<String> = places
+            .concat()
+            .iter()
+            .map(|under| format!("{label}: ignoring unknown key `{p}typo` under {under} — "))
+            .collect();
+        wanted.sort();
+        let mut said: Vec<&String> = warnings
+            .iter()
+            .filter(|w| w.contains(&format!("`{p}typo`")))
+            .collect();
+        said.sort();
+        assert_eq!(
+            said.len(),
+            wanted.len(),
+            "{label}: {said:#?}\nfor {wanted:#?}"
+        );
+        for (said, wanted) in said.iter().zip(&wanted) {
+            assert!(said.starts_with(wanted.as_str()), "{said}\nfor {wanted}");
+        }
+    };
+
+    std::fs::write(
+        sbx.join("sbx.toml"),
+        [
+            binds("g"),
+            entries("", "g"),
+            defaults("", "g"),
+            tasks("", "g"),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    std::fs::write(
+        sbx.join("bundles/b.toml"),
+        [entries("", "b"), defaults("", "b"), tasks("", "b")].concat(),
+    )
+    .unwrap();
+    // One app declares every table itself; the other takes the bundle's `[secret.defaults]`.
+    let head = "cmd = [\"true\"]\n";
+    std::fs::write(
+        sbx.join("apps/own.toml"),
+        [
+            head.into(),
+            binds("a"),
+            entries("", "a"),
+            defaults("", "a"),
+            tasks("", "a"),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    std::fs::write(
+        sbx.join("apps/uses.toml"),
+        [
+            head.into(),
+            "use = [\"b\"]\n".into(),
+            binds("u"),
+            entries("", "u"),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let at = "app.proj.";
+    let project = [
+        binds("p"),
+        entries("", "p"),
+        defaults("", "p"),
+        tasks("", "p"),
+        format!("[app.proj]\n{head}use = [\"b\"]\n"),
+        binds("i"),
+        entries(at, "i"),
+        tasks(at, "i"),
+    ]
+    .concat();
+    let all = |p: &str| vec![in_binds(p), in_entries(p), in_defaults(p), in_tasks(p)];
+    for state in [TrustState::Trusted, TrustState::Untrusted] {
+        let resolved = crate::config::load_as(proj.path(), project.as_bytes(), state)
+            .expect("the project parses");
+        let trusted = state == TrustState::Trusted;
+        expect(&resolved.warnings, GLOBAL_CONFIG, "g", all("g"));
+        let mut own = all("p");
+        own.truncate(if trusted { 4 } else { 3 });
+        expect(&resolved.warnings, PROJECT_CONFIG, "p", own);
+
+        expect(
+            &resolved.apps["own"].warnings,
+            "apps/own.toml",
+            "a",
+            all("a"),
+        );
+        let uses = &resolved.apps["uses"].warnings;
+        expect(
+            uses,
+            "apps/uses.toml",
+            "u",
+            vec![in_binds("u"), in_entries("u")],
+        );
+        let brought = || vec![in_entries("b"), in_defaults("b"), in_tasks("b")];
+        expect(uses, "bundle `b`", "b", brought());
+
+        let app = &resolved.apps["proj"].warnings;
+        let mut own = vec![in_binds("i"), in_entries("i"), in_tasks("i")];
+        own.truncate(if trusted { 3 } else { 2 });
+        expect(app, ".sbx.toml [app.proj]", "i", own);
+        expect(
+            app,
+            "bundle `b`",
+            "b",
+            if trusted { brought() } else { Vec::new() },
+        );
+    }
+
+    // A bundle's bindings are named by the bundle for what else is said of them.
+    let resolved = crate::config::load(proj.path());
+    let unclaimed = "bundle `b`: `[secret.defaults.resolver.zz]`: no installed resolver plugin";
+    let uses = &resolved.apps["uses"].warnings;
+    assert!(uses.iter().any(|w| w.starts_with(unclaimed)), "{uses:#?}");
 }
 
 /// What a bundle brings an app is named by the bundle when the loader ignores a key of it or

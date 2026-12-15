@@ -1432,6 +1432,7 @@ fn parse_bind(spec: &str, label: &str) -> Result<RawBind, String> {
         RawBind::Detailed(RawBindTable {
             path: Some(path.to_string()),
             mode: Some("rw".to_string()),
+            rest: Default::default(),
         })
     } else {
         RawBind::Path(path.to_string())
@@ -1935,6 +1936,19 @@ mod tests {
             .find(|n| n.contains("`netowrk`"))
             .unwrap_or_else(|| panic!("{:?}", ov.notices()));
         assert!(n.contains("--config"), "named against its blob: {n}");
+
+        // So is a key of an entry's own table, which the merge carries as the entry without it.
+        let ov = collect_cli(Cli {
+            config: &["binds = [{ path = \"/srv\", mod = \"rw\" }]"],
+            ..Default::default()
+        })
+        .unwrap();
+        let said = "--config (#1): ignoring unknown key `mod` under the `binds` entry `/srv`";
+        assert!(
+            ov.notices().iter().any(|n| n.starts_with(said)),
+            "{:?}",
+            ov.notices()
+        );
     }
 
     /// A blob's key is the blob's to spell, and a quoted one may hold a line feed, as may the name
@@ -1969,6 +1983,20 @@ mod tests {
             .unwrap_or_else(|| panic!("{:?}", ov.notices()));
         assert!(!n.contains('\n'), "{n:?}");
         assert!(n.contains("`[plugin.p\\x0asbx: note: forged]`"), "{n:?}");
+
+        // And for the path of the bind it sits in.
+        let ov = collect_cli(Cli {
+            config: &["binds = [{ path = \"/b\\nsbx: note: forged\", bogus = 1 }]"],
+            ..Default::default()
+        })
+        .unwrap();
+        let n = ov
+            .notices()
+            .iter()
+            .find(|n| n.contains("`binds`") && n.contains("bogus"))
+            .unwrap_or_else(|| panic!("{:?}", ov.notices()));
+        assert!(!n.contains('\n'), "{n:?}");
+        assert!(n.contains("`/b\\x0asbx: note: forged`"), "{n:?}");
     }
 
     #[test]
@@ -2619,7 +2647,8 @@ mod tests {
             ov.raw.binds,
             vec![RawBind::Detailed(RawBindTable {
                 path: Some("/data".into()),
-                mode: Some("rw".into())
+                mode: Some("rw".into()),
+                rest: Default::default(),
             })]
         );
         // :ro -> bare path (explicit read-only)
@@ -2857,7 +2886,8 @@ mod tests {
             ov.raw.binds,
             vec![RawBind::Detailed(RawBindTable {
                 path: Some("/data".into()),
-                mode: Some("rw".into())
+                mode: Some("rw".into()),
+                rest: Default::default(),
             })]
         );
     }

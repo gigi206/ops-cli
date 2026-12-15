@@ -3788,27 +3788,19 @@ fn union_forward(base: &mut Vec<ForwardPort>, extra: Vec<ForwardPort>) {
 /// restriction this sbx cannot apply, so [`apply_fs`] names it and a launch stops on it.
 ///
 /// Covers the top level and the tables where the silence costs the most: a limit that is not in
-/// effect, and a grant that is not granted. A `[task.<name>]`/`[app.<name>]` entry's own fields are
-/// reported by [`warn_unknown_task_keys`] and [`apps::warn_unknown_app_keys`] instead, each called
-/// where the layer that supplied the entry — and the trust gate it passed — is known.
+/// effect, and a grant that is not granted, then the tables its entries are written as
+/// ([`warn_unknown_entry_keys`]). A `[task.<name>]`/`[app.<name>]` entry's own fields are reported
+/// by [`warn_unknown_task_keys`] and [`apps::warn_unknown_app_keys`] instead, each called where the
+/// layer that supplied the entry — and the trust gate it passed — is known.
 ///
 /// A project's layer is reported whatever its trust, beside the note that a section waits for it:
 /// an unknown key is a question of spelling, which an approval does not settle. The keys of
 /// `[network]`, `[proc]`, `[notify]`, `[broker.<name>]` and `[task.<name>]` are named by the reader
 /// of each, which an untrusted project does not reach, so it has those sections named whole.
 pub(super) fn warn_unknown_keys(warnings: &mut Vec<String>, source: &str, raw: &schema::RawConfig) {
-    // A quoted TOML key may hold any character, a line feed included, and an override's notices
-    // reach the terminal through `diag::warn`, which keeps line breaks: the key, and the table name
-    // a section carries, are written the way `diag::visible` writes them, so neither can start a
-    // line of its own.
     let mut report = |section: &str, keys: &BTreeMap<String, schema::RawIgnored>| {
-        for key in keys.keys() {
-            warnings.push(format!(
-                "{source}: ignoring unknown key `{}`{section} — sbx does not know this field \
-                 (check the spelling; a newer sbx's fields are ignored here on purpose)",
-                crate::diag::visible(key)
-            ));
-        }
+        let notes = keys.keys().map(|key| unknown_key(source, key, section));
+        warnings.extend(notes);
     };
     report("", &raw.rest);
     if let Some(limits) = &raw.limits {
@@ -3845,11 +3837,12 @@ pub(super) fn warn_unknown_keys(warnings: &mut Vec<String>, source: &str, raw: &
     {
         report(" under `[task.defaults]`", &defaults.rest);
     }
-    if let Some(secret) = &raw.secret
-        && let Some(defaults) = &secret.defaults
-    {
-        report(" under `[secret.defaults]`", &defaults.rest);
-    }
+    warn_unknown_entry_keys(
+        warnings,
+        source,
+        &load::FoldOrigin::NONE,
+        &EntryTables::of_layer(raw),
+    );
     // A `[plugin.<name>]` table names the variables one plugin reads, so an unknown key there is
     // named with the plugin it was written under: two plugins can misspell different things. The
     // reason says what the table supplies, since a setting written there for the plugin to read is
@@ -3869,9 +3862,171 @@ pub(super) fn warn_unknown_keys(warnings: &mut Vec<String>, source: &str, raw: &
     // named alongside the mode and the rules that did take effect.
 }
 
+/// The note of the key `key` that sbx does not know and ignores alone, in the file or the table
+/// labelled `source`; `under` says which of its tables holds it, or nothing for the top level.
+///
+/// A quoted TOML key may hold any character, a line feed included, and an override's notices reach
+/// the terminal through [`crate::diag::warn`], which keeps line breaks: the key, and the names in
+/// `under`, are written the way [`crate::diag::visible`] writes them, so none can start a line of
+/// its own.
+fn unknown_key(source: &str, key: &str, under: &str) -> String {
+    format!(
+        "{source}: ignoring unknown key `{}`{} — sbx does not know this field (check the \
+         spelling; a newer sbx's fields are ignored here on purpose)",
+        crate::diag::visible(key),
+        crate::diag::visible(under)
+    )
+}
+
+/// ` under ` the table at `path`, as [`unknown_key`] says where a key sits.
+fn under_table(path: &[&str]) -> String {
+    let path: Vec<String> = path.iter().map(ToString::to_string).collect();
+    format!(" under `[{}]`", schema::render_path(&path))
+}
+
+/// The tables of a layer, an app or a bundle that hold an entry each, or one form of an entry that
+/// is also written as a string or a list, with the `[secret.defaults]` beside them.
+struct EntryTables<'a> {
+    binds: &'a [RawBind],
+    open: &'a BTreeMap<String, schema::RawOpen>,
+    service: &'a BTreeMap<String, schema::RawService>,
+    flakes: &'a BTreeMap<String, schema::RawInlineFlake>,
+    /// The package sources, each by the name of its table.
+    fetched: [(
+        load::Folded,
+        &'static str,
+        &'a BTreeMap<String, schema::RawResolve>,
+    ); 4],
+    defaults: Option<&'a schema::RawSecretDefaults>,
+}
+
+/// [`EntryTables`] of `$raw`, a layer, an app or a bundle, whose `binds` are `$binds`: the three
+/// spell every other field alike.
+macro_rules! entry_tables {
+    ($raw:expr, $binds:expr) => {
+        EntryTables {
+            binds: $binds,
+            open: &$raw.open,
+            service: &$raw.service,
+            flakes: &$raw.flakes,
+            fetched: [
+                (load::Folded::Tarball, "tarball", &$raw.tarball),
+                (load::Folded::Deb, "deb", &$raw.deb),
+                (load::Folded::AppImage, "appimage", &$raw.appimage),
+                (load::Folded::Binary, "binary", &$raw.binary),
+            ],
+            defaults: $raw.secret.as_ref().and_then(|s| s.defaults.as_ref()),
+        }
+    };
+}
+
+impl<'a> EntryTables<'a> {
+    fn of_layer(raw: &'a schema::RawConfig) -> Self {
+        entry_tables!(raw, &raw.binds)
+    }
+
+    fn of_app(raw: &'a schema::RawApp) -> Self {
+        entry_tables!(raw, &raw.binds)
+    }
+
+    /// A bundle brings no bind.
+    fn of_bundle(raw: &'a schema::RawBundle) -> Self {
+        entry_tables!(raw, &[])
+    }
+}
+
+/// Name every key of the `tables` of `source` that sbx does not know ([`unknown_key`]): those of a
+/// bind, an `[open]` handler, a `[service]` with its `enable` and `ready`, an inline flake, a
+/// package source, and `[secret.defaults]` with each resolver's binding. Each entry still takes
+/// effect, or is dropped, on the keys sbx knows, and a misspelled one is what changes it unseen: a
+/// bind whose `mod` asks for `"rw"` is mounted read-only.
+///
+/// An entry a bundle brought is named by the bundle, as `folded` or its own stamp has it.
+fn warn_unknown_entry_keys(
+    warnings: &mut Vec<String>,
+    source: &str,
+    folded: &load::FoldOrigin,
+    tables: &EntryTables<'_>,
+) {
+    type Unknown = BTreeMap<String, schema::RawIgnored>;
+    let mut report = |source: &str, under: &str, keys: &Unknown| {
+        warnings.extend(keys.keys().map(|key| unknown_key(source, key, under)));
+    };
+    for bind in tables.binds {
+        if let RawBind::Detailed(table) = bind {
+            let under = match &table.path {
+                Some(path) => format!(" under the `binds` entry `{path}`"),
+                None => " under a `binds` entry that names no `path`".to_string(),
+            };
+            report(source, &under, &table.rest);
+        }
+    }
+    for (name, entry) in tables.open {
+        if let schema::RawOpen::Detailed(table) = entry {
+            let source = folded.label(source, load::Folded::Open, name);
+            report(&source, &under_table(&["open", name]), &table.rest);
+        }
+    }
+    for (name, entry) in tables.service {
+        if let schema::RawService::Detailed(table) = entry {
+            let source = folded.label(source, load::Folded::Service, name);
+            report(&source, &under_table(&["service", name]), &table.rest);
+            let conditions = match &table.enable {
+                None => &[],
+                Some(schema::RawEnable::One(one)) => std::slice::from_ref(one),
+                Some(schema::RawEnable::All(all)) => all.as_slice(),
+            };
+            for condition in conditions {
+                let under = under_table(&["service", name, "enable"]);
+                report(&source, &under, &condition.rest);
+            }
+            if let Some(ready) = &table.ready {
+                report(
+                    &source,
+                    &under_table(&["service", name, "ready"]),
+                    &ready.rest,
+                );
+            }
+        }
+    }
+    for (name, flake) in tables.flakes {
+        let source = folded.label(source, load::Folded::Flake, name);
+        report(&source, &under_table(&["flakes", name]), &flake.rest);
+    }
+    for (field, table, entries) in &tables.fetched {
+        for (name, entry) in *entries {
+            let source = folded.label(source, *field, name);
+            report(&source, &under_table(&[table, name]), &entry.rest);
+        }
+    }
+    if let Some(defaults) = tables.defaults {
+        let source = load::entry_source(source, defaults.from_bundle.as_deref());
+        let mut report = |at: &[&str], keys| {
+            report(
+                &source,
+                &under_table(&[&["secret", "defaults"], at].concat()),
+                keys,
+            );
+        };
+        report(&[], &defaults.rest);
+        if let Some(sops) = &defaults.sops {
+            report(&["sops"], &sops.rest);
+        }
+        if let Some(env) = &defaults.env {
+            report(&["env"], &env.rest);
+        }
+        if let Some(file) = &defaults.file {
+            report(&["file"], &file.rest);
+        }
+        for (scheme, binding) in &defaults.resolver {
+            report(&["resolver", scheme], &binding.rest);
+        }
+    }
+}
+
 /// Report the keys a `[task.<name>]` entry declared that sbx does not know, the task-scoped half of
-/// [`warn_unknown_keys`], and those of each host its `inject` table names
-/// ([`secrets::warn_unknown_secret_keys`]).
+/// [`warn_unknown_keys`], those of the table form of each of its `params` and credentials, and
+/// those of each host its `inject` table names ([`secrets::warn_unknown_secret_keys`]).
 ///
 /// A task is where an ignored key costs the most, because one of this table's fields is what
 /// stands the exec supervisor up: `spawn` absent means no supervision at all, so `spwan = ["ssh"]`
@@ -3892,11 +4047,20 @@ fn warn_unknown_task_keys(
 ) {
     for (name, task) in &section.tasks {
         let label = load::entry_source(source, task.from_bundle.as_deref());
-        for key in task.rest.keys() {
-            warnings.push(format!(
-                "{label}: ignoring unknown key `{key}` under `[task.{name}]` — sbx does not know \
-                 this field (check the spelling; a newer sbx's fields are ignored here on purpose)"
-            ));
+        let mut report = |at: &[&str], keys: &BTreeMap<String, schema::RawIgnored>| {
+            let under = under_table(&[&["task", name], at].concat());
+            warnings.extend(keys.keys().map(|key| unknown_key(&label, key, &under)));
+        };
+        report(&[], &task.rest);
+        for (param, bound) in &task.params {
+            if let schema::RawTaskParam::Table(table) = bound {
+                report(&["params", param], &table.rest);
+            }
+        }
+        for (var, secret) in &task.secret {
+            if let schema::RawTaskSecret::Table(table) = secret {
+                report(&["secret", var], &table.rest);
+            }
         }
         let table = format!("task.{}.inject", crate::diag::visible(name));
         secrets::warn_unknown_secret_keys(warnings, &label, &table, &task.inject);
@@ -4046,6 +4210,8 @@ fn unknown_bundle_key_notes(bundle: &schema::RawBundle, name: &str) -> Vec<Strin
     let label = load::bundle_source(name);
     let mut notes = load::unread_bundle_keys(name, bundle);
     name_ignored_open_keys(&mut notes, &label, &bundle.open);
+    let tables = EntryTables::of_bundle(bundle);
+    warn_unknown_entry_keys(&mut notes, &label, &load::FoldOrigin::NONE, &tables);
     if let Some(secret) = &bundle.secret {
         secrets::warn_unknown_secret_keys(&mut notes, &label, "secret", &secret.hosts);
     }
@@ -4064,7 +4230,7 @@ fn unknown_bundle_key_notes(bundle: &schema::RawBundle, name: &str) -> Vec<Strin
 /// app reads ([`task_defaults_unread`]).
 fn unknown_app_key_notes(app: &schema::RawApp, source: &str) -> Vec<String> {
     let mut notes = Vec::new();
-    apps::warn_unknown_app_keys(&mut notes, source, &app.rest);
+    apps::warn_unknown_app_keys(&mut notes, source, app);
     name_ignored_open_keys(&mut notes, source, &app.open);
     if let Some(schema::NetworkField::Table(table)) = &app.network {
         unknown_network_key_notes(&mut notes, source, table);

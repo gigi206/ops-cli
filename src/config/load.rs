@@ -2103,11 +2103,12 @@ pub(super) fn expand_bundles(
             // neither by design, so writing one is a natural mistake that changed nothing and said
             // nothing.
             notes.extend(unread_bundle_keys(name, &bundle));
-            // Stamp each declared operation and each host secret with the bundle it came from,
-            // here — the fold below makes a bundle's entry indistinguishable from one the app wrote
-            // itself, which is the point everywhere except when a reader asks where an entry is
-            // declared, or a warning that drops it names its file ([`entry_source`]). What else it
-            // brings has no room for a stamp, and is recorded by key instead (`FoldOrigin`).
+            // Stamp each declared operation, each host secret and the resolver defaults with the
+            // bundle they came from, here — the fold below makes a bundle's entry indistinguishable
+            // from one the app wrote itself, which is the point everywhere except when a reader
+            // asks where an entry is declared, or a warning about it names its file
+            // ([`entry_source`]). What else it brings has no room for a stamp, and is recorded by
+            // key instead (`FoldOrigin`).
             if let Some(section) = bundle.task.as_mut() {
                 // Named above, and taken out so the app is not said to have written it.
                 section.defaults = None;
@@ -2116,6 +2117,9 @@ pub(super) fn expand_bundles(
                 }
             }
             if let Some(section) = bundle.secret.as_mut() {
+                if let Some(defaults) = section.defaults.as_mut() {
+                    defaults.from_bundle = Some(name.clone());
+                }
                 for entry in section.hosts.values_mut() {
                     let entries = match entry {
                         schema::RawHostSecrets::One(one) => std::slice::from_mut(one),
@@ -3644,6 +3648,7 @@ mod tests {
             describe_raw_bind(&RawBind::Detailed(schema::RawBindTable {
                 path: Some("/data".into()),
                 mode: Some("ro".into()),
+                rest: BTreeMap::new(),
             })),
             "/data"
         );
@@ -3651,6 +3656,7 @@ mod tests {
             describe_raw_bind(&RawBind::Detailed(schema::RawBindTable {
                 path: Some("/data".into()),
                 mode: Some("rw".into()),
+                rest: BTreeMap::new(),
             })),
             "/data (rw)"
         );
@@ -3658,6 +3664,7 @@ mod tests {
             describe_raw_bind(&RawBind::Detailed(schema::RawBindTable {
                 path: Some("/data".into()),
                 mode: Some("write".into()),
+                rest: BTreeMap::new(),
             })),
             "/data (mode write?)"
         );
@@ -3665,6 +3672,7 @@ mod tests {
             describe_raw_bind(&RawBind::Detailed(schema::RawBindTable {
                 path: None,
                 mode: Some("rw".into()),
+                rest: BTreeMap::new(),
             })),
             "(bind without a path) (rw)"
         );

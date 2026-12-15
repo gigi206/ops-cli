@@ -305,18 +305,16 @@ fn warn_if_app_sets_stats(warnings: &mut Vec<String>, source: &str, field: &Netw
 /// two declaration shapes and only one of them is a table: a global app is a profile file whose
 /// fields are at its top level, so "outside `[app.<name>]`" would describe a wrapper that file does
 /// not have.
-pub(super) fn warn_unknown_app_keys(
-    warnings: &mut Vec<String>,
-    source: &str,
-    rest: &BTreeMap<String, schema::RawIgnored>,
-) {
-    for key in rest.keys() {
+pub(super) fn warn_unknown_app_keys(warnings: &mut Vec<String>, source: &str, app: &RawApp) {
+    for key in app.rest.keys() {
         warnings.push(format!(
             "{source}: ignoring unknown key `{key}` — sbx does not know this field on an app \
              (check the spelling; a field that exists only on the baseline, like `timezone`, is \
              declared at the top level of `{GLOBAL_CONFIG}` or `{PROJECT_CONFIG}`, never on an app)"
         ));
     }
+    let tables = super::EntryTables::of_app(app);
+    super::warn_unknown_entry_keys(warnings, source, &app.folded, &tables);
 }
 
 /// Resolve every declared app into a gated overlay. The set of names is the union of the
@@ -554,7 +552,7 @@ fn resolve_app(
     // The global layer — trusted by location, honored in full.
     if let Some(app) = global {
         let source = global_app_source(name);
-        warn_unknown_app_keys(&mut warnings, &source, &app.rest);
+        warn_unknown_app_keys(&mut warnings, &source, &app);
         absorb_provisions(app.provisions, &mut provisions);
         apply_env(
             &mut env,
@@ -760,7 +758,7 @@ fn resolve_app(
         let source = project_app_source(name);
         // Reported whatever the verdict, like the baseline's: an unknown key is a spelling
         // question, not a capability, so an untrusted project hears about its own typo too.
-        warn_unknown_app_keys(&mut warnings, &source, &app.rest);
+        warn_unknown_app_keys(&mut warnings, &source, &app);
         let gate = Gate {
             trusted,
             state,
@@ -1251,7 +1249,8 @@ fn apply_app_secret(
 ) {
     let effective = match &section.defaults {
         Some(raw) => {
-            warn_resolver_bindings(warnings, source, raw, plugins);
+            let source = load::entry_source(source, raw.from_bundle.as_deref());
+            warn_resolver_bindings(warnings, &source, raw, plugins);
             base_defaults.merged_with(raw)
         }
         None => base_defaults.clone(),
