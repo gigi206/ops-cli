@@ -8942,6 +8942,62 @@ mod tests {
         );
     }
 
+    /// A `[task.defaults]` no operation inherits from, under an app or in a bundle's or a profile's
+    /// file, is a table the load ignores: a write into it says so each time and is no write that
+    /// asks for trust, and the one at the top level of a config is read and earns no note.
+    #[test]
+    fn a_write_into_a_task_defaults_no_app_reads_says_the_load_ignores_it() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let sbx = home.path().join("sbx");
+        let task = "[task.t]\ncmd = [\"true\"]\n";
+        for (at, text, key) in [
+            (
+                home.path().join(".sbx.toml"),
+                "[app.a]\ncmd = \"x\"\n[app.a.task.t]\ncmd = [\"true\"]\n".to_string(),
+                "app.a.task.defaults",
+            ),
+            (
+                sbx.join("apps/p.toml"),
+                format!("cmd = \"x\"\n{task}"),
+                "task.defaults",
+            ),
+            (
+                sbx.join("bundles/b.toml"),
+                task.to_string(),
+                "task.defaults",
+            ),
+        ] {
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(&at, &text).unwrap();
+            for (field, value) in [("timeout", "1m"), ("timeout", "2m"), ("max_output", "1MiB")] {
+                let written = set(&at, &format!("{key}.{field}"), value).unwrap();
+                assert!(written.ignored, "{key}.{field} in {text:?}");
+                assert!(
+                    written.notes.len() == 1
+                        && written.notes[0].contains("ignoring `[task.defaults]`"),
+                    "{key}.{field} in {text:?}: {:?}",
+                    written.notes
+                );
+            }
+            let gone = unset(&at, key).unwrap();
+            assert!(gone.ignored && gone.notes.is_empty(), "{:?}", gone.notes);
+        }
+        // The write that creates the `[task]` around it names it as well.
+        let at = doc_at(home.path(), "[app.a]\ncmd = \"x\"\n");
+        let written = set(&at, "app.a.task.defaults.timeout", "1m").unwrap();
+        assert!(
+            written.notes.len() == 1 && written.notes[0].contains("ignoring `[task.defaults]`"),
+            "{:?}",
+            written.notes
+        );
+        let layer = doc_at(home.path(), task);
+        let written = set(&layer, "task.defaults.timeout", "1m").unwrap();
+        assert!(!written.ignored && written.notes.is_empty());
+    }
+
     /// An import says of the file it installed what the next write to that file would be refused
     /// for, and of a file that write would go through the keys the load ignores, with one of each
     /// family the gate judges: a rule, a credential group, a secret, a task, a fixed-set value. A

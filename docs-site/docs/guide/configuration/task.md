@@ -75,6 +75,10 @@ argument as an option, so the operation could never be named on the command line
 be zero. A `max_output` takes bytes with an optional `B` / `KiB` / `MiB` / `K` / `M` suffix
 (`"64KiB"`, `"1MiB"`, `"4096"`), and must be positive.
 
+The table is read at the top level of the global config and of a trusted project's `.sbx.toml`. Under
+an app, in its profile or in a bundle it changes nothing, and the configuration that holds one says
+so: set `timeout` and `max_output` on the task itself there.
+
 The per-session invocation quota (500) and the 512-invocation log ring behind
 [`sbx task logs`](../cli/task#logs) are **fixed**, unlike the ceilings above: they are not
 `[task.defaults]` knobs. See [the quota, and the honest residual](../tasks/#the-quota-and-the-honest-residual).

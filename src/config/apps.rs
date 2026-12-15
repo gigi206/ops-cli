@@ -721,6 +721,7 @@ fn resolve_app(
         // ceilings come from the baseline's `[task.defaults]`; an app tunes a task's own `timeout`
         // and `max_output` on the task itself.
         if let Some(section) = app.task {
+            warnings.extend(task_defaults_unread(&source, &section));
             warn_unknown_task_keys(&mut warnings, &source, &section);
             tasks::apply_task_section(
                 &mut tasks,
@@ -1100,6 +1101,8 @@ fn resolve_app(
         // app or on a trusted one; an untrusted project may not — a task it could add would run a
         // program of its choosing with a credential attached.
         if let Some(section) = app.task {
+            // Said whatever the trust: approving the project would not have the table read.
+            warnings.extend(task_defaults_unread(&source, &section));
             if trusted {
                 warn_unknown_task_keys(&mut warnings, &source, &section);
                 tasks::apply_task_section(
@@ -1115,12 +1118,7 @@ fn resolve_app(
                     plugins,
                 );
             } else {
-                gate.refuse_section(
-                    section.tasks.len(),
-                    "task(s)",
-                    section.defaults.is_some().then_some("`[task.defaults]`"),
-                    &mut warnings,
-                );
+                gate.refuse_section(section.tasks.len(), "task(s)", None, &mut warnings);
             }
         }
         // The contract rides with `cmd`: a layer allowed to set the command sets the contract with

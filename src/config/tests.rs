@@ -12982,11 +12982,102 @@ fn an_untrusted_project_secret_section_steers_nothing() {
     }
 }
 
+/// A declared operation inherits its ceilings from the `[task.defaults]` at the top level of a
+/// config and from no other. One in a profile, in a bundle or under a project's `[app.<name>]` is
+/// named once, by the file that holds it, and changes nothing: the operation beside it keeps the
+/// ceiling the global config set.
+#[test]
+fn a_task_defaults_table_under_an_app_or_a_bundle_is_named_as_unread() {
+    use crate::testutil::{EnvVar, TmpDir, env_lock};
+    let _lock = env_lock();
+    let (cfg_home, data, state, proj) =
+        (TmpDir::new(), TmpDir::new(), TmpDir::new(), TmpDir::new());
+    let _cfg = EnvVar::set("XDG_CONFIG_HOME", cfg_home.path());
+    let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+    let _state = EnvVar::set("XDG_STATE_HOME", state.path());
+    let sbx = cfg_home.path().join("sbx");
+    for dir in ["apps", "bundles"] {
+        std::fs::create_dir_all(sbx.join(dir)).unwrap();
+    }
+    let table = |minutes: u8| format!("[task.defaults]\ntimeout = \"{minutes}m\"\n");
+    let seven = std::time::Duration::from_secs(7 * 60);
+    std::fs::write(sbx.join("sbx.toml"), table(7)).unwrap();
+    let profile = format!(
+        "cmd = \"x\"\nuse = [\"b\", \"c\"]\n[task.own]\ncmd = [\"true\"]\n{}",
+        table(1)
+    );
+    std::fs::write(sbx.join("apps/p.toml"), profile).unwrap();
+    // An app with no `[task]` of its own takes a bundle's whole, and did not write its table.
+    std::fs::write(sbx.join("apps/bare.toml"), "cmd = \"x\"\nuse = [\"b\"]\n").unwrap();
+    for name in ["b", "c"] {
+        let bundle = format!("[task.from_{name}]\ncmd = [\"true\"]\n{}", table(2));
+        std::fs::write(sbx.join(format!("bundles/{name}.toml")), bundle).unwrap();
+    }
+    let unread = |warnings: &[String]| -> Vec<String> {
+        let mut by: Vec<String> = warnings
+            .iter()
+            .filter(|w| w.contains("ignoring `[task.defaults]`"))
+            .map(|w| w.split(": ignoring").next().unwrap().to_string())
+            .collect();
+        by.sort();
+        by
+    };
+    let r = load(proj.path());
+    assert!(unread(&r.warnings).is_empty(), "{:?}", r.warnings);
+    let app = &r.apps["p"];
+    let mut holders = vec![
+        "apps/p.toml".to_string(),
+        load::bundle_source("b"),
+        load::bundle_source("c"),
+    ];
+    holders.sort();
+    assert_eq!(unread(&app.warnings), holders, "{:?}", app.warnings);
+    assert_eq!(app.tasks.len(), 3);
+    assert!(app.tasks.iter().all(|t| t.timeout == seven));
+    let bare = &r.apps["bare"];
+    assert_eq!(
+        unread(&bare.warnings),
+        [load::bundle_source("b")],
+        "{:?}",
+        bare.warnings
+    );
+    // The inventory names it of a bundle no app uses too.
+    assert_eq!(unread(&bundles().1), holders[1..]);
+
+    // Trusting a project would not have its app's table read, so no warning offers that for it.
+    let alone = "[app.q]\ncmd = \"x\"\n[app.q.task.defaults]\ntimeout = \"1m\"\n";
+    let beside = format!("{alone}[app.q.task.own]\ncmd = [\"true\"]\n");
+    for (state, text, kept) in [
+        (TrustState::Trusted, beside.as_str(), 1),
+        (TrustState::Untrusted, &beside, 0),
+        (TrustState::Trusted, alone, 0),
+        (TrustState::Untrusted, alone, 0),
+    ] {
+        let global: RawConfig = toml::from_str(&table(7)).unwrap();
+        let r = resolve_no_plugins(global, Some((toml::from_str(text).unwrap(), state)));
+        let app = &r.apps["q"];
+        assert_eq!(
+            unread(&app.warnings),
+            [format!("{PROJECT_CONFIG} [app.q]")],
+            "{state:?}: {:?}",
+            app.warnings
+        );
+        let mut all = app.warnings.iter().chain(&r.warnings);
+        assert!(
+            !all.any(|w| w.contains("`[task.defaults]`") && w.contains("sbx trust")),
+            "{state:?}: {:?}",
+            app.warnings
+        );
+        assert_eq!(app.tasks.len(), kept, "{state:?}");
+        assert!(app.tasks.iter().all(|t| t.timeout == seven), "{state:?}");
+    }
+}
+
 /// An untrusted project's `[secret]` and `[task]` sections are dropped whole, `defaults` included,
 /// and the warning names what went, on the project's own sections and on an app's alike. A section
-/// holding only its `defaults` (resolver bindings, task ceilings) used to go without a word, the
-/// count being taken over the entries alone, so the person who wrote them had nothing saying they
-/// were not in force.
+/// holding only its `defaults` (resolver bindings, task ceilings) is named for them, the person who
+/// wrote them having nothing else to say they are not in force. An app's `[task.defaults]` is named
+/// as a table no trust would have read.
 #[test]
 fn an_untrusted_projects_defaults_alone_are_named_when_dropped() {
     const DEFAULTS_ONLY: &str = "[secret.defaults]\norder = [\"env\", \"sops\"]\n\

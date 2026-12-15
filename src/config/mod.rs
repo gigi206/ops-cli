@@ -3836,6 +3836,19 @@ fn warn_unknown_task_keys(
     }
 }
 
+/// The note an app's or a bundle's `[task.defaults]` earns, or `None` when `section` holds none.
+/// The ceilings and the `nonce` a declared operation inherits are the ones at the top level of a
+/// config, and nothing reads the table anywhere else: one written under an app would leave its
+/// operations on the defaults it was written to change.
+fn task_defaults_unread(source: &str, section: &schema::RawTaskSection) -> Option<String> {
+    section.defaults.as_ref()?;
+    Some(format!(
+        "{source}: ignoring `[task.defaults]` — only the one at the top level of `{GLOBAL_CONFIG}` \
+         or of a trusted project's `{PROJECT_CONFIG}` is read (set `timeout` and `max_output` on \
+         the task itself, or the defaults there)"
+    ))
+}
+
 /// The notes the loader prints for the unknown keys of the layer `raw`, read from the file labelled
 /// `file`, through its own reporters rather than a second list of fields: what a write names when
 /// it introduces such a key ([`crate::config::manage`]), since the load that would say so comes
@@ -3934,16 +3947,12 @@ fn unknown_network_key_notes(notes: &mut Vec<String>, source: &str, table: &sche
 }
 
 /// [`unknown_key_notes`] for the bundle file `name`, each note as the loader prints it where an app
-/// pulls the bundle in: the key a bundle does not have ([`load::unknown_bundle_key`]), and its host
+/// pulls the bundle in: the keys no app reads of it ([`load::unread_bundle_keys`]), and its host
 /// secrets', tasks' and `reserve` entries' unknown keys under the bundle's label
 /// ([`load::bundle_source`]).
 fn unknown_bundle_key_notes(bundle: &schema::RawBundle, name: &str) -> Vec<String> {
     let label = load::bundle_source(name);
-    let mut notes: Vec<String> = bundle
-        .rest
-        .keys()
-        .map(|key| load::unknown_bundle_key(name, key))
-        .collect();
+    let mut notes = load::unread_bundle_keys(name, bundle);
     if let Some(secret) = &bundle.secret {
         secrets::warn_unknown_secret_keys(&mut notes, &label, "secret", &secret.hosts);
     }
@@ -3958,7 +3967,8 @@ fn unknown_bundle_key_notes(bundle: &schema::RawBundle, name: &str) -> Vec<Strin
 
 /// [`unknown_key_notes`] for one app labelled `source`: an app declared inline in a config, or a
 /// global app's profile, whose fields sit at the top level of its file and whose own keys
-/// ([`apps::warn_unknown_app_keys`]) are not the baseline's.
+/// ([`apps::warn_unknown_app_keys`]) are not the baseline's, nor its `[task.defaults]`, which no
+/// app reads ([`task_defaults_unread`]).
 fn unknown_app_key_notes(app: &schema::RawApp, source: &str) -> Vec<String> {
     let mut notes = Vec::new();
     apps::warn_unknown_app_keys(&mut notes, source, &app.rest);
@@ -3975,6 +3985,7 @@ fn unknown_app_key_notes(app: &schema::RawApp, source: &str) -> Vec<String> {
         secrets::warn_unknown_secret_keys(&mut notes, source, "secret", &secret.hosts);
     }
     if let Some(task) = &app.task {
+        notes.extend(task_defaults_unread(source, task));
         warn_unknown_task_keys(&mut notes, source, task);
     }
     notes

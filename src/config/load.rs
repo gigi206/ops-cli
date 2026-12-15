@@ -699,17 +699,30 @@ pub(crate) fn bundles() -> (BTreeMap<String, RawBundle>, Vec<String>) {
     // when a misspelling is likeliest — was never read by it: `sbx bundle` listed the stray key as
     // "a section" and said nothing was wrong with it.
     for (name, bundle) in &global.bundle {
-        for key in bundle.rest.keys() {
-            warnings.push(unknown_bundle_key(name, key));
-        }
+        warnings.extend(unread_bundle_keys(name, bundle));
     }
     (global.bundle, warnings)
 }
 
-/// What an unknown key on a bundle earns, written once: the fold that resolves a bundle into an app
-/// and the inventory verbs both say it, and a bundle should not be described two ways depending on
-/// whether something happens to reference it.
-pub(crate) fn unknown_bundle_key(name: &str, key: &str) -> String {
+/// What the keys of the bundle `name` that no app reads earn, written once: the fold that resolves
+/// a bundle into an app, the inventory verbs and the verbs that write its file all say it, and a
+/// bundle should not be described two ways depending on whether something happens to reference it.
+/// Each key sbx does not know, and the `[task.defaults]` table, which no app reads either
+/// ([`super::task_defaults_unread`]).
+pub(super) fn unread_bundle_keys(name: &str, bundle: &RawBundle) -> Vec<String> {
+    let mut notes: Vec<String> = bundle
+        .rest
+        .keys()
+        .map(|key| unknown_bundle_key(name, key))
+        .collect();
+    if let Some(task) = &bundle.task {
+        notes.extend(super::task_defaults_unread(&bundle_source(name), task));
+    }
+    notes
+}
+
+/// What an unknown key on a bundle earns.
+fn unknown_bundle_key(name: &str, key: &str) -> String {
     format!(
         "{}: ignoring unknown key `{key}` — sbx does not know this field on a bundle (a bundle \
          carries no `cmd` and no posture; those belong to the app)",
@@ -2093,20 +2106,20 @@ pub(super) fn expand_bundles(
                 }
             };
             let mut bundle = bundle.clone();
-            // A key this bundle carries that sbx does not know. Named here, against the *app* that
+            // A key this bundle carries that is not read. Named here, against the *app* that
             // pulled the bundle in, because that is who sees the warning and who is short of what
             // they thought they had. The sharp case is a `cmd` or a posture: a bundle carries
             // neither by design, so writing one is a natural mistake that changed nothing and said
             // nothing.
-            for key in bundle.rest.keys() {
-                notes.push(unknown_bundle_key(name, key));
-            }
+            notes.extend(unread_bundle_keys(name, &bundle));
             // Stamp each declared operation and each host secret with the bundle it came from,
             // here — the fold below makes a bundle's entry indistinguishable from one the app wrote
             // itself, which is the point everywhere except when a reader asks where an entry is
             // declared, or a warning that drops it names its file ([`entry_source`]). What else it
             // brings has no room for a stamp, and is recorded by key instead (`FoldOrigin`).
             if let Some(section) = bundle.task.as_mut() {
+                // Named above, and taken out so the app is not said to have written it.
+                section.defaults = None;
                 for task in section.tasks.values_mut() {
                     task.from_bundle = Some(name.clone());
                 }
@@ -2421,9 +2434,6 @@ fn absorb_bundle(acc: &mut RawBundle, higher: RawBundle, notes: &mut Vec<String>
     if let Some(task) = higher.task {
         match acc.task.as_mut() {
             Some(base) => {
-                if task.defaults.is_some() {
-                    base.defaults = task.defaults;
-                }
                 // Two bundles naming one operation: the later `use` entry wins, as it does for every
                 // other key — but said out loud, for the reason above. Here neither side is the
                 // app's, so the note names both bundles.
@@ -2509,9 +2519,6 @@ fn fold_bundle_into_app(
     if let Some(task) = acc.task {
         match app.task.as_mut() {
             Some(own) => {
-                if own.defaults.is_none() {
-                    own.defaults = task.defaults;
-                }
                 for (name, entry) in task.tasks {
                     if let Some(existing) = own.tasks.get(&name) {
                         notes.push(shadowed_task_note(&name, &entry, existing));
