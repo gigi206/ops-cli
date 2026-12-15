@@ -171,7 +171,7 @@ the session; a session flag here is refused rather than silently ignored.
 ```sh
 sbx net unallow api.example.com              # take a persisted allow back out
 sbx net undeny tracker.example.com           # reopen what a deny rule closed
-sbx net unmute play.googleapis.com -a agy    # stop suppressing that refusal's log line
+sbx net unmute play.googleapis.com -a agy -g # stop suppressing that refusal's log line
 ```
 
 ## sbx net mute
