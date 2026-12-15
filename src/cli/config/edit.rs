@@ -241,6 +241,7 @@ fn admit_config_write(
     if trust_flag && !crate::local_save_permitted(read.exists(), state, has_mise) {
         // The config's path as each refusal names it: a line break in it is written out.
         let shown = diag::visible_path(path);
+        let word = config::manage::path_word(path);
         // A project with no config yet and a mise file beside it is a third case, and it names a
         // different file: `--trust` there would bless the mise file along with the one line sbx is
         // about to write. Saying the missing config "is not trusted" would point at the wrong file
@@ -257,8 +258,8 @@ fn admit_config_write(
                  creates — content sbx did not write and you have not reviewed"
             ));
             diag::hint(&format!(
-                "       create the config (`touch {shown}` is enough), review {names}, run \
-                 `sbx trust {shown}`, then retry"
+                "       create the config (`touch {word}` is enough), review {names}, run \
+                 `sbx trust {word}`, then retry"
             ));
             return Err(ExitCode::from(2));
         }
@@ -275,7 +276,7 @@ fn admit_config_write(
              including what you have not read"
         ));
         diag::hint(&reach.commands_in(&format!(
-            "       review it and run `sbx trust {shown}`, then retry — or use \
+            "       review it and run `sbx trust {word}`, then retry — or use \
              `sbx config edit --trust`, which shows what trusting it grants before it trusts it"
         )));
         return Err(ExitCode::from(2));
@@ -1077,6 +1078,7 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
     };
     // The file as each diagnostic below names it: a line break in it is written out.
     let shown = diag::visible_path(&path);
+    let word = config::manage::path_word(&path);
     // Make sure the parent directory exists so the editor can save a new file (the global config
     // directory may not exist yet).
     //
@@ -1265,14 +1267,14 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
         if now == Some(trust::TrustState::Changed) {
             diag::warn(&format!("your edit re-armed the trust gate for {shown}"));
             diag::hint(&format!(
-                "       a launch stops until you run `sbx trust {shown}`, which shows what changed"
+                "       a launch stops until you run `sbx trust {word}`, which shows what changed"
             ));
         }
     } else if holds_security_fields(&path) {
         // The note `set` gives a security field it writes to an untrusted file, for the state the
         // editor leaves: fields that apply only once the file is trusted.
         diag::note(&format!(
-            "{shown} holds security fields; they apply only once it is trusted (`sbx trust`)"
+            "{shown} holds security fields; they apply only once it is trusted (`sbx trust {word}`)"
         ));
     }
     ExitCode::SUCCESS
@@ -1317,8 +1319,9 @@ fn report_write_trust(
     gated: bool,
     attested: &Attested<'_>,
 ) -> ExitCode {
-    // The file as each note below names it: a line break in it is written out.
+    // The file as each note below names it, a line break in it written out, and as a command does.
     let shown = diag::visible_path(path);
+    let word = config::manage::path_word(path);
     // A file trusted **by location** (`scope_is_gated`) carries no per-file trust marker, so a
     // write never re-arms a gate and needs no `sbx trust`. Reporting one would be a false positive
     // (the field applies as soon as the file is read), so say nothing — beyond noting that an
@@ -1352,11 +1355,12 @@ fn report_write_trust(
     if was_trusted {
         diag::warn(&format!("this edit re-armed the trust gate for {shown}"));
         diag::hint(&format!(
-            "       a launch stops until you run `sbx trust {shown}`, which shows what changed"
+            "       a launch stops until you run `sbx trust {word}`, which shows what changed"
         ));
     } else if trust_note_applies(key, ignored) {
         diag::note(&format!(
-            "`{}` is a security field; it applies only once {shown} is trusted (`sbx trust`)",
+            "`{}` is a security field; it applies only once {shown} is trusted \
+             (`sbx trust {word}`)",
             diag::visible(key)
         ));
     }
@@ -1390,8 +1394,10 @@ fn record_trust(
     saved: &str,
     attest: impl FnOnce(&Path) -> TrustOutcome,
 ) -> Result<(), ExitCode> {
-    // The file as each refusal below names it: a line break in it is written out.
+    // The file as each refusal below names it, a line break in it written out, and as a command
+    // does.
     let shown = diag::visible_path(path);
+    let word = config::manage::path_word(path);
     match store_dir {
         Some(dir) => match attest(dir) {
             TrustOutcome::Recorded => {
@@ -1402,14 +1408,14 @@ fn record_trust(
             TrustOutcome::Declined => {
                 diag::error(&format!("sbx: not trusting {shown}"));
                 diag::hint(&format!(
-                    "       {saved} but does not apply; run `sbx trust {shown}`"
+                    "       {saved} but does not apply; run `sbx trust {word}`"
                 ));
                 Err(ExitCode::FAILURE)
             }
             TrustOutcome::Failed(e) => {
                 diag::error(&format!("sbx: could not trust {e}"));
                 diag::hint(&format!(
-                    "       {saved} but does not apply; run `sbx trust {shown}`"
+                    "       {saved} but does not apply; run `sbx trust {word}`"
                 ));
                 Err(ExitCode::FAILURE)
             }

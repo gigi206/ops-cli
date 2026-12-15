@@ -470,14 +470,16 @@ fn command_key(key: &str, suffix: &str) -> String {
     }
 }
 
-/// The flag that has a recommended `sbx config` command name the file at `path`, one word to a
-/// shell. A path a terminal cannot show as it is is shown escaped, as every path a message names
-/// is, and a command naming it does not run as shown.
+/// The file at `path` as a recommended command names it, one word to a shell. A path a terminal
+/// cannot show as it is is shown escaped, as every path a message names is, and a command naming
+/// it does not run as shown.
+pub(crate) fn path_word(path: &Path) -> String {
+    super::view::shell_word(&crate::diag::visible_path(path))
+}
+
+/// The flag that has a recommended `sbx config` command name the file at `path` ([`path_word`]).
 fn file_flag(path: &Path) -> String {
-    format!(
-        " -c {}",
-        super::view::shell_word(&crate::diag::visible_path(path))
-    )
+    format!(" -c {}", path_word(path))
 }
 
 /// How a command a message recommends reaches the file the invocation it answers wrote: the flags
@@ -625,8 +627,9 @@ impl std::fmt::Display for ManageError {
             ManageError::ChangedSinceChecked(p) => write!(
                 f,
                 "{p} changed between sbx's check of it and the write, so nothing was written or \
-                 trusted — review it, and run `sbx trust {p}` if it is yours",
-                p = crate::diag::visible_path(p)
+                 trusted — review it, and run `sbx trust {word}` if it is yours",
+                p = crate::diag::visible_path(p),
+                word = path_word(p)
             ),
             ManageError::Write(p, e) => {
                 write!(f, "cannot write {}: {e}", crate::diag::visible_path(p))
@@ -10424,6 +10427,13 @@ mod tests {
             Err(ManageError::MuteNeedsPosture(_))
         ));
         assert!(!p.exists(), "a refused mute writes nothing");
+    }
+
+    /// The command that trusts a file which changed under a write names it in one word to a shell.
+    #[test]
+    fn a_file_that_changed_under_a_write_is_named_in_one_word_to_trust() {
+        let said = ManageError::ChangedSinceChecked("/a b/.sbx.toml".into()).to_string();
+        assert!(said.contains("run `sbx trust '/a b/.sbx.toml'`"), "{said}");
     }
 
     /// No rule verb takes a `-c` file, so a refusal of a write to one names none: each command it

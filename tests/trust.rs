@@ -775,6 +775,130 @@ fn a_write_the_load_ignores_is_not_said_to_wait_for_trust() {
     }
 }
 
+/// Each `config` verb that says a file waits for trust prints the command that trusts that very
+/// file: run as a shell reads it, from where the verb ran, it records the one marker the file
+/// needs. After a `-c` the project's own `.sbx.toml` beside it stays untrusted, and a space in the
+/// path does not split it.
+#[test]
+fn the_trust_command_a_config_write_prints_trusts_the_file_it_wrote() {
+    const GPU: &[&str] = &["set", "gpu", "true"];
+    const SAVE: &[&str] = &["set", "gpu", "true", "--trust"];
+    const OTHER: &str = "su b/x.toml";
+    // The verb's arguments, the file, what it holds before, and whether that was approved.
+    for (verb, file, held, approved) in [
+        (GPU, OTHER, "", false),
+        (&["edit"], OTHER, "", false),
+        (GPU, OTHER, "audio = true\n", true),
+        (&["edit"], OTHER, "audio = true\n", true),
+        (SAVE, OTHER, "audio = true\n", false),
+        (&["edit", "--trust"], OTHER, "", false),
+        (SAVE, ".sbx.toml", "audio = true\n", false),
+        (SAVE, ".sbx.toml", "", false),
+    ] {
+        let (state, other) = (TmpDir::new("trust"), TmpDir::new("trust"));
+        let saved = other.path().join("saved.toml");
+        std::fs::write(&saved, "gpu = true\n").unwrap();
+        let proj = other.path().join("pr oj");
+        std::fs::create_dir_all(proj.join("su b")).unwrap();
+        std::fs::write(proj.join("mise.toml"), "").unwrap();
+        if file == OTHER {
+            std::fs::write(proj.join(".sbx.toml"), "gpu = true\n").unwrap();
+        }
+        if !held.is_empty() {
+            std::fs::write(proj.join(file), held).unwrap();
+        }
+        let run = |mut cmd: Command| {
+            let out = cmd
+                .current_dir(&proj)
+                .env("XDG_STATE_HOME", state.path())
+                .env("EDITOR", format!("cp {}", saved.display()))
+                .env_remove("VISUAL")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .expect("spawn sbx");
+            let said = String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr);
+            (out.status.success(), said)
+        };
+        if approved {
+            let mut cmd = sbx();
+            cmd.args(["trust", "--yes", file]);
+            assert!(run(cmd).0);
+        }
+        let mut cmd = sbx();
+        cmd.arg("config").args(verb);
+        if file == OTHER {
+            cmd.args(["-c", file]);
+        }
+        let (_, said) = run(cmd);
+        let commands: Vec<&str> = said
+            .split('`')
+            .filter(|span| span.starts_with("touch ") || span.starts_with("sbx trust"))
+            .collect();
+        assert!(
+            commands.iter().any(|c| c.starts_with("sbx trust")),
+            "{verb:?} {file}: {said}"
+        );
+        for command in commands {
+            let program = sbx();
+            let mut sh = Command::new("sh");
+            sh.arg("-c")
+                .arg(format!("sbx() {{ \"$SBX\" \"$@\" --yes; }}; {command}"))
+                .env("SBX", program.get_program());
+            for (var, value) in program.get_envs() {
+                match value {
+                    Some(value) => sh.env(var, value),
+                    None => sh.env_remove(var),
+                };
+            }
+            let (ran, answered) = run(sh);
+            assert!(ran, "{verb:?} {file}: `{command}`: {answered}");
+        }
+        for (path, trusted) in [(file, true), (".sbx.toml", file != OTHER)] {
+            let mut cmd = sbx();
+            cmd.args(["trust", "--show", path]);
+            let shown = run(cmd).1;
+            assert_eq!(
+                shown.contains("is trusted"),
+                trusted,
+                "{verb:?} {file}, {path}: {said}{shown}"
+            );
+        }
+    }
+}
+
+/// A `--trust` whose marker could not be recorded names the file it wrote as the command does that
+/// trusts it.
+#[test]
+fn a_trust_that_could_not_be_recorded_names_the_file_to_trust() {
+    let (state, proj) = (TmpDir::new("trust"), TmpDir::new("trust"));
+    let file = proj.path().join("su b/x.toml");
+    std::fs::create_dir(file.parent().unwrap()).unwrap();
+    let run = |args: &[&str]| {
+        let out = sbx()
+            .args(args)
+            .arg("su b/x.toml")
+            .current_dir(proj.path())
+            .env("XDG_STATE_HOME", state.path())
+            .output()
+            .expect("spawn sbx");
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), said)
+    };
+    // A directory stands where the marker goes, so none can be written there.
+    std::fs::write(&file, "gpu = true\n").unwrap();
+    assert!(run(&["trust", "--yes"]).0);
+    let [marker] = &markers(state.path())[..] else {
+        panic!("one marker for one file");
+    };
+    std::fs::remove_file(marker).unwrap();
+    std::fs::create_dir(marker).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let (ok, said) = run(&["config", "set", "gpu", "true", "--trust", "-c"]);
+    assert!(!ok && file.exists(), "{said}");
+    assert!(said.contains("run `sbx trust 'su b/x.toml'`"), "{said}");
+}
+
 /// Every file the loader reads for where it sits is answered as trusted by location by each verb
 /// that writes or records trust, however its path is spelled: the global config and the files of
 /// `apps/`, `bundles/` and `net-groups/` beside it. Reached by `-c`, a write there says nothing of
