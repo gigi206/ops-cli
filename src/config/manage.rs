@@ -9555,6 +9555,12 @@ mod tests {
             let got = add(&p, "fs.deny", ".env");
             assert_eq!(got.is_ok(), kept, "{reserve}: {got:?}");
         }
+        // A posture with no proxy reads no reservation, so one it could not read stops no launch.
+        for mode in ["none", "shared"] {
+            let text = format!("[network]\nmode = \"{mode}\"\nreserve.\"a.com\".by = []\n");
+            let got = add(&doc_at(tmp.path(), &text), "fs.deny", ".env");
+            assert!(got.is_ok(), "{text}: {got:?}");
+        }
     }
 
     /// A `deny` rule and a reservation may name a group: the gate asks whether one is defined where
