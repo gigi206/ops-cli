@@ -1042,22 +1042,20 @@ pub(super) fn validate_body_max_mb(
     Some(mb)
 }
 
-/// Read `[network] capture`, how much of each permitted exchange the proxy keeps. `None`, with a
-/// warning, for a level that is not one, which the caller reads as `off`: the value names how much
-/// plaintext the launch retains.
+/// Read `[network] capture`, how much of each permitted exchange the proxy keeps. A level that is
+/// not one is read as `off`, warned: the value names how much plaintext the launch retains.
 pub(super) fn validate_capture(
     warnings: &mut Vec<String>,
     source_label: &str,
     raw: &str,
-) -> Option<crate::sandbox::control::CaptureLevel> {
-    let level = crate::sandbox::control::CaptureLevel::parse(raw);
-    if level.is_none() {
+) -> crate::sandbox::control::CaptureLevel {
+    crate::sandbox::control::CaptureLevel::parse(raw).unwrap_or_else(|| {
         warnings.push(format!(
             "{source_label}: unknown capture level `{raw}` (expected \"off\", \"headers\", or \
              \"bodies\") — the traffic capture is off"
         ));
-    }
-    level
+        crate::sandbox::control::CaptureLevel::Off
+    })
 }
 
 /// Read `[network] websocket_secret`, what a secret seen leaving through a WebSocket does. A value
@@ -1334,11 +1332,8 @@ pub(super) fn validate_network_table(
     // against "no level" declared it inert while the bodies it bounds were being kept.
     let mut capture = amends_below.then(|| policy.capture_level());
     if let Some(raw) = &table.capture {
-        let (level, ceiling) = match validate_capture(warnings, source_label, raw) {
-            Some(level) => (level, table.capture_max_kb),
-            None => (crate::sandbox::control::CaptureLevel::Off, None),
-        };
-        policy = policy.with_capture(level, ceiling);
+        let level = validate_capture(warnings, source_label, raw);
+        policy = policy.with_capture(level, table.capture_max_kb);
         capture = Some(level);
     } else if let Some(level) = capture.filter(|l| l.captures_bodies())
         && table.capture_max_kb.is_some()
