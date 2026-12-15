@@ -6361,6 +6361,11 @@ fn a_write_names_a_global_broker_the_load_would_not_start() {
         (BOUND, set("broker.x.secret", "env://T")),
         (BOUND, set("broker.x.secret", "[]")),
         (BOUND, unset("broker.x")),
+        // A table the file already held so is not named again by a write that is not about it.
+        (
+            "[broker.x]\nallow = [\"a\"]\n",
+            set("broker.x.allow", "[\"b\"]"),
+        ),
     ] {
         let (done, err, _) = write(before, &args);
         assert!(done && !err.contains("sbx: note:"), "{args:?}: {err}");

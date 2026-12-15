@@ -54,6 +54,8 @@ sbx app import <file> [--as <name>] [-f|--force] [--with-deps]
   and `allow_insecure_http`, which lets the app's packages arrive over plaintext). Any other section the file declares is **named** on a
   closing `also declares:` line, so a profile never arrives carrying something the report
   did not mention.
+- What the load will leave out of the file is named as a warning, in the load's own words: a key
+  `sbx` does not know, and a `[task]`, `[service]` or `[open]` entry that is not complete.
 - The file must have a `cmd` (an empty parse is the tell-tale of a wrongly
   `[app.<name>]`-wrapped file, refused with a hint).
 - `--as` renames the imported app (default: the file's stem); `--force` overwrites an

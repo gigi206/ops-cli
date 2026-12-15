@@ -2386,6 +2386,64 @@ fn every_import_says_what_a_launch_will_not_read_of_the_file_it_installed() {
     assert!(says(&err, &fx.bundle_path("by-hand")), "{err}");
 }
 
+/// An import says which tables of a file it installed the load leaves out whole, in the words of
+/// the load, for a profile, for a bundle and for a bundle `--with-deps` brings: a task, a service
+/// and a link handler with no `cmd`. A `contract` the launch ignores is said once, by the posture
+/// the import prints, and a file that holds none of them gets no warning.
+#[test]
+fn an_import_says_which_tables_the_load_leaves_out() {
+    let left_out = [
+        ("[task.t]\ndescription = \"a\"\n", "ignoring task `t`"),
+        (
+            "[service.s]\nready = { tcp = 80 }\n",
+            "ignoring `[service]` entry `s`",
+        ),
+        (
+            "[open.web]\nmode = \"detach\"\n",
+            "ignoring `[open]` entry `web`",
+        ),
+    ];
+    let sound = "[task.t]\ncmd = [\"make\"]\n[service.s]\ncmd = [\"true\"]\n\
+                 [open.web]\ncmd = [\"true\"]\n";
+    let cases = left_out
+        .into_iter()
+        .map(|(table, said)| (table, Some(said)))
+        .chain([(sound, None)]);
+    for (table, said) in cases {
+        let fx = Project::new("app");
+        let app = fx.catalogue("app", "demo", &format!("cmd = \"x\"\n{table}"));
+        let bundle = fx.catalogue("bundle", "b", table);
+        let uses = fx.catalogue("app", "other", "cmd = \"x\"\nuse = [\"b\"]\n");
+        let runs = [
+            (&["app", "import"][..], &app, &[][..]),
+            (&["bundle", "import"], &bundle, &["--as", "c"]),
+            (&["app", "import"], &uses, &["--with-deps"]),
+        ];
+        for (verb, file, flags) in runs {
+            let out = fx.run_with_path(verb, file, flags);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{verb:?} {flags:?}: {err}");
+            let named = err.matches("ignoring ").count();
+            assert_eq!(
+                named,
+                usize::from(said.is_some()),
+                "{verb:?} {flags:?}: {err}"
+            );
+            assert!(
+                said.is_none_or(|said| err.contains(said)),
+                "{verb:?} {flags:?}: {err}"
+            );
+        }
+    }
+    let fx = Project::new("app");
+    let contract = "cmd = \"x\"\ncontract = { flag = \"--x\" }\n";
+    let app = fx.catalogue("app", "demo", contract);
+    let out = fx.run_with_path(&["app", "import"], &app, &[]);
+    let said = text(&out);
+    assert!(said.contains("contract: ignored at launch"), "{said}");
+    assert!(!said.contains("ignoring `contract`"), "{said}");
+}
+
 /// A profile at fault on its own is said so once, by the warning that names the key and the
 /// commands that repair it: the launch it stops is its own, and is not named again for that fault.
 /// A second fault, which that warning leaves out, is, and so is another app that the import stops

@@ -2230,12 +2230,7 @@ fn introduced_notes(
     doc: &DocumentMut,
     shape: ConfigShape,
 ) -> Vec<String> {
-    let notes = |doc: &DocumentMut| {
-        let mut notes = unknown_notes(path, before, doc, shape)?;
-        notes.extend(table_notes(path, before, doc, shape));
-        notes.extend(interpreter_notes(path, before, doc, shape));
-        Some(notes)
-    };
+    let notes = |doc: &DocumentMut| load_notes(path, before, doc, shape);
     let Some(introduced) = notes(doc) else {
         return Vec::new();
     };
@@ -2248,6 +2243,21 @@ fn introduced_notes(
         .into_iter()
         .map(|note| crate::diag::visible(&note))
         .collect()
+}
+
+/// Every note the load prints of `doc` that the file alone answers for, or `None` when it does not
+/// read: the keys sbx does not know ([`unknown_notes`]), the tables left out whole
+/// ([`table_notes`]) and the interpreters a task may run ([`interpreter_notes`]).
+fn load_notes(
+    path: &Path,
+    before: &str,
+    doc: &DocumentMut,
+    shape: ConfigShape,
+) -> Option<Vec<String>> {
+    let mut notes = unknown_notes(path, before, doc, shape)?;
+    notes.extend(table_notes(path, before, doc, shape));
+    notes.extend(interpreter_notes(path, before, doc, shape));
+    Some(notes)
 }
 
 /// The notes the load prints for the keys sbx does not know that `doc` holds, read as `shape` and
@@ -2764,12 +2774,12 @@ fn refused_as_it_stands(path: &Path, detail: &str) -> String {
 
 /// What an import notes of the file it installed at `path`, one of `apps/`, `bundles/` or
 /// `net-groups/`, holding `installed`: the fault a key-writing verb would refuse the file for
-/// ([`validate_layer`]), which a launch drops or stops on, or, for a file it would write to, the
-/// keys the load ignores ([`unknown_notes`]) and the interpreters its tasks may run
-/// ([`interpreter_notes`]). An import copies the bytes verbatim and refuses only
-/// a file of another kind, so nothing else says it of a file its user did not write. A group's
+/// ([`validate_layer`]), which a launch drops or stops on, or, for a file it would write to, every
+/// note the load prints of it ([`load_notes`]). An import copies the bytes verbatim and refuses
+/// only a file of another kind, so nothing else says it of a file its user did not write. A group's
 /// fault is one of its entries, each shown with its reason by the verb the note names. A profile's
-/// ignored `contract` is left to the posture the import prints ([`super::validate_profile`]).
+/// ignored `contract` is left to the posture the import prints ([`super::validate_profile`]), and
+/// the imports of the two other kinds refuse a file that has one.
 ///
 /// The refusal among `stops`, those of the launches the file stops, that states the fault named
 /// ([`fault_marks`]) is taken out when the note says as much of it: that a launch stops, with the
@@ -2784,12 +2794,12 @@ pub(crate) fn import_notes(path: &Path, installed: &[u8], stops: &mut Vec<String
         return Vec::new();
     };
     match validate_layer(text, &doc, shape) {
-        Ok(()) => unknown_notes(path, text, &doc, shape)
-            .unwrap_or_default()
-            .iter()
-            .chain(&interpreter_notes(path, text, &doc, shape))
-            .map(|note| crate::diag::visible(note))
-            .collect(),
+        Ok(()) => {
+            let untold = without_key(&doc, "contract").unwrap_or(doc);
+            let notes = load_notes(path, text, &untold, shape);
+            let notes = notes.unwrap_or_default();
+            notes.iter().map(|n| crate::diag::visible(n)).collect()
+        }
         Err(_) if shape == ConfigShape::Group => {
             let name =
                 crate::diag::visible(&path.file_stem().unwrap_or_default().to_string_lossy());
