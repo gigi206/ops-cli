@@ -1331,6 +1331,12 @@ pub(super) fn validate_network_table(
     Some(NetworkPolicy::Allowlist(Box::new(policy)))
 }
 
+/// The scheme an `[open]` key names: schemes are case-insensitive per RFC 3986, so two keys that
+/// differ only in case are one entry, here and where a bundle's table is folded into an app's.
+pub(super) fn open_scheme(key: &str) -> String {
+    key.to_ascii_lowercase()
+}
+
 /// Validate an `[open]` table into resolved handlers, dropping and warning on each entry it cannot
 /// honor. Dropping is the right failure here: a URI with no handler prints and continues (the
 /// router's undeclared behaviour), while a handler kept despite a value sbx did not understand would
@@ -1348,9 +1354,9 @@ pub(super) fn validate_open(
     for (key, entry) in raw {
         let origin = folded.label(source, load::Folded::Open, &key);
         let source: &str = &origin;
-        // Schemes are case-insensitive per RFC 3986, and the comparison the router makes is
-        // literal, so the key is folded once here rather than at every match.
-        let scheme = key.to_ascii_lowercase();
+        // The comparison the router makes is literal, so the key is folded once here rather than at
+        // every match.
+        let scheme = open_scheme(&key);
         if !is_valid_uri_scheme(&scheme) {
             warnings.push(format!(
                 "{source}: ignoring `[open]` entry `{scheme}` — a key is a URI scheme (a letter, \

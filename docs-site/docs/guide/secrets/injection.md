@@ -112,6 +112,11 @@ Each entry is keyed by `(host, header)` for deduplication, so give each a
 distinct header. (Two entries that both fall back to the same default `header`
 would collapse to the last, with a warning.)
 
+Between an app and a [bundle](../configuration/bundles) it uses, the host decides rather than the
+header: what the app declares for a host stands in place of all the bundle declares for it, and a
+later bundle's stands in place of an earlier one's. `API.example.com` and
+`https://api.example.com` are the same host there; a host with a path is a destination of its own.
+
 ## Strip-and-replace: `sbx`'s value is authoritative
 
 Injection **strips any client-supplied copy of the header and replaces it** with

@@ -5041,6 +5041,84 @@ fn two_spellings_of_one_scheme_are_settled_by_key_order() {
     }
 }
 
+/// An app's handler or credential stands over its bundle's, and a later bundle's over an earlier
+/// one's, whichever spellings of one scheme or one host the two files use: each pair settles as the
+/// same key written twice does, with no note. Two spellings in one file are still named, and two
+/// destinations on one host are two credentials.
+#[test]
+fn folded_keys_meet_by_what_they_name_rather_than_by_spelling() {
+    use crate::testutil::{EnvVar, TmpDir, env_lock};
+    let _lock = env_lock();
+    let (home, data, state, proj) = (TmpDir::new(), TmpDir::new(), TmpDir::new(), TmpDir::new());
+    let _cfg = EnvVar::set("XDG_CONFIG_HOME", home.path());
+    let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+    let _state = EnvVar::set("XDG_STATE_HOME", state.path());
+    let sbx = home.path().join("sbx");
+    for dir in ["apps", "bundles"] {
+        std::fs::create_dir_all(sbx.join(dir)).unwrap();
+    }
+    let bundle = |name: &str, text: &str| {
+        std::fs::write(sbx.join(format!("bundles/{name}.toml")), text).unwrap();
+    };
+    let app = |uses: &str, text: &str| -> ResolvedApp {
+        let text = format!("cmd = \"x\"\nuse = [{uses}]\n{text}");
+        std::fs::write(sbx.join("apps/p.toml"), text).unwrap();
+        load(proj.path()).apps.remove("p").expect("the app")
+    };
+    let open = |scheme: &str, by: &str| format!("[open.{scheme}]\ncmd = [\"{by}\"]\n");
+    let handler = |app: &ResolvedApp| -> Vec<String> {
+        app.open.values().map(|h| h.argv.join(" ")).collect()
+    };
+    for (one, other) in [("https", "https"), ("HTTPS", "https"), ("https", "HTTPS")] {
+        bundle("b", &open(other, "b"));
+        let p = app("\"b\"", &open(one, "app"));
+        assert_eq!(handler(&p), ["app"], "{one} over {other}");
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        bundle("c", &open(one, "c"));
+        let p = app("\"b\", \"c\"", "");
+        assert_eq!(handler(&p), ["c"], "{one} after {other}");
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    }
+    bundle(
+        "b",
+        &format!("{}{}", open("HTTPS", "one"), open("https", "two")),
+    );
+    let p = app("\"b\"", "");
+    assert_eq!(handler(&p), ["two"]);
+    let said = "bundle `b`: `[open]` entry `https` replaces the handler `HTTPS`";
+    assert!(
+        p.warnings.len() == 1 && p.warnings[0].starts_with(said),
+        "{:?}",
+        p.warnings
+    );
+
+    let secret = |host: &str, by: &str| {
+        format!("[secret.\"{host}\"]\nfrom = \"env://T\"\nheader = \"X-{by}\"\ntype = \"raw\"\n")
+    };
+    let sent = |app: &ResolvedApp| -> Vec<String> {
+        app.secrets.iter().map(|s| s.headers().join(" ")).collect()
+    };
+    for (one, other) in [
+        ("api.test", "api.test"),
+        ("API.test", "api.test"),
+        ("api.test", "API.test"),
+        ("https://api.test", "api.test"),
+        ("api.test", "api.test:443"),
+    ] {
+        bundle("b", &secret(other, "b"));
+        let p = app("\"b\"", &secret(one, "app"));
+        assert_eq!(sent(&p), ["X-app"], "{one} over {other}");
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        bundle("c", &secret(one, "c"));
+        let p = app("\"b\", \"c\"", "");
+        assert_eq!(sent(&p), ["X-c"], "{one} after {other}");
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    }
+    bundle("b", &secret("api.test", "b"));
+    let p = app("\"b\"", &secret("https://api.test/v1", "app"));
+    assert_eq!(p.secrets.len(), 2, "{:?}", sent(&p));
+}
+
 #[test]
 fn an_untrusted_project_cannot_declare_a_uri_handler() {
     // The property the whole feature rests on. sbx puts the router first on PATH and freezes the

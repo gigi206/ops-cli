@@ -2416,7 +2416,12 @@ fn absorb_bundle(acc: &mut RawBundle, higher: RawBundle, notes: &mut Vec<String>
     for (entry, reserved) in higher.reserve {
         put_reservation(&mut acc.reserve, entry, reserved, Precedence::Incoming);
     }
-    acc.open.extend(higher.open);
+    merge_entries(
+        &mut acc.open,
+        higher.open,
+        super::validate::open_scheme,
+        Precedence::Incoming,
+    );
     acc.service.extend(higher.service);
     acc.flakes.extend(higher.flakes);
     acc.tarball.extend(higher.tarball);
@@ -2429,7 +2434,12 @@ fn absorb_bundle(acc: &mut RawBundle, higher: RawBundle, notes: &mut Vec<String>
                 if secret.defaults.is_some() {
                     base.defaults = secret.defaults;
                 }
-                base.hosts.extend(secret.hosts);
+                merge_entries(
+                    &mut base.hosts,
+                    secret.hosts,
+                    secret_target,
+                    Precedence::Incoming,
+                );
             }
             None => acc.secret = Some(secret),
         }
@@ -2476,9 +2486,12 @@ fn fold_bundle_into_app(
     for (k, v) in acc.env {
         app.env.entry(k).or_insert(v);
     }
-    for (k, v) in acc.open {
-        app.open.entry(k).or_insert(v);
-    }
+    merge_entries(
+        &mut app.open,
+        acc.open,
+        super::validate::open_scheme,
+        Precedence::Standing,
+    );
     for (k, v) in acc.service {
         app.service.entry(k).or_insert(v);
     }
@@ -2503,9 +2516,12 @@ fn fold_bundle_into_app(
                 if own.defaults.is_none() {
                     own.defaults = secret.defaults;
                 }
-                for (host, entry) in secret.hosts {
-                    own.hosts.entry(host).or_insert(entry);
-                }
+                merge_entries(
+                    &mut own.hosts,
+                    secret.hosts,
+                    secret_target,
+                    Precedence::Standing,
+                );
             }
             None => app.secret = Some(secret),
         }
@@ -2576,13 +2592,47 @@ const NO_TABLE_NOTE: &str = "uses a bundle with egress rules or a shared-credent
     the app runs under and the rules it relies on, since a table replaces the policy it inherits. \
     Synthesizing one here could change the app's posture, which a bundle must never do";
 
-/// Which of two reservations of one destination stands when they meet.
+/// Which of two entries that name one thing stands when they meet.
 #[derive(Clone, Copy)]
 enum Precedence {
     /// The one already in the table: an app's own over its bundles'.
     Standing,
     /// The one arriving: a later bundle in `use` over an earlier one.
     Incoming,
+}
+
+/// Merge the table `add` into `into`, where two keys are one entry when the loader reads them as
+/// one (`read`): `HTTPS` and `https` are one scheme to open, `API.example.com` and
+/// `https://api.example.com` one host a credential goes to. Compared as written, both would be
+/// kept, and the pass that reads the table would settle the two by the order of their spellings
+/// rather than by the one precedence promises, a bundle's entry replacing the app's. Two spellings
+/// within `add` are both kept: they are one file's, and that pass names them.
+fn merge_entries<V, K: PartialEq>(
+    into: &mut BTreeMap<String, V>,
+    add: BTreeMap<String, V>,
+    read: impl Fn(&str) -> K,
+    precedence: Precedence,
+) {
+    match precedence {
+        Precedence::Standing => {
+            let standing: Vec<K> = into.keys().map(|key| read(key)).collect();
+            into.extend(
+                add.into_iter()
+                    .filter(|(key, _)| !standing.contains(&read(key))),
+            );
+        }
+        Precedence::Incoming => {
+            let arriving: Vec<K> = add.keys().map(|key| read(key)).collect();
+            into.retain(|key, _| !arriving.contains(&read(key)));
+            into.extend(add);
+        }
+    }
+}
+
+/// The destination a `[secret]` key sends its credential to, as the loader reads it, or the key as
+/// written when it reads none there: the entry is then dropped, whatever it is compared with.
+fn secret_target(host: &str) -> Result<crate::allowlist::Rule, String> {
+    super::secrets::validate_secret_target(host).map_err(|_| host.to_string())
 }
 
 /// Add the reservation `entry` to `into`, where a reservation of the same destination may already
