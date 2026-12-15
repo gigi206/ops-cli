@@ -1829,11 +1829,11 @@ fn dropped_path(notice: &str) -> &str {
 ///
 /// The values the resolver reads out of a fixed set or by a fixed form are the sixth
 /// ([`known_value_faults`]): a `network`, `proc`, `gui` or `notify` posture, the `[limits]`, the
-/// `ask_timeout`, `idle_timeout`, `max_connections` and `body_max_mb` of a `[network]`, an app's
-/// `home_scope` and `default_methods` ([`app_value_faults`]), `[redact] min_len`, `timezone`,
-/// `nixpkgs`, a `distro` locator and the global config's `[mise] engine`. Without it,
-/// `sbx config set network.mode bogus` would answer `set` and the next launch would refuse to start
-/// over it.
+/// `ask_timeout`, `idle_timeout`, `max_connections`, `body_max_mb`, `capture` and
+/// `websocket_secret` of a `[network]`, an app's `home_scope` and `default_methods`
+/// ([`app_value_faults`]), `[redact] min_len`, `timezone`, `nixpkgs`, a `distro` locator and the
+/// global config's `[mise] engine`. Without it, `sbx config set network.mode bogus` would answer
+/// `set` and the next launch would refuse to start over it.
 ///
 /// The entries of an `[open]` and of a `[service]` are held to what the load drops one of them for
 /// by one value alone ([`super::validate::open_dropped`], [`super::validate::service_dropped`]).
@@ -3334,13 +3334,13 @@ fn entry_faults(raw: &super::schema::RawConfig) -> Vec<String> {
     // grammar.
     let app_binds = raw.app.values().map(|a| &a.binds);
     for entry in std::iter::once(&raw.binds).chain(app_binds).flatten() {
-        // An entry the load drops for its form. The launch expands `~` and the two variables in
-        // its own environment, so here each stands for a directory that is always there: whether
-        // it is set where the write is made says nothing of the entry.
+        // An entry the load drops for its form, or whose `mode` it reads as `ro` for want of
+        // knowing it. The launch expands `~` and the two variables in its own environment, so here
+        // each stands for a directory that is always there: whether it is set where the write is
+        // made says nothing of the entry.
         let mut dropped = Vec::new();
         let set = Some(Path::new("/"));
         let _ = super::read_bind(&mut dropped, "", entry.clone(), set, set);
-        dropped.retain(|note| note.starts_with(": ignoring "));
         faults.extend(dropped_faults(&dropped));
         let super::schema::RawBind::Path(path) = entry else {
             continue;
@@ -3451,15 +3451,18 @@ fn fs_key_faults(raw: &super::schema::RawConfig) -> Vec<String> {
 ///
 /// A `network`, `proc` or `gui` posture the resolver does not know stops a launch, and a `notify`
 /// mode, event or period it cannot read, one of the `[limits]` systemd would not take, or a bound
-/// of the `[network]` that is a zero or no duration, is dropped for the layer below. So is a
-/// redaction floor of zero, a `timezone`, a `nixpkgs` source, a `distro` locator or a `[mise]
-/// engine` not of the form each is read by, which only a config's top level holds. Either way a
-/// write that admitted it would report a value that never applies. Each is read against a default
-/// layer below, which none of these refusals depends on, and only what the resolver refuses or
-/// drops counts: its notes on a value it does apply are not this check's business.
+/// of the `[network]` that is a zero or no duration, is dropped for the layer below; a `capture`
+/// level or a `websocket_secret` it does not know is read as the strictest of its set. Dropped too
+/// is a redaction floor of zero, a `timezone`, a `nixpkgs` source, a `distro` locator or a
+/// `[mise] engine` not of the form each is read by, which only a config's top level holds. Either
+/// way a write that admitted it would report a value that never applies. Each is read against a
+/// default layer below, which none of these refusals depends on, and only what the resolver refuses
+/// or drops counts: its notes on a value it does apply are not this check's business.
 fn known_value_faults(raw: &super::schema::RawConfig) -> Vec<String> {
     let mut refused = Vec::new();
     let mut dropped = Vec::new();
+    // Each read as the strictest of its set rather than ignored, so no warning says "ignoring".
+    let mut replaced = Vec::new();
     let baseline = (&raw.network, &raw.proc, &raw.gui, &raw.notify, &raw.limits);
     let apps = raw
         .app
@@ -3480,6 +3483,12 @@ fn known_value_faults(raw: &super::schema::RawConfig) -> Vec<String> {
             }
             if let Some(mb) = table.body_max_mb {
                 let _ = super::validate::validate_body_max_mb(&mut dropped, "", mb);
+            }
+            if let Some(level) = &table.capture {
+                let _ = super::validate::validate_capture(&mut replaced, "", level);
+            }
+            if let Some(action) = &table.websocket_secret {
+                let _ = super::validate::validate_websocket_secret(&mut replaced, "", action);
             }
         }
         if let Some(field) = network {
@@ -3541,6 +3550,7 @@ fn known_value_faults(raw: &super::schema::RawConfig) -> Vec<String> {
     }
     dropped.retain(|note| note.trim_start_matches(':').trim().starts_with("ignoring "));
     dropped_faults(&refused)
+        .chain(dropped_faults(&replaced))
         .chain(dropped_faults(&dropped))
         .collect()
 }
@@ -6056,6 +6066,73 @@ mod tests {
                     std::fs::write(path, &held).unwrap();
                     unset(path, &key).unwrap_or_else(|e| panic!("{key} taken out: {e}"));
                 }
+            }
+        }
+    }
+
+    /// A value the load replaces with a stricter one, for want of reading it, is refused at the
+    /// write with the load's own reason, in a layer, an inline app and a profile: a `capture`
+    /// level, what a `websocket_secret` does, the `mode` of a bind. A file already holding one
+    /// takes the write that repairs it and no other.
+    #[test]
+    fn a_value_the_load_would_replace_is_refused_at_the_write() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let layer = home.path().join(".sbx.toml");
+        let profile = home.path().join("sbx/apps/p.toml");
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        let bind = |mode: &str| format!("[{{ path = \"/opt\", mode = \"{mode}\" }}]");
+        let rows = [
+            (
+                "network.capture",
+                "\"zz\"".into(),
+                "bodies".into(),
+                "capture level `zz`",
+            ),
+            (
+                "network.websocket_secret",
+                "\"zz\"".into(),
+                "block".into(),
+                "value `zz`",
+            ),
+            (
+                "binds",
+                bind("zz"),
+                bind("rw"),
+                "bind `/opt` has unknown mode `zz`",
+            ),
+            ("binds", bind("RW"), bind("ro"), "did you mean `\"rw\"`?"),
+        ];
+        for (path, prefix, head) in [
+            (&layer, "", "gpu = true\n"),
+            (&layer, "app.my.", "[app.my]\ncmd = \"x\"\n"),
+            (&profile, "", "cmd = \"x\"\n"),
+        ] {
+            for (field, bad, good, why) in &rows {
+                let key = format!("{prefix}{field}");
+                std::fs::write(path, head).unwrap();
+                let said = set(path, &key, bad.trim_matches('"'))
+                    .expect_err(&key)
+                    .to_string();
+                assert!(
+                    said.contains(why) && said.contains("never applied"),
+                    "{said}"
+                );
+                assert_eq!(std::fs::read_to_string(path).unwrap(), head, "{key}");
+
+                let held = format!("{field} = {bad}\n{head}");
+                let held = match prefix {
+                    "" => held,
+                    _ => format!("{head}{field} = {bad}\n"),
+                };
+                std::fs::write(path, &held).unwrap();
+                let beside = format!("{prefix}packages.other");
+                assert!(set(path, &beside, "nix:jq").is_err(), "{key}");
+                assert_eq!(std::fs::read_to_string(path).unwrap(), held, "{key}");
+                set(path, &key, good).unwrap_or_else(|e| panic!("{key} repaired: {e}"));
+                set(path, &beside, "nix:jq").unwrap_or_else(|e| panic!("{key} is whole: {e}"));
             }
         }
     }

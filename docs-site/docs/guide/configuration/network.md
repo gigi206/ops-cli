@@ -116,9 +116,9 @@ optional `s`, `m` or `h` suffix, where a bare number is seconds. A value above o
 past every deadline sbx can hold, and each field then falls back the way it does for any
 other malformed value.
 
-`sbx config set` refuses to write a value of this table the load would ignore: an `ask_timeout`
-or an `idle_timeout` that is no duration, whatever the `mode`, and a zero for `idle_timeout`,
-`max_connections` or `body_max_mb`.
+`sbx config set` refuses to write a value of this table the load would not apply: an `ask_timeout`
+or an `idle_timeout` that is no duration, whatever the `mode`, a zero for `idle_timeout`,
+`max_connections` or `body_max_mb`, and a `capture` or a `websocket_secret` outside its set.
 
 The `allow`/`deny` entries follow the [rule grammar](../networking/rules): a host,
 `*.domain`, `host/path`, an IP, `re:<regex>`, `http://host` (inspected cleartext),

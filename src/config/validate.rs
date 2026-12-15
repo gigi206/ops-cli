@@ -1042,6 +1042,41 @@ pub(super) fn validate_body_max_mb(
     Some(mb)
 }
 
+/// Read `[network] capture`, how much of each permitted exchange the proxy keeps. `None`, with a
+/// warning, for a level that is not one, which the caller reads as `off`: the value names how much
+/// plaintext the launch retains.
+pub(super) fn validate_capture(
+    warnings: &mut Vec<String>,
+    source_label: &str,
+    raw: &str,
+) -> Option<crate::sandbox::control::CaptureLevel> {
+    let level = crate::sandbox::control::CaptureLevel::parse(raw);
+    if level.is_none() {
+        warnings.push(format!(
+            "{source_label}: unknown capture level `{raw}` (expected \"off\", \"headers\", or \
+             \"bodies\") — the traffic capture is off"
+        ));
+    }
+    level
+}
+
+/// Read `[network] websocket_secret`, what a secret seen leaving through a WebSocket does. A value
+/// that is not one is read as `block`, the strict posture, warned.
+pub(super) fn validate_websocket_secret(
+    warnings: &mut Vec<String>,
+    source_label: &str,
+    raw: &str,
+) -> crate::allowlist::WebsocketSecret {
+    crate::allowlist::WebsocketSecret::parse(raw).unwrap_or_else(|| {
+        warnings.push(format!(
+            "{source_label}: unknown `websocket_secret` value `{raw}` (expected \"warn\" or \
+             \"block\") — the strict posture applies instead: a secret seen leaving a WebSocket \
+             is recorded and the tunnel is closed. Write `\"warn\"` to record-and-relay instead"
+        ));
+        crate::allowlist::WebsocketSecret::Block
+    })
+}
+
 /// Read `[network] ask_timeout`, which bounds the wait of a parked request: `None` for an
 /// indefinite one. A value that is no duration falls back to that, warned, never a hard config
 /// failure.
@@ -1299,21 +1334,12 @@ pub(super) fn validate_network_table(
     // against "no level" declared it inert while the bodies it bounds were being kept.
     let mut capture = amends_below.then(|| policy.capture_level());
     if let Some(raw) = &table.capture {
-        match crate::sandbox::control::CaptureLevel::parse(raw) {
-            Some(level) => {
-                policy = policy.with_capture(level, table.capture_max_kb);
-                capture = Some(level);
-            }
-            None => {
-                let off = crate::sandbox::control::CaptureLevel::Off;
-                policy = policy.with_capture(off, None);
-                capture = Some(off);
-                warnings.push(format!(
-                    "{source_label}: unknown capture level `{raw}` (expected \"off\", \
-                     \"headers\", or \"bodies\") — the traffic capture is off"
-                ));
-            }
-        }
+        let (level, ceiling) = match validate_capture(warnings, source_label, raw) {
+            Some(level) => (level, table.capture_max_kb),
+            None => (crate::sandbox::control::CaptureLevel::Off, None),
+        };
+        policy = policy.with_capture(level, ceiling);
+        capture = Some(level);
     } else if let Some(level) = capture.filter(|l| l.captures_bodies())
         && table.capture_max_kb.is_some()
     {
@@ -1346,18 +1372,8 @@ pub(super) fn validate_network_table(
     // A value of the wrong type (`websocket_secret = true`) never reaches this point: dropping it
     // would leave `warn` in force, so it costs the file instead (`WIDENING_DROPS` in `schema.rs`).
     if let Some(raw) = &table.websocket_secret {
-        match crate::allowlist::WebsocketSecret::parse(raw) {
-            Some(action) => policy = policy.with_websocket_secret(action),
-            None => {
-                policy = policy.with_websocket_secret(crate::allowlist::WebsocketSecret::Block);
-                warnings.push(format!(
-                    "{source_label}: unknown `websocket_secret` value `{raw}` (expected \"warn\" \
-                     or \"block\") — the strict posture applies instead: a secret seen leaving a \
-                     WebSocket is recorded and the tunnel is closed. Write `\"warn\"` to \
-                     record-and-relay instead"
-                ));
-            }
-        }
+        policy =
+            policy.with_websocket_secret(validate_websocket_secret(warnings, source_label, raw));
     }
     // What declaring a table costs, said where it happens. The policy above was *rebuilt* from this
     // table's keys — only an omitted `mode` is inherited — so a setting the layer below carried and
