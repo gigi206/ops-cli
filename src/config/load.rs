@@ -2182,6 +2182,14 @@ fn resolve_use<'a>(
     })
 }
 
+/// What a launch is refused with for a `use` entry `name` that no readable file declares
+/// ([`resolve_use`]), as the app's refusals hold it.
+pub(crate) fn undeclared_use(name: &str) -> String {
+    resolve_use(name, &BTreeMap::new())
+        .err()
+        .unwrap_or_default()
+}
+
 /// What folding the bundles leaves each app to answer for, keyed by app name. Settled on the
 /// resolved apps by [`settle_bundles`], since what a lost egress entry costs depends on the posture
 /// the app runs under, which only the resolution knows.

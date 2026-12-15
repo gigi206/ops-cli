@@ -141,6 +141,24 @@ sbx: warning: ~/.config/sbx/bundles/demo.toml is refused as it stands (`task.bui
      fault out, and `sbx config edit -c ~/.config/sbx/bundles/demo.toml` changes it
 ```
 
+### The launches an import stops
+
+A file that is right on its own can still stop the launch of an app that relies on it: a
+bundle that gains a `deny` entry under an app whose `network` is written as a string, with no
+table for the entry to land in, or an egress group that loses an entry a `deny` names. The
+import goes through, then names each app it stops and why, in the words the launch would use:
+
+```
+imported bundle `demo` into ~/.config/sbx/bundles/demo.toml
+sbx: warning: app `my`: uses a bundle whose `deny` entries (`evil.example`) have no table to
+     land in: …
+```
+
+`sbx app import` and `sbx net groups import` do the same. The apps weighed are the ones a launch
+from the current directory reads: every app profile, and the apps the project there declares. An
+app that was already stopped for the same reason is not named again, except the one whose
+profile is being imported.
+
 An app *profile* is a different artifact: import that with
 [`sbx app import`](app); the error message says so if you mix them up.
 

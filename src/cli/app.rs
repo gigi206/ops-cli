@@ -633,6 +633,7 @@ fn app_import(args: &[OsString]) -> ExitCode {
     // `--force` replaces a file the user may have edited: a per-machine allow rule, a `[secret]`
     // block, a package they swapped. The write, the refusal and the copy kept beside it are the
     // same for all three imported kinds, so they have one definition.
+    let launches = super::LaunchesBefore::read(Some(&name));
     let installed = match crate::cli::install_named_file(&dir, &name, &bytes, force, "profile") {
         Ok(i) => i,
         Err(code) => return code,
@@ -661,15 +662,18 @@ fn app_import(args: &[OsString]) -> ExitCode {
     // reference resolve against the global config, both are silent at launch in the way that matters
     // (an absent tool, a dropped egress rule), and import is the moment to act on it or say so — it
     // is when the user is holding the file.
-    match plan.as_ref().zip(writes.as_deref()) {
-        Some((plan, writes)) => {
-            if let Err(code) = write_deps(plan, writes) {
-                return code;
-            }
+    let (code, told) = match plan.as_ref().zip(writes.as_deref()) {
+        Some((plan, writes)) => (write_deps(plan, writes).err(), Vec::new()),
+        None => {
+            report_missing_refs(&name, &missing_bundles, &missing_groups);
+            let told = missing_bundles
+                .iter()
+                .map(|m| format!("app `{name}`: {}", config::undeclared_use(&m.name)));
+            (None, told.collect())
         }
-        None => report_missing_refs(&name, &missing_bundles, &missing_groups),
-    }
-    ExitCode::SUCCESS
+    };
+    launches.warn_of_stops(&told);
+    code.unwrap_or(ExitCode::SUCCESS)
 }
 
 /// What `--with-deps` will merge into the global config alongside the profile: the bundles the
@@ -894,15 +898,14 @@ fn report_missing_refs(name: &str, bundles: &[super::MissingRef], groups: &[supe
             if bundles.len() == 1 { "it" } else { "them" },
         ));
     }
-    // A group is global-only, so an undefined one is dropped at the fold and the app is launched
-    // with LESS egress than it names — the failure mode a reader is least likely to attribute to a
-    // missing import.
+    // A group is global-only, so an entry naming an undefined one is left out: the app launches
+    // with LESS egress than it names, the failure mode a reader is least likely to attribute to a
+    // missing import, or stops where the entry restricts.
     if !groups.is_empty() {
         let remedy = import_remedy("net groups import", groups);
         diag::warn(&format!(
             "'{name}' references {} no `[network.groups]` here defines: {} — import {} too \
-             ({remedy}, or re-run with --with-deps), or those entries are ignored and the app \
-             reaches less than it names",
+             ({remedy}, or re-run with --with-deps), or the app {}",
             if groups.len() == 1 {
                 "an egress group"
             } else {
@@ -910,6 +913,7 @@ fn report_missing_refs(name: &str, bundles: &[super::MissingRef], groups: &[supe
             },
             super::missing_names(groups, "@"),
             if groups.len() == 1 { "it" } else { "them" },
+            super::WITHOUT_ITS_GROUP,
         ));
     }
 }

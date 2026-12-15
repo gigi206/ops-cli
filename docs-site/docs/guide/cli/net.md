@@ -58,11 +58,13 @@ sbx net groups export [<name>…] [-o|--out <file>] [--out-dir <dir>]
 sbx net groups import <file> [--as <name>] [-f|--force]
 ```
 
-An egress group is a named set of egress entries declared once beside the global
-config and referenced by `@<name>`. `sbx net groups` lists them; `sbx net groups
-<name>` resolves one; `export`/`import` move them between machines. Global-only (no
-scope flag). A group named `export` or `import` is listed and referenced as `@export`/`@import`,
-but cannot be resolved by bare name, since those words are the subcommands. See [Egress groups](../networking/groups).
+An egress group is a named set of egress entries declared once beside the global config and
+referenced by `@<name>`. `sbx net groups` lists them; `sbx net groups <name>` resolves one;
+`export`/`import` move them between machines. Global-only (no scope flag). An import that
+leaves an app unable to launch names it, as
+[`sbx bundle import`](bundle#the-launches-an-import-stops) does. A group named `export` or `import` is
+listed and referenced as `@export`/`@import`, but cannot be resolved by bare name, since those
+words are the subcommands. See [Egress groups](../networking/groups).
 
 ## sbx net allow and deny
 

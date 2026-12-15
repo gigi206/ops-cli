@@ -2365,6 +2365,107 @@ fn every_import_says_what_a_launch_will_not_read_of_the_file_it_installed() {
     assert!(says(&err, &fx.bundle_path("by-hand")), "{err}");
 }
 
+/// An import names each launch it stops that it did not find stopped: the app whose profile it
+/// wrote, with the bundle that profile names already there or written by `--with-deps`, and every
+/// app that uses the bundle or the group it replaced, one the project declares included. An import
+/// that changes nothing to the launch of another app's says nothing of it, and a bundle the
+/// profile names and nothing declares is said once, by the warning that names its file.
+#[test]
+fn every_import_names_the_launches_it_stops() {
+    // The apps `out` says a launch of is stopped, in order, with the words that say why.
+    let stops = |out: &std::process::Output| -> Vec<(String, String)> {
+        assert!(out.status.success(), "{}", text(out));
+        String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .filter_map(|line| line.strip_prefix("sbx: warning: app `"))
+            .filter_map(|rest| rest.split_once("`: "))
+            .map(|(app, why)| (app.to_string(), why.to_string()))
+            .collect()
+    };
+    let named = |out: &std::process::Output, app: &str, why: &str| {
+        let said = stops(out);
+        assert!(
+            matches!(&said[..], [(a, w)] if a == app && w.contains(why) && w.contains("stops")),
+            "{said:?}\n{}",
+            text(out)
+        );
+    };
+    const NO_TABLE: &str = "`deny` entries (`evil.example`) have no table to land in";
+    let denies = "deny = [\"evil.example\"]\n";
+    let uses = "cmd = \"demo\"\nnetwork = \"allow\"\nuse = [\"tool\"]\n";
+
+    let fx = Project::new("app");
+    let profile = fx.catalogue("app", "demo", uses);
+    let bundle = fx.catalogue("bundle", "tool", denies);
+    let import = |fx: &Project, kind: &[&str], file: &Path, rest: &[&str]| {
+        fx.run_with_path(&[kind, &["import"]].concat(), file, rest)
+    };
+    let out = import(&fx, &["app"], &profile, &[]);
+    assert!(stops(&out).is_empty(), "{}", text(&out));
+    assert!(text(&out).contains("or the app does not launch"));
+    // The bundle comes second, and stops the app no more than its absence did, in other words.
+    named(&import(&fx, &["bundle"], &bundle, &[]), "demo", NO_TABLE);
+    let again = import(&fx, &["bundle"], &bundle, &["--force"]);
+    assert!(stops(&again).is_empty(), "{}", text(&again));
+    named(
+        &import(&fx, &["app"], &profile, &["--force"]),
+        "demo",
+        NO_TABLE,
+    );
+
+    let fx = Project::new("app");
+    let profile = fx.catalogue("app", "demo", uses);
+    let bundle = fx.catalogue("bundle", "tool", denies);
+    named(
+        &import(&fx, &["app"], &profile, &["--with-deps"]),
+        "demo",
+        NO_TABLE,
+    );
+    fx.write_bundle("tool", "allow = [\"ok.example\"]\n");
+    fx.write_profile("demo", "cmd = \"demo\"\n");
+    fx.write_project("[app.inline]\ncmd = \"x\"\nnetwork = \"allow\"\nuse = [\"tool\"]\n");
+    assert!(fx.run(&["trust", "--yes"]).status.success());
+    named(
+        &import(&fx, &["bundle"], &bundle, &["--force"]),
+        "inline",
+        NO_TABLE,
+    );
+
+    let fx = Project::new("app");
+    let table = |list: &str| format!("[network]\nmode = \"allow\"\n{list} = [\"@lane\"]\n");
+    fx.write_group("lane", &["evil.example"]);
+    fx.write_profile("demo", &format!("cmd = \"demo\"\n{}", table("deny")));
+    fx.write_profile("wider", &format!("cmd = \"wider\"\n{}", table("allow")));
+    let group = fx.catalogue("net-groups", "lane", "entries = [\"bad!!!\"]\n");
+    named(
+        &import(&fx, &["net", "groups"], &group, &["--force"]),
+        "demo",
+        "deny references group `@lane`",
+    );
+}
+
+/// The warning on a group nothing defines says what the missing entries cost, which a `deny` or a
+/// reservation makes a launch that stops rather than one that reaches less.
+#[test]
+fn a_missing_group_is_said_to_stop_the_launch_a_deny_relies_on() {
+    let fx = Project::new("app");
+    let profile = fx.catalogue(
+        "app",
+        "demo",
+        "cmd = \"demo\"\n[network]\nmode = \"allow\"\ndeny = [\"@lane\"]\n",
+    );
+    let bundle = fx.catalogue("bundle", "tool", "deny = [\"@lane\"]\n");
+    for (verb, file) in [("app", &profile), ("bundle", &bundle)] {
+        let out = fx.run_with_path(&[verb, "import"], file, &[]);
+        assert!(out.status.success(), "{}", text(&out));
+        assert!(
+            text(&out).contains("or does not launch where one is a `deny` or a reservation"),
+            "{verb}: {}",
+            text(&out)
+        );
+    }
+}
+
 /// `--with-deps` is the opt-in half of the same finding: instead of naming what is missing, the
 /// import follows the reference and merges it. It writes into the file the user maintains by hand,
 /// which is why it is a flag and not the default.

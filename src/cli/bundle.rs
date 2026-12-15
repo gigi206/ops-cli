@@ -860,6 +860,7 @@ fn bundle_import(args: &[OsString]) -> ExitCode {
         diag::error("sbx: cannot locate the config directory (set $HOME or $XDG_CONFIG_HOME)");
         return ExitCode::FAILURE;
     };
+    let launches = crate::cli::LaunchesBefore::read(None);
     let installed =
         match crate::cli::install_named_file(&dir, &name, &bytes, parsed.force, "bundle") {
             Ok(i) => i,
@@ -902,6 +903,7 @@ fn bundle_import(args: &[OsString]) -> ExitCode {
         }
         diag::warn(&note);
     }
+    launches.warn_of_stops(&[]);
     ExitCode::SUCCESS
 }
 
@@ -977,8 +979,8 @@ fn undefined_groups_note(
     }
     let remedy = import_remedy("net groups import", &missing);
     Some(format!(
-        "{} no `[network.groups]` here defines: {} — import {} too ({remedy}), or those entries \
-         are ignored and an app using this bundle reaches less than it names",
+        "{} no `[network.groups]` here defines: {} — import {} too ({remedy}), or an app using \
+         this bundle {}",
         if missing.len() == 1 {
             "this bundle references an egress group"
         } else {
@@ -986,6 +988,7 @@ fn undefined_groups_note(
         },
         crate::cli::missing_names(&missing, "@"),
         if missing.len() == 1 { "it" } else { "them" },
+        crate::cli::WITHOUT_ITS_GROUP,
     ))
 }
 

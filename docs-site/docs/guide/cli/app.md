@@ -270,7 +270,9 @@ you are holding the file and can act on it:
 - a **bundle** it names in `use`, which carries the packages, environment, egress and
   credential of the tool it wraps. See [Bundles](../configuration/bundles).
 - an **egress group** it references as `@<name>`, a reusable lane of allowlist entries.
-  Undefined, its entries are dropped and the app reaches less than it names.
+  Undefined, the entries naming it are left out: the app reaches less than it names, or does
+  not launch where one is a `deny` or a [reservation](../configuration/network#destinations-reserved-for-named-programs-reserve),
+  since a launch stops rather than run without what they close.
 
 ```
 sbx: warning: 'claude-code' names a bundle not declared here: claude-code — import it too
@@ -295,7 +297,8 @@ bundle its `use` names.
 
 The import warns as well of what a launch will not read in the profile itself, as
 [`sbx bundle import`](bundle#sbx-bundle-import) does of a bundle, and `--with-deps` does so for
-each file it writes.
+each file it writes. Last, it names [each launch it stops](bundle#the-launches-an-import-stops),
+which the imported app's own is when the profile and a bundle it uses do not fit together.
 
 ### Importing what it references, in one gesture
 

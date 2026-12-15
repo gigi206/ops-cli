@@ -43,7 +43,7 @@ pub(crate) use load::{
     is_valid_file_name, load, load_as, load_scoped, net_groups, net_groups_dir, nothing_to_export,
     profile_path, profiles_dir, read_bundle_fragment, read_net_groups_fragment,
     sbx_control_plane_roots, trusted_by_location, undeclarable_app, undeclarable_apps,
-    validate_bundle, validate_group_file, validate_profile,
+    undeclared_use, validate_bundle, validate_group_file, validate_profile,
 };
 pub(crate) use overrides::{CliOverrides, Override};
 /// The command form a bundle's install step is written in. Named here only where a test

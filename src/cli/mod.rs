@@ -583,6 +583,51 @@ impl Installed {
     }
 }
 
+/// What becomes of an app whose egress entries name a group nothing defines, as each import that
+/// sees the reference says it: what leaving an entry out costs is the list's, and the loader stops
+/// a launch on the two whose loss opens something.
+pub(crate) const WITHOUT_ITS_GROUP: &str = "leaves out the entries naming what is missing: it \
+     reaches less than it names, or does not launch where one is a `deny` or a reservation";
+
+/// What a launch from the working directory stopped on before an import, for the import to name
+/// each refusal it adds ([`crate::config::refusals_introduced`]): a bundle whose `deny` entries
+/// have no table to land in under an app that uses it, a group left short of an entry a `deny`
+/// relies on. Only a load of the configuration the file joins sees one, and nothing else says it
+/// before the launch it stops.
+pub(crate) struct LaunchesBefore {
+    /// The directory and what it resolved to, or nothing when it cannot be told.
+    read: Option<(PathBuf, crate::config::Resolved)>,
+}
+
+impl LaunchesBefore {
+    /// Read before the import writes. The `app` whose profile is imported is read as having no
+    /// refusal, since its import says what that app launches with, and so all it stops on, whether
+    /// or not the profile it replaces stopped on the same.
+    pub(crate) fn read(app: Option<&str>) -> Self {
+        let read = std::env::current_dir().ok().map(|cwd| {
+            let mut resolved = crate::config::load(&cwd);
+            if let Some(app) = app {
+                resolved.apps.remove(app);
+            }
+            (cwd, resolved)
+        });
+        LaunchesBefore { read }
+    }
+
+    /// Warn of each refusal a launch stops on now that the files are written and did not before,
+    /// but for those the import has `told` in words of its own.
+    pub(crate) fn warn_of_stops(&self, told: &[String]) {
+        let Some((cwd, before)) = &self.read else {
+            return;
+        };
+        for stop in crate::config::refusals_introduced(before, &crate::config::load(cwd)) {
+            if !told.contains(&stop) {
+                diag::warn(&stop);
+            }
+        }
+    }
+}
+
 /// Install `bytes` as `<dir>/<name>.toml` — the write behind `sbx app import`, `sbx bundle import`
 /// and `sbx net groups import`. The three differ only in the directory they write to and in what a
 /// message calls the file, so the write itself has one definition; `noun` is that word.

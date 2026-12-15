@@ -321,6 +321,7 @@ pub(super) fn net_groups_import(args: &[OsString]) -> ExitCode {
         diag::error("sbx: cannot locate the config directory (set $HOME or $XDG_CONFIG_HOME)");
         return ExitCode::FAILURE;
     };
+    let launches = crate::cli::LaunchesBefore::read(None);
     let installed =
         match crate::cli::install_named_file(&dir, &name, &bytes, parsed.force, "egress group") {
             Ok(i) => i,
@@ -344,6 +345,7 @@ pub(super) fn net_groups_import(args: &[OsString]) -> ExitCode {
         ));
     }
     installed.warn_of_faults(&bytes);
+    launches.warn_of_stops(&[]);
     ExitCode::SUCCESS
 }
 
