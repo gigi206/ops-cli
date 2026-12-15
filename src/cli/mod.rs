@@ -572,12 +572,13 @@ pub(crate) struct Installed {
 impl Installed {
     /// Warn of what `bytes`, the ones installed, hold that a launch will not read as written
     /// ([`crate::config::manage::import_notes`]), each command the warning recommends reaching the
-    /// installed file. Said by every import, of every file it installs: the file is another
-    /// author's, and nothing else reads it before a launch does.
-    pub(crate) fn warn_of_faults(&self, bytes: &[u8]) {
+    /// installed file. Said by every import, of every file it installs, once all of them are there:
+    /// the file is another author's, and nothing else reads it before a launch does. The refusal
+    /// among `stops` that such a warning states is taken out of them.
+    pub(crate) fn warn_of_faults(&self, bytes: &[u8], stops: &mut Vec<String>) {
         use crate::config::manage::{Reach, Scope, import_notes};
         let reach = Reach::of(&Scope::File(self.dest.clone()), None, &self.dest);
-        for note in import_notes(&self.dest, bytes) {
+        for note in import_notes(&self.dest, bytes, stops) {
             diag::warn(&reach.commands_in(&note));
         }
     }
@@ -614,16 +615,17 @@ impl LaunchesBefore {
         LaunchesBefore { read }
     }
 
-    /// Warn of each refusal a launch stops on now that the files are written and did not before,
-    /// but for those the import has `told` in words of its own.
-    pub(crate) fn warn_of_stops(&self, told: &[String]) {
-        let Some((cwd, before)) = &self.read else {
-            return;
-        };
-        for stop in crate::config::refusals_introduced(before, &crate::config::load(cwd)) {
-            if !told.contains(&stop) {
-                diag::warn(&stop);
-            }
+    /// Each refusal a launch stops on now that the files are written and did not before.
+    pub(crate) fn stops(&self) -> Vec<String> {
+        self.read.as_ref().map_or_else(Vec::new, |(cwd, before)| {
+            crate::config::refusals_introduced(before, &crate::config::load(cwd))
+        })
+    }
+
+    /// Warn of each of them.
+    pub(crate) fn warn_of_stops(&self) {
+        for stop in self.stops() {
+            diag::warn(&stop);
         }
     }
 }

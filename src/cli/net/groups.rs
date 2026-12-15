@@ -344,8 +344,8 @@ pub(super) fn net_groups_import(args: &[OsString]) -> ExitCode {
             &replaced.kept,
         ));
     }
-    installed.warn_of_faults(&bytes);
-    launches.warn_of_stops(&[]);
+    installed.warn_of_faults(&bytes, &mut Vec::new());
+    launches.warn_of_stops();
     ExitCode::SUCCESS
 }
 
@@ -522,7 +522,8 @@ mod tests {
             "bad!!!",
         ] {
             let file = format!("entries = [{}]\n", toml::Value::from(entry));
-            let notes = crate::config::manage::import_notes(&group, file.as_bytes());
+            let notes =
+                crate::config::manage::import_notes(&group, file.as_bytes(), &mut Vec::new());
             assert_eq!(
                 notes.is_empty(),
                 net_group_entry_issue(entry).is_none(),

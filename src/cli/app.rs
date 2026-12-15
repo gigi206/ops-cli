@@ -657,13 +657,13 @@ fn app_import(args: &[OsString]) -> ExitCode {
             &replaced.kept,
         ));
     }
-    installed.warn_of_faults(&bytes);
     // A profile is NOT self-contained, and what it is short of is not only a bundle. Both kinds of
     // reference resolve against the global config, both are silent at launch in the way that matters
     // (an absent tool, a dropped egress rule), and import is the moment to act on it or say so — it
     // is when the user is holding the file.
+    let mut deps = Vec::new();
     let (code, told) = match plan.as_ref().zip(writes.as_deref()) {
-        Some((plan, writes)) => (write_deps(plan, writes).err(), Vec::new()),
+        Some((plan, writes)) => (write_deps(plan, writes, &mut deps).err(), Vec::new()),
         None => {
             report_missing_refs(&name, &missing_bundles, &missing_groups);
             let told = missing_bundles
@@ -672,7 +672,23 @@ fn app_import(args: &[OsString]) -> ExitCode {
             (None, told.collect())
         }
     };
-    launches.warn_of_stops(&told);
+    // What each file holds that a launch will not read is asked once all of them are written, since
+    // one may name a group another brings. The fault of the profile is not said again as the
+    // refusal of the launch it stops, its app's own. A refusal of the same words is, when it comes
+    // from a bundle the app uses or stops another app.
+    let of_profile = format!("app `{name}`: apps/{name}.toml: ");
+    let mut stops = launches.stops();
+    stops.retain(|stop| !told.contains(stop));
+    let (mut own, others) = stops
+        .into_iter()
+        .partition::<Vec<_>, _>(|stop| stop.starts_with(&of_profile));
+    installed.warn_of_faults(&bytes, &mut own);
+    for (dep, bytes) in &deps {
+        dep.warn_of_faults(bytes, &mut Vec::new());
+    }
+    for stop in own.iter().chain(&others) {
+        diag::warn(stop);
+    }
     code.unwrap_or(ExitCode::SUCCESS)
 }
 
@@ -857,8 +873,14 @@ fn dep_writes(plan: &DepPlan) -> Result<Vec<DepWrite<'_>>, ExitCode> {
     Ok(planned)
 }
 
-/// Install the files [`dep_writes`] found free, and say what naming the bundles grants.
-fn write_deps(plan: &DepPlan, planned: &[DepWrite<'_>]) -> Result<(), ExitCode> {
+/// Install the files [`dep_writes`] found free, and say what naming the bundles grants. Each file
+/// installed joins `written` with its bytes, for the caller to judge
+/// ([`crate::cli::Installed::warn_of_faults`]), the ones a failure left installed included.
+fn write_deps<'a>(
+    plan: &DepPlan,
+    planned: &[DepWrite<'a>],
+    written: &mut Vec<(crate::cli::Installed, &'a [u8])>,
+) -> Result<(), ExitCode> {
     if planned.is_empty() {
         return Ok(());
     }
@@ -870,7 +892,7 @@ fn write_deps(plan: &DepPlan, planned: &[DepWrite<'_>]) -> Result<(), ExitCode> 
             "imported {noun} `{name}` into {}",
             diag::visible_path(&installed.dest)
         );
-        installed.warn_of_faults(bytes);
+        written.push((installed, bytes));
     }
     // The grant belongs to the bytes, not to the verb that wrote them: this is the one import where
     // a reader did not name the bundle themselves, so it is the one where an unannounced credential

@@ -297,8 +297,10 @@ bundle its `use` names.
 
 The import warns as well of what a launch will not read in the profile itself, as
 [`sbx bundle import`](bundle#sbx-bundle-import) does of a bundle, and `--with-deps` does so for
-each file it writes. Last, it names [each launch it stops](bundle#the-launches-an-import-stops),
-which the imported app's own is when the profile and a bundle it uses do not fit together.
+each file it writes, once all of them are there. Last, it names
+[each launch it stops](bundle#the-launches-an-import-stops), which the imported app's own is when
+the profile and a bundle it uses do not fit together. The fault of the profile already named is not
+named again for the launch it stops.
 
 ### Importing what it references, in one gesture
 

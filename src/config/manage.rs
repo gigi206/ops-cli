@@ -2655,14 +2655,15 @@ impl Refused {
 }
 
 /// What a refusal is named by in a note about the same fault, any one of them naming it: its first
-/// line, without the key it is led by ([`split_fault`]), up to the parenthesis that opens its
-/// explanation. A rule the gate refuses ([`admit_egress_rule`]) is quoted ahead of the reason its
-/// parser gave, and the loader's note of the same entry leads with words of its own, so the reason
-/// is a mark too, and so is the entry as the loader quotes it, in backticks. The loader's note of a
-/// fault and the gate's refusal of it are worded from one reading of one file, and share at least
-/// one of these.
+/// line, without the key it is led by ([`split_fault`]), up to the parenthesis or the dash that
+/// opens its explanation, which the loader words its own way. A rule the gate refuses
+/// ([`admit_egress_rule`]) is quoted ahead of the reason its parser gave, and the loader's note of
+/// the same entry leads with words of its own, so the reason is a mark too, and so is the entry as
+/// the loader quotes it, in backticks. The loader's note of a fault and the gate's refusal of it
+/// are worded from one reading of one file, and share at least one of these.
 fn fault_marks(refusal: &str) -> Vec<String> {
-    let head = |line: &str| line.split(" (").next().unwrap_or(line).trim().to_string();
+    let upto = |line: &str, mark: &str| line.split(mark).next().unwrap_or(line).to_string();
+    let head = |line: &str| upto(&upto(line, " ("), " — ").trim().to_string();
     let line = refusal.lines().next().unwrap_or_default();
     let line = split_fault(line).map_or(line, |(_, why)| why);
     let mut marks = vec![head(line)];
@@ -2758,7 +2759,12 @@ fn refused_as_it_stands(path: &Path, detail: &str) -> String {
 /// a file of another kind, so nothing else says it of a file its user did not write. A group's
 /// fault is one of its entries, each shown with its reason by the verb the note names. A profile's
 /// ignored `contract` is left to the posture the import prints ([`super::validate_profile`]).
-pub(crate) fn import_notes(path: &Path, installed: &[u8]) -> Vec<String> {
+///
+/// The refusal among `stops`, those of the launches the file stops, that states the fault named
+/// ([`fault_marks`]) is taken out when the note says as much of it: that a launch stops, with the
+/// key and the commands that repair it. Only one is, as two entries of a file can be refused for
+/// the same reason.
+pub(crate) fn import_notes(path: &Path, installed: &[u8], stops: &mut Vec<String>) -> Vec<String> {
     let shape = super::load::config_shape(path);
     let Ok(text) = std::str::from_utf8(installed) else {
         return Vec::new();
@@ -2780,7 +2786,17 @@ pub(crate) fn import_notes(path: &Path, installed: &[u8]) -> Vec<String> {
                 "some entries will not resolve in `{name}` — inspect with `sbx net groups {name}`"
             )]
         }
-        Err(detail) => vec![refused_as_it_stands(path, &detail)],
+        Err(detail) => {
+            let marks = fault_marks(&detail);
+            let states = |stop: &String| marks.iter().any(|mark| stop.contains(mark.as_str()));
+            let stopping = ["a launch stops", "a launch would stop"];
+            if stopping.iter().any(|says| detail.contains(says))
+                && let Some(at) = stops.iter().position(states)
+            {
+                stops.remove(at);
+            }
+            vec![refused_as_it_stands(path, &detail)]
+        }
     }
 }
 
@@ -7600,6 +7616,14 @@ mod tests {
                 "f: ignoring deny entry — unrecognized entry (cost)",
             ),
             (
+                "invalid rule \"a:99999\": invalid port `99999` — a launch stops",
+                "f: ignoring deny entry — invalid port `99999` (a launch stops)",
+            ),
+            (
+                "`limits.tasks_max`: invalid value `zz` — it would be dropped at load",
+                "f: ignoring invalid value `zz`",
+            ),
+            (
                 "cannot apply unknown key `denny` under `[fs]` (why), and a launch would stop",
                 "f: cannot apply unknown key `denny` under `[fs]` (why), and a launch stops",
             ),
@@ -10456,7 +10480,7 @@ mod tests {
             says(&edited, &["`spawn` lists `bash`"]);
             if path != &layer {
                 says(
-                    &import_notes(path, text.as_bytes()),
+                    &import_notes(path, text.as_bytes(), &mut Vec::new()),
                     &["`spawn` lists `bash`"],
                 );
             }
@@ -12363,7 +12387,7 @@ mod tests {
             let p = sbx.join(dir).join("x.toml");
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, text).unwrap();
-            let notes = import_notes(&p, text.as_bytes());
+            let notes = import_notes(&p, text.as_bytes(), &mut Vec::new());
             let next = if dir == "net-groups" {
                 add(&p, "entries", "next.test").map(|_| ())
             } else {
@@ -12460,7 +12484,7 @@ mod tests {
             for shipped in super::super::catalogue_tests::shipped_files(from) {
                 let text = std::fs::read(&shipped).unwrap();
                 let p = sbx.join(dir).join(shipped.file_name().unwrap());
-                let notes = import_notes(&p, &text);
+                let notes = import_notes(&p, &text, &mut Vec::new());
                 assert!(notes.is_empty(), "{}: {notes:?}", shipped.display());
             }
         }

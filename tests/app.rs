@@ -2386,6 +2386,121 @@ fn every_import_says_what_a_launch_will_not_read_of_the_file_it_installed() {
     assert!(says(&err, &fx.bundle_path("by-hand")), "{err}");
 }
 
+/// A profile at fault on its own is said so once, by the warning that names the key and the
+/// commands that repair it: the launch it stops is its own, and is not named again for that fault.
+/// A second fault, which that warning leaves out, is, and so is another app that the import stops
+/// for the same reason.
+#[test]
+fn an_import_says_each_fault_of_its_profile_once() {
+    // The lines of the import's warnings that hold `word`.
+    let naming = |err: &str, word: &str| err.lines().filter(|l| l.contains(word)).count();
+    let app = |name: &str| format!("sbx: warning: app `{name}`: ");
+    // The profile, what each warning of a fault says once, and how many name the launch.
+    for (body, said, stops) in [
+        ("network = \"bogus\"\n", &["policy `bogus`"][..], 0),
+        (
+            "gui = \"zz\"\nnetwork = \"bogus\"\n",
+            &["policy `bogus`", "posture `zz`"],
+            1,
+        ),
+        (
+            "[network]\nmode = \"deny\"\ndeny = [\"*\", \"*:443\"]\n",
+            &["invalid rule \"*\""],
+            1,
+        ),
+        (
+            "[network]\nmode = \"deny\"\ndeny = [\"*\"]\n",
+            &["`*` matches every host"],
+            0,
+        ),
+        (
+            "[network]\nmode = \"deny\"\ndeny = [\"a.test:99999\"]\n",
+            &["invalid port"],
+            0,
+        ),
+        (
+            "[network]\nmode = \"deny\"\nallow = [\"a:99999\"]\ndeny = [\"b:99999\"]\n",
+            &["it would be dropped at load", "a launch stops rather than"],
+            1,
+        ),
+        ("[fs]\ndenny = [\".env\"]\n", &["unknown key `denny`"], 0),
+        (
+            "[network]\nmode = \"deny\"\n[network.reserve.\"a.test\"]\nby = []\n",
+            &["`by` names no program"],
+            0,
+        ),
+        (
+            "[network]\nmode = \"deny\"\ndeny = [\"@ghost\"]\n",
+            &["undefined group `@ghost`"],
+            0,
+        ),
+    ] {
+        let fx = Project::new("app");
+        let profile = fx.catalogue("app", "demo", &format!("cmd = \"demo\"\n{body}"));
+        let out = fx.run_with_path(&["app", "import"], &profile, &[]);
+        assert!(out.status.success(), "{}", text(&out));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(naming(&err, "is refused as it stands"), 1, "{body}{err}");
+        assert_eq!(naming(&err, &app("demo")), stops, "{body}{err}");
+        for word in said {
+            assert_eq!(naming(&err, word), 1, "{body}{err}");
+        }
+    }
+
+    // A bundle already there holds a `deny` refused for the reason an `allow` of the profile is.
+    // The profile's stops no launch, so the one that is stopped is the bundle's to answer for.
+    let fx = Project::new("app");
+    let allows = "[network]\nmode = \"deny\"\nallow = [\"a.test:99999\"]\n";
+    fx.write_bundle("tool", "deny = [\"b.test:99999\"]\n");
+    let profile = format!("cmd = \"demo\"\nuse = [\"tool\"]\n{allows}");
+    let profile = fx.catalogue("app", "demo", &profile);
+    let out = fx.run_with_path(&["app", "import"], &profile, &[]);
+    assert!(out.status.success(), "{}", text(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(naming(&err, "is refused as it stands"), 1, "{err}");
+    assert_eq!(naming(&err, &app("demo")), 1, "{err}");
+    assert_eq!(naming(&err, "app `demo`: bundle `tool`: "), 1, "{err}");
+
+    // The group comes short of an entry: the app imported with it and one already there both stop.
+    let fx = Project::new("app");
+    let denies = "cmd = \"demo\"\n[network]\nmode = \"deny\"\ndeny = [\"@lane\"]\n";
+    fx.write_profile("other", denies);
+    fx.catalogue("net-groups", "lane", "entries = [\"bad!!!\"]\n");
+    let profile = fx.catalogue("app", "demo", denies);
+    let out = fx.run_with_path(&["app", "import"], &profile, &["--with-deps"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(naming(&err, "is refused as it stands"), 1, "{err}");
+    assert_eq!(naming(&err, &app("demo")), 0, "{err}");
+    assert_eq!(naming(&err, &app("other")), 1, "{err}");
+}
+
+/// `--with-deps` judges what it installed once all of it is there: a group the profile or its
+/// bundle relies on, written by the same import, is not said to be undefined.
+#[test]
+fn with_deps_finds_no_fault_in_a_reference_it_resolves() {
+    let reserve = "[network]\nmode = \"deny\"\n[network.reserve.\"@lane\"]\nby = [\"git\"]\n";
+    for (body, bundle) in [
+        ("[network]\nmode = \"deny\"\ndeny = [\"@lane\"]\n", ""),
+        (reserve, ""),
+        (
+            "use = [\"tool\"]\n[network]\nmode = \"deny\"\n",
+            "deny = [\"@lane\"]\n",
+        ),
+    ] {
+        let fx = Project::new("app");
+        fx.catalogue("net-groups", "lane", "entries = [\"evil.example\"]\n");
+        fx.catalogue("bundle", "tool", bundle);
+        let profile = fx.catalogue("app", "demo", &format!("cmd = \"demo\"\n{body}"));
+        let out = fx.run_with_path(&["app", "import"], &profile, &["--with-deps"]);
+        assert!(out.status.success(), "{}", text(&out));
+        let err = String::from_utf8_lossy(&out.stderr);
+        for word in ["undefined", "is refused as it stands", "stops"] {
+            assert!(!err.contains(word), "{body}{err}");
+        }
+    }
+}
+
 /// An import names each launch it stops that it did not find stopped: the app whose profile it
 /// wrote, with the bundle that profile names already there or written by `--with-deps`, and every
 /// app that uses the bundle or the group it replaced, one the project declares included. An import
