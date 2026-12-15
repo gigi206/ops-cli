@@ -705,9 +705,10 @@ fn a_file_trusted_by_location_is_told_so_rather_than_given_a_marker() {
 
 /// A config write says that its field waits for trust only where trusting the file would change
 /// what a load reads. A key the loader ignores, written under tables the file already held,
-/// applies no more once the file is trusted, and the write's own note has named it as ignored; a
-/// key the load reads, and a table the write creates, still wait for trust and say so. `set` and
-/// `add` answer alike.
+/// applies no more once the file is trusted, and the write's own note has named it as ignored; so
+/// does a value the loader drops for its type, written over one it already dropped. A key the load
+/// reads, and a table the write creates, still wait for trust and say so. `set` and `add` answer
+/// alike.
 #[test]
 fn a_write_the_load_ignores_is_not_said_to_wait_for_trust() {
     let state = TmpDir::new("trust");
@@ -719,6 +720,8 @@ fn a_write_the_load_ignores_is_not_said_to_wait_for_trust() {
         ("gpu = true\n", "set", "gpu", "false", true),
         ("gpu = true\n", "set", "network.alow", "x", true),
         ("gpu = true\n", "add", "seccomp.allow", "ptrace", true),
+        ("forward = 80\n", "set", "forward", "81", false),
+        ("forward = 80\n", "set", "forward", "[81]", true),
     ] {
         std::fs::write(&cfg, start).unwrap();
         let out = sbx()
@@ -735,6 +738,13 @@ fn a_write_the_load_ignores_is_not_said_to_wait_for_trust() {
             waits,
             "{verb} {key} over {start:?}: {said}"
         );
+        if key == "forward" {
+            assert_eq!(
+                said.contains("ignoring `forward`"),
+                !waits,
+                "{verb} {key} over {start:?}: {said}"
+            );
+        }
     }
 }
 

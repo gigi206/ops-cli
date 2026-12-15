@@ -373,11 +373,12 @@ pub(crate) struct Written<T> {
     pub(crate) outcome: T,
     pub(crate) text: String,
     /// The notes the load will print for the keys sbx does not know that this write introduced
-    /// ([`introduced_notes`]), for the caller to print now: empty for a write that introduced none,
+    /// ([`introduced_notes`]), and for the key it wrote when the load ignores it
+    /// ([`written_key_notes`]), for the caller to print now: empty for a write that did neither,
     /// and for every verb but `set` and `add`, the two that can write a key of the caller's naming.
     pub(crate) notes: Vec<String>,
     /// Whether the key this write wrote is one the load ignores, under tables the file already held
-    /// ([`writes_an_ignored_key`]): the write changed nothing a load reads, so no trust makes it
+    /// ([`written_key_notes`]): the write changed nothing a load reads, so no trust makes it
     /// apply. `false` for every verb but `set` and `add`, and wherever that cannot be shown.
     pub(crate) ignored: bool,
     /// The file's writer guard, held until the caller has attested to `text` ([`WriteGuard`]).
@@ -808,16 +809,18 @@ pub(crate) enum SetOutcome {
 
 /// Set a value at a dotted key, preserving the rest of the file. Creates the file and any
 /// intermediate tables as needed. Reports what it did as a [`SetOutcome`], and hands back the
-/// document text so a caller that re-trusts attests to it ([`Written`]); a value the file
-/// already holds is left alone rather than rewritten, so a repeated command cannot re-arm the
-/// trust gate on a file it did not change.
+/// document text so a caller that re-trusts attests to it ([`Written`]); a value the file already
+/// holds is left alone rather than rewritten, so a repeated command cannot re-arm the trust gate on
+/// a file it did not change.
 ///
 /// The value is written with its natural TOML type — a bare `true`/`false` as a boolean, a bare
 /// integer as an integer — so a typed schema key (a `bool`/number knob) round-trips; a value that
-/// leaves the layer unparseable in the typed form is retried as a plain string. A value that makes
-/// the layer invalid in BOTH forms is **refused without writing**: a committed unparseable layer is
-/// silently dropped whole at the next load (e.g. a filtering `network` posture reverting to open
-/// egress), so this fails closed and loud rather than reporting success over a broken file.
+/// leaves the layer unparseable in the typed form is retried as a plain string, and so is one the
+/// load would go on ignoring because the file already held a value of the wrong type there. A value
+/// that makes the layer invalid in BOTH forms is **refused without writing**: a committed
+/// unparseable layer is silently dropped whole at the next load (e.g. a filtering `network` posture
+/// reverting to open egress), so this fails closed and loud rather than reporting success over a
+/// broken file.
 pub(crate) fn set(path: &Path, key: &str, val: &str) -> Result<Written<SetOutcome>, ManageError> {
     let writing = hold_for_write(path)?;
     let (mut doc, existed) = read_existing(path)?;
@@ -842,6 +845,17 @@ pub(crate) fn set(path: &Path, key: &str, val: &str) -> Result<Written<SetOutcom
         };
     }
     let created = put_value(&mut doc, key, scalar_value(val))?;
+    // A natural type the field does not take passes the gate when the file already held a value
+    // of that type at `key`, a drop the gate leaves to the loader. The string form is then written
+    // when the field takes it, as it would be over a file without the key; otherwise the natural
+    // form stays, and the write's note names the drop ([`written_key_notes`]).
+    if key_is_dropped(&doc, key) && validate_layer(&before, &doc, shape).is_ok() {
+        let mut string = doc.clone();
+        put_value(&mut string, key, Value::from(val))?;
+        if validate_layer(&before, &string, shape).is_ok() && !key_is_dropped(&string, key) {
+            doc = string;
+        }
+    }
     if let Err(natural) = validate_layer(&before, &doc, shape) {
         let natural = Refused::of(&before, &doc, shape, natural);
         // The natural type broke the layer — write the value as a string instead.
@@ -864,7 +878,8 @@ pub(crate) fn set(path: &Path, key: &str, val: &str) -> Result<Written<SetOutcom
 
 /// Write `doc` unless it renders exactly as `before`, and name the outcome. The tail both arms of
 /// [`set`] share: the write is skipped precisely when there is nothing to write, which is what
-/// keeps an unchanged file's trust marker valid.
+/// keeps an unchanged file's trust marker valid. A write carries its notes and whether the load
+/// ignores the key it wrote ([`write_notes`]); an unchanged one carries neither.
 fn commit(
     path: &Path,
     doc: &DocumentMut,
@@ -884,8 +899,7 @@ fn commit(
         });
     }
     let shape = super::load::config_shape(path);
-    let notes = introduced_notes(path, before, doc, shape);
-    let ignored = writes_an_ignored_key(path, existed, before, doc, key, shape);
+    let (notes, ignored) = write_notes(path, existed, before, doc, key, shape);
     let text = write_doc(path, doc)?;
     Ok(Written {
         writing,
@@ -958,8 +972,7 @@ pub(crate) fn add(path: &Path, key: &str, entry: &str) -> Result<Written<bool>, 
             ));
         }
     }
-    let notes = introduced_notes(path, &before, &doc, shape);
-    let ignored = writes_an_ignored_key(path, existed, &before, &doc, key, shape);
+    let (notes, ignored) = write_notes(path, existed, &before, &doc, key, shape);
     let text = write_doc(path, &doc)?;
     Ok(Written {
         writing,
@@ -1069,15 +1082,9 @@ fn a_list_repairs(before: &str, key: &str, shape: ConfigShape) -> bool {
     let Ok(held) = before.parse::<DocumentMut>() else {
         return false;
     };
-    let Ok(segments) = split_key(key) else {
+    let Some(without) = without_key(&held, key) else {
         return false;
     };
-    let (parents, leaf) = segments.split_at(segments.len() - 1);
-    let mut without = held.clone();
-    let Some(table) = existing_parent_mut(&mut without, parents) else {
-        return false;
-    };
-    table.remove(leaf[0].as_str());
     let without = without.to_string();
     let mut list = held.clone();
     validate_layer(&without, &held, shape).is_err()
@@ -1389,17 +1396,18 @@ fn dropped_path(notice: &str) -> &str {
 /// the loader loads and `sbx config show` prints — would have every write verb refuse, naming the
 /// key just typed rather than the pre-existing one. So what is refused here is a document that no
 /// longer parses at all, or a key the edit itself newly costs; a drop the layer already carried is
-/// the loader's to warn about, not this gate's to block on. A mistyped restriction is not such a
-/// drop: the loader refuses the whole layer over it (see [`super::schema::parse_layer`]), so this
-/// gate refuses every edit to that file but the one that repairs it, and the message names the
-/// value.
+/// the loader's to warn about, not this gate's to block on. A write to the very key it names is not
+/// refused over it either, and its note says the load still ignores the key
+/// ([`written_key_notes`]). A mistyped restriction is not such a drop: the loader refuses the whole
+/// layer over it (see [`super::schema::parse_layer`]), so this gate refuses every edit to that file
+/// but the one that repairs it, and the message names the value.
 ///
 /// Parsing alone is not the whole gate. A field whose schema type is broad enough to hold a
 /// malformed value — `forward`, where a `"host:cage"` remap is a string and so any string parses —
 /// would let `add` commit an entry the resolver then drops with a warning nobody reads. The write
 /// would look like it worked and change nothing, which is the same silent revert one layer down.
-/// Such a field is therefore checked here against the resolver's own parser, never a second copy
-/// of its rules.
+/// Such a field is therefore checked here against the resolver's own parser, never a second copy of
+/// its rules.
 ///
 /// The coverage is a list rather than a property of the gate, so the list is written out: what
 /// follows is the fields it holds, and, at the end, the ones it does not yet reach.
@@ -1452,11 +1460,11 @@ fn dropped_path(notice: &str) -> &str {
 /// task.t.secret.PG.encode base64` on a credential not declared yet would answer `set` and the task
 /// would be gone.
 ///
-/// A task's `stdout`, `stderr`, `timeout` and `max_output` are the tenth ([`admit_task_values`]):
-/// a disposition other than the two the loader reads, or a ceiling that is not a positive duration
-/// or size, takes the whole task with it at the next load, and a `[task.defaults]` ceiling the
-/// loader reads is ignored for the one inherited from below. Without it, `sbx config set
-/// task.t.stdout bogus` would answer `set` and the task would be gone.
+/// A task's `stdout`, `stderr`, `timeout` and `max_output` are the tenth ([`admit_task_values`]): a
+/// disposition other than the two the loader reads, or a ceiling that is not a positive duration or
+/// size, takes the whole task with it at the next load, and a `[task.defaults]` ceiling the loader
+/// reads is ignored for the one inherited from below. Without it, `sbx config set task.t.stdout
+/// bogus` would answer `set` and the task would be gone.
 ///
 /// What the list does not yet reach, so that the next field added is added knowingly rather than
 /// assumed covered: a `binds` entry is checked below for the command line's `:ro`/`:rw` spelling
@@ -1574,9 +1582,11 @@ enum ReadAs {
 /// `entries`.
 ///
 /// What `before` already held is not repeated, so a key from a newer sbx is not named again at
-/// every write; the two are counted rather than compared as sets, since one note can stand twice
-/// (two entries of a `[[secret."host"]]` with the same misspelling) and the second is still new. A
-/// `before` that does not read had no load to name its keys, so every note of `doc` is new.
+/// every write of another key (the key a write wrote is named on each write to it, by
+/// [`written_key_notes`]); the two are counted rather than compared as sets, since one note can
+/// stand twice (two entries of a `[[secret."host"]]` with the same misspelling) and the second is
+/// still new. A `before` that does not read had no load to name its keys, so every note of `doc` is
+/// new.
 ///
 /// Each note is returned as [`crate::diag::visible`] writes it. It names a key the file spelled,
 /// and its caller prints it as it is ([`Written::notes`]), where the load folds its own warnings to
@@ -1641,52 +1651,136 @@ fn notes_beyond(mut notes: Vec<String>, held: Vec<String>) -> Vec<String> {
     notes
 }
 
-/// Whether writing `key` into the file at `path`, from `before` to `doc`, wrote a key the load
-/// ignores and changed nothing else a load reads ([`Written::ignored`]): the file was there before
-/// (`existed`, as the read found it), the tables that hold the key were already in it, and the key
-/// carries one of the loader's unknown-key notes in `doc` that `doc` without the key does not.
-///
-/// Each part is needed. A table the write creates is read even when the key inside it is not: a
-/// project's `[network]` replaces the posture of the layer below, an `[app.<name>]` declares an
-/// app, and a file that was not there is a project config once trusted. A key that carries no note
-/// may still change what the load keeps: the loader drops a whole `contract` or a whole task for a
-/// key it does not know, and says so with no unknown-key note. The comparison is with `doc` without
-/// the key rather than with `before`, so a key the file already held is ignored on every write and
-/// not only on the first. It holds because each note the reporters give says that a key is ignored
-/// and nothing more: a reporter whose key costs its table more than the key does not belong among
-/// them without revisiting this.
-fn writes_an_ignored_key(
+/// The notes a write of `key` hands its caller ([`Written::notes`]) and whether the load ignores
+/// the key ([`Written::ignored`]): the unknown-key notes the write introduced
+/// ([`introduced_notes`]), then every notice that names the written key as ignored
+/// ([`written_key_notes`]), each once. The key is ignored exactly when one names it.
+fn write_notes(
     path: &Path,
     existed: bool,
     before: &str,
     doc: &DocumentMut,
     key: &str,
     shape: ConfigShape,
-) -> bool {
+) -> (Vec<String>, bool) {
+    let mut notes = introduced_notes(path, before, doc, shape);
+    let carried = written_key_notes(path, existed, before, doc, key, shape);
+    let ignored = !carried.is_empty();
+    for note in carried {
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
+    (notes, ignored)
+}
+
+/// The notices of the load that name the key this write wrote as ignored, when it changed nothing
+/// else a load reads: the file was there before (`existed`, as the read found it), the tables that
+/// hold the key were already in it, and `doc` carries a notice for the key that `doc` without the
+/// key does not. Such a notice is one of the loader's unknown-key notes ([`unknown_notes`]), or the
+/// drop [`super::schema::parse_layer`] gives a value its field does not take ([`drops_beyond`]),
+/// labelled with `path` as the load labels it. A drop the file already carried is not refused by
+/// the gate ([`validate_layer`]), so a write to that key would otherwise report success over a
+/// value the load goes on ignoring; when the key holds a single value ([`held_at`]) where the field
+/// takes a list, the note also names the array that repairs it ([`a_list_repairs`]). The comparison
+/// is with `doc` without the key rather than with `before`, so a key the file already held is named
+/// on every write to it and not only on the first. Each note is returned as
+/// [`crate::diag::visible`] writes it.
+///
+/// Each part is needed. A table the write creates is read even when the key inside it is not: a
+/// project's `[network]` replaces the posture of the layer below, an `[app.<name>]` declares an
+/// app, and a file that was not there is a project config once trusted. A key that carries no note
+/// may still change what the load keeps: the loader drops a whole `contract` or a whole task for a
+/// key it does not know, and says so with no unknown-key note. It holds because each notice named
+/// here says that a key is ignored and nothing more: a reporter whose key costs its table more than
+/// the key does not belong among them without revisiting this.
+fn written_key_notes(
+    path: &Path,
+    existed: bool,
+    before: &str,
+    doc: &DocumentMut,
+    key: &str,
+    shape: ConfigShape,
+) -> Vec<String> {
     if !existed {
-        return false;
+        return Vec::new();
     }
     let (Ok(was), Ok(segments)) = (before.parse::<DocumentMut>(), split_key(key)) else {
-        return false;
+        return Vec::new();
     };
-    let Some((leaf, parents)) = segments.split_last() else {
-        return false;
+    let Some((_, parents)) = segments.split_last() else {
+        return Vec::new();
     };
     if existing_parent(&was, parents).is_none() {
-        return false;
+        return Vec::new();
     }
-    let mut without = doc.clone();
-    let Ok(table) = parent_table_mut(&mut without, parents, key) else {
-        return false;
+    let Some(without) = without_key(doc, key) else {
+        return Vec::new();
     };
-    table.remove(leaf);
-    match (
+    let mut notes = match (
         unknown_notes(path, before, doc, shape),
         unknown_notes(path, before, &without, shape),
     ) {
-        (Some(with), Some(bare)) => !notes_beyond(with, bare).is_empty(),
-        _ => false,
+        (Some(with), Some(bare)) => notes_beyond(with, bare),
+        _ => Vec::new(),
+    };
+    let file = crate::diag::visible_path(path);
+    let repair = (held_at(doc, key) == Some(NotList::Value)
+        && a_list_repairs(&doc.to_string(), key, shape))
+    .then(|| ManageError::NotAList(key.to_string(), NotList::ValueOfAList).to_string());
+    for drop in drops_beyond(doc, &without) {
+        notes.push(match &repair {
+            Some(repair) => format!("{file}: {drop} — {repair}"),
+            None => format!("{file}: {drop}"),
+        });
     }
+    notes
+        .into_iter()
+        .map(|note| crate::diag::visible(&note))
+        .collect()
+}
+
+/// `doc` with `key` taken out, or `None` when a table that would hold it is not there: the file
+/// as if the key were written fresh, which is what a write over a key is judged against.
+fn without_key(doc: &DocumentMut, key: &str) -> Option<DocumentMut> {
+    let segments = split_key(key).ok()?;
+    let (leaf, parents) = segments.split_last()?;
+    let mut without = doc.clone();
+    existing_parent_mut(&mut without, parents)?.remove(leaf);
+    Some(without)
+}
+
+/// The drops [`super::schema::parse_layer`] gives `doc` beyond those it gives `without`, compared
+/// by the key path each names ([`dropped_path`]): the line a drop names moves when a key above it
+/// goes.
+fn drops_beyond(doc: &DocumentMut, without: &DocumentMut) -> Vec<String> {
+    let drops = |d: &DocumentMut| {
+        let mut dropped = Vec::new();
+        let _ = super::schema::parse_layer(d.to_string().as_bytes(), &mut dropped);
+        dropped
+    };
+    let mut bare = drops(without);
+    drops(doc)
+        .into_iter()
+        .filter(|notice| {
+            match bare
+                .iter()
+                .position(|had| dropped_path(had) == dropped_path(notice))
+            {
+                Some(i) => {
+                    bare.remove(i);
+                    false
+                }
+                None => true,
+            }
+        })
+        .collect()
+}
+
+/// Whether the value at `key` in `doc` is one the load drops, a drop [`drops_beyond`] the file
+/// without the key does not have.
+fn key_is_dropped(doc: &DocumentMut, key: &str) -> bool {
+    without_key(doc, key).is_some_and(|without| !drops_beyond(doc, &without).is_empty())
 }
 
 /// One try of an edit that [`validate_layer`] turned down: the refusal, and whether the document
@@ -6618,6 +6712,146 @@ mod tests {
         let p = doc_at(tmp.path(), "gpu = true\n");
         assert!(add(&p, "listy", "a").unwrap().ignored);
         assert!(!add(&p, "fs.deny", ".env").unwrap().ignored);
+    }
+
+    /// A write to a key whose value the load drops for its type, in a file that already held such a
+    /// value there, is not refused, since the drop was already the file's; it is told that the load
+    /// still ignores the key, with the array that repairs it when the field takes a list, and it is
+    /// a write the load ignores. Where the string form is one the field takes, that form is
+    /// written instead, as over a file without the key. An unknown key the file already held is
+    /// named on every write to it. A write elsewhere in such a file names nothing.
+    #[test]
+    fn a_write_to_a_key_the_load_drops_says_so() {
+        let tmp = crate::testutil::TmpDir::new();
+        let list = "holds a single value where it takes a list";
+        for (start, key, value, said, repair) in [
+            (
+                "forward = 80\n",
+                "forward",
+                "81",
+                "ignoring `forward`",
+                true,
+            ),
+            (
+                "binds = \"/srv\"\n",
+                "binds",
+                "/opt",
+                "ignoring `binds`",
+                true,
+            ),
+            (
+                "[network]\nhttp2 = \"a.test\"\n",
+                "network.http2",
+                "b.test",
+                "ignoring `network.http2`",
+                true,
+            ),
+            (
+                "[network]\nmode = \"allow\"\nallow = \"x.test\"\n",
+                "network.allow",
+                "y.test",
+                "ignoring `network.allow`",
+                true,
+            ),
+            (
+                "[app.p]\ncmd = \"true\"\nforward = 80\n",
+                "app.p.forward",
+                "81",
+                "ignoring `app.p.forward`",
+                true,
+            ),
+            ("gpuu = 1\n", "gpuu", "2", "unknown key `gpuu`", false),
+            (
+                "[fs]\nscan_max_kb = \"x\"\n",
+                "fs.scan_max_kb",
+                "y",
+                "ignoring `fs.scan_max_kb`",
+                false,
+            ),
+        ] {
+            let p = doc_at(tmp.path(), start);
+            let written = set(&p, key, value).unwrap_or_else(|e| panic!("{key}: {e}"));
+            let notes = written.notes.join("\n");
+            assert!(written.ignored, "{key} over {start:?}");
+            assert_eq!(written.notes.len(), 1, "{key} over {start:?}: {notes}");
+            assert!(notes.contains(said), "{key} over {start:?}: {notes}");
+            assert_eq!(
+                notes.contains(list),
+                repair,
+                "{key} over {start:?}: {notes}"
+            );
+        }
+        for (start, key, value, written_as) in [
+            ("[env]\nX = 5\n", "env.X", "7", "X = \"7\""),
+            (
+                "[task.t]\ncmd = [\"true\"]\ntimeout = 30\n",
+                "task.t.timeout",
+                "60",
+                "timeout = \"60\"",
+            ),
+        ] {
+            let p = doc_at(tmp.path(), start);
+            let written = set(&p, key, value).unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert!(written.text.contains(written_as), "{key}: {}", written.text);
+            assert!(
+                written.notes.is_empty() && !written.ignored,
+                "{key}: {:?}",
+                written.notes
+            );
+        }
+        for (start, key, value) in [
+            ("forward = 80\n", "gpu", "true"),
+            ("forward = 80\n", "forward", "[81]"),
+        ] {
+            let p = doc_at(tmp.path(), start);
+            let written = set(&p, key, value).unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert!(
+                written.notes.is_empty() && !written.ignored,
+                "{key}: {:?}",
+                written.notes
+            );
+        }
+        // A list that holds an entry of the wrong type is a list: the note does not call it a
+        // single value.
+        let p = doc_at(tmp.path(), "binds = [5]\n");
+        let added = add(&p, "binds", "/opt").unwrap();
+        let notes = added.notes.join("\n");
+        assert!(
+            added.ignored && notes.contains("ignoring `binds`"),
+            "{notes}"
+        );
+        assert!(!notes.contains(list), "{notes}");
+        // The natural form stays where the string form reads no better, and an unknown key the
+        // write introduces is named once.
+        let p = doc_at(tmp.path(), "forward = 80\n");
+        assert!(
+            set(&p, "forward", "81")
+                .unwrap()
+                .text
+                .contains("forward = 81\n")
+        );
+        let p = doc_at(tmp.path(), "gpu = true\n");
+        assert_eq!(set(&p, "gpuu", "1").unwrap().notes.len(), 1);
+        let p = doc_at(tmp.path(), "forward = 80\n");
+        let unchanged = set(&p, "forward", "80").unwrap();
+        assert_eq!(unchanged.outcome, SetOutcome::Unchanged);
+        assert!(unchanged.notes.is_empty());
+        let p = doc_at(tmp.path(), "");
+        assert!(set(&p, "forward", "81").is_err());
+        // The note quotes the key the file spelled, so a line break or a reordering character in it
+        // is written out rather than printed.
+        let p = doc_at(tmp.path(), "[env]\n\"A\\u202E\\nsbx: note: forged\" = 5\n");
+        let written = set(&p, "env.\"A\u{202e}\nsbx: note: forged\"", "[1]").unwrap();
+        assert!(!written.notes.is_empty(), "{:?}", written.notes);
+        assert!(
+            !written
+                .notes
+                .concat()
+                .chars()
+                .any(|c| c.is_control() || crate::diag::reorders(c)),
+            "{:?}",
+            written.notes
+        );
     }
 
     /// A task credential the declaration alone shows the loader cannot read is refused at the
