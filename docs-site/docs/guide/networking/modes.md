@@ -333,8 +333,12 @@ every table but one: the mode-less app overlay
 keeps the posture it amends, `allow` included, because it adds to that layer rather
 than standing in for it and a `deny` written there is the gesture that tightens a
 denylist. So a mode-less table can never silently widen the network: a `mode`
-typo is refused, and a launch stops rather than run under the layer below. Inheritance follows the layer chain: an app takes the baseline's mode, a
-project takes the global's.
+typo is refused, and a launch stops rather than run under the layer below. Over
+`none`, the fallback to `deny` does open a filtered network where there was none:
+the `sbx config` verb that writes the table says so, and so does the review
+[`sbx trust`](../cli/trust) shows before the project's table applies. Inheritance
+follows the layer chain: an app takes the baseline's mode, a project takes the
+global's.
 
 The `stats` field inherits the same way: a layer that does not mention it leaves the
 inherited value unchanged. `ask_notice` does not: a `[network]` table that replaces the

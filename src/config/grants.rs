@@ -623,6 +623,22 @@ fn network_grants(
             "the host network, unfiltered",
         ),
         (NetworkPolicy::Isolated, NetworkPolicy::Allowlist(now)) => {
+            // `allow` opens more than the built-in set, and `policy_grants` says it.
+            let opened = match now.default_action() {
+                DefaultAction::Allow => None,
+                DefaultAction::Deny => Some(("deny", "")),
+                DefaultAction::Ask => Some(("ask", " and what you admit")),
+            };
+            if let Some((mode, more)) = opened {
+                push(
+                    "network",
+                    format!("mode = {mode}"),
+                    Risk::Notable,
+                    &format!(
+                        "a network where there was none, reaching the built-in self-equip set{more}"
+                    ),
+                );
+            }
             policy_grants(None, now, secrets, push)
         }
         (NetworkPolicy::Allowlist(was), NetworkPolicy::Allowlist(now)) => {
@@ -632,7 +648,8 @@ fn network_grants(
 }
 
 /// The grants of one egress policy over another (`None`: over no egress at all). The built-in
-/// self-equip set is every policy's, so it is never something an approval grants.
+/// self-equip set is every policy's, so its rules are not listed: it is something an approval
+/// grants only over no egress at all, which [`network_grants`] says in one line.
 fn policy_grants(
     before: Option<&EgressPolicy>,
     after: &EgressPolicy,
@@ -1103,7 +1120,46 @@ mod tests {
             vec![("network", "mode = allow", Risk::High)]
         );
         assert_eq!(over("network = \"shared\"\n", filtered), vec![]);
-        assert_eq!(over(filtered, "network = \"isolated\"\n"), vec![]);
+        assert_eq!(over(filtered, "network = \"none\"\n"), vec![]);
+    }
+
+    /// A filtered network where there was none is a grant, whatever mode filters it and whether
+    /// the table names one: it reaches the built-in set, and under `ask` what a person admits. The
+    /// opening is said once, by the line that says the most of it, and an app's is the app's.
+    #[test]
+    fn a_filtered_network_where_there_was_none_is_a_grant() {
+        let none = "network = \"none\"\n";
+        let deny = ("network", "mode = deny", Risk::Notable);
+        let ask = ("network", "mode = ask", Risk::Notable);
+        let allow = ("network", "mode = allow", Risk::High);
+        let rule = ("network", "allow https://a.test", Risk::Info);
+        for (after, granted) in [
+            ("network = \"deny\"\n", &[deny][..]),
+            ("[network]\nask_notice = \"5m\"\n", &[deny]),
+            ("[network]\nallow = [\"a.test\"]\n", &[deny, rule]),
+            ("network = \"ask\"\n", &[ask]),
+            ("network = \"allow\"\n", &[allow]),
+            (none, &[]),
+        ] {
+            assert_eq!(seen(&over(none, after)), granted, "{after}");
+        }
+        let why = |mode: &str| over(none, &format!("network = \"{mode}\"\n")).remove(0).why;
+        assert!(why("ask").contains("what you admit") && !why("deny").contains("admit"));
+
+        let app = "\n[app.demo]\ncmd = [\"bash\"]\n";
+        let before = format!("{none}{app}");
+        for (after, of) in [
+            (format!("{before}network = \"deny\"\n"), Some("demo")),
+            (format!("network = \"deny\"\n{app}"), None),
+            (
+                format!("network = \"deny\"\n{app}network = \"deny\"\n"),
+                None,
+            ),
+        ] {
+            let got = over(&before, &after);
+            let got: Vec<_> = got.iter().map(|g| (g.app.as_deref(), &*g.what)).collect();
+            assert_eq!(got, [(of, "mode = deny")], "{after}");
+        }
     }
 
     #[test]

@@ -911,6 +911,33 @@ fn an_edit_that_trusts_names_a_launch_it_stops_once() {
     }
 }
 
+/// A project that filters its network over a global config that has none opens one, and its review
+/// says so rather than that no security field changes.
+#[test]
+fn a_review_names_the_network_a_project_opens_over_none() {
+    let (state, home, proj) = (
+        TmpDir::new("trust"),
+        TmpDir::new("trust"),
+        TmpDir::new("trust"),
+    );
+    std::fs::create_dir_all(home.path().join("sbx")).unwrap();
+    std::fs::write(home.path().join("sbx/sbx.toml"), "network = \"none\"\n").unwrap();
+    for body in ["network = \"deny\"\n", "[network]\nstats = true\n"] {
+        std::fs::write(proj.path().join(".sbx.toml"), body).unwrap();
+        let out = sbx()
+            .args(["trust", "--show"])
+            .current_dir(proj.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .env("XDG_STATE_HOME", state.path())
+            .output()
+            .expect("spawn sbx");
+        let said = [out.stdout, out.stderr].concat();
+        let said = String::from_utf8_lossy(&said);
+        assert!(said.contains("network: mode = deny — "), "{body}{said}");
+        assert!(!said.contains("no security field"), "{body}{said}");
+    }
+}
+
 /// Each `config` verb that says a file waits for trust prints the command that trusts that very
 /// file: run as a shell reads it, from where the verb ran, it records the one marker the file
 /// needs. After a `-c` the project's own `.sbx.toml` beside it stays untrusted, and a space in the

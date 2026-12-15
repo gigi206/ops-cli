@@ -79,14 +79,15 @@ sbx: .sbx.toml changed since it was trusted; trusting it grants:
 …
 ```
 
-A grant marked `!!` hands the cage something hard to take back: a credential sent to a new
-destination or able to do more where it already goes, a writable host path, the unfiltered
-host network, a syscall back, an ssh key. One marked `!` opens a named hole whose cost is
-written beside it: a wildcard, a raw `tcp://` splice, cleartext `http://`, a private
-address, a port a database or cache listens on, a lifted `deny`, a display, a device. An
-unmarked line is a grant with no shape that calls for more. A grant that only one app
-receives is named under that app. The marks are heuristics over what is granted, not a
-verdict: none of them refuses anything.
+A grant marked `!!` hands the cage something hard to take back: a credential sent to a
+new destination or able to do more where it already goes, a writable host path, the
+unfiltered host network, a syscall back, an ssh key. One marked `!` opens a named hole
+whose cost is written beside it: a filtered network where there was none, a wildcard, a
+raw `tcp://` splice, cleartext `http://`, a private address, a port a database or cache
+listens on, a lifted `deny`, a display, a device. An unmarked line is a grant with no
+shape that calls for more. A grant that only one app receives is named under that app.
+The marks are heuristics over what is granted, not a verdict: none of them refuses
+anything.
 
 A change that touches no security field (a comment, `[env]`, `timezone`) says so: `no
 security field changes`. When the contents do not resolve at all, the review says the
