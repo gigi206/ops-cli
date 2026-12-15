@@ -48,7 +48,8 @@ pub(crate) enum NotList {
     /// A table holding only tables (an app per name, a secret per host), whose keys `set` and
     /// `unset` reach one level down: no value sits directly under it. `quoted` when a name in it
     /// is no bare TOML key (a secret's host, an app name with a dot), so the refusal spells the
-    /// name the way the key splitter reads it back as one segment, `"<name>"`, inside shell quotes.
+    /// name the way the key splitter reads it back as one segment, `"<name>"`, and the key it
+    /// recommends is then shell-quoted whole ([`command_key`]).
     TableOfTables { quoted: bool },
     /// A table holding nothing, where the file does not tell whether a key under it takes a value
     /// or a table of its own.
@@ -385,6 +386,23 @@ pub(crate) struct Written<T> {
     pub(crate) writing: WriteGuard,
 }
 
+/// `key` as the word of a recommended `sbx config` command, `suffix` (the placeholder tail the
+/// command adds, `.<key>`) included, written so that a shell splits the line back into that key:
+/// shown as it is when a shell would leave it alone ([`super::view::shell_word`]), single-quoted
+/// whole otherwise. A quoted segment (`app."my.app"`) loses its quotes to a shell that reads the
+/// word bare, and the command then edits another key (`app.my.app`, a table under an app `my`).
+/// The placeholders, `<…>`, are words the user replaces, and call for no quotes by themselves.
+fn command_key(key: &str, suffix: &str) -> String {
+    let key = crate::diag::visible(key);
+    let probe = format!("{key}{}", suffix.replace(['<', '>'], ""));
+    let word = format!("{key}{suffix}");
+    if super::view::shell_word(&probe) == probe {
+        word
+    } else {
+        crate::sandbox::shell_quote(&word)
+    }
+}
+
 impl std::fmt::Display for ManageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -416,41 +434,46 @@ impl std::fmt::Display for ManageError {
             ManageError::ListNeedsArray(k) => write!(
                 f,
                 "{k} is a list — pass a TOML array (e.g. `'[\"a\", \"b\"]'`), add one entry with \
-                 `sbx config add {k} <entry>`, or edit it with `sbx config edit`",
-                k = crate::diag::visible(k)
+                 `sbx config add {word} <entry>`, or edit it with `sbx config edit`",
+                k = crate::diag::visible(k),
+                word = command_key(k, "")
             ),
             ManageError::NotAList(k, NotList::Value) => write!(
                 f,
-                "{k} is a single value, not a list — set it with `sbx config set {k} <value>`",
-                k = crate::diag::visible(k)
+                "{k} is a single value, not a list — set it with `sbx config set {word} <value>`",
+                k = crate::diag::visible(k),
+                word = command_key(k, "")
             ),
             ManageError::NotAList(k, NotList::ValueOfAList) => write!(
                 f,
                 "{k} holds a single value where it takes a list — write the whole list as a \
-                 TOML array with `sbx config set {k} '[\"<entry>\"]'`, or edit it with \
+                 TOML array with `sbx config set {word} '[\"<entry>\"]'`, or edit it with \
                  `sbx config edit`",
-                k = crate::diag::visible(k)
+                k = crate::diag::visible(k),
+                word = command_key(k, "")
             ),
             ManageError::NotAList(k, NotList::Table) => write!(
                 f,
                 "{k} is a table, not a list — set a key in it with \
-                 `sbx config set {k}.<key> <value>`, or take one out with \
-                 `sbx config unset {k}.<key>`",
-                k = crate::diag::visible(k)
+                 `sbx config set {word} <value>`, or take one out with \
+                 `sbx config unset {word}`",
+                k = crate::diag::visible(k),
+                word = command_key(k, ".<key>")
             ),
-            ManageError::NotAList(k, NotList::TableOfTables { quoted: false }) => write!(
+            ManageError::NotAList(k, NotList::TableOfTables { quoted }) => write!(
                 f,
                 "{k} is a table of tables, not a list — set a key in one of them with \
-                 `sbx config set {k}.<name>.<key> <value>`, or take one out with \
-                 `sbx config unset {k}.<name>.<key>`",
-                k = crate::diag::visible(k)
-            ),
-            ManageError::NotAList(k, NotList::TableOfTables { quoted: true }) => write!(
-                f,
-                "{k} is a table of tables, not a list — set a key in one of them with \
-                 `sbx config set '{k}.\"<name>\".<key>' <value>`, or take one out with \
-                 `sbx config unset '{k}.\"<name>\".<key>'`",
-                k = crate::diag::visible(k)
+                 `sbx config set {word} <value>`, or take one out with \
+                 `sbx config unset {word}`",
+                k = crate::diag::visible(k),
+                word = command_key(
+                    k,
+                    if *quoted {
+                        ".\"<name>\".<key>"
+                    } else {
+                        ".<name>.<key>"
+                    }
+                )
             ),
             ManageError::NotAList(k, NotList::EmptyTable) => write!(
                 f,
@@ -495,11 +518,12 @@ impl std::fmt::Display for ManageError {
                 f,
                 "{k} is a rule list — add to it with `sbx {verb} <rule>`, which also sets the \
                  posture the rule needs (a rule written without one decides nothing). \
-                 `sbx config rm {k} <rule>` still removes one.",
-                k = crate::diag::visible(k)
+                 `sbx config rm {word} <rule>` still removes one.",
+                k = crate::diag::visible(k),
+                word = command_key(k, "")
             ),
-            ManageError::InvalidValue(k, detail, retry) => {
-                let k = crate::diag::visible(k);
+            ManageError::InvalidValue(key, detail, retry) => {
+                let k = crate::diag::visible(key);
                 write!(
                     f,
                     "the value for {k} is not valid there ({detail}) — nothing was written"
@@ -509,7 +533,8 @@ impl std::fmt::Display for ManageError {
                     Retry::Add => write!(
                         f,
                         "; {k} takes a list: add the value as one entry with \
-                         `sbx config add {k} <entry>`"
+                         `sbx config add {word} <entry>`",
+                        word = command_key(key, "")
                     ),
                     Retry::RuleVerb(verb) => {
                         write!(
@@ -2363,7 +2388,7 @@ fn admit_fs_keys(raw: &super::schema::RawConfig) -> Result<(), String> {
                 "{}, and a launch would stop rather than run without it; `sbx config unset {}` \
                  takes it out of a file that holds it",
                 super::unknown_fs_key(key),
-                super::schema::render_path(&path)
+                command_key(&super::schema::render_path(&path), "")
             ));
         }
     }
@@ -5083,6 +5108,191 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A command a refusal or a note recommends names its key in a word a shell splits back into
+    /// that key, and runs as it says: a key with a quoted segment, in either TOML quoting, is
+    /// single-quoted whole, with what the command adds after it, and a bare key is shown as it is.
+    /// Read bare by a shell, `app."my.app".fs.deny` is `app.my.app.fs.deny`, a table under an app
+    /// `my`.
+    #[test]
+    fn a_recommended_command_names_its_key_in_a_word_a_shell_reads_back() {
+        let fill = |text: &str| {
+            ["<value>", "<entry>", "<rule>", "<name>", "<key>"]
+                .iter()
+                .fold(text.to_string(), |text, p| {
+                    text.replace(p, &p[1..p.len() - 1])
+                })
+        };
+        // The words a shell splits a command into, its placeholders filled first: `<value>` would
+        // be a redirection.
+        let words = |cmd: &str| -> Vec<String> {
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!("printf '%s\\n' {}", fill(cmd)))
+                .output()
+                .expect("/bin/sh runs");
+            assert!(out.status.success(), "{cmd}");
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .map(String::from)
+                .collect()
+        };
+        let holds = |p: &Path, key: &str| {
+            let doc: DocumentMut = std::fs::read_to_string(p).unwrap().parse().unwrap();
+            split_key(key)
+                .unwrap()
+                .iter()
+                .try_fold(doc.as_item(), |item, segment| item.get(segment.as_str()))
+                .is_some()
+        };
+        let tmp = crate::testutil::TmpDir::new();
+        let app = "[app.\"my.app\"]\ncmd = \"x\"\n";
+        // The file, the verb, key and value refused or noted, the key the recommended command
+        // names, and the value it is run with (none where the command names a placeholder key).
+        let rows = [
+            // `Retry::Add`, in both quotings.
+            (
+                app.to_string(),
+                "set",
+                r#"app."my.app".fs.deny"#,
+                ".env",
+                r#"app."my.app".fs.deny"#,
+                Some(".env"),
+            ),
+            (
+                "[app.'my.app']\ncmd = \"x\"\n".to_string(),
+                "set",
+                "app.'my.app'.fs.deny",
+                ".env",
+                "app.'my.app'.fs.deny",
+                Some(".env"),
+            ),
+            // `ListNeedsArray`.
+            (
+                format!("{app}[app.\"my.app\".fs]\ndeny = [\".env\"]\n"),
+                "set",
+                r#"app."my.app".fs.deny"#,
+                ".git",
+                r#"app."my.app".fs.deny"#,
+                Some(".git"),
+            ),
+            // What `add` refuses, each shape `NotList` names.
+            (
+                format!("{app}gpu = true\n"),
+                "add",
+                r#"app."my.app".gpu"#,
+                "x",
+                r#"app."my.app".gpu"#,
+                Some("false"),
+            ),
+            (
+                format!("{app}[app.\"my.app\".fs]\nreadonly = \"x\"\n"),
+                "add",
+                r#"app."my.app".fs.readonly"#,
+                "y",
+                r#"app."my.app".fs.readonly"#,
+                Some("[\"zz\"]"),
+            ),
+            (
+                format!("{app}[app.\"my.app\".fs]\nreadonly = [\"zz\"]\n"),
+                "add",
+                r#"app."my.app".fs"#,
+                "x",
+                r#"app."my.app".fs.<key>"#,
+                None,
+            ),
+            // Names that are bare keys, under a key that is not.
+            (
+                format!("{app}[app.\"my.app\".secret.h]\nkey = \"k\"\n"),
+                "add",
+                r#"app."my.app".secret"#,
+                "x",
+                r#"app."my.app".secret.<name>.<key>"#,
+                None,
+            ),
+            (
+                "[secret.\"h.example\"]\nfrom = \"env://X\"\n".to_string(),
+                "add",
+                "secret",
+                "x",
+                r#"secret."<name>".<key>"#,
+                None,
+            ),
+            // A rule list, which `rm` still edits.
+            (
+                format!("{app}[app.\"my.app\".network]\nallow = [\"x.test\"]\n"),
+                "add",
+                r#"app."my.app".network.allow"#,
+                "y.test",
+                r#"app."my.app".network.allow"#,
+                Some("x.test"),
+            ),
+            // A key `[fs]` does not know, refused whatever the write.
+            (
+                format!("{app}[app.\"my.app\".fs]\ndenny = [\"x\"]\n"),
+                "set",
+                "gpu",
+                "true",
+                r#"app."my.app".fs.denny"#,
+                Some(""),
+            ),
+            // The note of a write the load drops for its type.
+            (
+                format!("{app}forward = 80\n"),
+                "set",
+                r#"app."my.app".forward"#,
+                "81",
+                r#"app."my.app".forward"#,
+                Some("[\"8080:80\"]"),
+            ),
+        ];
+        for (text, verb, key, val, named, run) in rows {
+            let p = doc_at(tmp.path(), &text);
+            let said = match verb {
+                "set" => set(&p, key, val).map(|w| w.notes.join("\n")),
+                _ => add(&p, key, val).map(|w| w.notes.join("\n")),
+            }
+            .unwrap_or_else(|e| e.to_string());
+            let commands: Vec<Vec<String>> = said
+                .split('`')
+                .skip(1)
+                .step_by(2)
+                .filter_map(|quoted| quoted.strip_prefix("sbx config "))
+                .filter(|cmd| !cmd.starts_with("edit"))
+                .map(words)
+                .collect();
+            assert!(!commands.is_empty(), "{key}: no command named: {said}");
+            for command in &commands {
+                assert_eq!(
+                    split_key(&command[1]).unwrap(),
+                    split_key(&fill(named)).unwrap(),
+                    "{key}: {command:?} read back by a shell, in: {said}"
+                );
+            }
+            let Some(value) = run else { continue };
+            std::fs::write(&p, &text).unwrap();
+            let step = &commands[0];
+            match step[0].as_str() {
+                "set" => set(&p, &step[1], value).map(drop),
+                "add" => add(&p, &step[1], value).map(drop),
+                "rm" => remove(&p, &step[1], value).map(drop),
+                "unset" => unset(&p, &step[1]).map(drop),
+                other => panic!("{key}: no such step: {other}"),
+            }
+            .unwrap_or_else(|e| panic!("{key}: {step:?}: {e}"));
+            assert_eq!(
+                holds(&p, named),
+                step[0] != "unset",
+                "{key}: {step:?} edited another key:\n{}",
+                std::fs::read_to_string(&p).unwrap()
+            );
+        }
+        // A bare key is shown as it is.
+        let p = doc_at(tmp.path(), "gpu = true\n");
+        let said = add(&p, "gpu", "x").unwrap_err().to_string();
+        assert!(said.contains("`sbx config set gpu <value>`"), "{said}");
     }
 
     /// `add` and `rm` refuse a key that holds a single value, a table (under a header or inline,
