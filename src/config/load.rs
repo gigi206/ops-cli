@@ -764,6 +764,7 @@ pub(crate) enum Folded {
     Open,
     Service,
     Env,
+    FreshRelease,
     Allow,
     Deny,
     Mute,
@@ -820,6 +821,7 @@ impl FoldOrigin {
             }
         }
         let lists = [
+            (Folded::FreshRelease, bundle.accepts_fresh_releases.clone()),
             (Folded::Allow, bundle.allow.clone()),
             (Folded::Deny, bundle.deny.clone()),
             (Folded::Mute, bundle.mute.clone()),
@@ -867,6 +869,7 @@ fn declares(app: &RawApp, field: Folded, key: &str) -> bool {
         Folded::Open => app.open.contains_key(key),
         Folded::Service => app.service.contains_key(key),
         Folded::Env => app.env.contains_key(key),
+        Folded::FreshRelease => app.accepts_fresh_releases.iter().any(|name| name == key),
         Folded::Allow => listed(|table| &table.allow),
         Folded::Deny => listed(|table| &table.deny),
         Folded::Mute => listed(|table| &table.mute),

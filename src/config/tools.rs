@@ -118,6 +118,7 @@ pub(super) fn apply_fresh_releases(
     into: &mut Vec<String>,
     warnings: &mut Vec<String>,
     source: &str,
+    folded: &load::FoldOrigin,
     names: Vec<String>,
     state: TrustState,
 ) {
@@ -130,6 +131,7 @@ pub(super) fn apply_fresh_releases(
     }
     for name in names {
         if !is_valid_package_name(&name) {
+            let source = folded.label(source, load::Folded::FreshRelease, &name);
             warnings.push(format!(
                 "{source}: ignoring `accepts_fresh_releases` entry `{name}` — it names a package \
                  as `[packages]` does, in letters, digits, `_`, `-` and `.`"

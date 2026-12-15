@@ -2768,7 +2768,9 @@ fn admit_group_entries(group: &super::schema::RawGroupFile) -> Result<(), String
 fn admit_fresh_releases(names: &[String]) -> Result<(), String> {
     let mut dropped = Vec::new();
     let trusted = crate::trust::TrustState::Trusted;
-    super::apply_fresh_releases(&mut Vec::new(), &mut dropped, "", names.to_vec(), trusted);
+    let written = &super::load::FoldOrigin::NONE;
+    let names = names.to_vec();
+    super::apply_fresh_releases(&mut Vec::new(), &mut dropped, "", written, names, trusted);
     refuse_dropped_entry(dropped)
 }
 

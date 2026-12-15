@@ -2326,6 +2326,7 @@ fn resolve(
         &mut accepts_fresh_releases,
         &mut warnings,
         GLOBAL_CONFIG,
+        &load::FoldOrigin::NONE,
         global.accepts_fresh_releases,
         TrustState::Trusted,
     );
@@ -2767,6 +2768,7 @@ fn resolve(
             &mut accepts_fresh_releases,
             &mut warnings,
             PROJECT_CONFIG,
+            &load::FoldOrigin::NONE,
             proj.accepts_fresh_releases,
             state,
         );

@@ -594,6 +594,7 @@ fn resolve_app(
             &mut accepts_fresh_releases,
             &mut warnings,
             &source,
+            &app.folded,
             app.accepts_fresh_releases,
             TrustState::Trusted,
         );
@@ -846,6 +847,7 @@ fn resolve_app(
             &mut accepts_fresh_releases,
             &mut warnings,
             &source,
+            &app.folded,
             app.accepts_fresh_releases,
             state,
         );
