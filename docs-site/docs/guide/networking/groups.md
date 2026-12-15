@@ -64,15 +64,16 @@ group it carries, so two declaration sites for one name cannot disagree.
 
 Groups are a security-relevant input, they expand into egress rules, so they are
 honored **only from the `net-groups/` directory beside the global config** (trusted by
-its location). A project's `[network.groups]` is **ignored** with a warning; a project may
-*reference* a group with `@name`, but it cannot *define* one. This is why the
+its location). A project's `[network.groups]` is **ignored**, with a warning naming each
+group, and `sbx config set` or `sbx config edit` names a group the same way as it writes
+one; a project may *reference* a group with `@name`, but it cannot *define* one. This is why the
 [`sbx net groups`](../cli/net#sbx-net-groups) command has no scope flag: it always reads
 that directory.
 
 The same holds for every other layer that has a `[network]` of its own. An
 `[app.<name>.network]` and a `--config` blob are postures, not vocabularies: a `groups`
-table written in either is ignored with a warning naming it, and the layer references a
-global group with `@name` instead.
+table written in either is ignored with a warning, which names each group of an app's, and
+the layer references a global group with `@name` instead.
 
 ---
 

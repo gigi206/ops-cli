@@ -2164,26 +2164,21 @@ fn resolve(
     let mut accepts_fresh_releases: Vec<String> = Vec::new();
     let mut secrets: Vec<HeaderSecret> = Vec::new();
 
-    // Reusable egress groups are defined only in the global config (trusted by location) and
-    // pre-classified once here; a `[network]` `allow`/`deny` list references one with `@<name>`.
-    // A project's `[network.groups]` is a security-relevant input it may not supply, so it is
-    // ignored. Both are *taken* out of the raw layer: the only `groups` table that may be read is
-    // this one, so every table that still carries one when it reaches validation is declared at a
-    // layer that cannot define groups, and is reported there.
-    // The groups themselves come from the `net-groups/` directory, one file per group; the table is
-    // still *taken* from every raw layer, because taking is what makes "a group is declared in one
-    // place" enforceable — a `groups` table that survives to validation is one a layer wrote where
-    // it may not, and is reported there.
+    // Reusable egress groups come from the `net-groups/` directory beside the global config
+    // (trusted by location), one file per group, and are pre-classified once here; a `[network]`
+    // `allow`/`deny` list references one with `@<name>`. A project's `[network.groups]` is a
+    // security-relevant input it may not supply, so it is ignored, and named group by group
+    // (`inline_group_ignored`), as the global config's own inline table is where the directory is
+    // merged in. The table is *taken* out of every raw layer, because taking is what makes "a group
+    // is declared in one place" enforceable: a `groups` table that survives to validation is one a
+    // layer wrote where it may not, and is reported there.
     let mut declared = take_net_groups(&mut global.network);
     declared.append(&mut global.net_group_files);
     let net_groups = build_net_groups(&mut warnings, declared);
-    if let Some((proj, _)) = &mut project
-        && !take_net_groups(&mut proj.network).is_empty()
-    {
-        warnings.push(format!(
-            "{PROJECT_CONFIG}: ignoring `groups` under `[network]` — egress groups are defined in \
-             the global config only; a project's `[network]` may reference them with `@<name>`"
-        ));
+    if let Some((proj, _)) = &mut project {
+        for name in take_net_groups(&mut proj.network).keys() {
+            warnings.push(inline_group_ignored(PROJECT_CONFIG, name));
+        }
     }
 
     // Say what was passed over before anything is applied, so a misspelled field is named next to
@@ -2672,22 +2667,14 @@ fn resolve(
             if trusted {
                 for (name, table) in proj.broker.clone() {
                     if table.socket.is_some() {
-                        warnings.push(format!(
-                            "{PROJECT_CONFIG}: ignoring `[broker.{name}] socket` — which host \
-                             resource a broker stands in front of is declared in the global \
-                             config, beside the plugin's installation"
-                        ));
+                        warnings.push(project_broker_socket_ignored(PROJECT_CONFIG, &name));
                     }
                     // `secret` is global-only for a sharper version of the same reason, so it is
                     // named for the same reason: the two fields are dropped side by side, and
                     // saying so for one and not the other left a project author watching a
                     // credential they had declared never reach the wire, with nothing said.
                     if table.secret.is_some() {
-                        warnings.push(format!(
-                            "{PROJECT_CONFIG}: ignoring `[broker.{name}] secret` — the credential \
-                             a broker places on the wire is declared in the global config, beside \
-                             the plugin's installation"
-                        ));
+                        warnings.push(project_broker_secret_ignored(PROJECT_CONFIG, &name));
                     }
                     // Only the global tables reach `resolve_brokers`, which reports its own
                     // unknown keys; a project table is folded into the bound one field by field,
@@ -3853,8 +3840,10 @@ fn warn_unknown_task_keys(
 /// later and to a reader who may not run it.
 ///
 /// It reaches the reporters the loader calls: [`warn_unknown_keys`] for the top level and the
-/// tables it covers, the `[network]` table's keys and its reservations'
+/// tables it covers, the `[network]` table's keys, its inline groups and its reservations'
 /// ([`unknown_network_key_notes`]), each `[broker.<name>]` table ([`warn_unknown_broker_keys`]),
+/// with the `socket` and the `secret` a config other than the `global` one names there
+/// ([`project_broker_socket_ignored`], [`project_broker_secret_ignored`]),
 /// `[apps]` ([`apps::warn_apps_section`], dropped whole from the `global` config and read key by
 /// key from any other), [`warn_unknown_proc_keys`], [`warn_unknown_notify_keys`], the host secrets
 /// ([`secrets::warn_unknown_secret_keys`]), the tasks and their `inject`
@@ -3868,6 +3857,12 @@ fn unknown_key_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec<S
         unknown_network_key_notes(&mut notes, file, table);
     }
     for (name, table) in &raw.broker {
+        if !global && table.socket.is_some() {
+            notes.push(project_broker_socket_ignored(file, name));
+        }
+        if !global && table.secret.is_some() {
+            notes.push(project_broker_secret_ignored(file, name));
+        }
         warn_unknown_broker_keys(&mut notes, file, name, table);
     }
     if let Some(section) = &raw.apps {
@@ -3892,11 +3887,18 @@ fn unknown_key_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec<S
     notes
 }
 
-/// The notes the loader prints for the unknown keys of a `[network]` table labelled `source`: its
-/// own ([`validate::warn_unknown_network_keys`]), and each `[network.reserve."<entry>"]` key other
+/// The notes the loader prints for the unknown keys of a `[network]` table labelled `source`: each
+/// group it declares inline, whatever its `mode` ([`inline_group_ignored`]), its own keys
+/// ([`validate::warn_unknown_network_keys`]), and each `[network.reserve."<entry>"]` key other
 /// than `by` ([`warn_unknown_reserve_keys`]), unless the table's own `mode` is `none` or `shared`,
 /// where the loader names the whole `reserve` table as inert instead.
 fn unknown_network_key_notes(notes: &mut Vec<String>, source: &str, table: &schema::NetworkTable) {
+    notes.extend(
+        table
+            .groups
+            .keys()
+            .map(|name| inline_group_ignored(source, name)),
+    );
     validate::warn_unknown_network_keys(notes, source, table);
     if matches!(table.mode.as_deref(), Some("none" | "shared")) {
         return;
@@ -4318,6 +4320,26 @@ fn apply_binds(
 fn parse_tcp_endpoint(endpoint: &str) -> Result<BrokerTarget, String> {
     let (host, port) = crate::allowlist::parse_tcp_target(&format!("tcp://{endpoint}"))?;
     Ok(BrokerTarget::Tcp { host, port })
+}
+
+/// The note for the `socket` a project's `[broker.<name>]` names, which no load reads: which host
+/// resource a broker stands in front of is declared in the global config. Written by the load of a
+/// trusted project and by a write that brings one to a config other than the global one
+/// ([`unknown_key_notes`]).
+fn project_broker_socket_ignored(source: &str, name: &str) -> String {
+    format!(
+        "{source}: ignoring `[broker.{name}] socket` — which host resource a broker stands in \
+         front of is declared in the global config, beside the plugin's installation"
+    )
+}
+
+/// [`project_broker_socket_ignored`] for the `secret`: the credential a broker places on the wire
+/// is declared in the global config too.
+fn project_broker_secret_ignored(source: &str, name: &str) -> String {
+    format!(
+        "{source}: ignoring `[broker.{name}] secret` — the credential a broker places on the wire \
+         is declared in the global config, beside the plugin's installation"
+    )
 }
 
 /// Name each key a `[broker.<name>]` table carries that sbx does not know: the load's note, from
@@ -4933,6 +4955,40 @@ fn take_net_groups(field: &mut Option<NetworkField>) -> BTreeMap<String, Vec<Str
         Some(NetworkField::Table(table)) => std::mem::take(&mut table.groups),
         _ => BTreeMap::new(),
     }
+}
+
+/// The note for the egress group `name` a layer declares inline, in the `groups` table of a
+/// `[network]` ([`is_inline_groups_table`]), which no load reads: a group is declared in a file of
+/// its own. One note per group, written by the load of each layer that carries one (the global
+/// config, a project, an app) and by a write that brings one ([`unknown_key_notes`]), so that the
+/// two say the same thing.
+fn inline_group_ignored(source: &str, name: &str) -> String {
+    format!(
+        "{source}: ignoring group `{name}` under `[network]` — a group is declared in a file of \
+         its own, `{NET_GROUPS_DIR}/{name}.toml` beside the global config (`sbx net groups import \
+         <file>` writes one), and referenced from here as `@{name}`"
+    )
+}
+
+/// Whether `segments` name the `groups` table of a `[network]`, a layer's or an inline app's: a
+/// table no load reads, left out whole and named group by group ([`inline_group_ignored`]), so a
+/// key a write puts under it changes nothing a load reads.
+fn is_inline_groups_table(segments: &[String]) -> bool {
+    match segments {
+        [network, groups] => network == "network" && groups == "groups",
+        [app, _, network, groups] => app == "app" && network == "network" && groups == "groups",
+        _ => false,
+    }
+}
+
+/// Whether the table at `segments` is read as nothing while it holds no key a load reads: the
+/// inline groups of a `[network]`, left out whole whatever they hold ([`is_inline_groups_table`]),
+/// and `[broker]` or a `[broker.<name>]`, which bind nothing without a `socket` the global config
+/// declares or an `allow` over one. A `[network]` is read however bare: a project's replaces the
+/// posture of the layer below.
+fn read_as_nothing_when_bare(segments: &[String]) -> bool {
+    is_inline_groups_table(segments)
+        || matches!(segments, [broker] | [broker, _] if broker == "broker")
 }
 
 /// What a net group whose name the resolver refuses earns, written once: the resolver says it, and

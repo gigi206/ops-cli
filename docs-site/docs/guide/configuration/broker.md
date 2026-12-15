@@ -65,9 +65,10 @@ The two halves answer different questions, and they are gated differently on pur
 
 `socket` is a fact about the machine, and pointing a broker at a different one changes what
 is being brokered. That decision belongs beside the plugin's installation, not inside a
-project tree, so a `socket` written in a project config is dropped and named. A project
-also cannot introduce a broker the global config never bound: naming `[broker.x]` with no
-global `[broker.x] socket` is reported and nothing is started.
+project tree, so a `socket` written in a project config is dropped and named, by the load
+and by the `sbx config set` or `sbx config edit` that writes it. A project also cannot
+introduce a broker the global config never bound: naming `[broker.x]` with no global
+`[broker.x] socket` is reported and nothing is started.
 
 `allow` is handed to the plugin verbatim at the start of every connection. `sbx` does not
 interpret it: what an entry means belongs to the protocol the plugin speaks, exactly as
@@ -113,8 +114,9 @@ secret = "env://PGPASSWORD"        # or a fallback chain, like a [secret] `from`
 The plugin's manifest must declare `uses_secret` for this to apply: which plugin may be
 handed a credential is a property of the code that was installed, not of the machine that
 configures it. A `secret` named for a plugin that does not declare it is reported and
-dropped. So is one written in a **project** config, and for a sharper version of the reason
-`socket` is global-only: this names a value `sbx` reads host-side and places on a wire.
+dropped. So is one written in a **project** config, named as a project's `socket` is, and
+for a sharper version of the reason `socket` is global-only: this names a value `sbx` reads
+host-side and places on a wire.
 
 At the start of every connection the plugin receives a **random marker**, places it where
 the protocol wants the value, and `sbx` replaces it on the way to the host resource. The

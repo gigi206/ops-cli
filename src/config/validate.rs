@@ -984,12 +984,10 @@ pub(super) fn validate_network_table(
     // Report what this table carries and sbx will not apply, before any posture is decided: the
     // `none`/`shared` arms below return early, and a key passed over in silence reads as a rule in
     // force. A `groups` table surviving to here belongs to a layer that may not define one (the
-    // global's own is taken out before validation), so it is named as the scope error it is.
-    if !table.groups.is_empty() {
-        warnings.push(format!(
-            "{source_label}: ignoring `groups` under `[network]` — egress groups are defined once \
-             in the global config; reference one from this layer with `@<name>`"
-        ));
+    // global's own is taken out before validation), so each group in it is named as the scope
+    // error it is.
+    for name in table.groups.keys() {
+        warnings.push(super::inline_group_ignored(source_label, name));
     }
     warn_unknown_network_keys(warnings, source_label, &table);
     // The default action: from an explicit `mode`, or — when omitted — inherited from the parent

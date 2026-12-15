@@ -2014,10 +2014,7 @@ fn merge_config_dirs(
     }
     global.bundle = bundles;
     for name in take_net_groups(&mut global.network).keys() {
-        warnings.push(format!(
-            "group `{name}`: an inline [network.groups] entry in {GLOBAL_CONFIG} is ignored — a \
-             group lives as a file under {NET_GROUPS_DIR}/<name>.toml"
-        ));
+        warnings.push(inline_group_ignored(GLOBAL_CONFIG, name));
     }
     global.net_group_files = groups;
 }
@@ -3847,7 +3844,7 @@ mod tests {
         );
         assert!(
             warnings.iter().any(|w| w.contains("[bundle.legacy]"))
-                && warnings.iter().any(|w| w.contains("`legacy-lane`")),
+                && warnings.contains(&inline_group_ignored(GLOBAL_CONFIG, "legacy-lane")),
             "each ignored entry is named: {warnings:?}"
         );
         // The posture itself survives: only the `groups` sub-table is taken.

@@ -1887,26 +1887,28 @@ fn write_notes(
 
 /// The notices of the load that name the key this write wrote as ignored, when it changed nothing
 /// else a load reads: the file was there before (`existed`, as the read found it), the tables that
-/// hold the key were already in it, and `doc` carries a notice for the key that `doc` without the
-/// key does not. Such a notice is one of the loader's unknown-key notes ([`unknown_notes`]), or the
-/// drop [`super::schema::parse_layer`] gives a value its field does not take ([`drops_beyond`]),
-/// labelled with `path` as the load labels it. A drop the file already carried is not refused by
-/// the gate ([`validate_layer`]), so a write to that key would otherwise report success over a
-/// value the load goes on ignoring; when the key holds a single value ([`held_at`]) where the field
-/// takes a list, the note also names the array that repairs it ([`a_list_repairs`]). The comparison
-/// is with `doc` without the key rather than with `before`, so a key the file already held is named
-/// on every write to it and not only on the first. A key under a table the loader does not know at
-/// all is named by that table's note on every write ([`notes_above`]), whether the write created
-/// the table or found it: nothing under it is read. Each note is returned as
-/// [`crate::diag::visible`] writes it.
+/// hold the key were already in it or are ones a load reads as nothing while bare
+/// ([`created_tables_read_as_nothing`]), and `doc` carries a notice for the key that `doc` without
+/// the key does not. Such a notice is one of the loader's unknown-key notes ([`unknown_notes`]), or
+/// the drop [`super::schema::parse_layer`] gives a value its field does not take
+/// ([`drops_beyond`]), labelled with `path` as the load labels it. A drop the file already carried
+/// is not refused by the gate ([`validate_layer`]), so a write to that key would otherwise report
+/// success over a value the load goes on ignoring; when the key holds a single value ([`held_at`])
+/// where the field takes a list, the note also names the array that repairs it
+/// ([`a_list_repairs`]). The comparison is with `doc` without the key rather than with `before`, so
+/// a key the file already held is named on every write to it and not only on the first. A key under
+/// a table the loader does not know at all is named by that table's note on every write
+/// ([`notes_above`]), whether the write created the table or found it: nothing under it is read.
+/// Each note is returned as [`crate::diag::visible`] writes it.
 ///
-/// Each part is needed. A table the write creates is read even when the key inside it is not: a
-/// project's `[network]` replaces the posture of the layer below, an `[app.<name>]` declares an
-/// app, and a file that was not there is a project config once trusted. A key that carries no note
-/// may still change what the load keeps: the loader drops a whole `contract` or a whole task for a
-/// key it does not know, and says so with no unknown-key note. It holds because each notice named
-/// here says that a key is ignored and nothing more: a reporter whose key costs its table more than
-/// the key does not belong among them without revisiting this.
+/// Each part is needed. A table the write creates is read even when the key inside it is not, but
+/// for one read as nothing while bare: a project's `[network]` replaces the posture of the layer
+/// below, an `[app.<name>]` declares an app, and a file that was not there is a project config once
+/// trusted. A key that carries no note may still change what the load keeps: the loader drops a
+/// whole `contract` or a whole task for a key it does not know, and says so with no unknown-key
+/// note. It holds because each notice named here says that a key is ignored and nothing more: a
+/// reporter whose key costs its table more than the key does not belong among them without
+/// revisiting this.
 fn written_key_notes(
     path: &Path,
     existed: bool,
@@ -1931,7 +1933,7 @@ fn written_key_notes(
             .map(|note| crate::diag::visible(&note))
             .collect();
     }
-    if existing_parent(&was, parents).is_none() {
+    if existing_parent(&was, parents).is_none() && !created_tables_read_as_nothing(&was, parents) {
         return Vec::new();
     }
     let Some(without) = without_key(doc, key) else {
@@ -1958,6 +1960,18 @@ fn written_key_notes(
         .into_iter()
         .map(|note| crate::diag::visible(&note))
         .collect()
+}
+
+/// Whether the first table of `parents` that the file did not hold before the write (`was`) is
+/// one a load reads as nothing while it holds no key the load reads
+/// ([`super::read_as_nothing_when_bare`]): the inline `groups` of a `[network]`, or a broker's
+/// table. What the write created holds the written key alone, so when the load ignores that key,
+/// creating the table changed nothing a load reads, and the key is judged as if the table had been
+/// there. A table created above it, a `[network]` or an `[app.<name>]`, is read.
+fn created_tables_read_as_nothing(was: &DocumentMut, parents: &[String]) -> bool {
+    (1..=parents.len())
+        .find(|&depth| existing_parent(was, &parents[..depth]).is_none())
+        .is_some_and(|created| super::read_as_nothing_when_bare(&parents[..created]))
 }
 
 /// `doc` with `key` taken out, or `None` when a table that would hold it is not there: the file
@@ -7638,6 +7652,88 @@ mod tests {
                 "1",
                 false,
             ),
+            // The inline groups of a `[network]` are left out whole, whether the write created that
+            // table or found it; a `[network]` the write creates is read.
+            (
+                "[network]\nmode = \"deny\"\n",
+                "network.groups.g",
+                "[\"a.test\"]",
+                true,
+            ),
+            (
+                "[network.groups]\ng = [\"a.test\"]\n",
+                "network.groups.h",
+                "[\"b.test\"]",
+                true,
+            ),
+            (
+                "[network.groups]\ng = [\"a.test\"]\n",
+                "network.groups.g",
+                "[\"b.test\"]",
+                true,
+            ),
+            (
+                "[app.my]\ncmd = \"my\"\n[app.my.network]\nmode = \"deny\"\n",
+                "app.my.network.groups.g",
+                "[\"a.test\"]",
+                true,
+            ),
+            ("gpu = true\n", "network.groups.g", "[\"a.test\"]", false),
+            (
+                "[network]\nmode = \"deny\"\n",
+                r#"network.reserve."a.com".by"#,
+                "[\"git\"]",
+                false,
+            ),
+            (
+                "[app.my]\ncmd = \"my\"\n[app.my.network]\nmode = \"deny\"\n",
+                r#"app.my.network.reserve."a.com".by"#,
+                "[\"git\"]",
+                false,
+            ),
+            // A table the load reads, created by the write, whatever its name: a task named
+            // `groups`.
+            (
+                "[task.t]\ncmd = [\"true\"]\n",
+                "task.groups.cmdd",
+                "1",
+                false,
+            ),
+            (
+                "[app.my]\ncmd = \"my\"\n[app.my.task.t]\ncmd = [\"true\"]\n",
+                "app.my.task.groups.cmdd",
+                "1",
+                false,
+            ),
+            (
+                "[app.my]\ncmd = \"my\"\n",
+                "app.my.network.groups.g",
+                "[\"a.test\"]",
+                false,
+            ),
+            // A project's broker table names neither the socket nor the secret it is read with,
+            // and one the write creates for either alone binds nothing; one created for its
+            // `allow` is read.
+            (
+                "[broker.x]\nallow = [\"a\"]\n",
+                "broker.x.socket",
+                "/tmp/s.sock",
+                true,
+            ),
+            (
+                "[broker.x]\nallow = [\"a\"]\n",
+                "broker.x.secret",
+                "env://X",
+                true,
+            ),
+            ("gpu = true\n", "broker.x.socket", "/tmp/s.sock", true),
+            (
+                "[broker.y]\nallow = [\"a\"]\n",
+                "broker.x.secret",
+                "env://X",
+                true,
+            ),
+            ("gpu = true\n", "broker.x.allow", "[\"a\"]", false),
             // Keys a load reads, the second one in a file that did not read before the write.
             ("", "gpu", "true", false),
             ("gpu = 5\n", "gpu", "true", false),
@@ -7657,6 +7753,98 @@ mod tests {
         let p = doc_at(tmp.path(), "gpu = true\n");
         assert!(add(&p, "listy", "a").unwrap().ignored);
         assert!(!add(&p, "fs.deny", ".env").unwrap().ignored);
+    }
+
+    /// A write names, with the load's own note, what the role of its file leaves out whatever it
+    /// holds: each group declared inline under a `[network]`, a project's, an inline app's, a
+    /// profile's or the global config's, whatever the table's `mode`; and the `socket` and the
+    /// `secret` of a broker table anywhere but in the global config, where both are read.
+    #[test]
+    fn a_write_names_what_the_role_of_its_file_leaves_out() {
+        use super::super::{
+            apps::app_source, inline_group_ignored, project_broker_secret_ignored,
+            project_broker_socket_ignored,
+        };
+        let tmp = crate::testutil::TmpDir::new();
+        let _lock = crate::testutil::env_lock();
+        let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", tmp.path());
+        let project = doc_at(tmp.path(), "");
+        let file = crate::diag::visible_path(&project);
+        let group = "[\"a.test\"]";
+        for (start, key, value, said) in [
+            (
+                "[network]\nmode = \"deny\"\n",
+                "network.groups.g",
+                group,
+                inline_group_ignored(&file, "g"),
+            ),
+            (
+                "[network]\nmode = \"none\"\n",
+                "network.groups.g",
+                group,
+                inline_group_ignored(&file, "g"),
+            ),
+            (
+                "gpu = true\n",
+                "network.groups.g",
+                group,
+                inline_group_ignored(&file, "g"),
+            ),
+            (
+                "[network.groups]\ng = [\"a.test\"]\n",
+                "network.groups.h",
+                group,
+                inline_group_ignored(&file, "h"),
+            ),
+            (
+                "[app.my]\ncmd = \"my\"\n[app.my.network]\nmode = \"deny\"\n",
+                "app.my.network.groups.g",
+                group,
+                inline_group_ignored(&app_source(&file, "my"), "g"),
+            ),
+            (
+                "[broker.x]\nallow = [\"a\"]\n",
+                "broker.x.socket",
+                "/tmp/s.sock",
+                project_broker_socket_ignored(&file, "x"),
+            ),
+            (
+                "gpu = true\n",
+                "broker.x.secret",
+                "env://X",
+                project_broker_secret_ignored(&file, "x"),
+            ),
+        ] {
+            std::fs::write(&project, start).unwrap();
+            let written =
+                set(&project, key, value).unwrap_or_else(|e| panic!("{key} over {start:?}: {e}"));
+            assert_eq!(written.notes, [said], "{key} over {start:?}");
+        }
+        // The note sends the reader where a group is declared, the one place a load reads it.
+        let said = inline_group_ignored(&file, "g");
+        assert!(
+            said.contains("net-groups/g.toml") && said.contains("sbx net groups import"),
+            "{said}"
+        );
+        let profile = tmp.path().join("sbx/apps/my.toml");
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        std::fs::write(&profile, "cmd = \"true\"\n").unwrap();
+        let written = set(&profile, "network.groups.g", group).unwrap();
+        let shown = crate::diag::visible_path(&profile);
+        assert_eq!(written.notes, [inline_group_ignored(&shown, "g")]);
+        // The global config reads a broker's socket and secret, and no group of its own either.
+        let global = tmp.path().join("sbx/sbx.toml");
+        std::fs::write(&global, "").unwrap();
+        let shown = crate::diag::visible_path(&global);
+        for (key, value) in [
+            ("broker.x.socket", "/tmp/s.sock"),
+            ("broker.x.secret", "env://X"),
+        ] {
+            let written = set(&global, key, value).unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert!(written.notes.is_empty(), "{key}: {:?}", written.notes);
+        }
+        let written = set(&global, "network.groups.g", group).unwrap();
+        assert_eq!(written.notes, [inline_group_ignored(&shown, "g")]);
     }
 
     /// A write to a key whose value the load drops for its type, in a file that already held such a

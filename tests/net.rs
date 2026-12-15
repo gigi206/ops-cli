@@ -4866,6 +4866,136 @@ fn a_config_verb_does_not_wait_on_a_config_that_is_a_fifo() {
     }
 }
 
+/// A key-writing verb names, with the load's own note, what no load reads in the file it writes: a
+/// group declared inline under a `[network]`, the global config's, a profile's or a project's, and
+/// a project's broker `socket` or `secret`. It adds that the key applies once the file is trusted
+/// only where the write created a table the load reads, a `[network]`, or a key the load reads:
+/// under a table the file held, in the inline groups, or in a broker table created for its
+/// `socket` or its `secret` alone, the key is one the load ignores, as an unknown key is.
+#[test]
+fn a_config_write_names_a_group_or_a_broker_field_no_load_reads() {
+    const TRUST: &str = "applies only once";
+    let write = |fx: &Project, args: &[&str]| -> String {
+        let out = fx.cmd(args).output().expect("spawn sbx");
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{args:?}:\n{err}");
+        err
+    };
+    let naming = |err: &str, word: &str| err.lines().filter(|l| l.contains(word)).count();
+    let group = r#"["a.test"]"#;
+    let set = |key: &'static str, value: &'static str| vec!["config", "set", key, value, "-l"];
+    for (held, args, said, trust) in [
+        (
+            None,
+            set("network.groups.g", group),
+            "ignoring group `g`",
+            1,
+        ),
+        (
+            Some("gpu = true\n"),
+            set("network.groups.g", group),
+            "ignoring group `g`",
+            1,
+        ),
+        (
+            Some("[network]\nmode = \"deny\"\n"),
+            set("network.groups.g", group),
+            "ignoring group `g`",
+            0,
+        ),
+        (
+            Some("[network]\nmode = \"none\"\n"),
+            set("network.groups.g", group),
+            "ignoring group `g`",
+            0,
+        ),
+        (
+            Some("[network.groups]\ng = [\"a.test\"]\n"),
+            set("network.groups.h", group),
+            "ignoring group `h`",
+            0,
+        ),
+        (
+            Some("[network.groups]\ng = [\"a.test\"]\n"),
+            set("network.groups.g", r#"["b.test"]"#),
+            "ignoring group `g`",
+            0,
+        ),
+        (
+            Some("[broker.x]\nallow = [\"a\"]\n"),
+            set("broker.x.socket", "/tmp/s.sock"),
+            "ignoring `[broker.x] socket`",
+            0,
+        ),
+        (
+            Some("[broker.x]\nallow = [\"a\"]\n"),
+            set("broker.x.secret", "env://X"),
+            "ignoring `[broker.x] secret`",
+            0,
+        ),
+        (
+            Some("gpu = true\n"),
+            set("broker.x.socket", "/tmp/s.sock"),
+            "ignoring `[broker.x] socket`",
+            0,
+        ),
+        (
+            Some("gpu = true\n"),
+            set("broker.x.allow", r#"["a"]"#),
+            "is a security field",
+            1,
+        ),
+        (
+            Some("[network]\nmode = \"deny\"\n"),
+            set("network.alow", "x"),
+            "unknown key `alow`",
+            0,
+        ),
+    ] {
+        let fx = Project::new("net");
+        if let Some(held) = held {
+            fx.write_project(held);
+        }
+        let err = write(&fx, &args);
+        assert_eq!(naming(&err, said), 1, "{held:?} {args:?}:\n{err}");
+        assert_eq!(naming(&err, TRUST), trust, "{held:?} {args:?}:\n{err}");
+    }
+
+    // The global config reads a broker's socket and no group of its own, and a profile no group.
+    let fx = Project::new("net");
+    let dir = fx.config_home.path().join("sbx");
+    std::fs::create_dir_all(dir.join("apps")).unwrap();
+    std::fs::write(dir.join("sbx.toml"), "").unwrap();
+    std::fs::write(dir.join("apps/my.toml"), "cmd = \"true\"\n").unwrap();
+    for (args, said) in [
+        (
+            vec!["config", "set", "network.groups.g", group, "-g"],
+            "ignoring group `g`",
+        ),
+        (
+            vec![
+                "config",
+                "set",
+                "network.groups.g",
+                group,
+                "--app",
+                "my",
+                "-g",
+            ],
+            "ignoring group `g`",
+        ),
+    ] {
+        let err = write(&fx, &args);
+        assert_eq!(naming(&err, said), 1, "{args:?}:\n{err}");
+        assert!(err.contains("net-groups/g.toml"), "{args:?}:\n{err}");
+    }
+    let err = write(
+        &fx,
+        &["config", "set", "broker.x.socket", "/tmp/s.sock", "-g"],
+    );
+    assert!(!err.contains("sbx: note:"), "{err}");
+}
+
 /// `sbx config edit` says of the file an editor saved what a key-writing verb would say of it, as
 /// notes over an edit that succeeds. A fault the file held is named once, as refused as it stands,
 /// with the commands that repair it reaching the file edited, whether the edit kept it where it

@@ -844,8 +844,8 @@ fn an_apps_own_network_table_defines_no_group() {
     assert!(
         demo.warnings
             .iter()
-            .any(|w| w.contains("`groups` under `[network]`")),
-        "an app's groups table must be named: {:?}",
+            .any(|w| *w == inline_group_ignored("apps/demo.toml", "smuggled")),
+        "an app's groups table must be named, group by group: {:?}",
         demo.warnings
     );
     // The app keeps what it may have: the reference to the global group resolves, its own
@@ -889,7 +889,7 @@ fn a_project_net_groups_is_ignored_with_a_warning_even_when_trusted() {
     assert!(
         r.warnings
             .iter()
-            .any(|w| w.contains("`groups` under `[network]`") && w.contains("global config only")),
+            .any(|w| *w == inline_group_ignored(PROJECT_CONFIG, "evil")),
         "a project's [network.groups] must warn: {:?}",
         r.warnings
     );
