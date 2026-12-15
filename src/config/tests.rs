@@ -16867,6 +16867,127 @@ fn every_table_of_an_entry_names_the_key_it_does_not_know() {
     assert!(uses.iter().any(|w| w.starts_with(unclaimed)), "{uses:#?}");
 }
 
+/// A tool is one name over every table it is declared in: the source an app writes stands over a
+/// bundle's, and a later bundle's over an earlier one's, whether each is a `[packages]` line or a
+/// `[flakes]` table. What is replaced says nothing, the table that held its `resolve` included, and
+/// what still dresses the source that stands is kept. A resolver table its own bundle never called
+/// for is that bundle's mistake, and is named as one.
+#[test]
+fn a_tool_is_replaced_by_name_over_every_table() {
+    use crate::testutil::{EnvVar, TmpDir, env_lock};
+    let _lock = env_lock();
+    let (cfg_home, data, state, proj) =
+        (TmpDir::new(), TmpDir::new(), TmpDir::new(), TmpDir::new());
+    let _cfg = EnvVar::set("XDG_CONFIG_HOME", cfg_home.path());
+    let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+    let _state = EnvVar::set("XDG_STATE_HOME", state.path());
+    let apps = cfg_home.path().join("sbx/apps");
+    let bundles = cfg_home.path().join("sbx/bundles");
+    std::fs::create_dir_all(&apps).unwrap();
+    std::fs::create_dir_all(&bundles).unwrap();
+
+    let line = |source: &str| format!("[packages]\nx = \"{source}\"\n");
+    let flake = |whose: &str| format!("[flakes.x]\nflake = \"{{ }}\"\nattr = \"{whose}\"\n");
+    let table = |label: &str, whose: &str, decor: &str| {
+        format!("[{label}.x]\nresolve = [\"{whose}\"]\n{decor}\n")
+    };
+    let libs = "libs = [\"zlib\"]";
+    // What the lower side declares, what the higher one does, the source that stands with the
+    // decoration it keeps, and what is said of the tool.
+    let mut cases: Vec<(String, String, String, &str)> = vec![
+        (flake("low"), line("nix:y"), "nix:y".into(), ""),
+        (line("nix:y"), flake("high"), "flake:high".into(), ""),
+        (flake("low"), flake("high"), "flake:high".into(), ""),
+        (
+            line("nix:y") + &flake("low"),
+            line("nix:z"),
+            "nix:z".into(),
+            "",
+        ),
+    ];
+    for (label, url) in [
+        ("tarball", "tarball:https://example.com/x.tar.gz"),
+        ("deb", "deb:https://example.com/x.deb"),
+        ("appimage", "appimage:https://example.com/x.AppImage"),
+        ("binary", "binary:https://example.com/x"),
+    ] {
+        let resolved = line(&format!("{label}:resolve"));
+        let bare = resolved.clone() + &table(label, "low", "");
+        let low = resolved.clone() + &table(label, "low", libs);
+        let other = if label == "deb" { "tarball" } else { "deb" };
+        let moved = line(&format!("{other}:resolve")) + &table(other, "high", "");
+        cases.extend([
+            (low.clone(), line("nix:y"), "nix:y".into(), ""),
+            (low.clone(), flake("high"), "flake:high".into(), ""),
+            (low.clone(), moved, format!("{other}:high"), ""),
+            (low.clone(), resolved, format!("{label}:low zlib"), ""),
+            (
+                low.clone(),
+                table(label, "high", ""),
+                format!("{label}:high"),
+                "",
+            ),
+            (low, line(url), format!("{url} zlib"), ""),
+            (bare, line(url), url.to_string(), ""),
+            (
+                table(label, "low", ""),
+                line("nix:y"),
+                "nix:y".into(),
+                "no matching",
+            ),
+            (
+                line("nix:y") + &table(label, "low", ""),
+                line("nix:z"),
+                "nix:z".into(),
+                "no matching",
+            ),
+        ]);
+        if label != "binary" {
+            let low = line(&format!("{label}:resolve")) + &table(label, "low", "main = \"bin/x\"");
+            cases.push((low, line(url), format!("{url} bin/x"), ""));
+        }
+    }
+    for (low, high, stands, said) in cases {
+        for over in ["an app", "a later bundle"] {
+            let (own, second) = match over {
+                "an app" => (high.as_str(), ""),
+                _ => ("", high.as_str()),
+            };
+            std::fs::write(bundles.join("b1.toml"), &low).unwrap();
+            std::fs::write(bundles.join("b2.toml"), second).unwrap();
+            let app = format!("cmd = [\"true\"]\nuse = [\"b1\", \"b2\"]\n{own}");
+            std::fs::write(apps.join("p.toml"), app).unwrap();
+            let resolved = crate::config::load(proj.path());
+            let app = &resolved.apps["p"];
+            let what = format!("{over}:\n{low}--\n{high}{:#?}", app.warnings);
+            let found = pkg(&app.packages, "x").unwrap_or_else(|| panic!("{what}"));
+            let source = match &found.backend {
+                Backend::TarballResolve { command }
+                | Backend::DebResolve { command }
+                | Backend::AppImageResolve { command }
+                | Backend::BinaryResolve { command } => command.join(" "),
+                other => other.locator().to_string(),
+            };
+            let mut shown = format!("{}:{source}", found.backend.label());
+            for decor in found.libs.iter().chain([&found.main]) {
+                if !decor.is_empty() {
+                    shown = format!("{shown} {decor}");
+                }
+            }
+            assert_eq!(shown, stands, "{what}");
+            match said {
+                "" => assert!(app.warnings.is_empty(), "{what}"),
+                said => assert!(
+                    app.warnings.len() == 1
+                        && app.warnings[0].starts_with("bundle `b1`: ")
+                        && app.warnings[0].contains(said),
+                    "{what}"
+                ),
+            }
+        }
+    }
+}
+
 /// What a bundle brings an app is named by the bundle when the loader ignores a key of it or
 /// drops it, in the app's notes, at both app layers: a host secret's unknown key and its drop (in
 /// both table forms), a task's unknown key, an `inject` entry's, and the task's drop. The same

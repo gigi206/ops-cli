@@ -370,8 +370,10 @@ flake is local content you authored, and building local content host-side is exa
 `bin/` is prepended to `PATH`, and the out-link is keyed by the source's **content hash**, so
 **editing the flake in the config rebuilds** at the next launch while an unchanged flake reuses the
 warm build. It is folded into the same tool set as
-`[packages]` (the name is the merge key), so a name declared in both `[packages]` and `[flakes]` is
-a mistake: sbx warns and the inline flake wins.
+`[packages]` (the name is the merge key), so a name declared in both `[packages]` and `[flakes]` of
+one file is a mistake: sbx warns and the inline flake wins. From one layer to the next, and from a
+[bundle](bundles) to the app that uses it, either one replaces the other: an app's `[packages]` line
+stands over the inline flake its bundle declares under that name.
 
 A dedicated section (not a `[packages]` value) because a full `flake.nix` is a bulky multiline
 string, and TOML forbids adding scalar keys to `[packages]` once one of its subtables is opened.

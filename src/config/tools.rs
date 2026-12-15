@@ -817,7 +817,7 @@ const BINARY_RESOLVE_SENTINEL: &str = "binary:resolve";
 
 /// Whether a `[packages]` value says that the table of its name holds the command that finds it,
 /// rather than naming a source itself.
-fn is_resolve_sentinel(value: &str) -> bool {
+pub(super) fn is_resolve_sentinel(value: &str) -> bool {
     [
         TARBALL_RESOLVE_SENTINEL,
         DEB_RESOLVE_SENTINEL,
@@ -825,6 +825,14 @@ fn is_resolve_sentinel(value: &str) -> bool {
         BINARY_RESOLVE_SENTINEL,
     ]
     .contains(&value)
+}
+
+/// Whether a `[packages]` value names a source of the backend `label`, its `<label>:resolve` form
+/// included: the packages a `[<label>.<name>]` table has something to say of.
+pub(super) fn is_of_backend(value: &str, label: &str) -> bool {
+    value
+        .split_once(':')
+        .is_some_and(|(prefix, _)| prefix == label)
 }
 
 /// The injection-free URL charset every fetched source is held to: the unreserved set plus the

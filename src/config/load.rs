@@ -2412,9 +2412,59 @@ fn shadowed_task_note(name: &str, dropped: &RawTask, kept: &RawTask) -> String {
     )
 }
 
+/// Takes out of `lower` what it declares of each tool named by `packages` or `flakes`, the lines
+/// and the inline flakes of what is folded over it. A tool is one name over both: merged table by
+/// table, a `[flakes]` table would outlive the `[packages]` line that replaces it, and a layer
+/// reads the flake first ([`super::tools::apply_tools`]).
+///
+/// The resolver table a replaced line called for goes with it, unless the line that stands is of
+/// the same backend: its `libs` and `main` dress that package however it is located, and only its
+/// `resolve` is left with nothing to find. A table no line of `lower` called for is kept, for the
+/// loader to name.
+fn yield_tools(
+    lower: &mut RawBundle,
+    packages: &BTreeMap<String, String>,
+    flakes: &BTreeMap<String, schema::RawInlineFlake>,
+) {
+    for name in packages.keys().chain(flakes.keys()) {
+        lower.flakes.remove(name);
+        let Some(replaced) = lower.packages.remove(name) else {
+            continue;
+        };
+        let stands = match flakes.contains_key(name) {
+            true => None,
+            false => packages.get(name),
+        };
+        for (label, tables) in [
+            ("tarball", &mut lower.tarball),
+            ("deb", &mut lower.deb),
+            ("appimage", &mut lower.appimage),
+            ("binary", &mut lower.binary),
+        ] {
+            let alike = stands.filter(|line| super::tools::is_of_backend(line, label));
+            if !super::tools::is_of_backend(&replaced, label)
+                || alike.is_some_and(|line| super::tools::is_resolve_sentinel(line))
+            {
+                continue;
+            }
+            match tables.get_mut(name) {
+                Some(table)
+                    if alike.is_some() && !(table.libs.is_empty() && table.main.is_empty()) =>
+                {
+                    table.resolve.clear();
+                }
+                _ => {
+                    tables.remove(name);
+                }
+            }
+        }
+    }
+}
+
 /// Merge `higher` onto `acc` with `higher` winning per key — the "a later `use` entry overrides an
-/// earlier one" half of the fold.
+/// earlier one" half of the fold. A tool is won by name over every table ([`yield_tools`]).
 fn absorb_bundle(acc: &mut RawBundle, higher: RawBundle, notes: &mut Vec<String>) {
+    yield_tools(acc, &higher.packages, &higher.flakes);
     acc.packages.extend(higher.packages);
     acc.accepts_fresh_releases
         .extend(higher.accepts_fresh_releases);
@@ -2478,7 +2528,7 @@ fn absorb_bundle(acc: &mut RawBundle, higher: RawBundle, notes: &mut Vec<String>
 /// egress entries the app has no table to take, for [`settle_bundles`] to weigh.
 fn fold_bundle_into_app(
     app: &mut RawApp,
-    acc: RawBundle,
+    mut acc: RawBundle,
     mut origin: FoldOrigin,
     notes: &mut Vec<String>,
     layer: FoldLayer,
@@ -2487,6 +2537,7 @@ fn fold_bundle_into_app(
         .0
         .retain(|(field, key), _| !declares(app, *field, key));
     app.folded = origin;
+    yield_tools(&mut acc, &app.packages, &app.flakes);
     for (k, v) in acc.packages {
         app.packages.entry(k).or_insert(v);
     }
