@@ -4295,19 +4295,16 @@ fn parse_tcp_endpoint(endpoint: &str) -> Result<BrokerTarget, String> {
 
 /// Name each key a `[broker.<name>]` table carries that sbx does not know: the load's note, from
 /// the global config and from a project, and the one a write that introduces such a key prints
-/// ([`unknown_key_notes`]). The key and the table's name are written as [`crate::diag::visible`]
-/// writes them, so one that carries a line break cannot start a line.
+/// ([`unknown_key_notes`]).
 fn warn_unknown_broker_keys(
     warnings: &mut Vec<String>,
     source: &str,
     name: &str,
     table: &schema::RawBrokerConfig,
 ) {
-    let name = crate::diag::visible(name);
     for key in table.rest.keys() {
         warnings.push(format!(
-            "{source}: ignoring unknown key `{}` in `[broker.{name}]`",
-            crate::diag::visible(key)
+            "{source}: ignoring unknown key `{key}` in `[broker.{name}]`"
         ));
     }
 }

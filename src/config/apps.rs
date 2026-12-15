@@ -1228,8 +1228,7 @@ pub(super) fn app_source(file: &str, name: &str) -> String {
 /// Name what an `[apps]` table carries that is not applied: in the `global` config the whole table,
 /// read from a project's config only, and in a project each key the table and its `[apps.network]`
 /// do not take. The load's notes, and the ones a write that introduces such a key prints
-/// ([`super::unknown_key_notes`]). A key is written as [`crate::diag::visible`] writes it, so one
-/// that carries a line break cannot start a line.
+/// ([`super::unknown_key_notes`]).
 pub(super) fn warn_apps_section(
     warnings: &mut Vec<String>,
     source: &str,
@@ -1246,17 +1245,15 @@ pub(super) fn warn_apps_section(
     }
     for key in section.rest.keys() {
         warnings.push(format!(
-            "{source}: ignoring unknown key `{}` under `[apps]` — sbx does not know this \
-             field (check the spelling)",
-            crate::diag::visible(key)
+            "{source}: ignoring unknown key `{key}` under `[apps]` — sbx does not know this \
+             field (check the spelling)"
         ));
     }
     for key in section.network.iter().flat_map(|table| table.rest.keys()) {
         warnings.push(format!(
-            "{source}: ignoring `{}` under `[apps.network]` — only `allow`, `deny` and \
+            "{source}: ignoring `{key}` under `[apps.network]` — only `allow`, `deny` and \
              `mute` are added to every app; an app's posture is its own, set in its profile or in \
-             `[app.<name>.network]`",
-            crate::diag::visible(key)
+             `[app.<name>.network]`"
         ));
     }
 }

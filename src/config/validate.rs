@@ -881,8 +881,7 @@ fn replaced_deny_fact(source_label: &str, whose: &str, whom: &str, entries: &[St
 }
 
 /// Name each key a `[network]` table carries that sbx does not know: the load's note, and the one a
-/// write that introduces such a key prints ([`super::unknown_key_notes`]). The key is written as
-/// [`crate::diag::visible`] writes it, so one that carries a line break cannot start a line.
+/// write that introduces such a key prints ([`super::unknown_key_notes`]).
 pub(super) fn warn_unknown_network_keys(
     warnings: &mut Vec<String>,
     source_label: &str,
@@ -890,9 +889,8 @@ pub(super) fn warn_unknown_network_keys(
 ) {
     for key in table.rest.keys() {
         warnings.push(format!(
-            "{source_label}: ignoring unknown key `{}` under `[network]` — sbx does not know \
-             this field (check the spelling; a newer sbx's fields are ignored here on purpose)",
-            crate::diag::visible(key)
+            "{source_label}: ignoring unknown key `{key}` under `[network]` — sbx does not know \
+             this field (check the spelling; a newer sbx's fields are ignored here on purpose)"
         ));
     }
 }
