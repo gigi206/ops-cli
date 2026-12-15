@@ -5219,6 +5219,10 @@ pub(crate) fn group_refs<'a>(entries: impl Iterator<Item = &'a String>) -> Vec<S
     names
 }
 
+/// What a `deny` rule left out of its list costs, said by the load ([`classify_entries`]) and by
+/// the write that refuses one.
+const DENY_LEFT_OUT: &str = "a launch stops rather than deny nothing for it";
+
 /// Classify the entries of one egress list (`allow`, `deny`, or `mute`), expanding a leading
 /// `@<name>` into the rules of that named group (from `[network.groups]`). A malformed entry is
 /// left out with a note that names which list it was in, and it is classified *as* that list, so a
@@ -5246,7 +5250,7 @@ fn classify_entries(
     let list = slot.label();
     let restricts = matches!(slot, Slot::Deny | Slot::Reserve);
     let cost = match slot {
-        Slot::Deny => "a launch stops rather than deny nothing for it".to_string(),
+        Slot::Deny => DENY_LEFT_OUT.to_string(),
         Slot::Reserve => "a launch stops rather than leave it open to every program".to_string(),
         _ => format!(
             "the entry is ignored, so nothing is {} for it",

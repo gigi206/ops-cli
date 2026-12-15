@@ -1741,13 +1741,19 @@ pub(crate) fn admit_egress_rule(rule: &str, slot: crate::allowlist::Slot) -> Res
         .map_err(|e| format!("invalid rule {rule:?}: {}", crate::sandbox::sanitize(&e)))
 }
 
-/// A resolver's own drop warning as the refusal an edit reports. The warning already names the
-/// entry and the reason, so it is reused rather than restated: what is stripped is the empty
-/// source label [`layer_faults`] passes and the "ignoring" the loader leads with, which a refusal
-/// contradicts — nothing is ignored here, the write does not happen.
+/// What a resolver said of a value, as the refusal of an edit quotes it. The resolver already names
+/// the entry and the reason, so its words are reused rather than restated: what is stripped is the
+/// empty source label [`layer_faults`] passes and the "ignoring" the loader leads with, which a
+/// refusal contradicts — nothing is ignored here, the write does not happen.
+fn resolver_words(said: &str) -> &str {
+    let said = said.trim_start_matches(':').trim();
+    said.strip_prefix("ignoring ").unwrap_or(said)
+}
+
+/// A resolver's own drop warning as the refusal an edit reports ([`resolver_words`]). A value a
+/// launch stops on is not one the load drops, and its refusal already says the launch stops.
 fn dropped_fault(dropped: &str) -> String {
-    let why = dropped.trim_start_matches(':').trim();
-    let why = why.strip_prefix("ignoring ").unwrap_or(why);
+    let why = resolver_words(dropped);
     format!("{why} — it would be dropped at load, and the value never applied")
 }
 
@@ -3185,7 +3191,8 @@ fn egress_list_faults(
         (crate::allowlist::Slot::Mute, mute),
     ] {
         for entry in entries {
-            faults.extend(admit_egress_rule(entry, slot).err().map(rule_dropped));
+            let refused = admit_egress_rule(entry, slot).err();
+            faults.extend(refused.map(|why| rule_left_out(&why, slot)));
         }
     }
     let mut dropped = Vec::new();
@@ -3199,9 +3206,13 @@ fn egress_list_faults(
     faults
 }
 
-/// The refusal of a rule the loader would drop for `why`.
-fn rule_dropped(why: String) -> String {
-    format!("{why} — it would be dropped at load, and the rule never applied")
+/// The refusal of a rule the loader would leave out of the list of `slot` for `why`: a launch stops
+/// on a `deny` left out ([`super::DENY_LEFT_OUT`]), where one of another list is only dropped.
+fn rule_left_out(why: &str, slot: crate::allowlist::Slot) -> String {
+    match slot {
+        crate::allowlist::Slot::Deny => format!("{why} — {}", super::DENY_LEFT_OUT),
+        _ => format!("{why} — it would be dropped at load, and the rule never applied"),
+    }
 }
 
 /// A group file's entries, each held to the rule the loader reads it by ([`super::group_rule`]):
@@ -3211,7 +3222,8 @@ fn group_entry_faults(group: &super::schema::RawGroupFile) -> Vec<String> {
     group
         .entries
         .iter()
-        .filter_map(|entry| super::group_rule(entry).err().map(rule_dropped))
+        .filter_map(|entry| super::group_rule(entry).err())
+        .map(|why| rule_left_out(&why, crate::allowlist::Slot::Allow))
         .collect()
 }
 
@@ -3316,14 +3328,9 @@ fn entry_faults(raw: &super::schema::RawConfig) -> Vec<String> {
     }
     let apps = raw.app.values().filter_map(|a| a.forward.as_ref());
     for entry in raw.forward.iter().chain(apps).flatten() {
-        let mut warnings = Vec::new();
-        if super::parse_forward_entry(&mut warnings, "", entry).is_none() {
-            // The resolver's warning already names the entry and why it is wrong; strip the empty
-            // source prefix it leads with so the edit error reads as one sentence.
-            let why = warnings.pop();
-            let why = why.as_deref().unwrap_or("invalid `forward` entry");
-            faults.push(why.trim_start_matches(": ").to_string());
-        }
+        let mut dropped = Vec::new();
+        let _ = super::parse_forward_entry(&mut dropped, "", entry);
+        faults.extend(dropped_faults(&dropped));
     }
     // A bare-string `binds` entry carrying `:ro`/`:rw`. That suffix is the *command line's*
     // spelling — `sbx run --bind /data:rw` takes it apart — and a config file does not read it: a
@@ -3549,7 +3556,8 @@ fn known_value_faults(raw: &super::schema::RawConfig) -> Vec<String> {
         let _ = super::validate::validate_mise_engine(&mut dropped, "", engine.clone());
     }
     dropped.retain(|note| note.trim_start_matches(':').trim().starts_with("ignoring "));
-    dropped_faults(&refused)
+    let refused = refused.iter().map(|said| resolver_words(said).to_string());
+    refused
         .chain(dropped_faults(&replaced))
         .chain(dropped_faults(&dropped))
         .collect()
@@ -6068,6 +6076,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A value a launch stops on is refused at the write as one it stops on, in a layer, an inline
+    /// app and a profile, and for a rule of a bundle too: an unknown posture, a `deny` rule and a
+    /// reservation that cannot be read. A rule whose list only widens is refused as dropped, which
+    /// is what the load does with it.
+    #[test]
+    fn a_value_a_launch_stops_on_is_not_said_to_be_dropped() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let layer = home.path().join(".sbx.toml");
+        let profile = home.path().join("sbx/apps/p.toml");
+        let bundle = home.path().join("sbx/bundles/b.toml");
+        for file in [&profile, &bundle] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        }
+        let stops = [
+            ("network.mode", "zz", "unknown network mode `zz`"),
+            ("network", "zz", "unknown network policy `zz`"),
+            ("proc.mode", "zz", "unknown proc mode `zz`"),
+            ("gui", "zz", "unknown gui posture `zz`"),
+            ("network.deny", "[\"*\"]", "invalid rule \"*\""),
+            ("network.reserve.\"a.b\".by", "[]", "reserve entry `a.b`"),
+        ];
+        let drops = [
+            ("network.allow", "[\"*\"]", "invalid rule \"*\""),
+            ("network.mute", "[\"a!!\"]", "invalid rule \"a!!\""),
+            ("notify", "zz", "unknown notify mode `zz`"),
+            ("forward", "[\"x:y\"]", "`forward` entry `x:y`"),
+        ];
+        let refused = |path: &Path, head: &str, key: &str, value: &str, why: &str| {
+            std::fs::write(path, head).unwrap();
+            let said = set(path, key, value).expect_err(key).to_string();
+            assert!(said.contains(why) && !said.contains("ignoring"), "{said}");
+            said
+        };
+        for (path, prefix, head) in [
+            (&layer, "", "gpu = true\n"),
+            (&layer, "app.my.", "[app.my]\ncmd = \"x\"\n"),
+            (&profile, "", "cmd = \"x\"\n"),
+        ] {
+            for (key, value, why) in stops {
+                let said = refused(path, head, &format!("{prefix}{key}"), value, why);
+                let stops = said.contains("a launch stops rather than");
+                assert!(stops && !said.contains("dropped at load"), "{said}");
+            }
+            for (key, value, why) in drops {
+                let said = refused(path, head, &format!("{prefix}{key}"), value, why);
+                let dropped = said.contains("it would be dropped at load");
+                assert!(dropped && !said.contains("launch stops"), "{said}");
+            }
+        }
+        let head = "packages = { jq = \"nix:jq\" }\n";
+        let said = refused(&bundle, head, "deny", "[\"*\"]", "invalid rule \"*\"");
+        assert!(
+            said.contains("a launch stops rather than deny nothing for it"),
+            "{said}"
+        );
+        let said = refused(&bundle, head, "allow", "[\"*\"]", "invalid rule \"*\"");
+        assert!(said.contains("it would be dropped at load"), "{said}");
     }
 
     /// A value the load replaces with a stricter one, for want of reading it, is refused at the
