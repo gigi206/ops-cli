@@ -1709,6 +1709,44 @@ fn net_pending_all_rejects_a_stray_id_a_scope_without_save_and_a_file_scope() {
     );
 }
 
+/// No answer saves into a `-c` file: the rule verbs write the project's config or the global one.
+/// It is refused before the session is asked anything, since an answer cannot be taken back, and
+/// without a `--save` the refusal does not send the user to one that is refused too.
+#[test]
+fn an_answer_that_names_a_file_to_save_into_is_refused_before_it_lands() {
+    let fx = Project::new("net");
+    let file = fx.scratch().join("x.toml");
+    let file = file.to_str().expect("a UTF-8 fixture path");
+    let pid = std::process::id();
+    let id = format!("{pid}.1");
+    let session = StandIn::serve(&fx, pid, &["pong\n"]);
+    for verb in ["allow", "deny"] {
+        for args in [
+            &[&id, "--save"][..],
+            &[&id],
+            &["--all", "--save"],
+            &["--all"],
+        ] {
+            let args = [&["net", "pending", verb, "-c", file][..], args].concat();
+            let out = fx.run(&args);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+            assert!(
+                err.contains("not `-c <file>`") && !err.contains("add `--save`"),
+                "{args:?}: {err}"
+            );
+            assert!(out.stdout.is_empty(), "{args:?}: {:?}", out.stdout);
+        }
+    }
+    // The one reply is still there for a probe, so no run reached the session.
+    let socket = format!("sbx/egress/control-{pid}.sock");
+    let mut probe =
+        std::os::unix::net::UnixStream::connect(fx.data_home.path().join(socket)).unwrap();
+    std::io::Write::write_all(&mut probe, b"PROBE\n").unwrap();
+    std::io::Read::read_to_end(&mut probe, &mut Vec::new()).unwrap();
+    assert_eq!(session.asked(), ["PROBE"]);
+}
+
 #[test]
 fn net_pending_all_save_local_refuses_an_untrusted_project_before_draining() {
     let fx = Project::new("net");

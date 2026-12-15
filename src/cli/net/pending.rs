@@ -605,6 +605,23 @@ pub(super) fn net_pending_answer(
         .map(|(_, a)| a.clone())
         .collect();
 
+    let parsed = match split_scope_without_trust(&rest) {
+        Ok(p) => p,
+        Err(e) => {
+            diag::error(&format!("sbx: {e}"));
+            return ExitCode::from(2);
+        }
+    };
+    // No answer saves into a `-c` file, as no rule verb writes one. Refused here, before any
+    // session is asked, since an answer cannot be taken back once the save is refused.
+    if matches!(parsed.scope, config::manage::Scope::File(_)) {
+        diag::error(&format!(
+            "sbx: `sbx net pending {verb}` takes --local or --global (with `--save`), \
+             not `-c <file>`"
+        ));
+        return ExitCode::from(2);
+    }
+
     // `--all` drains every parked request across every reachable session (or, with `--app <name>`,
     // that one app's session(s)). With `--save` it also persists a rule per answered host; the drain
     // is then scoped to match the save target — `--local` (the default) writes the *current project's*
@@ -612,13 +629,6 @@ pub(super) fn net_pending_answer(
     // unambiguous (it can never answer one project's requests into another's config). Without `--save`,
     // a scope flag is meaningless (there is no file to write), so it is refused.
     if all {
-        let parsed = match split_scope_without_trust(&rest) {
-            Ok(p) => p,
-            Err(e) => {
-                diag::error(&format!("sbx: {e}"));
-                return ExitCode::from(2);
-            }
-        };
         if !parsed.positionals.is_empty() {
             diag::error(
                 "sbx: `--all` answers every parked request and takes no id \
@@ -636,20 +646,13 @@ pub(super) fn net_pending_answer(
         }
         if parsed.scope_explicit {
             diag::error(
-                "sbx: `--all` without `--save` takes no scope (--local/--global/-c) — add `--save` \
+                "sbx: `--all` without `--save` takes no scope (--local/--global) — add `--save` \
                  to persist a rule per host, or use `--app <name>` to limit the drain to one app",
             );
             return ExitCode::from(2);
         }
         return net_pending_answer_all(verdict, session, parsed.app.as_deref());
     }
-    let parsed = match split_scope_without_trust(&rest) {
-        Ok(p) => p,
-        Err(e) => {
-            diag::error(&format!("sbx: {e}"));
-            return ExitCode::from(2);
-        }
-    };
     let id = match parsed.positionals.as_slice() {
         [id] => id.as_str(),
         [_, extra, ..] => {
@@ -675,15 +678,13 @@ pub(super) fn net_pending_answer(
         ));
         return ExitCode::from(2);
     };
-    // A *config* scope (--global / -c) without `--save` is meaningless — there is no rule to write, so
+    // A *config* scope (--global) without `--save` is meaningless — there is no rule to write, so
     // flag it rather than silently ignore it. `--local` is the `split_scope` default, so a bare oneshot
     // does not trip it. `--app` is deliberately *not* here: it doubles as a session scope, so it is
     // honored without `--save` too (a natural carry-over from `sbx net pending -a <app>`) and validated
     // against the id below.
     if !save && !matches!(parsed.scope, config::manage::Scope::Local) {
-        diag::error(
-            "sbx: --global/-c only applies with --save (it names where to persist the rule)",
-        );
+        diag::error("sbx: --global only applies with --save (it names where to persist the rule)");
         return ExitCode::from(2);
     }
 
@@ -1086,7 +1087,8 @@ fn drain_scope_note(local: bool, app: Option<&str>) -> String {
 /// so it drains only that project's sessions — never machine-wide — which is what makes a bulk local
 /// save unambiguous (one project's requests can never land in another's config). `--global` writes the
 /// one global file and so may drain across projects; `-a <app>` narrows by app and composes with the
-/// project scope. The drain is irreversible, so a `--local` save pre-flights the trust gate first.
+/// project scope. The drain is irreversible, so a `--local` save pre-flights the trust gate first,
+/// and the caller has refused a `-c` scope, which no rule write takes.
 fn net_pending_drain_and_save(
     verdict: sandbox::control::Verdict,
     session: bool,
@@ -1098,10 +1100,6 @@ fn net_pending_drain_and_save(
         sandbox::control::Verdict::Allow => (EgressList::Allow, "allow", "allowed"),
         sandbox::control::Verdict::Deny => (EgressList::Deny, "deny", "denied"),
     };
-    if matches!(scope, Scope::File(_)) {
-        diag::error("sbx: `--all --save` takes --local or --global, not `-c <file>`");
-        return ExitCode::from(2);
-    }
     let local = matches!(scope, Scope::Local);
 
     let data_dir = match egress_dir_or_fail() {
