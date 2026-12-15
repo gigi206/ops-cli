@@ -104,6 +104,7 @@ pub(super) fn config_get(args: &[OsString]) -> ExitCode {
             Ok(t) => t,
             Err(code) => return code,
         };
+    let reach = config::manage::Reach::of(&scope, app.as_deref(), &path);
     match config::manage::get(&path, &key) {
         Ok(Some(v)) => {
             outln!("{}", get_output(&v, std::io::stdout().is_terminal()));
@@ -118,7 +119,10 @@ pub(super) fn config_get(args: &[OsString]) -> ExitCode {
             ExitCode::from(1)
         }
         Err(e) => {
-            diag::error(&format!("sbx: config: {e}"));
+            diag::error(&format!(
+                "sbx: config: {}",
+                reach.commands_in(&e.to_string())
+            ));
             ExitCode::FAILURE
         }
     }
@@ -219,6 +223,7 @@ struct Attested<'a> {
 fn admit_config_write(
     verb: &str,
     path: &Path,
+    reach: &config::manage::Reach,
     gated: bool,
     trust_flag: bool,
     store_dir: Option<&Path>,
@@ -272,10 +277,10 @@ fn admit_config_write(
             "sbx: config {verb}: {shown} {why} — `--trust` blesses the whole file, \
              including what you have not read"
         ));
-        diag::hint(&format!(
+        diag::hint(&reach.commands_in(&format!(
             "       review it and run `sbx trust {shown}`, then retry — or use \
              `sbx config edit --trust`, which shows what trusting it grants before it trusts it"
-        ));
+        )));
         return Err(ExitCode::from(2));
     }
     let admission = trust_flag.then(|| config::manage::admit_write(path, read));
@@ -396,9 +401,10 @@ pub(super) fn config_set(args: &[OsString]) -> ExitCode {
             Ok(t) => t,
             Err(code) => return code,
         };
+    let reach = config::manage::Reach::of(&scope, app.as_deref(), &path);
     let store_dir = trust::default_store_dir();
     let (was_trusted, admitted_mise, _admission) =
-        match admit_config_write("set", &path, gated, trust, store_dir.as_deref()) {
+        match admit_config_write("set", &path, &reach, gated, trust, store_dir.as_deref()) {
             Ok(t) => t,
             Err(code) => return code,
         };
@@ -421,7 +427,7 @@ pub(super) fn config_set(args: &[OsString]) -> ExitCode {
             let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
             outln!("{}", render_config_write(verb, &key, &path, &pal));
             for note in &written.notes {
-                diag::note(note);
+                diag::note(&reach.commands_in(note));
             }
             launch.note_introduced(&written.text);
             report_write_trust(
@@ -439,7 +445,10 @@ pub(super) fn config_set(args: &[OsString]) -> ExitCode {
             )
         }
         Err(e) => {
-            diag::error(&format!("sbx: config: {e}"));
+            diag::error(&format!(
+                "sbx: config: {}",
+                reach.commands_in(&e.to_string())
+            ));
             ExitCode::FAILURE
         }
     }
@@ -587,9 +596,10 @@ pub(super) fn config_list_edit(args: &[OsString], op: ListEdit) -> ExitCode {
             Ok(t) => t,
             Err(code) => return code,
         };
+    let reach = config::manage::Reach::of(&scope, app.as_deref(), &path);
     let store_dir = trust::default_store_dir();
     let (was_trusted, admitted_mise, _admission) =
-        match admit_config_write(verb, &path, gated, trust, store_dir.as_deref()) {
+        match admit_config_write(verb, &path, &reach, gated, trust, store_dir.as_deref()) {
             Ok(t) => t,
             Err(code) => return code,
         };
@@ -611,7 +621,7 @@ pub(super) fn config_list_edit(args: &[OsString], op: ListEdit) -> ExitCode {
                 render_list_edit(done, preposition, entry, &key, &path, &pal)
             );
             for note in &written.notes {
-                diag::note(note);
+                diag::note(&reach.commands_in(note));
             }
             launch.note_introduced(&written.text);
             report_write_trust(
@@ -638,7 +648,10 @@ pub(super) fn config_list_edit(args: &[OsString], op: ListEdit) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            diag::error(&format!("sbx: config: {e}"));
+            diag::error(&format!(
+                "sbx: config: {}",
+                reach.commands_in(&e.to_string())
+            ));
             ExitCode::FAILURE
         }
     }
@@ -673,9 +686,10 @@ pub(super) fn config_unset(args: &[OsString]) -> ExitCode {
             Ok(t) => t,
             Err(code) => return code,
         };
+    let reach = config::manage::Reach::of(&scope, app.as_deref(), &path);
     let store_dir = trust::default_store_dir();
     let (was_trusted, admitted_mise, _admission) =
-        match admit_config_write("unset", &path, gated, trust, store_dir.as_deref()) {
+        match admit_config_write("unset", &path, &reach, gated, trust, store_dir.as_deref()) {
             Ok(t) => t,
             Err(code) => return code,
         };
@@ -706,7 +720,10 @@ pub(super) fn config_unset(args: &[OsString]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            diag::error(&format!("sbx: config: {e}"));
+            diag::error(&format!(
+                "sbx: config: {}",
+                reach.commands_in(&e.to_string())
+            ));
             ExitCode::FAILURE
         }
     }

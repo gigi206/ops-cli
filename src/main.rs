@@ -1349,6 +1349,8 @@ struct RuleWrite<'a> {
     app_key: Option<&'a str>,
     /// How to name the destination to the user; already carries the app, if any.
     target: String,
+    /// The flags a command a refusal of the write recommends needs to reach the same file.
+    reach: config::manage::Reach,
     /// The trust store and the covered files (mise, sops) the gate read, and by its presence the
     /// gate itself: `Some` for a `--local` project write (which must be re-trusted after the edit),
     /// `None` for a global config or an app profile, both trusted by location.
@@ -1469,6 +1471,7 @@ fn open_rule_write<'a>(
     };
 
     Ok(RuleWrite {
+        reach: config::manage::Reach::of(scope, app, &path),
         path,
         app_key,
         target,
@@ -1608,11 +1611,12 @@ fn persist_egress_rule(
         app_key,
         target,
         store,
+        reach,
     } = open_rule_write("net", verb, NO_TRUST_STORE_ON_ADD, true, scope, app, base)?;
     let gated = store.is_some();
 
     let written = manage::add_egress_rule(&path, app_key, list, rule, inherited_posture(app, base))
-        .map_err(|e| (2, e.to_string()))?;
+        .map_err(|e| (2, reach.commands_in(&e.to_string())))?;
 
     // Re-trust the project config after the write, attesting to the bytes just written rather than
     // to whatever is on disk now. Ordering is fail-safe against a crash — one between the write and
@@ -1686,11 +1690,12 @@ fn persist_proc_rule(
         app_key,
         target,
         store,
+        reach,
     } = open_rule_write("proc", verb, NO_TRUST_STORE_ON_ADD, true, scope, app, base)?;
     let gated = store.is_some();
 
-    let written =
-        manage::add_proc_rule(&path, app_key, list, rule).map_err(|e| (2, e.to_string()))?;
+    let written = manage::add_proc_rule(&path, app_key, list, rule)
+        .map_err(|e| (2, reach.commands_in(&e.to_string())))?;
 
     // Re-trust after the write; the ordering is fail-safe (a crash between leaves a correct-but-
     // untrusted file the next launch drops — the rule does not take effect, never a security hole).
@@ -1761,11 +1766,12 @@ fn persist_fs_mask(
         app_key,
         target,
         store,
+        reach,
     } = open_rule_write("fs", verb, NO_TRUST_STORE_ON_ADD, false, scope, app, base)?;
     let gated = store.is_some();
 
-    let written =
-        manage::add_fs_mask(&path, app_key, list, entry).map_err(|e| (2, e.to_string()))?;
+    let written = manage::add_fs_mask(&path, app_key, list, entry)
+        .map_err(|e| (2, reach.commands_in(&e.to_string())))?;
 
     // Re-trust after the write, on the fail-safe ordering [`persist_proc_rule`] states.
     if let Some((store, mise, _)) = &store
@@ -1827,6 +1833,7 @@ fn persist_learned_proc_rules(
         app_key,
         target,
         store,
+        reach,
     } = open_rule_write(
         "proc",
         "learn",
@@ -1838,8 +1845,8 @@ fn persist_learned_proc_rules(
     )?;
     let gated = store.is_some();
 
-    let written =
-        manage::add_learned_proc_rules(&path, app_key, rules).map_err(|e| (2, e.to_string()))?;
+    let written = manage::add_learned_proc_rules(&path, app_key, rules)
+        .map_err(|e| (2, reach.commands_in(&e.to_string())))?;
 
     // One verdict for "the file changed", shared by the re-trust, the summary line and the
     // re-trust notice: setting the posture rewrites the document even when every rule was already
@@ -1935,6 +1942,7 @@ fn persist_removal<E: std::fmt::Display>(
         app_key,
         target,
         store,
+        reach,
     } = open_rule_write(
         family,
         verb,
@@ -1946,7 +1954,7 @@ fn persist_removal<E: std::fmt::Display>(
     )?;
     let gated = store.is_some();
 
-    let outcome = remove(&path, app_key).map_err(|e| (2, e.to_string()))?;
+    let outcome = remove(&path, app_key).map_err(|e| (2, reach.commands_in(&e.to_string())))?;
 
     let shown = diag::visible(rule);
     match outcome {

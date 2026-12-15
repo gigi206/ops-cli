@@ -410,6 +410,121 @@ fn command_key(key: &str, suffix: &str) -> String {
     }
 }
 
+/// How a command a message recommends reaches the file the invocation it answers wrote: the flags
+/// each kind of command needs, from the scope and the app that invocation named. A command copied
+/// from the message without them would edit the project's `.sbx.toml` instead.
+///
+/// A key-writing command takes the scope and the app as the invocation named them, except under an
+/// inline app, where it takes no `--app`: the scope names the file, and a key in it is named whole,
+/// under `app.<name>.`. An app name is one word to a shell as the loader admits it. `sbx config
+/// edit` takes no app: a global app's profile is reached by its path. A rule verb (`sbx net`, `sbx
+/// proc`, `sbx fs`) spells the app `-a` and takes no file, so a command of one is left as it is
+/// after a `-c`. A path a terminal cannot show as it is is shown escaped, as every path a message
+/// names is, and a command naming it does not run as shown.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Reach {
+    /// After `sbx config set`, `add`, `rm` or `unset`.
+    config: String,
+    /// After `sbx config edit`.
+    edit: String,
+    /// After a rule verb, where one reaches the file.
+    rule: Option<String>,
+}
+
+impl Reach {
+    /// The flags for an invocation that named `scope` and `app`, and wrote `path`.
+    pub(crate) fn of(scope: &Scope, app: Option<&str>, path: &Path) -> Self {
+        let file = |p: &Path| {
+            format!(
+                " -c {}",
+                super::view::shell_word(&crate::diag::visible_path(p))
+            )
+        };
+        match (scope, app) {
+            (Scope::Local, None) => Reach {
+                rule: Some(String::new()),
+                ..Reach::default()
+            },
+            (Scope::Local, Some(name)) => Reach {
+                rule: Some(format!(" -a {name}")),
+                ..Reach::default()
+            },
+            (Scope::Global, None) => Reach {
+                config: " -g".to_string(),
+                edit: " -g".to_string(),
+                rule: Some(" -g".to_string()),
+            },
+            (Scope::Global, Some(name)) => Reach {
+                config: format!(" --app {name} -g"),
+                edit: file(path),
+                rule: Some(format!(" -a {name} -g")),
+            },
+            (Scope::File(p), _) => Reach {
+                config: file(p),
+                edit: file(p),
+                rule: None,
+            },
+        }
+    }
+
+    /// `message` with each command it recommends, a quoted `sbx config …` or rule verb, given the
+    /// flags that reach the file ([`Reach`]). A command is found by its opening, a backtick before
+    /// `sbx `, and runs to the next backtick, so a backtick in a value the message quotes from the
+    /// file does not shift which text is read as a command.
+    pub(crate) fn commands_in(&self, message: &str) -> String {
+        let mut out = String::with_capacity(message.len());
+        let mut rest = message;
+        while let Some(open) = rest.find("`sbx ") {
+            let (before, quoted) = rest.split_at(open + 1);
+            out.push_str(before);
+            rest = quoted;
+            let Some(close) = quoted.find('`') else {
+                break;
+            };
+            out.push_str(&quoted[..close]);
+            out.push_str(self.flags_for(&quoted[..close]));
+            rest = &quoted[close..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// The flags the command quoted as `span` takes: none when it is no command of a kind
+    /// [`Reach`] knows (a rule verb is one that writes a rule; `sbx net groups import` takes no
+    /// scope), or when it already names the file it writes, as the profile command of
+    /// [`ManageError::GlobalInlineApp`] does.
+    fn flags_for(&self, span: &str) -> &str {
+        let words: Vec<&str> = span.split(' ').collect();
+        let scoped = |w: &&str| {
+            matches!(
+                *w,
+                "-g" | "--global" | "-l" | "--local" | "-c" | "-a" | "--app"
+            )
+        };
+        if words.iter().any(scoped) {
+            return "";
+        }
+        match words.as_slice() {
+            ["sbx", "config", "edit", ..] => &self.edit,
+            ["sbx", "config", "set" | "add" | "rm" | "unset", ..] => &self.config,
+            [
+                "sbx",
+                "net",
+                "allow" | "unallow" | "deny" | "undeny" | "mute" | "unmute",
+                ..,
+            ]
+            | ["sbx", "proc", "allow" | "unallow" | "deny" | "undeny", ..]
+            | [
+                "sbx",
+                "fs",
+                "deny" | "undeny" | "readonly" | "unreadonly",
+                ..,
+            ] => self.rule.as_deref().unwrap_or(""),
+            _ => "",
+        }
+    }
+}
+
 impl std::fmt::Display for ManageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -591,7 +706,8 @@ impl std::fmt::Display for ManageError {
             ManageError::LayerRefused(detail) => write!(
                 f,
                 "the file is refused as it stands, before this edit ({detail}) — nothing was \
-                 written; repair that first, with the verb that writes it or with `sbx config edit`"
+                 written; repair that first: `sbx config unset <key>` takes the value at fault \
+                 out, and `sbx config edit` changes it"
             ),
             ManageError::DenyNeedsPosture => write!(
                 f,
@@ -5257,11 +5373,100 @@ mod tests {
         }
     }
 
+    /// A command a refusal recommends is given the flags that reach the file the refused invocation
+    /// wrote: a key-writing verb the scope and the app, `sbx config edit` the scope or a global
+    /// app's profile by its path, a rule verb its own spelling of both, and nothing after a `-c`,
+    /// which it does not take. An inline app's keys are already under `app.<name>.`, so they get
+    /// no `--app`. A quoted span that is no such command, and an unclosed quote, are left as they
+    /// are.
+    #[test]
+    fn a_recommended_command_reaches_the_file_the_refused_invocation_wrote() {
+        let msg = "`fs.denny`: `sbx config unset fs.denny` or `sbx config edit`; \
+                   `sbx net deny <rule>`; `sbx trust x`";
+        let profile = Path::new("/c/sbx/apps/my.toml");
+        let spaced = PathBuf::from("/p/a b.toml");
+        let rows = [
+            (Scope::Local, None, ["", "", ""]),
+            (Scope::Local, Some("my"), ["", "", " -a my"]),
+            (Scope::Global, None, [" -g", " -g", " -g"]),
+            (
+                Scope::Global,
+                Some("my"),
+                [" --app my -g", " -c /c/sbx/apps/my.toml", " -a my -g"],
+            ),
+            (
+                Scope::File(spaced.clone()),
+                None,
+                [" -c '/p/a b.toml'", " -c '/p/a b.toml'", ""],
+            ),
+            (
+                Scope::File(spaced.clone()),
+                Some("my"),
+                [" -c '/p/a b.toml'", " -c '/p/a b.toml'", ""],
+            ),
+        ];
+        for (scope, app, [config, edit, rule]) in rows {
+            assert_eq!(
+                Reach::of(&scope, app, profile).commands_in(msg),
+                format!(
+                    "`fs.denny`: `sbx config unset fs.denny{config}` or `sbx config edit{edit}`; \
+                     `sbx net deny <rule>{rule}`; `sbx trust x`"
+                ),
+                "{app:?} {config:?}"
+            );
+        }
+        let global = Reach::of(&Scope::Global, None, profile);
+        assert_eq!(
+            global.commands_in("`sbx config set` writes one whole"),
+            "`sbx config set -g` writes one whole"
+        );
+        assert_eq!(
+            global.commands_in("then `sbx config edit"),
+            "then `sbx config edit"
+        );
+        assert_eq!(
+            global.commands_in("`sbx configure x` and `sbx netx`"),
+            "`sbx configure x` and `sbx netx`"
+        );
+        let app = Reach::of(&Scope::Global, Some("my"), profile);
+        assert_eq!(
+            app.commands_in("`sbx fs deny <path>`, `sbx proc deny <rule>`"),
+            "`sbx fs deny <path> -a my -g`, `sbx proc deny <rule> -a my -g`"
+        );
+        assert_eq!(
+            global.commands_in(
+                "key `de`nny` under `[fs]`: `sbx config unset <key>`, `sbx config edit`"
+            ),
+            "key `de`nny` under `[fs]`: `sbx config unset <key> -g`, `sbx config edit -g`"
+        );
+        for named in [
+            "`sbx net groups import <file>`",
+            "`sbx net groups web`",
+            "`sbx proc rules`",
+            "`sbx net pending allow <id>`",
+            "`sbx config set gpu <value> --app my -g`",
+            "`sbx net allow <rule> -g`",
+            "`sbx config edit -c x.toml`",
+            "`sbx config unset gpu -l`",
+            "`sbx net deny <rule> -a my`",
+        ] {
+            assert_eq!(global.commands_in(named), named);
+        }
+        let shown = Reach::of(
+            &Scope::File(PathBuf::from("/p/a\u{1b}[2Jb.toml")),
+            None,
+            profile,
+        )
+        .commands_in("`sbx config edit`");
+        assert!(!shown.contains('\u{1b}'), "{shown}");
+    }
+
     /// A command a refusal or a note recommends names its key in a word a shell splits back into
     /// that key, and runs as it says: a key with a quoted segment, in either TOML quoting, is
     /// single-quoted whole, with what the command adds after it, and a bare key is shown as it is.
     /// Read bare by a shell, `app."my.app".fs.deny` is `app.my.app.fs.deny`, a table under an app
-    /// `my`.
+    /// `my`. A command whose whole key is the placeholder `<key>`, the one at fault in a file
+    /// refused as it stands, names no key to read back.
     #[test]
     fn a_recommended_command_names_its_key_in_a_word_a_shell_reads_back() {
         let fill = |text: &str| {
@@ -5408,6 +5613,7 @@ mod tests {
                 .step_by(2)
                 .filter_map(|quoted| quoted.strip_prefix("sbx config "))
                 .filter(|cmd| !cmd.starts_with("edit"))
+                .filter(|cmd| cmd.split(' ').nth(1) != Some("<key>"))
                 .map(words)
                 .collect();
             assert!(!commands.is_empty(), "{key}: no command named: {said}");

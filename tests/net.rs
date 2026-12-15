@@ -4539,16 +4539,269 @@ fn a_config_write_names_the_launch_refusal_it_introduces() {
     let fx = Project::new("net");
     fx.write_bundle("b", "deny = [\"evil.example\"]\n");
     fx.write_profile("my", "cmd = \"true\"\nnetwork = \"allow\"\n");
-    let editor = fx.scratch().join("append-use");
-    std::fs::write(&editor, "#!/bin/sh\nprintf 'use = [\"b\"]\\n' >> \"$1\"\n").unwrap();
-    std::fs::set_permissions(&editor, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let out = fx
         .cmd(&["config", "edit", "-c"])
         .arg(fx.profile_path("my"))
-        .env("VISUAL", &editor)
+        .env(
+            "VISUAL",
+            "sh -c 'printf \"use = [\\\"b\\\"]\\\\n\" >> \"$1\"' sh",
+        )
         .output()
         .expect("spawn sbx");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{err}");
     assert_eq!(err.matches(STOP).count(), 1, "{err}");
+}
+
+/// Each command a refused write recommends reaches the file the write named. Run as a shell reads
+/// it, the `unset` the refusal names takes the key at fault out of that file, and the `config edit`
+/// it names opens that file, so the write refused before passes after, and the project's own
+/// `.sbx.toml` is not touched by a write aimed elsewhere. Whatever the scope: the project, `-g`, a
+/// global app's profile, an inline app of the project, a `-c` file whose path a shell would split,
+/// and `-c` naming the global config. And whatever the fault: one whose own description names the
+/// `unset` that repairs it (an unknown `[fs]` key), and one whose description does not (a secret
+/// with no source), where only the end of the refusal names it. Every `unset` the refusal names is
+/// the same command once its `<key>` is filled in. No recommended command carries `--trust`; the
+/// one a refused `--trust` names instead, `sbx config edit --trust`, opens the file it refused.
+#[test]
+fn a_command_a_refusal_recommends_reaches_the_refused_file() {
+    let commands = |err: &str| -> Vec<String> {
+        err.split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|span| span.starts_with("sbx config "))
+            .map(str::to_string)
+            .collect()
+    };
+    let faults = [
+        ("[fs]\ndenny = [\".env\"]\n", "fs.denny"),
+        ("[secret.GH]\nhosts = [\"api.github.com\"]\n", "secret.GH"),
+    ];
+    for (fault, fault_key) in faults {
+        for row in 0..6 {
+            for by_edit in [false, true] {
+                let fx = Project::new("net");
+                let project = fx.proj.path().join(".sbx.toml");
+                let global = fx.config_home.path().join("sbx/sbx.toml");
+                let spaced = fx.scratch().join("a b").join("x.toml");
+                let spaced_arg = spaced.to_str().expect("a UTF-8 fixture path").to_string();
+                let global_arg = global.to_str().expect("a UTF-8 fixture path").to_string();
+                let app = "cmd = \"true\"\n";
+                let inline = "[app.my]\ncmd = \"true\"\n";
+                let (target, scope, faulty, clean, key): (_, Vec<&str>, String, &str, String) =
+                    match row {
+                        0 => (project.clone(), vec![], fault.into(), "", fault_key.into()),
+                        1 => (
+                            global.clone(),
+                            vec!["-g"],
+                            fault.into(),
+                            "",
+                            fault_key.into(),
+                        ),
+                        2 => (
+                            fx.profile_path("my"),
+                            vec!["--app", "my", "-g"],
+                            format!("{app}{fault}"),
+                            app,
+                            fault_key.into(),
+                        ),
+                        3 => (
+                            project.clone(),
+                            vec!["--app", "my"],
+                            format!("{inline}[app.my.{}", &fault[1..]),
+                            inline,
+                            format!("app.my.{fault_key}"),
+                        ),
+                        4 => (
+                            spaced.clone(),
+                            vec!["-c", &spaced_arg],
+                            fault.into(),
+                            "",
+                            fault_key.into(),
+                        ),
+                        _ => (
+                            global.clone(),
+                            vec!["-c", &global_arg],
+                            fault.into(),
+                            "",
+                            fault_key.into(),
+                        ),
+                    };
+                let at = format!("{fault_key} row {row} by_edit {by_edit}");
+                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                std::fs::write(&target, &faulty).unwrap();
+                let write = [&["config", "set", "gpu", "true"][..], &scope].concat();
+                let refused = fx.run(&write);
+                let err = String::from_utf8_lossy(&refused.stderr);
+                assert!(!refused.status.success(), "{at}: {err}");
+                let said = commands(&err);
+                assert!(
+                    said.iter().all(|c| !c.contains("--trust")),
+                    "{at}: {said:?}"
+                );
+                let unsets: Vec<String> = said
+                    .iter()
+                    .filter(|c| c.starts_with("sbx config unset "))
+                    .map(|c| c.replace("<key>", &key))
+                    .collect();
+                let tail = said.iter().any(|c| c.starts_with("sbx config unset <key>"));
+                let edit = said.iter().find(|c| c.starts_with("sbx config edit"));
+                let (true, Some(edit)) = (tail, edit) else {
+                    panic!("{at}: no unset and edit recommended: {err}");
+                };
+                assert!(unsets.iter().all(|c| *c == unsets[0]), "{at}: {unsets:?}");
+                run_as_a_shell_reads_it(&fx, if by_edit { edit } else { &unsets[0] }, clean, &at);
+                let again = fx.run(&write);
+                assert!(
+                    again.status.success(),
+                    "{at}: {}",
+                    String::from_utf8_lossy(&again.stderr)
+                );
+                if target != project {
+                    assert!(!project.exists(), "{at}: the project was written");
+                }
+            }
+        }
+    }
+    let fx = Project::new("net");
+    let spaced = fx.scratch().join("a b").join("x.toml");
+    std::fs::create_dir_all(spaced.parent().unwrap()).unwrap();
+    std::fs::write(&spaced, "gpu = false\n").unwrap();
+    let spaced_arg = spaced.to_str().expect("a UTF-8 fixture path");
+    let refused = fx.run(&["config", "set", "gpu", "true", "-c", spaced_arg, "--trust"]);
+    let err = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{err}");
+    assert!(
+        err.contains(&format!("`sbx config edit --trust -c '{spaced_arg}'`")),
+        "{err}"
+    );
+}
+
+/// The command a rule verb's refusal recommends reaches the file the rule verb named, though the
+/// verb spells the app with `-a` and the config verbs with `--app`: `sbx net deny` where neither
+/// the file nor what an app inherits holds a filtering posture names the `sbx config set network
+/// allow` that gives the file one, and once that command has run as a shell reads it, the same `sbx
+/// net deny` passes, with the project's own `.sbx.toml` untouched.
+#[test]
+fn a_command_a_rule_verb_refusal_recommends_reaches_the_refused_file() {
+    for (scope, body) in [
+        (&["-g"][..], "gpu = true\n"),
+        (&["-a", "my", "-g"][..], "cmd = \"true\"\n"),
+    ] {
+        let fx = Project::new("net");
+        let project = fx.proj.path().join(".sbx.toml");
+        let target = if scope.len() == 1 {
+            fx.config_home.path().join("sbx/sbx.toml")
+        } else {
+            fx.profile_path("my")
+        };
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, body).unwrap();
+        if scope.len() > 1 {
+            std::fs::write(
+                fx.config_home.path().join("sbx/sbx.toml"),
+                "network = \"shared\"\n",
+            )
+            .unwrap();
+        }
+        let write = [&["net", "deny", "evil.example"][..], scope].concat();
+        let refused = fx.run(&write);
+        let err = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{scope:?}: {err}");
+        let Some(command) = err
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .find(|span| span.starts_with("sbx config set network "))
+        else {
+            panic!("{scope:?}: no posture command recommended: {err}");
+        };
+        run_as_a_shell_reads_it(&fx, command, "", &format!("{scope:?}"));
+        let again = fx.run(&write);
+        assert!(
+            again.status.success(),
+            "{scope:?} {command}: {}",
+            String::from_utf8_lossy(&again.stderr)
+        );
+        assert!(
+            !project.exists(),
+            "{scope:?} {command}: the project was written"
+        );
+    }
+}
+
+/// Run `command`, a command a message recommended, as a shell reads it: in the project of `fx`,
+/// under its config, state and data homes, `sbx` standing for the binary under test. An editor
+/// the command opens writes `body` over the file it is given; it is a shell line rather than a
+/// script written for the test, which a test forking beside this one could leave busy at its
+/// `execve`. Panics, naming `at`, unless the command succeeds.
+fn run_as_a_shell_reads_it(fx: &Project, command: &str, body: &str, at: &str) {
+    let mut shell = std::process::Command::new("/bin/sh");
+    shell
+        .arg("-c")
+        .arg(format!("sbx() {{ \"$SBX_BIN\" \"$@\"; }}\n{command}"))
+        .current_dir(fx.proj.path())
+        .env("SBX_BIN", env!("CARGO_BIN_EXE_sbx"))
+        .env("XDG_CONFIG_HOME", fx.config_home.path())
+        .env("XDG_STATE_HOME", fx.state_home.path())
+        .env("XDG_DATA_HOME", fx.data_home.path())
+        .env("VISUAL", "sh -c 'printf %s \"$FIX_BODY\" > \"$1\"' sh")
+        .env("FIX_BODY", body);
+    common::pin_inherited_environment(&mut shell);
+    let ran = shell.output().expect("spawn sh");
+    assert!(
+        ran.status.success(),
+        "{at}: {command}: {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+}
+
+/// The command a note of a write that succeeded recommends, and the one a refused read
+/// recommends, reach the file the invocation named: a value of an inline app in a `-c` file that
+/// the load drops for its type is noted with the `set` that writes the type the field takes,
+/// which, run as a shell reads it, writes that file; `sbx config get fs -g` on a table names the
+/// `config edit` that opens the global config. The project's own `.sbx.toml` is not touched.
+#[test]
+fn a_command_a_note_or_a_read_recommends_reaches_its_file() {
+    let quoted = |said: &str, start: &str| -> Option<String> {
+        said.split('`')
+            .skip(1)
+            .step_by(2)
+            .find(|span| span.starts_with(start))
+            .map(str::to_string)
+    };
+    let fx = Project::new("net");
+    let project = fx.proj.path().join(".sbx.toml");
+    let file = fx.scratch().join("a b").join("x.toml");
+    let file_arg = file.to_str().expect("a UTF-8 fixture path");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "[app.my]\ncmd = \"x\"\nforward = 80\n").unwrap();
+    let wrote = fx.run(&["config", "set", "app.my.forward", "81", "-c", file_arg]);
+    let said = String::from_utf8_lossy(&wrote.stderr);
+    assert!(wrote.status.success(), "{said}");
+    let Some(set) = quoted(&said, "sbx config set ") else {
+        panic!("no `set` noted: {said}");
+    };
+    let set = set.replace("<entry>", "8080:80");
+    run_as_a_shell_reads_it(&fx, &set, "", "the note");
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(written.contains("8080:80"), "{set}:\n{written}");
+    assert!(!project.exists(), "{set}: the project was written");
+
+    let global = fx.config_home.path().join("sbx/sbx.toml");
+    std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+    std::fs::write(&global, "[fs]\ndeny = [\".env\"]\n").unwrap();
+    let read = fx.run(&["config", "get", "fs", "-g"]);
+    let said = String::from_utf8_lossy(&read.stderr);
+    assert!(!read.status.success(), "{said}");
+    let Some(edit) = quoted(&said, "sbx config edit") else {
+        panic!("no `config edit` named: {said}");
+    };
+    run_as_a_shell_reads_it(&fx, &edit, "gpu = true\n", "the read");
+    assert_eq!(
+        std::fs::read_to_string(&global).unwrap(),
+        "gpu = true\n",
+        "{edit}"
+    );
+    assert!(!project.exists(), "{edit}: the project was written");
 }

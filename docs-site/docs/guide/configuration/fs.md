@@ -490,8 +490,9 @@ apply.
 The config verbs refuse to write either one: `sbx config add fs.deny /etc/shadow` and
 `sbx config set fs.denny '[".env"]'` name what is wrong and leave the file as it was. In a
 file that already holds one, edited by hand, they refuse every other edit until it is repaired:
-the entry with the verb that writes it, the key with `sbx config unset fs.denny`.
-`sbx config edit` stays open either way.
+the entry with `sbx config rm`, or a `set` of the whole list, the key with
+`sbx config unset fs.denny`. `sbx config edit` stays open either way, and the refusal names
+both commands for the file it was given, `-g` or `-c <file>` included.
 
 ## Prefer a directory
 
