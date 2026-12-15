@@ -195,8 +195,9 @@ pub(crate) enum Retry {
     /// `config add`: the key takes a list, and one holding the value alone passed the validation
     /// (only `set` says so, by trial).
     Add,
-    /// The rule verb that owns the list ([`RULE_LISTS`]), the one way a rule joins it.
-    RuleVerb(String),
+    /// The rule verb that owns the list ([`RULE_LISTS`]), the one way a rule joins it; `None`
+    /// where it does not reach the file ([`Reach::refusal`]), and the editor is named instead.
+    RuleVerb(Option<String>),
     /// A TOML array, the whole list in one value: the key takes a list but holds a single value,
     /// which `config add` refuses to extend ([`NotList::ValueOfAList`]).
     Array,
@@ -251,7 +252,10 @@ pub(crate) enum ManageError {
     /// that knows better is named instead. Removal is not redirected: taking a rule out cannot
     /// create an inert one, so `sbx config rm` takes it out as `sbx net unallow|undeny|unmute` and
     /// `sbx proc unallow|undeny` do.
-    UseRuleVerb(String, String),
+    ///
+    /// The verb is `None` where none reaches the file written, after a `-c`
+    /// ([`Reach::refusal`]): the editor is named instead, and the posture with it.
+    UseRuleVerb(String, Option<String>),
     /// `set` or `add` (the verb it carries) was aimed at a key under `app.<name>` of the global
     /// config, which reads no inline app: the loader ignores such a table whole
     /// ([`super::load::merge_profile_apps`]), since a global app lives as a profile file, so the
@@ -526,6 +530,24 @@ impl Reach {
         }
     }
 
+    /// `refused` as it is told: with the commands it recommends given the flags that reach the file
+    /// ([`Reach::commands_in`]), and where no rule verb reaches it, after a `-c`, with none of them
+    /// recommended, since one copied as it is would write the project's `.sbx.toml` instead.
+    pub(crate) fn refusal(&self, refused: ManageError) -> String {
+        let refused = match refused {
+            refused if self.rule.is_some() => refused,
+            ManageError::UseRuleVerb(key, _) => ManageError::UseRuleVerb(key, None),
+            ManageError::InvalidValue(key, detail, Retry::RuleVerb(_)) => {
+                ManageError::InvalidValue(key, detail, Retry::RuleVerb(None))
+            }
+            ManageError::ParentNotTable(parent, key, NotTable::Posture(_)) => {
+                ManageError::ParentNotTable(parent, key, NotTable::Value)
+            }
+            refused => refused,
+        };
+        self.commands_in(&refused.to_string())
+    }
+
     /// `message` with each command it recommends, a quoted `sbx config …` or rule verb, given the
     /// flags that reach the file ([`Reach`]). A command is found by its opening, a backtick before
     /// `sbx `, and runs to the next backtick, so a backtick in a value the message quotes from the
@@ -701,7 +723,15 @@ impl std::fmt::Display for ManageError {
                 parent = crate::diag::visible(parent),
                 k = crate::diag::visible(k)
             ),
-            ManageError::UseRuleVerb(k, verb) => write!(
+            ManageError::UseRuleVerb(k, None) => write!(
+                f,
+                "{k} is a rule list, and the verbs that write one take no `-c` file — add the rule \
+                 with `sbx config edit`, beside the posture it needs (a rule written without one \
+                 decides nothing). `sbx config rm {word} <rule>` still removes one.",
+                k = crate::diag::visible(k),
+                word = command_key(k, "")
+            ),
+            ManageError::UseRuleVerb(k, Some(verb)) => write!(
                 f,
                 "{k} is a rule list — add to it with `sbx {verb} <rule>`, which also sets the \
                  posture the rule needs (a rule written without one decides nothing). \
@@ -793,7 +823,10 @@ impl std::fmt::Display for ManageError {
                          `sbx config add {word} <entry>`",
                         word = command_key(key, "")
                     ),
-                    Retry::RuleVerb(verb) => {
+                    Retry::RuleVerb(None) => {
+                        write!(f, "; {k} is a rule list: edit it with `sbx config edit`")
+                    }
+                    Retry::RuleVerb(Some(verb)) => {
                         write!(
                             f,
                             "; {k} is a rule list: add to it with `sbx {verb} <rule>`"
@@ -1150,7 +1183,10 @@ pub(crate) fn set(path: &Path, key: &str, val: &str) -> Result<Written<SetOutcom
             Ok(()) => commit(path, &doc, &before, key, existed, created, writing),
             Err(detail) => {
                 let tried = Refused::of(&before, &doc, shape, detail);
-                let retry = rule_list_verb(key).map_or(Retry::Edit, Retry::RuleVerb);
+                let retry = match rule_list_verb(key) {
+                    None => Retry::Edit,
+                    verb => Retry::RuleVerb(verb),
+                };
                 Err(edit_refusal(key, &before, shape, tried, None, retry))
             }
         };
@@ -1237,7 +1273,7 @@ fn commit(
 pub(crate) fn add(path: &Path, key: &str, entry: &str) -> Result<Written<bool>, ManageError> {
     refuse_ignored_table(path, key, "add")?;
     if let Some(verb) = rule_list_verb(key) {
-        return Err(ManageError::UseRuleVerb(key.to_string(), verb));
+        return Err(ManageError::UseRuleVerb(key.to_string(), Some(verb)));
     }
     let writing = hold_for_write(path)?;
     let (mut doc, existed) = read_existing(path)?;
@@ -1448,7 +1484,7 @@ fn set_retry(
     shape: ConfigShape,
 ) -> Retry {
     if let Some(verb) = rule_list_verb(key) {
-        return Retry::RuleVerb(verb);
+        return Retry::RuleVerb(Some(verb));
     }
     let mut takes = |entry: Value| {
         let mut list = Array::new();
@@ -6434,19 +6470,19 @@ mod tests {
                 "",
                 "network.allow",
                 "x.example",
-                Retry::RuleVerb("net allow".into()),
+                Retry::RuleVerb(Some("net allow".into())),
             ),
             (
                 app,
                 "app.demo.network.allow",
                 "x.example",
-                Retry::RuleVerb("net allow -a demo".into()),
+                Retry::RuleVerb(Some("net allow -a demo".into())),
             ),
             (
                 "",
                 "network.allow",
                 "[\"*\"]",
-                Retry::RuleVerb("net allow".into()),
+                Retry::RuleVerb(Some("net allow".into())),
             ),
             ("", "forward", "abc", Retry::Edit),
             // A list of the type the field takes, whose entry a rule turns down: no type to check.
@@ -6477,6 +6513,7 @@ mod tests {
                     add(&p, key, val).expect("the add it recommends");
                 }
                 Retry::RuleVerb(verb) => {
+                    let verb = verb.expect("a layer's rule list has its verb");
                     assert!(said.contains(&format!("`sbx {verb} <rule>`")), "{said}");
                     let app = key.strip_prefix("app.").map(|_| "demo");
                     add_egress_rule(&p, app, EgressList::Allow, "x.example", Inherited::Nothing)
@@ -6687,7 +6724,7 @@ mod tests {
         ] {
             let p = doc_at(tmp.path(), text);
             let err = add(&p, key, "a.example").unwrap_err();
-            let ManageError::UseRuleVerb(_, named) = &err else {
+            let ManageError::UseRuleVerb(_, Some(named)) = &err else {
                 panic!("{key}: {err}");
             };
             assert_eq!(named, verb, "{key}");
@@ -10389,6 +10426,50 @@ mod tests {
         assert!(!p.exists(), "a refused mute writes nothing");
     }
 
+    /// No rule verb takes a `-c` file, so a refusal of a write to one names none: each command it
+    /// recommends names the file, the editor among them. The same refusal of a write to the
+    /// project's config still names the verb, which reaches it.
+    #[test]
+    fn a_refusal_after_a_c_flag_names_no_rule_verb() {
+        let tmp = crate::testutil::TmpDir::new();
+        let path = tmp.path().join("x.toml");
+        let flag = format!(" -c {}", path.display());
+        let bare = "network = \"deny\"\nproc = \"enforce\"\n";
+        for (held, verb, key, value) in [
+            ("", "add", "network.allow", "e.test"),
+            ("", "add", "app.my.network.deny", "e.test"),
+            ("", "add", "proc.deny", "/bin/x"),
+            ("", "set", "network.allow", "e.test"),
+            ("", "set", "network.allow", "[\"bad!!!\"]"),
+            (bare, "set", "network.mode", "allow"),
+            (bare, "set", "proc.mode", "ask"),
+        ] {
+            let refused = |scope: Scope| {
+                std::fs::write(&path, held).unwrap();
+                let refused = match verb {
+                    "set" => set(&path, key, value).map(drop),
+                    _ => add(&path, key, value).map(drop),
+                };
+                Reach::of(&scope, None, &path).refusal(refused.expect_err(key))
+            };
+            let said = refused(Scope::File(path.clone()));
+            let commands: Vec<&str> = said
+                .split('`')
+                .filter(|span| span.starts_with("sbx "))
+                .collect();
+            assert!(
+                commands.iter().all(|c| c.ends_with(&flag))
+                    && commands.contains(&format!("sbx config edit{flag}").as_str()),
+                "{verb} {key}: {said}"
+            );
+            let said = refused(Scope::Local);
+            assert!(
+                said.contains("`sbx net ") || said.contains("`sbx proc "),
+                "{verb} {key}: {said}"
+            );
+        }
+    }
+
     /// A rule refused for want of a filtering posture names the commands that set one, and each,
     /// run as a shell reads it, has the same rule pass: it names the file the rule is written to
     /// and the key that holds the posture there, an inline app's under the app, whose layer keeps
@@ -11556,10 +11637,12 @@ mod tests {
             ManageError::ParentNotTable("p".into(), odd(), NotTable::List),
             ManageError::ParentNotTable(odd(), "k".into(), NotTable::ArrayOfTables),
             ManageError::ParentNotTable("p".into(), odd(), NotTable::ArrayOfTables),
-            ManageError::UseRuleVerb(odd(), "net allow".into()),
+            ManageError::UseRuleVerb(odd(), Some("net allow".into())),
+            ManageError::UseRuleVerb(odd(), None),
             ManageError::InvalidValue(odd(), "d".into(), Retry::Edit),
             ManageError::InvalidValue(odd(), "d".into(), Retry::Add),
-            ManageError::InvalidValue(odd(), "d".into(), Retry::RuleVerb("net allow".into())),
+            ManageError::InvalidValue(odd(), "d".into(), Retry::RuleVerb(Some("net allow".into()))),
+            ManageError::InvalidValue(odd(), "d".into(), Retry::RuleVerb(None)),
             ManageError::InvalidValue(odd(), "d".into(), Retry::Array),
             ManageError::InvalidValue(odd(), "d".into(), Retry::Named),
             ManageError::DenyNeedsPosture(at()),

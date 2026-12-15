@@ -119,10 +119,7 @@ pub(super) fn config_get(args: &[OsString]) -> ExitCode {
             ExitCode::from(1)
         }
         Err(e) => {
-            diag::error(&format!(
-                "sbx: config: {}",
-                reach.commands_in(&e.to_string())
-            ));
+            diag::error(&format!("sbx: config: {}", reach.refusal(e)));
             ExitCode::FAILURE
         }
     }
@@ -445,10 +442,7 @@ pub(super) fn config_set(args: &[OsString]) -> ExitCode {
             )
         }
         Err(e) => {
-            diag::error(&format!(
-                "sbx: config: {}",
-                reach.commands_in(&e.to_string())
-            ));
+            diag::error(&format!("sbx: config: {}", reach.refusal(e)));
             ExitCode::FAILURE
         }
     }
@@ -672,10 +666,7 @@ pub(super) fn config_list_edit(args: &[OsString], op: ListEdit) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            diag::error(&format!(
-                "sbx: config: {}",
-                reach.commands_in(&e.to_string())
-            ));
+            diag::error(&format!("sbx: config: {}", reach.refusal(e)));
             ExitCode::FAILURE
         }
     }
@@ -747,10 +738,7 @@ pub(super) fn config_unset(args: &[OsString]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            diag::error(&format!(
-                "sbx: config: {}",
-                reach.commands_in(&e.to_string())
-            ));
+            diag::error(&format!("sbx: config: {}", reach.refusal(e)));
             ExitCode::FAILURE
         }
     }
