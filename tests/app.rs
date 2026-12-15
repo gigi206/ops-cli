@@ -186,6 +186,34 @@ fn demo_profile() -> String {
     )
 }
 
+/// A task that lists an interpreter is loaded and warned about, once for each list that holds one:
+/// the task's own `spawn`, and a program's in its `[exec.<program>]` section.
+#[test]
+fn an_interpreter_a_task_may_run_is_warned_about_under_the_list_that_holds_it() {
+    let fx = Project::new("app");
+    fx.write_profile(
+        "demo",
+        "cmd = \"demo\"\n[task.t]\ncmd = [\"make\"]\nspawn = [\"ls\", \"/bin/bash\"]\n\
+         [task.t.exec.ls]\nspawn = [\"python3\", \"cat\"]\n",
+    );
+    let out = fx.run_ok(&["app", "show", "demo"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let warned: Vec<_> = stderr
+        .lines()
+        .filter_map(|l| l.split_once("task `t`: "))
+        .filter_map(|(_, said)| said.split_once(" — an interpreter concedes"))
+        .map(|(list, _)| list)
+        .collect();
+    assert_eq!(
+        warned,
+        [
+            "`spawn` lists `bash`",
+            "`[exec.ls]`'s `spawn` lists `python3`"
+        ],
+        "{stderr}"
+    );
+}
+
 #[test]
 fn show_reports_declared_vs_installed_across_backends() {
     let fx = Project::new("app");

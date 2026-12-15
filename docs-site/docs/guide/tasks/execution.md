@@ -130,6 +130,11 @@ plausibly runs.
 | `[exec.git*]` | a caller is one executable, so two patterns matching it would both claim it |
 | `spawn = { git = [...] }` or `spawn = ["git", { ssh = [...] }]` | the per-parent graph: parsed only to be refused by name, since the filter governs the whole tree at any depth |
 
+Each costs the whole task, so `sbx config set` and `sbx config add` refuse to write one, with the
+same reason, and so do `sbx config unset` and `sbx config rm` for a `spawn` entry that a section
+still needs: take the section out first. A graph is written from the command down, `spawn` and then
+the sections it reaches.
+
 A pattern may still appear in a `spawn` list, where the answer is only yes or no. It just cannot
 *address* a node, the program it admits then has no section, and may run nothing.
 

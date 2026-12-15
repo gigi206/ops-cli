@@ -1961,10 +1961,9 @@ fn write_notes(
 /// for one read as nothing while bare: a project's `[network]` replaces the posture of the layer
 /// below, an `[app.<name>]` declares an app, and a file that was not there is a project config once
 /// trusted. A key that carries no note may still change what the load keeps: the loader drops a
-/// whole `contract` or a whole task for a key it does not know, and says so with no unknown-key
-/// note. It holds because each notice named here says that a key is ignored and nothing more: a
-/// reporter whose key costs its table more than the key belongs to [`table_notes`], never among
-/// them.
+/// whole `contract` for a key it does not know, and says so with no unknown-key note. It holds
+/// because each notice named here says that a key is ignored and nothing more: a reporter whose key
+/// costs its table more than the key belongs to [`table_notes`], never among them.
 fn written_key_notes(
     path: &Path,
     existed: bool,
@@ -2417,16 +2416,23 @@ fn secret_tables(raw: &super::schema::RawConfig) -> Vec<SecretTable<'_>> {
 
 /// Every task's two output dispositions and two ceilings, held to the loader's own reading of them
 /// ([`super::tasks::value_form`]): `stdout` and `stderr` to the two dispositions, `timeout` and
-/// `max_output` to a positive duration and size. The loader drops the whole task over one that
-/// fails, so the refusal says so. The `[task.defaults]` ceilings are held the same way
-/// ([`super::tasks::defaults_form`]) where the loader reads them, at the top level of a file read
-/// as a layer: there it ignores one that fails for the ceiling inherited from below, and an app's,
-/// a bundle's or a profile's `[task.defaults]` it does not read at all.
+/// `max_output` to a positive duration and size; and its `spawn` and `[exec.<program>]` sections
+/// ([`super::tasks::exec_form`]), which are refused together since each is read by the others. The
+/// loader drops the whole task over one that fails, so the refusal says so. The `[task.defaults]`
+/// ceilings are held the same way ([`super::tasks::defaults_form`]) where the loader reads them, at
+/// the top level of a file read as a layer: there it ignores one that fails for the ceiling
+/// inherited from below, and an app's, a bundle's or a profile's `[task.defaults]` it does not read
+/// at all.
 fn admit_task_values(raw: &super::schema::RawConfig, read: &ReadAs) -> Result<(), String> {
     for (prefix, _, section) in section_scopes(raw) {
         for (name, task) in section.iter().flat_map(|t| &t.tasks) {
             super::tasks::value_form(task).map_err(|(field, why)| {
                 let path = [prefix.as_slice(), &["task", name.as_str(), field]].concat();
+                format!("`{}`: {why} — {TASK_VALUE_DROPPED}", key_path(&path))
+            })?;
+            super::tasks::exec_form(task).map_err(|why| {
+                let path = [prefix.as_slice(), &["task", name.as_str()]].concat();
+                let why = why.trim_end_matches('.');
                 format!("`{}`: {why} — {TASK_VALUE_DROPPED}", key_path(&path))
             })?;
         }
@@ -7880,6 +7886,128 @@ mod tests {
         );
     }
 
+    /// A task's `spawn` and `[exec.<program>]` sections are held to the loader's reading of them,
+    /// in every place a task is read: one that fails costs the whole task at the next load, whose
+    /// warning gives the same reason. The write is refused and the file left as it was, the fault a
+    /// file already holds is named over every other edit and may be taken out, and a list a section
+    /// still needs may not.
+    #[test]
+    fn a_task_exec_graph_is_held_to_the_rule_the_load_reads_it_by() {
+        let _lock = crate::testutil::env_lock();
+        let home = crate::testutil::TmpDir::new();
+        let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let body = "cmd = [\"sh\"]\nspawn = [\"ls\"]\n";
+        let node = "[task.t.exec.ls]\nspawn = [\"cat\"]\n";
+        let base = format!("[task.t]\n{body}{node}");
+        // The tasks a trusted project's load of `text` keeps, and what it says of `t`.
+        let load = |text: &str| {
+            let raw = super::super::schema::parse(text.as_bytes()).unwrap();
+            let loaded = super::super::resolve(
+                Default::default(),
+                Some((raw, crate::trust::TrustState::Trusted)),
+                &crate::plugins::PluginRegistry::default(),
+            );
+            let said: Vec<_> = loaded
+                .warnings
+                .iter()
+                .filter_map(|w| w.split_once("ignoring task `t` — "))
+                .map(|(_, why)| why.to_string())
+                .collect();
+            (loaded.tasks.len(), said)
+        };
+        assert_eq!(load(&base), (1, Vec::new()));
+        for (key, value) in [
+            ("exec.ls.typo", "1"),
+            ("exec.ls.ssh.spawn", "[\"gpg\"]"),
+            (r#"exec."l*".spawn"#, "[\"cat\"]"),
+            (r#"exec."l?".spawn"#, "[\"cat\"]"),
+            (r#"exec." ".spawn"#, "[\"cat\"]"),
+            ("exec.sh.spawn", "[\"cat\"]"),
+            ("exec.zz.spawn", "[\"cat\"]"),
+            ("exec.ls.spawn", "[]"),
+            ("exec.ls.spawn", "[\"*\"]"),
+            ("spawn", "[\"**\"]"),
+            ("spawn", "[\"cat\"]"),
+            ("spawn", "[\"\"]"),
+            ("cmd", "[\"ls\"]"),
+        ] {
+            let p = doc_at(home.path(), &base);
+            let full = format!("task.t.{key}");
+            let err = set(&p, &full, value).map(drop).unwrap_err();
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), base, "{key}");
+            let said = err.to_string();
+            assert!(
+                matches!(err, ManageError::InvalidValue(..))
+                    && said.contains(" — the loader would drop the whole task")
+                    && !said.contains(". —"),
+                "{key} = {value}: {said}"
+            );
+            // The reason is the load's, which drops the task over the same text.
+            let mut doc: DocumentMut = base.parse().unwrap();
+            put_value(&mut doc, &full, parsed_array(value).unwrap_or(1.into())).unwrap();
+            let (kept, why) = load(&doc.to_string());
+            assert_eq!((kept, why.len()), (0, 1), "{key} = {value}: {why:?}");
+            assert!(
+                said.contains(why[0].trim_end_matches('.')),
+                "{key} = {value}: {said} / {why:?}"
+            );
+        }
+        // Built from the command down, each step is admitted.
+        let p = doc_at(home.path(), "[task.t]\ncmd = [\"sh\"]\n");
+        for (key, value) in [
+            ("task.t.spawn", "[\"ls\", \"bash\"]"),
+            ("task.t.exec.ls.spawn", "[\"cat\", \"ls\"]"),
+            ("task.t.exec.cat.spawn", "[\"env\"]"),
+        ] {
+            set(&p, key, value).unwrap_or_else(|e| panic!("{key}: {e}"));
+        }
+        assert_eq!(load(&std::fs::read_to_string(&p).unwrap()), (1, Vec::new()));
+        // Every place a task is read.
+        let faulty = format!("{body}[task.t.exec.ls]\nspawn = [\"cat\"]\ntypo = 1\n");
+        let under = |prefix: &str| {
+            format!("[{prefix}task.t]\n{faulty}")
+                .replace("[task.t.exec", &format!("[{prefix}task.t.exec"))
+        };
+        for (text, shape, at) in [
+            (under(""), ConfigShape::Layer, "`task.t`"),
+            (under("app.a."), ConfigShape::Layer, "`app.a.task.t`"),
+            (
+                format!("cmd = \"true\"\n{}", under("")),
+                ConfigShape::Profile,
+                "`task.t`",
+            ),
+            (under(""), ConfigShape::Bundle, "`task.t`"),
+        ] {
+            let err = validate_layer("", &text.parse().unwrap(), shape).expect_err(&text);
+            assert!(
+                err.starts_with(&format!("{at}: `[exec.ls]` holds `typo`")),
+                "{err}"
+            );
+        }
+        // A file that holds the fault: any other edit is refused over it, the editor is told of it,
+        // and taking it out repairs the file.
+        let held = under("");
+        let p = doc_at(home.path(), &held);
+        assert!(matches!(
+            set(&p, "gpu", "true").map(drop),
+            Err(ManageError::LayerRefused(why)) if why.contains("`typo`")
+        ));
+        let notes = edit_notes(&p, &base, held.as_bytes(), &mut Vec::new());
+        assert!(
+            notes.len() == 1 && notes[0].contains("is refused as it stands (`task.t`: `[exec.ls]`"),
+            "{notes:?}"
+        );
+        assert!(unset(&p, "task.t.exec.ls.typo").unwrap().outcome);
+        set(&p, "gpu", "true").unwrap();
+        // A list a section still needs stays, and goes once the section has.
+        let p = doc_at(home.path(), &base);
+        assert!(unset(&p, "task.t.spawn").is_err());
+        assert!(remove(&p, "task.t.spawn", "ls").is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), base);
+        assert!(unset(&p, "task.t.exec").unwrap().outcome);
+        assert!(unset(&p, "task.t.spawn").unwrap().outcome);
+    }
+
     /// A write is called ignored only when it changed nothing a load reads: a key the loader names
     /// as unknown, in a file that was there, under tables it already held, or any key under a table
     /// the loader does not know. A table the write creates is otherwise read whatever it holds, a
@@ -7916,12 +8044,6 @@ mod tests {
             (
                 "[app.my]\ncmd = \"my\"\n[app.my.contract]\narg = \"--sum\"\n",
                 "app.my.contract.typo",
-                "1",
-                false,
-            ),
-            (
-                "[task.t]\ncmd = [\"sh\"]\nspawn = [\"ls\"]\n[task.t.exec.ls]\nspawn = [\"cat\"]\n",
-                "task.t.exec.ls.typo",
                 "1",
                 false,
             ),

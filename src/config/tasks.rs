@@ -315,10 +315,13 @@ pub(super) fn validate_task(
         }
     }
 
-    let spawn = spawn_entries(raw.spawn)?
-        .map(|entries| validate_spawn_entries(name, "`spawn`", entries))
-        .transpose()?;
-    let exec = validate_task_exec(name, &raw.cmd, spawn.as_ref(), raw.exec)?;
+    let (spawn, exec) = exec_graph(&raw.cmd, raw.spawn, raw.exec)?;
+    if let Some(entries) = &spawn {
+        warn_interpreters(name, ROOT_SPAWN, entries);
+    }
+    for (program, entries) in &exec {
+        warn_interpreters(name, &node_spawn(program), entries);
+    }
     let packages = validate_task_packages(&raw.packages)?;
     let unmask = validate_unmask(&raw.unmask)?;
 
@@ -422,13 +425,58 @@ fn spawn_entries(
     Ok(Some(entries))
 }
 
+/// How a message names a task's own `spawn` list, beside [`node_spawn`] for a node's.
+const ROOT_SPAWN: &str = "`spawn`";
+
+/// How a message names the `spawn` list of the `[exec.<program>]` section.
+fn node_spawn(program: &str) -> String {
+    format!("`[exec.{program}]`'s `spawn`")
+}
+
+/// What each program a task's `[exec.<program>]` sections name may run, by program.
+type ExecNodes = BTreeMap<String, Vec<String>>;
+
+/// What a task's command may run, and what each of those programs may run in turn: the `spawn` list
+/// ([`validate_spawn_entries`]), absent when the task declares none, and its `[exec.<program>]`
+/// sections ([`validate_task_exec`]). Read off the declaration alone and printing nothing, so the
+/// write gate reads a task by it too ([`exec_form`]).
+fn exec_graph(
+    cmd: &[String],
+    spawn: Option<crate::config::schema::RawTaskSpawn>,
+    exec: BTreeMap<String, crate::config::schema::RawTaskExecNode>,
+) -> Result<(Option<Vec<String>>, ExecNodes), String> {
+    let spawn = spawn_entries(spawn)?
+        .map(|entries| validate_spawn_entries(ROOT_SPAWN, entries))
+        .transpose()?;
+    let exec = validate_task_exec(cmd, spawn.as_ref(), exec)?;
+    Ok((spawn, exec))
+}
+
+/// A task's `spawn` and `[exec.<program>]` sections, read by the function [`validate_task`] reads
+/// them by. One that fails costs the loader the whole task, so the write gate of [`super::manage`]
+/// holds a task to this, as it does to [`value_form`].
+pub(super) fn exec_form(raw: &RawTask) -> Result<(), String> {
+    exec_graph(&raw.cmd, raw.spawn.clone(), raw.exec.clone()).map(drop)
+}
+
+/// Warn of each of a task's `entries` that admits an interpreter ([`names_an_interpreter`]): it is
+/// applied as written, and bounds less than it reads. `whose` names the list.
+fn warn_interpreters(name: &str, whose: &str, entries: &[String]) {
+    for entry in entries {
+        let base = entry.rsplit('/').next().unwrap_or(entry);
+        if names_an_interpreter(base) {
+            crate::diag::warn(&format!(
+                "task `{name}`: {whose} lists `{base}` — an interpreter concedes most of this \
+                 guard, since what it does with its own builtins never reaches an `execve` to \
+                 decide"
+            ));
+        }
+    }
+}
+
 /// Validate the entries of one `spawn` list — the task's own or a node's — and return them trimmed,
 /// with empty entries dropped. `whose` names the list in a refusal, since a task can hold several.
-fn validate_spawn_entries(
-    name: &str,
-    whose: &str,
-    entries: Vec<String>,
-) -> Result<Vec<String>, String> {
+fn validate_spawn_entries(whose: &str, entries: Vec<String>) -> Result<Vec<String>, String> {
     for entry in &entries {
         let trimmed = entry.trim();
         crate::proc_policy::validate_rule(trimmed)?;
@@ -437,14 +485,6 @@ fn validate_spawn_entries(
                 "{whose} lists `{trimmed}`, which allows everything — and that is what leaving \
                  `spawn` out already means. One way to say a thing: remove the key, or name the \
                  programs."
-            ));
-        }
-        let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
-        if names_an_interpreter(base) {
-            crate::diag::warn(&format!(
-                "task `{name}`: {whose} lists `{base}` — an interpreter concedes most of this \
-                 guard, since what it does with its own builtins never reaches an `execve` to \
-                 decide"
             ));
         }
     }
@@ -467,11 +507,10 @@ fn validate_spawn_entries(
 /// declaration that is read nowhere. A section with no supervisor to enforce it (`spawn` absent), a
 /// section nothing can reach, and a section for the command itself — which already has `spawn`.
 fn validate_task_exec(
-    name: &str,
     cmd: &[String],
     root: Option<&Vec<String>>,
     raw: BTreeMap<String, crate::config::schema::RawTaskExecNode>,
-) -> Result<BTreeMap<String, Vec<String>>, String> {
+) -> Result<ExecNodes, String> {
     if raw.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -483,7 +522,7 @@ fn validate_task_exec(
                 .to_string(),
         );
     };
-    let mut graph: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut graph = ExecNodes::new();
     for (key, node) in raw {
         let program = key.trim().to_string();
         if program.is_empty() {
@@ -528,8 +567,7 @@ fn validate_task_exec(
                       `let ... else` above returned for that case"
         )]
         let entries = spawn_entries(Some(spawn))?.expect("a declared spawn is never absent");
-        let whose = format!("`[exec.{program}]`'s `spawn`");
-        let entries = validate_spawn_entries(name, &whose, entries)?;
+        let entries = validate_spawn_entries(&node_spawn(&program), entries)?;
         // An empty list is meaningful on the task — it is what stands the supervisor up, for a
         // command that must run nothing else. On a node it is not: a program with no node may
         // already run nothing, so this would be the second way to say one thing.
