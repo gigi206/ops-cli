@@ -200,17 +200,19 @@ older one. The package cannot be equipped at first launch and cannot be rolled a
 nothing in the output says why. Naming the package lifts the delay for that package only:
 
 ```toml
+accepts_fresh_releases = ["amp"]
+
 [packages]
 amp = "mise:npm:@ampcode/cli"
-
-accepts_fresh_releases = ["amp"]
 ```
 
-The values are package names as written in `packages`, never backend locators, so the locator stays
-written once and the two cannot drift. A name matching no declared package is ignored, which is what
-lets a project, an app and its bundles each carry their own list. What mise is told to exempt is the
-tool the locator names, without its options or its version, because that is the only form mise
-matches: `mise:ubi:owner/tool[exe=tool]@1.2` lifts the delay for `ubi:owner/tool`.
+The key stands above the first table of the file: written below `[packages]`, it would be one of its
+entries. The values are package names as written in `packages`, never backend locators, so the
+locator stays written once and the two cannot drift. A name matching no declared package is ignored,
+which is what lets a project, an app and its bundles each carry their own list; one that no package
+can carry is ignored with a warning, and `sbx config` refuses to write it. What mise is told to
+exempt is the tool the locator names, without its options or its version, because that is the only
+form mise matches: `mise:ubi:owner/tool[exe=tool]@1.2` lifts the delay for `ubi:owner/tool`.
 
 This is a security field, [trusted-only](#why-the-tool-sources-are-trusted-only) like `packages`
 itself, and it is a real trade: it accepts a build the vendor published moments ago. Declare it per

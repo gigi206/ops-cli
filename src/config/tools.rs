@@ -109,6 +109,11 @@ pub(super) fn apply_packages(
 ///
 /// Deduplicated on the way in, so an app and the bundle it consumes may name the same package
 /// without the value reaching mise twice.
+///
+/// A name no declared package carries is kept in silence, since the package may be another layer's.
+/// One that no package can carry ([`is_valid_package_name`]) exempts nothing wherever it is
+/// written, so it is dropped with a warning: the delay its author meant to lift still holds, and
+/// the roll it leaves without a version says nothing of why.
 pub(super) fn apply_fresh_releases(
     into: &mut Vec<String>,
     warnings: &mut Vec<String>,
@@ -124,6 +129,13 @@ pub(super) fn apply_fresh_releases(
         return;
     }
     for name in names {
+        if !is_valid_package_name(&name) {
+            warnings.push(format!(
+                "{source}: ignoring `accepts_fresh_releases` entry `{name}` — it names a package \
+                 as `[packages]` does, in letters, digits, `_`, `-` and `.`"
+            ));
+            continue;
+        }
         if !into.contains(&name) {
             into.push(name);
         }

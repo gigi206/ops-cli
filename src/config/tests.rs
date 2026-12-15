@@ -5966,6 +5966,44 @@ fn a_malformed_env_key_is_dropped() {
     assert!(r.warnings[0].contains("malformed env key"));
 }
 
+/// A freshness exemption no package can carry is dropped and named, in whichever file writes it,
+/// where one that merely names no declared package is kept in silence: the package may be another
+/// layer's. Kept, the first would leave its author with a delay they believe lifted.
+#[test]
+fn a_freshness_exemption_no_package_can_carry_is_dropped_and_named() {
+    use crate::testutil::{EnvVar, TmpDir, env_lock};
+    let _lock = env_lock();
+    let (home, data, state, proj) = (TmpDir::new(), TmpDir::new(), TmpDir::new(), TmpDir::new());
+    let _cfg = EnvVar::set("XDG_CONFIG_HOME", home.path());
+    let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+    let _state = EnvVar::set("XDG_STATE_HOME", state.path());
+    let sbx = home.path().join("sbx");
+    for dir in ["apps", "bundles"] {
+        std::fs::create_dir_all(sbx.join(dir)).unwrap();
+    }
+    let list = |bad: &str, good: &str| format!("accepts_fresh_releases = [{bad:?}, {good:?}]\n");
+    std::fs::write(sbx.join("sbx.toml"), list("bad name!", "one")).unwrap();
+    let profile = format!("cmd = \"x\"\nuse = [\"b\"]\n{}", list("..", "three"));
+    std::fs::write(sbx.join("apps/p.toml"), profile).unwrap();
+    std::fs::write(sbx.join("bundles/b.toml"), list("a/b", "four")).unwrap();
+    let project = list("", "two");
+    let r = load_as(proj.path(), project.as_bytes(), TrustState::Trusted).unwrap();
+    let named = |warnings: &[String]| -> Vec<String> {
+        let mut names: Vec<String> = warnings
+            .iter()
+            .filter_map(|w| w.split_once("`accepts_fresh_releases` entry `"))
+            .map(|(_, rest)| rest.split('`').next().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(named(&r.warnings), ["", "bad name!"], "{:?}", r.warnings);
+    assert_eq!(r.accepts_fresh_releases, ["one", "two"]);
+    let app = &r.apps["p"];
+    assert_eq!(named(&app.warnings), ["..", "a/b"], "{:?}", app.warnings);
+    assert_eq!(app.accepts_fresh_releases, ["three", "four"]);
+}
+
 /// An `[env]` key and an `env://` source are held to what an environment can carry as a name, not
 /// to a shell's: a name no shell exports passes both, as the doc of each check says.
 #[test]

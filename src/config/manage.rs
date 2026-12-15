@@ -1681,11 +1681,12 @@ fn dropped_path(notice: &str) -> &str {
 /// did not.
 ///
 /// `[devices] allow`, `[ssh_agent] allow`, the `[network]` table's `http2` and `shared_credential`,
-/// and a bundle file's `shared_credential` are the fifth: each is a list the schema types broadly
-/// enough to hold what the resolver then drops with a warning — a path outside `/dev/`, a wildcard
-/// where a key must be named, a host that is not a host, a credential group naming one host and no
-/// wildcard. Each is checked through the resolver's own function, whose warning already names the
-/// entry and the reason, so no copy of those rules lives here either.
+/// a bundle file's `shared_credential` and every `accepts_fresh_releases` are the fifth: each is a
+/// list the schema types broadly enough to hold what the resolver then drops with a warning — a
+/// path outside `/dev/`, a wildcard where a key must be named, a host that is not a host, a
+/// credential group naming one host and no wildcard, a name no package can carry. Each is checked
+/// through the resolver's own function, whose warning already names the entry and the reason, so no
+/// copy of those rules lives here either.
 ///
 /// The values the resolver reads out of a fixed set or by a fixed form are the sixth
 /// ([`admit_known_values`]): a `network`, `proc`, `gui` or `notify` posture, the `[limits]`, and an
@@ -1753,6 +1754,7 @@ fn validate_layer(before: &str, doc: &DocumentMut, shape: ConfigShape) -> Result
             &bundle.mute,
             &bundle.shared_credential,
         )
+        .and_then(|()| admit_fresh_releases(&bundle.accepts_fresh_releases))
         .map_err(|e| crate::diag::visible(&e))?,
         ReadAs::Group(group) => admit_group_entries(group).map_err(|e| crate::diag::visible(&e))?,
         ReadAs::Layer | ReadAs::App(_) => {}
@@ -2760,6 +2762,16 @@ fn admit_group_entries(group: &super::schema::RawGroupFile) -> Result<(), String
     Ok(())
 }
 
+/// Every name of an `accepts_fresh_releases` list, a layer's, an app's or a bundle's, held to the
+/// resolver's own reading of it ([`super::apply_fresh_releases`]), which drops one no package can
+/// carry.
+fn admit_fresh_releases(names: &[String]) -> Result<(), String> {
+    let mut dropped = Vec::new();
+    let trusted = crate::trust::TrustState::Trusted;
+    super::apply_fresh_releases(&mut Vec::new(), &mut dropped, "", names.to_vec(), trusted);
+    refuse_dropped_entry(dropped)
+}
+
 /// Each entry of a parsed layer held to the rule the resolver reads it by, the half of
 /// [`validate_layer`] that walks the lists. It builds its refusals as they read; the caller escapes
 /// what they quote.
@@ -2784,6 +2796,10 @@ fn admit_entries(raw: &super::schema::RawConfig) -> Result<(), String> {
         refuse_dropped_entry(dropped)?;
     }
     admit_known_values(raw)?;
+    let app_fresh = raw.app.values().map(|a| &a.accepts_fresh_releases);
+    for names in std::iter::once(&raw.accepts_fresh_releases).chain(app_fresh) {
+        admit_fresh_releases(names)?;
+    }
     let app_procs = raw.app.values().filter_map(|a| a.proc.as_ref());
     for field in raw.proc.iter().chain(app_procs) {
         let super::schema::ProcField::Table(t) = field else {
@@ -10244,6 +10260,31 @@ mod tests {
             add_egress_rule(&p, None, EgressList::Allow, "x.com", Inherited::Nothing),
             Err(ManageError::MalformedNetwork(_))
         ));
+    }
+
+    /// A freshness exemption no package can carry is refused at the write, in a layer, under an
+    /// app, in a profile and in a bundle, and the file is left as it was; a name that no package
+    /// carries yet is written.
+    #[test]
+    fn a_freshness_exemption_the_resolver_would_drop_is_refused_before_it_commits() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        for (at, key, text) in [
+            (".sbx.toml", "accepts_fresh_releases", ""),
+            (".sbx.toml", "app.a.accepts_fresh_releases", ""),
+            ("sbx/apps/p.toml", "accepts_fresh_releases", "cmd = \"x\"\n"),
+            ("sbx/bundles/b.toml", "accepts_fresh_releases", ""),
+        ] {
+            let at = home.path().join(at);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(&at, text).unwrap();
+            let err = add(&at, key, "bad name!").expect_err(key).to_string();
+            assert!(err.contains("entry `bad name!`"), "{key}: {err}");
+            assert_eq!(std::fs::read_to_string(&at).unwrap(), text, "{key}");
+            assert!(add(&at, key, "amp").expect(key).outcome, "{key}");
+        }
     }
 
     /// The fifth group `validate_layer` checks, and the last of the fields whose schema type is

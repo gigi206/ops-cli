@@ -627,6 +627,45 @@ fn every_named_table_example_uses_real_keys() {
     );
 }
 
+/// Every worked example of the guide that reads as a config keeps each value it writes.
+///
+/// A key written below a `[table]` header belongs to that table, so a root key placed after one
+/// (`accepts_fresh_releases` under `[packages]`) is read as an entry of it, of the wrong type, and
+/// the load ignores it with a warning: the example does not do what the page says it does. An
+/// example of another file, a `mise.toml` or most plugin manifests, is read here as a config too,
+/// and its keys are ones a config does not know rather than values it drops. A broker's manifest
+/// is the exception, left out by the `framing` its `[broker]` states: a config's `[broker]` holds
+/// the brokers it names and no value of its own.
+#[test]
+fn every_example_keeps_each_value_it_writes() {
+    let mut read = 0;
+    let mut offenders = Vec::new();
+    for (path, page) in guide_pages() {
+        for block in toml_blocks(&page) {
+            let Ok(doc) = block.parse::<toml::Table>() else {
+                // Two forms in one fence, or an elided body: prose, as above.
+                continue;
+            };
+            if doc
+                .get("broker")
+                .is_some_and(|b| b.get("framing").is_some())
+            {
+                continue;
+            }
+            let mut dropped = Vec::new();
+            let parsed = crate::config::schema::parse_layer(block.as_bytes(), &mut dropped);
+            read += 1;
+            let why = parsed.err().into_iter().chain(dropped);
+            offenders.extend(why.map(|why| format!("{}: {why}", path.display())));
+        }
+    }
+    assert!(read > 100, "the scan read {read} example(s)");
+    assert!(
+        offenders.is_empty(),
+        "these worked examples write a value the load ignores: {offenders:#?}"
+    );
+}
+
 /// The body of the section a heading line opens on a guide page: from the line after `heading`
 /// (the whole line, `### Scope`) to the next heading of its level or above, or to the end of the
 /// page; `None` when the page has no such line. A check confined to a section reads nothing past
