@@ -831,7 +831,7 @@ fn bundle_import(args: &[OsString]) -> ExitCode {
         diag::error(&format!(
             "sbx: bundle import: invalid bundle name `{}` ({}); nothing imported",
             diag::visible(&name),
-            config::NAME_RULE
+            config::FILE_NAME_RULE
         ));
         crate::cli::hint_at_as_name(&parsed);
         return ExitCode::from(2);

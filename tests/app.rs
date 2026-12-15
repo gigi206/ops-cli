@@ -1852,6 +1852,152 @@ fn an_import_refuses_a_name_that_begins_with_a_dash() {
     assert!(fx.profile_path("dashless").exists());
 }
 
+/// A `.sbx.toml` is a project's config wherever it sits, so no verb files a profile, a bundle or a
+/// group under it, and none removes or lists one there: an import refuses the name, whether the
+/// file or `--as` gives it, a global write for an app of that name is refused with the reason, and
+/// a removal by that name leaves the project's file where it is.
+#[test]
+fn no_verb_files_or_removes_an_entry_under_a_project_configs_name() {
+    for (import, dir, body) in [
+        (&["app", "import"][..], "apps", "cmd = \"true\"\n"),
+        (
+            &["bundle", "import"][..],
+            "bundles",
+            "[packages]\ntool = \"nix:hello\"\n",
+        ),
+        (
+            &["net", "groups", "import"][..],
+            "net-groups",
+            "entries = [\"api.example.com\"]\n",
+        ),
+    ] {
+        let fx = Project::new("app");
+        let dir = fx.config_home.path().join("sbx").join(dir);
+        for (file, flags) in [(".sbx.toml", &[][..]), ("x.toml", &["--as", ".sbx"][..])] {
+            let source = fx.proj.path().join(file);
+            std::fs::write(&source, body).unwrap();
+            let out = fx.run_with_path(&[import, flags].concat(), &source, &[]);
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "{import:?} {file}: {}",
+                text(&out)
+            );
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("`.`/`..`/`.sbx`"),
+                "{import:?} {file}: {}",
+                text(&out)
+            );
+            assert!(!dir.exists(), "{import:?} {file}");
+        }
+    }
+
+    let fx = Project::new("app");
+    let sbx = fx.config_home.path().join("sbx");
+    let out = fx.run(&["config", "set", "-g", "--app", ".sbx", "cmd", "x"]);
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("`.sbx` cannot name one"),
+        "{}",
+        text(&out)
+    );
+    assert!(!sbx.join("apps").exists());
+    for dir in ["apps", "bundles"] {
+        std::fs::create_dir_all(sbx.join(dir)).unwrap();
+        std::fs::write(sbx.join(dir).join(".sbx.toml"), "gpu = true\n").unwrap();
+    }
+    let listed = fx.run(&["app", "list"]);
+    assert!(!text(&listed).contains(".sbx"), "{}", text(&listed));
+    let shown = fx.run(&["app", "show", ".sbx"]);
+    assert!(
+        !text(&shown).contains(".sbx.toml"),
+        "no profile is shown for it: {}",
+        text(&shown)
+    );
+    for rm in [
+        &["app", "rm", ".sbx"][..],
+        &["app", "rm", ".sbx", "--purge"][..],
+        &["bundle", "rm", ".sbx"][..],
+    ] {
+        let out = fx.run(rm);
+        assert!(!out.status.success(), "{rm:?}: {}", text(&out));
+    }
+    for dir in ["apps", "bundles"] {
+        assert!(sbx.join(dir).join(".sbx.toml").exists(), "{dir}");
+    }
+
+    // An app a project declares inline has no file of its own: the name is written, shown, and the
+    // home such an app left is purged, the project's file beside the profiles untouched.
+    let set = fx.run(&["config", "set", "--app", ".sbx", "cmd", "x"]);
+    assert!(set.status.success(), "{}", text(&set));
+    let shown = fx.run(&["app", "show", ".sbx"]);
+    assert!(
+        shown.status.success() && text(&shown).contains("inline (no imported profile)"),
+        "{}",
+        text(&shown)
+    );
+    let home = fx.data_home.path().join("sbx/apps/.sbx/home");
+    std::fs::create_dir_all(&home).unwrap();
+    let purged = fx.run(&["app", "rm", ".sbx", "--purge"]);
+    assert!(purged.status.success(), "{}", text(&purged));
+    assert!(!home.exists(), "{}", text(&purged));
+    assert!(sbx.join("apps/.sbx.toml").exists());
+}
+
+/// A removal tells a name that has no profile, a usage error, from a profile it could not take off
+/// the disk, a run that failed.
+#[test]
+fn app_rm_tells_an_absent_profile_from_one_it_cannot_remove() {
+    let fx = Project::new("app");
+    let absent = fx.run(&["app", "rm", "never-there"]);
+    assert_eq!(absent.status.code(), Some(2), "{}", text(&absent));
+    let err = String::from_utf8_lossy(&absent.stderr);
+    assert!(
+        err.contains("no imported profile 'never-there'") && !err.contains("cannot remove"),
+        "{err}"
+    );
+
+    std::fs::create_dir_all(fx.profile_path("in-the-way")).unwrap();
+    let held = fx.run(&["app", "rm", "in-the-way"]);
+    assert_eq!(held.status.code(), Some(1), "{}", text(&held));
+    let err = String::from_utf8_lossy(&held.stderr);
+    assert!(
+        err.contains("cannot remove") && !err.contains("no imported profile"),
+        "{err}"
+    );
+}
+
+/// `--with-deps` takes a bundle's and a group's name from the profile it reads, not from the
+/// command line. A profile that references one under a project config's name is refused before
+/// anything is written, the file of that name beside it in the catalogue being no bundle and no
+/// group.
+#[test]
+fn with_deps_writes_nothing_for_a_reference_to_a_project_configs_name() {
+    for (body, what) in [
+        ("cmd = \"x\"\nuse = [\".sbx\"]\n", "bundle name"),
+        (
+            "cmd = \"x\"\n[network]\nmode = \"deny\"\nallow = [\"@.sbx\"]\n",
+            "group name",
+        ),
+    ] {
+        let fx = Project::new("app");
+        fx.catalogue("bundle", ".sbx", "[packages]\ntool = \"nix:hello\"\n");
+        fx.catalogue("net-groups", ".sbx", "entries = [\"api.example.com\"]\n");
+        let profile = fx.catalogue("app", "demo-app", body);
+        let out = fx.run_with_path(&["app", "import", "--with-deps"], &profile, &[]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{what}: {}", text(&out));
+        assert!(
+            err.contains(&format!("invalid {what} `.sbx`")) && err.contains("`.`/`..`/`.sbx`"),
+            "{what}: {err}"
+        );
+        for dir in ["apps", "bundles", "net-groups"] {
+            let dir = fx.config_home.path().join("sbx").join(dir);
+            assert!(!dir.exists(), "{what}: {}", dir.display());
+        }
+    }
+}
+
 /// The same trap on the two other files an import names: a bundle or a group whose file name begins
 /// with `-` would be filed under a name `sbx bundle` and `sbx net groups` read as an option. Both
 /// imports refuse it and point at `--as`, take the name that gives, and refuse one it gives that is

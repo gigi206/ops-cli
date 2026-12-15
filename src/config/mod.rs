@@ -38,9 +38,10 @@ pub(crate) use apps::{
 pub(crate) use gate::{applies_untrusted, is_trust_drop, untrusted_reason};
 pub(crate) use grants::{Grant, Risk, grants, mise_grants, sort_grants};
 pub(crate) use load::{
-    Source, apps_using_bundle, bundles, bundles_dir, control_plane_pins, control_plane_root_of,
-    export_profile, is_valid_bundle_name, load, load_as, load_scoped, net_groups, net_groups_dir,
-    nothing_to_export, profile_path, profiles_dir, read_bundle_fragment, read_net_groups_fragment,
+    FILE_NAME_RULE, Source, apps_using_bundle, bundles, bundles_dir, control_plane_pins,
+    control_plane_root_of, export_profile, is_project_config_file, is_valid_bundle_name,
+    is_valid_file_name, load, load_as, load_scoped, net_groups, net_groups_dir, nothing_to_export,
+    profile_path, profiles_dir, read_bundle_fragment, read_net_groups_fragment,
     sbx_control_plane_roots, trusted_by_location, undeclarable_app, undeclarable_apps,
     validate_bundle, validate_group_file, validate_profile,
 };
@@ -4945,6 +4946,11 @@ fn classify_entries(
                 // write by hand what a verb already imports — the same defect as a message that
                 // names a remedy the product does not offer, inverted. Written by hand, a group is
                 // a file of its own: an inline `[network.groups]` in the global config is ignored.
+                None if !is_valid_group_name(name) => left_out(format!(
+                    "{source_label}: {list} references group `@{}`, a name no group can have (it \
+                     must be {FILE_NAME_RULE}) — remove the reference ({cost})",
+                    crate::diag::visible(name)
+                )),
                 None => left_out(format!(
                     "{source_label}: {list} references undefined group `@{name}` — import it \
                      (`sbx net groups import <file>`) or write it as `{NET_GROUPS_DIR}/{name}.toml` \
@@ -5021,7 +5027,7 @@ fn read_as_nothing_when_bare(segments: &[String]) -> bool {
 /// so must the inventory verbs, or `sbx net groups` describes a group no policy will ever have.
 pub(crate) fn invalid_net_group_name(name: &str) -> String {
     format!(
-        "{GLOBAL_CONFIG}: ignoring net group `{}`: a name must be {NAME_RULE}",
+        "{GLOBAL_CONFIG}: ignoring net group `{}`: a name must be {FILE_NAME_RULE}",
         crate::sandbox::sanitize(name)
     )
 }
@@ -5102,14 +5108,14 @@ fn is_valid_uri_scheme(s: &str) -> bool {
         && s.len() <= 64
 }
 
-/// Whether a `[network.groups]` name is a safe, referenceable identifier: the rule an app's name
-/// keeps ([`is_valid_app_name`]). A group is one file named by it, and `sbx net groups` reads an
-/// argument that begins with `-` as an option, so a group named that way could be imported and
-/// never shown. The charset also keeps a reference `@<name>` unambiguous and the name clean in
-/// warnings. Shared with the `sbx net allow/deny` write path so a persisted `@<name>` reference is
-/// validated by the same rule the resolver uses to name a group.
+/// Whether a `[network.groups]` name is a safe, referenceable identifier: the rule a file of its
+/// directory keeps ([`load::is_valid_file_name`]). A group is one file named by it, and `sbx net
+/// groups` reads an argument that begins with `-` as an option, so a group named that way could be
+/// imported and never shown. The charset also keeps a reference `@<name>` unambiguous and the name
+/// clean in warnings. Shared with the `sbx net allow/deny` write path so a persisted `@<name>`
+/// reference is validated by the same rule the resolver uses to name a group.
 pub(crate) fn is_valid_group_name(name: &str) -> bool {
-    is_valid_app_name(name)
+    load::is_valid_file_name(name)
 }
 
 /// Whether `name` is 1–64 of `[A-Za-z0-9._-]`: no separator, no space, and nothing a warning or a

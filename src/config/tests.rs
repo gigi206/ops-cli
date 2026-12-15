@@ -278,22 +278,33 @@ fn a_net_group_the_resolver_refuses_is_withheld_from_the_listing_too() {
 
 /// A tool bundle and an egress group keep the name rule an app keeps, being as it is a file of
 /// their own and an argument of their verbs: one that begins with `-` would be read as an option. A
-/// `[service]` name is neither, and is held to the characters alone.
+/// `[service]` name is neither, and is held to the characters alone. The name whose file is a
+/// project's config keys an app declared inline and no file, and the rule a refusal states of a
+/// file says so on top of an app's.
 #[test]
 fn a_bundle_and_a_group_keep_the_name_rule_of_an_app() {
     type Rule = fn(&str) -> bool;
     let (longest, too_long) = ("x".repeat(64), "x".repeat(65));
-    for (family, valid) in [
-        ("app", is_valid_app_name as Rule),
-        ("bundle", is_valid_bundle_name),
-        ("group", is_valid_group_name),
+    let reserved = PROJECT_CONFIG.strip_suffix(".toml").unwrap();
+    assert_eq!(
+        FILE_NAME_RULE.strip_prefix(NAME_RULE),
+        Some(format!("/`{reserved}`").as_str())
+    );
+    for (family, valid, a_file) in [
+        ("app", is_valid_app_name as Rule, false),
+        ("profile", is_valid_file_name, true),
+        ("bundle", is_valid_bundle_name, true),
+        ("group", is_valid_group_name, true),
     ] {
+        assert_eq!(valid(reserved), !a_file, "{family} `{reserved}`");
         for bad in [
             "-x", "--force", "-", ".", "..", "", "a/b", "a b", "a\n", &too_long,
         ] {
             assert!(!valid(bad), "{family} `{bad}` is refused");
         }
-        for good in ["x", "a-b", "a-", "_x", ".x", "...", "a.b", "X9", &longest] {
+        for good in [
+            "x", "a-b", "a-", "_x", ".x", "...", "a.b", "X9", ".sbx.x", "x.sbx", &longest,
+        ] {
             assert!(valid(good), "{family} `{good}` is taken");
         }
     }
@@ -16130,6 +16141,92 @@ fn reading_the_project_pool_is_on_by_default_for_a_trusted_project() {
 
     let r = resolve_no_plugins(RawConfig::default(), None);
     assert!(!r.apps_read_project_pool, "no project config, no grant");
+}
+
+/// A `.sbx.toml` is a project's config wherever it sits: one in `apps/`, `bundles/` or
+/// `net-groups/` is read as no profile, bundle or group, and with nothing said of it, since nothing
+/// is wrong with it. It is a layer to the verbs that write it, and not trusted by location. A
+/// project's own app may carry the name, and launches whatever that file holds. A reference to a
+/// bundle or a group of that name is told that none can have it, rather than where to write one.
+#[test]
+fn a_project_config_beside_the_profiles_is_no_profile_bundle_or_group() {
+    use crate::testutil::{EnvVar, TmpDir, env_lock};
+    let _lock = env_lock();
+    let (cfg_home, data, state, proj) =
+        (TmpDir::new(), TmpDir::new(), TmpDir::new(), TmpDir::new());
+    let _cfg = EnvVar::set("XDG_CONFIG_HOME", cfg_home.path());
+    let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+    let _state = EnvVar::set("XDG_STATE_HOME", state.path());
+    let sbx = cfg_home.path().join("sbx");
+    for (dir, shape, text) in [
+        ("apps", load::ConfigShape::Profile, "cmd = \"x\"\n"),
+        (
+            "bundles",
+            load::ConfigShape::Bundle,
+            "allow = [\"a.test\"]\n",
+        ),
+        (
+            "net-groups",
+            load::ConfigShape::Group,
+            "entries = [\"a.test\"]\n",
+        ),
+    ] {
+        let dir = sbx.join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("kept.toml"), text).unwrap();
+        assert_eq!(load::config_shape(&dir.join("kept.toml")), shape);
+        assert!(trusted_by_location(&dir.join("kept.toml")));
+        let project = dir.join(PROJECT_CONFIG);
+        std::fs::write(&project, text).unwrap();
+        assert_eq!(load::config_shape(&project), load::ConfigShape::Layer);
+        assert!(!trusted_by_location(&project), "{}", project.display());
+    }
+    let names = |r: &Resolved| r.apps.keys().cloned().collect::<Vec<_>>();
+    let r = load(proj.path());
+    assert_eq!(names(&r), ["kept"]);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let (declared, said) = bundles();
+    assert_eq!(declared.keys().collect::<Vec<_>>(), ["kept"]);
+    assert!(said.is_empty(), "{said:?}");
+    let (groups, said) = net_groups();
+    assert_eq!(groups.keys().collect::<Vec<_>>(), ["kept"]);
+    assert!(said.is_empty(), "{said:?}");
+    assert!(profile_path(".sbx").is_none());
+    assert!(undeclarable_apps(&r).is_empty());
+
+    std::fs::write(
+        proj.path().join(PROJECT_CONFIG),
+        "[app.\".sbx\"]\ncmd = \"y\"\n",
+    )
+    .unwrap();
+    let r = load(proj.path());
+    assert_eq!(names(&r), [".sbx", "kept"]);
+    assert!(
+        r.apps[".sbx"].refusals.is_empty(),
+        "{:?}",
+        r.apps[".sbx"].refusals
+    );
+    let exported = export_profile(proj.path(), ".sbx").unwrap().unwrap();
+    assert!(String::from_utf8(exported).unwrap().contains("\"y\""));
+
+    std::fs::write(
+        sbx.join("apps/kept.toml"),
+        "cmd = \"x\"\nuse = [\".sbx\"]\n[network]\nmode = \"deny\"\nallow = [\"@.sbx\"]\n",
+    )
+    .unwrap();
+    let r = load(proj.path());
+    let said: Vec<&String> = r.warnings.iter().chain(&r.apps["kept"].warnings).collect();
+    for about in ["`use` entry `.sbx`", "group `@.sbx`"] {
+        assert!(
+            said.iter()
+                .any(|w| w.contains(about) && w.contains(FILE_NAME_RULE)),
+            "{about}: {said:?}"
+        );
+    }
+    assert!(
+        !said.iter().any(|w| w.contains("/.sbx.toml")),
+        "no file to write one in is named: {said:?}"
+    );
 }
 
 /// What a bundle brings an app is named by the bundle when the loader ignores a key of it or

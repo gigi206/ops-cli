@@ -84,7 +84,8 @@ sbx bundle import claude-code.toml --force
 `--as <name>` may be written `--as=<name>`, and a `--` ends the flags, so a file whose name
 begins with `-` can still be read. Its bundle is named with `--as`: a bundle name is 1–64
 characters of `[A-Za-z0-9._-]`, is not `.`/`..`, and does not begin with `-`, which every
-`sbx bundle` verb reads as an option.
+`sbx bundle` verb reads as an option. Nor is it `.sbx`: a `.sbx.toml` is a project's config
+wherever it sits, and no bundle is read from it.
 
 Copies the file into `bundles/<name>.toml`, where the loader reads it. The name comes
 from the file: its own stem, or `--as <name>`. The bytes are copied verbatim, so the

@@ -533,13 +533,13 @@ fn app_import(args: &[OsString]) -> ExitCode {
         Ok(n) => n,
         Err(code) => return code,
     };
-    if !config::is_valid_app_name(&name) {
+    if !config::is_valid_file_name(&name) {
         // The name failed the charset, so it may hold anything, a line feed included: it is
         // written the way `diag::visible` writes it, on the refusal's line.
         diag::error(&format!(
             "sbx: '{}' is not a usable app name ({})",
             diag::visible(&name),
-            config::NAME_RULE
+            config::FILE_NAME_RULE
         ));
         crate::cli::hint_at_as_name(&parsed);
         return ExitCode::from(2);
@@ -717,7 +717,7 @@ fn dep_plan(
             return Err(format!(
                 "invalid bundle name `{}` ({}); nothing was written",
                 diag::visible(&m.name),
-                config::NAME_RULE
+                config::FILE_NAME_RULE
             ));
         }
         let Some(file) = m.file.as_ref() else {
@@ -747,7 +747,7 @@ fn dep_plan(
             return Err(format!(
                 "invalid group name `{}` ({}); nothing was written",
                 diag::visible(&m.name),
-                config::NAME_RULE
+                config::FILE_NAME_RULE
             ));
         }
         let Some(file) = m.file.as_ref() else {
@@ -1165,34 +1165,35 @@ fn parse_app_rm(args: &[OsString]) -> AppRmArgs<'_> {
 /// (with `--purge` a missing profile is tolerated, since the homes may still exist). Each name is
 /// independent: a failing one leaves the others removed and only colours the exit code.
 fn app_rm_profiles(names: &[&str]) -> ExitCode {
-    let Some(dir) = config::profiles_dir() else {
+    if config::profiles_dir().is_none() {
         diag::error("sbx: cannot locate the config directory (set $HOME or $XDG_CONFIG_HOME)");
         return ExitCode::FAILURE;
-    };
+    }
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
     let mut had_error = false;
     let mut absent = false;
     for name in names {
-        let path = dir.join(format!("{name}.toml"));
-        match std::fs::remove_file(&path) {
-            Ok(()) => {
+        // A name no profile carries has none to remove, whatever file is there under it.
+        let removal = config::profile_path(name).map(|path| (std::fs::remove_file(&path), path));
+        match removal {
+            Some((Ok(()), _)) => {
                 drop_replaced_copy(name);
                 outln!("{}", render_removed(Some("app profile"), name, &pal));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Some((Err(e), path)) if e.kind() != std::io::ErrorKind::NotFound => {
+                diag::error(&format!(
+                    "sbx: cannot remove {}: {e}",
+                    diag::visible_path(&path)
+                ));
+                had_error = true;
+            }
+            _ => {
                 diag::error(&format!(
                     "sbx: no imported profile '{name}' (a project [app.{name}] overlay lives in a \
                      project's .sbx.toml — edit it there). To also remove an app's home/tools, use \
                      `sbx app rm {name} --purge`."
                 ));
                 absent = true;
-            }
-            Err(e) => {
-                diag::error(&format!(
-                    "sbx: cannot remove {}: {e}",
-                    diag::visible_path(&path)
-                ));
-                had_error = true;
             }
         }
     }
@@ -1522,8 +1523,9 @@ fn app_rm_purge_one(
 }
 
 /// The names of the imported profiles a listing of their directory holds: the stem of every
-/// `*.toml` in it. An entry the listing could not read is an error, as the directory itself is: a
-/// list without it would say an imported app is not there.
+/// `*.toml` in it but a project's config, which no profile is read from. An entry the listing could
+/// not read is an error, as the directory itself is: a list without it would say an imported app is
+/// not there.
 fn profile_stems(
     entries: impl IntoIterator<Item = std::io::Result<std::path::PathBuf>>,
 ) -> std::io::Result<std::collections::BTreeSet<String>> {
@@ -1531,6 +1533,7 @@ fn profile_stems(
     for path in entries {
         let path = path?;
         if path.extension().and_then(|x| x.to_str()) == Some("toml")
+            && !config::is_project_config_file(&path)
             && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
         {
             stems.insert(stem.to_string());
@@ -2091,8 +2094,7 @@ fn build_app_show(
         })
         .collect();
 
-    let profile = config::profiles_dir()
-        .map(|d| d.join(format!("{name}.toml")))
+    let profile = config::profile_path(name)
         .filter(|p| p.is_file())
         .map(|p| p.display().to_string());
 

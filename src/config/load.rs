@@ -953,7 +953,7 @@ fn read_named_config(path: &Path, kind: &FileKind) -> Result<(String, Vec<u8>), 
         })?;
     if !(kind.name_ok)(&name) {
         return Err(format!(
-            "{}: `{}` is not a usable {} ({NAME_RULE})",
+            "{}: `{}` is not a usable {} ({FILE_NAME_RULE})",
             crate::diag::visible_path(path),
             crate::diag::visible(&name),
             kind.name_kind
@@ -1190,22 +1190,41 @@ pub(crate) fn is_global_config(path: &Path) -> bool {
 /// ([`config_shape`]), each asked of the directory the path resolves to. A verb that records or
 /// reports trust answers such a file as trusted by location rather than write a marker no reader
 /// consults, or report a gate a launch never stops at.
-///
-/// A file named as a project's config is not one, wherever it sits: a launch from its directory
-/// reads it as that project's, under its own marker, whatever a profile, bundle or group of the
-/// same name beside it is read as.
 pub(crate) fn trusted_by_location(path: &Path) -> bool {
-    path.file_name() != Some(std::ffi::OsStr::new(PROJECT_CONFIG))
-        && (is_global_config(path)
-            || matches!(
-                config_shape(path),
-                ConfigShape::Profile | ConfigShape::Bundle | ConfigShape::Group
-            ))
+    is_global_config(path)
+        || matches!(
+            config_shape(path),
+            ConfigShape::Profile | ConfigShape::Bundle | ConfigShape::Group
+        )
 }
 
-/// Whether `path` is a file of `dir`, resolved on both sides as far as they exist, for
-/// [`is_profile_file`], [`is_global_config`] and [`config_shape`].
+/// Whether `path` carries the name of a project's config, [`PROJECT_CONFIG`]. Such a file is the
+/// project's wherever it sits, `apps/`, `bundles/` and `net-groups/` included: a launch from its
+/// directory reads it as a config layer, under its own trust marker, so nothing else is read from
+/// it ([`named_toml_files`]) or written to it ([`is_valid_file_name`]).
+pub(crate) fn is_project_config_file(path: &Path) -> bool {
+    path.file_name() == Some(std::ffi::OsStr::new(PROJECT_CONFIG))
+}
+
+/// Whether `name` can key a file of `apps/`, `bundles/` or `net-groups/`: the rule an app's name
+/// keeps ([`is_valid_app_name`]), less the one name whose file is a project's config
+/// ([`is_project_config_file`]). An app a project declares inline has no file of its own, and may
+/// carry that name.
+pub(crate) fn is_valid_file_name(name: &str) -> bool {
+    is_valid_app_name(name) && !is_project_config_file(Path::new(&format!("{name}.toml")))
+}
+
+/// [`is_valid_file_name`]'s rule as a refusal states it, for a profile, a tool bundle and an egress
+/// group alike.
+pub(crate) const FILE_NAME_RULE: &str =
+    "1–64 of [A-Za-z0-9._-], not beginning with `-`, not `.`/`..`/`.sbx`";
+
+/// Whether `path` is a file of `dir` that is not a project's config, resolved on both sides as far
+/// as they exist, for [`is_profile_file`], [`is_global_config`] and [`config_shape`].
 fn in_config_dir(dir: Option<PathBuf>, path: &Path) -> bool {
+    if is_project_config_file(path) {
+        return false;
+    }
     match (dir, path.parent()) {
         (Some(dir), Some(parent)) => {
             crate::trust::canonicalize_existing_prefix(&dir)
@@ -1230,7 +1249,7 @@ fn in_config_dir(dir: Option<PathBuf>, path: &Path) -> bool {
 /// Folding a refused name onto `None` keeps the signature honest: `None` has always meant "there
 /// is no profile file to speak of", and a name that cannot address one is that same answer.
 pub(crate) fn profile_path(name: &str) -> Option<PathBuf> {
-    if !super::is_valid_app_name(name) {
+    if !is_valid_file_name(name) {
         return None;
     }
     profiles_dir().map(|d| d.join(format!("{name}.toml")))
@@ -1254,7 +1273,7 @@ pub(crate) fn undeclarable_app(cfg: &super::Resolved, name: &str) -> Option<Stri
 /// Why the profile of an app no profile was loaded for may declare it all the same: its file is
 /// there under `dir`, or cannot be looked at. `None` when there is none.
 fn unloaded_profile(dir: &Path, name: &str) -> Option<String> {
-    if !is_valid_app_name(name) {
+    if !is_valid_file_name(name) {
         return None;
     }
     let path = dir.join(format!("{name}.toml"));
@@ -1324,7 +1343,7 @@ pub(crate) fn undeclarable_apps(cfg: &super::Resolved) -> Vec<String> {
         let Some(name) = file_name
             .to_str()
             .and_then(|n| n.strip_suffix(".toml"))
-            .filter(|n| super::is_valid_app_name(n))
+            .filter(|n| is_valid_file_name(n))
         else {
             continue;
         };
@@ -1810,7 +1829,7 @@ const APP_FILES: FileKind = FileKind {
     one: "profile",
     many: "profiles",
     name_kind: "app name",
-    name_ok: is_valid_app_name,
+    name_ok: is_valid_file_name,
 };
 
 /// The imported tool bundles under `bundles/`.
@@ -1836,8 +1855,9 @@ const GROUP_FILES: FileKind = FileKind {
 /// an absent directory yields nothing (it is simply not populated), an unreadable one warns once,
 /// one whose listing fails part-way warns once and keeps what it had read (the listing ends at its
 /// first error), a non-`*.toml` entry is skipped silently (a `.replaced` copy, an editor swap
-/// file), and a stem that is not a usable name is dropped with a warning rather than keyed under a
-/// name no reference could ever resolve.
+/// file), so is a project's config ([`is_project_config_file`]), which a launch from the directory
+/// reads as one, and a stem that is not a usable name is dropped with a warning rather than keyed
+/// under a name no reference could ever resolve.
 fn named_toml_files(
     dir: &Path,
     kind: &FileKind,
@@ -1875,7 +1895,9 @@ fn named_toml_files(
     paths.sort();
     for path in paths {
         // Only `*.toml` files are read; anything else under the directory is ignored silently.
-        if path.extension().and_then(|x| x.to_str()) != Some("toml") {
+        if path.extension().and_then(|x| x.to_str()) != Some("toml")
+            || is_project_config_file(&path)
+        {
             continue;
         }
         let Some(name) = path
@@ -1892,7 +1914,7 @@ fn named_toml_files(
         };
         if !(kind.name_ok)(&name) {
             warnings.push(format!(
-                "ignoring {} {}: `{name}` is not a usable {} ({NAME_RULE})",
+                "ignoring {} {}: `{name}` is not a usable {} ({FILE_NAME_RULE})",
                 kind.one,
                 path.display(),
                 kind.name_kind
@@ -2141,8 +2163,8 @@ fn resolve_use<'a>(
 ) -> Result<&'a RawBundle, String> {
     if !is_valid_bundle_name(name) {
         return Err(format!(
-            "ignoring `use` entry `{}`: a bundle name is {NAME_RULE}, and a launch of this app stops \
-             rather than run without what it named",
+            "ignoring `use` entry `{}`: a bundle name is {FILE_NAME_RULE}, and a launch of this \
+             app stops rather than run without what it named",
             crate::diag::visible(name)
         ));
     }
@@ -2605,13 +2627,13 @@ fn extend_deduped<T: PartialEq>(into: &mut Vec<T>, add: Vec<T>) {
     }
 }
 
-/// Whether a bundle's name is a safe, referenceable identifier: the rule an app's name keeps
-/// ([`is_valid_app_name`]), for the same reasons. A bundle is one file named by it, and every
-/// `sbx bundle` verb reads an argument that begins with `-` as an option, so a bundle named that
-/// way could be imported and never shown or removed. The charset also keeps the name unambiguous in
-/// a `use` list and clean in a warning.
+/// Whether a bundle's name is a safe, referenceable identifier: the rule a file of its directory
+/// keeps ([`is_valid_file_name`]). A bundle is one file named by it, and every `sbx bundle` verb
+/// reads an argument that begins with `-` as an option, so a bundle named that way could be
+/// imported and never shown or removed. The charset also keeps the name unambiguous in a `use` list
+/// and clean in a warning.
 pub(crate) fn is_valid_bundle_name(name: &str) -> bool {
-    is_valid_app_name(name)
+    is_valid_file_name(name)
 }
 
 /// Make the imported profile apps the sole source of the global app layer. A global app lives only
@@ -2684,13 +2706,12 @@ pub(super) fn merge_profile_apps(
 /// names nothing ([`nothing_to_export`]); `Err` when one is and could not be read or serialized.
 pub(crate) fn export_profile(cwd: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
     // 1. An imported profile: emit it verbatim (fidelity over re-serialization).
-    if let Some(dir) = profiles_dir() {
-        let path = dir.join(format!("{name}.toml"));
-        if path.exists() {
-            return safety::read_safe_bytes(&path)
-                .map(Some)
-                .map_err(|e| e.to_string());
-        }
+    if let Some(path) = profile_path(name)
+        && path.exists()
+    {
+        return safety::read_safe_bytes(&path)
+            .map(Some)
+            .map_err(|e| e.to_string());
     }
     // 2. An inline app: serialize its raw definition. The project layer is preferred over the
     //    global (the local definition is the one being packaged for sharing).

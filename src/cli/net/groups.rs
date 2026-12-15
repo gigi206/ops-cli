@@ -298,7 +298,7 @@ pub(super) fn net_groups_import(args: &[OsString]) -> ExitCode {
         diag::error(&format!(
             "sbx: net groups import: invalid group name `{}` ({}); nothing imported",
             diag::visible(&name),
-            config::NAME_RULE
+            config::FILE_NAME_RULE
         ));
         crate::cli::hint_at_as_name(&parsed);
         return ExitCode::from(2);

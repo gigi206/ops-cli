@@ -401,14 +401,13 @@ pub(super) fn app_name_ignored(file: &str, name: &str) -> String {
 /// verb reads such an argument as an option, so the app could be imported but never named on the
 /// command line again, not even to remove it.
 ///
-/// A tool bundle and an egress group keep the same rule ([`is_valid_bundle_name`],
-/// [`is_valid_group_name`]), for the same two reasons: each is a file named by it, and an argument.
+/// A profile, a tool bundle and an egress group keep this rule and one more
+/// ([`super::load::is_valid_file_name`]): each is a file named by it, as well as an argument.
 pub(crate) fn is_valid_app_name(name: &str) -> bool {
     has_name_charset(name) && name != "." && name != ".." && !name.starts_with('-')
 }
 
-/// [`is_valid_app_name`]'s rule as a refusal states it, for an app, a tool bundle and an egress
-/// group alike.
+/// [`is_valid_app_name`]'s rule as a refusal states it, for an app a config declares inline.
 pub(crate) const NAME_RULE: &str = "1–64 of [A-Za-z0-9._-], not beginning with `-`, not `.`/`..`";
 
 /// Resolve one app: layer its global definition (trusted by location) under its project

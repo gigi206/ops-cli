@@ -167,6 +167,9 @@ pub(crate) enum Retry {
 pub(crate) enum ManageError {
     /// No global config directory could be determined for a `--global` operation.
     NoGlobalDir,
+    /// A global write for an app whose name no profile can carry
+    /// ([`super::load::is_valid_file_name`]).
+    UnusableProfileName(String),
     /// Reading the target file failed (an I/O error other than "absent"), or it did not pass the
     /// config safety gate. Unlike its siblings this variant carries no path, because every error
     /// [`super::safety::read_safe_bytes`] returns already names the file it failed on: the gate
@@ -534,6 +537,12 @@ impl Reach {
 impl std::fmt::Display for ManageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            ManageError::UnusableProfileName(name) => write!(
+                f,
+                "a global app is a profile file, and `{}` cannot name one: a name must be {}",
+                crate::diag::visible(name),
+                super::FILE_NAME_RULE
+            ),
             ManageError::NoGlobalDir => {
                 write!(
                     f,
@@ -818,6 +827,9 @@ pub(crate) fn scope_path(scope: &Scope, cwd: &Path) -> Result<PathBuf, ManageErr
 pub(crate) fn scope_app_path(scope: &Scope, cwd: &Path, app: &str) -> Result<PathBuf, ManageError> {
     match scope {
         Scope::Local => Ok(cwd.join(super::PROJECT_CONFIG)),
+        Scope::Global if !super::is_valid_file_name(app) => {
+            Err(ManageError::UnusableProfileName(app.to_string()))
+        }
         Scope::Global => super::profile_path(app).ok_or(ManageError::NoGlobalDir),
         Scope::File(p) => Ok(p.clone()),
     }
@@ -1580,7 +1592,7 @@ pub(crate) fn admit_egress_rule(rule: &str, slot: crate::allowlist::Slot) -> Res
         if !super::is_valid_group_name(group) {
             return Err(format!(
                 "invalid group reference {rule:?}: a group name must be {}",
-                super::NAME_RULE
+                super::FILE_NAME_RULE
             ));
         }
         return Ok(());

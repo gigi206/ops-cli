@@ -507,7 +507,9 @@ fn registry_values(kind: &ValueKind) -> Vec<(String, String)> {
                     .flatten()
                     .filter_map(|e| e.file_name().into_string().ok())
                 {
-                    if let Some(base) = e.strip_suffix(".toml") {
+                    if let Some(base) = e.strip_suffix(".toml")
+                        && config::is_valid_file_name(base)
+                    {
                         names.push(base.to_string());
                     }
                 }
@@ -2608,6 +2610,29 @@ mod tests {
                 move || config_key_values(config::manage::KeyVerb::Unset, &line, &cwd, ""),
             );
             assert!(keys.is_empty(), "{scope:?}: {keys:?}");
+        }
+    }
+
+    /// The apps, bundles and groups offered are those a file of their directory declares, which a
+    /// project's config beside them does not.
+    #[test]
+    fn a_project_config_beside_the_profiles_is_offered_as_no_name() {
+        let _lock = env_lock();
+        let tmp = TmpDir::new();
+        let _config_home = EnvVar::set("XDG_CONFIG_HOME", tmp.path());
+        let _data = EnvVar::set("SBX_DATA_DIR", tmp.join("data"));
+        for dir in ["apps", "bundles", "net-groups"] {
+            let dir = tmp.join("sbx").join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("kept.toml"), "").unwrap();
+            std::fs::write(dir.join(config::PROJECT_CONFIG), "").unwrap();
+        }
+        for kind in [ValueKind::Apps, ValueKind::Bundles, ValueKind::Groups] {
+            let names: Vec<String> = value_candidates(&kind, "")
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            assert_eq!(names, ["kept"]);
         }
     }
 
