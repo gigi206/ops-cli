@@ -131,7 +131,8 @@ The file is copied as its author wrote it, so the import also warns of what a la
 read in it: an egress rule that does not parse, a credential with no source, a declared
 operation the launch would drop, a key sbx does not know. Any of these but an unknown key
 makes `sbx config` refuse every other write to the file until it is repaired. The warning
-names the first one, with the two commands that repair it:
+names the first one and the commands to repair it with. `sbx config unset` takes out a fault
+that stands alone; a file that holds several is repaired in the editor:
 
 ```
 sbx: warning: ~/.config/sbx/bundles/demo.toml is refused as it stands (`task.build.stdout`:

@@ -492,6 +492,43 @@ mod tests {
         assert!(net_group_entry_issue("https://*").is_some());
     }
 
+    /// The import sends to this listing for an entry the write gate refuses, so the two must refuse
+    /// the same ones: an entry only one of them named would be a warning with nothing to see, or a
+    /// fault the import kept to itself.
+    #[test]
+    fn an_import_warns_of_a_group_exactly_where_the_listing_flags_an_entry() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let group = home.path().join("sbx/net-groups/g.toml");
+        for entry in [
+            "a.test",
+            "{GET} a.test/x",
+            "{GTE!} a.test",
+            "*.a.test:443",
+            "*",
+            "https://*",
+            "re:^https://x/",
+            "re:[",
+            "tcp://a.test:22",
+            "tcp://a.test",
+            "10.0.0.1",
+            "@other",
+            " @other",
+            "",
+            "bad!!!",
+        ] {
+            let file = format!("entries = [{}]\n", toml::Value::from(entry));
+            let notes = crate::config::manage::import_notes(&group, file.as_bytes());
+            assert_eq!(
+                notes.is_empty(),
+                net_group_entry_issue(entry).is_none(),
+                "{entry:?}: {notes:?}"
+            );
+        }
+    }
+
     #[test]
     fn render_net_groups_lists_and_resolves() {
         use std::collections::BTreeMap;
