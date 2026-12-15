@@ -1210,7 +1210,7 @@ pub(crate) fn set(path: &Path, key: &str, val: &str) -> Result<Written<SetOutcom
     let shape = super::load::config_shape(path);
     if let Some(array) = parsed_array(val) {
         let created = put_value(&mut doc, key, array)?;
-        return match validate_layer(&before, &doc, shape) {
+        return match admit_edit(&before, &doc, key, shape) {
             Ok(()) => commit(path, &doc, &before, key, existed, created, writing),
             Err(detail) => {
                 let tried = Refused::of(&before, &doc, shape, detail);
@@ -1227,18 +1227,19 @@ pub(crate) fn set(path: &Path, key: &str, val: &str) -> Result<Written<SetOutcom
     // of that type at `key`, a drop the gate leaves to the loader. The string form is then written
     // when the field takes it, as it would be over a file without the key; otherwise the natural
     // form stays, and the write's note names the drop ([`written_key_notes`]).
-    if key_is_dropped(&doc, key, shape) && validate_layer(&before, &doc, shape).is_ok() {
+    if key_is_dropped(&doc, key, shape) && admit_edit(&before, &doc, key, shape).is_ok() {
         let mut string = doc.clone();
         put_value(&mut string, key, Value::from(val))?;
-        if validate_layer(&before, &string, shape).is_ok() && !key_is_dropped(&string, key, shape) {
+        if admit_edit(&before, &string, key, shape).is_ok() && !key_is_dropped(&string, key, shape)
+        {
             doc = string;
         }
     }
-    if let Err(natural) = validate_layer(&before, &doc, shape) {
+    if let Err(natural) = admit_edit(&before, &doc, key, shape) {
         let natural = Refused::of(&before, &doc, shape, natural);
         // The natural type broke the layer — write the value as a string instead.
         put_value(&mut doc, key, Value::from(val))?;
-        if let Err(detail) = validate_layer(&before, &doc, shape) {
+        if let Err(detail) = admit_edit(&before, &doc, key, shape) {
             let string = Refused::of(&before, &doc, shape, detail);
             let retry = set_retry(&mut doc, &before, key, val, shape);
             return Err(edit_refusal(
@@ -1331,7 +1332,7 @@ pub(crate) fn add(path: &Path, key: &str, entry: &str) -> Result<Written<bool>, 
     // way in at all. The guess is validated below and retried as a string, so an over-eager one
     // (a host that looks like a number) is never committed.
     append_entry(list, scalar_value(entry));
-    if let Err(natural) = validate_layer(&before, &doc, shape) {
+    if let Err(natural) = admit_edit(&before, &doc, key, shape) {
         let natural = Refused::of(&before, &doc, shape, natural);
         // Replace the slot rather than take it out and append again: it already carries the decor
         // [`append_entry`] gave it, and a second append would move the trailing comment a second
@@ -1339,7 +1340,7 @@ pub(crate) fn add(path: &Path, key: &str, entry: &str) -> Result<Written<bool>, 
         let list = list_at(&mut doc, key)?;
         let last = list.len() - 1;
         list.replace(last, entry);
-        if let Err(detail) = validate_layer(&before, &doc, shape) {
+        if let Err(detail) = admit_edit(&before, &doc, key, shape) {
             let string = Refused::of(&before, &doc, shape, detail);
             return Err(edit_refusal(
                 key,
@@ -1390,7 +1391,7 @@ pub(crate) fn remove(path: &Path, key: &str, entry: &str) -> Result<Written<bool
         });
     };
     remove_entry(list, idx);
-    match validate_layer(&before, &doc, shape) {
+    match admit_edit(&before, &doc, key, shape) {
         Ok(()) => {
             let (notes, ignored) = removal_notes(path, &before, &doc, key, shape);
             let text = write_doc(path, &doc)?;
@@ -1521,7 +1522,7 @@ fn set_retry(
         let mut list = Array::new();
         list.push(entry);
         put_value(doc, key, Value::Array(list)).is_ok()
-            && validate_layer(before, doc, shape).is_ok()
+            && admit_edit(before, doc, key, shape).is_ok()
     };
     if !(takes(scalar_value(val)) || takes(Value::from(val))) {
         return Retry::Edit;
@@ -1740,20 +1741,19 @@ pub(crate) fn admit_egress_rule(rule: &str, slot: crate::allowlist::Slot) -> Res
         .map_err(|e| format!("invalid rule {rule:?}: {}", crate::sandbox::sanitize(&e)))
 }
 
-/// Turn a resolver's own drop warning into the refusal an edit reports, or `Ok` when it dropped
-/// nothing. The warning already names the entry and the reason, so it is reused rather than
-/// restated: what is stripped is the empty source label [`validate_layer`] passes and the
-/// "ignoring" the loader leads with, which a refusal contradicts — nothing is ignored here, the
-/// write does not happen.
-fn refuse_dropped_entry(dropped: Vec<String>) -> Result<(), String> {
-    let Some(why) = dropped.into_iter().next() else {
-        return Ok(());
-    };
-    let why = why.trim_start_matches(':').trim();
+/// A resolver's own drop warning as the refusal an edit reports. The warning already names the
+/// entry and the reason, so it is reused rather than restated: what is stripped is the empty
+/// source label [`layer_faults`] passes and the "ignoring" the loader leads with, which a refusal
+/// contradicts — nothing is ignored here, the write does not happen.
+fn dropped_fault(dropped: &str) -> String {
+    let why = dropped.trim_start_matches(':').trim();
     let why = why.strip_prefix("ignoring ").unwrap_or(why);
-    Err(format!(
-        "{why} — it would be dropped at load, and the value never applied"
-    ))
+    format!("{why} — it would be dropped at load, and the value never applied")
+}
+
+/// Every warning of `dropped` as a [`dropped_fault`], in order.
+fn dropped_faults(dropped: &[String]) -> impl Iterator<Item = String> + '_ {
+    dropped.iter().map(|why| dropped_fault(why))
 }
 
 /// The key path named inside a [`super::schema::parse_layer`] drop notice, which is what identifies
@@ -1793,7 +1793,7 @@ fn dropped_path(notice: &str) -> &str {
 /// follows is the fields it holds, and, at the end, the ones it does not yet reach.
 ///
 /// A layer's own tables, the baseline's and each app's, are held where the file is read as a layer
-/// or a profile ([`ReadAs`]), through [`admit_entries`] and [`admit_fs_keys`]. A bundle or a group
+/// or a profile ([`ReadAs`]), through [`entry_faults`] and [`fs_key_faults`]. A bundle or a group
 /// file reads none of them, and its loader names each as a key it does not know: such a write is
 /// noted, with the key it leaves ignored ([`write_notes`]), rather than refused over a value no
 /// launch reads.
@@ -1802,7 +1802,7 @@ fn dropped_path(notice: &str) -> &str {
 /// the most: its lists are plain strings too, so without the check `sbx config add fs.deny
 /// /etc/shadow` would parse, commit, and be dropped by [`super::apply_fs`] at the next load — a
 /// mask the user is told has been written, over a path the cage goes on reading. A key the table
-/// does not know is held with it ([`admit_fs_keys`]) where the file is read as a layer or a
+/// does not know is held with it ([`fs_key_faults`]) where the file is read as a layer or a
 /// profile: without it, `sbx config set fs.denny '[".env"]'` would answer `set`, and the next
 /// launch would stop over the key. Its `scan` list is held as the load builds it, into one scanner
 /// ([`super::layer_scan_set`]): patterns that each compile can still overflow the set, and the
@@ -1827,19 +1827,19 @@ fn dropped_path(notice: &str) -> &str {
 /// copy of those rules lives here either.
 ///
 /// The values the resolver reads out of a fixed set or by a fixed form are the sixth
-/// ([`admit_known_values`]): a `network`, `proc`, `gui` or `notify` posture, the `[limits]`, and an
+/// ([`known_value_faults`]): a `network`, `proc`, `gui` or `notify` posture, the `[limits]`, and an
 /// app's `home_scope`. Without it, `sbx config set network.mode bogus` would answer `set` and the
 /// next launch would refuse to start over it.
 ///
-/// A global app's profile is the seventh ([`admit_profile`]): the loader reads it as one app, whole
-/// or not at all, so it is also read that way here. Without it, `sbx config set contract bogus
-/// --app <name> -g` would answer `set`, and the loader would then drop the profile and the app with
-/// it. A file of `bundles/` or `net-groups/` is read the same way, as the one bundle or egress
-/// group the loader reads it as ([`ConfigShape`]): without it, `sbx config set allow x -c
+/// A global app's profile is the seventh ([`profile_faults`]): the loader reads it as one app,
+/// whole or not at all, so it is also read that way here. Without it, `sbx config set contract
+/// bogus --app <name> -g` would answer `set`, and the loader would then drop the profile and the
+/// app with it. A file of `bundles/` or `net-groups/` is read the same way, as the one bundle or
+/// egress group the loader reads it as ([`ConfigShape`]): without it, `sbx config set allow x -c
 /// <config>/sbx/bundles/b.toml` would answer `set`, and the loader would then drop the bundle, its
 /// packages with it.
 ///
-/// A host secret's source is the eighth ([`admit_secret_sources`]): an entry with neither `key` nor
+/// A host secret's source is the eighth ([`secret_source_faults`]): an entry with neither `key` nor
 /// `from`, or with both, or a `from` the file alone shows the loader cannot read (an empty list, a
 /// ref with no scheme, a built-in one's malformed locator), is dropped by the loader along with the
 /// credential it declares, and one in a task's `inject` takes the whole task with it.
@@ -1850,7 +1850,7 @@ fn dropped_path(notice: &str) -> &str {
 /// task.t.secret.PG.encode base64` on a credential not declared yet would answer `set` and the task
 /// would be gone.
 ///
-/// A task's `stdout`, `stderr`, `timeout` and `max_output` are the tenth ([`admit_task_values`]): a
+/// A task's `stdout`, `stderr`, `timeout` and `max_output` are the tenth ([`task_value_faults`]): a
 /// disposition other than the two the loader reads, or a ceiling that is not a positive duration or
 /// size, takes the whole task with it at the next load, and a `[task.defaults]` ceiling the loader
 /// reads is ignored for the one inherited from below. Without it, `sbx config set task.t.stdout
@@ -1882,33 +1882,134 @@ fn dropped_path(notice: &str) -> &str {
 /// one is refused for that instead ([`refuse_ignored_table`]), as is one under an `[open]` key that
 /// is no URI scheme. Nor is a key that a profile, a bundle or a group does not carry
 /// ([`as_layer`]), which the write's note names.
+///
+/// The refusal is the first of the document's faults ([`layer_faults`]); whether an edit may be
+/// written over a file that holds several is [`admit_edit`]'s to say.
 fn validate_layer(before: &str, doc: &DocumentMut, shape: ConfigShape) -> Result<(), String> {
-    let (mut raw, read) = read_layer(before, doc, shape)?;
+    match layer_faults(before, doc, shape).into_iter().next() {
+        Some(fault) => Err(fault),
+        None => Ok(()),
+    }
+}
+
+/// Every fault [`validate_layer`] holds `doc` to, in the order it checks them. A document that does
+/// not read ([`read_layer`]) has that fault first, then those of the document without the value it
+/// names, so that a value no rule could be asked about is not passed over in silence. A fault that
+/// names no value, as the parser gives for a document with several of the wrong type, stands alone.
+fn layer_faults(before: &str, doc: &DocumentMut, shape: ConfigShape) -> Vec<String> {
+    let mut faults = Vec::new();
+    let mut doc = Cow::Borrowed(doc);
+    loop {
+        let unread = match read_layer(before, &doc, shape) {
+            Ok((raw, read)) => {
+                let broken = rule_faults(before, &doc, shape, raw, &read);
+                faults.extend(broken.iter().map(|fault| crate::diag::visible(fault)));
+                return faults;
+            }
+            Err(unread) => unread,
+        };
+        let rest = unread_value(&unread)
+            .and_then(|at| without_key(&doc, at))
+            .filter(|rest| rest.to_string() != doc.to_string());
+        faults.push(unread);
+        match rest {
+            Some(rest) => doc = Cow::Owned(rest),
+            None => return faults,
+        }
+    }
+}
+
+/// The faults of `doc`, read as `raw` and `read` ([`read_layer`]), that a rule turns down: every
+/// value there is of the type its field takes.
+fn rule_faults(
+    before: &str,
+    doc: &DocumentMut,
+    shape: ConfigShape,
+    mut raw: super::schema::RawConfig,
+    read: &ReadAs,
+) -> Vec<String> {
     raw.app
         .retain(|name, _| shape != ConfigShape::Global && super::is_valid_app_name(name));
+    let mut faults = Vec::new();
     if matches!(read, ReadAs::Layer | ReadAs::App(_)) {
-        admit_entries(&raw).map_err(|e| crate::diag::visible(&e))?;
-        admit_fs_keys(&raw).map_err(|e| crate::diag::visible(&e))?;
+        faults.extend(entry_faults(&raw));
+        faults.extend(fs_key_faults(&raw));
     }
     let before_doc = before.parse::<DocumentMut>().ok();
-    admit_secret_sources(&raw, doc, before_doc.as_ref()).map_err(|e| crate::diag::visible(&e))?;
-    admit_task_values(&raw, &read).map_err(|e| crate::diag::visible(&e))?;
-    match &read {
-        ReadAs::Bundle(bundle) => admit_egress_lists(
-            &bundle.allow,
-            &bundle.deny,
-            &bundle.mute,
-            &bundle.shared_credential,
-        )
-        .and_then(|()| admit_fresh_releases(&bundle.accepts_fresh_releases))
-        .map_err(|e| crate::diag::visible(&e))?,
-        ReadAs::Group(group) => admit_group_entries(group).map_err(|e| crate::diag::visible(&e))?,
-        ReadAs::Layer | ReadAs::App(_) => {}
+    faults.extend(secret_source_faults(&raw, doc, before_doc.as_ref()));
+    faults.extend(task_value_faults(&raw, read));
+    match read {
+        ReadAs::Bundle(bundle) => {
+            faults.extend(egress_list_faults(
+                &bundle.allow,
+                &bundle.deny,
+                &bundle.mute,
+                &bundle.shared_credential,
+            ));
+            faults.extend(fresh_release_faults(&bundle.accepts_fresh_releases));
+        }
+        ReadAs::Group(group) => faults.extend(group_entry_faults(group)),
+        ReadAs::App(app) => faults.extend(profile_faults(app)),
+        ReadAs::Layer => {}
     }
-    if let ReadAs::App(app) = read {
-        admit_profile(&app).map_err(|e| crate::diag::visible(&e))?;
+    faults
+}
+
+/// The faults of `faults` that `held` does not have ([`beyond`]), told apart by [`fault_of`].
+fn faults_beyond(faults: &[String], held: &[String]) -> Vec<String> {
+    beyond(faults.to_vec(), held, fault_of)
+}
+
+/// The decision of the gate on an edit at `key` of `before` into `doc`, or why it is refused.
+///
+/// A file can hold several faults, written by hand, and one key is edited at a time. An edit that
+/// takes one out and brings none ([`faults_beyond`]) is therefore written, or no key of such a file
+/// could be repaired before the others were; its notes then say what is left ([`left_at_fault`]).
+/// It is refused for the first fault it brings, and, when it neither brings nor takes out any, for
+/// the first the file holds.
+///
+/// A `before` that does not read ([`read_layer`]) may show one fault and hide the others. What it
+/// holds besides is read off the file without `key`, so that a fault the edit uncovers is not taken
+/// for one it brings.
+fn admit_edit(
+    before: &str,
+    doc: &DocumentMut,
+    key: &str,
+    shape: ConfigShape,
+) -> Result<(), String> {
+    let faults = layer_faults(before, doc, shape);
+    let Some(first) = faults.first() else {
+        return Ok(());
+    };
+    let was = before.parse::<DocumentMut>().unwrap_or_default();
+    let held = layer_faults(before, &was, shape);
+    let mut known = held.clone();
+    if read_layer(before, &was, shape).is_err()
+        && let Some(without) = without_key(&was, key)
+    {
+        let hidden = layer_faults(before, &without, shape);
+        known.extend(faults_beyond(&hidden, &held));
     }
-    Ok(())
+    match faults_beyond(&faults, &known).into_iter().next() {
+        Some(brought) => Err(brought),
+        None if faults_beyond(&held, &faults).is_empty() => Err(first.clone()),
+        None => Ok(()),
+    }
+}
+
+/// The notes of an edit [`admit_edit`] let into the file at `path` that leaves it at fault
+/// elsewhere, which the write would otherwise pass over in silence: that the next write that
+/// repairs nothing is refused for it, or, when what is left is one value of the wrong type, which
+/// refuses no write, that the load drops it ([`introduced_drops`]).
+fn left_at_fault(path: &Path, before: &str, doc: &DocumentMut, shape: ConfigShape) -> Vec<String> {
+    if let Err(fault) = validate_layer(&doc.to_string(), doc, shape) {
+        return vec![refused_as_it_stands(path, &fault)];
+    }
+    let was = before.parse::<DocumentMut>().unwrap_or_default();
+    match read_layer(before, &was, shape) {
+        Ok(_) => Vec::new(),
+        Err(_) => introduced_drops(path, before, doc, shape),
+    }
 }
 
 /// The half of [`validate_layer`] that reads: `doc` parsed the way the loader parses a layer, with
@@ -1944,7 +2045,7 @@ fn read_layer(
             .iter()
             .any(|had| dropped_path(had) == dropped_path(notice))
     }) {
-        refuse_dropped_entry(vec![notice.clone()]).map_err(|e| crate::diag::visible(&e))?;
+        return Err(crate::diag::visible(&dropped_fault(notice)));
     }
     let whole = |what: &str, e: String| {
         crate::diag::visible_lines(&format!("the {what}, and the loader would drop it: {e}"))
@@ -2131,15 +2232,26 @@ fn table_notes(path: &Path, before: &str, doc: &DocumentMut, shape: ConfigShape)
     }
 }
 
-/// The notes of `notes` that `held` does not account for, counted rather than compared as sets:
-/// one note can stand twice, and the second is still one more.
-pub(crate) fn notes_beyond(mut notes: Vec<String>, held: Vec<String>) -> Vec<String> {
-    for note in held {
-        if let Some(at) = notes.iter().position(|n| *n == note) {
-            notes.remove(at);
-        }
+/// The notes of `notes` that `held` does not account for ([`beyond`]), told apart by their text.
+pub(crate) fn notes_beyond(notes: Vec<String>, held: Vec<String>) -> Vec<String> {
+    beyond(notes, &held, |note| Cow::Borrowed(note))
+}
+
+/// The entries of `of` that `held` does not account for, told apart by what `by` reads of each and
+/// counted rather than compared as sets: one can stand twice, and the second is still one more.
+fn beyond(of: Vec<String>, held: &[String], by: fn(&str) -> Cow<'_, str>) -> Vec<String> {
+    let mut left = std::collections::HashMap::new();
+    for had in held {
+        *left.entry(by(had).into_owned()).or_insert(0_usize) += 1;
     }
-    notes
+    let mut known = |one: &String| match left.get_mut(by(one).as_ref()) {
+        Some(n) if *n > 0 => {
+            *n -= 1;
+            true
+        }
+        _ => false,
+    };
+    of.into_iter().filter(|one| !known(one)).collect()
 }
 
 /// The notes a write of `key` hands its caller ([`Written::notes`]) and whether the load ignores
@@ -2170,6 +2282,7 @@ fn write_notes(
             notes.push(note);
         }
     }
+    notes.extend(left_at_fault(path, before, doc, shape));
     (notes, ignored)
 }
 
@@ -2352,34 +2465,23 @@ fn removal_notes(
     key: &str,
     shape: ConfigShape,
 ) -> (Vec<String>, bool) {
-    let notes = introduced_notes(path, before, doc, shape);
+    let mut notes = introduced_notes(path, before, doc, shape);
     let unread = split_key(key).is_ok_and(|segments| super::is_table_left_out_whole(&segments));
     let ignored = unread
         || before
             .parse::<DocumentMut>()
             .is_ok_and(|was| written_key_notes(path, true, &doc.to_string(), &was, key, shape).1);
+    notes.extend(left_at_fault(path, before, doc, shape));
     (notes, ignored)
 }
 
 /// The drops `doc` gives beyond those `without` does ([`layer_drops`]), compared by the key path
 /// each names ([`dropped_path`]): the line a drop names moves when a key above it goes.
 fn drops_beyond(doc: &DocumentMut, without: &DocumentMut, shape: ConfigShape) -> Vec<String> {
-    let mut bare = layer_drops(without, shape);
-    layer_drops(doc, shape)
-        .into_iter()
-        .filter(|notice| {
-            match bare
-                .iter()
-                .position(|had| dropped_path(had) == dropped_path(notice))
-            {
-                Some(i) => {
-                    bare.remove(i);
-                    false
-                }
-                None => true,
-            }
-        })
-        .collect()
+    let held = layer_drops(without, shape);
+    beyond(layer_drops(doc, shape), &held, |drop| {
+        Cow::Borrowed(dropped_path(drop))
+    })
 }
 
 /// The note of `drop`, one the load gives `doc` for the value at `key`, labelled with `path`: with
@@ -2490,10 +2592,33 @@ fn named_fault(refusal: &str) -> Option<&str> {
         .map(|(path, _)| path)
 }
 
+/// The path of the value a refusal of [`read_layer`] is about, when it names one: the one the
+/// parser's search found ([`named_fault`]), or the head of a drop's refusal ([`dropped_fault`]).
+fn unread_value(refusal: &str) -> Option<&str> {
+    named_fault(refusal).or_else(|| {
+        let (path, why) = refusal.strip_prefix('`')?.split_once('`')?;
+        why.contains(super::schema::WRONG_TYPE).then_some(path)
+    })
+}
+
+/// The line the parser quotes as at fault with its reason, when it names no value: without the
+/// number the line is given by, which moves with any edit above it, nor the margin as wide as it.
+fn quoted_fault(refusal: &str) -> Option<String> {
+    let (_, quoted) = refusal.split_once(" |\n")?;
+    let (_, quoted) = quoted.split_once(" | ")?;
+    let (line, caret) = quoted.split_once('\n')?;
+    let (_, reason) = caret.split_once('\n')?;
+    Some(format!("{line}\n{reason}"))
+}
+
 /// What a refusal is about, to tell an edit that met the refusal its file already carried from one
-/// that brought its own: the value named as at fault ([`named_fault`]), or else the whole refusal.
-fn fault_of(refusal: &str) -> &str {
-    named_fault(refusal).unwrap_or(refusal)
+/// that brought its own: the value that does not read ([`unread_value`]), the line the parser
+/// quotes with its reason ([`quoted_fault`]), or else the whole refusal.
+fn fault_of(refusal: &str) -> Cow<'_, str> {
+    match unread_value(refusal) {
+        Some(path) => Cow::Borrowed(path),
+        None => quoted_fault(refusal).map_or(Cow::Borrowed(refusal), Cow::Owned),
+    }
 }
 
 /// Whether the value at `fault` is the one at `key`, which an edit wrote: the edit's own value
@@ -2511,8 +2636,8 @@ const REPAIR_AS_IT_STANDS: &str =
 /// What is said of the file at `path`, just written whole, that the gate refuses for `detail`.
 fn refused_as_it_stands(path: &Path, detail: &str) -> String {
     format!(
-        "{} is refused as it stands ({detail}): every write of another key to it stops until that \
-         is repaired; {REPAIR_AS_IT_STANDS}",
+        "{} is refused as it stands ({detail}): a write that repairs nothing in it is refused; \
+         {REPAIR_AS_IT_STANDS}",
         crate::diag::visible_path(path)
     )
 }
@@ -2554,13 +2679,13 @@ pub(crate) fn import_notes(path: &Path, installed: &[u8]) -> Vec<String> {
 /// says of a file rather than to nothing.
 ///
 /// A file that does not read, or that the gate refuses ([`validate_layer`]), is named as refused as
-/// it stands, with the commands that repair it ([`REPAIR_AS_IT_STANDS`]); a fault the file already
-/// held before the edit is named on every edit, as every write of another key refuses it, and a
-/// note among `launch`, those of the refusals a launch now stops on, that names it
-/// ([`fault_marks`]) is taken out: the launch stopped on it before the edit too, and its note reads
-/// as new only for the line the edit moved it to. A fault the edit brought is not named a second
-/// time when one of the `launch` notes names it; a launch note about another fault leaves it to be
-/// named. A file the gate admits gets the notes of the keys the edit introduced that the load
+/// it stands, with the commands that repair it ([`REPAIR_AS_IT_STANDS`]), for one of its faults.
+/// The first the edit brought is named, unless one of the `launch` notes, those of the refusals a
+/// launch now stops on, names it already ([`fault_marks`]); failing that, the first the file held
+/// before the edit, which is named on every edit, as every write that repairs nothing is refused
+/// for it. A note among `launch` that names only faults the file held is taken out: the launch
+/// stopped on them before the edit too, and its note reads as new only for the line the edit moved
+/// one to. A file the gate admits gets the notes of the keys the edit introduced that the load
 /// ignores ([`introduced_notes`]), and of the values it brought that the load drops for their type
 /// ([`introduced_drops`]); what the file already held is not named again. None of this refuses the
 /// edit: the editor is the way such a file is repaired, so what it saved stands.
@@ -2571,6 +2696,7 @@ pub(crate) fn edit_notes(
     launch: &mut Vec<String>,
 ) -> Vec<String> {
     let shape = super::load::config_shape(path);
+    let was = before.parse::<DocumentMut>().ok();
     let read = std::str::from_utf8(saved)
         .map_err(|_| "not UTF-8 text".to_string())
         .and_then(|text| {
@@ -2578,44 +2704,46 @@ pub(crate) fn edit_notes(
                 .map(|doc| (text, doc))
                 .map_err(|e| crate::diag::visible_lines(&e.to_string()))
         });
-    let (refusal, held, fault) = match read {
-        Ok((text, doc)) => match validate_layer(text, &doc, shape) {
-            Ok(()) => {
-                let mut notes = introduced_notes(path, before, &doc, shape);
-                notes.extend(introduced_drops(path, before, &doc, shape));
-                return notes;
-            }
-            Err(detail) => {
-                let held = before
-                    .parse::<DocumentMut>()
-                    .ok()
-                    .and_then(|was| validate_layer(before, &was, shape).err())
-                    .is_some_and(|was| fault_of(&was) == fault_of(&detail));
-                (
-                    refused_as_it_stands(path, &detail),
-                    held,
-                    fault_marks(&detail),
-                )
-            }
-        },
-        Err(e) => {
-            let fault = fault_marks(&e);
+    // Each fault, with whether the edit brought it.
+    let faults: Vec<(String, bool)> = match &read {
+        Ok((text, doc)) => {
+            let faults = layer_faults(text, doc, shape);
+            let was = was.map_or_else(Vec::new, |was| layer_faults(before, &was, shape));
+            let brought = faults_beyond(&faults, &was);
+            let held = faults_beyond(&faults, &brought);
+            let held = held.into_iter().map(|fault| (fault, false));
+            let brought = brought.into_iter().map(|fault| (fault, true));
+            brought.chain(held).collect()
+        }
+        Err(e) => vec![(e.clone(), was.is_some())],
+    };
+    let names = |note: &String, fault: &str| {
+        let marks = fault_marks(fault);
+        marks.iter().any(|mark| note.contains(mark.as_str()))
+    };
+    let of = |note: &String, side: bool| {
+        let mut side = faults.iter().filter(|(_, brought)| *brought == side);
+        side.any(|(fault, _)| names(note, fault))
+    };
+    launch.retain(|note| of(note, true) || !of(note, false));
+    let untold = faults
+        .iter()
+        .find(|(fault, brought)| !brought || !launch.iter().any(|note| names(note, fault)));
+    match (read, untold) {
+        (Ok((_, doc)), None) if faults.is_empty() => {
+            let mut notes = introduced_notes(path, before, &doc, shape);
+            notes.extend(introduced_drops(path, before, &doc, shape));
+            notes
+        }
+        (Ok(_), Some((fault, _))) => vec![refused_as_it_stands(path, fault)],
+        (Err(e), Some(_)) => {
             let parse = ManageError::Parse(path.to_path_buf(), e).to_string();
-            let refusal = format!(
+            vec![format!(
                 "{}; every write to it stops until `sbx config edit` repairs it",
                 parse.trim_end()
-            );
-            (refusal, before.parse::<DocumentMut>().is_err(), fault)
+            )]
         }
-    };
-    let names = |note: &String| fault.iter().any(|mark| note.contains(mark.as_str()));
-    if held {
-        launch.retain(|note| !names(note));
-        vec![refusal]
-    } else if launch.iter().any(names) {
-        Vec::new()
-    } else {
-        vec![refusal]
+        (_, None) => Vec::new(),
     }
 }
 
@@ -2678,12 +2806,12 @@ fn refusal_of(
 /// wrong shape in one would be written and the loader would then drop the whole profile, the app
 /// with it, so [`validate_layer`] reads the profile as `app` first. `home_scope`, the one such
 /// field read out of a fixed set, is held to it here.
-fn admit_profile(app: &super::schema::RawApp) -> Result<(), String> {
+fn profile_faults(app: &super::schema::RawApp) -> Vec<String> {
     let mut dropped = Vec::new();
     if let Some(scope) = app.home_scope.as_deref() {
         let _ = super::validate::validate_home_scope(&mut dropped, "", scope);
     }
-    refuse_dropped_entry(dropped)
+    dropped_faults(&dropped).collect()
 }
 
 /// Whether `name` is written as a bare TOML key, without quotes.
@@ -2728,7 +2856,7 @@ type SectionScope<'a> = (
 
 /// Every [`SectionScope`] of a parsed layer. The loader reads the sections of each through the
 /// same validation, so the gate walks them all, for the secrets ([`secret_tables`]) and the tasks
-/// ([`admit_task_values`]) alike.
+/// ([`task_value_faults`]) alike.
 fn section_scopes(raw: &super::schema::RawConfig) -> Vec<SectionScope<'_>> {
     let mut out = vec![(Vec::new(), raw.secret.as_ref(), raw.task.as_ref())];
     out.extend(raw.app.iter().map(|(name, app)| {
@@ -2763,45 +2891,51 @@ fn secret_tables(raw: &super::schema::RawConfig) -> Vec<SecretTable<'_>> {
 }
 
 /// Every task's two output dispositions and two ceilings, held to the loader's own reading of them
-/// ([`super::tasks::value_form`]): `stdout` and `stderr` to the two dispositions, `timeout` and
+/// ([`super::tasks::value_faults`]): `stdout` and `stderr` to the two dispositions, `timeout` and
 /// `max_output` to a positive duration and size; and its `spawn` and `[exec.<program>]` sections
-/// ([`super::tasks::exec_form`]), which are refused together since each is read by the others; and
-/// the rest of its fields, each read alone ([`super::tasks::task_form`]). The loader drops the
+/// ([`super::tasks::exec_faults`]), which are refused together since each is read by the others;
+/// and the rest of its fields, each read alone ([`super::tasks::own_faults`]). The loader drops the
 /// whole task over one that fails, so the refusal says so. The `[task.defaults]` ceilings are held
-/// the same way ([`super::tasks::defaults_form`]) where the loader reads them, at the top level of
-/// a file read as a layer: there it ignores one that fails for the ceiling inherited from below,
+/// the same way ([`super::tasks::defaults_faults`]) where the loader reads them, at the top level
+/// of a file read as a layer: there it ignores one that fails for the ceiling inherited from below,
 /// and an app's, a bundle's or a profile's `[task.defaults]` it does not read at all.
-fn admit_task_values(raw: &super::schema::RawConfig, read: &ReadAs) -> Result<(), String> {
+fn task_value_faults(raw: &super::schema::RawConfig, read: &ReadAs) -> Vec<String> {
+    let mut faults = Vec::new();
     for (prefix, _, section) in section_scopes(raw) {
         for (name, task) in section.iter().flat_map(|t| &t.tasks) {
-            super::tasks::value_form(task).map_err(|(field, why)| {
-                let path = [prefix.as_slice(), &["task", name.as_str(), field]].concat();
-                format!("`{}`: {why} — {TASK_VALUE_DROPPED}", key_path(&path))
-            })?;
-            super::tasks::exec_form(task).map_err(|why| {
-                let path = [prefix.as_slice(), &["task", name.as_str()]].concat();
+            let path = [prefix.as_slice(), &["task", name.as_str()]].concat();
+            for (field, why) in super::tasks::value_faults(task) {
+                let path = [path.as_slice(), &[field]].concat();
+                faults.push(format!(
+                    "`{}`: {why} — {TASK_VALUE_DROPPED}",
+                    key_path(&path)
+                ));
+            }
+            let label = key_path(&path);
+            for why in super::tasks::exec_faults(task) {
                 let why = why.trim_end_matches('.');
-                format!("`{}`: {why} — {TASK_VALUE_DROPPED}", key_path(&path))
-            })?;
-            super::tasks::task_form(name, task).map_err(|why| {
-                let path = [prefix.as_slice(), &["task", name.as_str()]].concat();
-                format!("`{}`: {why} — {TASK_VALUE_DROPPED}", key_path(&path))
-            })?;
+                faults.push(format!("`{label}`: {why} — {TASK_VALUE_DROPPED}"));
+            }
+            for why in super::tasks::own_faults(name, task) {
+                faults.push(format!("`{label}`: {why} — {TASK_VALUE_DROPPED}"));
+            }
         }
     }
     if matches!(read, ReadAs::Layer)
         && let Some(defaults) = raw.task.as_ref().and_then(|t| t.defaults.as_ref())
     {
-        super::tasks::defaults_form(defaults).map_err(|(field, why)| {
-            format!("`task.defaults.{field}`: {why} — {TASK_DEFAULT_IGNORED}")
-        })?;
+        for (field, why) in super::tasks::defaults_faults(defaults) {
+            faults.push(format!(
+                "`task.defaults.{field}`: {why} — {TASK_DEFAULT_IGNORED}"
+            ));
+        }
     }
-    Ok(())
+    faults
 }
 
 /// Every host secret of a parsed layer ([`secret_tables`]) held to the one source form the
 /// loader reads it by ([`super::secrets::source_form`]), and a `from` to the checks of it the file
-/// alone answers ([`super::secrets::from_shape`]): at least one ref, each with a scheme, and the
+/// alone answers ([`super::secrets::from_faults`]): at least one ref, each with a scheme, and the
 /// locator of a built-in one. The loader drops an entry that fails either, warning about a file the
 /// writer was just told had been written, and the credential is never sent. The rest of what the
 /// loader checks is not read here: a terse `key` expands through the `[secret.defaults]` a
@@ -2809,28 +2943,29 @@ fn admit_task_values(raw: &super::schema::RawConfig, read: &ReadAs) -> Result<()
 /// installed plugins' to answer.
 ///
 /// Every task credential is held to the loader's own reading of it
-/// ([`super::tasks::credential_form`]): its name, its `encode`, and the same source form and refs.
-/// The loader drops the whole task over one that fails, so the refusal says so.
+/// ([`super::tasks::credential_faults`]): its name, its `encode`, and the same source form and
+/// refs. The loader drops the whole task over one that fails, so the refusal says so.
 ///
 /// The usual way to reach a host with no source is an unquoted host: it splits on its dots, so
 /// `secret.api.example.com.from` declares the host `api` with a table `example` in it, and the
 /// source lands in that table. The refusal then names the command that sets the quoted key, read
 /// off `doc`, and when `before` already held the misplaced table, the one that takes it out first:
 /// the quoted key alone would leave it in place and meet the same refusal.
-fn admit_secret_sources(
+fn secret_source_faults(
     raw: &super::schema::RawConfig,
     doc: &DocumentMut,
     before: Option<&DocumentMut>,
-) -> Result<(), String> {
+) -> Vec<String> {
+    let mut faults = Vec::new();
     for (prefix, table) in secret_tables(raw) {
         let hosts = match table {
             Secrets::Hosts(hosts) => hosts,
             Secrets::Credentials(credentials) => {
                 for (var, secret) in credentials {
-                    super::tasks::credential_form(var, secret).map_err(|why| {
-                        let path = [prefix.as_slice(), &[var.as_str()]].concat();
-                        format!("`{}`: {why} — {TASK_DROPPED}", key_path(&path))
-                    })?;
+                    let label = key_path(&[prefix.as_slice(), &[var.as_str()]].concat());
+                    for why in super::tasks::credential_faults(var, secret) {
+                        faults.push(format!("`{label}`: {why} — {TASK_DROPPED}"));
+                    }
                 }
                 continue;
             }
@@ -2843,22 +2978,20 @@ fn admit_secret_sources(
             for secret in entries {
                 let mut path = prefix.clone();
                 path.push(host);
-                match super::secrets::source_form(secret) {
-                    Err(missing) => {
-                        let held = before.is_some_and(|b| table_at(b, &path).is_some());
-                        return Err(unsourced_secret(doc, &path, missing, held));
-                    }
-                    Ok(super::secrets::SourceForm::From(from)) => {
-                        super::secrets::from_shape(from).map_err(|why| {
-                            format!("`{}.from`: {why} — {SECRET_DROPPED}", key_path(&path))
-                        })?;
-                    }
-                    Ok(super::secrets::SourceForm::Key(_)) => {}
+                if let Err(missing) = super::secrets::source_form(secret) {
+                    let held = before.is_some_and(|b| table_at(b, &path).is_some());
+                    faults.push(unsourced_secret(doc, &path, missing, held));
+                }
+                for why in secret.from.iter().flat_map(super::secrets::from_faults) {
+                    faults.push(format!(
+                        "`{}.from`: {why} — {SECRET_DROPPED}",
+                        key_path(&path)
+                    ));
                 }
             }
         }
     }
-    Ok(())
+    faults
 }
 
 /// What the loader does with a task credential the gate refuses, said in every such refusal: the
@@ -2963,21 +3096,20 @@ fn nested_source(host: &dyn TableLike) -> Option<(Vec<&str>, &'static str)> {
 /// the `shared_credential` groups ([`super::parse_shared_credential`]), one of which it refuses
 /// leaves the tripwire with the per-host exemption it had. Each is silent once written, and a
 /// value the writer was told had been set.
-fn admit_egress_lists(
+fn egress_list_faults(
     allow: &[String],
     deny: &[String],
     mute: &[String],
     shared_credential: &[Vec<String>],
-) -> Result<(), String> {
+) -> Vec<String> {
+    let mut faults = Vec::new();
     for (slot, entries) in [
         (crate::allowlist::Slot::Allow, allow),
         (crate::allowlist::Slot::Deny, deny),
         (crate::allowlist::Slot::Mute, mute),
     ] {
         for entry in entries {
-            admit_egress_rule(entry, slot).map_err(|why| {
-                format!("{why} — it would be dropped at load, and the rule never applied")
-            })?;
+            faults.extend(admit_egress_rule(entry, slot).err().map(rule_dropped));
         }
     }
     let mut dropped = Vec::new();
@@ -2987,37 +3119,43 @@ fn admit_egress_lists(
         &super::load::FoldOrigin::NONE,
         shared_credential.to_vec(),
     );
-    refuse_dropped_entry(dropped)
+    faults.extend(dropped_faults(&dropped));
+    faults
+}
+
+/// The refusal of a rule the loader would drop for `why`.
+fn rule_dropped(why: String) -> String {
+    format!("{why} — it would be dropped at load, and the rule never applied")
 }
 
 /// A group file's entries, each held to the rule the loader reads it by ([`super::group_rule`]):
 /// a group is built before any list references it, so every entry is read as a destination to
 /// open, and a nested `@reference` is refused rather than admitted on its name as a list's is.
-fn admit_group_entries(group: &super::schema::RawGroupFile) -> Result<(), String> {
-    for entry in &group.entries {
-        super::group_rule(entry).map_err(|why| {
-            format!("{why} — it would be dropped at load, and the rule never applied")
-        })?;
-    }
-    Ok(())
+fn group_entry_faults(group: &super::schema::RawGroupFile) -> Vec<String> {
+    group
+        .entries
+        .iter()
+        .filter_map(|entry| super::group_rule(entry).err().map(rule_dropped))
+        .collect()
 }
 
 /// Every name of an `accepts_fresh_releases` list, a layer's, an app's or a bundle's, held to the
 /// resolver's own reading of it ([`super::apply_fresh_releases`]), which drops one no package can
 /// carry.
-fn admit_fresh_releases(names: &[String]) -> Result<(), String> {
+fn fresh_release_faults(names: &[String]) -> Vec<String> {
     let mut dropped = Vec::new();
     let trusted = crate::trust::TrustState::Trusted;
     let written = &super::load::FoldOrigin::NONE;
     let names = names.to_vec();
     super::apply_fresh_releases(&mut Vec::new(), &mut dropped, "", written, names, trusted);
-    refuse_dropped_entry(dropped)
+    dropped_faults(&dropped).collect()
 }
 
 /// Each entry of a parsed layer held to the rule the resolver reads it by, the half of
 /// [`validate_layer`] that walks the lists. It builds its refusals as they read; the caller escapes
 /// what they quote.
-fn admit_entries(raw: &super::schema::RawConfig) -> Result<(), String> {
+fn entry_faults(raw: &super::schema::RawConfig) -> Vec<String> {
+    let mut faults = Vec::new();
     // The rule lists, baseline and per app. `sbx net allow` and `sbx proc allow` admit a rule
     // against the resolver's own grammar before writing it; `sbx config set network.allow '[…]'`
     // writes the same list in one go, so it is held to the same grammar here. Admitted unread,
@@ -3029,18 +3167,23 @@ fn admit_entries(raw: &super::schema::RawConfig) -> Result<(), String> {
         let super::schema::NetworkField::Table(t) = field else {
             continue;
         };
-        admit_egress_lists(&t.allow, &t.deny, &t.mute, &t.shared_credential)?;
+        faults.extend(egress_list_faults(
+            &t.allow,
+            &t.deny,
+            &t.mute,
+            &t.shared_credential,
+        ));
         // The table's `http2` list, through the resolver that reads it: an entry it cannot read as
         // a host leaves that host on HTTP/1.1, silent once written, a value the writer was told had
         // been set.
         let mut dropped = Vec::new();
         super::parse_http2_hosts(&mut dropped, "", t.http2.clone());
-        refuse_dropped_entry(dropped)?;
+        faults.extend(dropped_faults(&dropped));
     }
-    admit_known_values(raw)?;
+    faults.extend(known_value_faults(raw));
     let app_fresh = raw.app.values().map(|a| &a.accepts_fresh_releases);
     for names in std::iter::once(&raw.accepts_fresh_releases).chain(app_fresh) {
-        admit_fresh_releases(names)?;
+        faults.extend(fresh_release_faults(names));
     }
     let app_procs = raw.app.values().filter_map(|a| a.proc.as_ref());
     for field in raw.proc.iter().chain(app_procs) {
@@ -3049,8 +3192,9 @@ fn admit_entries(raw: &super::schema::RawConfig) -> Result<(), String> {
         };
         for entries in [&t.allow, &t.deny] {
             for entry in entries {
-                crate::proc_policy::validate_rule(entry)
-                    .map_err(|why| format!("`[proc]` rule `{entry}`: {why}"))?;
+                if let Err(why) = crate::proc_policy::validate_rule(entry) {
+                    faults.push(format!("`[proc]` rule `{entry}`: {why}"));
+                }
             }
         }
     }
@@ -3063,12 +3207,12 @@ fn admit_entries(raw: &super::schema::RawConfig) -> Result<(), String> {
     for sc in raw.seccomp.iter().chain(app_seccomp) {
         for entry in &sc.allow {
             for token in entry.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-                crate::sandbox::seccomp::resolve_allow(token).map_err(|why| {
-                    format!(
+                if let Err(why) = crate::sandbox::seccomp::resolve_allow(token) {
+                    faults.push(format!(
                         "`[seccomp] allow` entry `{token}`: {why} — it would be dropped at load, \
                          and the syscall never reopened"
-                    )
-                })?;
+                    ));
+                }
             }
         }
     }
@@ -3081,13 +3225,13 @@ fn admit_entries(raw: &super::schema::RawConfig) -> Result<(), String> {
     for devices in raw.devices.iter().chain(app_devices) {
         let mut dropped = Vec::new();
         super::apply_devices(&mut dropped, "", Some(devices.clone()));
-        refuse_dropped_entry(dropped)?;
+        faults.extend(dropped_faults(&dropped));
     }
     let app_ssh = raw.app.values().filter_map(|a| a.ssh_agent.as_ref());
     for ssh in raw.ssh_agent.iter().chain(app_ssh) {
         let mut dropped = Vec::new();
         super::apply_ssh_agent(&mut dropped, "", Some(ssh.clone()));
-        refuse_dropped_entry(dropped)?;
+        faults.extend(dropped_faults(&dropped));
     }
     let apps = raw.app.values().filter_map(|a| a.forward.as_ref());
     for entry in raw.forward.iter().chain(apps).flatten() {
@@ -3095,11 +3239,9 @@ fn admit_entries(raw: &super::schema::RawConfig) -> Result<(), String> {
         if super::parse_forward_entry(&mut warnings, "", entry).is_none() {
             // The resolver's warning already names the entry and why it is wrong; strip the empty
             // source prefix it leads with so the edit error reads as one sentence.
-            return Err(warnings
-                .pop()
-                .unwrap_or_else(|| "invalid `forward` entry".into())
-                .trim_start_matches(": ")
-                .to_string());
+            let why = warnings.pop();
+            let why = why.as_deref().unwrap_or("invalid `forward` entry");
+            faults.push(why.trim_start_matches(": ").to_string());
         }
     }
     // A bare-string `binds` entry carrying `:ro`/`:rw`. That suffix is the *command line's*
@@ -3117,7 +3259,7 @@ fn admit_entries(raw: &super::schema::RawConfig) -> Result<(), String> {
         for suffix in [":rw", ":ro"] {
             if let Some(base) = path.strip_suffix(suffix) {
                 let mode = &suffix[1..];
-                return Err(format!(
+                faults.push(format!(
                     "`binds` entry `{path}` ends in `{suffix}`, which is the command line's \
                      spelling and not a config's: a bare string here is a path, whole, so this \
                      would bind a directory of that name and be dropped as missing. Write it as \
@@ -3133,26 +3275,29 @@ fn admit_entries(raw: &super::schema::RawConfig) -> Result<(), String> {
         for (field, entries) in [("deny", &fs.deny), ("readonly", &fs.readonly)] {
             for entry in entries {
                 if let Err(reason) = super::fspolicy::validate_entry(entry) {
-                    return Err(format!(
+                    faults.push(format!(
                         "cannot apply `[fs] {field}` entry `{entry}` ({reason}), and a launch \
                          would stop rather than leave that path open to the cage"
                     ));
                 }
             }
         }
+        let mut compiled = Vec::new();
         for pattern in &fs.scan {
             if let Err(reason) = crate::open_policy::validate_pattern(pattern) {
-                return Err(format!(
+                faults.push(format!(
                     "cannot apply `[fs] scan` pattern `{pattern}` ({}), and a launch would stop \
                      rather than let a file of that shape through",
                     crate::diag::one_line(&reason)
                 ));
+            } else {
+                compiled.push(pattern.clone());
             }
         }
-        // Each pattern compiles on its own; the set the load builds of them has a ceiling of its
-        // own, and past it the load keeps none of them.
-        if let Err(reason) = super::layer_scan_set(fs.scan.clone()) {
-            return Err(format!(
+        // Each of these patterns compiles on its own; the set the load builds of them has a ceiling
+        // of its own, and past it the load keeps none of them.
+        if let Err(reason) = super::layer_scan_set(compiled) {
+            faults.push(format!(
                 "cannot apply `[fs] scan` ({}), and a launch would stop rather than scan no file \
                  for those shapes; a list of fewer patterns, or shorter ones, fits, and \
                  `sbx config set` writes one whole",
@@ -3166,21 +3311,21 @@ fn admit_entries(raw: &super::schema::RawConfig) -> Result<(), String> {
             None => {}
             Some(kb) if kb > 0 => {}
             Some(0) => {
-                return Err(
+                faults.push(
                     "`[fs] scan_max_kb = 0` would read nothing and pass every file — leave it \
                      unset for the built-in ceiling"
                         .to_string(),
                 );
             }
             Some(kb) => {
-                return Err(format!(
+                faults.push(format!(
                     "`[fs] scan_max_kb = {kb}` is no ceiling at all — a scan reads a length; leave \
                      it unset for the built-in one"
                 ));
             }
         }
     }
-    Ok(())
+    faults
 }
 
 /// A key `[fs]` does not know, baseline and per app, refused as [`super::apply_fs`] refuses a
@@ -3188,8 +3333,9 @@ fn admit_entries(raw: &super::schema::RawConfig) -> Result<(), String> {
 /// Held where the file is read as a layer or a profile ([`ReadAs`]), the readings whose loader
 /// applies `[fs]`: a bundle or a group file has no `[fs]`, and its loader names the whole table as
 /// an unknown key. The refusal names the `unset` that takes the key out, since the gate refuses
-/// every other edit of a file that holds one.
-fn admit_fs_keys(raw: &super::schema::RawConfig) -> Result<(), String> {
+/// an edit of such a file that repairs nothing in it.
+fn fs_key_faults(raw: &super::schema::RawConfig) -> Vec<String> {
+    let mut faults = Vec::new();
     let base = raw.fs.iter().map(|fs| (Vec::new(), fs));
     let apps = raw.app.iter().filter_map(|(name, app)| {
         app.fs
@@ -3197,9 +3343,10 @@ fn admit_fs_keys(raw: &super::schema::RawConfig) -> Result<(), String> {
             .map(|fs| (vec!["app".to_string(), name.clone()], fs))
     });
     for (mut path, fs) in base.chain(apps) {
-        if let Some(key) = fs.rest.keys().next() {
-            path.extend(["fs".to_string(), key.clone()]);
-            return Err(format!(
+        path.push("fs".to_string());
+        for key in fs.rest.keys() {
+            let path = [path.as_slice(), std::slice::from_ref(key)].concat();
+            faults.push(format!(
                 "{}, and a launch would stop rather than run without it; `sbx config unset {}` \
                  takes it out of a file that holds it",
                 super::unknown_fs_key(key),
@@ -3207,11 +3354,11 @@ fn admit_fs_keys(raw: &super::schema::RawConfig) -> Result<(), String> {
             ));
         }
     }
-    Ok(())
+    faults
 }
 
 /// The values the resolver reads out of a fixed set or by a fixed form, each held to the resolver's
-/// own reading of it, baseline and per app: the half of [`admit_entries`] for scalars.
+/// own reading of it, baseline and per app: the half of [`entry_faults`] for scalars.
 ///
 /// A `network`, `proc` or `gui` posture the resolver does not know stops a launch, and a `notify`
 /// mode, event or period it cannot read, one of the `[limits]` systemd would not take, or an app's
@@ -3219,7 +3366,7 @@ fn admit_fs_keys(raw: &super::schema::RawConfig) -> Result<(), String> {
 /// value that never applies. Each is read against a default layer below, which none of these
 /// refusals depends on, and only what the resolver refuses or drops counts: its notes on a value it
 /// does apply are not this check's business.
-fn admit_known_values(raw: &super::schema::RawConfig) -> Result<(), String> {
+fn known_value_faults(raw: &super::schema::RawConfig) -> Vec<String> {
     let mut refused = Vec::new();
     let mut dropped = Vec::new();
     let baseline = (&raw.network, &raw.proc, &raw.gui, &raw.notify, &raw.limits);
@@ -3264,8 +3411,9 @@ fn admit_known_values(raw: &super::schema::RawConfig) -> Result<(), String> {
         let _ = super::validate::validate_home_scope(&mut dropped, "", scope);
     }
     dropped.retain(|note| note.trim_start_matches(':').trim().starts_with("ignoring "));
-    refuse_dropped_entry(refused)?;
-    refuse_dropped_entry(dropped)
+    dropped_faults(&refused)
+        .chain(dropped_faults(&dropped))
+        .collect()
 }
 
 /// Remove a dotted key. Returns whether it existed, with the document text a caller re-trusts
@@ -3310,7 +3458,7 @@ pub(crate) fn unset(path: &Path, key: &str) -> Result<Written<bool>, ManageError
         });
     }
     let shape = super::load::config_shape(path);
-    if let Err(detail) = validate_layer(&before, &doc, shape) {
+    if let Err(detail) = admit_edit(&before, &doc, key, shape) {
         return Err(refusal_of(path, &before, &doc, key, detail));
     }
     let (notes, ignored) = removal_notes(path, &before, &doc, key, shape);
@@ -3893,7 +4041,9 @@ pub(crate) fn add_fs_mask(
     };
 
     let shape = super::load::config_shape(path);
-    if let Err(detail) = validate_layer(&before, &doc, shape) {
+    let fs = ["fs", list.key()];
+    let key = app.map_or(key_path(&fs), |app| key_path(&["app", app, fs[0], fs[1]]));
+    if let Err(detail) = admit_edit(&before, &doc, &key, shape) {
         let key = format!("[fs] {}", list.key());
         return Err(refusal_of(path, &before, &doc, &key, detail));
     }
@@ -8863,6 +9013,508 @@ mod tests {
                 !notes.iter().any(|n| n.contains("ignoring task")),
                 "{notes:?}"
             );
+        }
+    }
+
+    /// A file at fault in several places is repaired one key at a time, in any order: an edit that
+    /// takes a fault out and brings none is written, and its note names what the file is still
+    /// refused for, until the last. Any other edit stays refused, for the fault it brings when it
+    /// brings one and for the file as it stands when it does not.
+    #[test]
+    fn a_file_at_fault_in_several_places_is_repaired_one_at_a_time() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let layer = doc_at(home.path(), "");
+        let bundle = home.path().join("sbx/bundles/b.toml");
+        let group = home.path().join("sbx/net-groups/g.toml");
+        let profile = home.path().join("sbx/apps/p.toml");
+        for at in [&bundle, &group, &profile] {
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        }
+        let task = "[task.t]\ncmd = [\"sh\"]\n";
+        let exec = "[task.t]\ncmd = [\"sh\"]\nspawn = [\"ls\", \"cat\"]\n\
+                    [task.t.exec.ls]\nspawn = [\"tr\"]\ntypo = 1\n\
+                    [task.t.exec.cat]\nspawn = [\"wc\"]\ntypa = 1\n";
+        let secrets = "[secret.\"a.test\"]\nheader = \"X\"\ntype = \"raw\"\n\
+                       [secret.\"b.test\"]\nheader = \"X\"\ntype = \"raw\"\n";
+        type Edit = (&'static str, &'static str, &'static str);
+        let rows: &[(&Path, String, &[Edit])] = &[
+            (
+                &layer,
+                "[fs]\ndenny = [\"a\"]\nredonly = [\"b\"]\nscam = [\"c\"]\n".into(),
+                &[
+                    ("unset", "fs.denny", ""),
+                    ("unset", "fs.redonly", ""),
+                    ("unset", "fs.scam", ""),
+                ],
+            ),
+            (
+                &layer,
+                format!(
+                    "{task}stdout = \"a\"\nstderr = \"b\"\n\
+                     timeout = \"c\"\nmax_output = \"d\"\n"
+                ),
+                &[
+                    ("set", "task.t.stdout", "show"),
+                    ("unset", "task.t.stderr", ""),
+                    ("set", "task.t.timeout", "3s"),
+                    ("unset", "task.t.max_output", ""),
+                ],
+            ),
+            (
+                &layer,
+                exec.into(),
+                &[
+                    ("unset", "task.t.exec.ls.typo", ""),
+                    ("unset", "task.t.exec.cat.typa", ""),
+                ],
+            ),
+            (
+                &layer,
+                format!(
+                    "{task}spawn = [\"*\", \"**\"]\nnetwork = [\"b1!!\", \"b2!!\"]\n\
+                     packages = [\"nix:a\", \"nix:b\"]\nunmask = [\"../a\", \"../b\"]\n\
+                     env_allow = [\"A B\", \"C D\"]\nenv = {{ \"E F\" = \"1\" }}\nallow = []\n\
+                     [task.t.params]\nx = \"[\"\ny = \"[\"\n"
+                ),
+                &[
+                    ("rm", "task.t.spawn", "*"),
+                    ("rm", "task.t.spawn", "**"),
+                    ("rm", "task.t.network", "b1!!"),
+                    ("rm", "task.t.network", "b2!!"),
+                    ("rm", "task.t.packages", "nix:a"),
+                    ("rm", "task.t.packages", "nix:b"),
+                    ("rm", "task.t.unmask", "../a"),
+                    ("rm", "task.t.unmask", "../b"),
+                    ("rm", "task.t.env_allow", "A B"),
+                    ("rm", "task.t.env_allow", "C D"),
+                    ("unset", "task.t.env.\"E F\"", ""),
+                    ("unset", "task.t.allow", ""),
+                    ("unset", "task.t.params.x", ""),
+                    ("unset", "task.t.params.y", ""),
+                ],
+            ),
+            (
+                &layer,
+                format!(
+                    "[fs]\ndeny = [\"../a\"]\nreadonly = [\"../b\"]\nscan = [\"[\"]\n\
+                     {secrets}"
+                ),
+                &[
+                    ("rm", "fs.deny", "../a"),
+                    ("rm", "fs.readonly", "../b"),
+                    ("rm", "fs.scan", "["),
+                    ("unset", "secret.\"a.test\"", ""),
+                    ("set", "secret.\"b.test\".from", "env://B"),
+                ],
+            ),
+            (
+                &layer,
+                "[network]\nmode = \"deny\"\nallow = [\"b1!!\", \"b4!!\"]\ndeny = [\"b2!!\"]\n\
+                 mute = [\"b3!!\"]\n\
+                 http2 = [\"re:a\", \"re:b\"]\n[proc]\nmode = \"enforce\"\nallow = [\"\"]\n\
+                 [seccomp]\nallow = [\"zz\", \"yy\"]\n[devices]\nallow = [\"a\", \"b\"]\n"
+                    .into(),
+                &[
+                    ("rm", "network.allow", "b1!!"),
+                    ("rm", "network.allow", "b4!!"),
+                    ("rm", "network.deny", "b2!!"),
+                    ("rm", "network.mute", "b3!!"),
+                    ("rm", "network.http2", "re:a"),
+                    ("rm", "network.http2", "re:b"),
+                    ("rm", "proc.allow", ""),
+                    ("rm", "seccomp.allow", "zz"),
+                    ("rm", "seccomp.allow", "yy"),
+                    ("rm", "devices.allow", "a"),
+                    ("rm", "devices.allow", "b"),
+                ],
+            ),
+            (
+                &layer,
+                "binds = [\"/a:ro\", \"/b:rw\"]\ngui = \"zz\"\nnotify = \"zz\"\n\
+                 [app.a]\ncmd = \"x\"\nhome_scope = \"zz\"\nbinds = [\"/c:ro\"]\n"
+                    .into(),
+                &[
+                    ("rm", "binds", "/a:ro"),
+                    ("rm", "binds", "/b:rw"),
+                    ("unset", "gui", ""),
+                    ("unset", "notify", ""),
+                    ("unset", "app.a.home_scope", ""),
+                    ("rm", "app.a.binds", "/c:ro"),
+                ],
+            ),
+            (
+                &layer,
+                format!(
+                    "{task}[task.t.secret.PG]\nencode = \"zz\"\nkey = \"a\"\n\
+                     from = [\"b\", \"c\", \"env://C\"]\n\
+                     [task.defaults]\ntimeout = \"a\"\nmax_output = \"b\"\n\
+                     [secret.\"a.test\"]\nheader = \"X\"\ntype = \"raw\"\n\
+                     from = [\"b\", \"c\", \"env://C\"]\n"
+                ),
+                &[
+                    ("unset", "task.t.secret.PG.encode", ""),
+                    ("unset", "task.t.secret.PG.key", ""),
+                    ("rm", "task.t.secret.PG.from", "b"),
+                    ("rm", "task.t.secret.PG.from", "c"),
+                    ("set", "task.defaults.timeout", "3s"),
+                    ("unset", "task.defaults.max_output", ""),
+                    ("rm", "secret.\"a.test\".from", "b"),
+                    ("rm", "secret.\"a.test\".from", "c"),
+                ],
+            ),
+            (
+                &layer,
+                "forward = [\"a\", \"b\"]\naccepts_fresh_releases = [\"\", \"a b\"]\n\
+                 [ssh_agent]\nallow = [\"*\", \"SHA256:x\"]\n[limits]\n\
+                 memory_max = \"zz\"\ntasks_max = \"yy\"\n\
+                 [fs]\nscan = [\"[\", \"(\"]\nscan_max_kb = 0\n"
+                    .into(),
+                &[
+                    ("rm", "forward", "a"),
+                    ("rm", "forward", "b"),
+                    ("rm", "accepts_fresh_releases", ""),
+                    ("rm", "accepts_fresh_releases", "a b"),
+                    ("rm", "ssh_agent.allow", "*"),
+                    ("rm", "ssh_agent.allow", "SHA256:x"),
+                    ("unset", "limits.memory_max", ""),
+                    ("unset", "limits.tasks_max", ""),
+                    ("rm", "fs.scan", "["),
+                    ("rm", "fs.scan", "("),
+                    ("unset", "fs.scan_max_kb", ""),
+                ],
+            ),
+            (
+                &layer,
+                "[task.t]\ncmd = [\"sh\"]\nspawn = [\"ls\"]\nallow = []\ndeny = []\n\
+                 env = { A = \"1\", B = \"1\", S = \"1\", U = \"1\" }\n\
+                 env_allow = [\"A\", \"B\"]\nmax_output = \"d\"\n\
+                 [task.t.exec.a]\nspawn = [\"tr\"]\n[task.t.exec.b]\nspawn = [\"wc\"]\n\
+                 [task.t.secret]\nS = \"env://S\"\nU = { from = [] }\n"
+                    .into(),
+                &[
+                    ("unset", "task.t.exec.a", ""),
+                    ("unset", "task.t.exec.b", ""),
+                    ("unset", "task.t.allow", ""),
+                    ("unset", "task.t.deny", ""),
+                    ("rm", "task.t.env_allow", "A"),
+                    ("rm", "task.t.env_allow", "B"),
+                    ("unset", "task.t.env.S", ""),
+                    ("unset", "task.t.env.U", ""),
+                    ("set", "task.t.max_output", "1024"),
+                    ("add", "task.t.secret.U.from", "env://U"),
+                ],
+            ),
+            (
+                &layer,
+                "[fs]\ndeny = [\"../a\"]\nscan_max_kb = 0\ndenny = []\n".into(),
+                &[
+                    ("set", "fs.deny", "[\".env\"]"),
+                    ("set", "fs.scan_max_kb", "5"),
+                    ("unset", "fs.denny", ""),
+                ],
+            ),
+            (
+                &bundle,
+                "allow = [\"b1!!\"]\ndeny = [\"b2!!\"]\n".into(),
+                &[("rm", "allow", "b1!!"), ("rm", "deny", "b2!!")],
+            ),
+            (
+                &bundle,
+                "allow = [\"b1!!\"]\ndeny = [\"b1!!\"]\n".into(),
+                &[("rm", "allow", "b1!!"), ("rm", "deny", "b1!!")],
+            ),
+            (
+                &group,
+                "entries = [\"b1!!\", \"b2!!\"]\n".into(),
+                &[("rm", "entries", "b1!!"), ("rm", "entries", "b2!!")],
+            ),
+            (
+                &profile,
+                "cmd = \"x\"\nhome_scope = \"zz\"\n[fs]\ndenny = []\n".into(),
+                &[("unset", "home_scope", ""), ("unset", "fs.denny", "")],
+            ),
+        ];
+        let edit = |path: &Path, (verb, key, value): Edit| match verb {
+            "set" => set(path, key, value).map(|w| w.notes),
+            "rm" => remove(path, key, value).map(|w| w.notes),
+            "add" => add(path, key, value).map(|w| w.notes),
+            _ => unset(path, key).map(|w| w.notes),
+        };
+        let still = "is refused as it stands";
+        for (path, text, edits) in rows {
+            for order in [edits.to_vec(), edits.iter().rev().copied().collect()] {
+                std::fs::write(path, text).unwrap();
+                // Neither takes a fault out: one key is no part of any, the other holds no value.
+                let other = match *path == group {
+                    true => "entriess",
+                    false => "env.OTHER",
+                };
+                assert!(
+                    matches!(set(path, other, "1"), Err(ManageError::LayerRefused(_))),
+                    "{text}"
+                );
+                for (at, step) in order.iter().enumerate() {
+                    let notes =
+                        edit(path, *step).unwrap_or_else(|e| panic!("{step:?} of {text}: {e}"));
+                    let last = at + 1 == order.len();
+                    assert_eq!(
+                        notes.len(),
+                        usize::from(!last),
+                        "{step:?} of {text}: {notes:?}"
+                    );
+                    assert!(notes.iter().all(|n| n.contains(still)), "{notes:?}");
+                }
+                set(path, other, "1").unwrap_or_else(|e| panic!("{text}: {e}"));
+            }
+        }
+
+        // A write that trades a fault for another, or brings one, is refused for the one it brings.
+        let both = format!("{task}stdout = \"a\"\nstderr = \"b\"\n");
+        for (text, step, says) in [
+            (
+                both.as_str(),
+                ("set", "task.t.stdout", "zz"),
+                "`stdout` `zz`",
+            ),
+            (
+                both.as_str(),
+                ("set", "task.t.timeout", "zz"),
+                "`task.t.timeout`",
+            ),
+            (
+                "[fs]\ndenny = []\n[task.t]\ncmd = [\"sh\"]\n[task.t.params.x]\nmatch = \"y\"\n",
+                ("unset", "task.t.params.x.match", ""),
+                "parameter `x`",
+            ),
+            (
+                "[fs]\ndenny = []\n[task.t]\ncmd = [\"sh\"]\nspawn = [\"ls\"]\n\
+                 [task.t.exec.ls]\nspawn = [\"tr\"]\n",
+                ("unset", "task.t.spawn", ""),
+                "unless the task declares `spawn`",
+            ),
+        ] {
+            std::fs::write(&layer, text).unwrap();
+            let err = edit(&layer, step).expect_err(text);
+            let ManageError::InvalidValue(key, detail, _) = &err else {
+                panic!("{step:?} of {text}: {err}");
+            };
+            assert!(
+                key == step.1 && detail.contains(says),
+                "{step:?} of {text}: {err}"
+            );
+            assert_eq!(std::fs::read_to_string(&layer).unwrap(), text);
+        }
+        // So is one a mask's own verb brings.
+        let faulty = "[fs]\ndenny = []\n";
+        std::fs::write(&layer, faulty).unwrap();
+        let mask = |entry| add_fs_mask(&layer, None, FsList::Deny, entry).map(drop);
+        let brought = mask("../x").unwrap_err();
+        assert!(
+            matches!(&brought, ManageError::InvalidValue(_, why, _) if why.contains("`../x`")),
+            "{brought}"
+        );
+        let held = mask(".env").unwrap_err();
+        assert!(matches!(held, ManageError::LayerRefused(_)), "{held}");
+        assert_eq!(std::fs::read_to_string(&layer).unwrap(), faulty);
+
+        // An editor's file is named for a fault it brought that no launch note tells, or else for
+        // one it held; and a launch note stays only when it tells one it brought.
+        let held = "[fs]\ndenny = []\nredonly = []\n";
+        let denny = "cannot apply unknown key `denny` under `[fs]`";
+        let redonly = "cannot apply unknown key `redonly` under `[fs]`";
+        let scam = "cannot apply unknown key `scam` under `[fs]`";
+        let told: &[(&str, &[&str], &[&str], &str)] = &[
+            ("[fs]\nredonly = []\n", &[redonly], &[], redonly),
+            (
+                "[fs]\ndenny = []\nredonly = []\nscam = []\n",
+                &[denny],
+                &[],
+                scam,
+            ),
+            (
+                "[fs]\ndenny = []\nredonly = []\nscam = []\n",
+                &[denny, scam, redonly],
+                &[scam],
+                denny,
+            ),
+            ("[fs]\nscam = []\n", &[scam], &[scam], ""),
+            ("gpu = false\n", &["another"], &["another"], ""),
+        ];
+        for (saved, launch, kept, names) in told {
+            let mut launch: Vec<String> = launch.iter().map(ToString::to_string).collect();
+            let notes = edit_notes(&layer, held, saved.as_bytes(), &mut launch);
+            assert_eq!(launch, *kept, "{saved}: {notes:?}");
+            assert_eq!(
+                notes.len(),
+                usize::from(!names.is_empty()),
+                "{saved}: {notes:?}"
+            );
+            let refused = |n: &String| n.contains(still) && n.contains(names);
+            assert!(notes.iter().all(refused), "{saved}: {notes:?}");
+        }
+    }
+
+    /// Values of the wrong type are repaired one at a time as well: two of them leave a file that
+    /// does not read, which can show one fault and hide the others, and an edit that uncovers
+    /// another does not bring it. The note says what is left: a fault that refuses the next write,
+    /// or a lone mistyped value, which the load drops. An edit that repairs nothing, or trades a
+    /// wrong type for another, is refused.
+    #[test]
+    fn values_of_the_wrong_type_are_repaired_one_at_a_time() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let layer = doc_at(home.path(), "");
+        let profile = home.path().join("sbx/apps/p.toml");
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        let modes = "[network]\nmode = 3\n\n[proc]\nmode = 4\n";
+        let dropped = "timezone = 3\nnixpkgs = 4\n";
+        let three = "timezone = 3\nnixpkgs = 4\n\n[packages]\na = 5\n";
+        let tenth = format!(
+            "nixpkgs = 4\ntimezone = 3\n{}[packages]\na = 5\n",
+            "\n".repeat(6)
+        );
+        let stdout = "[network]\nmode = 3\n\n[task.t]\ncmd = [\"sh\"]\nstdout = \"a\"\n";
+        let app = "cmd = 3\nhome_scope = 4\n";
+        // Each edit with what its note names as left, and how: refused as it stands, or ignored.
+        type Step = (&'static str, &'static str, &'static str, &'static str);
+        let (refused, ignored) = ("is refused as it stands", ": ignoring");
+        let rows: &[(&Path, &str, &[Step], &str)] = &[
+            (
+                &layer,
+                modes,
+                &[
+                    ("set", "network.mode", "deny", "`proc.mode`"),
+                    ("unset", "proc.mode", "", ""),
+                ],
+                refused,
+            ),
+            (
+                &layer,
+                modes,
+                &[
+                    ("unset", "proc.mode", "", "`network.mode`"),
+                    ("unset", "network.mode", "", ""),
+                ],
+                refused,
+            ),
+            (
+                &layer,
+                dropped,
+                &[
+                    ("unset", "timezone", "", "`nixpkgs`"),
+                    ("unset", "nixpkgs", "", ""),
+                ],
+                ignored,
+            ),
+            (
+                &layer,
+                dropped,
+                &[
+                    ("set", "nixpkgs", "a", "`timezone`"),
+                    ("unset", "timezone", "", ""),
+                ],
+                ignored,
+            ),
+            (
+                &layer,
+                dropped,
+                &[
+                    ("set", "timezone", "Europe/Paris", "`nixpkgs`"),
+                    ("set", "nixpkgs", "a", ""),
+                ],
+                ignored,
+            ),
+            (
+                &layer,
+                stdout,
+                &[
+                    ("unset", "network.mode", "", "`task.t.stdout`"),
+                    ("unset", "task.t.stdout", "", ""),
+                ],
+                refused,
+            ),
+            (
+                &layer,
+                stdout,
+                &[
+                    ("set", "task.t.stdout", "show", "`network.mode`"),
+                    ("set", "network.mode", "deny", ""),
+                ],
+                refused,
+            ),
+            (
+                &profile,
+                app,
+                &[
+                    ("set", "cmd", "x", "`home_scope`"),
+                    ("unset", "home_scope", "", ""),
+                ],
+                refused,
+            ),
+            (
+                &profile,
+                app,
+                &[
+                    ("unset", "home_scope", "", "`cmd`"),
+                    ("set", "cmd", "x", ""),
+                ],
+                refused,
+            ),
+        ];
+        let edit = |path: &Path, verb: &str, key: &str, value: &str| match verb {
+            "set" => set(path, key, value).map(|w| w.notes),
+            _ => unset(path, key).map(|w| w.notes),
+        };
+        for (path, text, steps, how) in rows {
+            std::fs::write(path, text).unwrap();
+            let err = set(path, "env.OTHER", "1").unwrap_err();
+            assert!(matches!(err, ManageError::LayerRefused(_)), "{text}: {err}");
+            for (verb, key, value, left) in *steps {
+                let notes = edit(path, verb, key, value).unwrap_or_else(|e| panic!("{key}: {e}"));
+                assert_eq!(
+                    notes.len(),
+                    usize::from(!left.is_empty()),
+                    "{text}{key}: {notes:?}"
+                );
+                let says = |n: &String| n.contains(left) && n.contains(how);
+                assert!(notes.iter().all(says), "{text}{key}: {notes:?}");
+            }
+            set(path, "env.OTHER", "1").unwrap_or_else(|e| panic!("{text}: {e}"));
+        }
+
+        // Three of them: the file shows one at a time, and the one it shows is the one to repair.
+        std::fs::write(&layer, three).unwrap();
+        for (key, shown) in [("nixpkgs", "nixpkgs = 4"), ("packages.a", "a = 5")] {
+            let err = set(&layer, "env.OTHER", "1").unwrap_err().to_string();
+            assert!(err.contains(shown), "{key}: {err}");
+            unset(&layer, key).unwrap_or_else(|e| panic!("{key}: {e}"));
+        }
+        set(&layer, "timezone", "Europe/Paris").unwrap_or_else(|e| panic!("{e}"));
+        set(&layer, "env.OTHER", "1").unwrap_or_else(|e| panic!("{e}"));
+
+        // The line at fault is the same one whatever its number, which the margin is as wide as.
+        std::fs::write(&layer, &tenth).unwrap();
+        let notes = set(&layer, "nixpkgs", "a")
+            .unwrap_or_else(|e| panic!("{e}"))
+            .notes;
+        assert!(notes.len() == 1 && notes[0].contains("a = 5"), "{notes:?}");
+
+        for (text, key, value) in [
+            (modes, "network.mode", "5"),
+            (stdout, "network.mode", "5"),
+            (stdout, "task.t.stdout", "zz"),
+            ("timezone = 3\ngui = 4\n", "gui", "zz"),
+            (three, "packages.a", "{ b = 1 }"),
+        ] {
+            std::fs::write(&layer, text).unwrap();
+            let wrote = set(&layer, key, value);
+            assert!(wrote.is_err(), "{key} of {text}");
+            assert_eq!(std::fs::read_to_string(&layer).unwrap(), text);
         }
     }
 

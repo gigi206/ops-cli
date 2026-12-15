@@ -806,11 +806,17 @@ pub(super) fn from_refs(from: &SecretFrom) -> Result<&[String], String> {
     }
 }
 
-/// The checks of a `from` that read neither the installed plugins nor any `[secret.defaults]`, so
-/// that the file alone answers them: at least one ref, each with a scheme, and the locator of each
-/// built-in one. A scheme only a plugin claims is the registry's to answer ([`parse_secret_ref`]).
-pub(super) fn from_shape(from: &SecretFrom) -> Result<(), String> {
-    from_refs(from)?.iter().try_for_each(|reff| ref_shape(reff))
+/// The faults of a `from` that neither the installed plugins nor any `[secret.defaults]` are read
+/// for, so that the file alone answers them: no ref at all, and for each ref what [`ref_shape`]
+/// turns down.
+pub(super) fn from_faults(from: &SecretFrom) -> Vec<String> {
+    match from_refs(from) {
+        Ok(refs) => refs
+            .iter()
+            .filter_map(|reff| ref_shape(reff).err())
+            .collect(),
+        Err(none) => vec![none],
+    }
 }
 
 /// The checks of one resolver ref the file alone answers: a scheme, and the locator of a built-in

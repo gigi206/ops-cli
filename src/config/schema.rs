@@ -2765,8 +2765,8 @@ fn parse_layer_within(
         // was dropped entire — the one outcome this recovery exists to prevent.
         let path = render_path(&steps);
         dropped.push(match line {
-            Some(n) => format!("ignoring `{path}` (line {n}): it is not the type this field takes"),
-            None => format!("ignoring `{path}`: it is not the type this field takes"),
+            Some(n) => format!("ignoring `{path}` (line {n}): {WRONG_TYPE}"),
+            None => format!("ignoring `{path}`: {WRONG_TYPE}"),
         });
         if let Some(Ok(cfg)) = budget.parse::<RawConfig>(&doc) {
             return Ok(cfg);
@@ -2775,6 +2775,10 @@ fn parse_layer_within(
     dropped.clear();
     Err(with_location::<RawConfig>(text, first, budget))
 }
+
+/// Why [`parse_layer`] drops a value, said in every such notice: what the write gate of
+/// [`crate::config::manage`] tells one by.
+pub(crate) const WRONG_TYPE: &str = "it is not the type this field takes";
 
 /// How many mistyped values [`parse_layer`] will drop before giving the file up. Elimination names
 /// a culprit only when removing one key makes the document parse, so in practice the loop runs

@@ -488,14 +488,15 @@ the table only closes paths, and whatever the key meant is a restriction this sb
 apply.
 
 The config verbs refuse to write either one: `sbx config add fs.deny /etc/shadow` and
-`sbx config set fs.denny '[".env"]'` name what is wrong and leave the file as it was. In a
-file that already holds one, edited by hand, they refuse every other edit until it is repaired:
-the entry with `sbx config rm`, or a `set` of the whole list, the key with
-`sbx config unset fs.denny`. `sbx config edit` stays open either way, and the refusal names
-both commands for the file it was given, `-g` or `-c <file>` included. Once the editor has saved,
-`sbx config edit` names such a key in a note: with the same two commands when the file held it
-already, or when no launch from here stops on it, and by the note of the launch it now stops
-otherwise. It never refuses what the editor saved.
+`sbx config set fs.denny '[".env"]'` name what is wrong and leave the file as it was. In a file
+that already holds one, edited by hand, they refuse every edit that repairs nothing: the entry
+is repaired with `sbx config rm`, or a `set` of the whole list, the key with
+`sbx config unset fs.denny`. A file that holds several is repaired one at a time, in any order,
+and each repair names what is left. `sbx config edit` stays open either way, and the refusal
+names both commands for the file it was given, `-g` or `-c <file>` included. Once the editor
+has saved, `sbx config edit` names such a key in a note: with the same two commands when the
+file held it already, or when no launch from here stops on it, and by the note of the launch it
+now stops otherwise. It never refuses what the editor saved.
 
 ## Prefer a directory
 

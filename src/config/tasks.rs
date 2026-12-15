@@ -37,7 +37,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::secrets::{
-    SourceForm, expand_key, from_refs, from_shape, parse_secret_ref, ref_shape,
+    SourceForm, expand_key, from_faults, from_refs, parse_secret_ref, ref_shape,
     sanitize_description, source_form_of, validate_host_secret, validate_secret_name,
     validate_secret_target,
 };
@@ -80,14 +80,16 @@ fn task_left_out(source: &str, name: &str, why: &str) -> String {
 
 /// The load's warning for each task of `section`, labelled `source`, that it leaves out for what
 /// the task's own fields owe one another ([`fields_agree`]): what a write that leaves a task so is
-/// told, since it is taken. A task whose `inject` or `secret` is at fault besides is left out as
-/// well, for the first of its faults.
+/// told, since it is taken. A task with a field at fault on its own ([`own_faults`]) is left out
+/// for that first, which is the write gate's to say. One whose `inject` or `secret` is at fault
+/// besides is left out as well, for the first of its faults.
 pub(super) fn tasks_left_out(source: &str, section: &RawTaskSection) -> Vec<String> {
     let tasks = section.tasks.iter();
     tasks
         .filter_map(|(name, raw)| {
-            let read = declared_form(name, raw).and_then(|own| fields_agree(raw, &own));
-            read.err().map(|why| task_left_out(source, name, &why))
+            let own = declared_form(name, raw).ok()?;
+            let why = fields_agree(raw, &own).err()?;
+            Some(task_left_out(source, name, &why))
         })
         .collect()
 }
@@ -235,17 +237,34 @@ struct Declared {
 /// Two fields that name one variable are refused here: no further key settles that, so it is not
 /// what a task is like on its way to being whole.
 fn declared_form(name: &str, raw: &RawTask) -> Result<Declared, String> {
-    validate_task_name(name)?;
+    if let Some(why) = own_faults(name, raw).into_iter().next() {
+        return Err(why);
+    }
+    Ok(Declared {
+        params: validate_params(&raw.params)?,
+        network: validate_task_network(&raw.network)?,
+        packages: validate_task_packages(&raw.packages)?,
+        unmask: validate_unmask(&raw.unmask)?,
+    })
+}
+
+/// Every fault of the task `name` in what [`declared_form`] reads, in the order it reads them: the
+/// load leaves the task out for the first, and the write gate of [`super::manage`] counts them, to
+/// tell an edit that takes one out from one that brings one.
+pub(super) fn own_faults(name: &str, raw: &RawTask) -> Vec<String> {
+    use std::slice::from_ref;
+    let mut faults = Vec::new();
+    faults.extend(validate_task_name(name).err());
     if let Some(program) = raw.cmd.first() {
         // A blank program names nothing to run, and left to the invocation it would surface as the
         // cage's failed `execve` rather than as this declaration's mistake.
         if program.trim().is_empty() {
-            return Err("`cmd[0]` is blank — it names the program sbx runs".to_string());
+            faults.push("`cmd[0]` is blank — it names the program sbx runs".to_string());
         }
         // The program must be sbx's choice alone: a placeholder in argv0 would let a caller steer
         // which binary runs, which is the one thing a declared task exists to prevent.
         if placeholders(program).next().is_some() {
-            return Err(
+            faults.push(
                 "`cmd[0]` carries a `{param}` placeholder — the program is never caller-supplied"
                     .to_string(),
             );
@@ -253,39 +272,44 @@ fn declared_form(name: &str, raw: &RawTask) -> Result<Declared, String> {
     }
     // No argument can hold a NUL, so an element carrying one could never be passed: refused with
     // the declaration, which names it, as a parameter's value is when a caller supplies it.
-    if let Some(i) = raw.cmd.iter().position(|arg| arg.contains('\0')) {
-        return Err(format!("`cmd[{i}]` contains a NUL byte"));
+    for (i, arg) in raw.cmd.iter().enumerate() {
+        if arg.contains('\0') {
+            faults.push(format!("`cmd[{i}]` contains a NUL byte"));
+        }
     }
-    let params = validate_params(&raw.params)?;
-    let network = validate_task_network(&raw.network)?;
+    for (param, bound) in &raw.params {
+        let alone = BTreeMap::from([(param.clone(), bound.clone())]);
+        faults.extend(validate_params(&alone).err());
+    }
+    for entry in &raw.network {
+        faults.extend(validate_task_network(from_ref(entry)).err());
+    }
     // A NUL cannot be part of an environment entry, so a fixed value carrying one could never be
     // set: refused with the declaration, which names it, rather than when an invocation starts.
-    if let Some(var) = raw
-        .env
-        .iter()
-        .find_map(|(var, value)| value.contains('\0').then_some(var))
-    {
-        return Err(format!(
-            "the fixed `env` value of `{var}` contains a NUL byte"
-        ));
+    for (var, value) in &raw.env {
+        if value.contains('\0') {
+            faults.push(format!(
+                "the fixed `env` value of `{var}` contains a NUL byte"
+            ));
+        }
     }
     for var in raw.env.keys().chain(raw.env_allow.iter()) {
-        validate_env_name(var)?;
+        faults.extend(validate_env_name(var).err());
     }
     for var in &raw.env_allow {
-        validate_caller_env_name(var)?;
+        faults.extend(validate_caller_env_name(var).err());
     }
     // A caller-settable name that the declaration also fixes would be ambiguous: the fixed value
     // says "this is sbx's", the allowlist says "the caller's". Refuse rather than pick.
-    if let Some(clash) = raw.env_allow.iter().find(|v| raw.env.contains_key(*v)) {
-        return Err(format!(
+    for clash in raw.env_allow.iter().filter(|v| raw.env.contains_key(*v)) {
+        faults.push(format!(
             "`{clash}` is in `env_allow` and also fixed in `env` — a variable is either the \
              declaration's or the caller's"
         ));
     }
-    let mut plain = raw.env.keys().chain(raw.env_allow.iter());
-    if let Some(var) = plain.find(|var| raw.secret.contains_key(*var)) {
-        return Err(format!(
+    let plain = raw.env.keys().chain(raw.env_allow.iter());
+    for var in plain.filter(|var| raw.secret.contains_key(*var)) {
+        faults.push(format!(
             "`{var}` is both a credential and a plain environment variable — one name, one source"
         ));
     }
@@ -293,34 +317,22 @@ fn declared_form(name: &str, raw: &RawTask) -> Result<Declared, String> {
     // may run is declared by `spawn`, whose semantics are a task's (a fixed command plus what it may
     // run) and not a session's denylist. Accepting these as aliases would make two spellings of one
     // control, each with a different unmatched default.
-    for field in ["allow", "deny"] {
-        let declared = if field == "allow" {
-            raw.allow.is_some()
-        } else {
-            raw.deny.is_some()
-        };
+    for (field, declared) in [("allow", raw.allow.is_some()), ("deny", raw.deny.is_some())] {
         if declared {
-            return Err(format!(
+            faults.push(format!(
                 "`{field}` is not a task control — what a task's command may run beside itself is \
                  declared by `spawn`, and what else bounds a task is its fixed `cmd`, the `params` \
                  bounds, and a cage with no network unless `network` declares one"
             ));
         }
     }
-
-    Ok(Declared {
-        params,
-        network,
-        packages: validate_task_packages(&raw.packages)?,
-        unmask: validate_unmask(&raw.unmask)?,
-    })
-}
-
-/// The task `name` held to [`declared_form`], the function [`validate_task`] reads its fields by.
-/// One that fails costs the loader the whole task, so the write gate of [`super::manage`] holds a
-/// task to this, as it does to [`value_form`].
-pub(super) fn task_form(name: &str, raw: &RawTask) -> Result<(), String> {
-    declared_form(name, raw).map(drop)
+    for entry in &raw.packages {
+        faults.extend(validate_task_packages(from_ref(entry)).err());
+    }
+    for entry in &raw.unmask {
+        faults.extend(validate_unmask(from_ref(entry)).err());
+    }
+    faults
 }
 
 /// What the fields of a task owe one another, as far as its file answers: a `cmd` at all, a
@@ -462,7 +474,7 @@ fn names_an_interpreter(base: &str) -> bool {
 }
 
 /// Read the entries out of one `spawn` declaration, refusing the shapes that are not the field, and
-/// return them **unvalidated** — [`validate_spawn_entries`] is what judges them, and it needs to
+/// return them **unvalidated** — [`spawn_names`] is what judges them, and it needs to
 /// know which list it is naming.
 ///
 /// Absent and empty are **different**: absent is no exec supervision at all (the command runs as it
@@ -508,26 +520,67 @@ fn node_spawn(program: &str) -> String {
 type ExecNodes = BTreeMap<String, Vec<String>>;
 
 /// What a task's command may run, and what each of those programs may run in turn: the `spawn` list
-/// ([`validate_spawn_entries`]), absent when the task declares none, and its `[exec.<program>]`
-/// sections ([`validate_task_exec`]). Read off the declaration alone and printing nothing, so the
-/// write gate reads a task by it too ([`exec_form`]).
+/// ([`spawn_names`]), absent when the task declares none, and its `[exec.<program>]` sections
+/// ([`read_task_exec`]). Read off the declaration alone and printing nothing, so the write gate
+/// reads a task by it too ([`exec_faults`]).
 fn exec_graph(
     cmd: &[String],
     spawn: Option<crate::config::schema::RawTaskSpawn>,
     exec: BTreeMap<String, crate::config::schema::RawTaskExecNode>,
 ) -> Result<(Option<Vec<String>>, ExecNodes), String> {
-    let spawn = spawn_entries(spawn)?
-        .map(|entries| validate_spawn_entries(ROOT_SPAWN, entries))
-        .transpose()?;
-    let exec = validate_task_exec(cmd, spawn.as_ref(), exec)?;
-    Ok((spawn, exec))
+    let mut faults = Vec::new();
+    let graph = read_exec_graph(&mut faults, cmd, spawn, exec);
+    match faults.into_iter().next() {
+        Some(why) => Err(why),
+        None => Ok(graph),
+    }
 }
 
-/// A task's `spawn` and `[exec.<program>]` sections, read by the function [`validate_task`] reads
-/// them by. One that fails costs the loader the whole task, so the write gate of [`super::manage`]
-/// holds a task to this, as it does to [`value_form`].
-pub(super) fn exec_form(raw: &RawTask) -> Result<(), String> {
-    exec_graph(&raw.cmd, raw.spawn.clone(), raw.exec.clone()).map(drop)
+/// [`exec_graph`] with every fault it meets pushed onto `faults`, in the order it meets them; what
+/// it reads past one is of use to the rest of the reading alone.
+fn read_exec_graph(
+    faults: &mut Vec<String>,
+    cmd: &[String],
+    spawn: Option<crate::config::schema::RawTaskSpawn>,
+    exec: BTreeMap<String, crate::config::schema::RawTaskExecNode>,
+) -> (Option<Vec<String>>, ExecNodes) {
+    let root = match spawn_entries(spawn) {
+        Ok(entries) => Root::of(entries.map(|entries| spawn_names(faults, ROOT_SPAWN, entries))),
+        Err(why) => {
+            faults.push(why);
+            Root::Unread
+        }
+    };
+    let nodes = read_task_exec(faults, cmd, &root, exec);
+    match root {
+        Root::Lists(names) => (Some(names), nodes),
+        Root::Absent | Root::Unread => (None, nodes),
+    }
+}
+
+/// A task's own `spawn` list as the reading of its `[exec.<program>]` sections needs it.
+enum Root {
+    /// The task declares none.
+    Absent,
+    /// The programs it lists.
+    Lists(Vec<String>),
+    /// One that is not the field: which programs it meant to list is not known.
+    Unread,
+}
+
+impl Root {
+    fn of(names: Option<Vec<String>>) -> Self {
+        names.map_or(Self::Absent, Self::Lists)
+    }
+}
+
+/// Every fault of a task's `spawn` and `[exec.<program>]` sections, read by the function
+/// [`validate_task`] reads them by. One costs the loader the whole task, so the write gate of
+/// [`super::manage`] holds a task to this, as it does to [`value_faults`].
+pub(super) fn exec_faults(raw: &RawTask) -> Vec<String> {
+    let mut faults = Vec::new();
+    read_exec_graph(&mut faults, &raw.cmd, raw.spawn.clone(), raw.exec.clone());
+    faults
 }
 
 /// Warn of each of a task's `entries` that admits an interpreter ([`names_an_interpreter`]): it is
@@ -545,29 +598,30 @@ fn warn_interpreters(name: &str, whose: &str, entries: &[String]) {
     }
 }
 
-/// Validate the entries of one `spawn` list — the task's own or a node's — and return them trimmed,
-/// with empty entries dropped. `whose` names the list in a refusal, since a task can hold several.
-fn validate_spawn_entries(whose: &str, entries: Vec<String>) -> Result<Vec<String>, String> {
+/// The entries of one `spawn` list — the task's own or a node's — trimmed, with empty ones dropped,
+/// and a fault pushed for each the list cannot hold. `whose` names the list in a refusal, since a
+/// task can hold several.
+fn spawn_names(faults: &mut Vec<String>, whose: &str, entries: Vec<String>) -> Vec<String> {
     for entry in &entries {
         let trimmed = entry.trim();
-        crate::proc_policy::validate_rule(trimmed)?;
+        faults.extend(crate::proc_policy::validate_rule(trimmed).err());
         if trimmed == "*" || trimmed == "**" {
-            return Err(format!(
+            faults.push(format!(
                 "{whose} lists `{trimmed}`, which allows everything — and that is what leaving \
                  `spawn` out already means. One way to say a thing: remove the key, or name the \
                  programs."
             ));
         }
     }
-    Ok(entries
+    entries
         .into_iter()
         .map(|e| e.trim().to_string())
         .filter(|e| !e.is_empty())
-        .collect())
+        .collect()
 }
 
-/// Validate the `[task.<name>.exec.<program>]` sections against the root `spawn` list, and return
-/// them as program → what that program may run.
+/// Read the `[task.<name>.exec.<program>]` sections against the root `spawn` list, and return them
+/// as program → what that program may run, with every fault met pushed onto `faults`.
 ///
 /// A section addresses **a program, wherever it was reached from**: one rule per program, read off
 /// the caller's own executable. That is why a section body is flat and why there is no deeper
@@ -577,73 +631,81 @@ fn validate_spawn_entries(whose: &str, entries: Vec<String>) -> Result<Vec<Strin
 /// Three things are refused rather than accepted-and-ignored, all of them the same failure: a
 /// declaration that is read nowhere. A section with no supervisor to enforce it (`spawn` absent), a
 /// section nothing can reach, and a section for the command itself — which already has `spawn`.
-fn validate_task_exec(
+fn read_task_exec(
+    faults: &mut Vec<String>,
     cmd: &[String],
-    root: Option<&Vec<String>>,
+    root: &Root,
     raw: BTreeMap<String, crate::config::schema::RawTaskExecNode>,
-) -> Result<ExecNodes, String> {
+) -> ExecNodes {
     if raw.is_empty() {
-        return Ok(BTreeMap::new());
+        return BTreeMap::new();
     }
-    let Some(root) = root else {
-        return Err(
+    if let Root::Absent = root {
+        faults.push(
             "`[exec.<program>]` says what a program may run once the command has run it, and \
              nothing enforces that unless the task declares `spawn` — which is what stands the \
              supervisor up. Declare `spawn` with the programs the command itself may run."
                 .to_string(),
         );
-    };
+    }
     let mut graph = ExecNodes::new();
     for (key, node) in raw {
         let program = key.trim().to_string();
         if program.is_empty() {
-            return Err("`[exec.<program>]` needs a program name".to_string());
+            faults.push("`[exec.<program>]` needs a program name".to_string());
+            continue;
         }
-        crate::proc_policy::validate_rule(&program)?;
+        if let Err(why) = crate::proc_policy::validate_rule(&program) {
+            faults.push(why);
+            continue;
+        }
         // A glob may say what *may run*, because there the answer is only yes or no. It cannot say
         // *who is running*: a caller is one program, and two overlapping patterns would both claim
         // it with no honest way to pick. So a name here is literal, and a program admitted by a
         // pattern simply has no node — it may run nothing, which is the fail-closed answer.
         if program.contains('*') || program.contains('?') {
-            return Err(format!(
+            faults.push(format!(
                 "`[exec.{program}]` is a pattern, and a section names one program: the caller of an \
                  `execve` is a single executable, so two patterns matching it would both claim it. \
                  Write the program, or leave it without a section — it may then run nothing."
             ));
+            continue;
         }
         if cmd.first().is_some_and(|c| c.trim() == program) {
-            return Err(format!(
+            faults.push(format!(
                 "`[exec.{program}]` is the command itself, and what the command may run is `spawn`. \
                  Two declarations of one thing would each be half of it."
             ));
+            continue;
         }
-        if let Some(unknown) = node.rest.keys().next() {
+        for unknown in node.rest.keys() {
             // A deeper section arrives here as a table under the node, which is the same message: a
             // node is addressed by its program and by nothing else.
-            return Err(format!(
+            faults.push(format!(
                 "`[exec.{program}]` holds `{unknown}`, which is not a key of a node — a node \
                  declares `spawn`, the programs it may run. A section addresses a program, wherever \
                  that program was reached from, so there is nothing deeper to address."
             ));
         }
         let Some(spawn) = node.spawn else {
-            return Err(format!(
+            faults.push(format!(
                 "`[exec.{program}]` declares nothing — a node without `spawn` says what a program \
                  may run and then names none of it, which is what having no section already means."
             ));
+            continue;
         };
-        #[expect(
-            clippy::expect_used,
-            reason = "`spawn_entries` answers `None` only for the `None` argument, and the \
-                      `let ... else` above returned for that case"
-        )]
-        let entries = spawn_entries(Some(spawn))?.expect("a declared spawn is never absent");
-        let entries = validate_spawn_entries(&node_spawn(&program), entries)?;
+        let entries = match spawn_entries(Some(spawn)) {
+            Ok(entries) => spawn_names(faults, &node_spawn(&program), entries.unwrap_or_default()),
+            Err(why) => {
+                faults.push(why);
+                continue;
+            }
+        };
         // An empty list is meaningful on the task — it is what stands the supervisor up, for a
         // command that must run nothing else. On a node it is not: a program with no node may
         // already run nothing, so this would be the second way to say one thing.
         if entries.is_empty() {
-            return Err(format!(
+            faults.push(format!(
                 "`[exec.{program}]` allows nothing, which is what having no section for `{program}` \
                  already means. Remove the section, or name what it may run."
             ));
@@ -654,6 +716,10 @@ fn validate_task_exec(
     // Reachability, by the spelling each declaration uses: a node is reached when the root list or
     // some reached node names it. A node nothing reaches is a control that is read nowhere — the
     // failure a security-shaped field must never have, and the reason this walks rather than trusts.
+    // Nothing is said of it without a list to start from.
+    let Root::Lists(root) = root else {
+        return graph;
+    };
     let mut reached: BTreeSet<&str> = BTreeSet::new();
     let mut queue: Vec<&str> = root.iter().map(String::as_str).collect();
     while let Some(program) = queue.pop() {
@@ -664,14 +730,14 @@ fn validate_task_exec(
             queue.extend(children.iter().map(String::as_str));
         }
     }
-    if let Some(orphan) = graph.keys().find(|k| !reached.contains(k.as_str())) {
-        return Err(format!(
+    for orphan in graph.keys().filter(|k| !reached.contains(k.as_str())) {
+        faults.push(format!(
             "`[exec.{orphan}]` says what `{orphan}` may run, but nothing may run `{orphan}`: it is \
              in neither `spawn` nor any section that is itself reachable. Name it where it is run, \
              spelled as it is there."
         ));
     }
-    Ok(graph)
+    graph
 }
 
 /// Validate a task's `unmask` entries against the same grammar `[fs]` uses, so an entry that could
@@ -1052,45 +1118,67 @@ pub(super) enum CredentialSource<'a> {
     From(&'a SecretFrom),
 }
 
-/// The credential `var` as far as its declaration alone answers, for the loader and for the write
-/// gate ([`super::manage`]) alike: a name a credential may take ([`validate_env_name`]), an
-/// `encode` the renderer knows, one source form ([`source_form_of`]), and a scheme on each ref and
-/// a well-formed locator on a built-in one ([`ref_shape`]). What is left reads more than the
-/// declaration: a terse key expands through the `[secret.defaults]` a project's file inherits from
-/// the global one, and a scheme no built-in resolver claims is the installed plugins' to answer.
+/// The credential `var` as far as its declaration alone answers, or the first of the faults
+/// [`credential_faults`] lists, which costs the loader the whole task.
 ///
 /// The terse form takes both spellings a one-liner plausibly carries, so the common `PGPASSWORD =
 /// "sops://f#k"` needs no table: a value holding `://` is a ref, any other a key. A table's `key`
 /// is read the same way.
-pub(super) fn credential_form<'a>(
+fn credential_form<'a>(
     var: &str,
     secret: &'a RawTaskSecret,
 ) -> Result<(CredentialSource<'a>, Encoding), String> {
-    validate_env_name(var)?;
-    let (key, from, encode) = match secret {
-        RawTaskSecret::Ref(reff) => (Some(reff.as_str()), None, None),
-        RawTaskSecret::Table(t) => (t.key.as_deref(), t.from.as_ref(), t.encode.as_deref()),
-    };
-    let encode = match encode {
-        None => Encoding::Raw,
-        Some(e) => Encoding::parse(e).ok_or_else(|| {
-            format!(
-                "credential `{var}` has an unknown `encode` `{e}` (raw, base64, url, json-string)"
-            )
-        })?,
-    };
+    if let Some(why) = credential_faults(var, secret).into_iter().next() {
+        return Err(why);
+    }
+    let (key, from, encode) = credential_fields(secret);
+    let encode = encode.map_or(Ok(Encoding::Raw), |e| credential_encoding(var, e))?;
     let source = match source_form_of(key, from).map_err(|missing| missing.why().to_string())? {
-        SourceForm::Key(one) if one.contains("://") => {
-            ref_shape(one)?;
-            CredentialSource::Ref(one)
-        }
+        SourceForm::Key(one) if one.contains("://") => CredentialSource::Ref(one),
         SourceForm::Key(one) => CredentialSource::Key(one),
-        SourceForm::From(from) => {
-            from_shape(from)?;
-            CredentialSource::From(from)
-        }
+        SourceForm::From(from) => CredentialSource::From(from),
     };
     Ok((source, encode))
+}
+
+/// Every fault of the credential `var` its declaration alone shows, for the loader
+/// ([`credential_form`]) and for the write gate ([`super::manage`]) alike: a name a credential may
+/// not take ([`validate_env_name`]), an `encode` the renderer does not know, no source form or two
+/// ([`source_form_of`]), and a ref without a scheme or with a malformed built-in locator
+/// ([`ref_shape`]). What is left reads more than the declaration: a terse key expands through the
+/// `[secret.defaults]` a project's file inherits from the global one, and a scheme no built-in
+/// resolver claims is the installed plugins' to answer.
+pub(super) fn credential_faults(var: &str, secret: &RawTaskSecret) -> Vec<String> {
+    let (key, from, encode) = credential_fields(secret);
+    let mut faults = Vec::new();
+    faults.extend(validate_env_name(var).err());
+    faults.extend(encode.and_then(|e| credential_encoding(var, e).err()));
+    faults.extend(
+        source_form_of(key, from)
+            .err()
+            .map(|form| form.why().to_string()),
+    );
+    let reff = key.filter(|key| key.contains("://"));
+    faults.extend(reff.and_then(|reff| ref_shape(reff).err()));
+    faults.extend(from.into_iter().flat_map(from_faults));
+    faults
+}
+
+/// The `key`, the `from` and the `encode` a credential's declaration gives, in either spelling.
+fn credential_fields(secret: &RawTaskSecret) -> (Option<&str>, Option<&SecretFrom>, Option<&str>) {
+    match secret {
+        RawTaskSecret::Ref(reff) => (Some(reff.as_str()), None, None),
+        RawTaskSecret::Table(t) => (t.key.as_deref(), t.from.as_ref(), t.encode.as_deref()),
+    }
+}
+
+/// The `encode` of the credential `var`, one of those the renderer knows.
+fn credential_encoding(var: &str, encode: &str) -> Result<Encoding, String> {
+    Encoding::parse(encode).ok_or_else(|| {
+        format!(
+            "credential `{var}` has an unknown `encode` `{encode}` (raw, base64, url, json-string)"
+        )
+    })
 }
 
 /// Validate the task's wire-injected credentials, reusing the host-keyed secret validator so a
@@ -1421,36 +1509,39 @@ pub(super) fn parse_output_cap(raw: &str) -> Result<u64, String> {
     Ok(bytes)
 }
 
-/// A task's two output dispositions and two ceilings, each read by the function [`validate_task`]
-/// reads it by. One that fails costs the loader the whole task, so the write gate of
-/// [`super::manage`] holds a task to this. The error names the field.
-pub(super) fn value_form(raw: &RawTask) -> Result<(), (&'static str, String)> {
+/// The faults of a task's two output dispositions and two ceilings, each read by the function
+/// [`validate_task`] reads it by, with the field it is in. One costs the loader the whole task, so
+/// the write gate of [`super::manage`] holds a task to this.
+pub(super) fn value_faults(raw: &RawTask) -> Vec<(&'static str, String)> {
+    let mut faults = Vec::new();
     for (field, value) in [("stdout", &raw.stdout), ("stderr", &raw.stderr)] {
-        parse_disposition(field, value.as_deref()).map_err(|why| (field, why))?;
+        let read = parse_disposition(field, value.as_deref());
+        faults.extend(read.err().map(|why| (field, why)));
     }
-    ceilings_form(raw.timeout.as_deref(), raw.max_output.as_deref())
+    faults.extend(ceiling_faults(
+        raw.timeout.as_deref(),
+        raw.max_output.as_deref(),
+    ));
+    faults
 }
 
-/// The ceilings of a `[task.defaults]` table, each read by the function
-/// [`TaskDefaults::merged_with`] reads it by. The loader ignores one that fails and keeps the
-/// ceiling inherited from below. The error names the field.
-pub(super) fn defaults_form(raw: &RawTaskDefaults) -> Result<(), (&'static str, String)> {
-    ceilings_form(raw.timeout.as_deref(), raw.max_output.as_deref())
+/// The faults of a `[task.defaults]` table's ceilings, each read by the function
+/// [`TaskDefaults::merged_with`] reads it by, with the field it is in. The loader ignores one that
+/// fails and keeps the ceiling inherited from below.
+pub(super) fn defaults_faults(raw: &RawTaskDefaults) -> Vec<(&'static str, String)> {
+    ceiling_faults(raw.timeout.as_deref(), raw.max_output.as_deref())
 }
 
-/// A `timeout` and a `max_output` read as a task or its `[task.defaults]` reads them, for
-/// [`value_form`] and [`defaults_form`].
-fn ceilings_form(
-    timeout: Option<&str>,
-    max_output: Option<&str>,
-) -> Result<(), (&'static str, String)> {
-    if let Some(timeout) = timeout {
-        parse_task_timeout(timeout).map_err(|why| ("timeout", why))?;
-    }
-    if let Some(max_output) = max_output {
-        parse_output_cap(max_output).map_err(|why| ("max_output", why))?;
-    }
-    Ok(())
+/// The faults of a `timeout` and a `max_output` read as a task or its `[task.defaults]` reads them,
+/// for [`value_faults`] and [`defaults_faults`].
+fn ceiling_faults(timeout: Option<&str>, max_output: Option<&str>) -> Vec<(&'static str, String)> {
+    let timeout = timeout.and_then(|timeout| parse_task_timeout(timeout).err());
+    let max_output = max_output.and_then(|cap| parse_output_cap(cap).err());
+    let faults = [("timeout", timeout), ("max_output", max_output)];
+    faults
+        .into_iter()
+        .filter_map(|(field, why)| Some((field, why?)))
+        .collect()
 }
 
 /// Parse an output disposition, defaulting to `show`. An unknown spelling is an error rather than a

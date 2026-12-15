@@ -130,15 +130,15 @@ in `use`.
 The file is copied as its author wrote it, so the import also warns of what a launch will not
 read in it: an egress rule that does not parse, a credential with no source, a declared
 operation the launch would drop, a key sbx does not know. Any of these but an unknown key
-makes `sbx config` refuse every other write to the file until it is repaired. The warning
-names the first one and the commands to repair it with. `sbx config unset` takes out a fault
-that stands alone; a file that holds several is repaired in the editor:
+makes `sbx config` refuse a write to the file that repairs nothing in it. The warning names
+the first one and the commands to repair it with. A file that holds several is repaired one at
+a time, in any order: each write that takes one out is made, and names what is left.
 
 ```
 sbx: warning: ~/.config/sbx/bundles/demo.toml is refused as it stands (`task.build.stdout`:
-     unknown `stdout` `bogus` …): every write of another key to it stops until that is
-     repaired; `sbx config unset <key> -c ~/.config/sbx/bundles/demo.toml` takes the value at
-     fault out, and `sbx config edit -c ~/.config/sbx/bundles/demo.toml` changes it
+     unknown `stdout` `bogus` …): a write that repairs nothing in it is refused;
+     `sbx config unset <key> -c ~/.config/sbx/bundles/demo.toml` takes the value at fault
+     out, and `sbx config edit -c ~/.config/sbx/bundles/demo.toml` changes it
 ```
 
 ### The launches an import stops
