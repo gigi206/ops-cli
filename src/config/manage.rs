@@ -2067,13 +2067,39 @@ impl Refused {
     }
 }
 
-/// What a refusal is named by in a note about the same fault: its first line, up to the parenthesis
-/// that opens its explanation. The loader's note of a fault and the gate's refusal of it are worded
-/// from one reading of one file, and share that much: the parser's position, or the key and table a
-/// rule turned down.
-fn fault_head(refusal: &str) -> String {
+/// What a refusal is named by in a note about the same fault, any one of them naming it: its first
+/// line, up to the parenthesis that opens its explanation. A rule the gate refuses
+/// ([`admit_egress_rule`]) is quoted ahead of the reason its parser gave, and the loader's note of
+/// the same entry leads with words of its own, so the reason is a mark too, and so is the entry as
+/// the loader quotes it, in backticks. The loader's note of a fault and the gate's refusal of it
+/// are worded from one reading of one file, and share at least one of these.
+fn fault_marks(refusal: &str) -> Vec<String> {
+    let head = |line: &str| line.split(" (").next().unwrap_or(line).trim().to_string();
     let line = refusal.lines().next().unwrap_or_default();
-    line.split(" (").next().unwrap_or(line).trim().to_string()
+    let mut marks = vec![head(line)];
+    if let Some((rule, reason)) = quoted_rule(line) {
+        marks.push(head(reason));
+        marks.push(format!("`{rule}`"));
+    }
+    marks.retain(|mark| !mark.is_empty());
+    marks
+}
+
+/// The rule and the reason of a refusal [`admit_egress_rule`] gives, `invalid rule "<rule>":
+/// <reason>` or `invalid group reference "<rule>": <reason>`, the rule as it is quoted there.
+fn quoted_rule(line: &str) -> Option<(&str, &str)> {
+    let quoted = line
+        .strip_prefix("invalid rule \"")
+        .or_else(|| line.strip_prefix("invalid group reference \""))?;
+    let mut escaped = false;
+    for (at, c) in quoted.char_indices() {
+        match c {
+            '\\' if !escaped => escaped = true,
+            '"' if !escaped => return Some((&quoted[..at], quoted[at + 1..].strip_prefix(": ")?)),
+            _ => escaped = false,
+        }
+    }
+    None
 }
 
 /// The value a refusal names as at fault, when the parser names one: its path, without the line,
@@ -2109,18 +2135,19 @@ const REPAIR_AS_IT_STANDS: &str =
 ///
 /// A file that does not read, or that the gate refuses ([`validate_layer`]), is named as refused as
 /// it stands, with the commands that repair it ([`REPAIR_AS_IT_STANDS`]); a fault the file already
-/// held before the edit is named on every edit, as every write of another key refuses it. A fault
-/// the edit brought is not named a second time when one of the `launch` notes, those of the
-/// refusals a launch now stops on, names it ([`fault_head`]); a launch note about another fault
-/// leaves it to be named. A file the gate admits gets the notes of the keys the edit introduced
-/// that the load ignores ([`introduced_notes`]); a key the file already held is not named again.
-/// None of this refuses the edit: the editor is the way such a file is repaired, so what it saved
-/// stands.
+/// held before the edit is named on every edit, as every write of another key refuses it, and a
+/// note among `launch`, those of the refusals a launch now stops on, that names it
+/// ([`fault_marks`]) is taken out: the launch stopped on it before the edit too, and its note reads
+/// as new only for the line the edit moved it to. A fault the edit brought is not named a second
+/// time when one of the `launch` notes names it; a launch note about another fault leaves it to be
+/// named. A file the gate admits gets the notes of the keys the edit introduced that the load
+/// ignores ([`introduced_notes`]); a key the file already held is not named again. None of this
+/// refuses the edit: the editor is the way such a file is repaired, so what it saved stands.
 pub(crate) fn edit_notes(
     path: &Path,
     before: &str,
     saved: &[u8],
-    launch: &[String],
+    launch: &mut Vec<String>,
 ) -> Vec<String> {
     let shape = super::load::config_shape(path);
     let read = std::str::from_utf8(saved)
@@ -2144,11 +2171,11 @@ pub(crate) fn edit_notes(
                     "{file} is refused as it stands ({detail}): every write of another key to it \
                      stops until that is repaired; {REPAIR_AS_IT_STANDS}"
                 );
-                (refusal, held, fault_head(&detail))
+                (refusal, held, fault_marks(&detail))
             }
         },
         Err(e) => {
-            let fault = fault_head(&e);
+            let fault = fault_marks(&e);
             let parse = ManageError::Parse(path.to_path_buf(), e).to_string();
             let refusal = format!(
                 "{}; every write to it stops until `sbx config edit` repairs it",
@@ -2157,10 +2184,14 @@ pub(crate) fn edit_notes(
             (refusal, before.parse::<DocumentMut>().is_err(), fault)
         }
     };
-    if held || !launch.iter().any(|note| note.contains(&fault)) {
+    let names = |note: &String| fault.iter().any(|mark| note.contains(mark.as_str()));
+    if held {
+        launch.retain(|note| !names(note));
         vec![refusal]
-    } else {
+    } else if launch.iter().any(names) {
         Vec::new()
+    } else {
+        vec![refusal]
     }
 }
 
@@ -2655,8 +2686,8 @@ fn admit_entries(raw: &super::schema::RawConfig) -> Result<(), String> {
             for entry in entries {
                 if let Err(reason) = super::fspolicy::validate_entry(entry) {
                     return Err(format!(
-                        "`[fs] {field}` entry `{entry}` {reason} — it would be dropped at load, \
-                         leaving that path open to the cage"
+                        "cannot apply `[fs] {field}` entry `{entry}` ({reason}), and a launch \
+                         would stop rather than leave that path open to the cage"
                     ));
                 }
             }
@@ -2664,8 +2695,9 @@ fn admit_entries(raw: &super::schema::RawConfig) -> Result<(), String> {
         for pattern in &fs.scan {
             if let Err(reason) = crate::open_policy::validate_pattern(pattern) {
                 return Err(format!(
-                    "`[fs] scan` pattern `{pattern}` is not usable as a shape ({reason}) — it \
-                     would be dropped at load, and no file closed for carrying that shape"
+                    "cannot apply `[fs] scan` pattern `{pattern}` ({}), and a launch would stop \
+                     rather than let a file of that shape through",
+                    crate::diag::one_line(&reason)
                 ));
             }
         }
@@ -2673,9 +2705,9 @@ fn admit_entries(raw: &super::schema::RawConfig) -> Result<(), String> {
         // own, and past it the load keeps none of them.
         if let Err(reason) = super::layer_scan_set(fs.scan.clone()) {
             return Err(format!(
-                "`[fs] scan` is not usable as one scanner ({}) — the load would drop the whole \
-                 list, and no file closed for any of its shapes; a list of fewer patterns, or \
-                 shorter ones, fits, and `sbx config set` writes one whole",
+                "cannot apply `[fs] scan` ({}), and a launch would stop rather than scan no file \
+                 for those shapes; a list of fewer patterns, or shorter ones, fits, and \
+                 `sbx config set` writes one whole",
                 crate::diag::one_line(&reason)
             ));
         }
@@ -5449,6 +5481,44 @@ mod tests {
         }
     }
 
+    /// A refusal is paired with the loader's note of the same fault by any one of its marks: its
+    /// head, and for a rule the gate quotes, the parser's reason and the entry in backticks, an
+    /// escaped quote inside the rule read past. One about another fault is not paired, and an empty
+    /// refusal has no mark, so it pairs with no note.
+    #[test]
+    fn a_refusal_is_paired_with_the_loaders_note_of_the_same_fault() {
+        let paired = |refusal: &str, note: &str| {
+            fault_marks(refusal)
+                .iter()
+                .any(|mark| note.contains(mark.as_str()))
+        };
+        for (refusal, note) in [
+            (
+                "invalid rule \"*\": `*` matches every host: it would close everything (why)",
+                "f: ignoring deny entry — `*` matches every host: it would close everything (cost)",
+            ),
+            (
+                "invalid group reference \"@a b\": a group name must be one word",
+                "f: deny references undefined group `@a b` — import it",
+            ),
+            (
+                "invalid rule \"a\\\"b\": unrecognized entry",
+                "f: ignoring deny entry — unrecognized entry (cost)",
+            ),
+            (
+                "cannot apply unknown key `denny` under `[fs]` (why), and a launch would stop",
+                "f: cannot apply unknown key `denny` under `[fs]` (why), and a launch stops",
+            ),
+        ] {
+            assert!(paired(refusal, note), "{refusal}\n{note}");
+        }
+        assert!(!paired(
+            "invalid rule \"bad!!!\": unrecognized entry `bad!!!` (expected)",
+            "app `my`: uses a bundle whose `deny` entries (`evil.example`) have no table",
+        ));
+        assert!(fault_marks("").is_empty() && fault_marks("\n").is_empty());
+    }
+
     /// A command a refusal recommends is given the flags that reach the file the refused invocation
     /// wrote: a key-writing verb the scope and the app, `sbx config edit` the scope or a global
     /// app's profile by its path, a rule verb its own spelling of both, and nothing after a `-c`,
@@ -6578,7 +6648,7 @@ mod tests {
         for path in [&layer, &profile] {
             let err = set(path, "fs.deny", r#"["/etc/shadow"]"#).unwrap_err();
             assert!(
-                err.to_string().contains("leaving that path open"),
+                err.to_string().contains("leave that path open"),
                 "{}: {err}",
                 path.display()
             );
@@ -6866,7 +6936,7 @@ mod tests {
             .map(drop)
             .unwrap_err()
             .to_string();
-        assert!(said.contains("not usable as one scanner"), "{said}");
+        assert!(said.contains("cannot apply `[fs] scan` ("), "{said}");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), held);
         // The same pattern twice is built once, as the load keeps it.
         set(

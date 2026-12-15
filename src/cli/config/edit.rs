@@ -476,13 +476,14 @@ struct LaunchRefusals {
 impl LaunchRefusals {
     /// Read what a launch from `cwd` stops on before a write to `path`.
     fn before(cwd: &Path, path: &Path) -> Self {
-        Self::over(cwd, path, &config::safety::read_safe_bytes(path))
+        Self::over(cwd, path, None)
     }
 
-    /// [`Self::before`] over `read`, what a read of `path` through the safety gate found: a verb
-    /// that reads the file for itself before writing hands that read over, so that both weigh the
-    /// same bytes.
-    fn over(cwd: &Path, path: &Path, read: &std::io::Result<Vec<u8>>) -> Self {
+    /// [`Self::before`] over `read`, what a read of `path` through the safety gate found, when the
+    /// verb read the file for itself before writing: it hands that read over, so that both weigh
+    /// the same bytes. Without one, `path` is read here, and only when it is the project config,
+    /// the one file compared by its bytes.
+    fn over(cwd: &Path, path: &Path, read: Option<&std::io::Result<Vec<u8>>>) -> Self {
         let project_path = cwd.join(config::PROJECT_CONFIG);
         let project = path == project_path
             || matches!(
@@ -490,6 +491,14 @@ impl LaunchRefusals {
                 (Ok(a), Ok(b)) if a == b
             );
         let before = if project {
+            let own;
+            let read = match read {
+                Some(read) => read,
+                None => {
+                    own = config::safety::read_safe_bytes(path);
+                    &own
+                }
+            };
             match read {
                 Ok(bytes) => Self::approved(cwd, bytes),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::approved(cwd, b""),
@@ -1116,7 +1125,7 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
     // The file as the key-writing verbs read it before they write, through the safety gate: what
     // the edit brought is told from what the file already held by it.
     let was = config::safety::read_safe_bytes(&path);
-    let launch = LaunchRefusals::over(&cwd, &path, &was);
+    let launch = LaunchRefusals::over(&cwd, &path, Some(&was));
     let before = was
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -1216,13 +1225,14 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
     // and a file not there was not saved.
     match config::safety::read_safe_bytes(&path) {
         Ok(saved) => {
-            let stops = std::str::from_utf8(&saved)
+            let mut stops = std::str::from_utf8(&saved)
                 .map(|text| launch.introduced(text))
                 .unwrap_or_default();
+            let notes = config::manage::edit_notes(&path, &before, &saved, &mut stops);
             for note in &stops {
                 diag::note(note);
             }
-            for note in config::manage::edit_notes(&path, &before, &saved, &stops) {
+            for note in notes {
                 diag::note(&reach.commands_in(&note));
             }
         }

@@ -4867,19 +4867,21 @@ fn a_config_verb_does_not_wait_on_a_config_that_is_a_fifo() {
 }
 
 /// `sbx config edit` says of the file an editor saved what a key-writing verb would say of it, as
-/// notes over an edit that succeeds. A fault the file held is named as refused as it stands, with
-/// the commands that repair it reaching the file edited, whether the edit kept it where it was,
-/// moved it, or changed nothing; so is a fault the edit brought to a profile no launch from here
-/// reads. A fault the edit brought that a launch now stops on is named by the launch's note alone,
-/// even where the file held another one before. A key the load ignores is named when the edit
-/// brings it and not on the next edit; a file the safety gate refuses is named as `set` names it; a
-/// file that is not TOML, or not text, is named with the one command that repairs it. Two faults
-/// brought at once are each named once; a sound file, or one the editor did not save, gets no note,
-/// whatever another layer holds; and under `--trust` the note comes before the review.
+/// notes over an edit that succeeds. A fault the file held is named once, as refused as it stands,
+/// with the commands that repair it reaching the file edited, whether the edit kept it where it
+/// was, moved it, or changed nothing; so is a fault the edit brought to a profile the load leaves
+/// out without stopping a launch. A fault the edit brought that a launch now stops on is named by
+/// the launch's note alone, even where the file held another one before. A key the load ignores is
+/// named when the edit brings it and not on the next edit; a file the safety gate refuses is named
+/// as `set` names it; a file that is not TOML, or not text, is named with the one command that
+/// repairs it. Two faults brought at once, or one held beside one brought, are each named once; a
+/// sound file, or one the editor did not save, gets no note, whatever another layer holds; and
+/// under `--trust` the note comes before the review.
 #[test]
 fn a_config_edit_notes_what_a_write_would_refuse_or_ignore() {
     const STANDS: &str = "is refused as it stands";
     const NOT_TOML: &str = "is not valid TOML";
+    const NOTE: &str = "sbx: note:";
     let edit = |fx: &Project, args: &[&str], body: Option<&str>| -> String {
         let mut cmd = fx.cmd(args);
         match body {
@@ -4917,6 +4919,7 @@ fn a_config_edit_notes_what_a_write_would_refuse_or_ignore() {
         let fx = global(&held);
         let err = edit(&fx, &["config", "edit", "-g"], body.as_deref());
         assert_eq!(naming(&err, STANDS), 1, "{held:?} {body:?}:\n{err}");
+        assert_eq!(naming(&err, NOTE), 1, "{held:?} {body:?}:\n{err}");
         assert!(
             err.contains("`sbx config unset <key> -g`") && err.contains("`sbx config edit -g`"),
             "{held:?} {body:?}:\n{err}"
@@ -4940,7 +4943,45 @@ fn a_config_edit_notes_what_a_write_would_refuse_or_ignore() {
         assert_eq!(naming(&err, STANDS), 0, "{held:?}:\n{err}");
     }
 
-    // Brought to an app's profile, which no launch from here reads.
+    // Brought by the edit, one kind of fault at a time, whether a launch, the gate, or both see it:
+    // one note, the loader and the gate wording a rule they both refuse each their own way.
+    for brought in [
+        "gui = \"bogus\"\n",
+        "proc = \"bogus\"\n",
+        "network = \"nonee\"\n",
+        "[network]\nmode = \"bogus\"\n",
+        "[network]\nmode = \"deny\"\ndeny = [\"*\"]\n",
+        "[network]\nmode = \"deny\"\ndeny = [\"re:(\"]\n",
+        "[network]\nmode = \"deny\"\ndeny = [\"@bad name\"]\n",
+        "[network]\nmode = \"deny\"\n[network.reserve.\"bad!!!\"]\nby = [\"x\"]\n",
+        "[fs]\nscan = [\"[\"]\n",
+        "[fs]\nscan = [\"(?:a{500}){2000}\", \"(?:b{500}){2000}\"]\n",
+        "[fs]\ndeny = [\"/abs\"]\n",
+        "[secret.GH]\nheader = \"X\"\n",
+        "gpu = \"yes\"\n",
+    ] {
+        let err = edit(&global(""), &["config", "edit", "-g"], Some(brought));
+        assert_eq!(naming(&err, NOTE), 1, "{brought:?}:\n{err}");
+    }
+
+    // Brought to the project config, and to a profile a launch from here reads: one note about the
+    // fault, the project's own note on fields that wait for trust aside.
+    let star = "[network]\nmode = \"deny\"\ndeny = [\"*\"]\n";
+    let err = edit(&Project::new("net"), &["config", "edit"], Some(star));
+    assert_eq!(naming(&err, "`*` matches every host"), 1, "{err}");
+    assert_eq!(naming(&err, STANDS), 0, "{err}");
+    let fx = Project::new("net");
+    fx.write_profile("my", "cmd = \"true\"\n");
+    let profile = fx.profile_path("my");
+    let err = edit(
+        &fx,
+        &["config", "edit", "-c", profile.to_str().unwrap()],
+        Some(&format!("cmd = \"true\"\n{star}")),
+    );
+    assert_eq!(naming(&err, NOTE), 1, "{err}");
+
+    // Brought to an app's profile, which the load then leaves out with a warning: no launch from
+    // here stops on it.
     let fx = Project::new("net");
     fx.write_profile("my", "cmd = \"true\"\n");
     let profile = fx.profile_path("my");
@@ -4971,6 +5012,7 @@ fn a_config_edit_notes_what_a_write_would_refuse_or_ignore() {
             body.as_deref(),
         );
         assert_eq!(naming(&err, NOT_TOML), 1, "{body:?}:\n{err}");
+        assert_eq!(naming(&err, NOTE), 1, "{body:?}:\n{err}");
         assert!(
             err.contains("until `sbx config edit -g` repairs it"),
             "{body:?}:\n{err}"
@@ -5013,6 +5055,25 @@ fn a_config_edit_notes_what_a_write_would_refuse_or_ignore() {
     );
     assert_eq!(naming(&err, STANDS), 1, "{err}");
     assert_eq!(naming(&err, "`bad!!!`"), 1, "{err}");
+
+    // A fault a bundle held, and one a launch now stops on that the edit brought beside it: each
+    // named once.
+    let fx = Project::new("net");
+    fx.write_profile("my", "cmd = \"true\"\nnetwork = \"allow\"\nuse = [\"b\"]\n");
+    fx.write_bundle("b", "allow = [\"bad!!!\"]\n");
+    let bundle = fx.bundle_path("b");
+    let err = edit(
+        &fx,
+        &["config", "edit", "-c", bundle.to_str().unwrap()],
+        Some("allow = [\"bad!!!\"]\ndeny = [\"evil.example\"]\n"),
+    );
+    assert_eq!(
+        naming(&err, "uses a bundle whose `deny` entries"),
+        1,
+        "{err}"
+    );
+    assert_eq!(naming(&err, STANDS), 1, "{err}");
+    assert_eq!(naming(&err, NOTE), 2, "{err}");
 
     // A sound bundle edited under a global config that holds a fault: nothing about the global.
     let fx = global(denny);

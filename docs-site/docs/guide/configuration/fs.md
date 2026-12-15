@@ -493,8 +493,9 @@ file that already holds one, edited by hand, they refuse every other edit until 
 the entry with `sbx config rm`, or a `set` of the whole list, the key with
 `sbx config unset fs.denny`. `sbx config edit` stays open either way, and the refusal names
 both commands for the file it was given, `-g` or `-c <file>` included. Once the editor has saved,
-`sbx config edit` names such a key in a note with the same two commands, and never refuses what
-the editor saved.
+`sbx config edit` names such a key in a note: with the same two commands when the file held it
+already, or when no launch from here stops on it, and by the note of the launch it now stops
+otherwise. It never refuses what the editor saved.
 
 ## Prefer a directory
 
