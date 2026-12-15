@@ -231,8 +231,9 @@ sbx config set network ask --trust     # write, then re-trust
 sbx config edit --trust                # edit, then review what it grants and re-trust
 ```
 
-The files trusted by location need no re-trust when written, `-c <file>` included.
-See [`sbx config`](../cli/config).
+A file trusted by location needs no re-trust when written, by `-g` or by a `-c` that names it;
+any other file `-c` names waits for trust as the project's does. See
+[`sbx config`](../cli/config).
 
 ## The safety gate
 
@@ -253,6 +254,11 @@ success no launch would honour. The one verb that still opens such a file is
 reads it itself, so a file that has not been vetted stays repairable. Recording trust
 afterwards is a separate step and still goes through the gate: `sbx config edit --trust`
 opens and saves normally, then warns that it could not trust a file the gate refuses.
+
+The verbs that re-trust the project config they write (`sbx net allow`, `sbx fs deny`,
+`sbx config set --trust` and their siblings) refuse before writing when that config, or a mise
+or sops file its trust covers, fails the gate. The refusal names the file and what is wrong with
+it, and not `sbx trust`, which would refuse it as well: fix the file or remove it, then retry.
 
 One further refusal has nothing to do with the file's bytes and everything to do with its
 name. A recorded trust is stored under a name derived from the config's own path, so that
