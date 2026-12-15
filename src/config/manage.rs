@@ -2108,18 +2108,25 @@ fn unknown_notes(
 }
 
 /// The notes the load prints for the tables of `doc` that it leaves out whole, read and labelled as
-/// [`unknown_notes`] reads it: an app's `contract`, inline in a layer
-/// ([`super::ignored_table_notes`]) or at the top level of a profile
-/// ([`super::apps::contract_ignored`]). A bundle and a group hold none.
+/// [`unknown_notes`] reads it: a layer's ([`super::ignored_table_notes`]), a profile's
+/// ([`super::ignored_app_table_notes`]) or a bundle's tasks ([`super::tasks::tasks_left_out`]). A
+/// group holds none.
 fn table_notes(path: &Path, before: &str, doc: &DocumentMut, shape: ConfigShape) -> Vec<String> {
     let file = crate::diag::visible_path(path);
     match read_layer(before, doc, shape) {
         Ok((raw, ReadAs::Layer)) => {
             super::ignored_table_notes(&raw, &file, shape == ConfigShape::Global)
         }
-        Ok((_, ReadAs::App(app))) => super::apps::contract_ignored(&app, &file)
-            .into_iter()
-            .collect(),
+        Ok((_, ReadAs::App(app))) => super::ignored_app_table_notes(&app, &file),
+        Ok((_, ReadAs::Bundle(bundle))) => {
+            let name =
+                crate::diag::visible(&path.file_stem().unwrap_or_default().to_string_lossy());
+            let label = super::load::bundle_source(&name);
+            let tasks = bundle.task.iter();
+            tasks
+                .flat_map(|section| super::tasks::tasks_left_out(&label, section))
+                .collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -8614,6 +8621,15 @@ mod tests {
                 "parameter `x` is unbounded",
             ),
             ("set", "\"-t\".description", "y", "begins with `-`"),
+            ("set", "t.params.out.match", "y", "`out` is reserved"),
+            (
+                "set",
+                "t.secret.HELD",
+                "env://T",
+                "`HELD` is both a credential",
+            ),
+            ("set", "t.env.CRED", "1", "`CRED` is both a credential"),
+            ("add", "t.env_allow", "CRED", "`CRED` is both a credential"),
         ] {
             for (at, table) in &files {
                 std::fs::create_dir_all(at.parent().unwrap()).unwrap();
@@ -8622,8 +8638,10 @@ mod tests {
                 } else {
                     ""
                 };
-                let text =
-                    format!("{head}[{table}.t]\ncmd = [\"true\"]\n[{table}.t.env]\nHELD = \"1\"\n");
+                let text = format!(
+                    "{head}[{table}.t]\ncmd = [\"true\"]\n[{table}.t.env]\nHELD = \"1\"\n\
+                     [{table}.t.secret]\nCRED = \"env://T\"\n"
+                );
                 std::fs::write(at, &text).unwrap();
                 let key = format!("{table}.{field}");
                 let said = match write(at, verb, &key, value) {
@@ -8669,6 +8687,182 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&at).unwrap(), bounds);
         assert!(unset(&at, param).unwrap().outcome);
         set(&at, choices, "[\"y\"]").expect(choices);
+    }
+
+    /// A write that leaves a task one of whose fields owes another something is taken, and says
+    /// with the load's own warning that the load leaves the task out: a `cmd` at all, a placeholder
+    /// and the parameter it names, `{out}` and `output`, an `inject` and a `network` that reaches
+    /// its host. So does a removal, and an edit. The write that settles it says nothing, nor does
+    /// one that leaves it as it was, and a table the load ignores whole has no task to speak of.
+    #[test]
+    fn a_write_says_what_a_task_is_left_out_for() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let layer = home.path().join(".sbx.toml");
+        let global = home.path().join("sbx/sbx.toml");
+        let file = crate::diag::visible_path(&layer);
+        let profile = home.path().join("sbx/apps/p.toml");
+        let places = [
+            (layer.clone(), "task", "", file.clone()),
+            (
+                layer.clone(),
+                "app.a.task",
+                "",
+                super::super::apps::app_source(&file, "a"),
+            ),
+            (
+                global.clone(),
+                "task",
+                "",
+                crate::diag::visible_path(&global),
+            ),
+            (
+                profile.clone(),
+                "task",
+                "cmd = \"x\"\n",
+                crate::diag::visible_path(&profile),
+            ),
+            (
+                home.path().join("sbx/bundles/b.toml"),
+                "task",
+                "",
+                super::super::load::bundle_source("b"),
+            ),
+        ];
+        let (sh, uses) = ("cmd = [\"sh\"]\n", "cmd = [\"sh\", \"{p}\"]\n");
+        let param = "params.p = \"y\"\n";
+        let inject =
+            "inject.\"api.test\" = { from = \"env://T\", header = \"X-A\", type = \"raw\" }\n";
+        let (bound, whole) = (format!("{sh}{param}"), format!("{uses}{param}"));
+        let injects = format!("{sh}{inject}");
+        let elsewhere = format!("{injects}network = [\"b.test\"]\n");
+        let hollow = format!("{sh}inject.\"api.test\" = []\n");
+        for (body, verb, field, value, owes) in [
+            ("", "set", "description", "d", "set `cmd`"),
+            (
+                sh,
+                "set",
+                "params.p.match",
+                "y",
+                "parameter `p` is declared but never used",
+            ),
+            (
+                sh,
+                "set",
+                "cmd",
+                "[\"sh\", \"{p}\"]",
+                "`cmd` uses `{p}`, which is not",
+            ),
+            (
+                sh,
+                "set",
+                "cmd",
+                "[\"sh\", \"{out}\"]",
+                "declares no `output`",
+            ),
+            (
+                sh,
+                "set",
+                "cmd",
+                "[\"sh\", \"{a\\nsbx: note: forged}\"]",
+                "which is not a declared parameter",
+            ),
+            (
+                sh,
+                "set",
+                "inject.\"api.test\".from",
+                "env://T",
+                "needs `network` reaching that host",
+            ),
+            (
+                &injects,
+                "add",
+                "network",
+                "b.test",
+                "`inject` names api.test",
+            ),
+            (&whole, "unset", "cmd", "", "set `cmd`"),
+            (
+                &whole,
+                "unset",
+                "params.p",
+                "",
+                "`cmd` uses `{p}`, which is not",
+            ),
+            (
+                &whole,
+                "unset",
+                "params",
+                "",
+                "`cmd` uses `{p}`, which is not",
+            ),
+            (uses, "set", "params.p.match", "y", ""),
+            (&bound, "set", "cmd", "[\"sh\", \"{p}\"]", ""),
+            (&injects, "add", "network", "api.test", ""),
+            (&elsewhere, "add", "network", "api.test", ""),
+            (&whole, "set", "description", "d", ""),
+            (&hollow, "set", "description", "d", ""),
+            (uses, "set", "description", "d", ""),
+        ] {
+            for (path, table, head, label) in &places {
+                let held = match body {
+                    "" => head.to_string(),
+                    body => format!("{head}[{table}.t]\n{body}"),
+                };
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, &held).unwrap();
+                let key = format!("{table}.t.{field}");
+                let at = format!("{verb} {key} {value:?} over {held:?}");
+                let (notes, ignored) = match verb {
+                    "set" => set(path, &key, value).map(|w| (w.notes, w.ignored)),
+                    "add" => add(path, &key, value).map(|w| (w.notes, w.ignored)),
+                    _ => unset(path, &key).map(|w| (w.notes, w.ignored)),
+                }
+                .unwrap_or_else(|e| panic!("{at}: {e}"));
+                let now = std::fs::read_to_string(path).unwrap();
+                assert!(!ignored, "{at}: {notes:?}");
+                if owes.is_empty() {
+                    assert!(notes.is_empty(), "{at}: {notes:?}");
+                } else {
+                    let led = format!("{label}: ignoring task `t` — ");
+                    assert!(
+                        notes.len() == 1 && notes[0].starts_with(&led) && notes[0].contains(owes),
+                        "{at}: {notes:?}"
+                    );
+                    assert!(!notes[0].chars().any(char::is_control), "{at}: {notes:?}");
+                    let edited = edit_notes(path, &held, now.as_bytes(), &mut Vec::new());
+                    assert_eq!(edited, notes, "{at}");
+                }
+                if *path == layer && *table == "task" {
+                    let trusted = crate::trust::TrustState::Trusted;
+                    let read = super::super::load_as(home.path(), now.as_bytes(), trusted).unwrap();
+                    let said: Vec<_> = read
+                        .warnings
+                        .iter()
+                        .filter_map(|w| w.split_once("ignoring task `t` — "))
+                        .map(|(_, why)| crate::diag::visible(why))
+                        .collect();
+                    if owes.is_empty() {
+                        assert_eq!(said.is_empty(), body != uses || field != "description");
+                    } else {
+                        assert_eq!(said.len(), 1, "{at}: {:?}", read.warnings);
+                        assert!(notes[0].ends_with(&said[0]), "{at}: {notes:?} / {said:?}");
+                    }
+                }
+                // The next place is read without it: a load reads the global config too.
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        for (path, table) in [(&global, "app.a.task"), (&layer, "app.\"a b\".task")] {
+            let text = format!("[{table}.t]\ndescription = \"d\"\n");
+            let notes = edit_notes(path, "", text.as_bytes(), &mut Vec::new());
+            assert!(
+                !notes.iter().any(|n| n.contains("ignoring task")),
+                "{notes:?}"
+            );
+        }
     }
 
     /// A task's output dispositions and ceilings are held to the loader's reading of them, in every

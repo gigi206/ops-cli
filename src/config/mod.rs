@@ -3987,20 +3987,34 @@ fn unknown_key_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec<S
 }
 
 /// The notes the loader prints for a table of a config labelled `file` that it leaves out whole
-/// over what the table holds, or over what stands beside it: each inline app's `contract`
-/// ([`apps::contract_ignored`]). Apart from [`unknown_key_notes`], each of whose notes says that
-/// one key is ignored and nothing more: the key at fault here costs its whole table. None for an
+/// over what the table holds, or over what stands beside it: each task whose fields owe one another
+/// something ([`tasks::tasks_left_out`]), and each inline app's tables
+/// ([`ignored_app_table_notes`]). Apart from [`unknown_key_notes`], each of whose notes says that
+/// one key is ignored and nothing more: what is at fault here costs its whole table. None for an
 /// app the loader ignores whole, which is every one the `global` config declares inline and one
 /// whose name no app can carry.
 fn ignored_table_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec<String> {
-    raw.app
-        .iter()
-        .filter(|(name, _)| !global && is_valid_app_name(name))
-        .filter_map(|(name, app)| {
+    let tasks = raw.task.iter();
+    let mut notes: Vec<String> = tasks
+        .flat_map(|section| tasks::tasks_left_out(file, section))
+        .collect();
+    for (name, app) in &raw.app {
+        if !global && is_valid_app_name(name) {
             let source = apps::app_source(file, &crate::diag::visible(name));
-            apps::contract_ignored(app, &source)
-        })
-        .collect()
+            notes.extend(ignored_app_table_notes(app, &source));
+        }
+    }
+    notes
+}
+
+/// [`ignored_table_notes`] for one app labelled `source`, inline in a config or a profile: its
+/// `contract` ([`apps::contract_ignored`]) and its tasks.
+fn ignored_app_table_notes(app: &schema::RawApp, source: &str) -> Vec<String> {
+    let mut notes: Vec<String> = apps::contract_ignored(app, source).into_iter().collect();
+    if let Some(section) = &app.task {
+        notes.extend(tasks::tasks_left_out(source, section));
+    }
+    notes
 }
 
 /// The notes the loader prints for the unknown keys of a `[network]` table labelled `source`: each

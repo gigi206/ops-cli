@@ -61,10 +61,13 @@ control, each with a different unmatched default, is the outcome the refusal avo
 
 A field that is not what the table describes costs the whole task: the load leaves the task out,
 with a warning that names it. `sbx config set` and `sbx config add` therefore refuse to write such a
-field, with the same reason. What one field owes another is judged at the load alone (the parameter a placeholder
-names, the `network` an `inject` needs), so a task can be written one key at a time. A parameter's
-bound goes before its `default`, and to bound one by `enum` instead of `match`, or the reverse, take
-the parameter out first (`sbx config unset task.<task>.params.<name>`).
+field, with the same reason. They also refuse a name that would be both a credential and an `env` or
+`env_allow` variable. What one field owes another (a `cmd` at all, the parameter a placeholder
+names, the `network` an `inject` needs) is not refused, so a task can be written one key at a time:
+a write that leaves the task short of it is taken, with a note that says what is missing and that
+the load leaves the task out until then. A parameter's bound goes before its `default`, and to bound
+one by `enum` instead of `match`, or the reverse, take the parameter out first
+(`sbx config unset task.<task>.params.<name>`).
 
 ## Section defaults
 

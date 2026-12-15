@@ -39,6 +39,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::secrets::{
     SourceForm, expand_key, from_refs, from_shape, parse_secret_ref, ref_shape,
     sanitize_description, source_form_of, validate_host_secret, validate_secret_name,
+    validate_secret_target,
 };
 use super::*;
 
@@ -67,9 +68,28 @@ pub(super) fn apply_task_section(
             plugins,
         ) {
             Ok(task) => upsert_task(out, warnings, &label, task),
-            Err(e) => warnings.push(format!("{label}: ignoring task `{name}` — {e}")),
+            Err(e) => warnings.push(task_left_out(&label, &name, &e)),
         }
     }
+}
+
+/// The load's warning for the task `name` of `source` it leaves out, for `why`.
+fn task_left_out(source: &str, name: &str, why: &str) -> String {
+    format!("{source}: ignoring task `{name}` — {why}")
+}
+
+/// The load's warning for each task of `section`, labelled `source`, that it leaves out for what
+/// the task's own fields owe one another ([`fields_agree`]): what a write that leaves a task so is
+/// told, since it is taken. A task whose `inject` or `secret` is at fault besides is left out as
+/// well, for the first of its faults.
+pub(super) fn tasks_left_out(source: &str, section: &RawTaskSection) -> Vec<String> {
+    let tasks = section.tasks.iter();
+    tasks
+        .filter_map(|(name, raw)| {
+            let read = declared_form(name, raw).and_then(|own| fields_agree(raw, &own));
+            read.err().map(|why| task_left_out(source, name, &why))
+        })
+        .collect()
 }
 
 /// Which config layer a `[task]` section came from — the same question asked twice: `source` names
@@ -211,9 +231,9 @@ struct Declared {
 /// The task `name` as far as its own fields answer one by one: its name, its program, its `params`,
 /// its `env`, `network`, `packages` and `unmask`, and the two keys it may not carry. What is left
 /// to [`validate_task`] reads more than that: the defaults a task inherits, the secrets and the
-/// plugins its credentials resolve through, and what one field owes another (a `cmd` at all, a
-/// placeholder and the parameter it names, an `inject` and the `network` that reaches its host),
-/// which a task written one key at a time does not hold until its last key.
+/// plugins its credentials resolve through, and what one field owes another ([`fields_agree`]).
+/// Two fields that name one variable are refused here: no further key settles that, so it is not
+/// what a task is like on its way to being whole.
 fn declared_form(name: &str, raw: &RawTask) -> Result<Declared, String> {
     validate_task_name(name)?;
     if let Some(program) = raw.cmd.first() {
@@ -263,6 +283,12 @@ fn declared_form(name: &str, raw: &RawTask) -> Result<Declared, String> {
              declaration's or the caller's"
         ));
     }
+    let mut plain = raw.env.keys().chain(raw.env_allow.iter());
+    if let Some(var) = plain.find(|var| raw.secret.contains_key(*var)) {
+        return Err(format!(
+            "`{var}` is both a credential and a plain environment variable — one name, one source"
+        ));
+    }
     // `[proc]`'s key names on a task, refused rather than parsed into silence: what a task's command
     // may run is declared by `spawn`, whose semantics are a task's (a fixed command plus what it may
     // run) and not a session's denylist. Accepting these as aliases would make two spellings of one
@@ -297,6 +323,37 @@ pub(super) fn task_form(name: &str, raw: &RawTask) -> Result<(), String> {
     declared_form(name, raw).map(drop)
 }
 
+/// What the fields of a task owe one another, as far as its file answers: a `cmd` at all, a
+/// placeholder and the parameter it names ([`check_placeholders_declared`]), an `inject` and the
+/// `network` that reaches its host ([`stranded_injection`]). A task written one key at a time does
+/// not hold it until its last key, so the write gate takes a task that fails it and the write says
+/// so ([`tasks_left_out`]), where the load leaves the whole task out.
+fn fields_agree(raw: &RawTask, own: &Declared) -> Result<(), String> {
+    if raw.cmd.is_empty() {
+        return Err("set `cmd` — the argv list sbx runs (never a shell string)".to_string());
+    }
+    check_placeholders_declared(&raw.cmd, &own.params, raw.output)?;
+    let injects = raw.inject.iter().filter_map(|(host, entry)| match entry {
+        RawHostSecrets::Many(list) if list.is_empty() => None,
+        _ => Some(host.as_str()),
+    });
+    if own.network.is_empty() && injects.clone().next().is_some() {
+        return Err(
+            "an `[inject]` credential needs `network` reaching that host — the injection happens \
+             in this task's own proxy, which only exists when the task has egress"
+                .to_string(),
+        );
+    }
+    if let Some(stranded) = stranded_injection(injects, &own.network) {
+        return Err(format!(
+            "`inject` names {stranded}, which this task's `network` does not reach over an \
+             inspected TLS rule — the injection happens in the task's own proxy, on a request that \
+             rule admits, so as written the credential is resolved and never sent"
+        ));
+    }
+    Ok(())
+}
+
 /// Validate one `[task.<name>]` entry into a [`TaskSpec`].
 pub(super) fn validate_task(
     name: &str,
@@ -306,41 +363,17 @@ pub(super) fn validate_task(
     secret_defaults: &SecretDefaults,
     plugins: &PluginRegistry,
 ) -> Result<TaskSpec, String> {
-    if raw.cmd.is_empty() {
-        return Err("set `cmd` — the argv list sbx runs (never a shell string)".to_string());
-    }
+    let own = declared_form(name, &raw)?;
+    fields_agree(&raw, &own)?;
     let Declared {
         params,
         network,
         packages,
         unmask,
-    } = declared_form(name, &raw)?;
-    check_placeholders_declared(&raw.cmd, &params, raw.output)?;
+    } = own;
 
     let secrets = validate_task_secrets(raw.secret, secret_defaults, plugins)?;
     let injections = validate_task_injections(raw.inject, secret_defaults, plugins)?;
-    if !injections.is_empty() && network.is_empty() {
-        return Err(
-            "an `[inject]` credential needs `network` reaching that host — the injection happens \
-             in this task's own proxy, which only exists when the task has egress"
-                .to_string(),
-        );
-    }
-    if let Some(stranded) = stranded_injection(&injections, &network) {
-        return Err(format!(
-            "`inject` names {stranded}, which this task's `network` does not reach over an \
-             inspected TLS rule — the injection happens in the task's own proxy, on a request that \
-             rule admits, so as written the credential is resolved and never sent"
-        ));
-    }
-    for var in raw.env.keys().chain(raw.env_allow.iter()) {
-        if secrets.iter().any(|s| &s.var == var) {
-            return Err(format!(
-                "`{var}` is both a credential and a plain environment variable — one name, one \
-                 source"
-            ));
-        }
-    }
 
     // Each ceiling with where it came from: the block itself, or whichever layer's
     // `[task.defaults]` the merged defaults last took it from. An operation really is composed of
@@ -788,10 +821,17 @@ fn validate_params(raw: &BTreeMap<String, RawTaskParam>) -> Result<Vec<TaskParam
     Ok(out)
 }
 
-/// A parameter name appears as `{name}` in `cmd`, so it must not carry the brace grammar itself.
+/// A parameter name appears as `{name}` in `cmd`, so it must not carry the brace grammar itself,
+/// nor be the one sbx fills in ([`OUT_PLACEHOLDER`]).
 fn validate_param_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("a parameter name is empty".to_string());
+    }
+    if name == OUT_PLACEHOLDER {
+        return Err(format!(
+            "`{name}` is reserved — it names the output directory sbx supplies, which a caller \
+             must not choose"
+        ));
     }
     if let Some(bad) = name.chars().find(|c| !is_param_name_char(*c)) {
         return Err(format!(
@@ -919,13 +959,6 @@ fn check_placeholders_declared(
     params: &[TaskParam],
     output: bool,
 ) -> Result<(), String> {
-    if let Some(clash) = params.iter().find(|p| p.name == OUT_PLACEHOLDER) {
-        return Err(format!(
-            "`{}` is reserved — it names the output directory sbx supplies, which a caller must not \
-             choose",
-            clash.name
-        ));
-    }
     let declared: BTreeSet<&str> = params.iter().map(|p| p.name.as_str()).collect();
     let mut used: BTreeSet<&str> = BTreeSet::new();
     for element in cmd {
@@ -1135,8 +1168,11 @@ fn validate_task_injections(
 /// question — a credential is never injected into a `tcp://` splice or an `http://` cleartext
 /// request (`validate_host_secret` refuses such a `to` for the same reason) — so only an inspected
 /// `Layer::L7` rule counts as reaching it.
-fn stranded_injection(
-    injections: &[HeaderSecret],
+///
+/// A host that is no target a credential can have is passed over: [`validate_task_injections`]
+/// says what is wrong with it.
+fn stranded_injection<'a>(
+    mut injects: impl Iterator<Item = &'a str>,
     network: &[crate::allowlist::Rule],
 ) -> Option<String> {
     use crate::allowlist::Layer;
@@ -1144,8 +1180,9 @@ fn stranded_injection(
     if network.iter().any(|r| r.concrete_host().is_none()) {
         return None;
     }
-    injections.iter().find_map(|secret| {
-        let to = secret.to.concrete_host()?;
+    injects.find_map(|host| {
+        let target = validate_secret_target(host).ok()?;
+        let to = target.concrete_host()?;
         let reached = network
             .iter()
             .any(|r| r.layer == Layer::L7 && r.concrete_host() == Some(to));
