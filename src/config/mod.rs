@@ -1053,9 +1053,11 @@ impl Resolved {
         // The app's tasks fold onto the baseline's by name — an app task shadows a baseline one of
         // the same name (like env/packages/secrets) rather than offering two operations a caller
         // cannot tell apart. No posture check: a task's egress is its own, served by its own
-        // per-invocation proxy, so the session's network posture neither enables nor clears it.
+        // per-invocation proxy, so the session's network posture neither enables nor clears it. A
+        // replacement is named by where the task was declared, the app or the bundle it pulled in.
         for task in app.tasks {
-            tasks::upsert_task(&mut self.tasks, &mut self.warnings, "app overlay", task);
+            let source = tasks::origin_source(&task.origin);
+            tasks::upsert_task(&mut self.tasks, &mut self.warnings, &source, task);
         }
     }
 

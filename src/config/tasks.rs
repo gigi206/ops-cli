@@ -101,6 +101,20 @@ pub(super) fn upsert_task(
     }
 }
 
+/// The label a task is named by where it is folded in after its own layer was resolved — an app's
+/// tasks onto the baseline: where it was declared, in the loader's words. An app's origin names the
+/// app rather than a file, since its global profile and a project's `[app.<name>]` table stamp the
+/// same one; a bundle's names the bundle. The baseline's own origins never reach that fold, and
+/// read as their files.
+pub(super) fn origin_source(origin: &TaskOrigin) -> String {
+    match origin {
+        TaskOrigin::Global => super::GLOBAL_CONFIG.to_string(),
+        TaskOrigin::Project => super::PROJECT_CONFIG.to_string(),
+        TaskOrigin::App(name) => format!("app `{name}`"),
+        TaskOrigin::Bundle(name) => super::load::bundle_source(name),
+    }
+}
+
 /// The section-wide task settings, from `[task.defaults]`. Validated per layer; a later layer
 /// overrides field by field.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2698,9 +2712,9 @@ mod tests {
         assert!(warnings[0].contains("db-query"), "{:?}", warnings);
     }
 
-    /// The fold reports where an operation was **declared**, never the layer that merged it. The
-    /// merge names itself in the warning ("app overlay") and that string is one `origin: source`
-    /// away from erasing exactly what this field exists to carry.
+    /// The fold keeps where an operation was **declared**, whatever label its warning carries: the
+    /// label is display text derived from the origin ([`origin_source`]), never a value the origin
+    /// is read back from.
     #[test]
     fn folding_a_task_onto_the_baseline_keeps_where_it_was_declared() {
         let mut out = Vec::new();
@@ -2770,6 +2784,21 @@ mod tests {
         assert_eq!(own.timeout, std::time::Duration::from_secs(10));
         assert_eq!(own.timeout_from.label(), None);
         assert_eq!(own.max_output_from.label(), None);
+    }
+
+    /// Each origin is named, where a task is folded in after its layer, in the words the loader
+    /// labels that layer's warnings with.
+    #[test]
+    fn a_folded_task_is_named_by_its_origin() {
+        let cases = [
+            (TaskOrigin::Global, "sbx.toml"),
+            (TaskOrigin::Project, ".sbx.toml"),
+            (TaskOrigin::App("agent".into()), "app `agent`"),
+            (TaskOrigin::Bundle("psql".into()), "bundle `psql`"),
+        ];
+        for (origin, expected) in cases {
+            assert_eq!(origin_source(&origin), expected, "{origin:?}");
+        }
     }
 
     /// Each layer stamps its own, and a bundle's stamp survives the fold that made its entry look

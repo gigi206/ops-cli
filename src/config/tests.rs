@@ -16226,6 +16226,78 @@ fn what_a_bundle_brings_is_named_by_the_bundle_when_the_loader_drops_it() {
     }
 }
 
+/// An app's task that replaces a baseline one of the same name is named, where the app is folded
+/// onto the baseline, by where it was declared: the bundle that brought it, or the app, whichever
+/// layer of the app declared it. A replacement inside one layer keeps the label the loader gives
+/// it.
+#[test]
+fn an_app_task_replacing_a_baseline_one_is_named_where_it_was_declared() {
+    use crate::testutil::{EnvVar, TmpDir, env_lock};
+    let _lock = env_lock();
+    let (cfg_home, data, state, proj) =
+        (TmpDir::new(), TmpDir::new(), TmpDir::new(), TmpDir::new());
+    let _cfg = EnvVar::set("XDG_CONFIG_HOME", cfg_home.path());
+    let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+    let _state = EnvVar::set("XDG_STATE_HOME", state.path());
+    let sbx = cfg_home.path().join("sbx");
+    std::fs::create_dir_all(sbx.join("apps")).unwrap();
+    std::fs::create_dir_all(sbx.join("bundles")).unwrap();
+    let task = |name: &str| format!("[task.{name}]\ncmd = [\"true\"]\n");
+    let write = |path: &str, text: String| std::fs::write(sbx.join(path), text).unwrap();
+    write("sbx.toml", format!("{}{}", task("global"), task("twice")));
+    write(
+        "bundles/b.toml",
+        format!("{}{}", task("global"), task("twice")),
+    );
+    write(
+        "apps/usesb.toml",
+        format!("cmd = [\"true\"]\nuse = [\"b\"]\n{}", task("twice")),
+    );
+    write(
+        "apps/own.toml",
+        format!("cmd = [\"true\"]\n{}", task("global")),
+    );
+    let resolved = crate::config::load_as(
+        proj.path(),
+        b"[task.global]\ncmd = [\"true\"]\n[app.pa]\ncmd = [\"true\"]\n\
+          [app.pa.task.twice]\ncmd = [\"true\"]\n",
+        crate::trust::TrustState::Trusted,
+    )
+    .expect("the project parses");
+    let replaced = |label: &str, name: &str| {
+        format!("{label}: task `{name}` overrides an earlier declaration of the same name")
+    };
+    // Within the baseline, the project's task replaces the global one under the project's file.
+    assert!(
+        resolved.warnings.contains(&replaced(".sbx.toml", "global")),
+        "{:#?}",
+        resolved.warnings
+    );
+    for (app, wanted) in [
+        (
+            "usesb",
+            [
+                replaced("bundle `b`", "global"),
+                replaced("app `usesb`", "twice"),
+            ],
+        ),
+        ("own", [replaced("app `own`", "global"), String::new()]),
+        ("pa", [replaced("app `pa`", "twice"), String::new()]),
+    ] {
+        let mut launched = resolved.clone();
+        let before = launched.warnings.len();
+        launched.merge_app(resolved.apps[app].clone());
+        let added = &launched.warnings[before..];
+        for line in wanted.iter().filter(|line| !line.is_empty()) {
+            assert!(added.contains(line), "{app}: {line:?} in {added:#?}");
+        }
+        assert!(
+            !added.iter().any(|w| w.contains("app overlay")),
+            "{app}: {added:#?}"
+        );
+    }
+}
+
 /// What the fold adds to an app beside its secrets and tasks is named by the bundle that brought
 /// it when the loader ignores or refuses it, at both app layers: a package, a resolver sentinel
 /// without its table, a package colliding with an inline flake, an inline flake, each prebuilt
