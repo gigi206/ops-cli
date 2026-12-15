@@ -6404,6 +6404,18 @@ mod tests {
             ("task.t.env.X", "task.t.env.X = \"a\\u0000b\""),
             ("task.t.env_allow", "task.t.env_allow = [\"A B\"]"),
             ("task.t.env_allow", "task.t.env_allow = [\"MISE_X\"]"),
+            (
+                "task.t.env_allow",
+                "task.t = { env = { H = \"1\" }, env_allow = [\"H\"] }",
+            ),
+            (
+                "task.t.env_allow",
+                "task.t = { env_allow = [\"C\"], secret = { C = \"env://T\" } }",
+            ),
+            (
+                "task.t.env.C",
+                "task.t = { env = { C = \"1\" }, secret = { C = \"env://T\" } }",
+            ),
             ("task.t.packages", "task.t.packages = [\"nix:jq\"]"),
             ("task.t.unmask", "task.t.unmask = [\"../x\"]"),
             ("task.t.deny", "task.t.deny = [\"x\"]"),
@@ -6491,6 +6503,14 @@ mod tests {
                 said.contains("is unbounded") && !said.contains("config unset"),
                 "{said}"
             );
+            // Written as one dotted key, the parameter has no table to outlive its only bound.
+            std::fs::write(&path, format!("{bare}params.x.match = \"a\"\n")).unwrap();
+            let second = set(&path, &choices, "[\"y\"]").map(drop);
+            let said = second.expect_err(&param).to_string();
+            assert!(said.contains(&named), "{said}");
+            unset(&path, &pattern).unwrap_or_else(|e| panic!("{pattern} taken out: {e}"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bare);
+
             // A bound that reads and one that does not are one bound each: no command is named.
             std::fs::write(&path, &held).unwrap();
             let said = set(&path, &pattern, "[").expect_err(&pattern).to_string();
