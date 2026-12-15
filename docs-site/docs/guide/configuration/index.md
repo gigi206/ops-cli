@@ -75,8 +75,8 @@ The schema is split by the [trust gate](../concepts/trust), not by two schemas:
   asked to close. Its two keys that widen instead, `scan_max_kb` and `git_writable`, are
   gated like security fields.
 
-The global config and imported app profiles are **trusted by location**; a project
-`.sbx.toml` is **trusted by content**.
+The global config, imported app profiles, bundles and egress groups are **trusted by
+location**; a project `.sbx.toml` is **trusted by content**.
 
 ## The fields
 

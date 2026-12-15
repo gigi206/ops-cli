@@ -641,14 +641,16 @@ fn a_rule_write_that_changes_nothing_leaves_the_project_trusted() {
     }
 }
 
-/// The two files trusted by location are answered, not given a marker.
+/// The files trusted by location are answered, not given a marker.
 ///
 /// The global config and the profiles under `apps/` carry no per-file gate: no reader looks for a
-/// marker on either. `sbx trust` wrote one anyway and said "trusted", so `--show` then reported a
-/// verdict about a gate the loader never opens — and "changed since it was trusted" after the next
-/// edit of a file whose fields apply as soon as they are read. The editing verbs have answered this
-/// way since an earlier audit; the verb whose subject *is* trust had not. The witness is a project
-/// config in the same run, which still records one.
+/// marker on either, nor on the bundles and egress groups beside them
+/// ([`every_file_trusted_by_location_is_answered_so_by_each_trust_verb`]). `sbx trust` wrote one
+/// anyway and said "trusted", so `--show` then reported a verdict about a gate the loader never
+/// opens — and "changed since it was trusted" after the next edit of a file whose fields apply as
+/// soon as they are read. The editing verbs have answered this way since an earlier audit; the verb
+/// whose subject *is* trust had not. The witness is a project config in the same run, which still
+/// records one.
 #[test]
 fn a_file_trusted_by_location_is_told_so_rather_than_given_a_marker() {
     let state = TmpDir::new("trust");
@@ -734,4 +736,159 @@ fn a_write_the_load_ignores_is_not_said_to_wait_for_trust() {
             "{verb} {key} over {start:?}: {said}"
         );
     }
+}
+
+/// Every file the loader reads for where it sits is answered as trusted by location by each verb
+/// that writes or records trust, however its path is spelled: the global config and the files of
+/// `apps/`, `bundles/` and `net-groups/` beside it. Reached by `-c`, a write there says nothing of
+/// trust, `--trust` and `config edit --trust` say it is not needed, and `trust` and `untrust` that
+/// there is nothing to record or revoke. No marker is written: no reader consults one there, and a
+/// later write would read it as a gate a launch never stops at.
+///
+/// Two witnesses keep the gate where it is: a `-c` file anywhere else, and a project's `.sbx.toml`
+/// inside `apps/`, which a launch from that directory reads as its project, under its own marker.
+#[test]
+fn every_file_trusted_by_location_is_answered_so_by_each_trust_verb() {
+    use std::ffi::OsStr;
+    let state = TmpDir::new("trust");
+    let config = TmpDir::new("trust");
+    let sbx_dir = config.path().join("sbx");
+    for dir in ["apps", "bundles", "net-groups"] {
+        std::fs::create_dir_all(sbx_dir.join(dir)).unwrap();
+    }
+    let run = |cwd: &Path, args: &[&OsStr]| {
+        let out = sbx()
+            .args(args)
+            .current_dir(cwd)
+            .env("XDG_CONFIG_HOME", config.path())
+            .env("XDG_STATE_HOME", state.path())
+            .env("EDITOR", "true")
+            .env("VISUAL", "true")
+            .output()
+            .expect("spawn sbx");
+        let said = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        (out.status.success(), said)
+    };
+    let o = OsStr::new;
+    for (label, file, start, write) in [
+        (
+            "global",
+            "sbx.toml",
+            "gpu = false\n",
+            ["set", "gpu", "true"],
+        ),
+        (
+            "profile",
+            "apps/demo.toml",
+            "cmd = \"true\"\n",
+            ["set", "home_scope", "project"],
+        ),
+        (
+            "bundle",
+            "bundles/demo.toml",
+            "allow = [\"a.example.test\"]\n",
+            ["add", "deny", "b.example.test"],
+        ),
+        (
+            "group",
+            "net-groups/demo.toml",
+            "entries = [\"a.example.test\"]\n",
+            ["add", "entries", "b.example.test"],
+        ),
+    ] {
+        let full = sbx_dir.join(file);
+        let dir = full.parent().unwrap().to_path_buf();
+        let name = full.file_name().unwrap().to_owned();
+        let dotted = dir.join("..").join(dir.file_name().unwrap()).join(&name);
+        for (spelling, cwd, path) in [
+            ("full path", config.path(), full.clone()),
+            ("bare name", dir.as_path(), std::path::PathBuf::from(&name)),
+            ("`..` path", config.path(), dotted),
+        ] {
+            let at = format!("{label}, {spelling}");
+            let path = path.as_os_str();
+            let set = [
+                o("config"),
+                o(write[0]),
+                o(write[1]),
+                o(write[2]),
+                o("-c"),
+                path,
+            ];
+            std::fs::write(&full, start).unwrap();
+            let (ok, said) = run(cwd, &set);
+            assert!(ok, "{at}: write: {said}");
+            assert!(!said.contains("is a security field"), "{at}: write: {said}");
+            for args in [
+                [&set[..], &[o("--trust")]].concat(),
+                vec![
+                    o("config"),
+                    o("edit"),
+                    o("-c"),
+                    path,
+                    o("--trust"),
+                    o("--yes"),
+                ],
+                vec![o("trust"), o("--yes"), path],
+                vec![o("untrust"), path],
+            ] {
+                // From the start again, so a write is never one that changes nothing.
+                std::fs::write(&full, start).unwrap();
+                let (ok, said) = run(cwd, &args);
+                assert!(ok, "{at}: {args:?}: {said}");
+                assert!(
+                    said.contains("trusted by location"),
+                    "{at}: {args:?}: {said}"
+                );
+            }
+            std::fs::remove_file(&full).unwrap();
+            let (ok, said) = run(cwd, &[&set[..], &[o("--trust")]].concat());
+            assert!(ok, "{at}: absent file, `--trust`: {said}");
+            assert_eq!(
+                marker_count(state.path()),
+                0,
+                "{at}: no marker for a file trusted by location"
+            );
+        }
+    }
+
+    // A `-c` file anywhere else is gated: the write says so, and `sbx trust` records its marker.
+    let proj = TmpDir::new("trust");
+    std::fs::write(proj.path().join("other.toml"), "gpu = false\n").unwrap();
+    let (ok, said) = run(
+        proj.path(),
+        &[
+            o("config"),
+            o("set"),
+            o("gpu"),
+            o("true"),
+            o("-c"),
+            o("other.toml"),
+        ],
+    );
+    assert!(
+        ok && said.contains("is a security field"),
+        "other -c file: {said}"
+    );
+    let (ok, said) = run(proj.path(), &[o("trust"), o("--yes"), o("other.toml")]);
+    assert!(ok && !said.contains("by location"), "other -c file: {said}");
+    assert_eq!(marker_count(state.path()), 1, "other -c file: its marker");
+
+    // A project's config inside `apps/` is read as that project's by a launch from there.
+    let apps = sbx_dir.join("apps");
+    let (ok, said) = run(
+        &apps,
+        &[o("config"), o("set"), o("gpu"), o("true"), o("-l")],
+    );
+    assert!(
+        ok && said.contains("is a security field"),
+        "apps/.sbx.toml: {said}"
+    );
+    let (ok, said) = run(&apps, &[o("trust"), o("--yes")]);
+    assert!(
+        ok && !said.contains("by location"),
+        "apps/.sbx.toml: {said}"
+    );
+    assert_eq!(marker_count(state.path()), 2, "apps/.sbx.toml: its marker");
 }

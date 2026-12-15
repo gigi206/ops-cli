@@ -161,14 +161,20 @@ fn reject_trust(verb: &str, trust: bool) -> Option<ExitCode> {
 
 /// Whether a write to this scope passes a trust gate at all.
 ///
-/// The global config is trusted **by location**: the loader consults no marker for it, so one written
-/// there is never read back. Everything else a write can target (a project `.sbx.toml`, an explicit
-/// `-c` file) is hashed and gated.
+/// A file trusted **by location** ([`config::trusted_by_location`]) has no marker for the loader to
+/// consult, so one written there is never read back: the global config, and a `-c` file that is the
+/// global config or a file of `apps/`, `bundles/` or `net-groups/` beside it, however it is
+/// spelled. `-g` is never gated: it names the global config, or with `--app <name>` that app's
+/// profile. The project `.sbx.toml` and any other `-c` file are hashed and gated.
 ///
 /// One definition, shared by the key-writing verbs and by `edit`, because a second one is exactly how
 /// `edit` came to write a marker nothing reads and report a gate that does not exist.
 fn scope_is_gated(scope: &config::manage::Scope) -> bool {
-    !matches!(scope, config::manage::Scope::Global)
+    match scope {
+        config::manage::Scope::Global => false,
+        config::manage::Scope::Local => true,
+        config::manage::Scope::File(path) => !config::trusted_by_location(path),
+    }
 }
 
 /// What a `--trust` on a key-writing verb blesses: the text the verb composed for the config, and
@@ -206,9 +212,10 @@ struct Attested<'a> {
 /// through the returned guard: the edit reads the file again, and a file put in place between the
 /// two reads is refused rather than written into and blessed.
 ///
-/// Scope decides the gate, not the verb: a `-c <file>` target carries a trust marker like any
-/// project config, so it is admitted the same way. Only the global config and the app profiles are
-/// exempt, and they are exempt because they are trusted by *location* — there is no marker to bless.
+/// Scope decides the gate, not the verb ([`scope_is_gated`]): a `-c <file>` target carries a trust
+/// marker like any project config, so it is admitted the same way. Only a file trusted by
+/// *location* is exempt — the global config, an app profile, a bundle, an egress group — because
+/// there is no marker to bless.
 fn admit_config_write(
     verb: &str,
     path: &Path,
@@ -310,10 +317,10 @@ pub(crate) fn key_file(
 /// addressable in both scopes — at `-g` it keys the profile *filename*, inline it keys one table
 /// segment — so the two agree on which apps exist.
 ///
-/// The returned `gated` flag drives the trust note: the global config and the app profiles under
-/// `apps/` are trusted **by location**, so a write to either is never gated (and never re-arms a trust
-/// marker); a project (or explicit `-c`) file is. Any resolution error is already reported to stderr,
-/// so the caller just returns the carried exit code.
+/// The returned `gated` flag drives the trust note ([`scope_is_gated`]): a file trusted **by
+/// location** is never gated (and never re-arms a trust marker); a project file, or a `-c` file
+/// anywhere else, is. Any resolution error is already reported to stderr, so the caller just
+/// returns the carried exit code.
 fn resolve_key_target(
     verb: &str,
     scope: &config::manage::Scope,
@@ -848,9 +855,10 @@ fn editor_script(editor: &std::ffi::OsStr) -> OsString {
 /// `sbx trust` shows it, and the bytes shown are trusted once that is confirmed — at a terminal, or
 /// by `--yes` for a caller that has none.
 ///
-/// All of that is about a **gated** target. The global config is trusted by location, so it has no
-/// marker to re-arm and none to write: `--trust` there is answered with the note the key-writing
-/// verbs give, and nothing is stored. See [`scope_is_gated`].
+/// All of that is about a **gated** target. A file trusted by location (the global config, an app
+/// profile, a bundle, an egress group) has no marker to re-arm and none to write: `--trust` there
+/// is answered with the note the key-writing verbs give, and nothing is stored. See
+/// [`scope_is_gated`].
 ///
 /// A `--trust` on a gated target that ends without a marker — not confirmed, or not recordable —
 /// fails the verb, exactly as it does for the key-writing verbs and through the same tail
@@ -958,10 +966,10 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    // Whether this target passes a trust gate at all. A non-gated one (the global config) carries no
-    // marker: writing one would leave a file nothing ever reads, and reporting one would announce a
-    // gate that does not exist. Both are settled before the editor runs, so the answer cannot depend
-    // on what was saved.
+    // Whether this target passes a trust gate at all. A non-gated one (a file trusted by
+    // location) carries no marker: writing one would leave a file nothing ever reads, and
+    // reporting one would announce a gate that does not exist. Both are settled before the editor
+    // runs, so the answer cannot depend on what was saved.
     //
     // This verb deliberately skips [`admit_config_write`]: `--trust` here blesses a file sbx shows
     // once the editor has closed — what changed since it was last approved, or all of it — and only
@@ -1134,10 +1142,10 @@ fn report_write_trust(
 ) -> ExitCode {
     // The file as each note below names it: a line break in it is written out.
     let shown = diag::visible_path(path);
-    // The global config and the app profiles under `apps/` are trusted **by location** — they carry
-    // no per-file trust marker, so a write never re-arms a gate and needs no `sbx trust`. Reporting
-    // one would be a false positive (the field applies as soon as the file is read), so say nothing —
-    // beyond noting that an explicit `--trust` is unnecessary here.
+    // A file trusted **by location** (`scope_is_gated`) carries no per-file trust marker, so a
+    // write never re-arms a gate and needs no `sbx trust`. Reporting one would be a false positive
+    // (the field applies as soon as the file is read), so say nothing — beyond noting that an
+    // explicit `--trust` is unnecessary here.
     if !gated {
         if trust_flag {
             diag::note(&format!(

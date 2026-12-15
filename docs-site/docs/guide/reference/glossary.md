@@ -108,6 +108,6 @@ presents, generated outside every writable mount. The uid and gid are the host's
 **Trust gate**, the mechanism binding a project config's security fields to a content
 hash, on the direnv model. See [The trust gate](../concepts/trust).
 
-**Trusted by location / by content**: the global config and app profiles are trusted
-because you placed them (location); a project `.sbx.toml` is trusted by
+**Trusted by location / by content**: the global config, app profiles, bundles and
+egress groups are trusted because you placed them (location); a project `.sbx.toml` is trusted by
 [`sbx trust`](../cli/trust) recording its content hash.

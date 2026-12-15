@@ -58,9 +58,9 @@ or a line separator, such as `\u{2028}`.
 You see that the character is there rather than what it would do to the lines you read.
 A tab is left as it is.
 
-The global config and app profiles are **trusted by location**: they need no `sbx
-trust`, and asking for one says so and records nothing, since no reader looks for a
-marker on either. Only a project `.sbx.toml` uses content trust. One exception: [`[fs]`](../configuration/fs)
+The global config, app profiles, imported bundles and egress groups are **trusted by
+location**: they need no `sbx trust`, and asking for one says so and records nothing,
+since no reader looks for a marker on any of them. Only a project `.sbx.toml` uses content trust. One exception: [`[fs]`](../configuration/fs)
 is the one table this does not govern, since it can only close project paths off inside
 the cage, so it applies whether or not the file is trusted. Its two keys that widen
 instead, `scan_max_kb` and `git_writable`, are gated like any security field. See

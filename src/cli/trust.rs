@@ -50,12 +50,12 @@ pub(crate) fn trust_cmd(args: Vec<OsString>) -> ExitCode {
         }
     };
     let path = config_path_arg(path);
-    // The global config and the app profiles under `apps/` are trusted **by location**: no reader
-    // ever looks for a marker on either, so recording one writes a file nothing consults and says
-    // a gate was closed that does not exist. The editing verbs answer this way already; the verb
-    // whose whole subject is trust did not, and `--show` then reported a verdict — "trusted", and
-    // "changed since it was trusted" after the next edit — about a gate the loader never opens.
-    if trusted_by_location(&path) {
+    // A file trusted **by location** (the global config, or a file of `apps/`, `bundles/` or
+    // `net-groups/` beside it): no reader ever looks for a marker on one, so recording one writes a
+    // file nothing consults and says a gate was closed that does not exist. `--show` then reported
+    // a verdict — "trusted", and "changed since it was trusted" after the next edit — about a gate
+    // the loader never opens. The editing verbs answer from the same predicate.
+    if config::trusted_by_location(&path) {
         diag::note(&format!(
             "{} is trusted by location; `sbx trust` is not needed",
             visible_path(&path)
@@ -67,13 +67,6 @@ pub(crate) fn trust_cmd(args: Vec<OsString>) -> ExitCode {
     } else {
         record_trust(&path, yes)
     }
-}
-
-/// Whether this path is one the loader trusts for being where it is: the global config, or a
-/// profile under the imported-app directory. Each is asked of the directory the path resolves to,
-/// like the trust store keys, so a path reached through a symlinked home answers the same.
-fn trusted_by_location(path: &Path) -> bool {
-    config::is_global_config(path) || config::is_profile_file(path)
 }
 
 /// `sbx trust`'s parsed arguments.
@@ -513,9 +506,9 @@ pub(crate) fn untrust_cmd(args: Vec<OsString>) -> ExitCode {
         return code;
     }
     let path = config_path_arg(args.into_iter().next());
-    // The same pair as `trust`: a file trusted by location has no marker to revoke, and answering
+    // The same answer as `trust`: a file trusted by location has no marker to revoke, and answering
     // "was not trusted" about it would describe a gate that does not exist.
-    if trusted_by_location(&path) {
+    if config::trusted_by_location(&path) {
         diag::note(&format!(
             "{} is trusted by location; there is no marker to revoke",
             visible_path(&path)

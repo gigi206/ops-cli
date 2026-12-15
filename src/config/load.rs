@@ -1041,15 +1041,31 @@ pub(crate) fn config_shape(path: &Path) -> ConfigShape {
 }
 
 /// Whether `path` is the global config: a file of the directory it resolves to, as
-/// [`is_profile_file`] asks it, under the global config's own name. The one file trusted by
-/// location beside the profiles, so a verb that records or reports trust tells that pair apart from
-/// a project config rather than writing a marker no reader consults; and the one layer that reads
-/// no `[apps]` table.
+/// [`is_profile_file`] asks it, under the global config's own name. One of the files trusted by
+/// location ([`trusted_by_location`]), and the one layer that reads no `[apps]` table.
 pub(crate) fn is_global_config(path: &Path) -> bool {
     global_path().is_some_and(|global| {
         global.file_name() == path.file_name()
             && in_config_dir(global.parent().map(Path::to_path_buf), path)
     })
+}
+
+/// Whether `path` is a config file the loader reads for where it sits, with no trust marker
+/// consulted: the global config, or a file of `apps/`, `bundles/` or `net-groups/` beside it
+/// ([`config_shape`]), each asked of the directory the path resolves to. A verb that records or
+/// reports trust answers such a file as trusted by location rather than write a marker no reader
+/// consults, or report a gate a launch never stops at.
+///
+/// A file named as a project's config is not one, wherever it sits: a launch from its directory
+/// reads it as that project's, under its own marker, whatever a profile, bundle or group of the
+/// same name beside it is read as.
+pub(crate) fn trusted_by_location(path: &Path) -> bool {
+    path.file_name() != Some(std::ffi::OsStr::new(PROJECT_CONFIG))
+        && (is_global_config(path)
+            || matches!(
+                config_shape(path),
+                ConfigShape::Profile | ConfigShape::Bundle | ConfigShape::Group
+            ))
 }
 
 /// Whether `path` is a file of `dir`, resolved on both sides as far as they exist, for

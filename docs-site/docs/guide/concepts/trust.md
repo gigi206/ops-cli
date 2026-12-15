@@ -71,9 +71,10 @@ gated, because that one does grant.
 There are two ways a config is trusted:
 
 - **Trusted by location.** The **global** `sbx.toml`
-  ([`~/.config/sbx/sbx.toml`](directory-layout)) and **app profile files** under
-  `~/.config/sbx/apps/` are trusted because *you* placed them there. They need no
-  `sbx trust`.
+  ([`~/.config/sbx/sbx.toml`](directory-layout)), the **app profile files** under
+  `~/.config/sbx/apps/`, and the imported **bundles** and **egress groups** under
+  `~/.config/sbx/bundles/` and `~/.config/sbx/net-groups/` are trusted because *you*
+  placed them there. They need no `sbx trust`, however their path is written.
 - **Trusted by content.** A project `.sbx.toml` is trusted only when you run
   [`sbx trust`](../cli/trust), which records a hash of the file's current bytes.
 
@@ -230,8 +231,8 @@ sbx config set network ask --trust     # write, then re-trust
 sbx config edit --trust                # edit, then review what it grants and re-trust
 ```
 
-The global config and app profiles are trusted by location, so writing to either
-needs no re-trust. See [`sbx config`](../cli/config).
+The files trusted by location need no re-trust when written, `-c <file>` included.
+See [`sbx config`](../cli/config).
 
 ## The safety gate
 
