@@ -3894,6 +3894,23 @@ fn unknown_key_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec<S
     notes
 }
 
+/// The notes the loader prints for a table of a config labelled `file` that it leaves out whole
+/// over what the table holds, or over what stands beside it: each inline app's `contract`
+/// ([`apps::contract_ignored`]). Apart from [`unknown_key_notes`], each of whose notes says that
+/// one key is ignored and nothing more: the key at fault here costs its whole table. None for an
+/// app the loader ignores whole, which is every one the `global` config declares inline and one
+/// whose name no app can carry.
+fn ignored_table_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec<String> {
+    raw.app
+        .iter()
+        .filter(|(name, _)| !global && is_valid_app_name(name))
+        .filter_map(|(name, app)| {
+            let source = apps::app_source(file, &crate::diag::visible(name));
+            apps::contract_ignored(app, &source)
+        })
+        .collect()
+}
+
 /// The notes the loader prints for the unknown keys of a `[network]` table labelled `source`: each
 /// group it declares inline, whatever its `mode` ([`inline_group_ignored`]), its own keys
 /// ([`validate::warn_unknown_network_keys`]), and each `[network.reserve."<entry>"]` key other

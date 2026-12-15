@@ -236,6 +236,19 @@ fn contract_without_cmd(source: &str) -> String {
     )
 }
 
+/// The warning the load of `app`, labelled `source`, prints where it leaves the app's `contract`
+/// out: the table is not one [`validate_contract`] takes for the `cmd` beside it, or no `cmd` is
+/// ([`contract_without_cmd`]). `None` for an app with no contract, or one it hands its command.
+pub(super) fn contract_ignored(app: &RawApp, source: &str) -> Option<String> {
+    let contract = app.contract.clone()?;
+    let Some(cmd) = app.cmd.clone() else {
+        return Some(contract_without_cmd(source));
+    };
+    let mut why = Vec::new();
+    validate_contract(&mut why, source, contract, &cmd.into_argv());
+    why.pop()
+}
+
 /// The built-in app default: a Mode-B agent's unscoped allow rules default to `{GET,HEAD}` (read by
 /// default; declare `{*}`/`{POST}` per host, or `default_methods` per app, to write). The baseline
 /// `sbx run` (Mode A) never gets this — it stays all-verbs.

@@ -1835,13 +1835,18 @@ fn introduced_notes(
     doc: &DocumentMut,
     shape: ConfigShape,
 ) -> Vec<String> {
-    let Some(introduced) = unknown_notes(path, before, doc, shape) else {
+    let notes = |doc: &DocumentMut| {
+        let mut notes = unknown_notes(path, before, doc, shape)?;
+        notes.extend(table_notes(path, before, doc, shape));
+        Some(notes)
+    };
+    let Some(introduced) = notes(doc) else {
         return Vec::new();
     };
     let held = before
         .parse::<DocumentMut>()
         .ok()
-        .and_then(|was| unknown_notes(path, before, &was, shape))
+        .and_then(|was| notes(&was))
         .unwrap_or_default();
     notes_beyond(introduced, held)
         .into_iter()
@@ -1876,6 +1881,23 @@ fn unknown_notes(
     })
 }
 
+/// The notes the load prints for the tables of `doc` that it leaves out whole, read and labelled as
+/// [`unknown_notes`] reads it: an app's `contract`, inline in a layer
+/// ([`super::ignored_table_notes`]) or at the top level of a profile
+/// ([`super::apps::contract_ignored`]). A bundle and a group hold none.
+fn table_notes(path: &Path, before: &str, doc: &DocumentMut, shape: ConfigShape) -> Vec<String> {
+    let file = crate::diag::visible_path(path);
+    match read_layer(before, doc, shape) {
+        Ok((raw, ReadAs::Layer)) => {
+            super::ignored_table_notes(&raw, &file, super::load::is_global_config(path))
+        }
+        Ok((_, ReadAs::App(app))) => super::apps::contract_ignored(&app, &file)
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The notes of `notes` that `held` does not account for, counted rather than compared as sets:
 /// one note can stand twice, and the second is still one more.
 pub(crate) fn notes_beyond(mut notes: Vec<String>, held: Vec<String>) -> Vec<String> {
@@ -1888,9 +1910,11 @@ pub(crate) fn notes_beyond(mut notes: Vec<String>, held: Vec<String>) -> Vec<Str
 }
 
 /// The notes a write of `key` hands its caller ([`Written::notes`]) and whether the load ignores
-/// the key ([`Written::ignored`]): the unknown-key notes the write introduced
-/// ([`introduced_notes`]), then every notice that names the written key as ignored
-/// ([`written_key_notes`]), each once. The key is ignored exactly when one names it.
+/// the key ([`Written::ignored`]): the notes the write introduced ([`introduced_notes`]), then
+/// every notice that names the written key as ignored ([`written_key_notes`]), then the tables the
+/// load leaves out whole over the written key ([`table_notes`], compared with `doc` without the
+/// key), each once. The key is ignored exactly when one of the second names it: one that costs its
+/// table changes what the load reads.
 fn write_notes(
     path: &Path,
     existed: bool,
@@ -1902,7 +1926,14 @@ fn write_notes(
     let mut notes = introduced_notes(path, before, doc, shape);
     let carried = written_key_notes(path, existed, before, doc, key, shape);
     let ignored = !carried.is_empty();
-    for note in carried {
+    let costly = without_key(doc, key).map_or_else(Vec::new, |without| {
+        notes_beyond(
+            table_notes(path, before, doc, shape),
+            table_notes(path, before, &without, shape),
+        )
+    });
+    let costly = costly.iter().map(|note| crate::diag::visible(note));
+    for note in carried.into_iter().chain(costly) {
         if !notes.contains(&note) {
             notes.push(note);
         }
@@ -1932,8 +1963,8 @@ fn write_notes(
 /// trusted. A key that carries no note may still change what the load keeps: the loader drops a
 /// whole `contract` or a whole task for a key it does not know, and says so with no unknown-key
 /// note. It holds because each notice named here says that a key is ignored and nothing more: a
-/// reporter whose key costs its table more than the key does not belong among them without
-/// revisiting this.
+/// reporter whose key costs its table more than the key belongs to [`table_notes`], never among
+/// them.
 fn written_key_notes(
     path: &Path,
     existed: bool,
@@ -6820,6 +6851,79 @@ mod tests {
         assert!(unset(&global, "app.my").unwrap().outcome);
     }
 
+    /// A write that has the load leave an app's `contract` out is told so, with the load's own
+    /// warning, in a layer and in a profile, and at each write of the key at fault: the key costs
+    /// the app its whole contract, so it is no key the load ignores ([`Written::ignored`]). A write
+    /// of another key is not told again, and `config edit` is.
+    #[test]
+    fn a_write_that_costs_an_app_its_contract_says_so() {
+        let _lock = crate::testutil::env_lock();
+        let home = crate::testutil::TmpDir::new();
+        let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let profile = home.path().join("sbx/apps/my.toml");
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        let (cmd, contract) = ("cmd = [\"my\"]\n", "arg = \"--sum\"\n");
+        let inline = format!("[app.my]\n{cmd}[app.my.contract]\n{contract}");
+        let own = format!("{cmd}[contract]\n{contract}");
+        let cases = [
+            ("contract.typo", "1", "unknown key `typo`"),
+            ("contract.arg", "sum", "not `sum`"),
+            ("contract.toml_key", "a..b", "not `a..b`"),
+            (
+                "cmd",
+                "[\"bash\", \"-c\", \"x\"]",
+                "`cmd` ends in a shell script",
+            ),
+        ];
+        for (key, value, why) in cases {
+            let layer = doc_at(home.path(), &inline);
+            std::fs::write(&profile, &own).unwrap();
+            for (path, key) in [
+                (&layer, format!("app.my.{key}")),
+                (&profile, key.to_string()),
+            ] {
+                let before = std::fs::read_to_string(path).unwrap();
+                let written = set(path, &key, value).unwrap_or_else(|e| panic!("{key}: {e}"));
+                let notes = written.notes;
+                assert!(!written.ignored, "{key}");
+                assert!(
+                    notes.len() == 1
+                        && notes[0].contains("ignoring `contract`")
+                        && notes[0].contains(why)
+                        && notes[0].starts_with(&crate::diag::visible_path(path)),
+                    "{key}: {notes:?}"
+                );
+                let saved = std::fs::read(path).unwrap();
+                let edited = edit_notes(path, &before, &saved, &mut Vec::new());
+                assert_eq!(edited, notes, "{key}");
+                // Another key is written without the note, and the key at fault with it again.
+                let other = if path == &layer { "app.my.gpu" } else { "gpu" };
+                assert!(set(path, other, "true").unwrap().notes.is_empty(), "{key}");
+                if key.ends_with("typo") {
+                    let written = set(path, &key, "2").unwrap();
+                    assert_eq!(written.notes, notes, "{key}");
+                    assert!(!written.ignored, "{key}");
+                }
+            }
+        }
+        // A contract the load keeps is written without a note, and one with no `cmd` beside it is
+        // told what it lacks. The global config reads no inline app, so its contract is not named.
+        let layer = doc_at(home.path(), "[app.my]\ncmd = \"my\"\n");
+        let written = set(&layer, "app.my.contract.arg", "--sum").unwrap();
+        assert!(written.notes.is_empty(), "{:?}", written.notes);
+        let layer = doc_at(home.path(), "gpu = true\n");
+        let written = set(&layer, "app.my.contract.arg", "--sum").unwrap();
+        assert!(
+            written.notes.len() == 1 && written.notes[0].contains("this one sets no `cmd`"),
+            "{:?}",
+            written.notes
+        );
+        let global = home.path().join("sbx/sbx.toml");
+        let inline = inline.replace("--sum", "sum");
+        let notes = edit_notes(&global, "", inline.as_bytes(), &mut Vec::new());
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
     /// A key under an app name the loader refuses is refused in a config layer, whose load ignores
     /// that table whole, and the file is left as it was. A name an app can carry is written, the
     /// two verbs that take such a table out stay open, another key of the file is still written
@@ -7356,6 +7460,16 @@ mod tests {
                 "x",
                 "[app.my]: ignoring unknown key `alow` under `[network]`",
             ),
+            (
+                "app.my.contract.typo",
+                "1",
+                "ignoring `contract` — unknown key `typo`",
+            ),
+            (
+                "app.my.contract.toml_key",
+                "a.b",
+                "ignoring `contract` — it names no `arg`",
+            ),
         ];
         for (key, value, note) in cases {
             let p = doc_at(tmp.path(), base);
@@ -7432,6 +7546,7 @@ mod tests {
             format!("task.t.inject.\"h.example\".\"{forged}\""),
             format!("task.\"{forged}\".cmdd"),
             format!("app.my.\"{forged}\""),
+            format!("app.my.contract.\"{forged}\""),
         ] {
             let p = doc_at(tmp.path(), base);
             let written = set(&p, &key, "1").unwrap_or_else(|e| panic!("{key:?}: {e}"));
@@ -7450,7 +7565,10 @@ mod tests {
         // An app under a name the loader refuses is dropped whole: the app is named once and its
         // keys are not, by the load and by the note of the edit that leaves it there.
         for name in [forged, "a b"] {
-            let edited = format!("{base}[app.\"{}\"]\ncmdd = 1\n", name.escape_default());
+            let edited = format!(
+                "{base}[app.\"{}\"]\ncmdd = 1\ncontract.typo = 1\n",
+                name.escape_default()
+            );
             let p = doc_at(tmp.path(), &edited);
             let notes = edit_notes(&p, base, edited.as_bytes(), &mut Vec::new());
             assert_eq!(notes.len(), 1, "{name:?}: {notes:?}");
@@ -7794,7 +7912,7 @@ mod tests {
             // The table the key lands in is created, and the load reads it.
             ("gpu = true\n", "network.alow", "x", false),
             ("gpu = true\n", "app.my.cmdd", "x", false),
-            // A key the loader answers by dropping its table, with no unknown-key note.
+            // A key the loader answers by dropping its table, which the load then reads without.
             (
                 "[app.my]\ncmd = \"my\"\n[app.my.contract]\narg = \"--sum\"\n",
                 "app.my.contract.typo",
