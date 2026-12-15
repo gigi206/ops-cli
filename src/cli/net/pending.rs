@@ -762,17 +762,13 @@ pub(super) fn net_pending_answer(
         let rule = egress_rule_for(&host, port);
         let (scope, app) = (&parsed.scope, parsed.app.as_deref());
         let cwd = std::env::current_dir().ok();
-        let base = match save_base(asked_sessions(&data_dir), pid, scope, cwd.clone()) {
+        let base = match save_base(asked_sessions(&data_dir), pid, scope, cwd) {
             Ok(base) => base,
             Err(why) => {
                 // The answer stuck, so this is the save failure the line below reports, not an
-                // error that would read as the answer undone. The command is the one to run in the
-                // project the reason says is not known, so it names no directory.
-                let here = cwd.unwrap_or_else(|| PathBuf::from("."));
-                let left = rules_left(&why, list, &[rule], scope, app, &here);
-                diag::warn(&format!(
-                    "answered, but could not save the rule: {left} (run in that project)"
-                ));
+                // error that would read as the answer undone.
+                let left = rules_left(&why, list, &[rule], scope, app, None);
+                diag::warn(&format!("answered, but could not save the rule: {left}"));
                 return ExitCode::FAILURE;
             }
         };
@@ -794,7 +790,7 @@ pub(super) fn net_pending_answer(
                 let message = if failed.written {
                     format!("answered, and {}", failed.message)
                 } else {
-                    let left = rules_left(&failed.message, list, &[rule], scope, app, &base);
+                    let left = rules_left(&failed.message, list, &[rule], scope, app, Some(&base));
                     format!("answered, but could not save the rule: {left}")
                 };
                 diag::warn(&message);
@@ -1265,7 +1261,7 @@ fn net_pending_drain_and_save(
             // and what follows is what the drain leaves to write, less a rule written but not yet
             // trusted.
             let left = &unique[saved + usize::from(failed.written)..];
-            let why = rules_left(&failed.message, list, left, scope, app, &cwd);
+            let why = rules_left(&failed.message, list, left, scope, app, Some(&cwd));
             diag::warn(&format!(
                 "answered {total} request(s) and saved {saved} of {} rule(s), then stopped: {why}",
                 unique.len()

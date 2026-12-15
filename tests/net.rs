@@ -2484,6 +2484,7 @@ fn a_rule_saved_for_an_unknown_project_names_the_command_to_run_there() {
     for (scope, host, port, rule) in [
         (&[][..], "a.test", 80, "http://a.test"),
         (&[], "::1", 8443, "'[::1]:8443'"),
+        (&[], "*", 443, ""),
         (&["-g"], "a.test", 80, "http://a.test"),
     ] {
         let fx = Project::new("net");
@@ -2506,17 +2507,74 @@ fn a_rule_saved_for_an_unknown_project_names_the_command_to_run_there() {
         let global = fx.config_home.path().join("sbx/sbx.toml");
         let global = std::fs::read_to_string(global).unwrap_or_default();
         let written = !scope.is_empty();
-        assert_eq!(global.contains(rule), written, "{err}{global}");
+        assert_eq!(
+            !global.is_empty() && global.contains(rule),
+            written,
+            "{err}{global}"
+        );
         if written {
             assert!(out.status.success(), "{err}");
         } else {
             assert_eq!(out.status.code(), Some(1), "{err}");
-            let command = format!("`sbx net allow {rule}` (run in that project)");
+            assert_eq!(err.contains("in that project"), !rule.is_empty(), "{err}");
+            let command = match rule {
+                "" => String::new(),
+                _ => format!("`sbx net allow {rule}` (run in that project)"),
+            };
             for said in ["is not known", &command] {
                 assert!(err.contains(said), "{err}");
             }
         }
         assert!(!fx.proj.path().join(".sbx.toml").exists(), "{scope:?}");
+    }
+}
+
+/// A save into a project no trust can be recorded for is refused with `--global` named instead, and
+/// the rule left to write is the one the global config takes: a project whose path is not UTF-8,
+/// and any project where no trust store is found. Run as a shell reads it, the command writes it.
+#[test]
+fn a_save_no_project_can_take_names_the_rule_the_global_config_does() {
+    use std::os::unix::ffi::OsStrExt as _;
+    for stored in [true, false] {
+        let fx = Project::new("net");
+        let name: &[u8] = if stored { b"p\xff" } else { b"p" };
+        let project = fx.proj.path().join(std::ffi::OsStr::from_bytes(name));
+        std::fs::create_dir(&project).unwrap();
+        let pid = std::process::id();
+        common::write_session_record(
+            fx.data_home.path(),
+            pid,
+            "run",
+            &project.canonicalize().unwrap(),
+        );
+        let session = StandIn::serve(
+            &fx,
+            pid,
+            &[
+                "pending seq=1 port=443 waiting=3 host=a.test path=/\nok\n",
+                "ok host=a.test count=1\n",
+            ],
+        );
+        let mut save = fx.cmd(&["net", "pending", "allow", &format!("{pid}.1"), "--save"]);
+        if !stored {
+            save.env_remove("XDG_STATE_HOME").env_remove("HOME");
+        }
+        let out = save.output().expect("spawn sbx");
+        session.asked();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("use --global") && !err.contains("`cd "),
+            "{err}"
+        );
+        let command = err
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .find(|span| span.starts_with("sbx net "));
+        assert_eq!(command, Some("sbx net allow a.test -g"), "{err}");
+        run_as_a_shell_reads_it(&fx, "sbx net allow a.test -g", "", "globally");
+        let global = std::fs::read_to_string(fx.config_home.path().join("sbx/sbx.toml")).unwrap();
+        assert!(global.contains("a.test"), "{global}");
     }
 }
 
@@ -4996,7 +5054,8 @@ fn a_command_a_rule_verb_refusal_recommends_reaches_the_refused_file() {
 /// one the user stands in. What is said of it then names that project's file, and each command a
 /// refusal recommends reaches it from where the user stands: the posture a deny needs, the trust of
 /// a config never approved, and the config to create beside a mise file. The last one writes the
-/// rule itself, since the request answered is no longer there to answer again. Run in turn as a
+/// rule itself, since the request answered is no longer there to answer again, and when that one is
+/// refused for a reason of its own, it names what to do where it took the user. Run in turn as a
 /// shell reads them, they write it, and the project the user stands in is left alone.
 #[test]
 fn a_save_into_another_project_recommends_commands_that_reach_it() {
@@ -5006,6 +5065,7 @@ fn a_save_into_another_project_recommends_commands_that_reach_it() {
         (Some("network = \"deny\"\n"), false, false, "allow"),
         (Some("gpu = false\n"), false, true, "deny"),
         (None, true, false, "allow"),
+        (None, true, false, "deny"),
     ] {
         let at = format!("{verb} over {held:?}, mise file: {mise}, trusted: {trusted}");
         let fx = Project::new("net");
@@ -5042,19 +5102,33 @@ fn a_save_into_another_project_recommends_commands_that_reach_it() {
             assert!(said.contains(&config.display().to_string()), "{at}: {said}");
         } else {
             assert!(!err.contains("retry"), "{at}: {err}");
-            let commands: Vec<String> = err
-                .split('`')
-                .skip(1)
-                .step_by(2)
-                .filter_map(|span| match span.split(' ').next() {
-                    Some("touch") => Some(span.to_string()),
-                    Some("sbx") if span.starts_with("sbx trust ") => Some(format!("{span} --yes")),
-                    Some("sbx" | "cd") => Some(span.to_string()),
-                    _ => None,
-                })
-                .collect();
-            for command in commands {
-                run_as_a_shell_reads_it(&fx, &command, "", &at);
+            let commands = |said: &str| -> Vec<String> {
+                said.split('`')
+                    .skip(1)
+                    .step_by(2)
+                    .filter_map(|span| match span.split(' ').next() {
+                        Some("touch") => Some(span.to_string()),
+                        Some("sbx") if span.starts_with("sbx trust ") => {
+                            Some(format!("{span} --yes"))
+                        }
+                        Some("sbx" | "cd") => Some(span.to_string()),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let mut todo = commands(&err);
+            let rule = todo.pop().expect("a command that writes the rule");
+            for command in &todo {
+                run_as_a_shell_reads_it(&fx, command, "", &at);
+            }
+            let ran = in_a_shell(&fx, fx.proj.path(), &rule, "");
+            if !ran.status.success() {
+                for command in commands(&String::from_utf8_lossy(&ran.stderr)) {
+                    let ran = in_a_shell(&fx, &other, &command, "");
+                    let err = String::from_utf8_lossy(&ran.stderr);
+                    assert!(ran.status.success(), "{at}: {command}: {err}");
+                }
+                run_as_a_shell_reads_it(&fx, &rule, "", &at);
             }
         }
         let written = std::fs::read_to_string(&config).unwrap();
@@ -5570,17 +5644,27 @@ fn a_write_names_a_project_broker_no_socket_binds() {
     }
 }
 
-/// Run `command`, a command a message recommended, as a shell reads it: in the project of `fx`,
-/// under its config, state and data homes, `sbx` standing for the binary under test. An editor
-/// the command opens writes `body` over the file it is given; it is a shell line rather than a
-/// script written for the test, which a test forking beside this one could leave busy at its
-/// `execve`. Panics, naming `at`, unless the command succeeds.
+/// Run `command`, a command a message recommended, as a shell reads it: in the project of `fx`
+/// ([`in_a_shell`]). Panics, naming `at`, unless the command succeeds.
 fn run_as_a_shell_reads_it(fx: &Project, command: &str, body: &str, at: &str) {
+    let ran = in_a_shell(fx, fx.proj.path(), command, body);
+    assert!(
+        ran.status.success(),
+        "{at}: {command}: {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+}
+
+/// What `command` did, run by a shell in `dir` under the config, state and data homes of `fx`,
+/// `sbx` standing for the binary under test. An editor the command opens writes `body` over the
+/// file it is given; it is a shell line rather than a script written for the test, which a test
+/// forking beside this one could leave busy at its `execve`.
+fn in_a_shell(fx: &Project, dir: &std::path::Path, command: &str, body: &str) -> Output {
     let mut shell = std::process::Command::new("/bin/sh");
     shell
         .arg("-c")
         .arg(format!("sbx() {{ \"$SBX_BIN\" \"$@\"; }}\n{command}"))
-        .current_dir(fx.proj.path())
+        .current_dir(dir)
         .env("SBX_BIN", env!("CARGO_BIN_EXE_sbx"))
         .env("XDG_CONFIG_HOME", fx.config_home.path())
         .env("XDG_STATE_HOME", fx.state_home.path())
@@ -5588,12 +5672,7 @@ fn run_as_a_shell_reads_it(fx: &Project, command: &str, body: &str, at: &str) {
         .env("VISUAL", "sh -c 'printf %s \"$FIX_BODY\" > \"$1\"' sh")
         .env("FIX_BODY", body);
     common::pin_inherited_environment(&mut shell);
-    let ran = shell.output().expect("spawn sh");
-    assert!(
-        ran.status.success(),
-        "{at}: {command}: {}",
-        String::from_utf8_lossy(&ran.stderr)
-    );
+    shell.output().expect("spawn sh")
 }
 
 /// The command a note of a write that succeeded recommends, and the one a refused read

@@ -1663,24 +1663,35 @@ impl RuleWriteFailure {
 /// ([`config::manage::THEN_RETRY`]), or follow a refusal that ends on none. A rule the grammar
 /// refuses has no such command and is left out.
 ///
-/// `base` is the directory the write resolved against ([`open_rule_write`]). A rule verb names no
-/// project but the one it is run in, so a `--local` rule of another is written from there.
+/// `base` is the directory the write resolved against ([`open_rule_write`]), `None` when the
+/// project is not known. A rule verb names no project but the one it is run in, so a `--local` rule
+/// of another is written from there. Where no trust can be recorded for the project, the refusal
+/// names `--global` instead, and so does the command.
 fn rules_left(
     why: &str,
     list: config::manage::EgressList,
     rules: &[String],
     scope: &config::manage::Scope,
     app: Option<&str>,
-    base: &Path,
+    base: Option<&Path>,
 ) -> String {
     use config::manage::{Reach, Scope, THEN_RETRY, path_word};
-    let reach = Reach::of(scope, app, base);
+    let trustable = trust::default_store_dir().is_some()
+        && base.is_none_or(|base| trust::records_trust_for(&base.join(config::PROJECT_CONFIG)));
+    let scope = match scope {
+        Scope::Local if !trustable => &Scope::Global,
+        scope => scope,
+    };
+    let reach = Reach::of(scope, app, Path::new(""));
     let Some(flags) = reach.rule_flags() else {
         return why.to_string();
     };
-    let there = match scope {
-        Scope::Local if !is_current_dir(base) => format!("cd {} && ", path_word(base)),
-        _ => String::new(),
+    let (there, where_run) = match (scope, base) {
+        (Scope::Local, None) => (String::new(), " (run in that project)"),
+        (Scope::Local, Some(base)) if !is_current_dir(base) => {
+            (format!("cd {} && ", path_word(base)), "")
+        }
+        _ => (String::new(), ""),
     };
     let commands: Vec<String> = rules
         .iter()
@@ -1697,8 +1708,8 @@ fn rules_left(
     };
     let commands = commands.join(", ");
     match why.strip_suffix(THEN_RETRY) {
-        Some(why) => format!("{why}, then run {commands}"),
-        None => format!("{why} — {left}: {commands}"),
+        Some(why) => format!("{why}, then run {commands}{where_run}"),
+        None => format!("{why} — {left}: {commands}{where_run}"),
     }
 }
 
