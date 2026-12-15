@@ -2042,9 +2042,9 @@ fn written_key_notes(
 
 /// Whether each table of `parents` that the file did not hold before the write (`was`) is one a
 /// load reads as nothing while it holds no key the load reads
-/// ([`super::read_as_nothing_when_bare`]): the inline `groups` of a `[network]`, or a broker's
-/// table. What the write created holds the written key alone, so when the load ignores that key,
-/// creating the tables changed nothing a load reads, and the key is judged as if they had been
+/// ([`super::read_as_nothing_when_bare`]): the inline `groups` of a `[network]`, a broker's table,
+/// or a `[task]`. What the write created holds the written key alone, so when the load ignores that
+/// key, creating the tables changed nothing a load reads, and the key is judged as if they had been
 /// there. One that is read whatever it holds, a `[network]` or an `[app.<name>]`, is such a change.
 fn created_tables_read_as_nothing(was: &DocumentMut, parents: &[String]) -> bool {
     (1..=parents.len())
@@ -8985,14 +8985,29 @@ mod tests {
             let gone = unset(&at, key).unwrap();
             assert!(gone.ignored && gone.notes.is_empty(), "{:?}", gone.notes);
         }
-        // The write that creates the `[task]` around it names it as well.
+        // The write that creates the `[task]` around it changes nothing more, an app or a bare
+        // layer holding it. One that creates the app does: the app is declared.
         let at = doc_at(home.path(), "[app.a]\ncmd = \"x\"\n");
-        let written = set(&at, "app.a.task.defaults.timeout", "1m").unwrap();
-        assert!(
-            written.notes.len() == 1 && written.notes[0].contains("ignoring `[task.defaults]`"),
-            "{:?}",
-            written.notes
-        );
+        for (key, ignored) in [
+            ("app.a.task.defaults.timeout", true),
+            ("app.b.task.defaults.timeout", false),
+        ] {
+            let written = set(&at, key, "1m").unwrap();
+            assert_eq!(written.ignored, ignored, "{key}");
+            assert!(
+                written.notes.len() == 1 && written.notes[0].contains("ignoring `[task.defaults]`"),
+                "{key}: {:?}",
+                written.notes
+            );
+        }
+        let at = doc_at(home.path(), "gpu = false\n");
+        let written = set(&at, "task.defaults.typo", "1").unwrap();
+        assert!(written.ignored && written.notes.len() == 1);
+        // A default that is read is no such write, nor is an entry.
+        for (key, value) in [("task.defaults.timeout", "1m"), ("task.n.typo", "1")] {
+            let at = doc_at(home.path(), "gpu = false\n");
+            assert!(!set(&at, key, value).unwrap().ignored, "{key}");
+        }
         let layer = doc_at(home.path(), task);
         let written = set(&layer, "task.defaults.timeout", "1m").unwrap();
         assert!(!written.ignored && written.notes.is_empty());

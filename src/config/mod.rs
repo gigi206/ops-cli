@@ -5025,13 +5025,21 @@ fn is_inline_groups_table(segments: &[String]) -> bool {
 /// Whether the table at `segments` is read as nothing while it holds no key a load reads: the
 /// inline groups of a `[network]`, left out whole whatever they hold ([`is_inline_groups_table`]),
 /// `[broker]` or a `[broker.<name>]`, which bind nothing without a `socket` the global config
-/// declares or an `allow` over one, and `[app]`, which declares nothing but the apps it holds. A
-/// `[network]` is read however bare: a project's replaces the posture of the layer below. So is an
-/// `[app.<name>]`, which declares that app.
+/// declares or an `allow` over one, `[app]`, which declares nothing but the apps it holds, and a
+/// `[task]` with its `defaults`, an app's as the layer's, which declares the operations it holds
+/// and no other. A `[network]` is read however bare: a project's replaces the posture of the layer
+/// below. So is an `[app.<name>]`, which declares that app, and an app's `[secret.defaults]`, which
+/// stands in place of a bundle's.
 fn read_as_nothing_when_bare(segments: &[String]) -> bool {
+    let own = match segments {
+        [app, _, own @ ..] if app == "app" => own,
+        own => own,
+    };
     is_inline_groups_table(segments)
         || matches!(segments, [broker] | [broker, _] if broker == "broker")
         || matches!(segments, [app] if app == "app")
+        || matches!(own, [task] if task == "task")
+        || matches!(own, [task, defaults] if task == "task" && defaults == "defaults")
 }
 
 /// What a net group whose name the resolver refuses earns, written once: the resolver says it, and
