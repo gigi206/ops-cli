@@ -2540,6 +2540,7 @@ fn resolve(
     // The `[fs]` masks from the global layer. Ungated (they only close paths), and layered like the
     // device grant: a project's set unions onto this, so a layer can close more and never less.
     let mut fs = apply_fs(&mut warnings, &mut refusals, GLOBAL_CONFIG, global.fs);
+    let mut scans_fit = true;
     let mut fs_origin = if fs.declares_nothing() {
         Provenance::Default
     } else {
@@ -3054,7 +3055,7 @@ fn resolve(
             if !project_fs.declares_nothing() {
                 fs_origin = Provenance::Project;
             }
-            union_fs(
+            scans_fit = union_fs(
                 &mut warnings,
                 &mut refusals,
                 PROJECT_CONFIG,
@@ -3266,9 +3267,12 @@ fn resolve(
 
     // An app's masks are unioned onto the baseline's when it launches ([`Resolved::merge_app`]),
     // past the point where a launch reads what refuses it, so the scan they make together is built
-    // here.
-    for app in apps.values_mut() {
-        if let Some(reason) = joined_scan_refusal(&fs.scan, &app.fs.scan) {
+    // here. Lists that already build none on one side are refused there, which stops the app too:
+    // the two sides together would only be blamed for it again.
+    for app in apps.values_mut().filter(|_| scans_fit) {
+        if let Some(reason) = joined_scan_refusal(&fs.scan, &app.fs.scan)
+            && layer_scan_set(app.fs.scan.clone()).is_ok()
+        {
             let said = format!(
                 "cannot apply `[fs] scan` with the patterns of the configuration it runs under \
                  ({reason}): shorten either list; a launch stops rather than scan no file for \
@@ -3612,8 +3616,9 @@ pub(super) fn layer_scan_set(kept: Vec<String>) -> Result<Vec<String>, String> {
     Ok(set)
 }
 
-/// Why the `[fs] scan` patterns of two layers, each a list that builds ([`layer_scan_set`]), build
-/// no scanner together, or `None` when they do or when one of the two lists none.
+/// Why the `[fs] scan` patterns of two layers build no scanner together, or `None` when they do or
+/// when one of the two lists none. It blames the two lists, so it is for a pair that each build one
+/// ([`layer_scan_set`]).
 fn joined_scan_refusal(below: &[String], above: &[String]) -> Option<String> {
     if below.is_empty() || above.is_empty() {
         return None;
@@ -3625,15 +3630,17 @@ fn joined_scan_refusal(below: &[String], above: &[String]) -> Option<String> {
 /// Union the masks `extra` of the layer `source` onto `fs`, those of the layers below it. Patterns
 /// that fit a scanner in each layer and not together refuse a launch here, as a list that fits none
 /// does in [`apply_fs`]: both lists are kept as declared, and the launch stops before it builds
-/// anything.
+/// anything. Returns whether the patterns fit.
 fn union_fs(
     warnings: &mut Vec<String>,
     refusals: &mut Vec<String>,
     source: &str,
     fs: &mut FsPolicy,
     extra: FsPolicy,
-) {
-    if let Some(reason) = joined_scan_refusal(&fs.scan, &extra.scan) {
+) -> bool {
+    let refused = joined_scan_refusal(&fs.scan, &extra.scan);
+    let fit = refused.is_none();
+    if let Some(reason) = refused {
         let said = format!(
             "{source}: cannot apply `[fs] scan` with the patterns of the layer below ({reason}): \
              shorten either list; a launch stops rather than scan no file for those shapes"
@@ -3642,6 +3649,7 @@ fn union_fs(
         refusals.push(said);
     }
     fs.union(extra);
+    fit
 }
 
 /// Read one layer's `[fs]` table into the resolved policy, leaving out each entry the grammar
@@ -5666,7 +5674,18 @@ mod bad_fields_cost_a_field {
             );
         };
 
-        let r = layered(&half("fs", 'a'), &half("fs", 'b'), TrustState::Untrusted);
+        // Lists already refused where they meet are named there alone: an app over them, or over
+        // any other configuration, is not said to overfill what it joins.
+        let short = |table: &str| format!("[{table}]\nscan = [\"sk-[a-z]{{9}}\"]\n");
+        let under = format!("[app.under]\ncmd = \"x\"\n{}", short("app.under.fs"));
+        let r = layered(
+            &[half("fs", 'a'), under].concat(),
+            &half("fs", 'b'),
+            TrustState::Untrusted,
+        );
+        let under = &r.apps["under"];
+        assert!(under.refusals.is_empty(), "{:?}", under.refusals);
+        assert!(under.warnings.is_empty(), "{:?}", under.warnings);
         stops(
             &r.refusals,
             &r.warnings,
@@ -5674,7 +5693,11 @@ mod bad_fields_cost_a_field {
         );
         assert_eq!(r.fs.scan.len(), 2, "both lists are kept");
 
-        let r = layered(&app("my", 'a'), &app("my", 'b'), TrustState::Trusted);
+        let r = layered(
+            &[short("fs"), app("my", 'a')].concat(),
+            &app("my", 'b'),
+            TrustState::Trusted,
+        );
         let my = &r.apps["my"];
         stops(
             &my.refusals,
