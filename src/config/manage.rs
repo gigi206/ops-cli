@@ -1861,10 +1861,9 @@ fn dropped_path(notice: &str) -> &str {
 /// What the list does not yet reach, so that the next field added is added knowingly rather than
 /// assumed covered: a `binds` entry is checked below for the command line's `:ro`/`:rw` spelling
 /// and not for the absoluteness [`super::apply_binds`] requires, so `sbx config add binds
-/// relative/dir` still commits and is still dropped at the next load; an `[open]` key is not held
-/// to the URI scheme [`super::validate::validate_open`] reads it as; nor is a `[service]` entry to
-/// the program it must name, `[redact] min_len`, `timezone`, `nixpkgs` or `distro` to the form each
-/// is read by, or a `[network]` table's `ask_timeout`, `idle_timeout`, `max_connections`,
+/// relative/dir` still commits and is still dropped at the next load; nor is a `[service]` entry
+/// held to the program it must name, `[redact] min_len`, `timezone`, `nixpkgs` or `distro` to the
+/// form each is read by, or a `[network]` table's `ask_timeout`, `idle_timeout`, `max_connections`,
 /// `body_max_mb` and `default_methods` to what the resolver takes; a host secret is held to its
 /// source alone and not to the rest of what [`super::secrets::validate_host_secret`] checks, so a
 /// `header` that is not an HTTP token still commits and is still dropped at the next load; a
@@ -1872,16 +1871,17 @@ fn dropped_path(notice: &str) -> &str {
 /// an app that names the bundle is left to the load that unites them; what one field of a task owes
 /// another (a `cmd` at all, a parameter and the placeholder that uses it, an `inject` and the
 /// `network` that reaches its host) is left to [`super::tasks::validate_task`], since a task
-/// written one key at a time owes it until its last key, and the loader drops the whole task that
-/// still does; and a `[packages]` name is not held to the charset [`super::tools::apply_packages`]
-/// admits. Each of those writes reports success and changes nothing, which is what a check here
-/// would end.
+/// written one key at a time owes it until its last key, and a write that leaves one so is told
+/// that the loader drops it ([`table_notes`]); and a `[packages]` name is not held to the charset
+/// [`super::tools::apply_packages`] admits. Each of those writes but the task's reports success and
+/// changes nothing, which is what a check here would end.
 ///
 /// A table the loader ignores whole is not judged, since no value in it costs a load anything and a
 /// refusal over one would hold every other key of the file: an inline `[bundle.<name>]` anywhere,
-/// an inline `[app.<name>]` of the global config, and one whose name no app can carry. A write
-/// into one is refused for that instead ([`refuse_ignored_table`]). Nor is a key that a profile, a
-/// bundle or a group does not carry ([`as_layer`]), which the write's note names.
+/// an inline `[app.<name>]` of the global config, and one whose name no app can carry. A write into
+/// one is refused for that instead ([`refuse_ignored_table`]), as is one under an `[open]` key that
+/// is no URI scheme. Nor is a key that a profile, a bundle or a group does not carry
+/// ([`as_layer`]), which the write's note names.
 fn validate_layer(before: &str, doc: &DocumentMut, shape: ConfigShape) -> Result<(), String> {
     let (mut raw, read) = read_layer(before, doc, shape)?;
     raw.app
