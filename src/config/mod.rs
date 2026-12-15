@@ -4159,7 +4159,8 @@ fn unknown_key_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec<S
 /// The notes the loader prints for a table of a config labelled `file` that it leaves out whole
 /// over what the table holds, or over what stands beside it: each task whose fields owe one another
 /// something ([`tasks::tasks_left_out`]), a `[distro]` that names no single base
-/// ([`validate::distro_table_ignored`]), and each inline app's tables
+/// ([`validate::distro_table_ignored`]), each `[open]` or `[service]` entry that has no `cmd`
+/// ([`validate::open_left_out`], [`validate::service_left_out`]), and each inline app's tables
 /// ([`ignored_app_table_notes`]). Apart from [`unknown_key_notes`], each of whose notes says that
 /// one key is ignored and nothing more: what is at fault here costs its whole table. None for an
 /// app the loader ignores whole, which is every one the `global` config declares inline and one
@@ -4172,6 +4173,8 @@ fn ignored_table_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec
     if let Some(schema::DistroField::Table(distro)) = &raw.distro {
         notes.extend(validate::distro_table_ignored(file, distro));
     }
+    notes.extend(validate::open_left_out(file, &raw.open));
+    notes.extend(validate::service_left_out(file, &raw.service));
     for (name, app) in &raw.app {
         if !global && is_valid_app_name(name) {
             let source = apps::app_source(file, name);
@@ -4182,12 +4185,14 @@ fn ignored_table_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec
 }
 
 /// [`ignored_table_notes`] for one app labelled `source`, inline in a config or a profile: its
-/// `contract` ([`apps::contract_ignored`]) and its tasks.
+/// `contract` ([`apps::contract_ignored`]), its tasks, and its `[open]` and `[service]` entries.
 fn ignored_app_table_notes(app: &schema::RawApp, source: &str) -> Vec<String> {
     let mut notes: Vec<String> = apps::contract_ignored(app, source).into_iter().collect();
     if let Some(section) = &app.task {
         notes.extend(tasks::tasks_left_out(source, section));
     }
+    notes.extend(validate::open_left_out(source, &app.open));
+    notes.extend(validate::service_left_out(source, &app.service));
     notes
 }
 

@@ -1464,6 +1464,45 @@ pub(super) fn validate_open(
     out
 }
 
+/// The load's warnings for the `[open]` entries it drops over one of their values alone, through
+/// [`validate_open`] itself: what a write is refused for. An entry with no `cmd` yet is judged as
+/// if it had one ([`open_left_out`] says what it lacks), and one ignored for its key is not judged,
+/// since a write under it is refused for that.
+pub(super) fn open_dropped(open: &BTreeMap<String, schema::RawOpen>) -> Vec<String> {
+    let mut dropped = Vec::new();
+    for (key, entry) in open {
+        if !is_valid_uri_scheme(&open_scheme(key)) {
+            continue;
+        }
+        let mut entry = entry.clone();
+        if let schema::RawOpen::Detailed(table) = &mut entry {
+            table.cmd.get_or_insert_with(any_program);
+        }
+        let alone = BTreeMap::from([(key.clone(), entry)]);
+        validate_open(&mut dropped, "", &load::FoldOrigin::NONE, alone);
+    }
+    dropped
+}
+
+/// The load's warning for each entry of the `[open]` table of `source` that has no `cmd`: what a
+/// write that leaves one so is told, since an entry is written one key at a time.
+pub(super) fn open_left_out(source: &str, open: &BTreeMap<String, schema::RawOpen>) -> Vec<String> {
+    let mut left_out = Vec::new();
+    let mut without = open.clone();
+    without.retain(|key, entry| {
+        is_valid_uri_scheme(&open_scheme(key))
+            && matches!(entry, schema::RawOpen::Detailed(table) if table.cmd.is_none())
+    });
+    validate_open(&mut left_out, source, &load::FoldOrigin::NONE, without);
+    left_out
+}
+
+/// A `cmd` that stands in an entry where none is written, or where the one there is not in
+/// question, so that the rest of the entry is read.
+fn any_program() -> schema::RawCmd {
+    schema::RawCmd::Line("program".to_string())
+}
+
 /// Validate a `[service]` table into resolved specs, dropping what cannot be honored with a warning
 /// that names the service.
 ///
@@ -1523,6 +1562,42 @@ pub(super) fn validate_service(
         );
     }
     out
+}
+
+/// [`open_dropped`] for a `[service]` table: the entries the load drops for their name or their
+/// `cmd`, and each `ready` it ignores, whole or for its `timeout`. An entry's `enable`, whose keys
+/// are read together, is left to [`service_left_out`].
+pub(super) fn service_dropped(service: &BTreeMap<String, schema::RawService>) -> Vec<String> {
+    let mut judged = service.clone();
+    for entry in judged.values_mut() {
+        if let schema::RawService::Detailed(table) = entry {
+            table.cmd.get_or_insert_with(any_program);
+            table.enable = None;
+        }
+    }
+    let mut dropped = Vec::new();
+    validate_service(&mut dropped, "", &load::FoldOrigin::NONE, judged);
+    dropped
+}
+
+/// [`open_left_out`] for a `[service]` table: the load's warning for each entry that has no `cmd`,
+/// and for each `enable` it ignores, since the keys of a condition are written one at a time too.
+pub(super) fn service_left_out(
+    source: &str,
+    service: &BTreeMap<String, schema::RawService>,
+) -> Vec<String> {
+    let mut judged = service.clone();
+    judged.retain(|name, _| has_name_charset(name));
+    for entry in judged.values_mut() {
+        if let schema::RawService::Detailed(table) = entry {
+            table.cmd = table.cmd.take().map(|_| any_program());
+            table.ready = None;
+        }
+    }
+    judged.retain(|_, entry| matches!(entry, schema::RawService::Detailed(_)));
+    let mut left_out = Vec::new();
+    validate_service(&mut left_out, source, &load::FoldOrigin::NONE, judged);
+    left_out
 }
 
 /// The environment conditions that must all hold for one `[service]` entry to start. Empty starts

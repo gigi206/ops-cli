@@ -181,6 +181,11 @@ An entry sbx cannot honor is dropped with a warning naming the service, and the 
 malformed service leaves an application without its auxiliary process, never an application that
 will not start.
 
+`sbx config set` refuses to write a value that would cost the entry or its `ready`: a name of
+another form, an empty `cmd`, a port or a `timeout` out of range. An entry written one key at a time
+is taken, and the write says what the load ignores until the entry has its `cmd`, or its `enable` a
+value to compare.
+
 ## Reaching a service from the host
 
 A service listens inside the cage, on the cage's own loopback, which the host cannot reach. To open

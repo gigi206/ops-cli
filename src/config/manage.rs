@@ -1835,6 +1835,11 @@ fn dropped_path(notice: &str) -> &str {
 /// `sbx config set network.mode bogus` would answer `set` and the next launch would refuse to start
 /// over it.
 ///
+/// The entries of an `[open]` and of a `[service]` are held to what the load drops one of them for
+/// by one value alone ([`super::validate::open_dropped`], [`super::validate::service_dropped`]).
+/// One that has no `cmd` yet, or a condition that compares nothing yet, is written and noted
+/// ([`table_notes`]), as a task is, since either is written one key at a time.
+///
 /// A global app's profile is the seventh ([`app_value_faults`]): the loader reads it as one app,
 /// whole or not at all, so it is also read that way here. Without it, `sbx config set contract
 /// bogus --app <name> -g` would answer `set`, and the loader would then drop the profile and the
@@ -1863,16 +1868,16 @@ fn dropped_path(notice: &str) -> &str {
 /// `packages` and `unmask`, and the `allow` and `deny` a task may not carry.
 ///
 /// What the list does not yet reach, so that the next field added is added knowingly rather than
-/// assumed covered: a `[service]` entry is not held to the program it must name; a host secret is
-/// held to its source alone and not to the rest of what [`super::secrets::validate_host_secret`]
-/// checks, so a `header` that is not an HTTP token still commits and is still dropped at the next
-/// load; a bundle's `shared_credential` group is judged on the file alone, so one that overlaps a
-/// group of an app that names the bundle is left to the load that unites them; and what one field
-/// of a task owes another (a `cmd` at all, a parameter and the placeholder that uses it, an
-/// `inject` and the `network` that reaches its host) is left to [`super::tasks::validate_task`],
-/// since a task written one key at a time owes it until its last key, and a write that leaves one
-/// so is told that the loader drops it ([`table_notes`]). Each of those writes but the task's
-/// reports success and changes nothing, which is what a check here would end.
+/// assumed covered: a host secret is held to its source alone and not to the rest of what
+/// [`super::secrets::validate_host_secret`] checks, so a `header` that is not an HTTP token still
+/// commits and is still dropped at the next load; a bundle's `shared_credential` group is judged on
+/// the file alone, so one that overlaps a group of an app that names the bundle is left to the load
+/// that unites them; and what one field of a task owes another (a `cmd` at all, a parameter and the
+/// placeholder that uses it, an `inject` and the `network` that reaches its host) is left to
+/// [`super::tasks::validate_task`], since a task written one key at a time owes it until its last
+/// key, and a write that leaves one so is told that the loader drops it ([`table_notes`]). Each of
+/// those writes but the task's reports success and changes nothing, which is what a check here
+/// would end.
 ///
 /// A table the loader ignores whole is not judged, since no value in it costs a load anything and a
 /// refusal over one would hold every other key of the file: an inline `[bundle.<name>]` anywhere,
@@ -1940,6 +1945,15 @@ fn rule_faults(
     let before_doc = before.parse::<DocumentMut>().ok();
     faults.extend(secret_source_faults(&raw, doc, before_doc.as_ref()));
     faults.extend(task_value_faults(&raw, read));
+    // A bundle holds both tables too, and a file read as a layer names them as it does.
+    let app_open = raw.app.values().map(|a| &a.open);
+    for open in std::iter::once(&raw.open).chain(app_open) {
+        faults.extend(dropped_faults(&super::validate::open_dropped(open)));
+    }
+    let app_service = raw.app.values().map(|a| &a.service);
+    for service in std::iter::once(&raw.service).chain(app_service) {
+        faults.extend(dropped_faults(&super::validate::service_dropped(service)));
+    }
     match read {
         ReadAs::Bundle(bundle) => {
             faults.extend(egress_list_faults(
@@ -2213,8 +2227,9 @@ fn unknown_notes(
 
 /// The notes the load prints for the tables of `doc` that it leaves out whole, read and labelled as
 /// [`unknown_notes`] reads it: a layer's ([`super::ignored_table_notes`]), a profile's
-/// ([`super::ignored_app_table_notes`]) or a bundle's tasks ([`super::tasks::tasks_left_out`]). A
-/// group holds none.
+/// ([`super::ignored_app_table_notes`]) or a bundle's tasks ([`super::tasks::tasks_left_out`]),
+/// `[open]` ([`super::validate::open_left_out`]) and `[service]`
+/// ([`super::validate::service_left_out`]). A group holds none.
 fn table_notes(path: &Path, before: &str, doc: &DocumentMut, shape: ConfigShape) -> Vec<String> {
     let file = crate::diag::visible_path(path);
     match read_layer(before, doc, shape) {
@@ -2227,9 +2242,12 @@ fn table_notes(path: &Path, before: &str, doc: &DocumentMut, shape: ConfigShape)
                 crate::diag::visible(&path.file_stem().unwrap_or_default().to_string_lossy());
             let label = super::load::bundle_source(&name);
             let tasks = bundle.task.iter();
-            tasks
+            let mut notes: Vec<String> = tasks
                 .flat_map(|section| super::tasks::tasks_left_out(&label, section))
-                .collect()
+                .collect();
+            notes.extend(super::validate::open_left_out(&label, &bundle.open));
+            notes.extend(super::validate::service_left_out(&label, &bundle.service));
+            notes
         }
         _ => Vec::new(),
     }
@@ -6251,6 +6269,165 @@ mod tests {
                 let key = format!("{table}.a");
                 set(path, &key, good).unwrap_or_else(|e| panic!("{key} = {good}: {e}"));
             }
+        }
+    }
+
+    /// A value of an `[open]` or a `[service]` entry that costs the entry, or its `ready`, by
+    /// itself is refused at the write with the load's own reason, in a layer, an inline app, a
+    /// profile and a bundle, whether or not the entry has its `cmd` yet. A file already holding one
+    /// takes the write that takes it out and no other.
+    #[test]
+    fn an_open_or_service_value_the_load_would_drop_is_refused_at_the_write() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let layer = home.path().join(".sbx.toml");
+        let profile = home.path().join("sbx/apps/p.toml");
+        let bundle = home.path().join("sbx/bundles/b.toml");
+        for path in [&profile, &bundle] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        let rows = [
+            ("open.web", "mode", "\"zz\"", "unknown mode `zz`"),
+            ("open.web", "cmd", "[]", "it names no program to open with"),
+            (
+                "open.web",
+                "cmd",
+                "[\"\"]",
+                "it names no program to open with",
+            ),
+            (
+                "open.web",
+                "cmd",
+                "[\"x\", \"a\\u0007\"]",
+                "carries a control character",
+            ),
+            ("service.s", "cmd", "[]", "it names no program to run"),
+            (
+                "service.s",
+                "cmd",
+                "[\"x\", \"a\\u0007\"]",
+                "carries a control character",
+            ),
+            ("service.s.ready", "tcp", "0", "0 is not a port"),
+            ("service.s.ready", "tcp", "70000", "70000 is not a port"),
+            (
+                "service.\"a b\"",
+                "cmd",
+                "[\"x\"]",
+                "entry `a b` — a name is letters",
+            ),
+        ];
+        for (path, prefix, head) in [
+            (&layer, "", "gpu = true\n"),
+            (&layer, "app.my.", "[app.my]\ncmd = \"x\"\n"),
+            (&profile, "", "cmd = \"x\"\n"),
+            (&bundle, "", "allow = [\"a.test\"]\n"),
+        ] {
+            for (table, field, bad, why) in rows {
+                let key = format!("{prefix}{table}.{field}");
+                std::fs::write(path, head).unwrap();
+                let said = set(path, &key, bad.trim_matches('"'))
+                    .expect_err(&key)
+                    .to_string();
+                assert!(
+                    said.contains(why) && said.contains("dropped at load"),
+                    "{said}"
+                );
+                assert_eq!(std::fs::read_to_string(path).unwrap(), head, "{key}");
+
+                let held = format!("{head}[{prefix}{table}]\n{field} = {bad}\n");
+                std::fs::write(path, &held).unwrap();
+                let beside = format!("{prefix}packages.other");
+                assert!(set(path, &beside, "nix:jq").is_err(), "{key}");
+                assert_eq!(std::fs::read_to_string(path).unwrap(), held, "{key}");
+                unset(path, &format!("{prefix}{table}"))
+                    .unwrap_or_else(|e| panic!("{key} taken out: {e}"));
+                set(path, &beside, "nix:jq").unwrap_or_else(|e| panic!("{key} is whole: {e}"));
+            }
+            let held =
+                format!("{head}[{prefix}service.s]\ncmd = [\"x\"]\nready = {{ tcp = 81 }}\n");
+            for (bad, why) in [
+                ("zz", "`zz` is not a duration"),
+                ("0", "a timeout of 0 would"),
+            ] {
+                std::fs::write(path, &held).unwrap();
+                let key = format!("{prefix}service.s.ready.timeout");
+                let said = set(path, &key, bad).expect_err(&key).to_string();
+                assert!(said.contains(why), "{said}");
+                set(path, &key, "30s").unwrap_or_else(|e| panic!("{key}: {e}"));
+            }
+        }
+    }
+
+    /// An `[open]` or a `[service]` entry is written one key at a time, so one whose keys do not
+    /// make it whole yet is written, and the write that leaves it so says with the load's own
+    /// warning what the load ignores. The write that settles it says nothing, in either order, nor
+    /// does one that does not touch the entry.
+    #[test]
+    fn an_open_or_service_entry_not_whole_yet_is_noted_not_refused() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let layer = home.path().join(".sbx.toml");
+        let profile = home.path().join("sbx/apps/p.toml");
+        let bundle = home.path().join("sbx/bundles/b.toml");
+        for path in [&profile, &bundle] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        let says = |written: Written<SetOutcome>, why: &str| {
+            let notes = &written.notes;
+            assert!(
+                notes.len() == 1 && notes[0].contains(why),
+                "{why}: {notes:?}"
+            );
+            assert!(!written.ignored, "{why}: {notes:?}");
+        };
+        let silent = |written: Written<SetOutcome>, key: &str| {
+            assert!(written.notes.is_empty(), "{key}: {:?}", written.notes);
+        };
+        for (path, at, head) in [
+            (&layer, "", "gpu = true\n"),
+            (&layer, "app.my.", "[app.my]\ncmd = \"x\"\n"),
+            (&profile, "", "cmd = \"x\"\n"),
+            (&bundle, "", "allow = [\"a.test\"]\n"),
+        ] {
+            let set = |key: &str, value: &str| {
+                let key = format!("{at}{key}");
+                set(path, &key, value).unwrap_or_else(|e| panic!("{key} = {value}: {e}"))
+            };
+            std::fs::write(path, head).unwrap();
+            says(
+                set("open.web.mode", "detach"),
+                "ignoring `[open]` entry `web` — it names no",
+            );
+            silent(set("packages.other", "nix:jq"), "another entry");
+            silent(set("open.web.cmd", "[\"x\"]"), "open.web.cmd");
+            says(
+                set("service.s.ready.tcp", "81"),
+                "ignoring `[service]` entry `s` — it names no",
+            );
+            silent(set("service.s.cmd", "[\"x\"]"), "service.s.cmd");
+            says(
+                set("service.s.enable.env", "X"),
+                "sets neither `is` nor `not`",
+            );
+            silent(set("service.s.enable.not", "0"), "service.s.enable.not");
+            says(set("service.s.enable.is", "1"), "sets both `is` and `not`");
+
+            std::fs::write(path, head).unwrap();
+            silent(set("open.web.cmd", "x"), "open.web.cmd first");
+            silent(set("open.web.mode", "detach"), "open.web.mode last");
+            silent(set("service.s.cmd", "x"), "service.s.cmd first");
+            silent(set("service.s.ready.tcp", "81"), "service.s.ready.tcp last");
+            let taken = unset(path, &format!("{at}service.s.cmd")).unwrap();
+            assert!(
+                taken.notes.len() == 1 && taken.notes[0].contains("names no program to run"),
+                "{:?}",
+                taken.notes
+            );
         }
     }
 

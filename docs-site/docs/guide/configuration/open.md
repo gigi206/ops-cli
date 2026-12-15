@@ -60,7 +60,9 @@ The key is lowercased at load. A key that is not a scheme (a letter, then letter
 `+`, `-` or `.`: a MIME type or a URL is refused) drops that entry with a warning, as does
 an entry with an unrecognized `mode`, an empty `cmd`, or control characters.
 `sbx config set` and `add` refuse to write under a key that is not a scheme; `unset` and `rm`
-still take such an entry out.
+still take such an entry out. They refuse such a `mode`, `cmd` or argument too. An entry written
+one key at a time, `mode` before `cmd`, is taken, and the write says that the load ignores it until
+it has its `cmd`.
 
 An entry is chosen by its scheme alone, whatever shape the rest of the URI takes:
 `cursor://callback`, `cursor:/callback` and `cursor:callback` all reach the same handler. The `//`
