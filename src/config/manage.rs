@@ -2001,7 +2001,7 @@ fn rule_faults(
     }
     let before_doc = before.parse::<DocumentMut>().ok();
     faults.extend(secret_source_faults(&raw, doc, before_doc.as_ref()));
-    faults.extend(task_value_faults(&raw, read));
+    faults.extend(task_value_faults(&raw, read, before_doc.as_ref()));
     // A bundle holds both tables too, and a file read as a layer names them as it does.
     for place in places(&raw) {
         faults.extend(handler_faults(&place));
@@ -3065,11 +3065,16 @@ fn secret_tables(raw: &super::schema::RawConfig) -> Vec<SecretTable<'_>> {
 /// `max_output` to a positive duration and size; and its `spawn` and `[exec.<program>]` sections
 /// ([`super::tasks::exec_faults`]), which are refused together since each is read by the others;
 /// and the rest of its fields, each read alone ([`super::tasks::own_faults`]). The loader drops the
-/// whole task over one that fails, so the refusal says so. The `[task.defaults]` ceilings are held
-/// the same way ([`super::tasks::defaults_faults`]) where the loader reads them, at the top level
-/// of a file read as a layer: there it ignores one that fails for the ceiling inherited from below,
-/// and an app's, a bundle's or a profile's `[task.defaults]` it does not read at all.
-fn task_value_faults(raw: &super::schema::RawConfig, read: &ReadAs) -> Vec<String> {
+/// whole task over one that fails, so the refusal says so. That of a parameter `before` held, left
+/// with both bounds or neither, names the command that takes it out. The `[task.defaults]` ceilings
+/// are held the same way ([`super::tasks::defaults_faults`]) where the loader reads them, at the
+/// top level of a file read as a layer: there it ignores one that fails for the ceiling inherited
+/// from below, and an app's, a bundle's or a profile's `[task.defaults]` it does not read at all.
+fn task_value_faults(
+    raw: &super::schema::RawConfig,
+    read: &ReadAs,
+    before: Option<&DocumentMut>,
+) -> Vec<String> {
     let mut faults = Vec::new();
     for place in places(raw) {
         for (name, task) in place.task.iter().flat_map(|t| &t.tasks) {
@@ -3086,8 +3091,25 @@ fn task_value_faults(raw: &super::schema::RawConfig, read: &ReadAs) -> Vec<Strin
                 let why = why.trim_end_matches('.');
                 faults.push(format!("`{label}`: {why} — {TASK_VALUE_DROPPED}"));
             }
-            for why in super::tasks::own_faults(name, task) {
-                faults.push(format!("`{label}`: {why} — {TASK_VALUE_DROPPED}"));
+            for (key, why) in super::tasks::own_faults(name, task) {
+                let path = [path.as_slice(), &key].concat();
+                let label = key_path(&path);
+                // Either key of a bound is refused while the other stands or is gone, so the way
+                // from one to the other is through a parameter the file no longer holds.
+                let held = before.is_some_and(|b| table_at(b, &path).is_some());
+                let anew = match key[..] {
+                    ["params", param]
+                        if held && !super::tasks::has_one_bound(&task.params[param]) =>
+                    {
+                        let whole = command_key(&label, "");
+                        format!(
+                            "; to bound it another way, take the parameter out first with `sbx \
+                             config unset {whole}`"
+                        )
+                    }
+                    _ => String::new(),
+                };
+                faults.push(format!("`{label}`: {why} — {TASK_VALUE_DROPPED}{anew}"));
             }
         }
     }
@@ -6384,6 +6406,17 @@ mod tests {
             ),
             ("open.web", "open.web.cmd = [\"\"]"),
             ("service.s", "service.s.cmd = [\"\"]"),
+            ("task.t.stdout", "task.t.stdout = \"zz\""),
+            ("task.t.cmd", "task.t.cmd = [\" \"]"),
+            ("task.t.params.x", "task.t.params.x.default = \"a\""),
+            ("task.t.network", "task.t.network = [\"bad!!\"]"),
+            ("task.t.env.\"A B\"", "task.t.env.\"A B\" = \"1\""),
+            ("task.t.env.X", "task.t.env.X = \"a\\u0000b\""),
+            ("task.t.env_allow", "task.t.env_allow = [\"A B\"]"),
+            ("task.t.env_allow", "task.t.env_allow = [\"MISE_X\"]"),
+            ("task.t.packages", "task.t.packages = [\"nix:jq\"]"),
+            ("task.t.unmask", "task.t.unmask = [\"../x\"]"),
+            ("task.t.deny", "task.t.deny = [\"x\"]"),
         ];
         let of_app = [
             ("home_scope", "home_scope = \"zz\""),
@@ -6434,6 +6467,47 @@ mod tests {
                 unset(&profile, key).unwrap_or_else(|e| panic!("{key} taken out: {e}"));
                 write(&profile).unwrap_or_else(|e| panic!("{body} is whole: {e}"));
             }
+        }
+    }
+
+    /// A parameter takes one bound, so neither key of its bound can be changed for the other alone:
+    /// each refusal names the command that takes the parameter out, after which the other bound is
+    /// written. A parameter the file does not hold yet is told to set its bound first, and no
+    /// command to take it out.
+    #[test]
+    fn a_parameter_is_bound_another_way_by_the_command_its_refusal_names() {
+        let home = crate::testutil::TmpDir::new();
+        let path = home.path().join(".sbx.toml");
+        for prefix in ["", "app.my."] {
+            let param = format!("{prefix}task.t.params.x");
+            let (pattern, choices) = (format!("{param}.match"), format!("{param}.enum"));
+            let bare = format!("[{prefix}task.t]\ncmd = [\"echo\"]\n");
+            let held = format!("{bare}[{param}]\nmatch = \"a\"\n");
+            let named = format!("`sbx config unset {param}`");
+            std::fs::write(&path, &held).unwrap();
+            let second = set(&path, &choices, "[\"y\"]").map(drop);
+            let none = unset(&path, &pattern).map(drop);
+            for refused in [second, none] {
+                let said = refused.expect_err(&param).to_string();
+                assert!(said.contains(&named), "{said}");
+            }
+            unset(&path, &param).unwrap_or_else(|e| panic!("{param} taken out: {e}"));
+            set(&path, &choices, "[\"y\"]").unwrap_or_else(|e| panic!("{choices}: {e}"));
+
+            std::fs::write(&path, &bare).unwrap();
+            let first = set(&path, &format!("{param}.default"), "a").map(drop);
+            let said = first.expect_err(&param).to_string();
+            assert!(
+                said.contains("is unbounded") && !said.contains("config unset"),
+                "{said}"
+            );
+            // A bound that reads and one that does not are one bound each: no command is named.
+            std::fs::write(&path, &held).unwrap();
+            let said = set(&path, &pattern, "[").expect_err(&pattern).to_string();
+            assert!(
+                said.contains("invalid `match` regex") && !said.contains(&named),
+                "{said}"
+            );
         }
     }
 

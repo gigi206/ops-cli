@@ -253,7 +253,7 @@ struct Declared {
 /// Two fields that name one variable are refused here: no further key settles that, so it is not
 /// what a task is like on its way to being whole.
 fn declared_form(name: &str, raw: &RawTask) -> Result<Declared, String> {
-    if let Some(why) = own_faults(name, raw).into_iter().next() {
+    if let Some((_, why)) = own_faults(name, raw).into_iter().next() {
         return Err(why);
     }
     Ok(Declared {
@@ -264,70 +264,77 @@ fn declared_form(name: &str, raw: &RawTask) -> Result<Declared, String> {
     })
 }
 
-/// Every fault of the task `name` in what [`declared_form`] reads, in the order it reads them: the
-/// load leaves the task out for the first, and the write gate of [`super::manage`] counts them, to
+/// Every fault of the task `name` in what [`declared_form`] reads, in the order it reads them, each
+/// with the key under the task that holds it, none for the name itself. The load leaves the task
+/// out for the first; the write gate of [`super::manage`] names each by its key, and counts them to
 /// tell an edit that takes one out from one that brings one.
-pub(super) fn own_faults(name: &str, raw: &RawTask) -> Vec<String> {
+pub(super) fn own_faults<'a>(name: &str, raw: &'a RawTask) -> Vec<(Vec<&'a str>, String)> {
     use std::slice::from_ref;
     let mut faults = Vec::new();
-    faults.extend(validate_task_name(name).err());
+    faults.extend(validate_task_name(name).err().map(|why| (Vec::new(), why)));
     if let Some(program) = raw.cmd.first() {
         // A blank program names nothing to run, and left to the invocation it would surface as the
         // cage's failed `execve` rather than as this declaration's mistake.
         if program.trim().is_empty() {
-            faults.push("`cmd[0]` is blank — it names the program sbx runs".to_string());
+            let why = "`cmd[0]` is blank — it names the program sbx runs".to_string();
+            faults.push((vec!["cmd"], why));
         }
         // The program must be sbx's choice alone: a placeholder in argv0 would let a caller steer
         // which binary runs, which is the one thing a declared task exists to prevent.
         if placeholders(program).next().is_some() {
-            faults.push(
-                "`cmd[0]` carries a `{param}` placeholder — the program is never caller-supplied"
-                    .to_string(),
-            );
+            let why = "`cmd[0]` carries a `{param}` placeholder — the program is never \
+                       caller-supplied";
+            faults.push((vec!["cmd"], why.to_string()));
         }
     }
     // No argument can hold a NUL, so an element carrying one could never be passed: refused with
     // the declaration, which names it, as a parameter's value is when a caller supplies it.
     for (i, arg) in raw.cmd.iter().enumerate() {
         if arg.contains('\0') {
-            faults.push(format!("`cmd[{i}]` contains a NUL byte"));
+            faults.push((vec!["cmd"], format!("`cmd[{i}]` contains a NUL byte")));
         }
     }
     for (param, bound) in &raw.params {
         let alone = BTreeMap::from([(param.clone(), bound.clone())]);
-        faults.extend(validate_params(&alone).err());
+        let why = validate_params(&alone).err();
+        faults.extend(why.map(|why| (vec!["params", param.as_str()], why)));
     }
     for entry in &raw.network {
-        faults.extend(validate_task_network(from_ref(entry)).err());
+        let why = validate_task_network(from_ref(entry)).err();
+        faults.extend(why.map(|why| (vec!["network"], why)));
     }
     // A NUL cannot be part of an environment entry, so a fixed value carrying one could never be
     // set: refused with the declaration, which names it, rather than when an invocation starts.
     for (var, value) in &raw.env {
         if value.contains('\0') {
-            faults.push(format!(
-                "the fixed `env` value of `{var}` contains a NUL byte"
-            ));
+            let why = format!("the fixed `env` value of `{var}` contains a NUL byte");
+            faults.push((vec!["env", var.as_str()], why));
         }
     }
-    for var in raw.env.keys().chain(raw.env_allow.iter()) {
-        faults.extend(validate_env_name(var).err());
+    // Each plain variable, fixed or the caller's to set, with the key that names it.
+    let fixed = raw.env.keys().map(|var| (vec!["env", var.as_str()], var));
+    let plain = fixed.chain(raw.env_allow.iter().map(|var| (vec!["env_allow"], var)));
+    for (key, var) in plain.clone() {
+        faults.extend(validate_env_name(var).err().map(|why| (key, why)));
     }
     for var in &raw.env_allow {
-        faults.extend(validate_caller_env_name(var).err());
+        let why = validate_caller_env_name(var).err();
+        faults.extend(why.map(|why| (vec!["env_allow"], why)));
     }
     // A caller-settable name that the declaration also fixes would be ambiguous: the fixed value
     // says "this is sbx's", the allowlist says "the caller's". Refuse rather than pick.
     for clash in raw.env_allow.iter().filter(|v| raw.env.contains_key(*v)) {
-        faults.push(format!(
+        let why = format!(
             "`{clash}` is in `env_allow` and also fixed in `env` — a variable is either the \
              declaration's or the caller's"
-        ));
+        );
+        faults.push((vec!["env_allow"], why));
     }
-    let plain = raw.env.keys().chain(raw.env_allow.iter());
-    for var in plain.filter(|var| raw.secret.contains_key(*var)) {
-        faults.push(format!(
+    for (key, var) in plain.filter(|(_, var)| raw.secret.contains_key(*var)) {
+        let why = format!(
             "`{var}` is both a credential and a plain environment variable — one name, one source"
-        ));
+        );
+        faults.push((key, why));
     }
     // `[proc]`'s key names on a task, refused rather than parsed into silence: what a task's command
     // may run is declared by `spawn`, whose semantics are a task's (a fixed command plus what it may
@@ -335,18 +342,21 @@ pub(super) fn own_faults(name: &str, raw: &RawTask) -> Vec<String> {
     // control, each with a different unmatched default.
     for (field, declared) in [("allow", raw.allow.is_some()), ("deny", raw.deny.is_some())] {
         if declared {
-            faults.push(format!(
+            let why = format!(
                 "`{field}` is not a task control — what a task's command may run beside itself is \
                  declared by `spawn`, and what else bounds a task is its fixed `cmd`, the `params` \
                  bounds, and a cage with no network unless `network` declares one"
-            ));
+            );
+            faults.push((vec![field], why));
         }
     }
     for entry in &raw.packages {
-        faults.extend(validate_task_packages(from_ref(entry)).err());
+        let why = validate_task_packages(from_ref(entry)).err();
+        faults.extend(why.map(|why| (vec!["packages"], why)));
     }
     for entry in &raw.unmask {
-        faults.extend(validate_unmask(from_ref(entry)).err());
+        let why = validate_unmask(from_ref(entry)).err();
+        faults.extend(why.map(|why| (vec!["unmask"], why)));
     }
     faults
 }
@@ -961,6 +971,15 @@ fn is_param_name_char(c: char) -> bool {
 /// sent, since a name of another shape is no parameter any task declares.
 pub(crate) fn is_param_name(name: &str) -> bool {
     !name.is_empty() && name.chars().all(is_param_name_char)
+}
+
+/// Whether `param` declares one bound, a `match` or an `enum`, as [`compile_bound`] requires. With
+/// both or neither, one is missing or too many, which the write of a single key cannot trade.
+pub(super) fn has_one_bound(param: &RawTaskParam) -> bool {
+    match param {
+        RawTaskParam::Pattern(_) => true,
+        RawTaskParam::Table(t) => t.pattern.is_some() == t.choices.is_empty(),
+    }
 }
 
 /// Build a parameter's bound from the declared `match`/`enum`, requiring exactly one and validating
