@@ -66,6 +66,9 @@ launch. `sbx` catches a bare small memory integer (< 1 MiB) at config time, drop
 with a `did you mean "90%"?` hint and falling back to the default. (A bare `tasks_max`
 integer is a valid task count, not bytes.)
 
+`sbx config set` refuses to write a limit the load would drop, with the same reason, so the file
+keeps the value it had.
+
 ## How limits are enforced
 
 The cage runs inside a transient systemd user scope

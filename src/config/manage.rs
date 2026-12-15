@@ -1687,9 +1687,10 @@ fn dropped_path(notice: &str) -> &str {
 /// wildcard. Each is checked through the resolver's own function, whose warning already names the
 /// entry and the reason, so no copy of those rules lives here either.
 ///
-/// The values the resolver reads out of a fixed set are the sixth ([`admit_known_values`]): a
-/// `network`, `proc`, `gui` or `notify` posture and an app's `home_scope`. Without it, `sbx config
-/// set network.mode bogus` would answer `set` and the next launch would refuse to start over it.
+/// The values the resolver reads out of a fixed set or by a fixed form are the sixth
+/// ([`admit_known_values`]): a `network`, `proc`, `gui` or `notify` posture, the `[limits]`, and an
+/// app's `home_scope`. Without it, `sbx config set network.mode bogus` would answer `set` and the
+/// next launch would refuse to start over it.
 ///
 /// A global app's profile is the seventh ([`admit_profile`]): the loader reads it as one app, whole
 /// or not at all, so it is also read that way here. Without it, `sbx config set contract bogus
@@ -2944,24 +2945,24 @@ fn admit_fs_keys(raw: &super::schema::RawConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// The values the resolver reads out of a fixed set, each held to the resolver's own reading of it,
-/// baseline and per app: the half of [`admit_entries`] for scalars.
+/// The values the resolver reads out of a fixed set or by a fixed form, each held to the resolver's
+/// own reading of it, baseline and per app: the half of [`admit_entries`] for scalars.
 ///
 /// A `network`, `proc` or `gui` posture the resolver does not know stops a launch, and a `notify`
-/// mode, event or period it cannot read, or an app's `home_scope`, is dropped for the layer below.
-/// Either way a write that admitted it would report a value that never applies. Each is read
-/// against a default layer below, which none of these refusals depends on, and only what the
-/// resolver refuses or drops counts: its notes on a value it does apply are not this check's
-/// business.
+/// mode, event or period it cannot read, one of the `[limits]` systemd would not take, or an app's
+/// `home_scope`, is dropped for the layer below. Either way a write that admitted it would report a
+/// value that never applies. Each is read against a default layer below, which none of these
+/// refusals depends on, and only what the resolver refuses or drops counts: its notes on a value it
+/// does apply are not this check's business.
 fn admit_known_values(raw: &super::schema::RawConfig) -> Result<(), String> {
     let mut refused = Vec::new();
     let mut dropped = Vec::new();
-    let baseline = (&raw.network, &raw.proc, &raw.gui, &raw.notify);
+    let baseline = (&raw.network, &raw.proc, &raw.gui, &raw.notify, &raw.limits);
     let apps = raw
         .app
         .values()
-        .map(|a| (&a.network, &a.proc, &a.gui, &a.notify));
-    for (network, proc, gui, notify) in std::iter::once(baseline).chain(apps) {
+        .map(|a| (&a.network, &a.proc, &a.gui, &a.notify, &a.limits));
+    for (network, proc, gui, notify, limits) in std::iter::once(baseline).chain(apps) {
         if let Some(field) = network {
             let _ = super::validate::validate_network(
                 &mut Vec::new(),
@@ -2992,6 +2993,7 @@ fn admit_known_values(raw: &super::schema::RawConfig) -> Result<(), String> {
                 &crate::notify::NotifyPolicy::default(),
             );
         }
+        let _ = super::validate::validate_limits(&mut dropped, "", limits.clone());
     }
     for scope in raw.app.values().filter_map(|a| a.home_scope.as_deref()) {
         let _ = super::validate::validate_home_scope(&mut dropped, "", scope);
@@ -5222,10 +5224,14 @@ mod tests {
     /// reading of it, as the lists above are. Written whatever it was, `sbx config set network.mode
     /// bogus` would answer `set` and the next launch would refuse to start over it, and a
     /// misspelled `notify` mode or `home_scope` would be dropped with a warning and the layer below
-    /// applied, so `home_scope = "projet"` would leave the app's home shared between projects.
+    /// applied, so `home_scope = "projet"` would leave the app's home shared between projects, and
+    /// a `[limits]` ceiling systemd does not take would leave the cage under another one.
     #[test]
     fn a_value_outside_the_set_the_resolver_reads_is_refused_at_the_write() {
-        let tmp = crate::testutil::TmpDir::new();
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let tmp = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", tmp.path());
         for (key, value) in [
             ("network", "bogus"),
             ("network.mode", "bogus"),
@@ -5239,6 +5245,14 @@ mod tests {
             ("app.demo.proc", "enforec"),
             ("app.demo.notify", "loud"),
             ("app.demo.home_scope", "projet"),
+            ("limits.memory_high", "12zz"),
+            ("limits.memory_max", "16g"),
+            ("limits.memory_max", "90"),
+            ("limits.tasks_max", "0"),
+            ("limits.tasks_max", "50%"),
+            ("app.demo.limits.memory_high", "-1"),
+            ("app.demo.limits.memory_max", "90"),
+            ("app.demo.limits.tasks_max", "y"),
         ] {
             let p = doc_at(tmp.path(), "");
             let before = std::fs::read_to_string(&p).unwrap();
@@ -5265,9 +5279,31 @@ mod tests {
             ("notify", "once"),
             ("app.demo.notify", "always"),
             ("app.demo.home_scope", "project"),
+            ("limits.memory_high", "90%"),
+            ("limits.memory_max", "16G"),
+            ("limits.tasks_max", "8192"),
+            ("app.demo.limits.tasks_max", "infinity"),
         ] {
             let p = doc_at(tmp.path(), "");
             set(&p, key, value).unwrap_or_else(|e| panic!("`{key} = {value}` is valid: {e}"));
+        }
+        // A profile's own limits are held the same way, and so is a file that already carries such
+        // a value: it takes the write that repairs it and no other.
+        let profile = tmp.path().join("sbx/apps/p.toml");
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        assert!(super::super::load::is_profile_file(&profile));
+        for (at, head) in [
+            (tmp.path().join(".sbx.toml"), ""),
+            (profile, "cmd = \"x\"\n"),
+        ] {
+            let held = format!("{head}[limits]\ntasks_max = \"x\"\n");
+            std::fs::write(&at, &held).unwrap();
+            for (key, value) in [("limits.tasks_max", "y"), ("gpu", "true")] {
+                assert!(set(&at, key, value).is_err(), "{key}");
+                assert_eq!(std::fs::read_to_string(&at).unwrap(), held, "{key}");
+            }
+            set(&at, "limits.tasks_max", "512").expect("the repair");
+            set(&at, "gpu", "true").expect("the file is whole");
         }
     }
 
