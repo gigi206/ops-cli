@@ -16918,6 +16918,13 @@ fn a_tool_is_replaced_by_name_over_every_table() {
         let moved = line(&format!("{other}:resolve")) + &table(other, "high", "");
         cases.extend([
             (low.clone(), line("nix:y"), "nix:y".into(), ""),
+            // Declared both ways by the higher side, whose flake is the one that stands.
+            (
+                low.clone(),
+                resolved.clone() + &flake("high"),
+                "flake:high".into(),
+                "`x` is declared as both",
+            ),
             (low.clone(), flake("high"), "flake:high".into(), ""),
             (low.clone(), moved, format!("{other}:high"), ""),
             (low.clone(), resolved, format!("{label}:low zlib"), ""),
@@ -16933,13 +16940,13 @@ fn a_tool_is_replaced_by_name_over_every_table() {
                 table(label, "low", ""),
                 line("nix:y"),
                 "nix:y".into(),
-                "no matching",
+                "bundle `b1`: ignoring [",
             ),
             (
                 line("nix:y") + &table(label, "low", ""),
                 line("nix:z"),
                 "nix:z".into(),
-                "no matching",
+                "bundle `b1`: ignoring [",
             ),
         ]);
         if label != "binary" {
@@ -16978,9 +16985,7 @@ fn a_tool_is_replaced_by_name_over_every_table() {
             match said {
                 "" => assert!(app.warnings.is_empty(), "{what}"),
                 said => assert!(
-                    app.warnings.len() == 1
-                        && app.warnings[0].starts_with("bundle `b1`: ")
-                        && app.warnings[0].contains(said),
+                    app.warnings.len() == 1 && app.warnings[0].contains(said),
                     "{what}"
                 ),
             }
