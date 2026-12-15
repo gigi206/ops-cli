@@ -114,14 +114,14 @@ impl NotTable {
 }
 
 /// Where the posture a refused rule needs is set ([`ManageError::DenyNeedsPosture`]): the key, as
-/// the file the rule was written to spells it, and whether that file's security fields wait on
-/// trust. An inline app's key is named whole, under `app.<name>`, since the bare one would set the
-/// posture of the layer and leave the app's as it was; and a posture a `[network]` table holds is
-/// its `mode`, which a value for the table itself does not replace.
+/// the file the rule was written to spells it, and the file as `sbx trust` takes it where its
+/// security fields wait on trust. An inline app's key is named whole, under `app.<name>`, since the
+/// bare one would set the posture of the layer and leave the app's as it was; and a posture a
+/// `[network]` table holds is its `mode`, which a value for the table itself does not replace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PostureAt {
     key: String,
-    gated: bool,
+    gated: Option<String>,
 }
 
 impl PostureAt {
@@ -137,7 +137,7 @@ impl PostureAt {
         }
         PostureAt {
             key: key_path(&key),
-            gated: !super::load::trusted_by_location(path),
+            gated: (!super::load::trusted_by_location(path)).then(|| path_word(path)),
         }
     }
 
@@ -149,9 +149,9 @@ impl PostureAt {
     /// What is left to do after the command. A project's config is trusted again first, or the rule
     /// is refused for that.
     fn then_retry(&self) -> String {
-        match self.gated {
-            true => format!(", then `sbx trust {}`, then retry", super::PROJECT_CONFIG),
-            false => ", then retry".to_string(),
+        match &self.gated {
+            Some(word) => format!(", then `sbx trust {word}`, then retry"),
+            None => ", then retry".to_string(),
         }
     }
 }
@@ -10533,7 +10533,7 @@ mod tests {
                     };
                     let said = Reach::of(&scope, app, path).commands_in(&refused.to_string());
                     assert_eq!(
-                        said.contains("`sbx trust .sbx.toml`"),
+                        said.contains(&format!("`sbx trust {}`", path_word(path))),
                         matches!(scope, Scope::Local),
                         "{said}"
                     );
@@ -11621,7 +11621,7 @@ mod tests {
         let odd = || format!("x\n{forged}");
         let at = || PostureAt {
             key: odd(),
-            gated: true,
+            gated: Some(".sbx.toml".into()),
         };
         let path = || PathBuf::from(odd());
         let said = [

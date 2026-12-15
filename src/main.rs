@@ -1197,16 +1197,16 @@ fn local_save_refusal(path: &Path, judged: &trust::Judged) -> String {
         return format!(
             "this project has no {config} yet, and trusting the one a `--local` save would write \
              also trusts {names} beside it — content sbx did not write and you have not \
-             reviewed. Create the config (`touch {config}` is enough), review {names}, run \
-             `sbx trust \
-             {config}`, then retry",
+             reviewed. Create the config (`touch {word}` is enough), review {names}, run \
+             `sbx trust {word}`, then retry",
             config = config::PROJECT_CONFIG,
+            word = config::manage::path_word(path),
         );
     }
     format!(
         "{} is not trusted — review it and run `sbx trust {}`, then retry",
         diag::visible_path(path),
-        config::PROJECT_CONFIG
+        config::manage::path_word(path)
     )
 }
 
@@ -1296,6 +1296,14 @@ fn precheck_local_save(cwd: &Path) -> Result<(), (u8, String)> {
     Ok(())
 }
 
+/// Whether `dir` is the directory sbx was started in, the one a command a message recommends is
+/// typed in and a `--local` scope resolves against.
+fn is_current_dir(dir: &Path) -> bool {
+    std::env::current_dir().is_ok_and(|cwd| {
+        cwd == dir || matches!((cwd.canonicalize(), dir.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    })
+}
+
 /// Resolve where an egress-rule write lands and how to name it, shared by the single-rule
 /// [`persist_egress_rule`] and the bulk `net_pending_drain_and_save` so the two can never disagree
 /// about the file or the target its summary reports. Returns the file to edit, the in-file app key
@@ -1334,6 +1342,13 @@ fn egress_write_target<'a>(
         (Scope::Global, None) => "the global config".to_string(),
         (Scope::Global, Some(a)) => {
             format!("the app profile `{a}` ({})", diag::visible_path(&path))
+        }
+        (Scope::Local, app) if !is_current_dir(base) => {
+            let file = diag::visible_path(&path);
+            match app {
+                None => format!("the project config ({file})"),
+                Some(a) => format!("the project config ({file}, app `{a}`)"),
+            }
         }
         (Scope::Local, None) => "the project config".to_string(),
         (Scope::Local, Some(a)) => format!("the project config (app `{a}`)"),
@@ -1387,7 +1402,7 @@ fn ensure_admitted(path: &Path) -> Result<(), (u8, String)> {
             "wrote {} but did not re-trust it: the write was not held to what sbx checked before \
              it — review it, then run `sbx trust {}`",
             path.display(),
-            config::PROJECT_CONFIG
+            config::manage::path_word(path)
         ),
     ))
 }
@@ -1478,8 +1493,14 @@ fn open_rule_write<'a>(
         None
     };
 
+    // The commands a refusal recommends are typed where the user stands, so a project elsewhere is
+    // reached by its file, as a `-c` is.
+    let reached = match scope {
+        Scope::Local if !is_current_dir(base) => &Scope::File(path.clone()),
+        _ => scope,
+    };
     Ok(RuleWrite {
-        reach: config::manage::Reach::of(scope, app, &path),
+        reach: config::manage::Reach::of(reached, app, &path),
         path,
         app_key,
         target,
@@ -1666,7 +1687,7 @@ fn persist_egress_rule(
                 format!(
                     "wrote the rule but could not re-trust {e} — run `sbx trust {}` so it \
                      takes effect",
-                    config::PROJECT_CONFIG
+                    config::manage::path_word(&path)
                 ),
             )
         })?;
@@ -1737,7 +1758,7 @@ fn persist_proc_rule(
                 format!(
                     "wrote the rule but could not re-trust {e} — run `sbx trust {}` so it \
                      takes effect",
-                    config::PROJECT_CONFIG
+                    config::manage::path_word(&path)
                 ),
             )
         })?;
@@ -1812,7 +1833,7 @@ fn persist_fs_mask(
                 format!(
                     "wrote the mask but could not re-trust {e} — run `sbx trust {}` so the rest of \
                      the file takes effect",
-                    config::PROJECT_CONFIG
+                    config::manage::path_word(&path)
                 )
             } else {
                 format!(
@@ -1890,7 +1911,7 @@ fn persist_learned_proc_rules(
                 format!(
                     "wrote the rules but could not re-trust {e} — run `sbx trust {}` so they \
                      take effect",
-                    config::PROJECT_CONFIG
+                    config::manage::path_word(&path)
                 ),
             )
         })?;
@@ -2000,7 +2021,7 @@ fn persist_removal<E: std::fmt::Display>(
                         1,
                         format!(
                             "removed the rule but could not re-trust {e} — run `sbx trust {}`",
-                            config::PROJECT_CONFIG
+                            config::manage::path_word(&path)
                         ),
                     )
                 })?;
@@ -2496,9 +2517,10 @@ mod tests {
         // file targets that path. Both are env-independent (the `--global` app arm resolves the
         // profile path from the config home, so it is covered by the `net pending … --save -g --app`
         // integration test instead). The target string must carry the app itself — a caller adds no
-        // separate " under app" suffix.
+        // separate " under app" suffix. A project other than the one of the current directory is
+        // named by its file, since "the project config" would be read as this one's.
         use config::manage::Scope;
-        let cwd = std::path::Path::new("/some/cwd");
+        let cwd = &std::env::current_dir().unwrap();
 
         let (path, key, target) = egress_write_target(&Scope::Local, Some("demo"), cwd).unwrap();
         assert_eq!(path, cwd.join(config::PROJECT_CONFIG));
@@ -2508,6 +2530,19 @@ mod tests {
         let (_, key, target) = egress_write_target(&Scope::Local, None, cwd).unwrap();
         assert_eq!(key, None);
         assert_eq!(target, "the project config");
+
+        let other = std::path::Path::new("/some/project");
+        for (app, named) in [
+            (None, "the project config (/some/project/.sbx.toml)"),
+            (
+                Some("demo"),
+                "the project config (/some/project/.sbx.toml, app `demo`)",
+            ),
+        ] {
+            let (path, _, target) = egress_write_target(&Scope::Local, app, other).unwrap();
+            assert_eq!(path, other.join(config::PROJECT_CONFIG));
+            assert_eq!(target, named);
+        }
 
         let explicit = std::path::PathBuf::from("/etc/sbx.toml");
         let (path, key, target) =
@@ -2522,15 +2557,17 @@ mod tests {
     #[test]
     fn egress_write_target_writes_the_app_and_the_file_out() {
         use config::manage::Scope;
-        let cwd = std::path::Path::new("/some/cwd");
+        let cwd = std::env::current_dir().unwrap();
         let odd = "o\nsbx: note: forged\u{1b}[31m";
         let file = std::path::PathBuf::from(format!("/x/{odd}.toml"));
-        for (scope, app) in [
-            (Scope::Local, Some(odd)),
-            (Scope::File(file.clone()), None),
-            (Scope::File(file.clone()), Some(odd)),
+        let other = std::path::PathBuf::from(format!("/x/{odd}"));
+        for (scope, app, base) in [
+            (Scope::Local, Some(odd), &cwd),
+            (Scope::Local, None, &other),
+            (Scope::File(file.clone()), None, &cwd),
+            (Scope::File(file.clone()), Some(odd), &cwd),
         ] {
-            let (_, _, target) = egress_write_target(&scope, app, cwd).unwrap();
+            let (_, _, target) = egress_write_target(&scope, app, base).unwrap();
             assert!(
                 target.contains("o\\x0asbx: note: forged\\x1b[31m")
                     && !target.contains('\n')

@@ -4772,6 +4772,98 @@ fn a_command_a_rule_verb_refusal_recommends_reaches_the_refused_file() {
     }
 }
 
+/// A rule saved with an answer goes to the project of the session answered, which may not be the
+/// one the user stands in. What is said of it then names that project's file, and each command a
+/// refusal recommends reaches it from where the user stands: the posture a deny needs, the trust of
+/// a config never approved, and the config to create beside a mise file. Run in turn as a shell
+/// reads them, they let the same save pass, and the project the user stands in is left alone.
+#[test]
+fn a_save_into_another_project_recommends_commands_that_reach_it() {
+    let pid = std::process::id();
+    for (held, mise, trusted, verb) in [
+        (Some("network = \"deny\"\n"), false, true, "allow"),
+        (Some("network = \"deny\"\n"), false, false, "allow"),
+        (Some("gpu = false\n"), false, true, "deny"),
+        (None, true, false, "deny"),
+    ] {
+        let at = format!("{verb} over {held:?}, mise file: {mise}, trusted: {trusted}");
+        let fx = Project::new("net");
+        let other = fx.scratch().join("a b");
+        std::fs::create_dir_all(&other).unwrap();
+        let config = other.canonicalize().unwrap().join(".sbx.toml");
+        if let Some(text) = held {
+            std::fs::write(&config, text).unwrap();
+        }
+        if mise {
+            std::fs::write(other.join("mise.toml"), "[tools]\n").unwrap();
+        }
+        if trusted {
+            assert!(
+                fx.run_in(&other, &["trust", "--yes"]).status.success(),
+                "{at}"
+            );
+        }
+        common::write_session_record(fx.data_home.path(), pid, "run", config.parent().unwrap());
+        let socket = fx
+            .data_home
+            .path()
+            .join(format!("sbx/egress/control-{pid}.sock"));
+        let save = || {
+            let _ = std::fs::remove_file(&socket);
+            let session = StandIn::serve(
+                &fx,
+                pid,
+                &[
+                    "pending seq=1 port=443 waiting=3 host=e.test path=/\nok\n",
+                    "ok host=e.test count=1\n",
+                ],
+            );
+            let out = fx.run(&["net", "pending", verb, &format!("{pid}.1"), "--save"]);
+            session.asked();
+            out
+        };
+        let mut out = save();
+        assert_eq!(out.status.success(), trusted && verb == "allow", "{at}");
+        for _ in 0..3 {
+            if out.status.success() {
+                break;
+            }
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            let commands: Vec<String> = err
+                .split('`')
+                .skip(1)
+                .step_by(2)
+                .filter_map(|span| match span.split(' ').next() {
+                    Some("touch") => Some(span.to_string()),
+                    Some("sbx") if span.starts_with("sbx trust ") => Some(format!("{span} --yes")),
+                    Some("sbx") => Some(span.to_string()),
+                    _ => None,
+                })
+                .collect();
+            assert!(!commands.is_empty(), "{at}: {err}");
+            for command in commands {
+                run_as_a_shell_reads_it(&fx, &command, "", &at);
+            }
+            out = save();
+        }
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && said.contains(&config.display().to_string()),
+            "{at}: {said}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let written = std::fs::read_to_string(&config).unwrap();
+        assert!(
+            written.contains(&format!("{verb} = [\"e.test\"]")),
+            "{at}: {written}"
+        );
+        assert!(
+            !fx.proj.path().join(".sbx.toml").exists(),
+            "{at}: the project the user stands in was written"
+        );
+    }
+}
+
 /// Run `command`, a command a message recommended, as a shell reads it: in the project of `fx`,
 /// under its config, state and data homes, `sbx` standing for the binary under test. An editor
 /// the command opens writes `body` over the file it is given; it is a shell line rather than a
