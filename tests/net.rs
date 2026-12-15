@@ -6293,6 +6293,109 @@ fn a_config_write_names_a_group_or_a_broker_field_no_load_reads() {
     assert!(!err.contains("sbx: note:"), "{err}");
 }
 
+/// A `[broker.<name>]` of the global config the load would start no broker from is told where it is
+/// written. A value at fault by itself is refused and the file left as it was: a name longer than a
+/// socket path leaves room for, a `socket` that is neither an absolute path nor a
+/// `tcp://host:port`, a `secret` ref no scheme reads. One whose variable this session does not set
+/// is taken, as a launch expands it in its own. A table left with no `socket` is written with a
+/// note, whether a key made it or the `socket` was taken out, since the keys of a table are written
+/// one at a time.
+#[test]
+fn a_write_names_a_global_broker_the_load_would_not_start() {
+    const BOUND: &str = "[broker.x]\nsocket = \"/run/x.sock\"\n";
+    const UNBOUND: &str = "`[broker.x]` names no `socket`";
+    let long = format!("broker.{}.socket", "a".repeat(13));
+    let fits = format!("broker.{}.socket", "a".repeat(12));
+    let set = |key: &str, value: &str| {
+        let args = ["config", "set", key, value, "-g"];
+        args.map(str::to_string).to_vec()
+    };
+    let unset = |key: &str| ["config", "unset", key, "-g"].map(str::to_string).to_vec();
+    let fx = Project::new("net");
+    let global = fx.config_home.path().join("sbx/sbx.toml");
+    let write = |before: &str, args: &[String]| {
+        fx.write_global(before);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = fx.run(&args);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        let held = std::fs::read_to_string(&global).unwrap();
+        (out.status.success(), err, held)
+    };
+    for (before, args, why) in [
+        (
+            "",
+            set("broker.x.socket", "run/x.sock"),
+            "neither an absolute path nor",
+        ),
+        (
+            "",
+            set("broker.x.socket", "tcp://db.test"),
+            "needs an explicit `:port`",
+        ),
+        (
+            "",
+            set("broker.x.socket", "$TMPDIR/x.sock"),
+            "uses an unsupported variable",
+        ),
+        ("", set(&long, "/run/x.sock"), "has a name of 13 characters"),
+        (BOUND, set("broker.x.secret", "TOKEN"), "needs a scheme"),
+        (
+            BOUND,
+            set("broker.x.secret", "[\"env://T\", \"env://A=B\"]"),
+            "`A=B` is not a valid environment variable name",
+        ),
+    ] {
+        let (done, err, held) = write(before, &args);
+        assert!(
+            !done && err.contains(why) && err.contains("the broker is not started"),
+            "{args:?}: {err}"
+        );
+        assert_eq!(held, before, "{args:?}");
+    }
+    for (before, args) in [
+        ("", set("broker.x.socket", "$XDG_RUNTIME_DIR/x.sock")),
+        ("", set("broker.x.socket", "~/x.sock")),
+        ("", set("broker.x.socket", "tcp://db.test:5432")),
+        ("", set(&fits, "/run/x.sock")),
+        (BOUND, set("broker.x.allow", "[\"a\"]")),
+        (BOUND, set("broker.x.secret", "env://T")),
+        (BOUND, set("broker.x.secret", "[]")),
+        (BOUND, unset("broker.x")),
+    ] {
+        let (done, err, _) = write(before, &args);
+        assert!(done && !err.contains("sbx: note:"), "{args:?}: {err}");
+    }
+    for (before, args) in [
+        ("", set("broker.x.allow", "[\"a\"]")),
+        (BOUND, unset("broker.x.socket")),
+    ] {
+        let (done, err, held) = write(before, &args);
+        assert!(done && held != before, "{args:?}: {err}");
+        assert_eq!(err.matches(UNBOUND).count(), 1, "{args:?}: {err}");
+    }
+    // A file already at fault is repaired by the write that takes the value out or sets it right.
+    for args in [set("broker.x.socket", "/run/x.sock"), unset("broker.x")] {
+        let (done, err, _) = write("[broker.x]\nsocket = \"run/x.sock\"\n", &args);
+        assert!(done && !err.contains("sbx: note:"), "{args:?}: {err}");
+    }
+}
+
+/// A project's `[broker.<name>]` is never read for its `socket` or its `secret`: one of no readable
+/// form there is written with the note that the load ignores it, and not refused for its form.
+#[test]
+fn a_project_broker_socket_is_ignored_whatever_its_form() {
+    let fx = Project::new("net");
+    for (key, value) in [("socket", "run/x.sock"), ("secret", "TOKEN")] {
+        fx.write_project("gpu = false\n");
+        let key = format!("broker.x.{key}");
+        let out = fx.run(&["config", "set", &key, value, "-l"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{key}: {err}");
+        assert!(err.contains("ignoring `[broker.x]"), "{key}: {err}");
+        assert!(!err.contains("is not started"), "{key}: {err}");
+    }
+}
+
 /// `sbx config edit` says of the file an editor saved what a key-writing verb would say of it, as
 /// notes over an edit that succeeds. A fault the file held is named once, as refused as it stands,
 /// with the commands that repair it reaching the file edited, whether the edit kept it where it

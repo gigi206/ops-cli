@@ -94,6 +94,13 @@ is one pointed somewhere nobody chose.
   resource misbehaving rather than as a configuration that does not hold.
 - **The path is not absolute, or its `$VAR` does not expand.** Only `~`, `$HOME` and
   `$XDG_RUNTIME_DIR` expand, the same vocabulary [`binds`](binds) uses.
+- **The table names no `socket`.** Nothing says which resource it stands in front of.
+- **The name is longer than 12 characters.** The socket it names on the host would not fit the
+  length the kernel allows.
+
+The `sbx config` command that writes the global table answers for what it can read there: a
+`socket` of neither form, a name too long or a `secret` ref with no scheme is refused, and a table
+left with no `socket` is written with a note, since its keys are set one at a time.
 
 The one fatal case is a broker that was asked for, could be provided, and still could not
 be stood up: the socket cannot be bound. That fails the launch rather than silently

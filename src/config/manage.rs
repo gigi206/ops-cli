@@ -1988,6 +1988,7 @@ fn rule_faults(
         .retain(|name, _| shape != ConfigShape::Global && super::is_valid_app_name(name));
     if shape != ConfigShape::Global {
         raw.mise = None;
+        raw.broker.clear();
     }
     let mut faults = Vec::new();
     if matches!(read, ReadAs::Layer | ReadAs::App(_)) {
@@ -3795,9 +3796,11 @@ fn known_value_faults(place: &Place<'_>) -> Vec<String> {
 /// The values only a config's top level holds that the resolver reads by a fixed form, each held to
 /// its own reading of it ([`known_value_faults`] holds those an app has too): a redaction floor of
 /// zero, a `timezone`, a `nixpkgs` source, a `distro` locator or a `[mise] engine` not of the form
-/// each is read by is dropped for the layer below.
+/// each is read by is dropped for the layer below. The name of a `[broker.<name>]`, its `socket`
+/// and the refs of its `secret`, as far as the file alone answers for them
+/// ([`super::secrets::ref_shape`]), are held too: the load starts no broker over one that fails.
 fn layer_value_faults(raw: &super::schema::RawConfig) -> Vec<String> {
-    use super::schema::DistroField;
+    use super::schema::{DistroField, SecretFrom};
     use super::validate;
     let mut faults = Vec::new();
     let mut hold = |key: &[&str], read: &dyn Fn(&mut Vec<String>)| {
@@ -3838,6 +3841,34 @@ fn layer_value_faults(raw: &super::schema::RawConfig) -> Vec<String> {
         hold(&["mise", "engine"], &|w| {
             let _ = validate::validate_mise_engine(w, "", engine.clone());
         });
+    }
+    for (name, table) in &raw.broker {
+        let mut hold =
+            |key: &[&str], why: String| faults.extend(under_key(&["broker", name], key, vec![why]));
+        if let Some(why) = super::broker_name_fault(name) {
+            hold(&[], why);
+        }
+        // Each variable a path is expanded with stands for a directory that is always there, as for
+        // a `binds` entry ([`entry_faults`]).
+        let set = Some(Path::new("/"));
+        if let Some(why) = table
+            .socket
+            .as_ref()
+            .and_then(|raw| super::broker_target(name, raw, set, set).err())
+        {
+            hold(&["socket"], why);
+        }
+        let refs = match &table.secret {
+            Some(SecretFrom::One(one)) => std::slice::from_ref(one),
+            Some(SecretFrom::Many(list)) => list.as_slice(),
+            None => &[],
+        };
+        for why in refs
+            .iter()
+            .filter_map(|reff| super::secrets::ref_shape(reff).err())
+        {
+            hold(&["secret"], format!("{why} — the broker is not started"));
+        }
     }
     faults
 }

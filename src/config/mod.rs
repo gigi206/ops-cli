@@ -4161,11 +4161,12 @@ fn unknown_key_notes(mut raw: schema::RawConfig, file: &str, global: bool) -> Ve
 /// over what the table holds, or over what stands beside it: each task whose fields owe one another
 /// something ([`tasks::tasks_left_out`]), a `[distro]` that names no single base
 /// ([`validate::distro_table_ignored`]), each `[open]` or `[service]` entry that has no `cmd` or
-/// that another one displaces ([`validate::open_left_out`], [`validate::service_left_out`]), and
-/// each inline app's tables ([`ignored_app_table_notes`]). Apart from [`unknown_key_notes`], each
-/// of whose notes says that one key is ignored and nothing more: what is at fault here costs its
-/// whole table. None for an app the loader ignores whole, which is every one the `global` config
-/// declares inline and one whose name no app can carry.
+/// that another one displaces ([`validate::open_left_out`], [`validate::service_left_out`]), each
+/// `[broker.<name>]` of the `global` config with no `socket` ([`broker_without_socket`]; a
+/// project's is never read with one), and each inline app's tables ([`ignored_app_table_notes`]).
+/// Apart from [`unknown_key_notes`], each of whose notes says that one key is ignored and nothing
+/// more: what is at fault here costs its whole table. None for an app the loader ignores whole,
+/// which is every one the `global` config declares inline and one whose name no app can carry.
 fn ignored_table_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec<String> {
     let tasks = raw.task.iter();
     let mut notes: Vec<String> = tasks
@@ -4176,6 +4177,13 @@ fn ignored_table_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec
     }
     notes.extend(validate::open_left_out(file, &raw.open));
     notes.extend(validate::service_left_out(file, &raw.service));
+    if global {
+        let unbound = raw
+            .broker
+            .iter()
+            .filter(|(_, table)| table.socket.is_none());
+        notes.extend(unbound.map(|(name, _)| broker_without_socket(name)));
+    }
     for (name, app) in &raw.app {
         if !global && is_valid_app_name(name) {
             let source = apps::app_source(file, name);
@@ -4729,6 +4737,62 @@ fn warn_unknown_broker_keys(
     }
 }
 
+/// The load's warning for a `[broker.<name>]` whose name is too long to start, which the write gate
+/// refuses with ([`manage`]).
+///
+/// The name reaches a filesystem path: a launch binds `<data>/broker/<pid>/<name>.sock`, and that
+/// is the one socket family under the data directory whose width a user chooses. The data-directory
+/// cap reserves a fixed budget for every family, so a name past this length would be approved here
+/// and then fail at `bind` with `sun_path` — a message about a socket for a mistake that is about a
+/// name. Refused per entry, so a config that also carries other brokers keeps them.
+fn broker_name_fault(name: &str) -> Option<String> {
+    (name.len() > crate::store::BROKER_NAME_MAX).then(|| {
+        format!(
+            "`[broker.{name}]` has a name of {} characters, more than the {} a broker name may \
+             carry — its host socket would not fit the length the kernel allows. Shorten the \
+             name; the broker is not started",
+            name.len(),
+            crate::store::BROKER_NAME_MAX
+        )
+    })
+}
+
+/// The note for a global `[broker.<name>]` with no `socket`, which the load leaves out whole, and
+/// which a write that brings or leaves such a table gives too ([`ignored_table_notes`]).
+fn broker_without_socket(name: &str) -> String {
+    format!(
+        "`[broker.{name}]` names no `socket`, so nothing says which host resource it brokers — the \
+         broker is not started"
+    )
+}
+
+/// What the `socket` `raw` of a `[broker.<name>]` names: the endpoint of `tcp://host:port`, or a
+/// path on this machine, expanded with `home` and `runtime` as [`expand_bind_path`] does. The error
+/// is the load's warning for one that names neither, which the write gate refuses with
+/// ([`manage`]).
+fn broker_target(
+    name: &str,
+    raw: &str,
+    home: Option<&Path>,
+    runtime: Option<&Path>,
+) -> Result<BrokerTarget, String> {
+    if let Some(endpoint) = raw.strip_prefix("tcp://") {
+        return parse_tcp_endpoint(endpoint)
+            .map_err(|why| format!("`[broker.{name}] socket`: {why} — the broker is not started"));
+    }
+    let path = expand_bind_path(raw, home, runtime).map_err(|why| {
+        format!("`[broker.{name}] socket` cannot be resolved ({why}) — the broker is not started")
+    })?;
+    if !path.is_absolute() {
+        return Err(format!(
+            "`[broker.{name}] socket` is `{}`, which is neither an absolute path nor a \
+             `tcp://host:port` endpoint — the broker is not started",
+            path.display()
+        ));
+    }
+    Ok(BrokerTarget::Unix(path))
+}
+
 /// Turn the layered `[broker.<name>]` tables into the bindings a launch acts on.
 ///
 /// Fail-closed and named at every step: a table that binds no socket, and one whose socket does not
@@ -4749,58 +4813,20 @@ fn resolve_brokers(
     let mut out = Vec::new();
     for (name, table) in tables {
         warn_unknown_broker_keys(warnings, GLOBAL_CONFIG, &name, &table);
-        // The name reaches a filesystem path: a launch binds `<data>/broker/<pid>/<name>.sock`, and
-        // that is the one socket family under the data directory whose width a user chooses. The
-        // data-directory cap reserves a fixed budget for every family, so a name past this length
-        // would be approved here and then fail at `bind` with `sun_path` — a message about a socket
-        // for a mistake that is about a name. Refused per entry, so a config that also carries
-        // other brokers keeps them.
-        if name.len() > crate::store::BROKER_NAME_MAX {
-            warnings.push(format!(
-                "`[broker.{name}]` has a name of {} characters, more than the {} a broker name may \
-                 carry — its host socket would not fit the length the kernel allows. Shorten the \
-                 name; the broker is not started",
-                name.len(),
-                crate::store::BROKER_NAME_MAX
-            ));
+        if let Some(why) = broker_name_fault(&name) {
+            warnings.push(why);
             continue;
         }
         let Some(raw) = table.socket else {
-            warnings.push(format!(
-                "`[broker.{name}]` names no `socket`, so nothing says which host resource it \
-                 brokers — the broker is not started"
-            ));
+            warnings.push(broker_without_socket(&name));
             continue;
         };
-        // `tcp://host:port` names an endpoint; anything else is a path on this machine.
-        let socket = match raw.strip_prefix("tcp://") {
-            Some(endpoint) => match parse_tcp_endpoint(endpoint) {
-                Ok(target) => target,
-                Err(why) => {
-                    warnings.push(format!(
-                        "`[broker.{name}] socket`: {why} — the broker is not started"
-                    ));
-                    continue;
-                }
-            },
-            None => match expand_bind_path(&raw, home.as_deref(), runtime.as_deref()) {
-                Ok(p) if p.is_absolute() => BrokerTarget::Unix(p),
-                Ok(p) => {
-                    warnings.push(format!(
-                        "`[broker.{name}] socket` is `{}`, which is neither an absolute path nor \
-                         a `tcp://host:port` endpoint — the broker is not started",
-                        p.display()
-                    ));
-                    continue;
-                }
-                Err(why) => {
-                    warnings.push(format!(
-                        "`[broker.{name}] socket` cannot be resolved ({why}) — the broker is not \
-                         started"
-                    ));
-                    continue;
-                }
-            },
+        let socket = match broker_target(&name, &raw, home.as_deref(), runtime.as_deref()) {
+            Ok(target) => target,
+            Err(why) => {
+                warnings.push(why);
+                continue;
+            }
         };
         // The secret's sources are parsed here, where a bad reference is still a configuration
         // error rather than something that surfaces at the first frame. A broker whose secret does
