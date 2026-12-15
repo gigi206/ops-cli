@@ -1997,19 +1997,15 @@ fn admit_edit(
     }
 }
 
-/// The notes of an edit [`admit_edit`] let into the file at `path` that leaves it at fault
-/// elsewhere, which the write would otherwise pass over in silence: that the next write that
-/// repairs nothing is refused for it, or, when what is left is one value of the wrong type, which
-/// refuses no write, that the load drops it ([`introduced_drops`]).
+/// The notes of an edit [`admit_edit`] let into the file at `path` that leaves it at fault, which
+/// the write would otherwise pass over in silence: that the next write that repairs nothing is
+/// refused for it, or, when what is left is one value of the wrong type, which refuses no write,
+/// that the load drops it ([`introduced_drops`]), for a key written inside such a value too.
 fn left_at_fault(path: &Path, before: &str, doc: &DocumentMut, shape: ConfigShape) -> Vec<String> {
     if let Err(fault) = validate_layer(&doc.to_string(), doc, shape) {
         return vec![refused_as_it_stands(path, &fault)];
     }
-    let was = before.parse::<DocumentMut>().unwrap_or_default();
-    match read_layer(before, &was, shape) {
-        Ok(_) => Vec::new(),
-        Err(_) => introduced_drops(path, before, doc, shape),
-    }
+    introduced_drops(path, before, doc, shape)
 }
 
 /// The half of [`validate_layer`] that reads: `doc` parsed the way the loader parses a layer, with
@@ -2258,8 +2254,9 @@ fn beyond(of: Vec<String>, held: &[String], by: fn(&str) -> Cow<'_, str>) -> Vec
 /// the key ([`Written::ignored`]): the notes the write introduced ([`introduced_notes`]), then
 /// every notice that names the written key as ignored ([`written_key_notes`]), then the tables the
 /// load leaves out whole over the written key ([`table_notes`], compared with `doc` without the
-/// key), each once. The second say whether the key is ignored: a note that costs the key's table
-/// names a change in what the load reads.
+/// key), then what the file is left at fault for ([`left_at_fault`]), each once. The second say
+/// whether the key is ignored: a note that costs the key's table names a change in what the load
+/// reads.
 fn write_notes(
     path: &Path,
     existed: bool,
@@ -2277,12 +2274,12 @@ fn write_notes(
         )
     });
     let costly = costly.iter().map(|note| crate::diag::visible(note));
-    for note in carried.into_iter().chain(costly) {
+    let left = left_at_fault(path, before, doc, shape);
+    for note in carried.into_iter().chain(costly).chain(left) {
         if !notes.contains(&note) {
             notes.push(note);
         }
     }
-    notes.extend(left_at_fault(path, before, doc, shape));
     (notes, ignored)
 }
 
@@ -2312,9 +2309,11 @@ fn write_notes(
 /// for one read as nothing while bare: a project's `[network]` replaces the posture of the layer
 /// below, an `[app.<name>]` declares an app, and a file that was not there is a project config once
 /// trusted. A key that carries no note may still change what the load keeps: the loader drops a
-/// whole `contract` for a key it does not know, and says so with no unknown-key note. It holds
-/// because each notice named here says that a key is ignored and nothing more: a reporter whose key
-/// costs its table more than the key belongs to [`table_notes`], never among them.
+/// whole `contract` for a key it does not know, and says so with no unknown-key note. A key whose
+/// table the load drops without it, such as the `tcp` of a `ready`, is read, and a note for another
+/// key of that table, which the load gives only once it reads the table, is not the written key's.
+/// It holds because each notice named here says that a key is ignored and nothing more: a reporter
+/// whose key costs its table more than the key belongs to [`table_notes`], never among them.
 fn written_key_notes(
     path: &Path,
     existed: bool,
@@ -2344,6 +2343,9 @@ fn written_key_notes(
     let Some(without) = without_key(doc, key) else {
         return none;
     };
+    if !drops_beyond(&without, doc, shape).is_empty() {
+        return none;
+    }
     let unknown = |of: &DocumentMut| match (
         unknown_notes(path, before, of, shape),
         unknown_notes(path, before, &without, shape),
@@ -2388,12 +2390,15 @@ fn without_key(doc: &DocumentMut, key: &str) -> Option<DocumentMut> {
     Some(without)
 }
 
-/// The loader's note for the first table above a key's leaf (`segments`) that it does not know at
-/// all, or nothing when it knows each: the notes `doc` carries with that table emptied and not
-/// without it, so a note the table's content raises, or another key's, is not taken for its own.
-/// A layer's `[fs]` written into a bundle file is such a table, whatever it holds. Only a table
-/// whose own parents the file held before the write (`was`) counts: a table the write created
-/// above it is read, as `[network]` is in a layer, whatever it holds below.
+/// The loader's note for the first table above a key's leaf (`segments`) that it reads nothing of,
+/// or nothing when it reads each. One it does not know at all is such a table, whose note is the
+/// one `doc` carries with the table emptied and not without it, so a note the table's content
+/// raises, or another key's, is not taken for its own: a layer's `[fs]` written into a bundle file
+/// is one, whatever it holds. So is one it drops for its type ([`layer_drops`]), a `tasks_max`
+/// written as a table: the drop names the one value that is at fault where it can, and the table
+/// above it only where no key taken out of the table would have it read. Only a table whose own
+/// parents the file held before the write (`was`) counts: a table the write created above it is
+/// read, as `[network]` is in a layer, whatever it holds below.
 fn notes_above(
     path: &Path,
     before: &str,
@@ -2402,11 +2407,15 @@ fn notes_above(
     segments: &[String],
     shape: ConfigShape,
 ) -> Vec<String> {
+    let dropped = layer_drops(doc, shape);
     for depth in 1..segments.len() {
         if existing_parent(was, &segments[..depth - 1]).is_none() {
             break;
         }
         let table = super::schema::render_path(&segments[..depth]);
+        if let Some(drop) = dropped.iter().find(|drop| dropped_path(drop) == table) {
+            return vec![drop_note(path, doc, &table, drop, shape)];
+        }
         let (Some(bare), Some(emptied)) = (without_key(doc, &table), emptied_at(doc, &table))
         else {
             continue;
@@ -8477,6 +8486,14 @@ mod tests {
                 "ignoring `contract` — it names no `arg`",
             ),
         ];
+        let of_an_entry = [
+            r#"deb."d.e".typo"#,
+            "open.web.typo",
+            "service.s.enable.typo",
+            "secret.defaults.sops.typo",
+            "task.t.params.x.typo",
+            "app.my.open.web.typo",
+        ];
         for (key, value, note) in cases {
             let p = doc_at(tmp.path(), base);
             let written = set(&p, key, value).unwrap_or_else(|e| panic!("{key}: {e}"));
@@ -8492,6 +8509,11 @@ mod tests {
                 "{key}: {:?}",
                 written.notes
             );
+            // A key of an entry the file held is ignored whole; a bind is mounted without the key
+            // its table misspells.
+            if key == "binds" || of_an_entry.contains(&key) {
+                assert_eq!(written.ignored, key != "binds", "{key}");
+            }
             // The note is the one the load of the written file prints, a trusted project's.
             // It is the one warning that names the key.
             let said = said_by_load(&p);
@@ -11986,6 +12008,101 @@ mod tests {
         );
     }
 
+    /// A value of the wrong type the load drops on its own refuses no write, and a write of a key
+    /// inside it changes nothing a load reads: the write says that the load drops the value.
+    #[test]
+    fn a_write_inside_a_value_the_load_drops_says_so() {
+        let tmp = crate::testutil::TmpDir::new();
+        let layer = tmp.path().join(".sbx.toml");
+        let p = &layer;
+        for (head, at) in [
+            ("", "limits"),
+            ("[app.my]\ncmd = \"my\"\n", "app.my.limits"),
+        ] {
+            for write in ["set", "again", "unset"] {
+                std::fs::write(p, format!("{head}[{at}.tasks_max]\na = 1\nb = 2\n")).unwrap();
+                let key = format!("{at}.tasks_max.a");
+                let written = match write {
+                    "set" => set(p, &key, "5").map(|w| (w.notes, w.ignored)),
+                    "again" => {
+                        set(p, &key, "5").unwrap();
+                        set(p, &key, "6").map(|w| (w.notes, w.ignored))
+                    }
+                    _ => unset(p, &key).map(|w| (w.notes, w.ignored)),
+                };
+                let (notes, ignored) = written.unwrap();
+                assert!(ignored, "{write} {key}");
+                assert_eq!(notes.len(), 1, "{write} {key}: {notes:?}");
+                let says = format!("ignoring `{at}.tasks_max` (line ");
+                assert!(notes[0].contains(&says), "{write} {key}: {notes:?}");
+                // A write elsewhere leaves the value as it was, and does not name it again.
+                let elsewhere = set(p, "gpu", "true").unwrap();
+                assert!(
+                    elsewhere.notes.is_empty() && !elsewhere.ignored,
+                    "{write} {key}: {:?}",
+                    elsewhere.notes
+                );
+            }
+        }
+
+        // The key a table lacked to be read is read once written, whatever the table misspells.
+        for (text, key, value) in [
+            ("[flakes.f]\nflaek = \"x\"\n", "flakes.f.flake", "{ }"),
+            (
+                "[secret.defaults.sops]\nflie = \"a\"\n",
+                "secret.defaults.sops.file",
+                "a",
+            ),
+            (
+                "[secret.defaults.file]\ndri = \"/a\"\n",
+                "secret.defaults.file.dir",
+                "/a",
+            ),
+        ] {
+            std::fs::write(&layer, text).unwrap();
+            let repaired = set(&layer, key, value).unwrap();
+            assert!(!repaired.ignored, "{key}: {:?}", repaired.notes);
+            assert_eq!(repaired.notes.len(), 1, "{key}: {:?}", repaired.notes);
+            assert!(
+                repaired.notes[0].contains("ignoring unknown key"),
+                "{key}: {:?}",
+                repaired.notes
+            );
+        }
+        // One value of the wrong type is dropped by itself, so taking it out changes nothing.
+        for (text, key) in [
+            (
+                "[service.s]\ncmd = [\"true\"]\n[service.s.ready]\ntcp = 81\ntimeout = 5\n",
+                "service.s.ready.timeout",
+            ),
+            ("[open.web]\ncmd = [\"true\"]\nmode = 5\n", "open.web.mode"),
+            (
+                "[task.t]\ncmd = [\"echo\", \"{x}\"]\n\
+                 [task.t.params.x]\nmatch = \"a\"\nenum = 5\n",
+                "task.t.params.x.enum",
+            ),
+        ] {
+            std::fs::write(&layer, text).unwrap();
+            let taken = unset(&layer, key).unwrap();
+            assert!(
+                taken.ignored && taken.notes.is_empty(),
+                "{key}: {:?}",
+                taken.notes
+            );
+        }
+        let service = "[service.s]\ncmd = [\"true\"]\n[service.s.ready]\ntpc = 81\n";
+        std::fs::write(&layer, service).unwrap();
+        let other = set(&layer, "service.s.ready.timeout", "5s").unwrap();
+        assert!(other.ignored && other.notes.len() == 1, "{:?}", other.notes);
+        let repaired = set(&layer, "service.s.ready.tcp", "81").unwrap();
+        assert!(!repaired.ignored, "{:?}", repaired.notes);
+        assert!(
+            repaired.notes.iter().all(|n| n.contains("`tpc`")),
+            "{:?}",
+            repaired.notes
+        );
+    }
+
     /// `sbx fs deny|readonly` writes the same list `sbx config add fs.deny` does, and goes through
     /// the same gate. Without it, the mask would be committed, reported as added and (for a project
     /// file) re-trusted, and `apply_fs` would drop it at the next load — the user told a path is
@@ -12013,6 +12130,18 @@ mod tests {
             before,
             "a refused mask must leave the file byte-for-byte unchanged"
         );
+        // Over a file already at fault, the mask is refused for itself when it is at fault too.
+        let held = doc_at(tmp.path(), "[fs]\ndeny = [\"../held\"]\n");
+        match add_fs_mask(&held, None, FsList::Deny, "../brought") {
+            Err(ManageError::InvalidValue(_, why, _)) => {
+                assert!(
+                    why.contains("../brought") && !why.contains("../held"),
+                    "{why}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        let p = doc_at(tmp.path(), &before);
         // A mask the resolver honors is still written.
         assert_eq!(
             add_fs_mask(&p, None, FsList::Deny, "secrets/prod.key")
