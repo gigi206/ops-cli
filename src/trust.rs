@@ -845,8 +845,8 @@ pub(crate) fn state(store_dir: &Path, config_path: &Path) -> TrustState {
 /// a verdict that is never `Trusted`: `Untrusted` for the config itself, [`unverifiable_verdict`]'s
 /// for a covered file.
 pub(crate) fn state_with_inputs(store_dir: &Path, config_path: &Path) -> (TrustState, TrustInputs) {
-    let (verdict, inputs, _) = admission(store_dir, config_path);
-    (verdict, inputs)
+    let judged = admission(store_dir, config_path);
+    (judged.state, judged.inputs)
 }
 
 /// What one read of a config found, for a write admitted on it ([`admission`]).
@@ -867,39 +867,66 @@ impl ConfigRead {
     }
 }
 
+/// What one read of a config and of the files its trust covers says to a verb about to write it
+/// ([`admission`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Judged {
+    /// The trust verdict over what was read.
+    pub(crate) state: TrustState,
+    /// The covered files the verdict was computed over, as [`state_with_inputs`] hands them back.
+    pub(crate) inputs: TrustInputs,
+    /// What the read of the config itself found.
+    pub(crate) read: ConfigRead,
+    /// Why no trust can be recorded while the files stay as they are, and what repairs it: the
+    /// config, or a file its trust covers, is there and could not be read through the safety gate.
+    /// `sbx trust` refuses them for the same reason, so a refusal that sent the user there would
+    /// send them nowhere. Opens with the file, to follow "cannot trust".
+    pub(crate) untrustable: Option<String>,
+}
+
 /// [`state_with_inputs`], with what its one read of the config found, for a caller that admits a
 /// write on the verdict. Whether the file exists is answered by that same read, and the write that
 /// follows is held to it ([`crate::config::manage::admit_write`]): the project tree is writable
 /// from inside a cage, so a second look could answer for a file nobody admitted.
-pub(crate) fn admission(
-    store_dir: &Path,
-    config_path: &Path,
-) -> (TrustState, TrustInputs, ConfigRead) {
+pub(crate) fn admission(store_dir: &Path, config_path: &Path) -> Judged {
     let sbx_bytes = match crate::config::safety::read_safe_bytes(config_path) {
         Ok(b) => b,
+        // The mise files beside an absent config are covered by the trust of the one a write would
+        // create, so one that cannot be read is named here too.
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return (TrustState::Untrusted, Vec::new(), ConfigRead::Absent);
+            return Judged {
+                state: TrustState::Untrusted,
+                inputs: Vec::new(),
+                read: ConfigRead::Absent,
+                untrustable: mise_inputs_for(config_path).err().map(|e| e.to_string()),
+            };
         }
-        Err(_) => {
-            return (
-                unverifiable_verdict(store_dir, config_path),
-                Vec::new(),
-                ConfigRead::Unreadable,
-            );
+        Err(e) => {
+            return Judged {
+                state: unverifiable_verdict(store_dir, config_path),
+                inputs: Vec::new(),
+                read: ConfigRead::Unreadable,
+                untrustable: Some(format!("{e}; fix it or remove it")),
+            };
         }
     };
     let inputs = match trust_inputs_for(config_path, &sbx_bytes) {
         Ok(m) => m,
-        Err(_) => {
-            return (
-                unverifiable_verdict(store_dir, config_path),
-                Vec::new(),
-                ConfigRead::Bytes(sbx_bytes),
-            );
+        Err(e) => {
+            return Judged {
+                state: unverifiable_verdict(store_dir, config_path),
+                inputs: Vec::new(),
+                read: ConfigRead::Bytes(sbx_bytes),
+                untrustable: Some(e.to_string()),
+            };
         }
     };
-    let verdict = verdict_for_hash(store_dir, config_path, &content_hash(&sbx_bytes, &inputs));
-    (verdict, inputs, ConfigRead::Bytes(sbx_bytes))
+    Judged {
+        state: verdict_for_hash(store_dir, config_path, &content_hash(&sbx_bytes, &inputs)),
+        inputs,
+        read: ConfigRead::Bytes(sbx_bytes),
+        untrustable: None,
+    }
 }
 
 /// Record trust for `config_path` over the file as it is now, and every file its trust covers
@@ -2429,9 +2456,9 @@ mod tests {
         assert_eq!(state(store.path(), &cfg), TrustState::Trusted);
         std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o666)).unwrap();
         assert_eq!(state(store.path(), &cfg), TrustState::Changed);
-        let (verdict, inputs, read) = admission(store.path(), &cfg);
+        let judged = admission(store.path(), &cfg);
         assert_eq!(
-            (verdict, inputs, read),
+            (judged.state, judged.inputs, judged.read),
             (TrustState::Changed, Vec::new(), ConfigRead::Unreadable),
             "the write gate reads the same verdict, and still holds nothing it could bless"
         );

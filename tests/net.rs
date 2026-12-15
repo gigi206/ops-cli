@@ -4848,6 +4848,96 @@ fn a_command_a_note_or_a_read_recommends_reaches_its_file() {
     assert!(!project.exists(), "{edit}: the project was written");
 }
 
+/// A write that re-trusts the project config, refused because a file that trust covers cannot be
+/// read, names the file, what is wrong with it and its repair. It does not send the user to `sbx
+/// trust`, which refuses the file for the same reason. For the config itself and for a mise file
+/// beside a config that was approved, that never was, or that is not there yet; from each verb that
+/// re-trusts what it writes. Once the file is gone the same write meets the ordinary gate.
+#[test]
+fn a_write_over_a_file_no_trust_can_cover_names_the_file_and_not_sbx_trust() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let within = |cmd: &mut std::process::Command, at: &str| {
+        common::procs::output_within(cmd, std::time::Duration::from_secs(20))
+            .unwrap_or_else(|| panic!("{at}: still running after 20 s"))
+    };
+    let writes: [&[&str]; 6] = [
+        &["net", "deny", "e.test"],
+        &["net", "undeny", "e.test"],
+        &["fs", "deny", "x"],
+        &["proc", "deny", "x"],
+        &["net", "pending", "allow", "--all", "--save"],
+        &["config", "set", "gpu", "true", "--trust"],
+    ];
+    // The file at fault, what is wrong with it, the project config beside a mise file and whether
+    // it is approved, and whether the write passes once the file is gone.
+    for (file, wrong, config, approved, then) in [
+        (".sbx.toml", "not a regular file", None, false, true),
+        (".sbx.toml", "world-writable", None, false, true),
+        (
+            "mise.toml",
+            "not a regular file",
+            Some("gpu = false\n"),
+            true,
+            true,
+        ),
+        (
+            "mise.toml",
+            "not a regular file",
+            Some("gpu = false\n"),
+            false,
+            false,
+        ),
+        ("mise.toml", "not a regular file", None, false, true),
+    ] {
+        let fx = Project::new("net");
+        let at = format!("{file} {wrong}, beside {config:?}, approved: {approved}");
+        if let Some(text) = config {
+            fx.write_project(text);
+        }
+        if approved {
+            assert!(fx.run(&["trust", "--yes"]).status.success(), "{at}");
+        }
+        let path = fx.proj.path().join(file);
+        if wrong == "world-writable" {
+            std::fs::write(&path, "gpu = false\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        } else {
+            common::make_fifo(&path);
+        }
+        for write in writes {
+            let at = format!("{at}: {write:?}");
+            let out = within(&mut fx.cmd(write), &at);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{at}: {err}");
+            assert!(
+                err.contains(&format!("cannot trust {}: ", path.display()))
+                    && err.contains(wrong)
+                    && err.contains("fix it or remove it, then retry"),
+                "{at}: {err}"
+            );
+            assert!(
+                !err.contains("`sbx"),
+                "{at}: a command that cannot help: {err}"
+            );
+        }
+        if config.is_some() || file == ".sbx.toml" {
+            let mut edit = fx.cmd(&["config", "edit", "--trust", "--yes"]);
+            let out = within(edit.env("VISUAL", "true"), &at);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{at}: {err}");
+            assert!(
+                err.contains(wrong) && err.contains("fix that, then run `sbx trust "),
+                "{at}: {err}"
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
+        let out = within(&mut fx.cmd(writes[5]), &at);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), then, "{at}, once it is gone: {err}");
+        assert_eq!(err.contains("run `sbx trust "), !then, "{at}: {err}");
+    }
+}
+
 /// A config verb that meets a config file that is a FIFO ends rather than waiting for a writer:
 /// every read of it, the one a launch note compares and the one after an editor saved it as much
 /// as the write's own, goes through the safety gate, whose open does not block and which refuses a
@@ -4856,18 +4946,6 @@ fn a_command_a_note_or_a_read_recommends_reaches_its_file() {
 /// with a note naming the file as not a regular one, and a write is refused saying so.
 #[test]
 fn a_config_verb_does_not_wait_on_a_config_that_is_a_fifo() {
-    use std::os::unix::ffi::OsStrExt as _;
-    let mkfifo = |path: &std::path::Path| {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-        // SAFETY: `mkfifo` only creates a FIFO at the given path.
-        assert_eq!(
-            unsafe { libc::mkfifo(name.as_ptr(), 0o600) },
-            0,
-            "{}",
-            path.display()
-        );
-    };
     let rows: [(&str, &[&str]); 8] = [
         ("project", &["config", "set", "gpu", "true"]),
         ("project", &["config", "add", "fs.deny", "/x"]),
@@ -4885,7 +4963,7 @@ fn a_config_verb_does_not_wait_on_a_config_that_is_a_fifo() {
             "global" => fx.config_home.path().join("sbx/sbx.toml"),
             _ => fx.scratch().join("f.toml"),
         };
-        mkfifo(&fifo);
+        common::make_fifo(&fifo);
         let mut cmd = fx.cmd(args);
         if target == "file" {
             cmd.arg(&fifo);

@@ -236,12 +236,25 @@ fn admit_config_write(
     // Whether the config exists is answered by the read the verdict was computed over. The mise
     // files stay a read of their own: for an absent config the attested inputs are empty, so one
     // that appears or goes between the two reads can only leave a marker that no longer matches.
-    let (state, mise, read) = trust::admission(dir, path);
+    let trust::Judged {
+        state,
+        inputs: mise,
+        read,
+        untrustable,
+    } = trust::admission(dir, path);
     let has_mise = !trust::mise_files_for(path).is_empty();
     if trust_flag && !crate::local_save_permitted(read.exists(), state, has_mise) {
         // The config's path as each refusal names it: a line break in it is written out.
         let shown = diag::visible_path(path);
         let word = config::manage::path_word(path);
+        // Nothing to review and nothing to bless while a file the trust covers cannot be read: `sbx
+        // trust` and `sbx config edit --trust` meet the same refusal.
+        if let Some(why) = untrustable {
+            diag::error(&format!(
+                "sbx: config {verb}: cannot trust {why}, then retry"
+            ));
+            return Err(ExitCode::from(2));
+        }
         // A project with no config yet and a mise file beside it is a third case, and it names a
         // different file: `--trust` there would bless the mise file along with the one line sbx is
         // about to write. Saying the missing config "is not trusted" would point at the wrong file
@@ -1387,9 +1400,10 @@ fn record_trust(
                 Err(ExitCode::FAILURE)
             }
             TrustOutcome::Failed(e) => {
+                // What stopped this trust stops `sbx trust` as well while it stands.
                 diag::error(&format!("sbx: could not trust {e}"));
                 diag::hint(&format!(
-                    "       {saved} but does not apply; run `sbx trust {word}`"
+                    "       {saved} but does not apply; fix that, then run `sbx trust {word}`"
                 ));
                 Err(ExitCode::FAILURE)
             }
@@ -1779,7 +1793,7 @@ mod tests {
         trust::trust(&store, &path).expect("trust the starting config");
 
         // Admitted as the verb admits it, so the write is held to the file its gate read.
-        let (_, _, read) = trust::admission(&store, &path);
+        let read = trust::admission(&store, &path).read;
         let _admission = config::manage::admit_write(&path, read);
         let written = config::manage::set(&path, "network.stats", "false").expect("the write");
 

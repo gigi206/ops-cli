@@ -1585,13 +1585,10 @@ fn prune_stale_leaves_a_pool_alone_when_the_projects_apps_cannot_be_listed() {
 /// the tool sweep both read it; neither waits on it, and the pool is left alone.
 #[test]
 fn prune_stale_returns_when_the_activation_is_a_fifo() {
-    use std::os::unix::ffi::OsStrExt as _;
     let fx = fixture_with_a_leftover();
     let config = fx.app_home("demo-app").join(".config/mise/config.toml");
     std::fs::remove_file(&config).unwrap();
-    let name = std::ffi::CString::new(config.as_os_str().as_bytes()).unwrap();
-    // SAFETY: `mkfifo` only creates a FIFO at the given path.
-    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    common::make_fifo(&config);
 
     let mut child = fx
         .cmd(&["app", "prune", "demo-app", "--stale", "--yes"])

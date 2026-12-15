@@ -34,6 +34,21 @@ include!("../../src/testskip.rs");
 // of the suite does not clean.
 include!("../../src/testroot.rs");
 
+/// Create a FIFO at `path`, and the directories above it, with no writer: a reader that opens it
+/// without `O_NONBLOCK` waits for one for good.
+pub fn make_fifo(path: &std::path::Path) {
+    use std::os::unix::ffi::OsStrExt as _;
+    std::fs::create_dir_all(path.parent().expect("a path with a parent")).expect("its directory");
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("a path without NUL");
+    // SAFETY: `mkfifo` only creates a FIFO at the given NUL-terminated path.
+    assert_eq!(
+        unsafe { libc::mkfifo(name.as_ptr(), 0o600) },
+        0,
+        "mkfifo {}",
+        path.display()
+    );
+}
+
 /// The fixture root, reachable from a suite that builds its own command rather than going through
 /// [`sbx`]. The included definition is private to this module, and a second spelling of the root
 /// would put a suite's files where nothing else cleans them.

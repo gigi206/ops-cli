@@ -1170,10 +1170,12 @@ fn format_log_time(at_epoch_ms: u128) -> String {
 /// (see [`local_save_permitted`]). Telling that user their missing file "is not trusted" would name
 /// the wrong file and offer a command they cannot run.
 ///
-/// Both give way to a third, a config whose path can hold no trust
-/// ([`trust::records_trust_for`]): `sbx trust` refuses such a path, so the refusal names what
-/// edits the file without re-trusting it instead.
-fn local_save_refusal(path: &Path, exists: bool) -> String {
+/// Both give way to the two cases `sbx trust` refuses as well, where naming it would name a command
+/// that cannot run: a config whose path can hold no trust ([`trust::records_trust_for`]), whose
+/// refusal names what edits the file without re-trusting it instead, and one that cannot be read,
+/// or beside a file that cannot be ([`trust::Judged::untrustable`]), whose refusal names the file
+/// to repair.
+fn local_save_refusal(path: &Path, judged: &trust::Judged) -> String {
     if !trust::records_trust_for(path) {
         return format!(
             "{} can hold no trust, its path not being valid UTF-8, and a `--local` write \
@@ -1182,7 +1184,10 @@ fn local_save_refusal(path: &Path, exists: bool) -> String {
             diag::visible_path(path)
         );
     }
-    if !exists {
+    if let Some(why) = &judged.untrustable {
+        return format!("cannot trust {why}, then retry");
+    }
+    if !judged.read.exists() {
         let names = trust::mise_files_for(path)
             .iter()
             .filter_map(|p| p.file_name())
@@ -1274,17 +1279,17 @@ fn precheck_local_save(cwd: &Path) -> Result<(), (u8, String)> {
     // names why, so two reads straddling a file being created or removed would print a reason for a
     // state other than the one that was judged — "there is no config yet" against a path that now
     // has one, or the reverse.
-    let exists = path.exists();
+    let judged = trust::admission(&store, &path);
     if !local_save_permitted(
-        exists,
-        trust::state(&store, &path),
+        judged.read.exists(),
+        judged.state,
         !trust::mise_files_for(&path).is_empty(),
     ) {
         return Err((
             2,
             format!(
                 "{} (a `--local` save will not silently bless what you have not approved)",
-                local_save_refusal(&path, exists)
+                local_save_refusal(&path, &judged)
             ),
         ));
     }
@@ -1459,13 +1464,16 @@ fn open_rule_write<'a>(
         // same bytes, or the window between them is one an in-cage write can use. The mise files
         // beside the config stay a read of their own: for an absent config the attested inputs are
         // empty, so one that appears or goes in between can only leave a marker that does not match.
-        let (state, mise, read) = trust::admission(&store, &path);
-        let exists = read.exists();
-        if !local_save_permitted(exists, state, !trust::mise_files_for(&path).is_empty()) {
-            return Err((2, local_save_refusal(&path, exists)));
+        let judged = trust::admission(&store, &path);
+        if !local_save_permitted(
+            judged.read.exists(),
+            judged.state,
+            !trust::mise_files_for(&path).is_empty(),
+        ) {
+            return Err((2, local_save_refusal(&path, &judged)));
         }
-        let admission = config::manage::admit_write(&path, read);
-        Some((store, mise, admission))
+        let admission = config::manage::admit_write(&path, judged.read);
+        Some((store, judged.inputs, admission))
     } else {
         None
     };
@@ -2422,10 +2430,14 @@ mod tests {
             "a save that would bless a mise file the user never approved must be refused"
         );
         // The refusal names the bootstrap, not a trust state of a file that is not there.
-        let dir = crate::testutil::TmpDir::new();
+        let (dir, store) = (
+            crate::testutil::TmpDir::new(),
+            crate::testutil::TmpDir::new(),
+        );
         let config = dir.join(config::PROJECT_CONFIG);
         std::fs::write(dir.join("mise.toml"), b"[tools]\n").unwrap();
-        let said = local_save_refusal(&config, false);
+        let refusal = || local_save_refusal(&config, &trust::admission(store.path(), &config));
+        let said = refusal();
         assert!(
             said.contains("mise.toml") && said.contains("have not reviewed"),
             "the refusal must name the file it is really about: {said}"
@@ -2436,7 +2448,7 @@ mod tests {
         );
         // The existing-file arm is unchanged.
         std::fs::write(&config, b"").unwrap();
-        assert!(local_save_refusal(&config, true).contains("is not trusted"));
+        assert!(refusal().contains("is not trusted"));
     }
 
     #[test]
