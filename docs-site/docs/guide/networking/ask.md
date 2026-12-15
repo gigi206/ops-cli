@@ -117,6 +117,10 @@ whose path is not UTF-8 text can record no trust, so its `--save --local` is ref
 exit code 1, and `--all --save --local` refuses before it answers anything. A saved
 rule is scoped to a host; the id addresses one live session's destination.
 
+The project config is the one of the session you answer, as the session registry records it, and
+not that of the directory you run the command in. When the two differ, the line that reports the
+save names the file, and the commands a refused save recommends name it too.
+
 A saved rule goes through the same grammar as one you type at
 [`sbx net allow`](rules): a destination no rule can be written for is refused, with
 exit code 2 and nothing written, rather than saved as an entry the next launch would
