@@ -402,6 +402,7 @@ pub(super) fn config_set(args: &[OsString]) -> ExitCode {
             Ok(t) => t,
             Err(code) => return code,
         };
+    let launch = LaunchRefusals::before(&cwd, &path);
 
     match config::manage::set(&path, &key, val) {
         Ok(written) if written.outcome == config::manage::SetOutcome::Unchanged => {
@@ -422,6 +423,7 @@ pub(super) fn config_set(args: &[OsString]) -> ExitCode {
             for note in &written.notes {
                 diag::note(note);
             }
+            launch.note_introduced(&written.text);
             report_write_trust(
                 &path,
                 &key,
@@ -441,6 +443,100 @@ pub(super) fn config_set(args: &[OsString]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// What a launch from the working directory stops on, read before a write so the verb that writes
+/// can name each refusal its write adds ([`refusals_introduced`]).
+///
+/// The project config a launch from there reads is compared as its two contents resolved as
+/// approved ([`config::load_as`]), whatever its verdict: a write re-arms an approved file's gate,
+/// which the verb reports on its own, and a file not approved, or no longer, holds back its
+/// security fields, hiding what they stop once it is approved. Any other file is compared through
+/// the load a launch makes, so an app with no table of its own is weighed under the posture of the
+/// project the verb runs from.
+struct LaunchRefusals {
+    cwd: PathBuf,
+    /// Whether the write lands in the project config a launch from `cwd` reads.
+    project: bool,
+    /// What a launch stopped on before the write, or nothing when it could not be read.
+    before: Option<config::Resolved>,
+}
+
+impl LaunchRefusals {
+    /// Read what a launch from `cwd` stops on before a write to `path`.
+    fn before(cwd: &Path, path: &Path) -> Self {
+        let project_path = cwd.join(config::PROJECT_CONFIG);
+        let project = path == project_path
+            || matches!(
+                (std::fs::canonicalize(path), std::fs::canonicalize(&project_path)),
+                (Ok(a), Ok(b)) if a == b
+            );
+        let before = if project {
+            match std::fs::read(path) {
+                Ok(bytes) => Self::approved(cwd, &bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::approved(cwd, b""),
+                Err(_) => None,
+            }
+        } else {
+            Some(config::load(cwd))
+        };
+        LaunchRefusals {
+            cwd: cwd.to_path_buf(),
+            project,
+            before,
+        }
+    }
+
+    /// The configuration a launch from `cwd` resolves once its project config, holding `bytes`,
+    /// is approved.
+    fn approved(cwd: &Path, bytes: &[u8]) -> Option<config::Resolved> {
+        config::load_as(cwd, bytes, trust::TrustState::Trusted).ok()
+    }
+
+    /// Note each refusal a launch stops on once the file holds `written` that it did not stop on
+    /// before.
+    fn note_introduced(&self, written: &str) {
+        let Some(before) = &self.before else {
+            return;
+        };
+        let after = if self.project {
+            match Self::approved(&self.cwd, written.as_bytes()) {
+                Some(after) => after,
+                None => return,
+            }
+        } else {
+            config::load(&self.cwd)
+        };
+        for note in refusals_introduced(before, &after) {
+            diag::note(&note);
+        }
+    }
+}
+
+/// The launch refusals `after` carries that `before` did not, the configuration's own and each
+/// app's, in the words a launch prints them: an app's with its name before it. Counted rather than
+/// compared as sets, so a refusal standing twice after a write and once before it is one more.
+///
+/// A write the gate admits can still stop a launch through another file: a profile that starts
+/// using a bundle whose `deny` entries have no table to land in, or a bundle that gains one an app
+/// without a table relies on. Only a load of the configuration the write is read with sees it, so
+/// the verb that wrote names it rather than leave it to the launch it stops.
+fn refusals_introduced(before: &config::Resolved, after: &config::Resolved) -> Vec<String> {
+    use config::manage::notes_beyond;
+    let mut out = notes_beyond(after.refusals.clone(), before.refusals.clone());
+    for (name, app) in &after.apps {
+        let had = before
+            .apps
+            .get(name)
+            .map(|app| app.refusals.clone())
+            .unwrap_or_default();
+        out.extend(
+            notes_beyond(app.refusals.clone(), had)
+                .into_iter()
+                .map(|why| format!("app `{name}`: {why}")),
+        );
+    }
+    out
 }
 
 /// Which end of a list `config add`/`config rm` works on. The two verbs differ only in the call and
@@ -497,6 +593,7 @@ pub(super) fn config_list_edit(args: &[OsString], op: ListEdit) -> ExitCode {
             Ok(t) => t,
             Err(code) => return code,
         };
+    let launch = LaunchRefusals::before(&cwd, &path);
 
     let outcome = match op {
         ListEdit::Add => config::manage::add(&path, &key, entry),
@@ -516,6 +613,7 @@ pub(super) fn config_list_edit(args: &[OsString], op: ListEdit) -> ExitCode {
             for note in &written.notes {
                 diag::note(note);
             }
+            launch.note_introduced(&written.text);
             report_write_trust(
                 &path,
                 &key,
@@ -581,11 +679,13 @@ pub(super) fn config_unset(args: &[OsString]) -> ExitCode {
             Ok(t) => t,
             Err(code) => return code,
         };
+    let launch = LaunchRefusals::before(&cwd, &path);
 
     match config::manage::unset(&path, &key) {
         Ok(written) if written.outcome => {
             let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
             outln!("{}", render_config_write("unset", &key, &path, &pal));
+            launch.note_introduced(&written.text);
             report_write_trust(
                 &path,
                 &key,
@@ -981,6 +1081,7 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
         && store_dir
             .as_deref()
             .is_some_and(|d| trust::state(d, &path) == trust::TrustState::Trusted);
+    let launch = LaunchRefusals::before(&cwd, &path);
 
     let editor_os = editor_from(|key| std::env::var_os(key));
     let editor = editor_os.to_string_lossy();
@@ -1066,6 +1167,9 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
              nothing was trusted"
         ));
         return ExitCode::FAILURE;
+    }
+    if let Ok(saved) = std::fs::read_to_string(&path) {
+        launch.note_introduced(&saved);
     }
 
     if !gated {
@@ -1294,6 +1398,52 @@ fn strip_app_prefix(key: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A write names each launch refusal the configuration carries after it and did not before: an
+    /// app's with its name, as a launch prints it, and the configuration's own. A refusal that
+    /// stood before is not the write's, however many times it stands, one the write lifted is not
+    /// named, and a bundle whose entries only narrow stops nothing.
+    #[test]
+    fn a_write_names_the_launch_refusals_it_introduces() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let (home, data, state, proj) =
+            (TmpDir::new(), TmpDir::new(), TmpDir::new(), TmpDir::new());
+        let _cfg = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+        let _state = EnvVar::set("XDG_STATE_HOME", state.path());
+        let bundles = home.path().join("sbx/bundles");
+        std::fs::create_dir_all(&bundles).unwrap();
+        std::fs::write(bundles.join("b.toml"), "deny = [\"evil.example\"]\n").unwrap();
+        std::fs::write(bundles.join("c.toml"), "allow = [\"ok.example\"]\n").unwrap();
+        let load = |uses: &str| {
+            let text = format!("[app.my]\ncmd = [\"true\"]\nnetwork = \"allow\"\n{uses}");
+            config::load_as(
+                proj.path(),
+                text.as_bytes(),
+                crate::trust::TrustState::Trusted,
+            )
+            .expect("the project parses")
+        };
+        let (without, with) = (load(""), load("use = [\"b\"]\n"));
+        let said = refusals_introduced(&without, &with);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with("app `my`: uses a bundle whose `deny` entries (`evil.example`)"),
+            "{said:?}"
+        );
+        assert!(refusals_introduced(&with, &without).is_empty());
+        assert!(refusals_introduced(&with, &with).is_empty());
+        assert!(refusals_introduced(&without, &load("use = [\"c\"]\n")).is_empty());
+        let mut once = with.clone();
+        once.refusals.push("the configuration's own".into());
+        let mut twice = once.clone();
+        twice.refusals.push("the configuration's own".into());
+        assert_eq!(
+            refusals_introduced(&once, &twice),
+            ["the configuration's own"]
+        );
+    }
 
     /// A bare program name runs as itself; anything carrying a shell's grammar keeps the shell.
     ///

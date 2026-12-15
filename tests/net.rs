@@ -4425,3 +4425,130 @@ fn net_rules_holds_source_and_filter_to_the_shared_value_rule() {
         );
     }
 }
+
+/// A config write names each launch refusal it introduces, in the words a launch stops with,
+/// whichever verb writes and whichever file holds what stops it: `use` written into a profile, a
+/// `deny` entry added to a bundle an app with no table folds in, the table `unset` takes away, the
+/// file an editor saved, and `use` written into the app a project declares, approved, re-armed by
+/// an earlier write, never approved, or approved by the write itself: the stop its approval
+/// brings. A bundle that only narrows, and a write beside a stop that was already there, say
+/// nothing; nor does a write to a project repeat, as a refusal, the gate it re-arms.
+#[test]
+fn a_config_write_names_the_launch_refusal_it_introduces() {
+    const STOP: &str = "note: app `my`: uses a bundle whose `deny` entries (`evil.example`)";
+    const HELD: &str = "changed since it was trusted";
+    let profiled = |profile: &str, args: &[&str], stops: bool| {
+        let fx = Project::new("net");
+        fx.write_bundle("b", "deny = [\"evil.example\"]\n");
+        fx.write_bundle("c", "allow = [\"ok.example\"]\n");
+        fx.write_profile("my", profile);
+        let out = fx.run(args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?} over {profile:?}:\n{err}");
+        assert_eq!(
+            err.matches(STOP).count(),
+            usize::from(stops),
+            "{args:?} over {profile:?}:\n{err}"
+        );
+    };
+    let set_use = ["config", "set", "use", "[\"b\"]", "--app", "my", "-g"];
+    profiled("cmd = \"true\"\nnetwork = \"allow\"\n", &set_use, true);
+    profiled("cmd = \"true\"\n", &set_use, true);
+    profiled(
+        "cmd = \"true\"\nuse = [\"b\"]\n[network]\nmode = \"deny\"\n",
+        &["config", "unset", "network", "--app", "my", "-g"],
+        true,
+    );
+    profiled(
+        "cmd = \"true\"\nnetwork = \"allow\"\n",
+        &["config", "set", "use", "[\"c\"]", "--app", "my", "-g"],
+        false,
+    );
+    profiled(
+        "cmd = \"true\"\nnetwork = \"allow\"\nuse = [\"b\"]\n",
+        &["config", "set", "gpu", "true", "--app", "my", "-g"],
+        false,
+    );
+
+    let fx = Project::new("net");
+    fx.write_bundle("b", "packages = {}\n");
+    fx.write_profile("my", "cmd = \"true\"\nuse = [\"b\"]\n");
+    let out = fx.run_with_path(
+        &["config", "add", "deny", "evil.example", "-c"],
+        &fx.bundle_path("b"),
+        &[],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(err.matches(STOP).count(), 1, "{err}");
+
+    for (args, stops) in [
+        (&["config", "set", "app.my.use", "[\"b\"]"][..], true),
+        (
+            &["config", "set", "app.my.use", "[\"b\"]", "--trust"][..],
+            true,
+        ),
+        (&["config", "set", "gpu", "true"][..], false),
+        (
+            &["config", "set", "gpu", "true", "-c", ".sbx.toml"][..],
+            false,
+        ),
+    ] {
+        let fx = Project::new("net");
+        fx.write_bundle("b", "deny = [\"evil.example\"]\n");
+        fx.write_project("[app.my]\ncmd = \"true\"\nnetwork = \"allow\"\n");
+        assert!(fx.run(&["trust", "--yes", ".sbx.toml"]).status.success());
+        let out = fx.run(args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}:\n{err}");
+        assert_eq!(
+            err.matches(STOP).count(),
+            usize::from(stops),
+            "{args:?}:\n{err}"
+        );
+        assert!(!err.contains(HELD), "{args:?}:\n{err}");
+    }
+
+    // A project re-armed by an earlier write, and one never approved: the stop is the one its next
+    // approval brings.
+    for approved in [true, false] {
+        let fx = Project::new("net");
+        fx.write_bundle("b", "deny = [\"evil.example\"]\n");
+        fx.write_project("[app.my]\ncmd = \"true\"\nnetwork = \"allow\"\n");
+        if approved {
+            assert!(fx.run(&["trust", "--yes", ".sbx.toml"]).status.success());
+            assert!(fx.run(&["config", "set", "gpu", "true"]).status.success());
+        }
+        let out = fx.run(&["config", "set", "app.my.use", "[\"b\"]"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "approved {approved}:\n{err}");
+        assert_eq!(err.matches(STOP).count(), 1, "approved {approved}:\n{err}");
+        assert!(!err.contains(HELD), "approved {approved}:\n{err}");
+    }
+
+    // A project config created by an approved write, over the profile it amends.
+    let fx = Project::new("net");
+    fx.write_bundle("b", "deny = [\"evil.example\"]\n");
+    fx.write_profile("my", "cmd = \"true\"\nnetwork = \"allow\"\n");
+    let out = fx.run(&["config", "set", "app.my.use", "[\"b\"]", "--trust"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(err.matches(STOP).count(), 1, "{err}");
+
+    // The file an editor saved, through `config edit`.
+    let fx = Project::new("net");
+    fx.write_bundle("b", "deny = [\"evil.example\"]\n");
+    fx.write_profile("my", "cmd = \"true\"\nnetwork = \"allow\"\n");
+    let editor = fx.scratch().join("append-use");
+    std::fs::write(&editor, "#!/bin/sh\nprintf 'use = [\"b\"]\\n' >> \"$1\"\n").unwrap();
+    std::fs::set_permissions(&editor, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let out = fx
+        .cmd(&["config", "edit", "-c"])
+        .arg(fx.profile_path("my"))
+        .env("VISUAL", &editor)
+        .output()
+        .expect("spawn sbx");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(err.matches(STOP).count(), 1, "{err}");
+}

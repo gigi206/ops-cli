@@ -1736,7 +1736,7 @@ fn unknown_notes(
 
 /// The notes of `notes` that `held` does not account for, counted rather than compared as sets:
 /// one note can stand twice, and the second is still one more.
-fn notes_beyond(mut notes: Vec<String>, held: Vec<String>) -> Vec<String> {
+pub(crate) fn notes_beyond(mut notes: Vec<String>, held: Vec<String>) -> Vec<String> {
     for note in held {
         if let Some(at) = notes.iter().position(|n| *n == note) {
             notes.remove(at);
