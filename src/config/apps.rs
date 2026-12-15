@@ -561,7 +561,7 @@ fn resolve_app(
             &source,
             &app.folded,
             app.env,
-            false,
+            None,
         );
         apply_binds(&mut binds, None, &mut warnings, &source, app.binds);
         // The bundles this app names were folded under it at load, so this table already holds
@@ -791,7 +791,7 @@ fn resolve_app(
             &source,
             &app.folded,
             app.env,
-            !trusted,
+            (!trusted).then_some(state),
         );
         if !app.binds.is_empty() {
             if trusted {

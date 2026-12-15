@@ -1335,7 +1335,7 @@ impl Resolved {
             OVERRIDE_SOURCE,
             &load::FoldOrigin::NONE,
             env,
-            false,
+            None,
         );
 
         // `[open]` — merged by scheme, the override's handler winning. Carried rather than refused
@@ -2191,7 +2191,7 @@ fn resolve(
         GLOBAL_CONFIG,
         &load::FoldOrigin::NONE,
         global.env,
-        false,
+        None,
     );
     apply_binds(
         &mut binds,
@@ -2634,7 +2634,7 @@ fn resolve(
             PROJECT_CONFIG,
             &load::FoldOrigin::NONE,
             proj.env,
-            !trusted,
+            (!trusted).then_some(state),
         );
         // `binds` is a security field — honored only from a trusted project.
         if !proj.binds.is_empty() {
@@ -4508,9 +4508,10 @@ fn warn_l4_l7_conflicts(network: &NetworkPolicy, warnings: &mut Vec<String>) {
     }
 }
 
-/// Fold a layer's environment into `out`: drop a malformed key, drop a reserved
-/// key when `deny_reserved` (an untrusted or changed project), and upsert the rest
-/// so a later layer overrides an earlier one at the same key.
+/// Fold a layer's environment into `out`: drop a malformed key, refuse a reserved
+/// key for want of trust when `untrusted` carries the project's verdict ([`refuse_untrusted`]; a
+/// layer that may set one passes `None`), and upsert the rest so a later layer overrides an
+/// earlier one at the same key.
 fn apply_env(
     out: &mut Vec<(String, String)>,
     mut origin: Option<(Provenance, &mut BTreeMap<String, Provenance>)>,
@@ -4518,7 +4519,7 @@ fn apply_env(
     source: &str,
     folded: &load::FoldOrigin,
     env: BTreeMap<String, String>,
-    deny_reserved: bool,
+    untrusted: Option<TrustState>,
 ) {
     for (key, val) in env {
         let label = folded.label(source, load::Folded::Env, &key);
@@ -4527,11 +4528,13 @@ fn apply_env(
             warnings.push(format!("{source}: ignoring malformed env key `{key}`"));
             continue;
         }
-        if deny_reserved && is_reserved_env_key(&key) {
-            warnings.push(format!(
-                "{source}: ignoring reserved env key `{key}` \
-                 (an untrusted or changed project may not set it)"
-            ));
+        if let Some(state) = untrusted.filter(|_| is_reserved_env_key(&key)) {
+            refuse_untrusted(
+                warnings,
+                source,
+                &format!("reserved env key `{key}`"),
+                state,
+            );
             continue;
         }
         // Record the admitting layer at the upsert point — admission depends on the checks

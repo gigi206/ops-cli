@@ -65,7 +65,8 @@ when a config says it through `env` instead.
 ## The reserved-key denylist (untrusted only)
 
 From an **untrusted** project, `env` keys that could subvert your later interactive
-sessions are dropped. The denylist is the glibc `AT_SECURE` loader-control set plus a
+sessions are dropped, each with a warning that names `sbx trust`, like any other field
+held back for want of trust. The denylist is the glibc `AT_SECURE` loader-control set plus a
 few structural keys:
 
 - Loader control: `LD_*` (e.g. `LD_PRELOAD`, `LD_LIBRARY_PATH`), `NIX_LD` and every

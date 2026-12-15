@@ -5738,30 +5738,46 @@ fn an_unknown_bind_mode_hints_a_case_variant() {
     assert_eq!(bind_mode(Some("rw")), (true, None));
 }
 
+/// A reserved `env` key is dropped for want of trust, from a project's own table and from an app's,
+/// and said with the reason and the remedy every other field held back is given: the launch
+/// announces it as one of them. A key that is not reserved is applied, and every key is once the
+/// project is trusted.
 #[test]
 fn an_untrusted_project_cannot_set_reserved_env_keys() {
-    let r = resolve_no_plugins(
-        RawConfig::default(),
-        Some((
-            raw(
-                &[
-                    ("LD_PRELOAD", "/tmp/evil.so"),
-                    ("PATH", "/tmp/bin"),
-                    ("BASH_ENV", "/tmp/rc"),
-                    ("SAFE", "ok"),
-                ],
-                &[],
-            ),
-            TrustState::Untrusted,
-        )),
+    let env = "[env]\nLD_PRELOAD = \"/tmp/evil.so\"\nPATH = \"/tmp/bin\"\n\
+               BASH_ENV = \"/tmp/rc\"\nSAFE = \"ok\"\n";
+    let text = format!(
+        "{env}[app.my]\ncmd = \"x\"\n{}",
+        env.replace("[env]", "[app.my.env]")
     );
-    // the three reserved keys are refused, the ordinary one is kept
-    assert_eq!(get(&r.env, "LD_PRELOAD"), None);
-    assert_eq!(get(&r.env, "PATH"), None);
-    assert_eq!(get(&r.env, "BASH_ENV"), None);
-    assert_eq!(get(&r.env, "SAFE"), Some("ok"));
-    assert_eq!(r.warnings.len(), 3, "one warning per refused key");
-    assert!(r.warnings.iter().all(|w| w.contains("reserved env key")));
+    for (state, reason) in [
+        (TrustState::Untrusted, "untrusted — run `sbx trust`"),
+        (
+            TrustState::Changed,
+            "changed since it was trusted — re-run `sbx trust`",
+        ),
+    ] {
+        let project: RawConfig = toml::from_str(&text).unwrap();
+        let r = resolve_no_plugins(RawConfig::default(), Some((project, state)));
+        let app = &r.apps["my"];
+        for (source, env, warnings) in [
+            (PROJECT_CONFIG, &r.env, &r.warnings),
+            (".sbx.toml [app.my]", &app.env, &app.warnings),
+        ] {
+            assert_eq!(env, &[("SAFE".to_string(), "ok".to_string())], "{source}");
+            let wanted = ["BASH_ENV", "LD_PRELOAD", "PATH"]
+                .map(|key| format!("{source}: ignoring reserved env key `{key}` ({reason})"));
+            assert_eq!(warnings, &wanted);
+            assert!(warnings.iter().all(|w| super::is_trust_drop(w)), "{source}");
+        }
+    }
+    let project: RawConfig = toml::from_str(&text).unwrap();
+    let r = resolve_no_plugins(RawConfig::default(), Some((project, TrustState::Trusted)));
+    let app = &r.apps["my"];
+    for (env, warnings) in [(&r.env, &r.warnings), (&app.env, &app.warnings)] {
+        assert_eq!(env.len(), 4, "a trusted one sets them all: {env:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
 }
 
 /// The three routes to running code that do not name a startup file: a command the tool runs, a
@@ -14168,13 +14184,20 @@ fn a_warning_is_a_trust_drop_by_its_close_not_by_a_value_it_quotes() {
         }
     }
 
-    let project = "binds = [\"/etc\"]\ngpu = true\n[broker.gpg-agent]\n[plugin.demo]\n";
+    let project = "binds = [\"/etc\"]\ngpu = true\nenv.PATH = \"/x\"\n\
+                   [broker.gpg-agent]\n[plugin.demo]\n";
     for state in [TrustState::Untrusted, TrustState::Changed] {
         let r = resolve_no_plugins(
             RawConfig::default(),
             Some((toml::from_str(project).unwrap(), state)),
         );
-        for field in ["bind(s)", "`gpu` posture", "`[broker.*]`", "`[plugin.*]`"] {
+        for field in [
+            "bind(s)",
+            "`gpu` posture",
+            "env key `PATH`",
+            "`[broker.*]`",
+            "`[plugin.*]`",
+        ] {
             let Some(w) = r.warnings.iter().find(|w| w.contains(field)) else {
                 panic!(
                     "{state:?}: `{field}` is dropped and named: {:#?}",
@@ -14638,9 +14661,7 @@ fn a_field_is_called_free_exactly_where_an_untrusted_project_applies_it() {
         let project: RawConfig = toml::from_str(&text).unwrap_or_else(|e| panic!("{key}: {e}"));
         let r = resolve_no_plugins(RawConfig::default(), Some((project, TrustState::Untrusted)));
         let said: Vec<&String> = r.warnings.iter().chain(&r.apps["my"].warnings).collect();
-        let dropped = said
-            .iter()
-            .any(|w| super::is_trust_drop(w) || w.contains("ignoring reserved env key"));
+        let dropped = said.iter().any(|w| super::is_trust_drop(w));
         let segments = super::manage::split_key(key).unwrap();
         assert_eq!(
             super::applies_untrusted(&segments),
