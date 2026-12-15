@@ -205,6 +205,13 @@ pub(crate) enum ManageError {
     /// create an inert one, so `sbx config rm` takes it out as `sbx net unallow|undeny|unmute` and
     /// `sbx proc unallow|undeny` do.
     UseRuleVerb(String, String),
+    /// `set` or `add` (the verb it carries) was aimed at a key under `app.<name>` of the global
+    /// config, which reads no inline app: the loader ignores such a table whole
+    /// ([`super::load::merge_profile_apps`]), since a global app lives as a profile file, so the
+    /// write would report success and change nothing a launch reads. The command that writes the
+    /// profile is named instead. Taking such a key out is not refused: it is the repair the
+    /// loader's warning names.
+    GlobalInlineApp(String, &'static str),
     /// The value would make the whole layer unparseable (a type the schema rejects), so the write
     /// was refused rather than committed — a committed invalid layer is silently dropped at load.
     /// It carries what to do instead ([`Retry`]), which the verb that refused it chooses.
@@ -522,6 +529,37 @@ impl std::fmt::Display for ManageError {
                 k = crate::diag::visible(k),
                 word = command_key(k, "")
             ),
+            ManageError::GlobalInlineApp(key, verb) => {
+                let segments = split_key(key).unwrap_or_default();
+                let name = segments.get(1).map(String::as_str).unwrap_or_default();
+                let table = super::schema::render_path(&segments[..segments.len().min(2)]);
+                write!(
+                    f,
+                    "{k} would write an inline [{table}] into the global config, which the loader \
+                     ignores whole — a global app lives as a profile file",
+                    k = crate::diag::visible(key),
+                    table = crate::diag::visible(&table)
+                )?;
+                if !super::is_valid_app_name(name) {
+                    return write!(f, " under {}/; nothing was written", super::PROFILES_DIR);
+                }
+                write!(f, ", {}/{name}.toml", super::PROFILES_DIR)?;
+                let rest = super::schema::render_path(segments.get(2..).unwrap_or_default());
+                let command = match rule_list_verb(key) {
+                    Some(rule_verb) => Some(format!("sbx {rule_verb} <rule> -g")),
+                    // A name the loader admits is one word to a shell as it stands.
+                    None if !rest.is_empty() => Some(format!(
+                        "sbx config {verb} {} {} --app {name} -g",
+                        command_key(&rest, ""),
+                        if *verb == "add" { "<entry>" } else { "<value>" },
+                    )),
+                    None => None,
+                };
+                if let Some(command) = command {
+                    write!(f, ", which `{command}` writes")?;
+                }
+                write!(f, "; nothing was written")
+            }
             ManageError::InvalidValue(key, detail, retry) => {
                 let k = crate::diag::visible(key);
                 write!(
@@ -722,6 +760,13 @@ pub(crate) fn keys_for(
     let Ok(doc) = read_or_empty(path) else {
         return Vec::new();
     };
+    // `set` and `add` refuse a key of an inline app in the global config
+    // ([`ManageError::GlobalInlineApp`]), so none is offered to them there.
+    let refused = |key: &str| {
+        matches!(verb, KeyVerb::Set | KeyVerb::Add)
+            && split_key(key).is_ok_and(|segments| names_inline_app(&segments))
+            && super::load::is_global_config(path)
+    };
     let root = match under {
         None => Some(doc.as_table() as &dyn TableLike),
         Some(table) => split_key(table)
@@ -751,7 +796,7 @@ pub(crate) fn keys_for(
                 Some(table) => format!("{table}.{key}"),
                 None => key.clone(),
             };
-            if offered && takes(verb, &whole(), item) {
+            if offered && takes(verb, &whole(), item) && !refused(&whole()) {
                 keys.push(key.clone());
             }
             let leads_in = start
@@ -832,6 +877,22 @@ pub(crate) enum SetOutcome {
     Unchanged,
 }
 
+/// Refuse a write of `key` into `path` when the key is under `app.<name>` and the file is the
+/// global config ([`ManageError::GlobalInlineApp`]), whichever scope named it: `-g`, or `-c` with
+/// the global config's path, which `--app <name>` addresses inline.
+fn refuse_global_inline_app(path: &Path, key: &str, verb: &'static str) -> Result<(), ManageError> {
+    let segments = split_key(key)?;
+    if names_inline_app(&segments) && super::load::is_global_config(path) {
+        return Err(ManageError::GlobalInlineApp(key.to_string(), verb));
+    }
+    Ok(())
+}
+
+/// Whether a key's `segments` lead under `app.<name>`, an inline app's table.
+fn names_inline_app(segments: &[String]) -> bool {
+    segments.len() >= 2 && segments[0] == "app"
+}
+
 /// Set a value at a dotted key, preserving the rest of the file. Creates the file and any
 /// intermediate tables as needed. Reports what it did as a [`SetOutcome`], and hands back the
 /// document text so a caller that re-trusts attests to it ([`Written`]); a value the file already
@@ -847,6 +908,7 @@ pub(crate) enum SetOutcome {
 /// reverting to open egress), so this fails closed and loud rather than reporting success over a
 /// broken file.
 pub(crate) fn set(path: &Path, key: &str, val: &str) -> Result<Written<SetOutcome>, ManageError> {
+    refuse_global_inline_app(path, key, "set")?;
     let writing = hold_for_write(path)?;
     let (mut doc, existed) = read_existing(path)?;
     // Rendered rather than read off disk, so the comparison below asks the question that matters —
@@ -949,6 +1011,7 @@ fn commit(
 /// (paths, hosts, syscall tokens, key names) except `forward` (ports) and `binds` (which also takes
 /// tables) — the layer validation catches the mismatch and refuses, rather than this guessing.
 pub(crate) fn add(path: &Path, key: &str, entry: &str) -> Result<Written<bool>, ManageError> {
+    refuse_global_inline_app(path, key, "add")?;
     if let Some(verb) = rule_list_verb(key) {
         return Err(ManageError::UseRuleVerb(key.to_string(), verb));
     }
@@ -6080,6 +6143,130 @@ mod tests {
             err.to_string().contains("network holds a single value"),
             "{err}"
         );
+    }
+
+    /// A key under `app.<name>` is refused in the global config, which reads no inline app, and the
+    /// refusal names the command that writes the app's profile instead, which writes the key there.
+    /// The same key in a project's layer is written, taking an inline app out of the global config
+    /// stays open, and completion offers each verb there the keys it takes.
+    #[test]
+    fn a_key_of_an_inline_app_is_refused_in_the_global_config() {
+        let _lock = crate::testutil::env_lock();
+        let home = crate::testutil::TmpDir::new();
+        let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let global = home.path().join("sbx/sbx.toml");
+        let project = home.path().join("proj/.sbx.toml");
+        // The words a shell splits a command into, its placeholders filled first.
+        let words = |cmd: &str| -> Vec<String> {
+            let filled = ["<value>", "<entry>", "<rule>"]
+                .iter()
+                .fold(cmd.to_string(), |text, p| {
+                    text.replace(p, &p[1..p.len() - 1])
+                });
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!("printf '%s\\n' {filled}"))
+                .output()
+                .expect("/bin/sh runs");
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .map(String::from)
+                .collect()
+        };
+        let write = |verb: &str, path: &Path, key: &str, value: &str| match verb {
+            "set" => set(path, key, value).map(drop),
+            _ => add(path, key, value).map(drop),
+        };
+        // The verb, key and value refused, and the command the refusal names.
+        let rows = [
+            (
+                "set",
+                "app.my.network.mode",
+                "ask",
+                Some("sbx config set network.mode <value> --app my -g"),
+            ),
+            (
+                "add",
+                "app.my.binds",
+                "/opt",
+                Some("sbx config add binds <entry> --app my -g"),
+            ),
+            (
+                "set",
+                r#"app."my.app".gpu"#,
+                "true",
+                Some("sbx config set gpu <value> --app my.app -g"),
+            ),
+            (
+                "add",
+                "app.my.network.allow",
+                "x.example",
+                Some("sbx net allow -a my <rule> -g"),
+            ),
+            // A rest a shell would split is quoted whole.
+            (
+                "set",
+                r#"app.my.secret."h.example".from"#,
+                "env://X",
+                Some(r#"sbx config set 'secret."h.example".from' <value> --app my -g"#),
+            ),
+            ("set", "app.my", "x", None),
+            ("set", r#"app."a/b".gpu"#, "true", None),
+        ];
+        for (verb, key, value, command) in rows {
+            let err = write(verb, &global, key, value).unwrap_err();
+            assert!(
+                matches!(err, ManageError::GlobalInlineApp(..)),
+                "{key}: {err}"
+            );
+            assert!(!global.exists(), "{key}: nothing is written");
+            let shown = err.to_string();
+            let Some(command) = command else {
+                assert!(!shown.contains("`sbx"), "{key}: {shown}");
+                continue;
+            };
+            assert!(shown.contains(&format!("`{command}`")), "{key}: {shown}");
+            let said = words(command);
+            if said[1] == "config" {
+                // What `--app <name> -g` writes: the app's profile, the key as it is.
+                let profile = super::super::profile_path(&said[6]).unwrap();
+                write(verb, &profile, &said[3], value).unwrap();
+                let doc: DocumentMut = std::fs::read_to_string(&profile).unwrap().parse().unwrap();
+                let held = split_key(&said[3])
+                    .unwrap()
+                    .iter()
+                    .try_fold(doc.as_item(), |item, segment| item.get(segment.as_str()))
+                    .is_some();
+                assert!(held, "{command}");
+            }
+            if verb == "set" || key.ends_with("binds") {
+                write(verb, &project, key, value).unwrap_or_else(|e| panic!("{key}: {e}"));
+            }
+        }
+        // Taking an inline app out of the global config stays open, and a key of the layer itself
+        // is written beside one.
+        std::fs::write(&global, "[app.my]\ncmd = \"x\"\nbinds = [\"/opt\"]\n").unwrap();
+        set(&global, "gpu", "true").unwrap();
+        set(&global, "network.mode", "deny").unwrap();
+        // The table every app shares is not an inline app, whatever the global config makes of it.
+        let shared = set(&global, "apps.share_install_pools", "true");
+        assert!(
+            !matches!(shared, Err(ManageError::GlobalInlineApp(..))),
+            "{shared:?}"
+        );
+        // Completion offers `set` and `add` none of the keys they refuse there, and the two verbs
+        // that take an inline app out the keys they take.
+        let offered = |path: &Path, verb| keys_for(path, None, verb, "app.");
+        assert!(offered(&global, KeyVerb::Set).is_empty());
+        assert!(offered(&global, KeyVerb::Add).is_empty());
+        assert_eq!(offered(&global, KeyVerb::Remove), ["app.my.binds"]);
+        assert!(offered(&global, KeyVerb::Unset).contains(&"app.my.cmd".to_string()));
+        std::fs::copy(&global, &project).unwrap();
+        assert!(offered(&project, KeyVerb::Set).contains(&"app.my.cmd".to_string()));
+        assert_eq!(offered(&project, KeyVerb::Add), ["app.my.binds"]);
+        assert!(remove(&global, "app.my.binds", "/opt").unwrap().outcome);
+        assert!(unset(&global, "app.my").unwrap().outcome);
     }
 
     #[test]
