@@ -883,6 +883,7 @@ fn bundle_import(args: &[OsString]) -> ExitCode {
             &replaced.kept,
         ));
     }
+    installed.warn_of_faults(&bytes);
     let imported = std::collections::BTreeMap::from([(name, bundle)]);
     if let Some(note) = granting_note(&imported) {
         diag::warn(&note);

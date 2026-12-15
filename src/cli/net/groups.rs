@@ -310,16 +310,13 @@ pub(super) fn net_groups_import(args: &[OsString]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let entries = match config::validate_group_file(&bytes) {
-        Ok(e) => e,
-        Err(e) => {
-            diag::error(&format!(
-                "sbx: net groups import: {} is not a valid group file: {e}",
-                diag::visible_path(&parsed.file)
-            ));
-            return ExitCode::from(2);
-        }
-    };
+    if let Err(e) = config::validate_group_file(&bytes) {
+        diag::error(&format!(
+            "sbx: net groups import: {} is not a valid group file: {e}",
+            diag::visible_path(&parsed.file)
+        ));
+        return ExitCode::from(2);
+    }
     let Some(dir) = config::net_groups_dir() else {
         diag::error("sbx: cannot locate the config directory (set $HOME or $XDG_CONFIG_HOME)");
         return ExitCode::FAILURE;
@@ -346,14 +343,7 @@ pub(super) fn net_groups_import(args: &[OsString]) -> ExitCode {
             &replaced.kept,
         ));
     }
-    // Import is the one moment the user consciously brings in someone else's data, so flag any
-    // entry that will not resolve (a malformed or nested one) right here — the same inspect-time
-    // check `sbx net groups <name>` applies — rather than let it surface only at the next launch.
-    if entries.iter().any(|e| net_group_entry_issue(e).is_some()) {
-        diag::warn(&format!(
-            "some entries will not resolve in `{name}` — inspect with `sbx net groups {name}`"
-        ));
-    }
+    installed.warn_of_faults(&bytes);
     ExitCode::SUCCESS
 }
 

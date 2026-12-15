@@ -569,6 +569,20 @@ pub(crate) struct Installed {
     pub(crate) replaced: Option<ReplacedFile>,
 }
 
+impl Installed {
+    /// Warn of what `bytes`, the ones installed, hold that a launch will not read as written
+    /// ([`crate::config::manage::import_notes`]), each command the warning recommends reaching the
+    /// installed file. Said by every import, of every file it installs: the file is another
+    /// author's, and nothing else reads it before a launch does.
+    pub(crate) fn warn_of_faults(&self, bytes: &[u8]) {
+        use crate::config::manage::{Reach, Scope, import_notes};
+        let reach = Reach::of(&Scope::File(self.dest.clone()), None, &self.dest);
+        for note in import_notes(&self.dest, bytes) {
+            diag::warn(&reach.commands_in(&note));
+        }
+    }
+}
+
 /// Install `bytes` as `<dir>/<name>.toml` — the write behind `sbx app import`, `sbx bundle import`
 /// and `sbx net groups import`. The three differ only in the directory they write to and in what a
 /// message calls the file, so the write itself has one definition; `noun` is that word.

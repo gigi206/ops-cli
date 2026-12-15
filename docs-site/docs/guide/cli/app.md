@@ -293,6 +293,10 @@ A group referenced by a **bundle** rather than by the profile is reported by
 `sbx bundle import` instead: a profile resolves nothing from disk, so it cannot see into the
 bundle its `use` names.
 
+The import warns as well of what a launch will not read in the profile itself, as
+[`sbx bundle import`](bundle#sbx-bundle-import) does of a bundle, and `--with-deps` does so for
+each file it writes.
+
 ### Importing what it references, in one gesture
 
 `--with-deps` follows those references instead of naming them, taking each from the file

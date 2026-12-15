@@ -2329,6 +2329,42 @@ fn what_an_import_quotes_stays_on_its_line() {
     }
 }
 
+/// Every import says what it found wrong in each file it installed, the ones `--with-deps` wrote
+/// included, and the command it recommends reaches that file. The import itself goes through: the
+/// file is the one its author wrote, and nothing it holds is applied before a launch reads it.
+#[test]
+fn every_import_says_what_a_launch_will_not_read_of_the_file_it_installed() {
+    let faulty = "allow = [\"@demo-lane\", \"bad!!!\"]\n[packages]\ntool = \"nix:hello\"\n";
+    let fx = Project::new("app");
+    fx.catalogue("net-groups", "demo-lane", "entries = [\"bad!!!\"]\n");
+    let bundle = fx.catalogue("bundle", "demo-tool", faulty);
+    let profile = fx.catalogue(
+        "app",
+        "demo-app",
+        "cmd = \"demo\"\nuse = [\"demo-tool\"]\nhome_scope = \"bogus\"\n",
+    );
+    // What names the file at fault, then the command that repairs it, by the file it names.
+    let says = |err: &str, file: &Path| {
+        let file = file.display();
+        err.contains(&format!("{file} is refused as it stands"))
+            && err.contains(&format!("`sbx config unset <key> -c {file}`"))
+    };
+    let out = fx.run_with_path(&["app", "import"], &profile, &["--with-deps"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(says(&err, &fx.profile_path("demo-app")), "{err}");
+    assert!(says(&err, &fx.bundle_path("demo-tool")), "{err}");
+    assert!(
+        err.contains("some entries will not resolve in `demo-lane`"),
+        "{err}"
+    );
+
+    let out = fx.run_with_path(&["bundle", "import"], &bundle, &["--as", "by-hand"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(says(&err, &fx.bundle_path("by-hand")), "{err}");
+}
+
 /// `--with-deps` is the opt-in half of the same finding: instead of naming what is missing, the
 /// import follows the reference and merges it. It writes into the file the user maintains by hand,
 /// which is why it is a flag and not the default.

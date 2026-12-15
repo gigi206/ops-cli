@@ -656,6 +656,7 @@ fn app_import(args: &[OsString]) -> ExitCode {
             &replaced.kept,
         ));
     }
+    installed.warn_of_faults(&bytes);
     // A profile is NOT self-contained, and what it is short of is not only a bundle. Both kinds of
     // reference resolve against the global config, both are silent at launch in the way that matters
     // (an absent tool, a dropped egress rule), and import is the moment to act on it or say so — it
@@ -865,6 +866,7 @@ fn write_deps(plan: &DepPlan, planned: &[DepWrite<'_>]) -> Result<(), ExitCode> 
             "imported {noun} `{name}` into {}",
             diag::visible_path(&installed.dest)
         );
+        installed.warn_of_faults(bytes);
     }
     // The grant belongs to the bytes, not to the verb that wrote them: this is the one import where
     // a reader did not name the bundle themselves, so it is the one where an unannounced credential

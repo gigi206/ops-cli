@@ -2258,6 +2258,47 @@ fn at_key(fault: &str, key: &str) -> bool {
 const REPAIR_AS_IT_STANDS: &str =
     "`sbx config unset <key>` takes the value at fault out, and `sbx config edit` changes it";
 
+/// What is said of the file at `path`, just written whole, that the gate refuses for `detail`.
+fn refused_as_it_stands(path: &Path, detail: &str) -> String {
+    format!(
+        "{} is refused as it stands ({detail}): every write of another key to it stops until that \
+         is repaired; {REPAIR_AS_IT_STANDS}",
+        crate::diag::visible_path(path)
+    )
+}
+
+/// What an import notes of the file it installed at `path`, one of `apps/`, `bundles/` or
+/// `net-groups/`, holding `installed`: the fault a key-writing verb would refuse the file for
+/// ([`validate_layer`]), which a launch drops or stops on, or, for a file it would write to, the
+/// keys the load ignores ([`unknown_notes`]). An import copies the bytes verbatim and refuses only
+/// a file of another kind, so nothing else says it of a file its user did not write. A group's
+/// fault is one of its entries, each shown with its reason by the verb the note names. A profile's
+/// ignored `contract` is left to the posture the import prints ([`super::validate_profile`]).
+pub(crate) fn import_notes(path: &Path, installed: &[u8]) -> Vec<String> {
+    let shape = super::load::config_shape(path);
+    let Ok(text) = std::str::from_utf8(installed) else {
+        return Vec::new();
+    };
+    let Ok(doc) = text.parse::<DocumentMut>() else {
+        return Vec::new();
+    };
+    match validate_layer(text, &doc, shape) {
+        Ok(()) => unknown_notes(path, text, &doc, shape)
+            .unwrap_or_default()
+            .iter()
+            .map(|note| crate::diag::visible(note))
+            .collect(),
+        Err(_) if shape == ConfigShape::Group => {
+            let name =
+                crate::diag::visible(&path.file_stem().unwrap_or_default().to_string_lossy());
+            vec![format!(
+                "some entries will not resolve in `{name}` — inspect with `sbx net groups {name}`"
+            )]
+        }
+        Err(detail) => vec![refused_as_it_stands(path, &detail)],
+    }
+}
+
 /// What `sbx config edit` notes of the file an editor left at `path`, holding `saved` where it held
 /// `before`: what a key-writing verb would say of it, so a file saved by hand is held to what `set`
 /// says of a file rather than to nothing.
@@ -2295,12 +2336,11 @@ pub(crate) fn edit_notes(
                     .ok()
                     .and_then(|was| validate_layer(before, &was, shape).err())
                     .is_some_and(|was| fault_of(&was) == fault_of(&detail));
-                let file = crate::diag::visible_path(path);
-                let refusal = format!(
-                    "{file} is refused as it stands ({detail}): every write of another key to it \
-                     stops until that is repaired; {REPAIR_AS_IT_STANDS}"
-                );
-                (refusal, held, fault_marks(&detail))
+                (
+                    refused_as_it_stands(path, &detail),
+                    held,
+                    fault_marks(&detail),
+                )
             }
         },
         Err(e) => {
@@ -8900,6 +8940,126 @@ mod tests {
             "{:?}",
             written.notes
         );
+    }
+
+    /// An import says of the file it installed what the next write to that file would be refused
+    /// for, and of a file that write would go through the keys the load ignores, with one of each
+    /// family the gate judges: a rule, a credential group, a secret, a task, a fixed-set value. A
+    /// group's fault is named by the verb that shows each entry with its reason. The `contract` a
+    /// profile is launched without is left to the posture the import prints. Nothing is said of a
+    /// file of the shipped catalogue.
+    #[test]
+    fn an_import_says_what_the_next_write_to_its_file_is_refused_for() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let sbx = home.path().join("sbx");
+        let notes_of = |dir: &str, text: &str| {
+            let p = sbx.join(dir).join("x.toml");
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, text).unwrap();
+            let notes = import_notes(&p, text.as_bytes());
+            let next = if dir == "net-groups" {
+                add(&p, "entries", "next.test").map(|_| ())
+            } else {
+                set(&p, "env.NEXT", "1").map(|_| ())
+            };
+            (p, notes, next)
+        };
+        for (dir, text, fault) in [
+            ("bundles", "allow = [\"bad!!!\"]\n", "bad!!!"),
+            ("bundles", "deny = [\"bad!!!\"]\n", "bad!!!"),
+            (
+                "bundles",
+                "shared_credential = [[\"only.test\"]]\n",
+                "only.test",
+            ),
+            ("bundles", "[secret.\"h.test\"]\nheader = \"X\"\n", "h.test"),
+            (
+                "bundles",
+                "[task.t]\ncmd = [\"a\"]\nstdout = \"bogus\"\n",
+                "task.t.stdout",
+            ),
+            (
+                "apps",
+                "cmd = \"x\"\n[network]\nmode = \"deny\"\nallow = [\"bad!!!\"]\n",
+                "bad!!!",
+            ),
+            (
+                "apps",
+                "cmd = \"x\"\n[task.t]\ncmd = [\"a\"]\nstdout = \"bogus\"\n",
+                "task.t.stdout",
+            ),
+            ("apps", "cmd = \"x\"\nhome_scope = \"bogus\"\n", "bogus"),
+        ] {
+            let (p, notes, next) = notes_of(dir, text);
+            assert!(
+                matches!(next, Err(ManageError::LayerRefused(_))),
+                "{text:?}: {next:?}"
+            );
+            assert_eq!(notes.len(), 1, "{text:?}: {notes:?}");
+            let file = crate::diag::visible_path(&p);
+            assert!(
+                notes[0].starts_with(&format!("{file} is refused as it stands ("))
+                    && notes[0].contains(fault)
+                    && notes[0].contains(REPAIR_AS_IT_STANDS),
+                "{text:?}: {notes:?}"
+            );
+        }
+        for entry in ["bad!!!", "@nested"] {
+            let (_, notes, next) = notes_of("net-groups", &format!("entries = [\"{entry}\"]\n"));
+            assert!(
+                matches!(next, Err(ManageError::LayerRefused(_))),
+                "{entry}: {next:?}"
+            );
+            assert_eq!(
+                notes,
+                ["some entries will not resolve in `x` — inspect with `sbx net groups x`"]
+            );
+        }
+        for (dir, text, key) in [
+            (
+                "bundles",
+                "[task.t]\ncmd = [\"a\"]\ntypo = 1\n",
+                Some("typo"),
+            ),
+            (
+                "apps",
+                "cmd = \"x\"\n[network]\nmode = \"deny\"\ntypo = 1\n",
+                Some("typo"),
+            ),
+            // The file's author spelled the key, and its line break starts no line of the note.
+            ("apps", "cmd = \"x\"\n\"ty\\npo\" = 1\n", Some("ty\npo")),
+            ("apps", "cmd = \"x\"\n[contract]\ntext = \"t\"\n", None),
+            ("apps", "cmd = \"x\"\nuse = [\"not-here\"]\n", None),
+            ("bundles", "allow = [\"@not-here\"]\n", None),
+            ("net-groups", "entries = [\"a.test\"]\n", None),
+        ] {
+            let (_, notes, next) = notes_of(dir, text);
+            assert!(next.is_ok(), "{text:?}: {next:?}");
+            match key {
+                Some(key) => assert!(
+                    notes.len() == 1
+                        && notes[0].contains(&format!("`{}`", crate::diag::visible(key)))
+                        && !notes[0].contains('\n'),
+                    "{text:?}: {notes:?}"
+                ),
+                None => assert!(notes.is_empty(), "{text:?}: {notes:?}"),
+            }
+        }
+        for (from, dir) in [
+            ("examples/app", "apps"),
+            ("examples/bundle", "bundles"),
+            ("examples/net-groups", "net-groups"),
+        ] {
+            for shipped in super::super::catalogue_tests::shipped_files(from) {
+                let text = std::fs::read(&shipped).unwrap();
+                let p = sbx.join(dir).join(shipped.file_name().unwrap());
+                let notes = import_notes(&p, &text);
+                assert!(notes.is_empty(), "{}: {notes:?}", shipped.display());
+            }
+        }
     }
 
     /// The notes are counted, not compared as sets: a second entry carrying a misspelling the first

@@ -127,6 +127,19 @@ sbx: warning: an app that names these gains everything they declare:
 Inspect it before an app uses it. An imported bundle is **inert** until an app names it
 in `use`.
 
+The file is copied as its author wrote it, so the import also warns of what a launch will not
+read in it: an egress rule that does not parse, a credential with no source, a declared
+operation the launch would drop, a key sbx does not know. Any of these but an unknown key
+makes `sbx config` refuse every other write to the file until it is repaired. The warning
+names the first one, with the two commands that repair it:
+
+```
+sbx: warning: ~/.config/sbx/bundles/demo.toml is refused as it stands (`task.build.stdout`:
+     unknown `stdout` `bogus` …): every write of another key to it stops until that is
+     repaired; `sbx config unset <key> -c ~/.config/sbx/bundles/demo.toml` takes the value at
+     fault out, and `sbx config edit -c ~/.config/sbx/bundles/demo.toml` changes it
+```
+
 An app *profile* is a different artifact: import that with
 [`sbx app import`](app); the error message says so if you mix them up.
 
