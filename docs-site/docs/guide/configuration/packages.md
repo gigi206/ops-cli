@@ -26,6 +26,9 @@ a `nix:` entry named `deb-foo` beside a `deb:` one named `foo`, or `jq.expr` bes
 an entry named `nix-tools`, where the project's `nix:` mise tools are rooted. It names them
 before anything is built: rename one.
 
+The load drops, with a warning, an entry whose name holds anything but letters, digits, `_`,
+`-` and `.`, or whose value no backend reads. `sbx config set` refuses to write either.
+
 See also: [Provisioning](../concepts/provisioning) · [`[tools]` (mise)](tools) · [`sbx search`](../cli/search) · [`sbx upgrade`](../housekeeping/upgrade).
 
 ## Why declare tools here

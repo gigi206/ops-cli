@@ -100,6 +100,30 @@ pub(super) fn apply_packages(
     }
 }
 
+/// The warnings of the load for the `[packages]` entries it drops whatever is written beside them,
+/// through [`apply_packages`] itself: what a write is refused for. Two values another key settles
+/// are left to the load: a `<backend>:resolve`, whose command is in a table of its own, and a
+/// plaintext source, which `allow_insecure_http` admits from any layer.
+pub(super) fn packages_dropped(packages: &BTreeMap<String, String>) -> Vec<String> {
+    let judged = packages
+        .iter()
+        .filter(|(name, value)| !is_valid_package_name(name) || !is_resolve_sentinel(value))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let mut dropped = Vec::new();
+    apply_packages(
+        &mut Vec::new(),
+        &mut dropped,
+        "",
+        &load::FoldOrigin::NONE,
+        judged,
+        TrustState::Trusted,
+        false,
+        true,
+    );
+    dropped
+}
+
 /// Absorb one layer's `accepts_fresh_releases` into the accumulating list, trusted-only.
 ///
 /// Separate from [`apply_tools`] rather than a thirteenth parameter on it: that function turns declared
@@ -790,6 +814,18 @@ pub(super) const APPIMAGE_RESOLVE_SENTINEL: &str = "appimage:resolve";
 /// It carries more weight for this backend than for the others: a bare program's URL is
 /// version-stamped by construction, so the direct form cannot roll on its own.
 const BINARY_RESOLVE_SENTINEL: &str = "binary:resolve";
+
+/// Whether a `[packages]` value says that the table of its name holds the command that finds it,
+/// rather than naming a source itself.
+fn is_resolve_sentinel(value: &str) -> bool {
+    [
+        TARBALL_RESOLVE_SENTINEL,
+        DEB_RESOLVE_SENTINEL,
+        APPIMAGE_RESOLVE_SENTINEL,
+        BINARY_RESOLVE_SENTINEL,
+    ]
+    .contains(&value)
+}
 
 /// The injection-free URL charset every fetched source is held to: the unreserved set plus the
 /// sub-delims a real release URL uses, `%` included so a percent-encoded path segment (a vendor's

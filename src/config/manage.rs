@@ -1819,12 +1819,13 @@ fn dropped_path(notice: &str) -> &str {
 /// did not.
 ///
 /// `[devices] allow`, `[ssh_agent] allow`, the `[network]` table's `http2` and `shared_credential`,
-/// a bundle file's `shared_credential` and every `accepts_fresh_releases` are the fifth: each is a
-/// list the schema types broadly enough to hold what the resolver then drops with a warning — a
-/// path outside `/dev/`, a wildcard where a key must be named, a host that is not a host, a
-/// credential group naming one host and no wildcard, a name no package can carry. Each is checked
-/// through the resolver's own function, whose warning already names the entry and the reason, so no
-/// copy of those rules lives here either.
+/// a bundle file's `shared_credential`, and every `accepts_fresh_releases`, `binds` and
+/// `[packages]` are the fifth: each is a set the schema types broadly enough to hold what the
+/// resolver then drops with a warning — a path outside `/dev/`, a wildcard where a key must be
+/// named, a host that is not a host, a credential group naming one host and no wildcard, a name no
+/// package can carry, a relative bind, a source with no backend. Each is checked through the
+/// resolver's own function, whose warning already names the entry and the reason, so no copy of
+/// those rules lives here either.
 ///
 /// The values the resolver reads out of a fixed set or by a fixed form are the sixth
 /// ([`known_value_faults`]): a `network`, `proc`, `gui` or `notify` posture, the `[limits]`, the
@@ -1866,13 +1867,12 @@ fn dropped_path(notice: &str) -> &str {
 /// held to its source alone and not to the rest of what [`super::secrets::validate_host_secret`]
 /// checks, so a `header` that is not an HTTP token still commits and is still dropped at the next
 /// load; a bundle's `shared_credential` group is judged on the file alone, so one that overlaps a
-/// group of an app that names the bundle is left to the load that unites them; what one field of a
-/// task owes another (a `cmd` at all, a parameter and the placeholder that uses it, an `inject` and
-/// the `network` that reaches its host) is left to [`super::tasks::validate_task`], since a task
-/// written one key at a time owes it until its last key, and a write that leaves one so is told
-/// that the loader drops it ([`table_notes`]); and a `[packages]` name is not held to the charset
-/// [`super::tools::apply_packages`] admits. Each of those writes but the task's reports success and
-/// changes nothing, which is what a check here would end.
+/// group of an app that names the bundle is left to the load that unites them; and what one field
+/// of a task owes another (a `cmd` at all, a parameter and the placeholder that uses it, an
+/// `inject` and the `network` that reaches its host) is left to [`super::tasks::validate_task`],
+/// since a task written one key at a time owes it until its last key, and a write that leaves one
+/// so is told that the loader drops it ([`table_notes`]). Each of those writes but the task's
+/// reports success and changes nothing, which is what a check here would end.
 ///
 /// A table the loader ignores whole is not judged, since no value in it costs a load anything and a
 /// refusal over one would hold every other key of the file: an inline `[bundle.<name>]` anywhere,
@@ -1949,6 +1949,9 @@ fn rule_faults(
                 &bundle.shared_credential,
             ));
             faults.extend(fresh_release_faults(&bundle.accepts_fresh_releases));
+            faults.extend(dropped_faults(&super::tools::packages_dropped(
+                &bundle.packages,
+            )));
         }
         ReadAs::Group(group) => faults.extend(group_entry_faults(group)),
         ReadAs::App(app) => faults.extend(app_value_faults(app)),
@@ -3240,6 +3243,10 @@ fn entry_faults(raw: &super::schema::RawConfig) -> Vec<String> {
     let app_fresh = raw.app.values().map(|a| &a.accepts_fresh_releases);
     for names in std::iter::once(&raw.accepts_fresh_releases).chain(app_fresh) {
         faults.extend(fresh_release_faults(names));
+    }
+    let app_packages = raw.app.values().map(|a| &a.packages);
+    for packages in std::iter::once(&raw.packages).chain(app_packages) {
+        faults.extend(dropped_faults(&super::tools::packages_dropped(packages)));
     }
     let app_procs = raw.app.values().filter_map(|a| a.proc.as_ref());
     for field in raw.proc.iter().chain(app_procs) {
@@ -6170,6 +6177,79 @@ mod tests {
             ] {
                 let written = add(path, key, good).unwrap_or_else(|e| panic!("{key} {good}: {e}"));
                 assert!(written.notes.is_empty(), "{good}: {:?}", written.notes);
+            }
+        }
+    }
+
+    /// A `[packages]` entry the load drops for its name or its value is refused at the write with
+    /// the load's own reason, in a layer, an inline app, a profile and a bundle. What another key
+    /// settles is not: a `<backend>:resolve`, whose command is in a table of its own, and a
+    /// plaintext source, which `allow_insecure_http` admits. A file already holding such an entry
+    /// takes the write that repairs it, or takes it out, and no other.
+    #[test]
+    fn a_package_the_load_would_drop_is_refused_at_the_write() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let layer = home.path().join(".sbx.toml");
+        let profile = home.path().join("sbx/apps/p.toml");
+        let bundle = home.path().join("sbx/bundles/b.toml");
+        for path in [&profile, &bundle] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        for (path, table, head) in [
+            (&layer, "packages", ""),
+            (&layer, "app.my.packages", "[app.my]\ncmd = \"x\"\n"),
+            (&profile, "packages", "cmd = \"x\"\n"),
+            (&bundle, "packages", "allow = [\"a.test\"]\n"),
+        ] {
+            for (name, bad, why) in [
+                ("\"a b\"", "nix:hello", "malformed package name `a b`"),
+                ("\"a b\"", "deb:resolve", "malformed package name `a b`"),
+                ("\"..\"", "nix:hello", "malformed package name `..`"),
+                ("a", "hello", "package `a`: "),
+                ("a", "zz:hello", "package `a`: "),
+                ("a", "nix:a b", "package `a`: invalid nix attribute `a b`"),
+                (
+                    "a",
+                    "deb:https://x.test/y.zip",
+                    "package `a`: invalid deb reference",
+                ),
+            ] {
+                let key = format!("{table}.{name}");
+                std::fs::write(path, head).unwrap();
+                let said = set(path, &key, bad).expect_err(&key).to_string();
+                assert!(
+                    said.contains(why) && said.contains("dropped at load"),
+                    "{said}"
+                );
+                assert_eq!(std::fs::read_to_string(path).unwrap(), head, "{key}");
+
+                let held = format!("{head}[{table}]\n{name} = \"{bad}\"\n");
+                std::fs::write(path, &held).unwrap();
+                let beside = format!("{table}.other");
+                assert!(set(path, &beside, "nix:jq").is_err(), "{key}");
+                assert_eq!(std::fs::read_to_string(path).unwrap(), held, "{key}");
+                if name == "a" {
+                    set(path, &key, "nix:hello").unwrap_or_else(|e| panic!("{key}: {e}"));
+                } else {
+                    unset(path, &key).unwrap_or_else(|e| panic!("{key} taken out: {e}"));
+                }
+                set(path, &beside, "nix:jq").unwrap_or_else(|e| panic!("{key} is whole: {e}"));
+            }
+            std::fs::write(path, head).unwrap();
+            for good in [
+                "nix:hello",
+                "mise:npm:x",
+                "tarball:resolve",
+                "deb:resolve",
+                "appimage:resolve",
+                "binary:resolve",
+                "deb:http://x.test/y.deb",
+            ] {
+                let key = format!("{table}.a");
+                set(path, &key, good).unwrap_or_else(|e| panic!("{key} = {good}: {e}"));
             }
         }
     }
