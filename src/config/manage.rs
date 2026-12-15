@@ -1766,15 +1766,6 @@ fn dropped_by(read: impl FnOnce(&mut Vec<String>)) -> Vec<String> {
     dropped_faults(&dropped).collect()
 }
 
-/// [`dropped_by`] for a reader that also remarks on a value it applies: only what it says it
-/// ignores is dropped.
-fn ignored_by(read: impl FnOnce(&mut Vec<String>)) -> Vec<String> {
-    dropped_by(|dropped| {
-        read(dropped);
-        dropped.retain(|said| said.trim_start_matches(':').trim().starts_with("ignoring "));
-    })
-}
-
 /// The refusals of what `read`, one of the loader's readers, stops a launch on, which say so
 /// themselves.
 fn stopped_by(read: impl FnOnce(&mut Vec<String>)) -> Vec<String> {
@@ -3596,8 +3587,8 @@ fn fs_key_faults(place: &Place<'_>) -> Vec<String> {
 /// of the `[network]` that is a zero or no duration, is dropped for the layer below; a `capture`
 /// level or a `websocket_secret` it does not know is read as the strictest of its set. Either way a
 /// write that admitted it would report a value that never applies. Each is read against a default
-/// layer below, which none of these refusals depends on, and only what the resolver refuses or
-/// drops counts: its notes on a value it does apply are not this check's business.
+/// layer below, which none of these refusals depends on: every event repeats there, so a period is
+/// not said to have nothing to space out, a remark on a value the load keeps.
 ///
 /// A reader of a whole table leaves the rest of it unread past an unknown `mode`, so the mode is
 /// asked of it alone and the rest without it: a fault beside it would otherwise come to light only
@@ -3655,7 +3646,7 @@ fn known_value_faults(place: &Place<'_>) -> Vec<String> {
             if let Some(raw) = &table.ask_timeout {
                 hold(
                     &["network", "ask_timeout"],
-                    ignored_by(|w| {
+                    dropped_by(|w| {
                         let _ = validate::validate_ask_timeout(w, "", raw);
                     }),
                 );
@@ -3663,7 +3654,7 @@ fn known_value_faults(place: &Place<'_>) -> Vec<String> {
             if let Some(raw) = &table.idle_timeout {
                 hold(
                     &["network", "idle_timeout"],
-                    ignored_by(|w| {
+                    dropped_by(|w| {
                         let _ = validate::validate_idle_timeout(w, "", raw);
                     }),
                 );
@@ -3671,7 +3662,7 @@ fn known_value_faults(place: &Place<'_>) -> Vec<String> {
             if let Some(max) = table.max_connections {
                 hold(
                     &["network", "max_connections"],
-                    ignored_by(|w| {
+                    dropped_by(|w| {
                         let _ = validate::validate_max_connections(w, "", max);
                     }),
                 );
@@ -3679,12 +3670,11 @@ fn known_value_faults(place: &Place<'_>) -> Vec<String> {
             if let Some(mb) = table.body_max_mb {
                 hold(
                     &["network", "body_max_mb"],
-                    ignored_by(|w| {
+                    dropped_by(|w| {
                         let _ = validate::validate_body_max_mb(w, "", mb);
                     }),
                 );
             }
-            // Each read as the strictest of its set rather than ignored, so every warning counts.
             if let Some(level) = &table.capture {
                 hold(
                     &["network", "capture"],
@@ -3728,9 +3718,9 @@ fn known_value_faults(place: &Place<'_>) -> Vec<String> {
         );
     }
     let notify = |field: NotifyField| {
-        ignored_by(|ignored| {
+        dropped_by(|dropped| {
             let below = crate::notify::NotifyPolicy::default();
-            let _ = validate::validate_notify(ignored, "", field, &below);
+            let _ = validate::validate_notify(dropped, "", field, &below);
         })
     };
     match place.notify {
@@ -3761,14 +3751,14 @@ fn known_value_faults(place: &Place<'_>) -> Vec<String> {
         ] {
             hold(
                 &["limits", field],
-                ignored_by(|w| {
+                dropped_by(|w| {
                     let _ = validate::validate_memory_limit(w, "", field, limit.clone());
                 }),
             );
         }
         hold(
             &["limits", "tasks_max"],
-            ignored_by(|w| {
+            dropped_by(|w| {
                 let _ = validate::validate_tasks_limit(w, "", limits.tasks_max.clone());
             }),
         );
@@ -3785,7 +3775,7 @@ fn layer_value_faults(raw: &super::schema::RawConfig) -> Vec<String> {
     use super::validate;
     let mut faults = Vec::new();
     let mut hold = |key: &[&str], read: &dyn Fn(&mut Vec<String>)| {
-        faults.extend(under_key(&[], key, ignored_by(read)));
+        faults.extend(under_key(&[], key, dropped_by(read)));
     };
     if let Some(floor) = raw.redact.as_ref().and_then(|redact| redact.min_len) {
         hold(&["redact", "min_len"], &|w| {
@@ -6536,6 +6526,27 @@ mod tests {
             said.contains("open.web.cmd is not valid there (`open.web`: "),
             "{said}"
         );
+    }
+
+    /// A period that reads is written whatever mode stands beside it, or none: the load keeps it
+    /// and only remarks that nothing repeats, so a mode and its period are written in either order.
+    #[test]
+    fn a_period_is_written_before_the_mode_it_spaces_out() {
+        let home = crate::testutil::TmpDir::new();
+        for prefix in ["", "app.my."] {
+            for mode in ["", "once", "always"] {
+                let path = home.path().join(".sbx.toml");
+                let text = match mode {
+                    "" => String::new(),
+                    mode => format!("{prefix}notify.mode = \"{mode}\"\n"),
+                };
+                std::fs::write(&path, &text).unwrap();
+                set(&path, &format!("{prefix}notify.repeat_after"), "5m")
+                    .unwrap_or_else(|e| panic!("{prefix}{mode:?}: {e}"));
+                set(&path, &format!("{prefix}notify.mode"), "always")
+                    .unwrap_or_else(|e| panic!("{prefix}{mode:?}: {e}"));
+            }
+        }
     }
 
     /// A fault another one hides is held with it, so the edit that repairs the first is not refused
