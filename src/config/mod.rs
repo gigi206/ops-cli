@@ -3791,6 +3791,11 @@ fn union_forward(base: &mut Vec<ForwardPort>, extra: Vec<ForwardPort>) {
 /// effect, and a grant that is not granted. A `[task.<name>]`/`[app.<name>]` entry's own fields are
 /// reported by [`warn_unknown_task_keys`] and [`apps::warn_unknown_app_keys`] instead, each called
 /// where the layer that supplied the entry — and the trust gate it passed — is known.
+///
+/// A project's layer is reported whatever its trust, beside the note that a section waits for it:
+/// an unknown key is a question of spelling, which an approval does not settle. The keys of
+/// `[network]`, `[proc]`, `[notify]`, `[broker.<name>]` and `[task.<name>]` are named by the reader
+/// of each, which an untrusted project does not reach, so it has those sections named whole.
 pub(super) fn warn_unknown_keys(warnings: &mut Vec<String>, source: &str, raw: &schema::RawConfig) {
     // A quoted TOML key may hold any character, a line feed included, and an override's notices
     // reach the terminal through `diag::warn`, which keeps line breaks: the key, and the table name
@@ -3878,8 +3883,8 @@ pub(super) fn warn_unknown_keys(warnings: &mut Vec<String>, source: &str, raw: &
 /// The key is named and the task still loads, as everywhere else in this schema: refusing unknown
 /// keys is what would stop a config written for a newer sbx from loading on an older one.
 ///
-/// Called per layer rather than from [`warn_unknown_keys`], so a section an untrusted project never
-/// gets to declare is not also reported key by key.
+/// Called where a layer's tasks are applied rather than from [`warn_unknown_keys`]: an untrusted
+/// project's are not, so its tasks are named as a whole and none of their keys is.
 fn warn_unknown_task_keys(
     warnings: &mut Vec<String>,
     source: &str,
