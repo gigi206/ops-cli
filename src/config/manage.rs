@@ -2569,9 +2569,9 @@ fn admit_task_values(raw: &super::schema::RawConfig, read: &ReadAs) -> Result<()
 ///
 /// The usual way to reach a host with no source is an unquoted host: it splits on its dots, so
 /// `secret.api.example.com.from` declares the host `api` with a table `example` in it, and the
-/// source lands in that table. The refusal then names the quoted key, read off `doc`, and when
-/// `before` already held the misplaced table, the `unset` that takes it out first: the quoted key
-/// alone would leave it in place and meet the same refusal.
+/// source lands in that table. The refusal then names the command that sets the quoted key, read
+/// off `doc`, and when `before` already held the misplaced table, the one that takes it out first:
+/// the quoted key alone would leave it in place and meet the same refusal.
 fn admit_secret_sources(
     raw: &super::schema::RawConfig,
     doc: &DocumentMut,
@@ -2642,8 +2642,10 @@ fn table_at<'a>(doc: &'a DocumentMut, path: &[&str]) -> Option<&'a dyn TableLike
 
 /// The refusal of the host secret at `path`, which names no usable source form. A host with no
 /// source whose table holds one further down is an unquoted host split on its dots, so the refusal
-/// names the quoted key that declares the host meant, after the `unset` of the misplaced table
-/// when the file already `held` it.
+/// names the command that sets the quoted key declaring the host meant, after the one that takes
+/// the misplaced table out when the file already `held` it. Each is a whole command, written as a
+/// shell reads it back ([`command_key`]): the quotes of a key given on its own are lost to a shell,
+/// and the host splits on its dots again.
 fn unsourced_secret(
     doc: &DocumentMut,
     path: &[&str],
@@ -2667,11 +2669,11 @@ fn unsourced_secret(
         return format!(
             "`{label}` names no source of its own, so {dropped}: an unquoted host splits on its \
              dots, and the `{field}` went into the table `{inner}` under it. A host with a dot is \
-             one quoted key segment: {first}`{fixed}.{field}`",
+             one quoted key segment: {first}`sbx config set {fixed} <value>`",
             inner = key_path(&below),
-            fixed = key_path(&fixed),
+            fixed = command_key(&format!("{}.{field}", key_path(&fixed)), ""),
             first = if held {
-                format!("unset `{label}`, then set ")
+                format!("`sbx config unset {}`, then ", command_key(&label, ""))
             } else {
                 String::new()
             },
@@ -2679,8 +2681,10 @@ fn unsourced_secret(
     }
     match missing {
         super::secrets::NoSourceForm::Neither => format!(
-            "`{label}`: {why} — {dropped}; set its source first, or unset `{label}` as a whole",
-            why = missing.why()
+            "`{label}`: {why} — {dropped}; set its source first, or take it out whole with `sbx \
+             config unset {whole}`",
+            why = missing.why(),
+            whole = command_key(&label, "")
         ),
         super::secrets::NoSourceForm::Both => {
             format!("`{label}`: {why} — {dropped}", why = missing.why())
@@ -9415,6 +9419,8 @@ mod tests {
                 .map(|s| s.hosts.into_keys().collect())
                 .unwrap_or_default()
         };
+        // The command the refusal names, its key one word to the shell that reads the line.
+        let setting = |key: &str| format!("segment: `sbx config set '{key}' <value>`");
         for (key, val, meant, app, host) in [
             (
                 "secret.h.example.from",
@@ -9437,10 +9443,17 @@ mod tests {
                 Some("demo"),
                 "h.example",
             ),
+            (
+                r#"app."my.app".secret.h.example.from"#,
+                "env://Y",
+                r#"app."my.app".secret."h.example".from"#,
+                Some("my.app"),
+                "h.example",
+            ),
         ] {
             let p = doc_at(tmp.path(), "");
             let err = set(&p, key, val).expect_err(key).to_string();
-            assert!(err.contains(&format!("`{meant}`")), "{key}: {err}");
+            assert!(err.contains(&setting(meant)), "{key}: {err}");
             assert!(
                 !err.contains("set `key` or `from`"),
                 "{key}: the source was set, in the wrong table: {err}"
@@ -9467,7 +9480,7 @@ mod tests {
         ] {
             let p = doc_at(tmp.path(), "");
             let err = set(&p, key, "env://Y").expect_err(key).to_string();
-            assert!(err.contains(&format!("`{meant}`")), "{key}: {err}");
+            assert!(err.contains(&setting(meant)), "{key}: {err}");
             set(&p, meant, "env://Y").expect(meant);
             assert_eq!(
                 get(&p, meant).unwrap().as_deref(),
@@ -9483,15 +9496,26 @@ mod tests {
             .expect_err("the misplaced table stays")
             .to_string();
         assert!(
-            err.contains(&format!("unset `secret.h`, then set `{quoted}`")),
+            err.contains(&format!(
+                "segment: `sbx config unset secret.h`, then `sbx config set '{quoted}' <value>`"
+            )),
             "{err}"
         );
         assert!(unset(&p, "secret.h").unwrap().outcome);
         set(&p, quoted, "env://Y").expect(quoted);
         assert_eq!(hosts(&p, None), ["h.example"], "{}", read(&p));
+        // Under an app whose name carries a dot, the table to take out is quoted as well.
+        let p = doc_at(
+            tmp.path(),
+            "[app.\"my.app\".secret.h.example]\nfrom = \"env://Y\"\n",
+        );
+        let quoted = r#"app."my.app".secret."h.example".from"#;
+        let err = set(&p, quoted, "env://Y").expect_err(quoted).to_string();
+        let first = r#"segment: `sbx config unset 'app."my.app".secret.h'`, then `"#;
+        assert!(err.contains(first), "{err}");
         // A header written ahead of its source, and a source taken from under its header: the
         // refusal says to set the source first or to take the host out whole, and the latter runs.
-        let whole = r#"unset `secret."a.com"` as a whole"#;
+        let whole = r#"take it out whole with `sbx config unset 'secret."a.com"'`"#;
         let p = doc_at(tmp.path(), "");
         let err = set(&p, r#"secret."a.com".header"#, "X-Key")
             .expect_err("the host has no source yet")
