@@ -282,8 +282,8 @@ You can edit the list from the CLI instead of the TOML, with the same scopes as
 config):
 
 ```bash
-sbx net mute play.googleapis.com -a agy     # add: quiet a profile's telemetry host
-sbx net unmute play.googleapis.com -a agy   # remove (idempotent)
+sbx net mute play.googleapis.com -a agy -g     # add: quiet a profile's telemetry host
+sbx net unmute play.googleapis.com -a agy -g   # remove (idempotent)
 ```
 
 A config write needs an existing filtering posture (there is nothing to suppress under

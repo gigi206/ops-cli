@@ -1537,14 +1537,27 @@ const NO_TRUST_STORE_ON_ADD: &str = "cannot determine the trust store (set XDG_S
 /// in fact inherited is the defect this exists to close — the writer then invents a `mode`, the
 /// overlay stops amending and starts replacing, and the rules the user meant to add to are gone.
 ///
+/// The layers read are the ones below the file `scope` names. An app's profile has the global
+/// config alone below it, so a `--global` write is answered without the project at `base`: what
+/// that project gives the app stands over the profile, in that project only, and the rule would
+/// otherwise be written for every project on the posture of one.
+///
 /// Resolving the config costs a load per rule write. That is the price of the writer knowing what
 /// the launch will know; the alternative is guessing from one file, which is what it did before.
-fn inherited_posture(app: Option<&str>, base: &Path) -> config::manage::Inherited {
-    use config::manage::Inherited;
+fn inherited_posture(
+    scope: &config::manage::Scope,
+    app: Option<&str>,
+    base: &Path,
+) -> config::manage::Inherited {
+    use config::manage::{Inherited, Scope};
     let Some(name) = app else {
         return Inherited::Nothing;
     };
-    let resolved = config::load(base);
+    let below = match scope {
+        Scope::Global => config::Source::Global,
+        Scope::Local | Scope::File(_) => config::Source::All,
+    };
+    let resolved = config::load_scoped(base, below);
     let Some(entry) = resolved.apps.get(name) else {
         return Inherited::Nothing;
     };
@@ -1615,8 +1628,14 @@ fn persist_egress_rule(
     } = open_rule_write("net", verb, NO_TRUST_STORE_ON_ADD, true, scope, app, base)?;
     let gated = store.is_some();
 
-    let written = manage::add_egress_rule(&path, app_key, list, rule, inherited_posture(app, base))
-        .map_err(|e| (2, reach.refusal(e)))?;
+    let written = manage::add_egress_rule(
+        &path,
+        app_key,
+        list,
+        rule,
+        inherited_posture(scope, app, base),
+    )
+    .map_err(|e| (2, reach.refusal(e)))?;
 
     // Re-trust the project config after the write, attesting to the bytes just written rather than
     // to whatever is on disk now. Ordering is fail-safe against a crash — one between the write and

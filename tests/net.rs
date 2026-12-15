@@ -4677,6 +4677,48 @@ fn a_command_a_refusal_recommends_reaches_the_refused_file() {
     );
 }
 
+/// A rule written to an app's profile is weighed against the configuration the profile sits on, the
+/// global one, and not against what the project of the current directory gives the app: the same
+/// command gets the same answer and leaves the same profile from a project and from outside one.
+/// The app then runs under the posture it had, or the one the answer names.
+#[test]
+fn a_rule_for_a_profile_is_weighed_without_the_project_it_is_written_from() {
+    let mine = |posture: &str| format!("[app.my]\ncmd = \"x\"\nnetwork = \"{posture}\"\n");
+    // The global posture, the project's text, and whether a rule finds a posture to join.
+    for (global, project, joins) in [
+        ("shared", mine("deny"), false),
+        ("deny", mine("shared"), true),
+        ("allow", "network = \"none\"\n".to_string(), true),
+    ] {
+        for verb in ["allow", "deny", "mute"] {
+            let at = format!("{verb} over {global}");
+            let write = |text: &str| {
+                let fx = Project::new("net");
+                fx.write_global(&format!("network = \"{global}\"\n"));
+                fx.write_profile("my", "cmd = \"x\"\n");
+                if !text.is_empty() {
+                    fx.write_project(text);
+                    assert!(fx.run(&["trust", "--yes"]).status.success());
+                }
+                let out = fx.run(&["net", verb, "e.test", "-a", "my", "-g"]);
+                let home = fx.config_home.path().display().to_string();
+                let said = String::from_utf8_lossy(&out.stdout).into_owned()
+                    + &String::from_utf8_lossy(&out.stderr);
+                let profile = std::fs::read_to_string(fx.profile_path("my")).unwrap();
+                (out.status.code(), said.replace(&home, "~"), profile)
+            };
+            let (code, said, profile) = write(&project);
+            assert_eq!((code, said.clone(), profile.clone()), write(""), "{at}");
+            assert_eq!(code == Some(0), joins || verb == "allow", "{at}: {said}");
+            assert_eq!(
+                profile.contains("mode = \"deny\""),
+                !joins && verb == "allow",
+                "{at}: {profile}"
+            );
+        }
+    }
+}
+
 /// The command a rule verb's refusal recommends reaches the file the rule verb named, though the
 /// verb spells the app with `-a` and the config verbs with `--app`: `sbx net deny` where neither
 /// the file nor what an app inherits holds a filtering posture names the `sbx config set network

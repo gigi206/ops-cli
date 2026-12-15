@@ -74,11 +74,14 @@ sbx net deny <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all
 ```
 
 Validates the rule, then persists it to a config file. `allow` on a fresh config
-**bootstraps a deny-by-default allowlist**; `deny` needs an existing filtering posture
-(it will not open one). Writing the project config re-trusts it; the global config and
-`-a <name>` app profile are trusted by location. A project whose path is not UTF-8 text can
-record no trust, so a write to its config is refused before anything is written, with exit
-code 1 and `--global` named instead. See the [rule grammar](../networking/rules).
+**bootstraps a deny-by-default allowlist**; `deny` needs an existing filtering posture (it
+will not open one). With `-a <name>`, the posture the app inherits from the layers below the
+file counts, and the rule joins it: for a profile (`-g`) that is the global config alone,
+whatever the project of the current directory gives the app. Writing the project config
+re-trusts it; the global config and `-a <name>` app profile are trusted by location. A
+project whose path is not UTF-8 text can record no trust, so a write to its config is
+refused before anything is written, with exit code 1 and `--global` named instead. See the
+[rule grammar](../networking/rules).
 
 The validation is the same one the config resolver applies, and it knows which verb you
 typed: a bare `*` is [rejected in every list](../networking/rules#no-catch-all), and the
@@ -199,7 +202,7 @@ notification you want to stop seeing, the lever is [`[notify]`](../configuration
 typically `[notify.events] network = "once"` or `sbx run --notify off` for one launch.
 
 ```sh
-sbx net mute play.googleapis.com -a agy             # persist to the profile
+sbx net mute play.googleapis.com -a agy -g          # persist to the profile
 sbx net mute play.googleapis.com --session -a agy   # quiet a running agy session now
 ```
 
@@ -330,9 +333,10 @@ sbx test net https://api.example.com/v1/users         # try one URL against it
 Scope the write where the rule belongs:
 
 ```sh
-sbx net allow api.example.com            # the project .sbx.toml (default), re-trusting it
-sbx net allow api.example.com -g         # the global config, for every project
-sbx net allow api.example.com -a codex   # only app `codex`'s profile
+sbx net allow api.example.com              # the project .sbx.toml (default), re-trusting it
+sbx net allow api.example.com -g           # the global config, for every project
+sbx net allow api.example.com -a codex     # app `codex` in this project
+sbx net allow api.example.com -a codex -g  # app `codex`'s profile, for every project
 ```
 
 ### Inspect the effective policy
@@ -399,10 +403,10 @@ the session. It works on an allowlist or denylist session too, not only `ask`.
 ### Quiet a noisy refusal
 
 ```sh
-sbx net mute play.googleapis.com -a agy           # persist it to the app profile
+sbx net mute play.googleapis.com -a agy -g        # persist it to the app profile
 sbx net mute play.googleapis.com --session -a agy # quiet a running session now
 sbx net logs --all                                # the muted lines are still there, tagged
-sbx net unmute play.googleapis.com -a agy         # undo the persisted rule
+sbx net unmute play.googleapis.com -a agy -g      # undo the persisted rule
 ```
 
 A mute is a log filter, never a verdict: the request stays refused and still counts in
