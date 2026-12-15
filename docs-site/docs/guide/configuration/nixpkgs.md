@@ -36,7 +36,7 @@ The value is checked before it reaches a flake reference: the characters a branc
 uses, in the shape nix reads as one (no leading `.` or `-`, no `..`, no trailing `.` or
 `.lock`). Nix would read any other value as a path on this machine rather than a branch of
 nixpkgs. Forks and arbitrary flake refs are not accepted. A malformed source is warned about
-and ignored, keeping the default.
+and ignored, keeping the default, and `sbx config set` refuses to write one.
 
 ## One channel pins the whole sandbox
 

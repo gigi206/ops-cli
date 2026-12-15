@@ -46,7 +46,7 @@ min_len = 4
 Lower it when a legitimate credential is short and you accept the noise; raise it
 to scan only for values long enough to be unmistakable. The value must be at
 least `1`, since a zero-length needle matches at every offset and so names
-nothing.
+nothing: the load ignores a `0`, and `sbx config set` refuses to write one.
 
 One floor governs every place a credential is watched for, so moving it moves
 them together:

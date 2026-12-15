@@ -104,6 +104,10 @@ by name rather than resolved by precedence. `run` beside `image` is refused too:
 read as "and also run this every launch", which is neither what it does nor something `sbx`
 offers. `from` with no `run` derives nothing, so it is simply taken as the image.
 
+`sbx config set` refuses to write a locator that is malformed. It writes a table whose keys do not
+go together, since they are set one at a time, and says that the load ignores the table until they
+do.
+
 ### It is built once, and rebuilt when it should be
 
 The result is named by the base digest and the commands **together**. Editing a command

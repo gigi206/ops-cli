@@ -4153,7 +4153,8 @@ fn unknown_key_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec<S
 
 /// The notes the loader prints for a table of a config labelled `file` that it leaves out whole
 /// over what the table holds, or over what stands beside it: each task whose fields owe one another
-/// something ([`tasks::tasks_left_out`]), and each inline app's tables
+/// something ([`tasks::tasks_left_out`]), a `[distro]` that names no single base
+/// ([`validate::distro_table_ignored`]), and each inline app's tables
 /// ([`ignored_app_table_notes`]). Apart from [`unknown_key_notes`], each of whose notes says that
 /// one key is ignored and nothing more: what is at fault here costs its whole table. None for an
 /// app the loader ignores whole, which is every one the `global` config declares inline and one
@@ -4163,6 +4164,9 @@ fn ignored_table_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec
     let mut notes: Vec<String> = tasks
         .flat_map(|section| tasks::tasks_left_out(file, section))
         .collect();
+    if let Some(schema::DistroField::Table(distro)) = &raw.distro {
+        notes.extend(validate::distro_table_ignored(file, distro));
+    }
     for (name, app) in &raw.app {
         if !global && is_valid_app_name(name) {
             let source = apps::app_source(file, name);

@@ -331,45 +331,14 @@ pub(super) fn validate_distro(
     let (locator, auth, run) = match value {
         super::schema::DistroField::Locator(locator) => (locator, None, Vec::new()),
         super::schema::DistroField::Table(table) => {
-            let run: Vec<String> = table
-                .run
-                .unwrap_or_default()
-                .into_iter()
-                .map(|c| c.trim().to_string())
-                .filter(|c| !c.is_empty())
-                .collect();
-            match (table.image, table.from) {
-                // Both name the base, and they say different things about what happens to it.
-                // Refused by name rather than resolved by precedence: picking one silently would
-                // run the cage on a userland the reader did not choose between.
-                (Some(_), Some(_)) => {
-                    warnings.push(format!(
-                        "{source_label}: ignoring a `distro` table that sets both `image` and \
-                         `from` (`image` takes an image as published, `from` derives one)"
-                    ));
-                    return None;
-                }
-                // `run` turns an image into another one, so it needs the key that says so. Under
-                // `image` it would read as "and also run this every launch", which is not what it
-                // does and not something sbx offers.
-                (Some(_), None) if !run.is_empty() => {
-                    warnings.push(format!(
-                        "{source_label}: ignoring a `distro` table that sets `run` beside `image`; \
-                         `run` derives a new userland, so its base is written as `from`"
-                    ));
-                    return None;
-                }
-                (Some(image), None) => (image, table.auth, Vec::new()),
-                // `from` with nothing to run derives nothing, so it is the same as `image` and is
-                // taken as one: refusing it would be pedantry about a value that is unambiguous.
-                (None, Some(from)) => (from, table.auth, run),
-                (None, None) => {
-                    warnings.push(format!(
-                        "{source_label}: ignoring a `distro` table that names no `image` or `from`"
-                    ));
-                    return None;
-                }
+            if let Some(ignored) = distro_table_ignored(source_label, &table) {
+                warnings.push(ignored);
+                return None;
             }
+            // `from` with nothing to run derives nothing, so it is the same as `image` and is
+            // taken as one: refusing it would be pedantry about a value that is unambiguous.
+            let run = distro_run(&table);
+            (table.image.or(table.from)?, table.auth, run)
         }
     };
     if !super::is_valid_distro_source(&locator) {
@@ -379,6 +348,41 @@ pub(super) fn validate_distro(
         return None;
     }
     Some(super::DistroDecl { locator, auth, run })
+}
+
+/// The load's warning for a `distro` table it ignores over which of its keys stand together, or
+/// `None` for one that names a single base: each key may be written on its own, so this is what a
+/// write that leaves the table so is told.
+pub(super) fn distro_table_ignored(
+    source_label: &str,
+    table: &super::schema::DistroTable,
+) -> Option<String> {
+    let why = match (&table.image, &table.from) {
+        // Both name the base, and they say different things about what happens to it. Refused by
+        // name rather than resolved by precedence: picking one silently would run the cage on a
+        // userland the reader did not choose between.
+        (Some(_), Some(_)) => {
+            "sets both `image` and `from` (`image` takes an image as published, `from` derives one)"
+        }
+        // `run` turns an image into another one, so it needs the key that says so. Under `image`
+        // it would read as "and also run this every launch", which is not what it does and not
+        // something sbx offers.
+        (Some(_), None) if !distro_run(table).is_empty() => {
+            "sets `run` beside `image`; `run` derives a new userland, so its base is written as \
+             `from`"
+        }
+        (None, None) => "names no `image` or `from`",
+        _ => return None,
+    };
+    Some(format!(
+        "{source_label}: ignoring a `distro` table that {why}"
+    ))
+}
+
+/// The commands a `distro` table derives its userland by, trimmed, with the blank ones left out.
+fn distro_run(table: &super::schema::DistroTable) -> Vec<String> {
+    let commands = table.run.iter().flatten().map(|c| c.trim().to_string());
+    commands.filter(|c| !c.is_empty()).collect()
 }
 
 /// Validate a `[mise] engine` source, warning on anything [`super::is_valid_mise_engine`] refuses.

@@ -62,7 +62,7 @@ ignored**: the cage keeps `UTC` rather than failing to start, because a misspell
 cost you a wrong clock, not a session. Before that, the syntax is checked: `/`-separated
 segments of letters, digits, `_`, `+` and `-`, each non-empty and none `.` or `..`, no
 leading or trailing slash: so `../../etc/shadow` and `/etc/shadow` are refused before
-either could become a link target.
+either could become a link target. `sbx config set` refuses to write a value of another form.
 
 ## Where it is declared
 

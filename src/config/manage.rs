@@ -1827,9 +1827,10 @@ fn dropped_path(notice: &str) -> &str {
 /// copy of those rules lives here either.
 ///
 /// The values the resolver reads out of a fixed set or by a fixed form are the sixth
-/// ([`known_value_faults`]): a `network`, `proc`, `gui` or `notify` posture, the `[limits]`, and an
-/// app's `home_scope`. Without it, `sbx config set network.mode bogus` would answer `set` and the
-/// next launch would refuse to start over it.
+/// ([`known_value_faults`]): a `network`, `proc`, `gui` or `notify` posture, the `[limits]`, an
+/// app's `home_scope`, `[redact] min_len`, `timezone`, `nixpkgs`, a `distro` locator and the global
+/// config's `[mise] engine`. Without it, `sbx config set network.mode bogus` would answer `set` and
+/// the next launch would refuse to start over it.
 ///
 /// A global app's profile is the seventh ([`profile_faults`]): the loader reads it as one app,
 /// whole or not at all, so it is also read that way here. Without it, `sbx config set contract
@@ -1862,15 +1863,14 @@ fn dropped_path(notice: &str) -> &str {
 /// assumed covered: a `binds` entry is checked below for the command line's `:ro`/`:rw` spelling
 /// and not for the absoluteness [`super::apply_binds`] requires, so `sbx config add binds
 /// relative/dir` still commits and is still dropped at the next load; nor is a `[service]` entry
-/// held to the program it must name, `[redact] min_len`, `timezone`, `nixpkgs` or `distro` to the
-/// form each is read by, or a `[network]` table's `ask_timeout`, `idle_timeout`, `max_connections`,
-/// `body_max_mb` and `default_methods` to what the resolver takes; a host secret is held to its
-/// source alone and not to the rest of what [`super::secrets::validate_host_secret`] checks, so a
-/// `header` that is not an HTTP token still commits and is still dropped at the next load; a
-/// bundle's `shared_credential` group is judged on the file alone, so one that overlaps a group of
-/// an app that names the bundle is left to the load that unites them; what one field of a task owes
-/// another (a `cmd` at all, a parameter and the placeholder that uses it, an `inject` and the
-/// `network` that reaches its host) is left to [`super::tasks::validate_task`], since a task
+/// held to the program it must name, or a `[network]` table's `ask_timeout`, `idle_timeout`,
+/// `max_connections`, `body_max_mb` and `default_methods` to what the resolver takes; a host secret
+/// is held to its source alone and not to the rest of what [`super::secrets::validate_host_secret`]
+/// checks, so a `header` that is not an HTTP token still commits and is still dropped at the next
+/// load; a bundle's `shared_credential` group is judged on the file alone, so one that overlaps a
+/// group of an app that names the bundle is left to the load that unites them; what one field of a
+/// task owes another (a `cmd` at all, a parameter and the placeholder that uses it, an `inject` and
+/// the `network` that reaches its host) is left to [`super::tasks::validate_task`], since a task
 /// written one key at a time owes it until its last key, and a write that leaves one so is told
 /// that the loader drops it ([`table_notes`]); and a `[packages]` name is not held to the charset
 /// [`super::tools::apply_packages`] admits. Each of those writes but the task's reports success and
@@ -1880,8 +1880,9 @@ fn dropped_path(notice: &str) -> &str {
 /// refusal over one would hold every other key of the file: an inline `[bundle.<name>]` anywhere,
 /// an inline `[app.<name>]` of the global config, and one whose name no app can carry. A write into
 /// one is refused for that instead ([`refuse_ignored_table`]), as is one under an `[open]` key that
-/// is no URI scheme. Nor is a key that a profile, a bundle or a group does not carry
-/// ([`as_layer`]), which the write's note names.
+/// is no URI scheme. Nor is a project's `[mise]`, which the load reads of the global config alone,
+/// nor a key that a profile, a bundle or a group does not carry ([`as_layer`]), which the write's
+/// note names.
 ///
 /// The refusal is the first of the document's faults ([`layer_faults`]); whether an edit may be
 /// written over a file that holds several is [`admit_edit`]'s to say.
@@ -1930,6 +1931,9 @@ fn rule_faults(
 ) -> Vec<String> {
     raw.app
         .retain(|name, _| shape != ConfigShape::Global && super::is_valid_app_name(name));
+    if shape != ConfigShape::Global {
+        raw.mise = None;
+    }
     let mut faults = Vec::new();
     if matches!(read, ReadAs::Layer | ReadAs::App(_)) {
         faults.extend(entry_faults(&raw));
@@ -3406,8 +3410,10 @@ fn fs_key_faults(raw: &super::schema::RawConfig) -> Vec<String> {
 ///
 /// A `network`, `proc` or `gui` posture the resolver does not know stops a launch, and a `notify`
 /// mode, event or period it cannot read, one of the `[limits]` systemd would not take, or an app's
-/// `home_scope`, is dropped for the layer below. Either way a write that admitted it would report a
-/// value that never applies. Each is read against a default layer below, which none of these
+/// `home_scope`, is dropped for the layer below. So is a redaction floor of zero, a `timezone`, a
+/// `nixpkgs` source, a `distro` locator or a `[mise] engine` not of the form each is read by, which
+/// only a config's top level holds. Either way a write that admitted it would report a value that
+/// never applies. Each is read against a default layer below, which none of these
 /// refusals depends on, and only what the resolver refuses or drops counts: its notes on a value it
 /// does apply are not this check's business.
 fn known_value_faults(raw: &super::schema::RawConfig) -> Vec<String> {
@@ -3453,6 +3459,31 @@ fn known_value_faults(raw: &super::schema::RawConfig) -> Vec<String> {
     }
     for scope in raw.app.values().filter_map(|a| a.home_scope.as_deref()) {
         let _ = super::validate::validate_home_scope(&mut dropped, "", scope);
+    }
+    if let Some(floor) = raw.redact.as_ref().and_then(|redact| redact.min_len) {
+        let _ = super::validate::validate_redact_min_len(&mut dropped, "", floor);
+    }
+    if let Some(zone) = &raw.timezone {
+        let _ = super::validate::validate_timezone(&mut dropped, "", zone.clone());
+    }
+    if let Some(source) = &raw.nixpkgs {
+        let _ = super::validate::validate_nixpkgs(&mut dropped, "", source.clone());
+    }
+    // Each locator on its own: which of a table's keys stand together is a note's to say
+    // ([`table_notes`]), since they are written one at a time.
+    let locators = match &raw.distro {
+        Some(super::schema::DistroField::Locator(locator)) => vec![locator],
+        Some(super::schema::DistroField::Table(table)) => {
+            table.image.iter().chain(&table.from).collect()
+        }
+        None => Vec::new(),
+    };
+    for locator in locators {
+        let locator = super::schema::DistroField::Locator(locator.clone());
+        let _ = super::validate::validate_distro(&mut dropped, "", locator);
+    }
+    if let Some(engine) = raw.mise.as_ref().and_then(|mise| mise.engine.as_ref()) {
+        let _ = super::validate::validate_mise_engine(&mut dropped, "", engine.clone());
     }
     dropped.retain(|note| note.trim_start_matches(':').trim().starts_with("ignoring "));
     dropped_faults(&refused)
@@ -5799,6 +5830,146 @@ mod tests {
             set(&at, "limits.tasks_max", "512").expect("the repair");
             set(&at, "gpu", "true").expect("the file is whole");
         }
+    }
+
+    /// A top-level value the resolver reads by a fixed form is refused at the write with the load's
+    /// own reason, whichever way the key is spelled: the redaction floor, the time zone, the
+    /// nixpkgs source, a distro locator, and the engine the global config alone may name. A file
+    /// already holding one takes the write that repairs it, or takes it out, and no other.
+    #[test]
+    fn a_value_not_of_the_form_the_resolver_reads_is_refused_at_the_write() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let layer = home.path().join(".sbx.toml");
+        let global = home.path().join("sbx/sbx.toml");
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        let rows = [
+            (
+                "redact.min_len",
+                "0",
+                "4",
+                "[redact]\nmin_len = 0\n",
+                "at least 1 byte",
+            ),
+            (
+                "timezone",
+                "../x",
+                "UTC",
+                "timezone = \"../x\"\n",
+                "not an IANA zone name",
+            ),
+            (
+                "nixpkgs",
+                "a b",
+                "nixos-25.05",
+                "nixpkgs = \"a b\"\n",
+                "nixpkgs source `a b`",
+            ),
+            (
+                "distro",
+                "a b",
+                "oci:docker.io/x:1",
+                "distro = \"a b\"\n",
+                "distro locator `a b`",
+            ),
+            (
+                "distro.image",
+                "a b",
+                "oci:docker.io/x:1",
+                "[distro]\nimage = \"a b\"\n",
+                "locator `a b`",
+            ),
+            (
+                "distro.from",
+                "a b",
+                "oci:docker.io/x:1",
+                "[distro]\nfrom = \"a b\"\n",
+                "locator `a b`",
+            ),
+            (
+                "mise.engine",
+                "a b",
+                "nixos-25.05",
+                "[mise]\nengine = \"a b\"\n",
+                "source `a b`",
+            ),
+        ];
+        for (key, bad, good, held, why) in rows {
+            for path in [&layer, &global] {
+                // A project's `[mise]` is ignored whole, whatever it holds.
+                let judged = key != "mise.engine" || path == &global;
+                std::fs::write(path, "").unwrap();
+                let wrote = set(path, key, bad);
+                assert_eq!(wrote.is_err(), judged, "{key}");
+                if !judged {
+                    continue;
+                }
+                let said = wrote.err().unwrap().to_string();
+                assert!(
+                    said.contains(why) && said.contains("dropped at load"),
+                    "{said}"
+                );
+                assert_eq!(std::fs::read_to_string(path).unwrap(), "", "{key}");
+
+                std::fs::write(path, held).unwrap();
+                assert!(set(path, "gpu", "true").is_err(), "{key}");
+                assert_eq!(std::fs::read_to_string(path).unwrap(), held, "{key}");
+                set(path, key, good).unwrap_or_else(|e| panic!("{key} repaired: {e}"));
+                set(path, "gpu", "true").unwrap_or_else(|e| panic!("{key} is whole: {e}"));
+                std::fs::write(path, held).unwrap();
+                assert!(
+                    unset(path, key)
+                        .unwrap_or_else(|e| panic!("{key} taken out: {e}"))
+                        .outcome
+                );
+            }
+        }
+    }
+
+    /// A `[distro]` table whose keys do not go together is written, since it is written one key at
+    /// a time, and the write that leaves it so says with the load's own warning that the load
+    /// ignores it. The write that settles it says nothing, nor does one that does not touch it.
+    #[test]
+    fn a_distro_table_that_names_no_single_base_is_noted_not_refused() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let layer = doc_at(home.path(), "");
+        let file = crate::diag::visible_path(&layer);
+        let says = |written: Written<SetOutcome>, why: &str| {
+            let notes = &written.notes;
+            assert!(
+                notes.len() == 1
+                    && notes[0].starts_with(&format!("{file}: ignoring a `distro` table that "))
+                    && notes[0].contains(why),
+                "{why}: {notes:?}"
+            );
+            assert!(!written.ignored, "{why}: {notes:?}");
+        };
+        says(
+            set(&layer, "distro.run", "[\"true\"]").unwrap(),
+            "names no `image` or `from`",
+        );
+        assert!(set(&layer, "gpu", "true").unwrap().notes.is_empty());
+        says(
+            set(&layer, "distro.image", "oci:docker.io/x:1").unwrap(),
+            "sets `run` beside `image`",
+        );
+        assert!(unset(&layer, "distro.run").unwrap().notes.is_empty());
+        says(
+            set(&layer, "distro.from", "oci:docker.io/x:1").unwrap(),
+            "sets both `image` and",
+        );
+        assert!(unset(&layer, "distro.image").unwrap().notes.is_empty());
+        let removed = unset(&layer, "distro.from").unwrap();
+        assert!(
+            removed.notes[0].contains("names no `image`"),
+            "{:?}",
+            removed.notes
+        );
     }
 
     #[test]
