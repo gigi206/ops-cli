@@ -1500,6 +1500,12 @@ fn dropped_path(notice: &str) -> &str {
 /// The coverage is a list rather than a property of the gate, so the list is written out: what
 /// follows is the fields it holds, and, at the end, the ones it does not yet reach.
 ///
+/// A layer's own tables, the baseline's and each app's, are held where the file is read as a layer
+/// or a profile ([`ReadAs`]), through [`admit_entries`] and [`admit_fs_keys`]. A bundle or a group
+/// file reads none of them, and its loader names each as a key it does not know: such a write is
+/// noted, with the key it leaves ignored ([`write_notes`]), rather than refused over a value no
+/// launch reads.
+///
 /// `forward` is the first field on the list. `[fs]` is the second, and the one where a gap costs
 /// the most: its lists are plain strings too, so without the check `sbx config add fs.deny
 /// /etc/shadow` would parse, commit, and be dropped by [`super::apply_fs`] at the next load — a
@@ -1571,8 +1577,8 @@ fn dropped_path(notice: &str) -> &str {
 /// nothing, which is what a check here would end.
 fn validate_layer(before: &str, doc: &DocumentMut, shape: ConfigShape) -> Result<(), String> {
     let (raw, read) = read_layer(before, doc, shape)?;
-    admit_entries(&raw).map_err(|e| crate::diag::visible(&e))?;
     if matches!(read, ReadAs::Layer | ReadAs::App(_)) {
+        admit_entries(&raw).map_err(|e| crate::diag::visible(&e))?;
         admit_fs_keys(&raw).map_err(|e| crate::diag::visible(&e))?;
     }
     let before_doc = before.parse::<DocumentMut>().ok();
@@ -1772,7 +1778,9 @@ fn write_notes(
 /// value the load goes on ignoring; when the key holds a single value ([`held_at`]) where the field
 /// takes a list, the note also names the array that repairs it ([`a_list_repairs`]). The comparison
 /// is with `doc` without the key rather than with `before`, so a key the file already held is named
-/// on every write to it and not only on the first. Each note is returned as
+/// on every write to it and not only on the first. A key under a table the loader does not know at
+/// all is named by that table's note on every write ([`notes_above`]), whether the write created
+/// the table or found it: nothing under it is read. Each note is returned as
 /// [`crate::diag::visible`] writes it.
 ///
 /// Each part is needed. A table the write creates is read even when the key inside it is not: a
@@ -1799,6 +1807,13 @@ fn written_key_notes(
     let Some((_, parents)) = segments.split_last() else {
         return Vec::new();
     };
+    let above = notes_above(path, before, &was, doc, &segments, shape);
+    if !above.is_empty() {
+        return above
+            .into_iter()
+            .map(|note| crate::diag::visible(&note))
+            .collect();
+    }
     if existing_parent(&was, parents).is_none() {
         return Vec::new();
     }
@@ -1836,6 +1851,55 @@ fn without_key(doc: &DocumentMut, key: &str) -> Option<DocumentMut> {
     let mut without = doc.clone();
     existing_parent_mut(&mut without, parents)?.remove(leaf);
     Some(without)
+}
+
+/// The loader's note for the first table above a key's leaf (`segments`) that it does not know at
+/// all, or nothing when it knows each: the notes `doc` carries with that table emptied and not
+/// without it, so a note the table's content raises, or another key's, is not taken for its own.
+/// A layer's `[fs]` written into a bundle file is such a table, whatever it holds. Only a table
+/// whose own parents the file held before the write (`was`) counts: a table the write created
+/// above it is read, as `[network]` is in a layer, whatever it holds below.
+fn notes_above(
+    path: &Path,
+    before: &str,
+    was: &DocumentMut,
+    doc: &DocumentMut,
+    segments: &[String],
+    shape: ConfigShape,
+) -> Vec<String> {
+    for depth in 1..segments.len() {
+        if existing_parent(was, &segments[..depth - 1]).is_none() {
+            break;
+        }
+        let table = super::schema::render_path(&segments[..depth]);
+        let (Some(bare), Some(emptied)) = (without_key(doc, &table), emptied_at(doc, &table))
+        else {
+            continue;
+        };
+        if let (Some(with), Some(without)) = (
+            unknown_notes(path, before, &emptied, shape),
+            unknown_notes(path, before, &bare, shape),
+        ) {
+            let own = notes_beyond(with, without);
+            if !own.is_empty() {
+                return own;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// `doc` with the item at `key` replaced by an empty table, or `None` when a table that would hold
+/// it is not there.
+fn emptied_at(doc: &DocumentMut, key: &str) -> Option<DocumentMut> {
+    let segments = split_key(key).ok()?;
+    let (leaf, parents) = segments.split_last()?;
+    let mut emptied = doc.clone();
+    existing_parent_mut(&mut emptied, parents)?.insert(
+        leaf,
+        Item::Value(Value::InlineTable(toml_edit::InlineTable::new())),
+    );
+    Some(emptied)
 }
 
 /// The drops [`super::schema::parse_layer`] gives `doc` beyond those it gives `without`, compared
@@ -6145,6 +6209,87 @@ mod tests {
         );
     }
 
+    /// A bundle or a group file reads none of a layer's tables, so a write of one there is not held
+    /// to the layer's rules: it is noted, with its key ignored, and a file already carrying a value
+    /// the layer would refuse takes every other write. A layer and a profile are still held, and so
+    /// is a bundle's own `allow`.
+    #[test]
+    fn a_bundle_or_a_group_file_is_not_held_to_a_layers_tables() {
+        let _lock = crate::testutil::env_lock();
+        let home = crate::testutil::TmpDir::new();
+        let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let sbx = home.path().join("sbx");
+        for dir in ["bundles", "net-groups", "apps"] {
+            std::fs::create_dir_all(sbx.join(dir)).unwrap();
+        }
+        let bundle = sbx.join("bundles/b.toml");
+        let group = sbx.join("net-groups/g.toml");
+        // The file, what it holds before, the write, and the loader's label for the file.
+        let rows = [
+            (
+                &bundle,
+                "",
+                ("set", "fs.deny", r#"["/etc/shadow"]"#),
+                "bundle `b`",
+            ),
+            (
+                &bundle,
+                "[fs]\nscan_max_kb = 10\n",
+                ("set", "fs.deny", r#"["/etc/shadow"]"#),
+                "bundle `b`",
+            ),
+            (&bundle, "", ("set", "network.mode", "bogus"), "bundle `b`"),
+            (
+                &bundle,
+                "[network]\nmode = \"bogus\"\n",
+                ("set", "packages.x", "nix:hello"),
+                "",
+            ),
+            (
+                &group,
+                "entries = [\"a.test\"]\n",
+                ("set", "fs.deny", r#"["/etc/shadow"]"#),
+                "group `g`",
+            ),
+            (
+                &group,
+                "entries = [\"a.test\"]\n[network]\nmode = \"bogus\"\n",
+                ("add", "entries", "b.test"),
+                "",
+            ),
+        ];
+        for (path, held, (verb, key, value), label) in rows {
+            std::fs::write(path, held).unwrap();
+            let written = match verb {
+                "set" => set(path, key, value).map(|w| (w.notes, w.ignored)),
+                _ => add(path, key, value).map(|w| (w.notes, w.ignored)),
+            };
+            let (notes, ignored) = written.unwrap_or_else(|e| panic!("{key} over {held:?}: {e}"));
+            if label.is_empty() {
+                assert!(!ignored, "{key}: {notes:?}");
+            } else {
+                assert!(ignored, "{key} over {held:?}: {notes:?}");
+                assert!(
+                    notes.iter().any(|n| n.starts_with(label)),
+                    "{key} over {held:?}: {notes:?}"
+                );
+            }
+        }
+        // A layer and a profile read `[fs]`, and a bundle reads its `allow`.
+        let layer = home.path().join("layer.toml");
+        let profile = sbx.join("apps/p.toml");
+        for path in [&layer, &profile] {
+            let err = set(path, "fs.deny", r#"["/etc/shadow"]"#).unwrap_err();
+            assert!(
+                err.to_string().contains("leaving that path open"),
+                "{}: {err}",
+                path.display()
+            );
+        }
+        std::fs::write(&bundle, "").unwrap();
+        assert!(add(&bundle, "allow", "bad!!!").is_err());
+    }
+
     /// A key under `app.<name>` is refused in the global config, which reads no inline app, and the
     /// refusal names the command that writes the app's profile instead, which writes the key there.
     /// The same key in a project's layer is written, taking an inline app out of the global config
@@ -7064,9 +7209,10 @@ mod tests {
     }
 
     /// A write is called ignored only when it changed nothing a load reads: a key the loader names
-    /// as unknown, in a file that was there, under tables it already held. A table the write
-    /// creates is read whatever it holds, a key that costs its table more than itself carries no
-    /// unknown-key note, and a key a load reads is never ignored; `add` answers as `set` does.
+    /// as unknown, in a file that was there, under tables it already held, or any key under a table
+    /// the loader does not know. A table the write creates is otherwise read whatever it holds, a
+    /// key that costs its table more than itself carries no unknown-key note, and a key a load
+    /// reads is never ignored; `add` answers as `set` does.
     #[test]
     fn a_write_is_ignored_only_where_it_changes_nothing_a_load_reads() {
         let tmp = crate::testutil::TmpDir::new();
@@ -7079,6 +7225,18 @@ mod tests {
             ("[app.my]\ncmd = \"my\"\n", "app.my.cmdd", "x", true),
             ("[task.t]\ncmd = [\"true\"]\n", "task.t.cmdd", "1", true),
             ("[proc]\nmode = \"observe\"\n", "proc.mdoe", "enforce", true),
+            // A table the loader does not know, created or found: nothing under it is read.
+            ("gpu = true\n", "tabl.key", "x", true),
+            ("[tabl]\nother = 1\n", "tabl.key", "x", true),
+            (
+                "[network]\nmode = \"allow\"\n",
+                "network.foo.bar",
+                "x",
+                true,
+            ),
+            // A table the load reads, created above the table it does not know.
+            ("gpu = true\n", "network.foo.bar", "x", false),
+            ("gpu = true\n", "app.my.tabl.key", "x", false),
             // The table the key lands in is created, and the load reads it.
             ("gpu = true\n", "network.alow", "x", false),
             ("gpu = true\n", "app.my.cmdd", "x", false),
