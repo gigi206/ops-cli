@@ -835,6 +835,23 @@ pub(super) fn deny_rules_replaced(below: &NetworkPolicy, incoming: &NetworkPolic
         .collect()
 }
 
+/// Said where a `[network]` table replaces the layer below, for the settings that layer carried
+/// and the table resets, `keys` ([`crate::allowlist::EgressPolicy::settings_dropped_from`]).
+pub(super) fn replaced_settings_note(source_label: &str, keys: &[&str]) -> String {
+    let list: Vec<String> = keys.iter().map(|key| format!("`{key}`")).collect();
+    let (subject, verb, pronoun) = if keys.len() == 1 {
+        ("setting", "does", "it")
+    } else {
+        ("settings", "do", "them")
+    };
+    format!(
+        "{source_label}: this `[network]` table replaces the layer below rather than adding to it, \
+         so the {subject} it carried {verb} not apply here: {} — re-declare {pronoun} in this \
+         table to keep {pronoun}",
+        list.join(", ")
+    )
+}
+
 /// Said where a layer writes a posture of its own over the global config, which replaces the one
 /// below it, for the `deny` entries that posture leaves behind: a trusted project's `[network]` or
 /// `[app.<name>]`, or an app's profile. `whose` says where the entries were written, and `whom`
@@ -1311,21 +1328,7 @@ pub(super) fn validate_network_table(
     {
         let dropped = policy.settings_dropped_from(below);
         if !dropped.is_empty() {
-            let list = dropped
-                .iter()
-                .map(|key| format!("`{key}`"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let (subject, verb, pronoun) = if dropped.len() == 1 {
-                ("setting", "does", "it")
-            } else {
-                ("settings", "do", "them")
-            };
-            warnings.push(format!(
-                "{source_label}: this `[network]` table replaces the layer below rather than adding \
-                 to it, so the {subject} it carried {verb} not apply here: {list} — re-declare \
-                 {pronoun} in this table to keep {pronoun}"
-            ));
+            warnings.push(replaced_settings_note(source_label, &dropped));
         }
     }
     Some(NetworkPolicy::Allowlist(Box::new(policy)))

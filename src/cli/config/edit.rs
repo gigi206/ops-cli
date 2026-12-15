@@ -479,6 +479,8 @@ struct LaunchRefusals {
     project: bool,
     /// What a launch stopped on before the write, or nothing when it could not be read.
     before: Option<config::Resolved>,
+    /// The file before the write, for what a `network` it lays leaves behind of the layers below.
+    network: config::ReplacedNetwork,
 }
 
 impl LaunchRefusals {
@@ -489,8 +491,7 @@ impl LaunchRefusals {
 
     /// [`Self::before`] over `read`, what a read of `path` through the safety gate found, when the
     /// verb read the file for itself before writing: it hands that read over, so that both weigh
-    /// the same bytes. Without one, `path` is read here, and only when it is the project config,
-    /// the one file compared by its bytes.
+    /// the same bytes. Without one, `path` is read here.
     fn over(cwd: &Path, path: &Path, read: Option<&std::io::Result<Vec<u8>>>) -> Self {
         let project_path = cwd.join(config::PROJECT_CONFIG);
         let project = path == project_path
@@ -498,15 +499,15 @@ impl LaunchRefusals {
                 (std::fs::canonicalize(path), std::fs::canonicalize(&project_path)),
                 (Ok(a), Ok(b)) if a == b
             );
+        let own;
+        let read = match read {
+            Some(read) => read,
+            None => {
+                own = config::safety::read_safe_bytes(path);
+                &own
+            }
+        };
         let before = if project {
-            let own;
-            let read = match read {
-                Some(read) => read,
-                None => {
-                    own = config::safety::read_safe_bytes(path);
-                    &own
-                }
-            };
             match read {
                 Ok(bytes) => Self::approved(cwd, bytes),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::approved(cwd, b""),
@@ -519,6 +520,7 @@ impl LaunchRefusals {
             cwd: cwd.to_path_buf(),
             project,
             before,
+            network: config::ReplacedNetwork::over(path, read),
         }
     }
 
@@ -529,10 +531,12 @@ impl LaunchRefusals {
     }
 
     /// Note each refusal a launch stops on once the file holds `written` that it did not stop on
-    /// before ([`Self::introduced`]).
+    /// before ([`Self::introduced`]), then what a `network` the write laid leaves behind
+    /// ([`config::ReplacedNetwork::introduced`]).
     fn note_introduced(&self, written: &str) {
-        for note in self.introduced(written) {
-            diag::note(&note);
+        let replaced = self.network.introduced(written);
+        for note in self.introduced(written).iter().chain(&replaced) {
+            diag::note(note);
         }
     }
 
@@ -1214,6 +1218,11 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
             }
             for note in notes {
                 diag::note(&reach.commands_in(&note));
+            }
+            if let Ok(text) = std::str::from_utf8(&saved) {
+                for note in launch.network.introduced(text) {
+                    diag::note(&note);
+                }
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

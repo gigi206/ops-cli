@@ -4940,6 +4940,285 @@ fn a_config_edit_names_the_values_the_load_drops_for_their_type() {
     }
 }
 
+/// A write that lays a `network` over the layer below says what that leaves behind: the posture a
+/// table with no `mode` does not take up, the settings and the `deny` rules the layer below
+/// carried. Each is said once, by the write that brings it, under the path of the file that lays
+/// it, whichever verb wrote it and wherever it was typed; a profile is weighed against the global
+/// config alone. An overlay that amends leaves nothing behind. The `mode` a note names keeps the
+/// posture below when it is written there.
+#[test]
+fn a_write_says_what_the_network_it_lays_leaves_behind() {
+    const PROJECT: &str = "PROJECT/.sbx.toml: ";
+    const PROFILE: &str = "CONFIG/apps/my.toml: ";
+    const OVERLAY: &str = "PROJECT/.sbx.toml [app.my]: ";
+    const ELSEWHERE: &str = "other/.sbx.toml: ";
+    let mode = "names no `mode`";
+    let deny = "`deny` rules the layer below carried";
+    let setting = "the setting it carried does not apply here: `capture`";
+    let rules = |mode: &str| {
+        format!(
+            "[network]\nmode = \"{mode}\"\nallow = [\"a.test\"]\ndeny = [\"bad.test\"]\n\
+             capture = \"headers\"\n"
+        )
+    };
+    let (asks, denies, allows) = (rules("ask"), rules("deny"), rules("allow"));
+    let bare = "cmd = \"x\"\n".to_string();
+    let posed = format!("{bare}{asks}");
+    let stats = ["config", "set", "network.stats", "false", "-l"];
+    let elsewhere = [
+        "config",
+        "set",
+        "network.stats",
+        "false",
+        "-c",
+        "other/.sbx.toml",
+    ];
+    let modeless = "[network]\nstats = false\n";
+    let beside = format!("{asks}[app.my]\ncmd = \"x\"\nnetwork = \"allow\"\n");
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a [&'a str],
+        &'a str,
+        &'a [&'a str],
+    );
+    let cases: &[Case] = &[
+        (
+            "network = \"allow\"\n",
+            "",
+            "gpu = false\n",
+            &stats,
+            PROJECT,
+            &[mode],
+        ),
+        (
+            "network = \"none\"\n",
+            "",
+            "gpu = false\n",
+            &stats,
+            PROJECT,
+            &[mode],
+        ),
+        (
+            &asks,
+            "",
+            "gpu = false\n",
+            &stats,
+            PROJECT,
+            &[setting, deny],
+        ),
+        (&asks, "", "", &stats, PROJECT, &[setting, deny]),
+        (
+            &asks,
+            "",
+            "gpu = false\n",
+            &["config", "edit", "-l"],
+            PROJECT,
+            &[setting, deny],
+        ),
+        (
+            &denies,
+            "",
+            "gpu = false\n",
+            &["net", "allow", "x.test", "-l"],
+            PROJECT,
+            &[setting, deny],
+        ),
+        (
+            &denies,
+            "",
+            "[network]\nmode = \"deny\"\ndeny = [\"bad.test\"]\ncapture = \"headers\"\n",
+            &["net", "undeny", "bad.test", "-l"],
+            PROJECT,
+            &[deny],
+        ),
+        (
+            &allows,
+            &bare,
+            "",
+            &["net", "mute", "x.test", "-a", "my", "-g"],
+            PROFILE,
+            &[mode, setting, deny],
+        ),
+        (
+            "network = \"allow\"\n",
+            &bare,
+            "network = \"deny\"\n",
+            &["config", "set", "network.stats", "false", "-a", "my", "-g"],
+            PROFILE,
+            &[mode],
+        ),
+        (
+            &denies,
+            &posed,
+            "gpu = false\n",
+            &["config", "set", "app.my.network.mode", "allow", "-l"],
+            OVERLAY,
+            &[setting, deny],
+        ),
+        (
+            &denies,
+            &posed,
+            "gpu = false\n",
+            &["config", "set", "app.my.network.stats", "false", "-l"],
+            OVERLAY,
+            &[],
+        ),
+        (
+            "network = \"allow\"\n",
+            "",
+            modeless,
+            &["config", "set", "network.ask_notice", "false", "-l"],
+            PROJECT,
+            &[],
+        ),
+        (
+            &asks,
+            "",
+            modeless,
+            &["config", "set", "env.A", "1", "-l"],
+            PROJECT,
+            &[],
+        ),
+        (
+            &asks,
+            "",
+            modeless,
+            &["net", "unallow", "y.test", "-l"],
+            PROJECT,
+            &[],
+        ),
+        (
+            &asks,
+            "",
+            "",
+            &["config", "set", "network", "ask", "-l"],
+            PROJECT,
+            &[deny],
+        ),
+        (
+            &allows,
+            "",
+            "",
+            &["net", "allow", "x.test", "-l"],
+            PROJECT,
+            &[setting, deny],
+        ),
+        (
+            &asks,
+            "",
+            "[network\n",
+            &["config", "edit", "-l"],
+            PROJECT,
+            &[setting, deny],
+        ),
+        (
+            "network = \"allow\"\n",
+            "",
+            "",
+            &["config", "set", "network", "deny", "-l"],
+            PROJECT,
+            &[],
+        ),
+        (
+            &asks,
+            "",
+            modeless,
+            &["net", "allow", "y.test", "-l"],
+            PROJECT,
+            &[],
+        ),
+        (
+            &denies,
+            "",
+            &beside,
+            &["net", "deny", "worse.test", "-l"],
+            OVERLAY,
+            &["do not apply to this app: `https://worse.test`."],
+        ),
+        ("network = \"shared\"\n", "", "", &stats, PROJECT, &[mode]),
+        (
+            &denies,
+            &posed,
+            "network = \"deny\"\n",
+            &["config", "set", "app.my.network.mode", "allow", "-l"],
+            OVERLAY,
+            &[setting, deny],
+        ),
+        (
+            &allows,
+            "",
+            "",
+            &elsewhere,
+            ELSEWHERE,
+            &[mode, setting, deny],
+        ),
+    ];
+    for (global, profile, project, write, label, said) in cases {
+        let at = format!("{write:?} over {global:?}, {profile:?}, {project:?}");
+        let fx = Project::new("net");
+        let config = fx.config_home.path().join("sbx");
+        std::fs::create_dir_all(config.join("apps")).unwrap();
+        std::fs::create_dir(fx.proj.path().join("other")).unwrap();
+        let label = label
+            .replace("PROJECT", &fx.proj.path().display().to_string())
+            .replace("CONFIG", &config.display().to_string());
+        std::fs::write(config.join("sbx.toml"), global).unwrap();
+        if !profile.is_empty() {
+            std::fs::write(config.join("apps/my.toml"), profile).unwrap();
+        }
+        if !project.is_empty() {
+            std::fs::write(fx.proj.path().join(".sbx.toml"), project).unwrap();
+            // Only a rule verb refuses a file no one approved.
+            let trusted = write[0] != "net" || fx.run(&["trust", "--yes"]).status.success();
+            assert!(trusted, "{at}");
+        }
+        let out = fx
+            .cmd(write)
+            .env("VISUAL", "sh -c 'printf %s \"$FIX_BODY\" > \"$1\"' sh")
+            .env("FIX_BODY", modeless)
+            .output()
+            .expect("spawn sbx");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{at}: {stderr}");
+        let notes: Vec<&str> = stderr
+            .lines()
+            .filter(|line| [mode, deny, setting].iter().any(|n| line.contains(n)))
+            .collect();
+        assert_eq!(notes.len(), said.len(), "{at}: {stderr}");
+        for (note, said) in notes.iter().zip(*said) {
+            assert!(
+                note.starts_with(&format!("sbx: note: {label}")) && note.contains(said),
+                "{at}: {stderr}"
+            );
+        }
+        let Some((_, kept)) = stderr.split_once("write `mode = \"") else {
+            continue;
+        };
+        let kept = kept.split('"').next().unwrap();
+        let scope = write.iter().position(|arg| arg.starts_with('-')).unwrap();
+        let repair = [&["config", "set", "network.mode", kept], &write[scope..]].concat();
+        let repaired = fx.run_ok(&repair);
+        let more = String::from_utf8_lossy(&repaired.stderr);
+        let unexpected = more
+            .lines()
+            .find(|line| line.starts_with("sbx: note: ") && !line.contains("is a security field"));
+        assert_eq!(unexpected, None, "{at}: {repair:?}");
+        let show: &[&str] = match write[scope] {
+            "-l" => &["config", "show"],
+            "-a" => &["config", "show", "-a", "my"],
+            _ => continue,
+        };
+        if fx.proj.path().join(".sbx.toml").exists() {
+            fx.run_ok(&["trust", "--yes"]);
+        }
+        let shown = fx.run_ok(show);
+        let shown = String::from_utf8_lossy(&shown.stdout);
+        assert!(shown.contains(&format!("network: {kept}")), "{at}: {shown}");
+    }
+}
+
 /// Run `command`, a command a message recommended, as a shell reads it: in the project of `fx`,
 /// under its config, state and data homes, `sbx` standing for the binary under test. An editor
 /// the command opens writes `body` over the file it is given; it is a shell line rather than a

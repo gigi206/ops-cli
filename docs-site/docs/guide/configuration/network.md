@@ -660,6 +660,16 @@ Nothing is said for a rule the replacing table keeps or covers with a wider `den
 (`*.example.com` covers `tracker.example.com`), or under `none`, where nothing reaches. A rule
 whose host the table's own `allow` does not name is still said: a layer laid over it later, a
 project's `[app.<name>.network]` with no `mode` or a one-shot override, may add one that does.
+
+The command that lays the table says all of this at once, as notes: `sbx config set`, `add`,
+`rm`, `unset` and `edit`, and the `sbx net` verbs that write or remove a rule. It also names the
+posture, when the table has no `mode` and the one below is not inherited. Over a global
+`network = "allow"`, `sbx config set network.stats false --local` answers:
+
+```text
+sbx: note: /srv/demo/.sbx.toml: this `[network]` table names no `mode`, so this project runs under `deny` and not under the `allow` of the layer below — write `mode = "allow"` in it to keep that posture
+```
+
 Re-declare the ones you want in the table that replaced them. Three things stand outside this:
 the mode, inherited when omitted (above); `stats`, which is read outside the table and applies
 to every launch; and one table that amends instead, below.

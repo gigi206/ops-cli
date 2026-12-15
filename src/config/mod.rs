@@ -21,6 +21,7 @@ mod grants;
 mod load;
 pub(crate) mod manage;
 pub(crate) mod overrides;
+mod replaced;
 pub(crate) mod safety;
 pub(crate) mod schema;
 mod secrets;
@@ -46,6 +47,7 @@ pub(crate) use load::{
     undeclared_use, validate_bundle, validate_group_file, validate_profile,
 };
 pub(crate) use overrides::{CliOverrides, Override};
+pub(crate) use replaced::ReplacedNetwork;
 /// The command form a bundle's install step is written in. Named here only where a test
 /// constructs one; the renderer reaches it through [`schema::RawCmd::into_argv`].
 #[cfg(test)]

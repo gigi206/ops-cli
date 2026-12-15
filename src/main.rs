@@ -1629,7 +1629,9 @@ fn admit_egress_rule(rule: &str, slot: allowlist::Slot) -> Result<(), String> {
 /// `sbx net pending allow|deny`. Returns the success line to print, or `(exit-code, message)`: a
 /// refusal (a `-c` file scope, an untrusted project config, a posture conflict) is code `2`; an
 /// operational failure (no trust store, an unwritable path, a re-trust failure) is code `1`. The
-/// admission itself — and every refusal before the write — is [`open_rule_write`]'s.
+/// admission itself — and every refusal before the write — is [`open_rule_write`]'s. What the table
+/// the rule lands in leaves behind of the layers below is noted here
+/// ([`config::ReplacedNetwork`]), so each caller says it, one that writes several rules once.
 fn persist_egress_rule(
     list: config::manage::EgressList,
     rule: &str,
@@ -1657,6 +1659,7 @@ fn persist_egress_rule(
     } = open_rule_write("net", verb, NO_TRUST_STORE_ON_ADD, true, scope, app, base)?;
     let gated = store.is_some();
 
+    let replaced = config::ReplacedNetwork::before(&path);
     let written = manage::add_egress_rule(
         &path,
         app_key,
@@ -1691,6 +1694,10 @@ fn persist_egress_rule(
                 ),
             )
         })?;
+    }
+
+    for note in replaced.introduced(&written.text) {
+        diag::note(&note);
     }
 
     // Shown escaped: a `re:` pattern may carry a character that reorders a line, which the grammar
@@ -1974,6 +1981,9 @@ fn previous_posture(previous: Option<&str>) -> String {
 /// The re-trust hashes the text [`config::manage::RemoveOutcome::Removed`] hands back rather than
 /// reading the file again, so the verdict is keyed to the bytes sbx wrote. The no-op arm carries no
 /// text and takes no re-trust, which is one statement made once: nothing was written.
+///
+/// A `deny` taken out may be one that restated a rule of the layer below, which the table it was in
+/// replaces: that the rule below does not stand in for it is noted ([`config::ReplacedNetwork`]).
 fn persist_removal<E: std::fmt::Display>(
     family: &str,
     words: (&str, &str),
@@ -2002,6 +2012,7 @@ fn persist_removal<E: std::fmt::Display>(
     )?;
     let gated = store.is_some();
 
+    let replaced = config::ReplacedNetwork::before(&path);
     let outcome = remove(&path, app_key).map_err(|e| (2, reach.commands_in(&e.to_string())))?;
 
     let shown = diag::visible(rule);
@@ -2025,6 +2036,9 @@ fn persist_removal<E: std::fmt::Display>(
                         ),
                     )
                 })?;
+            }
+            for note in replaced.introduced(&text) {
+                diag::note(&note);
             }
             let mut msg = format!("removed {noun} {shown} from {target}");
             if gated {
