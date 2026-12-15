@@ -707,14 +707,27 @@ fn a_file_trusted_by_location_is_told_so_rather_than_given_a_marker() {
 /// what a load reads. A key the loader ignores, written under tables the file already held,
 /// applies no more once the file is trusted, and the write's own note has named it as ignored; so
 /// does a value the loader drops for its type, written over one it already dropped. A key the load
-/// reads, and a table the write creates, still wait for trust and say so. `set` and `add` answer
-/// alike.
+/// reads, and a table the write creates, still wait for trust and say so. Taking a key out answers
+/// as writing it would, and prints the note the load gives what is left. `set`, `add`, `rm` and
+/// `unset` answer alike.
 #[test]
 fn a_write_the_load_ignores_is_not_said_to_wait_for_trust() {
     let state = TmpDir::new("trust");
     let proj = TmpDir::new("trust");
     let cfg = proj.path().join(".sbx.toml");
     for (start, verb, key, value, waits) in [
+        ("gpuu = true\n", "unset", "gpuu", "", false),
+        ("gpu = true\n", "unset", "gpu", "", true),
+        ("[network]\nalow = 1\n", "unset", "network", "", true),
+        (
+            "[app.my]\ncmd = \"x\"\n[app.my.contract]\narg = \"--s\"\n",
+            "unset",
+            "app.my.cmd",
+            "",
+            true,
+        ),
+        ("listx = [\"a\"]\n", "rm", "listx", "a", false),
+        ("binds = [\"/opt\"]\n", "rm", "binds", "/opt", true),
         ("gpu = true\n", "set", "gpuu", "1", false),
         ("listx = [\"a\"]\n", "add", "listx", "b", false),
         ("gpu = true\n", "set", "gpu", "false", true),
@@ -725,7 +738,9 @@ fn a_write_the_load_ignores_is_not_said_to_wait_for_trust() {
     ] {
         std::fs::write(&cfg, start).unwrap();
         let out = sbx()
-            .args(["config", verb, key, value, "--local"])
+            .args(["config", verb, key])
+            .args((!value.is_empty()).then_some(value))
+            .arg("--local")
             .current_dir(proj.path())
             .env("XDG_STATE_HOME", state.path())
             .output()
@@ -736,6 +751,11 @@ fn a_write_the_load_ignores_is_not_said_to_wait_for_trust() {
         assert_eq!(
             said.contains("is a security field"),
             waits,
+            "{verb} {key} over {start:?}: {said}"
+        );
+        assert_eq!(
+            said.contains("sbx: note: ") && said.contains("ignoring `contract`"),
+            key == "app.my.cmd",
             "{verb} {key} over {start:?}: {said}"
         );
         if key == "forward" {

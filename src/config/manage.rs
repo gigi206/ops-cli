@@ -385,14 +385,15 @@ impl AddOutcome {
 pub(crate) struct Written<T> {
     pub(crate) outcome: T,
     pub(crate) text: String,
-    /// The notes the load will print for the keys sbx does not know that this write introduced
-    /// ([`introduced_notes`]), and for the key it wrote when the load ignores it
-    /// ([`written_key_notes`]), for the caller to print now: empty for a write that did neither,
-    /// and for every verb but `set` and `add`, the two that can write a key of the caller's naming.
+    /// The notes the load will print that this write introduced ([`introduced_notes`]), and those
+    /// about the key it wrote ([`write_notes`]), for the caller to print now: empty for a write
+    /// that did neither, and for every verb but the four that take a key of the caller's naming,
+    /// `set`, `add`, `rm` and `unset`.
     pub(crate) notes: Vec<String>,
-    /// Whether the key this write wrote is one the load ignores, under tables the file already held
-    /// ([`written_key_notes`]): the write changed nothing a load reads, so no trust makes it
-    /// apply. `false` for every verb but `set` and `add`, and wherever that cannot be shown.
+    /// Whether the key this write wrote or took out is one the load ignores, under tables the file
+    /// already held ([`written_key_notes`], [`removal_notes`]): the write changed nothing a load
+    /// reads, so no trust makes it apply. `false` for every verb but those four, and wherever that
+    /// cannot be shown.
     pub(crate) ignored: bool,
     /// The file's writer guard, held until the caller has attested to `text` ([`WriteGuard`]).
     pub(crate) writing: WriteGuard,
@@ -1241,13 +1242,14 @@ pub(crate) fn remove(path: &Path, key: &str, entry: &str) -> Result<Written<bool
     remove_entry(list, idx);
     match validate_layer(&before, &doc, shape) {
         Ok(()) => {
+            let (notes, ignored) = removal_notes(path, &before, &doc, key, shape);
             let text = write_doc(path, &doc)?;
             Ok(Written {
                 writing,
                 outcome: true,
                 text,
-                notes: Vec::new(),
-                ignored: false,
+                notes,
+                ignored,
             })
         }
         Err(detail) => Err(refusal_of(path, &before, &doc, key, detail)),
@@ -1913,8 +1915,8 @@ pub(crate) fn notes_beyond(mut notes: Vec<String>, held: Vec<String>) -> Vec<Str
 /// the key ([`Written::ignored`]): the notes the write introduced ([`introduced_notes`]), then
 /// every notice that names the written key as ignored ([`written_key_notes`]), then the tables the
 /// load leaves out whole over the written key ([`table_notes`], compared with `doc` without the
-/// key), each once. The key is ignored exactly when one of the second names it: one that costs its
-/// table changes what the load reads.
+/// key), each once. The second say whether the key is ignored: a note that costs the key's table
+/// names a change in what the load reads.
 fn write_notes(
     path: &Path,
     existed: bool,
@@ -1924,8 +1926,7 @@ fn write_notes(
     shape: ConfigShape,
 ) -> (Vec<String>, bool) {
     let mut notes = introduced_notes(path, before, doc, shape);
-    let carried = written_key_notes(path, existed, before, doc, key, shape);
-    let ignored = !carried.is_empty();
+    let (carried, ignored) = written_key_notes(path, existed, before, doc, key, shape);
     let costly = without_key(doc, key).map_or_else(Vec::new, |without| {
         notes_beyond(
             table_notes(path, before, doc, shape),
@@ -1957,6 +1958,12 @@ fn write_notes(
 /// ([`notes_above`]), whether the write created the table or found it: nothing under it is read.
 /// Each note is returned as [`crate::diag::visible`] writes it.
 ///
+/// The second answer is whether one of them names the key itself, which is then ignored whole. A
+/// key can hold tables the load reads beside what it does not: an unknown key inside a `[network]`
+/// or a value of the wrong type there is a notice of this write, and the posture is read all the
+/// same. So an unknown-key note counts when the key carries it with the tables it holds taken out
+/// ([`without_what_it_holds`]), and a drop when its path is the key's.
+///
 /// Each part is needed. A table the write creates is read even when the key inside it is not, but
 /// for one read as nothing while bare: a project's `[network]` replaces the posture of the layer
 /// below, an `[app.<name>]` declares an app, and a file that was not there is a project config once
@@ -1971,62 +1978,66 @@ fn written_key_notes(
     doc: &DocumentMut,
     key: &str,
     shape: ConfigShape,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
+    let none = (Vec::new(), false);
     if !existed {
-        return Vec::new();
+        return none;
     }
     let (Ok(was), Ok(segments)) = (before.parse::<DocumentMut>(), split_key(key)) else {
-        return Vec::new();
+        return none;
     };
     let Some((_, parents)) = segments.split_last() else {
-        return Vec::new();
+        return none;
     };
     let above = notes_above(path, before, &was, doc, &segments, shape);
     if !above.is_empty() {
-        return above
-            .into_iter()
-            .map(|note| crate::diag::visible(&note))
-            .collect();
+        let above = above.iter().map(|note| crate::diag::visible(note));
+        return (above.collect(), true);
     }
     if existing_parent(&was, parents).is_none() && !created_tables_read_as_nothing(&was, parents) {
-        return Vec::new();
+        return none;
     }
     let Some(without) = without_key(doc, key) else {
-        return Vec::new();
+        return none;
     };
-    let mut notes = match (
-        unknown_notes(path, before, doc, shape),
+    let unknown = |of: &DocumentMut| match (
+        unknown_notes(path, before, of, shape),
         unknown_notes(path, before, &without, shape),
     ) {
         (Some(with), Some(bare)) => notes_beyond(with, bare),
         _ => Vec::new(),
     };
+    let mut notes = unknown(doc);
+    let mut ignored = match without_what_it_holds(doc, key) {
+        Some(alone) => !unknown(&alone).is_empty(),
+        None => !notes.is_empty(),
+    };
+    let named = format!("`{}`", super::schema::render_path(&segments));
     let file = crate::diag::visible_path(path);
     let repair = (held_at(doc, key) == Some(NotList::Value)
         && a_list_repairs(&doc.to_string(), key, shape))
     .then(|| ManageError::NotAList(key.to_string(), NotList::ValueOfAList).to_string());
     for drop in drops_beyond(doc, &without) {
+        ignored |= drop.contains(&named);
         notes.push(match &repair {
             Some(repair) => format!("{file}: {drop} — {repair}"),
             None => format!("{file}: {drop}"),
         });
     }
-    notes
-        .into_iter()
-        .map(|note| crate::diag::visible(&note))
-        .collect()
+    let notes = notes.iter().map(|note| crate::diag::visible(note));
+    (notes.collect(), ignored)
 }
 
-/// Whether the first table of `parents` that the file did not hold before the write (`was`) is
-/// one a load reads as nothing while it holds no key the load reads
+/// Whether each table of `parents` that the file did not hold before the write (`was`) is one a
+/// load reads as nothing while it holds no key the load reads
 /// ([`super::read_as_nothing_when_bare`]): the inline `groups` of a `[network]`, or a broker's
 /// table. What the write created holds the written key alone, so when the load ignores that key,
-/// creating the table changed nothing a load reads, and the key is judged as if the table had been
-/// there. A table created above it, a `[network]` or an `[app.<name>]`, is read.
+/// creating the tables changed nothing a load reads, and the key is judged as if they had been
+/// there. One that is read whatever it holds, a `[network]` or an `[app.<name>]`, is such a change.
 fn created_tables_read_as_nothing(was: &DocumentMut, parents: &[String]) -> bool {
     (1..=parents.len())
-        .find(|&depth| existing_parent(was, &parents[..depth]).is_none())
-        .is_some_and(|created| super::read_as_nothing_when_bare(&parents[..created]))
+        .filter(|&depth| existing_parent(was, &parents[..depth]).is_none())
+        .all(|created| super::read_as_nothing_when_bare(&parents[..created]))
 }
 
 /// `doc` with `key` taken out, or `None` when a table that would hold it is not there: the file
@@ -2086,6 +2097,43 @@ fn emptied_at(doc: &DocumentMut, key: &str) -> Option<DocumentMut> {
         Item::Value(Value::InlineTable(toml_edit::InlineTable::new())),
     );
     Some(emptied)
+}
+
+/// `doc` with the item at `key` emptied ([`emptied_at`]) when it holds tables, each of which has
+/// keys of its own for the load to name: a table, or an array of them. `None` when it holds none,
+/// and what it holds is the value of the key itself.
+fn without_what_it_holds(doc: &DocumentMut, key: &str) -> Option<DocumentMut> {
+    let segments = split_key(key).ok()?;
+    let (leaf, parents) = segments.split_last()?;
+    let item = existing_parent(doc, parents)?.get(leaf)?;
+    let holds_tables = item.is_table_like()
+        || item.is_array_of_tables()
+        || item
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(Value::is_inline_table));
+    holds_tables.then(|| emptied_at(doc, key)).flatten()
+}
+
+/// The notes a removal hands its caller ([`Written::notes`]), where `doc` is what it left of
+/// `before`, and whether the load ignored what it took out at `key` ([`Written::ignored`]). It
+/// introduces a note where what is left is read otherwise: a `contract` whose `cmd` is gone, or the
+/// keys of a table another key had the load pass over. The load ignored the key exactly when a
+/// write that put it back would be ignored, and an inline `groups` table whatever it held, since
+/// the load leaves that one out whole ([`super::is_inline_groups_table`]).
+fn removal_notes(
+    path: &Path,
+    before: &str,
+    doc: &DocumentMut,
+    key: &str,
+    shape: ConfigShape,
+) -> (Vec<String>, bool) {
+    let notes = introduced_notes(path, before, doc, shape);
+    let groups = split_key(key).is_ok_and(|segments| super::is_inline_groups_table(&segments));
+    let ignored = groups
+        || before
+            .parse::<DocumentMut>()
+            .is_ok_and(|was| written_key_notes(path, true, &doc.to_string(), &was, key, shape).1);
+    (notes, ignored)
 }
 
 /// The drops [`super::schema::parse_layer`] gives `doc` beyond those it gives `without`, compared
@@ -2940,13 +2988,14 @@ pub(crate) fn unset(path: &Path, key: &str) -> Result<Written<bool>, ManageError
     if let Err(detail) = validate_layer(&before, &doc, shape) {
         return Err(refusal_of(path, &before, &doc, key, detail));
     }
+    let (notes, ignored) = removal_notes(path, &before, &doc, key, shape);
     let text = write_doc(path, &doc)?;
     Ok(Written {
         writing,
         outcome: true,
         text,
-        notes: Vec::new(),
-        ignored: false,
+        notes,
+        ignored,
     })
 }
 
@@ -8006,6 +8055,173 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&p).unwrap(), base);
         assert!(unset(&p, "task.t.exec").unwrap().outcome);
         assert!(unset(&p, "task.t.spawn").unwrap().outcome);
+    }
+
+    /// A removal is called ignored exactly when what it took out was: a key or a table the loader
+    /// names as unknown, a value its field does not take, an app under a name the loader refuses,
+    /// an inline `groups`. A table the load reads is not ignored for a key it holds that the load
+    /// does not know, and an array of tables is judged the same way by a write. What is left once
+    /// the key is gone is told of as a write would be.
+    #[test]
+    fn a_removal_is_ignored_exactly_where_what_it_took_out_was() {
+        let tmp = crate::testutil::TmpDir::new();
+        let _lock = crate::testutil::env_lock();
+        let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", tmp.path());
+        let contract = "[app.my]\ncmd = \"x\"\n[app.my.contract]\narg = \"--s\"\n";
+        let none =
+            "[network]\nmode = \"none\"\n[network.reserve.\"a.com\"]\nby = [\"git\"]\nbyy = 1\n";
+        let quiet: &[&str] = &[];
+        for (text, key, ignored, notes) in [
+            ("gpuu = true\n", "gpuu", true, quiet),
+            ("gpu = true\n", "gpu", false, quiet),
+            ("forward = 80\n", "forward", true, quiet),
+            ("forward = [80]\n", "forward", false, quiet),
+            ("[tabl]\nk = 1\n", "tabl.k", true, quiet),
+            ("[tabl]\nk = 1\n", "tabl", true, quiet),
+            ("[[tabl]]\nk = 1\n", "tabl", true, quiet),
+            ("[network]\nalow = \"x\"\n", "network.alow", true, quiet),
+            ("[network]\nalow = \"x\"\n", "network", false, quiet),
+            ("network = { alow = \"x\" }\n", "network", false, quiet),
+            (
+                "[[secret.\"h.test\"]]\nfrom = \"env://X\"\ntypo = 1\n",
+                r#"secret."h.test""#,
+                false,
+                quiet,
+            ),
+            (
+                "[network]\nmode = \"deny\"\n[network.groups]\ng = [\"a.test\"]\n",
+                "network.groups.g",
+                true,
+                quiet,
+            ),
+            (
+                "[network]\nmode = \"deny\"\n[network.groups]\ng = [\"a.test\"]\n",
+                "network.groups",
+                true,
+                quiet,
+            ),
+            (
+                "[broker.b]\nsocket = \"/x\"\n",
+                "broker.b.socket",
+                true,
+                quiet,
+            ),
+            ("[broker.b]\nallow = [\"x\"]\n", "broker.b", false, quiet),
+            ("[app.\"a b\"]\ncmd = \"x\"\n", r#"app."a b""#, true, quiet),
+            (
+                "[app.\"a b\"]\ncmd = \"x\"\n",
+                r#"app."a b".cmd"#,
+                true,
+                quiet,
+            ),
+            ("[app.my]\ncmdd = \"x\"\n", "app.my", false, quiet),
+            (
+                "[flakes.x]\nflake = \"{ }\"\n[flakes.y]\nflake = \"{ }\"\n",
+                "flakes.x",
+                false,
+                quiet,
+            ),
+            (
+                "[service.s]\ncmd = [\"x\"]\nready = { tcp = 80, timeout = 3 }\n",
+                "service.s.ready",
+                false,
+                quiet,
+            ),
+            (
+                "[service.s]\ncmd = [\"x\"]\nready = { tcp = 80, timeout = 3 }\n",
+                "service.s.ready.timeout",
+                true,
+                quiet,
+            ),
+            ("[network]\nallow = 3\n", "network", false, quiet),
+            ("[network]\nallow = 3\n", "network.allow", true, quiet),
+            ("[fs]\ndenny = [\"a\"]\n", "fs.denny", false, quiet),
+            ("[fs]\ndenny = [\"a\"]\n", "fs", false, quiet),
+            (
+                "[secret.defaults]\nsops = { file = \"/x\" }\n",
+                "secret.defaults.sops",
+                false,
+                quiet,
+            ),
+            (
+                "[service.s]\ncmd = [\"x\"]\nready = { tcp = 80 }\n",
+                "service.s.ready",
+                false,
+                quiet,
+            ),
+            (
+                "[task.t]\ncmd = [\"x\"]\n[task.u]\ncmd = [\"x\"]\n",
+                "task.t",
+                false,
+                quiet,
+            ),
+            ("binds = [{ path = \"/x\" }]\n", "binds", false, quiet),
+            ("[[binds]]\npath = \"/x\"\n", "binds", false, quiet),
+            (
+                "[secret.defaults]\nheader = \"X-A\"\n\
+                 [[secret.\"h.test\"]]\nfrom = \"env://X\"\ntypo = 1\n",
+                r#"secret."h.test""#,
+                false,
+                quiet,
+            ),
+            (contract, "app.my.contract", false, quiet),
+            (contract, "app.my.cmd", false, &["this one sets no `cmd`"]),
+            (none, "network.mode", false, &["unknown key `byy`"]),
+        ] {
+            let p = doc_at(tmp.path(), text);
+            let written = unset(&p, key).unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert!(written.outcome, "{key}");
+            assert_eq!(written.ignored, ignored, "unset {key}: {text}");
+            assert_eq!(
+                written.notes.len(),
+                notes.len(),
+                "{key}: {:?}",
+                written.notes
+            );
+            for (said, want) in written.notes.iter().zip(notes) {
+                assert!(said.contains(want), "{key}: {said}");
+            }
+        }
+        for (text, key, ignored) in [
+            ("listx = [\"a\"]\n", "listx", true),
+            ("listx = [\"a\", \"b\"]\n", "listx", true),
+            ("binds = [\"a\"]\n", "binds", false),
+            (
+                "[network]\nmode = \"deny\"\n[network.groups]\ng = [\"a\"]\n",
+                "network.groups.g",
+                true,
+            ),
+        ] {
+            let p = doc_at(tmp.path(), text);
+            let written = remove(&p, key, "a").unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert!(written.outcome, "{key}");
+            assert_eq!(written.ignored, ignored, "rm {key}: {text}");
+        }
+        let p = doc_at(
+            tmp.path(),
+            &contract.replace("\"x\"", "[\"bash\", \"-c\", \"x\", \"a\"]"),
+        );
+        let written = remove(&p, "app.my.cmd", "a").unwrap();
+        assert!(
+            written.notes.len() == 1 && written.notes[0].contains("ends in a shell script"),
+            "{:?}",
+            written.notes
+        );
+        // A write of an array of tables declares what they hold, whatever key of one the load does
+        // not know: that key is named by each write of the array, the first and the next.
+        let p = doc_at(tmp.path(), "[secret.defaults]\nheader = \"X-A\"\n");
+        for from in ["env://X", "env://Y"] {
+            let entries = format!("[{{ from = \"{from}\", typo = 1 }}]");
+            let written = set(&p, r#"secret."h.test""#, &entries).unwrap();
+            assert!(!written.ignored, "{from}");
+            assert!(
+                written.notes.len() == 1 && written.notes[0].contains("unknown key `typo`"),
+                "{from}: {:?}",
+                written.notes
+            );
+        }
+        let p = doc_at(tmp.path(), "gpu = true\n");
+        assert!(set(&p, "things", "[{ a = 1 }]").unwrap().ignored);
     }
 
     /// A write is called ignored only when it changed nothing a load reads: a key the loader names

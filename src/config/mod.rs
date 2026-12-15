@@ -5007,12 +5007,14 @@ fn is_inline_groups_table(segments: &[String]) -> bool {
 
 /// Whether the table at `segments` is read as nothing while it holds no key a load reads: the
 /// inline groups of a `[network]`, left out whole whatever they hold ([`is_inline_groups_table`]),
-/// and `[broker]` or a `[broker.<name>]`, which bind nothing without a `socket` the global config
-/// declares or an `allow` over one. A `[network]` is read however bare: a project's replaces the
-/// posture of the layer below.
+/// `[broker]` or a `[broker.<name>]`, which bind nothing without a `socket` the global config
+/// declares or an `allow` over one, and `[app]`, which declares nothing but the apps it holds. A
+/// `[network]` is read however bare: a project's replaces the posture of the layer below. So is an
+/// `[app.<name>]`, which declares that app.
 fn read_as_nothing_when_bare(segments: &[String]) -> bool {
     is_inline_groups_table(segments)
         || matches!(segments, [broker] | [broker, _] if broker == "broker")
+        || matches!(segments, [app] if app == "app")
 }
 
 /// What a net group whose name the resolver refuses earns, written once: the resolver says it, and

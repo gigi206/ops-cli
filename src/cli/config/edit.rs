@@ -723,11 +723,14 @@ pub(super) fn config_unset(args: &[OsString]) -> ExitCode {
         Ok(written) if written.outcome => {
             let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
             outln!("{}", render_config_write("unset", &key, &path, &pal));
+            for note in &written.notes {
+                diag::note(&reach.commands_in(note));
+            }
             launch.note_introduced(&written.text);
             report_write_trust(
                 &path,
                 &key,
-                false,
+                written.ignored,
                 was_trusted,
                 trust,
                 store_dir.as_deref(),
@@ -1427,7 +1430,8 @@ fn record_trust(
 /// Whether a write of `key` earns the note that it applies only once its file is trusted: a field
 /// trust gates ([`is_security_key`]), unless the write is one the load ignores (`ignored`,
 /// [`config::manage::Written::ignored`]). Such a key applies trusted or not as little as it does
-/// now, and the write's own note has named it as ignored.
+/// now: the note of the write that put it there has named it as ignored, and taking it out changes
+/// nothing a launch reads.
 fn trust_note_applies(key: &str, ignored: bool) -> bool {
     is_security_key(key) && !ignored
 }
