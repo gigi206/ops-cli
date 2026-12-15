@@ -1414,17 +1414,20 @@ fn dropped_path(notice: &str) -> &str {
 ///
 /// The rule lists are the third: `network.allow`/`deny`/`mute` and `proc.allow`/`deny` hold plain
 /// strings the resolver drops entry by entry, and the verbs that write one rule admit it first, so
-/// a whole list written at once meets the same grammar. `[seccomp] allow` is the fourth: without an
+/// a whole list written at once meets the same grammar. A bundle file's `allow`, `deny` and `mute`
+/// are held the same way, since every app that names the bundle in `use` reads them as its own, and
+/// so is a group file's `entries`, by the loader's rule for a group ([`super::group_rule`]), which
+/// refuses a nested `@reference` a list would admit. `[seccomp] allow` is the fourth: without an
 /// admission, `sbx config add seccomp.allow 'bad!!!'` would report the entry as added and the
 /// launch would then drop it, leaving a cage the config says reopened a syscall and the kernel says
 /// did not.
 ///
-/// `[devices] allow`, `[ssh_agent] allow` and the `[network]` table's `http2` and
-/// `shared_credential` are the fifth: each is a list the schema types broadly enough to hold what
-/// the resolver then drops with a warning — a path outside `/dev/`, a wildcard where a key must be
-/// named, a host that is not a host, a credential group naming one host and no wildcard. Each is
-/// checked through the resolver's own function, whose warning already names the entry and the
-/// reason, so no copy of those rules lives here either.
+/// `[devices] allow`, `[ssh_agent] allow`, the `[network]` table's `http2` and `shared_credential`,
+/// and a bundle file's `shared_credential` are the fifth: each is a list the schema types broadly
+/// enough to hold what the resolver then drops with a warning — a path outside `/dev/`, a wildcard
+/// where a key must be named, a host that is not a host, a credential group naming one host and no
+/// wildcard. Each is checked through the resolver's own function, whose warning already names the
+/// entry and the reason, so no copy of those rules lives here either.
 ///
 /// The values the resolver reads out of a fixed set are the sixth ([`admit_known_values`]): a
 /// `network`, `proc`, `gui` or `notify` posture and an app's `home_scope`. Without it, `sbx config
@@ -1440,14 +1443,14 @@ fn dropped_path(notice: &str) -> &str {
 ///
 /// A host secret's source is the eighth ([`admit_secret_sources`]): an entry with neither `key` nor
 /// `from`, or with both, or a `from` the file alone shows the loader cannot read (an empty list, a
-/// ref with no scheme, a built-in one's malformed locator), is dropped by the loader along with
-/// the credential it declares, and one in a task's `inject` takes the whole task with it.
+/// ref with no scheme, a built-in one's malformed locator), is dropped by the loader along with the
+/// credential it declares, and one in a task's `inject` takes the whole task with it.
 ///
 /// A task credential is the ninth, through the same function: a name a credential may not take, an
 /// `encode` the renderer does not know, no source or two, or a ref the file alone shows unreadable
 /// takes its whole task with it at the next load. Without it, `sbx config set
-/// task.t.secret.PG.encode base64` on a credential not declared yet would answer `set` and the
-/// task would be gone.
+/// task.t.secret.PG.encode base64` on a credential not declared yet would answer `set` and the task
+/// would be gone.
 ///
 /// What the list does not yet reach, so that the next field added is added knowingly rather than
 /// assumed covered: a `binds` entry is checked below for the command line's `:ro`/`:rw` spelling
@@ -1455,15 +1458,13 @@ fn dropped_path(notice: &str) -> &str {
 /// relative/dir` still commits and is still dropped at the next load; an `[open]` key is not held
 /// to the URI scheme [`super::validate::validate_open`] reads it as; a host secret is held to its
 /// source alone and not to the rest of what [`super::secrets::validate_host_secret`] checks, so a
-/// `header` that is not an HTTP token still commits and is still dropped at the next load; a bundle
-/// file's `allow`, `deny`, `mute` and `shared_credential` entries and a group file's `entries` are
-/// held to their shape and not to what the third and fifth entries hold the `[network]` table's
-/// to, so `sbx config add allow 'bad!!!' -c <config>/sbx/bundles/b.toml` still commits and the
-/// entry is still dropped where an app pulls the bundle in; a task's `stdout` and `stderr` are not
-/// held to the two values the loader reads, so `sbx config set task.t.stdout bogus` still commits
-/// and the loader then drops the whole task; and a `[packages]` name is not held to the charset
-/// [`super::tools::apply_packages`] admits. Each of those writes reports success and
-/// changes nothing, which is what a check here would end.
+/// `header` that is not an HTTP token still commits and is still dropped at the next load; a
+/// bundle's `shared_credential` group is judged on the file alone, so one that overlaps a group of
+/// an app that names the bundle is left to the load that unites them; a task's `stdout` and
+/// `stderr` are not held to the two values the loader reads, so `sbx config set task.t.stdout
+/// bogus` still commits and the loader then drops the whole task; and a `[packages]` name is not
+/// held to the charset [`super::tools::apply_packages`] admits. Each of those writes reports
+/// success and changes nothing, which is what a check here would end.
 fn validate_layer(before: &str, doc: &DocumentMut, shape: ConfigShape) -> Result<(), String> {
     let (raw, read) = read_layer(before, doc, shape)?;
     admit_entries(&raw).map_err(|e| crate::diag::visible(&e))?;
@@ -1472,6 +1473,17 @@ fn validate_layer(before: &str, doc: &DocumentMut, shape: ConfigShape) -> Result
     }
     let before_doc = before.parse::<DocumentMut>().ok();
     admit_secret_sources(&raw, doc, before_doc.as_ref()).map_err(|e| crate::diag::visible(&e))?;
+    match &read {
+        ReadAs::Bundle(bundle) => admit_egress_lists(
+            &bundle.allow,
+            &bundle.deny,
+            &bundle.mute,
+            &bundle.shared_credential,
+        )
+        .map_err(|e| crate::diag::visible(&e))?,
+        ReadAs::Group(group) => admit_group_entries(group).map_err(|e| crate::diag::visible(&e))?,
+        ReadAs::Layer | ReadAs::App(_) => {}
+    }
     if let ReadAs::App(app) = read {
         admit_profile(&app).map_err(|e| crate::diag::visible(&e))?;
     }
@@ -1991,6 +2003,45 @@ fn nested_source(host: &dyn TableLike) -> Option<(Vec<&str>, &'static str)> {
     None
 }
 
+/// The egress lists a `[network]` table and a bundle file share, each held to the resolver that
+/// reads it: the `allow`, `deny` and `mute` rules in their own slot ([`admit_egress_rule`]), and
+/// the `shared_credential` groups ([`super::parse_shared_credential`]), one of which it refuses
+/// leaves the tripwire with the per-host exemption it had. Each is silent once written, and a
+/// value the writer was told had been set.
+fn admit_egress_lists(
+    allow: &[String],
+    deny: &[String],
+    mute: &[String],
+    shared_credential: &[Vec<String>],
+) -> Result<(), String> {
+    for (slot, entries) in [
+        (crate::allowlist::Slot::Allow, allow),
+        (crate::allowlist::Slot::Deny, deny),
+        (crate::allowlist::Slot::Mute, mute),
+    ] {
+        for entry in entries {
+            admit_egress_rule(entry, slot).map_err(|why| {
+                format!("{why} — it would be dropped at load, and the rule never applied")
+            })?;
+        }
+    }
+    let mut dropped = Vec::new();
+    super::parse_shared_credential(&mut dropped, "", shared_credential.to_vec());
+    refuse_dropped_entry(dropped)
+}
+
+/// A group file's entries, each held to the rule the loader reads it by ([`super::group_rule`]):
+/// a group is built before any list references it, so every entry is read as a destination to
+/// open, and a nested `@reference` is refused rather than admitted on its name as a list's is.
+fn admit_group_entries(group: &super::schema::RawGroupFile) -> Result<(), String> {
+    for entry in &group.entries {
+        super::group_rule(entry).map_err(|why| {
+            format!("{why} — it would be dropped at load, and the rule never applied")
+        })?;
+    }
+    Ok(())
+}
+
 /// Each entry of a parsed layer held to the rule the resolver reads it by, the half of
 /// [`validate_layer`] that walks the lists. It builds its refusals as they read; the caller escapes
 /// what they quote.
@@ -2006,24 +2057,12 @@ fn admit_entries(raw: &super::schema::RawConfig) -> Result<(), String> {
         let super::schema::NetworkField::Table(t) = field else {
             continue;
         };
-        for (slot, entries) in [
-            (crate::allowlist::Slot::Allow, &t.allow),
-            (crate::allowlist::Slot::Deny, &t.deny),
-            (crate::allowlist::Slot::Mute, &t.mute),
-        ] {
-            for entry in entries {
-                admit_egress_rule(entry, slot).map_err(|why| {
-                    format!("{why} — it would be dropped at load, and the rule never applied")
-                })?;
-            }
-        }
-        // The table's other two free-form lists, through the resolver that reads them: a `http2`
-        // entry it cannot read as a host leaves that host on HTTP/1.1, and a `shared_credential`
-        // group it refuses leaves the tripwire with the per-host exemption it had — both silent
-        // once written, both a value the writer was told had been set.
+        admit_egress_lists(&t.allow, &t.deny, &t.mute, &t.shared_credential)?;
+        // The table's `http2` list, through the resolver that reads it: an entry it cannot read as
+        // a host leaves that host on HTTP/1.1, silent once written, a value the writer was told had
+        // been set.
         let mut dropped = Vec::new();
         super::parse_http2_hosts(&mut dropped, "", t.http2.clone());
-        super::parse_shared_credential(&mut dropped, "", t.shared_credential.clone());
         refuse_dropped_entry(dropped)?;
     }
     admit_known_values(raw)?;
@@ -6261,6 +6300,87 @@ mod tests {
         let p = doc_at(tmp.path(), "");
         assert!(set(&p, "gpu", "true").unwrap().notes.is_empty());
         assert!(add(&p, "binds", "/srv").unwrap().notes.is_empty());
+    }
+
+    /// A bundle file's egress lists and a group file's entries are held to the rule the load reads
+    /// them by, as the `[network]` table's are; the same text read as a layer, where those keys
+    /// mean nothing, is not. A file already carrying a refused entry may lose it, and any other
+    /// edit is refused naming it.
+    #[test]
+    fn a_bundle_or_group_entry_is_held_to_the_rule_the_load_reads_it_by() {
+        let gate = |before: &str, text: &str, shape: ConfigShape| {
+            validate_layer(before, &text.parse().unwrap(), shape)
+        };
+        for (text, shape, needle) in [
+            ("allow = [\"bad!!!\"]\n", ConfigShape::Bundle, "bad!!!"),
+            ("deny = [\"bad!!!\"]\n", ConfigShape::Bundle, "bad!!!"),
+            ("mute = [\"bad!!!\"]\n", ConfigShape::Bundle, "bad!!!"),
+            (
+                "allow = [\"*\"]\n",
+                ConfigShape::Bundle,
+                "as an allow entry",
+            ),
+            ("deny = [\"*\"]\n", ConfigShape::Bundle, "as a deny entry"),
+            ("mute = [\"*\"]\n", ConfigShape::Bundle, "as a mute entry"),
+            (
+                "shared_credential = [[\"only.test\"]]\n",
+                ConfigShape::Bundle,
+                "only.test",
+            ),
+            ("entries = [\"bad!!!\"]\n", ConfigShape::Group, "bad!!!"),
+            (
+                "entries = [\"@other\"]\n",
+                ConfigShape::Group,
+                "nested reference",
+            ),
+        ] {
+            let err = gate("", text, shape).expect_err(text);
+            assert!(err.contains(needle), "{shape:?}: {text}: {err}");
+        }
+        for (text, shape) in [
+            (
+                "allow = [\"@g\", \"a.test\"]\ndeny = [\"b.test\"]\nmute = [\"c.test\"]\n\
+                 shared_credential = [[\"a.test\", \"d.test\"]]\n",
+                ConfigShape::Bundle,
+            ),
+            ("entries = [\"a.test\", \"*.b.test\"]\n", ConfigShape::Group),
+            ("entries = [\"bad!!!\"]\n", ConfigShape::Layer),
+        ] {
+            assert!(gate("", text, shape).is_ok(), "{shape:?}: {text}");
+        }
+        let held = "allow = [\"bad!!!\", \"a.test\"]\n";
+        assert!(gate(held, "allow = [\"a.test\"]\n", ConfigShape::Bundle).is_ok());
+        let err = gate(
+            held,
+            "allow = [\"bad!!!\", \"a.test\", \"b.test\"]\n",
+            ConfigShape::Bundle,
+        )
+        .unwrap_err();
+        assert!(err.contains("bad!!!"), "{err}");
+        // Each refusal quotes the entry, which a file someone else wrote chose, so a line break or
+        // a reordering character in it is written out rather than printed.
+        for (text, shape) in [
+            ("allow = [\"a\\nsbx: note: forged\"]\n", ConfigShape::Bundle),
+            (
+                "shared_credential = [[\"a\\nsbx: note: forged\"]]\n",
+                ConfigShape::Bundle,
+            ),
+            (
+                "entries = [\"a\\u202E\\nsbx: note: forged\"]\n",
+                ConfigShape::Group,
+            ),
+            (
+                "entries = [\"@a\\u202E\\nsbx: note: forged\"]\n",
+                ConfigShape::Group,
+            ),
+        ] {
+            let err = gate("", text, shape).expect_err(text);
+            assert!(
+                !err.chars()
+                    .any(|c| c.is_control() || crate::diag::reorders(c)),
+                "{text}: {err:?}"
+            );
+        }
     }
 
     /// A write is called ignored only when it changed nothing a load reads: a key the loader names

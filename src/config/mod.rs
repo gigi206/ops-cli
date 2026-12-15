@@ -4913,16 +4913,7 @@ fn build_net_groups(warnings: &mut Vec<String>, raw: BTreeMap<String, Vec<String
         let mut rules = Vec::new();
         let mut dropped = 0;
         for entry in entries {
-            if entry.trim().starts_with('@') {
-                dropped += 1;
-                warnings.push(format!(
-                    "{GLOBAL_CONFIG}: net group `{name}`: ignoring nested reference `{}` — a group \
-                     is a flat list of egress entries and may not reference another group",
-                    entry.trim()
-                ));
-                continue;
-            }
-            match crate::allowlist::classify(&entry) {
+            match group_rule(&entry) {
                 // Tag each rule with the group it came from, so a `@<name>` expansion carries its
                 // origin into the resolved policy for `sbx net rules` to render (excluded from the
                 // rule's equality, so this affects only display).
@@ -4930,10 +4921,10 @@ fn build_net_groups(warnings: &mut Vec<String>, raw: BTreeMap<String, Vec<String
                     rule.group = Some(name.clone());
                     rules.push(rule);
                 }
-                Err(e) => {
+                Err(why) => {
                     dropped += 1;
                     warnings.push(format!(
-                        "{GLOBAL_CONFIG}: net group `{name}`: ignoring entry `{entry}` — {e}"
+                        "{GLOBAL_CONFIG}: net group `{name}`: ignoring {why}"
                     ));
                 }
             }
@@ -4941,6 +4932,21 @@ fn build_net_groups(warnings: &mut Vec<String>, raw: BTreeMap<String, Vec<String
         groups.insert(name, NetGroup { rules, dropped });
     }
     groups
+}
+
+/// One entry of an egress group read as the rule it contributes, or why it is dropped: a nested
+/// `@reference`, which a group may not hold, or an entry the allowlist grammar refuses, read as a
+/// [`Slot::Allow`] entry for the reason [`build_net_groups`] gives. The one rule the loader and
+/// the write gate of [`manage`] both read, so a write is refused for what a load would drop.
+fn group_rule(entry: &str) -> Result<crate::allowlist::Rule, String> {
+    let trimmed = entry.trim();
+    if trimmed.starts_with('@') {
+        return Err(format!(
+            "nested reference `{trimmed}` — a group is a flat list of egress entries and may not \
+             reference another group"
+        ));
+    }
+    crate::allowlist::classify(entry).map_err(|e| format!("entry `{entry}` — {e}"))
 }
 
 /// A URI scheme usable as an `[open]` key: RFC 3986's `scheme` production — an ASCII letter
