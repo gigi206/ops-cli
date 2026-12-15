@@ -708,6 +708,7 @@ pub(super) fn validate_network(
         warnings,
         refusals,
         source_label,
+        &load::FoldOrigin::NONE,
         field,
         groups,
         parent,
@@ -729,6 +730,7 @@ pub(super) fn validate_network_amending(
         warnings,
         refusals,
         source_label,
+        &load::FoldOrigin::NONE,
         field,
         groups,
         parent,
@@ -738,11 +740,15 @@ pub(super) fn validate_network_amending(
 
 /// The shared body of [`validate_network`] and [`validate_network_amending`], parameterised by
 /// how this table stands to the layer below. Written once because the two differ in that single
-/// decision and a second copy could drift from it.
-fn validate_network_layered(
+/// decision and a second copy could drift from it. An app's table is read with `folded`, the
+/// entries the fold brought it from a bundle ([`load::FoldOrigin`]), so a warning about one names
+/// that bundle; every other table, with none.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn validate_network_layered(
     warnings: &mut Vec<String>,
     refusals: &mut Vec<String>,
     source_label: &str,
+    folded: &load::FoldOrigin,
     field: NetworkField,
     groups: &NetGroups,
     parent: &NetworkPolicy,
@@ -787,6 +793,7 @@ fn validate_network_layered(
             warnings,
             refusals,
             source_label,
+            folded,
             table,
             groups,
             parent,
@@ -962,10 +969,12 @@ fn warn_inert_under_posture(
 ///
 /// `amends_below` says the table is an addition to the layer below rather than a policy of its
 /// own, as [`amends_the_layer_below`] decides it under [`Layering::Amend`].
+#[allow(clippy::too_many_arguments)]
 pub(super) fn validate_network_table(
     warnings: &mut Vec<String>,
     refusals: &mut Vec<String>,
     source_label: &str,
+    folded: &load::FoldOrigin,
     table: NetworkTable,
     groups: &NetGroups,
     parent: &NetworkPolicy,
@@ -1030,18 +1039,27 @@ pub(super) fn validate_network_table(
         warnings,
         refusals,
         source_label,
+        folded,
         Slot::Allow,
         table.allow,
         groups,
     );
     // `reserve` opens each destination it names, to the programs its `by` names only: its rules
     // join `allow`, and the reservations ride the policy for the proxy to ask after an allow.
-    let reserved = parse_reservations(warnings, refusals, source_label, table.reserve, groups);
+    let reserved = parse_reservations(
+        warnings,
+        refusals,
+        source_label,
+        folded,
+        table.reserve,
+        groups,
+    );
     allow.extend(reserved.iter().map(|r| r.rule().clone()));
     let deny = classify_entries(
         warnings,
         refusals,
         source_label,
+        folded,
         Slot::Deny,
         table.deny,
         groups,
@@ -1053,6 +1071,7 @@ pub(super) fn validate_network_table(
         warnings,
         refusals,
         source_label,
+        folded,
         Slot::Mute,
         table.mute,
         groups,
@@ -1065,7 +1084,7 @@ pub(super) fn validate_network_table(
     // on one of them is not refused on its way to another. Not an egress rule either: it grants no
     // reach, and a host named here is unreachable unless an `allow` rule says otherwise.
     let shared_credential =
-        parse_shared_credential(warnings, source_label, table.shared_credential);
+        parse_shared_credential(warnings, source_label, folded, table.shared_credential);
     // The amending table starts from the layer below so its rules survive and so a setting this
     // table does not redeclare keeps its value. Every other table is built from its own keys, as
     // the warning at the end of this function says out loud.
@@ -1321,6 +1340,7 @@ pub(super) fn validate_network_table(
 pub(super) fn validate_open(
     warnings: &mut Vec<String>,
     source: &str,
+    folded: &load::FoldOrigin,
     raw: BTreeMap<String, schema::RawOpen>,
 ) -> BTreeMap<String, OpenHandler> {
     let mut out = BTreeMap::new();
@@ -1328,6 +1348,8 @@ pub(super) fn validate_open(
     // can name the entry it replaced. `out` is keyed by the folded scheme and does not keep it.
     let mut spelled: BTreeMap<String, String> = BTreeMap::new();
     for (key, entry) in raw {
+        let origin = folded.label(source, load::Folded::Open, &key);
+        let source: &str = &origin;
         // Schemes are case-insensitive per RFC 3986, and the comparison the router makes is
         // literal, so the key is folded once here rather than at every match.
         let scheme = key.to_ascii_lowercase();
@@ -1400,10 +1422,13 @@ pub(super) fn validate_open(
 pub(super) fn validate_service(
     warnings: &mut Vec<String>,
     source: &str,
+    folded: &load::FoldOrigin,
     raw: BTreeMap<String, schema::RawService>,
 ) -> BTreeMap<String, ServiceSpec> {
     let mut out = BTreeMap::new();
     for (name, entry) in raw {
+        let origin = folded.label(source, load::Folded::Service, &name);
+        let source: &str = &origin;
         // The name reaches a log file name and every diagnostic, so hold it to the charset of a
         // bundle or group name rather than discovering a path separator in it later.
         if !has_name_charset(&name) {
@@ -1687,7 +1712,7 @@ mod tests {
             ),
         ]);
         let mut warnings = Vec::new();
-        let out = validate_open(&mut warnings, "t", raw);
+        let out = validate_open(&mut warnings, "t", &load::FoldOrigin::NONE, raw);
         assert_eq!(out.len(), 1, "one scheme, one handler: {out:?}");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         // Both spellings, and in the order that assigns them their roles: the entry doing the
@@ -1715,7 +1740,7 @@ mod tests {
             toml::from_str("[gateway]\ncmd = [\"hermes\"]\nready = { tcp = 70000 }\n")
                 .expect("a `[service]` table whose port is out of range");
         let mut warnings = Vec::new();
-        let out = validate_service(&mut warnings, "t", raw);
+        let out = validate_service(&mut warnings, "t", &load::FoldOrigin::NONE, raw);
         let gateway = out.get("gateway").expect("the service stands");
         assert!(gateway.ready.is_none(), "only the gate is dropped");
         assert_eq!(warnings.len(), 1, "{warnings:?}");

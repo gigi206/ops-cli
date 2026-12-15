@@ -308,6 +308,7 @@ fn a_bundle_and_a_group_keep_the_name_rule_of_an_app() {
     let kept = validate::validate_service(
         &mut warnings,
         "test",
+        &load::FoldOrigin::NONE,
         BTreeMap::from([service("-x"), service(".."), service("a/b")]),
     );
     assert_eq!(
@@ -1173,6 +1174,7 @@ fn raw_app(
         },
         uses: Vec::new(),
         provisions: Vec::new(),
+        folded: Default::default(),
         env: env
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -6430,6 +6432,7 @@ fn apply_flakes_refuses_an_untrusted_override_of_a_trusted_tool() {
         &mut out,
         &mut warnings,
         "project",
+        &load::FoldOrigin::NONE,
         flakes,
         TrustState::Untrusted,
         true,
@@ -6835,12 +6838,14 @@ fn apply_tarball_resolvers_refuses_an_untrusted_override_of_a_trusted_tool() {
         &mut out,
         &mut warnings,
         "project",
+        &load::FoldOrigin::NONE,
         tarball,
         &names,
         TrustState::Untrusted,
         true,
         TARBALL_RESOLVE_SENTINEL,
         "tarball",
+        load::Folded::Tarball,
         |command| Backend::TarballResolve { command },
     );
     // The trusted tool is untouched; the new one is added (untrusted, withheld at launch).
@@ -16219,4 +16224,237 @@ fn what_a_bundle_brings_is_named_by_the_bundle_when_the_loader_drops_it() {
             resolved.apps["usesw"].warnings
         );
     }
+}
+
+/// What the fold adds to an app beside its secrets and tasks is named by the bundle that brought
+/// it when the loader ignores or refuses it, at both app layers: a package, a resolver sentinel
+/// without its table, a package colliding with an inline flake, an inline flake, each prebuilt
+/// backend's table and a decoration, an `[open]` and a `[service]` entry, an `allow`, `deny` and
+/// `mute` entry, a `shared_credential` group and a reservation, whose unknown key is named under
+/// the bundle's own table. The same written in the app keeps the app's file, and so does every
+/// entry the app declares itself where the bundle declares it too: the app's stands over the
+/// bundle's. Of two bundles, the later's table entry and the first's list entry are named. The
+/// refusals a bundle's `deny` and `reserve` entries raise carry its label too, and a write into
+/// the bundle file notes a reservation's unknown key in the words the loader prints.
+#[test]
+fn what_a_bundle_folds_into_an_app_is_named_by_the_bundle() {
+    use crate::testutil::{EnvVar, TmpDir, env_lock};
+    let _lock = env_lock();
+    let (cfg_home, data, state, proj) =
+        (TmpDir::new(), TmpDir::new(), TmpDir::new(), TmpDir::new());
+    let _cfg = EnvVar::set("XDG_CONFIG_HOME", cfg_home.path());
+    let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+    let _state = EnvVar::set("XDG_STATE_HOME", state.path());
+    let apps = cfg_home.path().join("sbx/apps");
+    let bundles = cfg_home.path().join("sbx/bundles");
+    std::fs::create_dir_all(&apps).unwrap();
+    std::fs::create_dir_all(&bundles).unwrap();
+    // Every folded field, each entry spelled with one of the prefixes `ps`: the lists, the
+    // packages, then the other tables.
+    let lists = |ps: &[&str], mute: &str| {
+        let each = |suffix: &str| {
+            ps.iter()
+                .map(|p| format!("\"{p}{suffix}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!(
+            "allow = [{}, \"both!!!\"]\ndeny = [{}]\nmute = [{}{mute}]\nshared_credential = [{}]\n",
+            each("a!!!"),
+            each("d!!!"),
+            each("m!!!"),
+            ps.iter()
+                .map(|p| format!("[\"{p}one.test\"]"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let packages = |ps: &[&str]| {
+        ps.iter().fold("[packages]\n".to_string(), |text, p| {
+            format!(
+                "{text}\"{p} pkg!\" = \"latest\"\n{p}sent = \"deb:resolve\"\n{p}col = \"latest\"\n"
+            )
+        })
+    };
+    let env = |ps: &[&str]| {
+        ps.iter().fold("[env]\n".to_string(), |text, p| {
+            format!("{text}\"{p}=E\" = \"x\"\n")
+        })
+    };
+    let tables = |ps: &[&str], reserve: &str| {
+        ps.iter()
+            .map(|p| {
+                format!(
+                    "[flakes.{p}fl]\nflake = \"\"\n[flakes.{p}col]\nflake = \"{{ }}\"\n\
+                     [tarball.{p}tar]\n[tarball.{p}dec]\nlibs = [\"x\"]\n[deb.{p}deb]\n\
+                     [appimage.{p}img]\n[binary.{p}bin]\n[open.{p}op]\ncmd = []\n\
+                     [service.{p}sv]\ncmd = []\n[{reserve}.\"{p}res.test\"]\n{p}typo = 1\n\
+                     [{reserve}.\"{p}rk!!!\"]\nby = [\"git\"]\n"
+                )
+            })
+            .collect::<String>()
+    };
+    std::fs::write(
+        bundles.join("b.toml"),
+        format!(
+            "{}{}{}{}[open.dup]\ncmd = []\n[service.sh]\ncmd = []\n",
+            lists(&["b", "s"], ", \"twice!!!\""),
+            packages(&["b", "s"]),
+            env(&["b", "s"]),
+            tables(&["b", "s"], "reserve"),
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        bundles.join("c.toml"),
+        "mute = [\"twice!!!\"]\n[open.dup]\ncmd = []\n",
+    )
+    .unwrap();
+    std::fs::write(
+        apps.join("usesb.toml"),
+        format!(
+            "cmd = [\"true\"]\nuse = [\"b\", \"c\"]\n[network]\nmode = \"allow\"\n{}{}{}{}\
+             [service.sh]\ncmd = [\"true\"]\n",
+            lists(&["a", "s"], ""),
+            packages(&["a", "s"]),
+            env(&["a", "s"]),
+            tables(&["a", "s"], "network.reserve"),
+        ),
+    )
+    .unwrap();
+    // What the loader says of the entries under the prefix `p`, labelled `label`.
+    let said = |label: &str, p: &str, under: &str| {
+        [
+            format!("ignoring malformed package name `{p} pkg!`"),
+            format!("ignoring malformed env key `{p}=E`"),
+            format!("ignoring reserve entry — unrecognized entry `{p}rk!!!`"),
+            format!("ignoring package `{p}sent`: `deb:resolve` needs a `[deb.{p}sent]` table"),
+            format!("`{p}col` is declared as both a [packages] entry and a [flakes] table"),
+            format!("ignoring inline flake `{p}fl`: the `flake` field is empty"),
+            format!("ignoring [tarball.{p}tar] — no matching"),
+            format!("ignoring `libs` in [tarball.{p}dec] — no `{p}dec` in [packages]"),
+            format!("ignoring [deb.{p}deb] — no matching"),
+            format!("ignoring [appimage.{p}img] — no matching"),
+            format!("ignoring [binary.{p}bin] — no matching"),
+            format!("ignoring `[open]` entry `{p}op` — it names no program"),
+            format!("ignoring `[service]` entry `{p}sv` — it names no program"),
+            format!("ignoring allow entry — unrecognized entry `{p}a!!!`"),
+            format!("ignoring deny entry — unrecognized entry `{p}d!!!`"),
+            format!("ignoring mute entry — unrecognized entry `{p}m!!!`"),
+            format!(
+                "ignoring a `shared_credential` group naming one host and no wildcard \
+                 (`{p}one.test`)"
+            ),
+            format!("ignoring unknown key `{p}typo` under `[{under}.\"{p}res.test\"]`"),
+            format!("ignoring reserve entry `{p}res.test`"),
+        ]
+        .map(|line| format!("{label}: {line}"))
+    };
+    let has = |warnings: &[String], line: &str| warnings.iter().any(|w| w.starts_with(line));
+    // `own`: the app declares the entries under the prefixes `a` and `s` itself.
+    let expect = |warnings: &[String], refusals: &[String], app_label: &str, own: bool| {
+        let mut wanted = said("bundle `b`", "b", "reserve").to_vec();
+        wanted.push("bundle `c`: ignoring `[open]` entry `dup`".into());
+        wanted.push("bundle `b`: ignoring mute entry — unrecognized entry `twice!!!`".into());
+        wanted.push(format!(
+            "{app_label}: ignoring allow entry — unrecognized entry `both!!!`"
+        ));
+        if own {
+            wanted.extend(said(app_label, "a", "network.reserve"));
+            wanted.extend(said(app_label, "s", "network.reserve"));
+        } else {
+            wanted.extend(said("bundle `b`", "s", "reserve"));
+        }
+        for line in &wanted {
+            assert!(has(warnings, line), "{line:?} in {warnings:#?}");
+        }
+        for line in [
+            "bundle `b`: ignoring deny entry — unrecognized entry `bd!!!`",
+            "bundle `b`: ignoring reserve entry — unrecognized entry `brk!!!`",
+            "bundle `b`: ignoring reserve entry `bres.test`",
+        ] {
+            assert!(has(refusals, line), "{line:?} in {refusals:#?}");
+        }
+        // The entries under the prefix `p`, as a warning quotes them.
+        let markers = |p: &str| {
+            [
+                format!("`{p} pkg!`"),
+                format!("`{p}=E`"),
+                format!("`{p}rk!!!`"),
+                format!("`{p}sent`"),
+                format!("`{p}col`"),
+                format!("`{p}fl`"),
+                format!("[tarball.{p}tar]"),
+                format!("[tarball.{p}dec]"),
+                format!("[deb.{p}deb]"),
+                format!("[appimage.{p}img]"),
+                format!("[binary.{p}bin]"),
+                format!("`{p}op`"),
+                format!("`{p}sv`"),
+                format!("`{p}a!!!`"),
+                format!("`{p}d!!!`"),
+                format!("`{p}m!!!`"),
+                format!("`{p}one.test`"),
+                format!("\"{p}res.test\""),
+                format!("`{p}res.test`"),
+            ]
+        };
+        let quotes = |w: &str, p: &str| markers(p).iter().any(|m| w.contains(m.as_str()));
+        for w in warnings {
+            assert!(
+                !(w.starts_with(app_label) && quotes(w, "b")),
+                "a bundle's entry named by the app: {w}"
+            );
+            assert!(
+                !w.contains("entry `sh`"),
+                "a shadowed entry said something: {w}"
+            );
+            assert!(
+                !(w.starts_with("bundle `b`") && (w.contains("`dup`") || w.contains("both!!!")))
+                    && !(w.starts_with("bundle `c`") && w.contains("twice!!!"))
+                    && !(own && w.starts_with("bundle") && quotes(w, "s")),
+                "an entry named by a bundle that did not bring it: {w}"
+            );
+        }
+    };
+    let resolved = crate::config::load(proj.path());
+    let app = &resolved.apps["usesb"];
+    expect(&app.warnings, &app.refusals, "apps/usesb.toml", true);
+
+    // A project app pulling the same bundles, resolved as a trusted project's.
+    let resolved = crate::config::load_as(
+        proj.path(),
+        b"[app.proj]\ncmd = [\"true\"]\nuse = [\"b\", \"c\"]\n\
+          [app.proj.network]\nmode = \"allow\"\n\
+          allow = [\"both!!!\"]\n[app.proj.service.sh]\ncmd = [\"true\"]\n",
+        crate::trust::TrustState::Trusted,
+    )
+    .expect("the project parses");
+    let app = &resolved.apps["proj"];
+    expect(&app.warnings, &app.refusals, ".sbx.toml [app.proj]", false);
+
+    // A write into a bundle file notes a reservation's unknown key in the words the loader prints
+    // where an app pulls the bundle in.
+    let w = bundles.join("w.toml");
+    std::fs::write(&w, "[reserve.\"w.test\"]\nby = [\"git\"]\n").unwrap();
+    std::fs::write(
+        apps.join("usesw.toml"),
+        "cmd = [\"true\"]\nuse = [\"w\"]\n[network]\nmode = \"allow\"\n",
+    )
+    .unwrap();
+    let written = crate::config::manage::set(&w, "reserve.\"w.test\".wtypo", "1")
+        .expect("an unknown key is written with a note");
+    assert_eq!(
+        written.notes,
+        [
+            "bundle `w`: ignoring unknown key `wtypo` under `[reserve.\"w.test\"]` — a \
+             reservation reads `by` only"
+        ],
+    );
+    let resolved = crate::config::load(proj.path());
+    assert!(
+        resolved.apps["usesw"].warnings.contains(&written.notes[0]),
+        "{:#?}",
+        resolved.apps["usesw"].warnings
+    );
 }

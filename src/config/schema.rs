@@ -1038,6 +1038,11 @@ pub(crate) struct RawApp {
     /// a field an app could set. See [`RawBundle::provision`].
     #[serde(skip)]
     pub(crate) provisions: Vec<super::BundleProvision>,
+    /// Which bundle each entry the fold added came from, so a warning about the entry names that
+    /// bundle ([`super::load::FoldOrigin`]). Derived by the fold and never written, like
+    /// `provisions`.
+    #[serde(skip)]
+    pub(crate) folded: super::load::FoldOrigin,
     /// Extra environment for this app, layered over the baseline (the app wins on a key
     /// collision). A free field, like the baseline `env`. Skipped when empty on serialize, so an
     /// exported profile carries no noise `[env]` table.

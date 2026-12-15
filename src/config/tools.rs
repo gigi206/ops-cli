@@ -50,16 +50,20 @@ pub(super) fn warn_mise_nix_packages(
 /// launcher; this is a pure merge. A malformed label, or a value with no `nix:`/`mise:`
 /// prefix, *is* dropped (with a warning): it could never realise, and a label names an
 /// on-disk path — fail-closed, never a silent mis-route.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_packages(
     out: &mut Vec<Package>,
     warnings: &mut Vec<String>,
     source: &str,
+    folded: &load::FoldOrigin,
     packages: BTreeMap<String, String>,
     state: TrustState,
     protect_trusted: bool,
     allow_insecure_http: bool,
 ) {
     for (name, value) in packages {
+        let origin = folded.label(source, load::Folded::Package, &name);
+        let source: &str = &origin;
         if !is_valid_package_name(&name) {
             warnings.push(format!(
                 "{source}: ignoring malformed package name `{name}`"
@@ -144,6 +148,7 @@ pub(super) fn apply_tools(
     out: &mut Vec<Package>,
     warnings: &mut Vec<String>,
     source: &str,
+    folded: &load::FoldOrigin,
     mut packages: BTreeMap<String, String>,
     flakes: BTreeMap<String, RawInlineFlake>,
     tarball: BTreeMap<String, RawResolve>,
@@ -184,24 +189,38 @@ pub(super) fn apply_tools(
             TARBALL_RESOLVE_SENTINEL,
             "tarball",
             tarball_resolve,
+            load::Folded::Tarball,
         ),
-        (deb, DEB_RESOLVE_SENTINEL, "deb", deb_resolve),
+        (
+            deb,
+            DEB_RESOLVE_SENTINEL,
+            "deb",
+            deb_resolve,
+            load::Folded::Deb,
+        ),
         (
             appimage,
             APPIMAGE_RESOLVE_SENTINEL,
             "appimage",
             appimage_resolve,
+            load::Folded::AppImage,
         ),
-        (binary, BINARY_RESOLVE_SENTINEL, "binary", binary_resolve),
+        (
+            binary,
+            BINARY_RESOLVE_SENTINEL,
+            "binary",
+            binary_resolve,
+            load::Folded::Binary,
+        ),
     ];
     let mut resolve_names: Vec<BTreeSet<String>> = backends
         .iter()
-        .map(|(_, sentinel, _, _)| collect_sentinel(&packages, sentinel))
+        .map(|(_, sentinel, _, _, _)| collect_sentinel(&packages, sentinel))
         .collect();
     packages.retain(|_, v| {
         !backends
             .iter()
-            .any(|(_, sentinel, _, _)| v.as_str() == *sentinel)
+            .any(|(_, sentinel, _, _, _)| v.as_str() == *sentinel)
     });
 
     // The collision is read from every name the layer declared under `[packages]`, the sentinel
@@ -210,6 +229,8 @@ pub(super) fn apply_tools(
     // unreported because this loop ran over what was left.
     for name in packages.keys().chain(resolve_names.iter().flatten()) {
         if flakes.contains_key(name) {
+            let origin = folded.label(source, load::Folded::Package, name);
+            let source: &str = &origin;
             warnings.push(format!(
                 "{source}: `{name}` is declared as both a [packages] entry and a [flakes] table; \
                  the [flakes] inline source is used"
@@ -237,15 +258,24 @@ pub(super) fn apply_tools(
         out,
         warnings,
         source,
+        folded,
         packages,
         state,
         protect_trusted,
         allow_insecure_http,
     );
-    apply_flakes(out, warnings, source, flakes, state, protect_trusted);
+    apply_flakes(
+        out,
+        warnings,
+        source,
+        folded,
+        flakes,
+        state,
+        protect_trusted,
+    );
     // Each table is cloned rather than moved: `apply_resolvers` consumes it, and the `libs` pass
     // below reads the same table after every package is in `out`.
-    for (((tables, sentinel, label, make_backend), names), colliding) in
+    for (((tables, sentinel, label, make_backend, field), names), colliding) in
         backends.iter().zip(&resolve_names).zip(&withheld)
     {
         let mut tables = tables.clone();
@@ -254,12 +284,14 @@ pub(super) fn apply_tools(
             out,
             warnings,
             source,
+            folded,
             tables,
             names,
             state,
             protect_trusted,
             sentinel,
             label,
+            *field,
             *make_backend,
         );
     }
@@ -274,8 +306,18 @@ pub(super) fn apply_tools(
     // flake is true, that `libs`/`main` decorate a prebuilt package and this one is a flake, and
     // withholding it drops the only word the author gets that their field was ignored. It also
     // reads alike for both declaration forms, where withholding covered the sentinel alone.
-    for (tables, _, label, _) in &backends {
-        apply_prebuilt_decor(out, warnings, source, tables, label, protect_trusted, state);
+    for (tables, _, label, _, field) in &backends {
+        apply_prebuilt_decor(
+            out,
+            warnings,
+            source,
+            folded,
+            tables,
+            label,
+            *field,
+            protect_trusted,
+            state,
+        );
     }
 }
 
@@ -292,12 +334,15 @@ pub(super) fn apply_tools(
 /// backend is not this prebuilt backend, is warned about — both are config mistakes whose silent
 /// form would be a package built against the wrong library set, or wrapped around the wrong
 /// program.
+#[allow(clippy::too_many_arguments)]
 fn apply_prebuilt_decor(
     out: &mut [Package],
     warnings: &mut Vec<String>,
     source: &str,
+    folded: &load::FoldOrigin,
     tables: &BTreeMap<String, RawResolve>,
     label: &str,
+    field: load::Folded,
     protect_trusted: bool,
     state: TrustState,
 ) {
@@ -305,6 +350,8 @@ fn apply_prebuilt_decor(
         if raw.libs.is_empty() && raw.main.is_empty() {
             continue;
         }
+        let origin = folded.label(source, field, name);
+        let source: &str = &origin;
         // One word for both fields in every message below, so a table carrying the two is not
         // reported twice under two names for the same mistake.
         let what = match (raw.libs.is_empty(), raw.main.is_empty()) {
@@ -441,12 +488,14 @@ pub(super) fn apply_resolvers(
     out: &mut Vec<Package>,
     warnings: &mut Vec<String>,
     source: &str,
+    folded: &load::FoldOrigin,
     tables: BTreeMap<String, RawResolve>,
     resolve_names: &BTreeSet<String>,
     state: TrustState,
     protect_trusted: bool,
     sentinel: &str,
     label: &str,
+    field: load::Folded,
     make_backend: fn(Vec<String>) -> Backend,
 ) {
     // Which sentinels actually have a `[<label>.<name>]` table (valid or not) — so the no-table
@@ -454,6 +503,8 @@ pub(super) fn apply_resolvers(
     // was present but rejected above.
     let table_names: BTreeSet<String> = tables.keys().cloned().collect();
     for (name, raw) in tables {
+        let origin = folded.label(source, field, &name);
+        let source: &str = &origin;
         if !resolve_names.contains(&name) {
             // A table carrying only a decoration is not a resolver declaration at all: it decorates
             // a package declared with a fixed URL or a `github:` locator, and `apply_prebuilt_decor`
@@ -511,6 +562,8 @@ pub(super) fn apply_resolvers(
     // A sentinel with no `[<label>.<name>]` table at all can never resolve — warn rather than
     // silently drop the package (a sentinel whose table was present but invalid was already warned).
     for name in resolve_names {
+        let origin = folded.label(source, load::Folded::Package, name);
+        let source: &str = &origin;
         if !table_names.contains(name) {
             warnings.push(format!(
                 "{source}: ignoring package `{name}`: `{sentinel}` needs a `[{label}.{name}]` \
@@ -531,11 +584,14 @@ pub(super) fn apply_flakes(
     out: &mut Vec<Package>,
     warnings: &mut Vec<String>,
     source: &str,
+    folded: &load::FoldOrigin,
     flakes: BTreeMap<String, RawInlineFlake>,
     state: TrustState,
     protect_trusted: bool,
 ) {
     for (name, raw) in flakes {
+        let origin = folded.label(source, load::Folded::Flake, &name);
+        let source: &str = &origin;
         if !is_valid_package_name(&name) {
             warnings.push(format!("{source}: ignoring malformed flake name `{name}`"));
             continue;
@@ -1141,6 +1197,7 @@ mod tests {
             &mut out,
             &mut warnings,
             "t",
+            &load::FoldOrigin::NONE,
             BTreeMap::from([("dup".to_string(), TARBALL_RESOLVE_SENTINEL.to_string())]),
             BTreeMap::from([(
                 "dup".to_string(),

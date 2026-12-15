@@ -737,6 +737,141 @@ pub(crate) fn entry_source<'a>(
     }
 }
 
+/// A field of an app that a bundle's entries fold into ([`fold_bundle_into_app`]), by which
+/// [`FoldOrigin`] files an entry: by its name in a table, by its text in a list ([`group_key`]
+/// for a `shared_credential` group).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Folded {
+    Package,
+    Flake,
+    Tarball,
+    Deb,
+    AppImage,
+    Binary,
+    Open,
+    Service,
+    Env,
+    Allow,
+    Deny,
+    Mute,
+    SharedCredential,
+    Reserve,
+}
+
+/// Which bundle each entry of an app came from, where the fold put it there
+/// ([`fold_bundle_into_app`]), so that a warning about the entry names the bundle
+/// ([`entry_source`]) and not the app's file, where the entry is not written: the fold leaves the
+/// two indistinguishable otherwise. An entry the app declares itself has none, a bundle's entry it
+/// shadows included. Host secrets and tasks carry their own stamp (`from_bundle`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FoldOrigin(BTreeMap<(Folded, String), String>);
+
+impl FoldOrigin {
+    /// No entry from a bundle: how every table but an app's is read.
+    pub(crate) const NONE: Self = Self(BTreeMap::new());
+
+    /// The bundle the entry `key` of `field` came from, if one did.
+    pub(crate) fn bundle(&self, field: Folded, key: &str) -> Option<&str> {
+        self.0.get(&(field, key.to_string())).map(String::as_str)
+    }
+
+    /// The label a warning about the entry `key` of `field` starts with ([`entry_source`]).
+    pub(crate) fn label<'a>(
+        &'a self,
+        source: &'a str,
+        field: Folded,
+        key: &str,
+    ) -> std::borrow::Cow<'a, str> {
+        entry_source(source, self.bundle(field, key))
+    }
+
+    /// Records what the bundle `name` brings, the way [`absorb_bundle`] merges it: a later
+    /// bundle takes a key of a table, and the first bundle to write an entry of a list keeps it,
+    /// since the fold drops the repeats after it.
+    fn absorb(&mut self, name: &str, bundle: &RawBundle) {
+        let tables: [(Folded, Vec<&String>); 10] = [
+            (Folded::Package, bundle.packages.keys().collect()),
+            (Folded::Flake, bundle.flakes.keys().collect()),
+            (Folded::Tarball, bundle.tarball.keys().collect()),
+            (Folded::Deb, bundle.deb.keys().collect()),
+            (Folded::AppImage, bundle.appimage.keys().collect()),
+            (Folded::Binary, bundle.binary.keys().collect()),
+            (Folded::Open, bundle.open.keys().collect()),
+            (Folded::Service, bundle.service.keys().collect()),
+            (Folded::Env, bundle.env.keys().collect()),
+            (Folded::Reserve, bundle.reserve.keys().collect()),
+        ];
+        for (field, keys) in tables {
+            for key in keys {
+                self.0.insert((field, key.clone()), name.to_string());
+            }
+        }
+        let lists = [
+            (Folded::Allow, bundle.allow.clone()),
+            (Folded::Deny, bundle.deny.clone()),
+            (Folded::Mute, bundle.mute.clone()),
+            (
+                Folded::SharedCredential,
+                bundle
+                    .shared_credential
+                    .iter()
+                    .map(|g| group_key(g))
+                    .collect(),
+            ),
+        ];
+        for (field, entries) in lists {
+            for entry in entries {
+                self.0
+                    .entry((field, entry))
+                    .or_insert_with(|| name.to_string());
+            }
+        }
+    }
+}
+
+/// The key [`FoldOrigin`] files a `shared_credential` group under: its entries as written.
+pub(crate) fn group_key(group: &[String]) -> String {
+    group.join("\n")
+}
+
+/// Whether `app` declares the entry `key` of `field` itself, before a bundle is folded into it:
+/// such an entry stands over the bundle's ([`fold_bundle_into_app`]).
+fn declares(app: &RawApp, field: Folded, key: &str) -> bool {
+    let network = match &app.network {
+        Some(NetworkField::Table(table)) => Some(table),
+        _ => None,
+    };
+    let listed = |list: fn(&NetworkTable) -> &Vec<String>| {
+        network.is_some_and(|table| list(table).iter().any(|entry| entry == key))
+    };
+    match field {
+        Folded::Package => app.packages.contains_key(key),
+        Folded::Flake => app.flakes.contains_key(key),
+        Folded::Tarball => app.tarball.contains_key(key),
+        Folded::Deb => app.deb.contains_key(key),
+        Folded::AppImage => app.appimage.contains_key(key),
+        Folded::Binary => app.binary.contains_key(key),
+        Folded::Open => app.open.contains_key(key),
+        Folded::Service => app.service.contains_key(key),
+        Folded::Env => app.env.contains_key(key),
+        Folded::Allow => listed(|table| &table.allow),
+        Folded::Deny => listed(|table| &table.deny),
+        Folded::Mute => listed(|table| &table.mute),
+        Folded::SharedCredential => network.is_some_and(|table| {
+            table
+                .shared_credential
+                .iter()
+                .any(|group| group_key(group) == key)
+        }),
+        Folded::Reserve => network.is_some_and(|table| {
+            table
+                .reserve
+                .keys()
+                .any(|entry| same_destination(entry, key))
+        }),
+    }
+}
+
 /// Read a bundle file from `path` (the file `sbx bundle import` is given, or a sibling a reference
 /// points at), returning it keyed by the file's own stem — a bundle file *is* one bundle, and its
 /// name is its file name.
@@ -1924,6 +2059,7 @@ pub(super) fn expand_bundles(
         // result *under* the app, so the app's own entries win over every bundle uniformly.
         let mut acc = RawBundle::default();
         let mut provisions = Vec::new();
+        let mut origin = FoldOrigin::default();
         let notes = fold.notes.entry(app_name.clone()).or_default();
         for name in &app.uses {
             let bundle = match resolve_use(name, bundles) {
@@ -1949,7 +2085,8 @@ pub(super) fn expand_bundles(
             // Stamp each declared operation and each host secret with the bundle it came from,
             // here — the fold below makes a bundle's entry indistinguishable from one the app wrote
             // itself, which is the point everywhere except when a reader asks where an entry is
-            // declared, or a warning that drops it names its file ([`entry_source`]).
+            // declared, or a warning that drops it names its file ([`entry_source`]). What else it
+            // brings has no room for a stamp, and is recorded by key instead (`FoldOrigin`).
             if let Some(section) = bundle.task.as_mut() {
                 for task in section.tasks.values_mut() {
                     task.from_bundle = Some(name.clone());
@@ -1986,9 +2123,10 @@ pub(super) fn expand_bundles(
                     });
                 }
             }
+            origin.absorb(name, &bundle);
             absorb_bundle(&mut acc, bundle, notes);
         }
-        if let Some(lost) = fold_bundle_into_app(app, acc, notes, layer) {
+        if let Some(lost) = fold_bundle_into_app(app, acc, origin, notes, layer) {
             fold.lost_egress
                 .entry(app_name.clone())
                 .or_default()
@@ -2283,14 +2421,20 @@ fn absorb_bundle(acc: &mut RawBundle, higher: RawBundle, notes: &mut Vec<String>
 }
 
 /// Fold the accumulated bundle *under* one app: every entry the app does not already declare is
-/// added, and everything the app declares itself stands. Returns the egress entries the app has no
-/// table to take, for [`settle_bundles`] to weigh.
+/// added, and everything the app declares itself stands. `origin`, which bundle each entry of `acc`
+/// came from, is kept on the app ([`RawApp::folded`]) for the entries the app takes. Returns the
+/// egress entries the app has no table to take, for [`settle_bundles`] to weigh.
 fn fold_bundle_into_app(
     app: &mut RawApp,
     acc: RawBundle,
+    mut origin: FoldOrigin,
     notes: &mut Vec<String>,
     layer: FoldLayer,
 ) -> Option<LostEgress> {
+    origin
+        .0
+        .retain(|(field, key), _| !declares(app, *field, key));
+    app.folded = origin;
     for (k, v) in acc.packages {
         app.packages.entry(k).or_insert(v);
     }

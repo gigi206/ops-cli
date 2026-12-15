@@ -1328,6 +1328,7 @@ impl Resolved {
             Some((Provenance::Override, &mut self.env_layer)),
             &mut self.warnings,
             OVERRIDE_SOURCE,
+            &load::FoldOrigin::NONE,
             env,
             false,
         );
@@ -1337,8 +1338,12 @@ impl Resolved {
         // that already carries `binds`, and trying a handler for one launch before writing it into
         // a profile is how one is arrived at. It reaches nothing `binds` does not already reach.
         if !open.is_empty() {
-            self.open
-                .extend(validate_open(&mut self.warnings, OVERRIDE_SOURCE, open));
+            self.open.extend(validate_open(
+                &mut self.warnings,
+                OVERRIDE_SOURCE,
+                &load::FoldOrigin::NONE,
+                open,
+            ));
         }
 
         // `[service]` — merged by name, the override's entry winning, and carried for the same
@@ -1350,6 +1355,7 @@ impl Resolved {
             self.service.extend(validate_service(
                 &mut self.warnings,
                 OVERRIDE_SOURCE,
+                &load::FoldOrigin::NONE,
                 service,
             ));
         }
@@ -1411,6 +1417,7 @@ impl Resolved {
                 &mut self.packages,
                 &mut self.warnings,
                 OVERRIDE_SOURCE,
+                &load::FoldOrigin::NONE,
                 packages,
                 TrustState::Trusted,
                 false,
@@ -2187,6 +2194,7 @@ fn resolve(
         Some((Provenance::Global, &mut env_layer)),
         &mut warnings,
         GLOBAL_CONFIG,
+        &load::FoldOrigin::NONE,
         global.env,
         false,
     );
@@ -2204,12 +2212,14 @@ fn resolve(
     let mut open = validate_open(
         &mut warnings,
         GLOBAL_CONFIG,
+        &load::FoldOrigin::NONE,
         std::mem::take(&mut global.open),
     );
     // Auxiliary services, global layer: trusted by location, so validated and taken.
     let mut service = validate_service(
         &mut warnings,
         GLOBAL_CONFIG,
+        &load::FoldOrigin::NONE,
         std::mem::take(&mut global.service),
     );
     // Broker bindings, global layer: the only layer that may name a host resource.
@@ -2308,6 +2318,7 @@ fn resolve(
         &mut packages,
         &mut warnings,
         GLOBAL_CONFIG,
+        &load::FoldOrigin::NONE,
         global.packages,
         global.flakes,
         global.tarball,
@@ -2624,6 +2635,7 @@ fn resolve(
             Some((Provenance::Project, &mut env_layer)),
             &mut warnings,
             PROJECT_CONFIG,
+            &load::FoldOrigin::NONE,
             proj.env,
             !trusted,
         );
@@ -2716,6 +2728,7 @@ fn resolve(
                 open.extend(validate_open(
                     &mut warnings,
                     PROJECT_CONFIG,
+                    &load::FoldOrigin::NONE,
                     proj.open.clone(),
                 ));
             } else {
@@ -2729,6 +2742,7 @@ fn resolve(
                 service.extend(validate_service(
                     &mut warnings,
                     PROJECT_CONFIG,
+                    &load::FoldOrigin::NONE,
                     proj.service.clone(),
                 ));
             } else {
@@ -2753,6 +2767,7 @@ fn resolve(
             &mut packages,
             &mut warnings,
             PROJECT_CONFIG,
+            &load::FoldOrigin::NONE,
             proj.packages,
             proj.flakes,
             proj.tarball,
@@ -3879,16 +3894,14 @@ fn unknown_network_key_notes(notes: &mut Vec<String>, source: &str, table: &sche
         return;
     }
     for (entry, reserve) in &table.reserve {
-        warn_unknown_reserve_keys(notes, source, entry, reserve);
+        warn_unknown_reserve_keys(notes, source, "network.reserve", entry, reserve);
     }
 }
 
 /// [`unknown_key_notes`] for the bundle file `name`, each note as the loader prints it where an app
 /// pulls the bundle in: the key a bundle does not have ([`load::unknown_bundle_key`]), and its host
-/// secrets' and tasks' unknown keys under the bundle's label ([`load::bundle_source`]). A key of
-/// one of the bundle's `reserve` entries is not named: the loader folds those entries into each app
-/// that pulls the bundle in and names the key under that app's label, which a write to the bundle
-/// cannot know.
+/// secrets', tasks' and `reserve` entries' unknown keys under the bundle's label
+/// ([`load::bundle_source`]).
 fn unknown_bundle_key_notes(bundle: &schema::RawBundle, name: &str) -> Vec<String> {
     let label = load::bundle_source(name);
     let mut notes: Vec<String> = bundle
@@ -3901,6 +3914,9 @@ fn unknown_bundle_key_notes(bundle: &schema::RawBundle, name: &str) -> Vec<Strin
     }
     if let Some(task) = &bundle.task {
         warn_unknown_task_keys(&mut notes, &label, task);
+    }
+    for (entry, reserve) in &bundle.reserve {
+        warn_unknown_reserve_keys(&mut notes, &label, "reserve", entry, reserve);
     }
     notes
 }
@@ -4178,10 +4194,13 @@ fn apply_env(
     mut origin: Option<(Provenance, &mut BTreeMap<String, Provenance>)>,
     warnings: &mut Vec<String>,
     source: &str,
+    folded: &load::FoldOrigin,
     env: BTreeMap<String, String>,
     deny_reserved: bool,
 ) {
     for (key, val) in env {
+        let label = folded.label(source, load::Folded::Env, &key);
+        let source: &str = &label;
         if !is_valid_env_key(&key) {
             warnings.push(format!("{source}: ignoring malformed env key `{key}`"));
             continue;
@@ -4532,10 +4551,17 @@ fn parse_http2_hosts(
 fn parse_shared_credential(
     warnings: &mut Vec<String>,
     source_label: &str,
+    folded: &load::FoldOrigin,
     groups: Vec<Vec<String>>,
 ) -> Vec<Vec<String>> {
     let mut kept: Vec<Vec<String>> = Vec::new();
     for group in groups {
+        let origin = folded.label(
+            source_label,
+            load::Folded::SharedCredential,
+            &load::group_key(&group),
+        );
+        let source_label: &str = &origin;
         let mut hosts: Vec<String> = Vec::new();
         for host in &group {
             let entry = host.trim();
@@ -4595,13 +4621,14 @@ fn parse_shared_credential(
 fn warn_unknown_reserve_keys(
     warnings: &mut Vec<String>,
     source_label: &str,
+    under: &str,
     entry: &str,
     table: &schema::RawReserve,
 ) {
     let shown = crate::diag::visible(entry);
     for key in table.rest.keys() {
         warnings.push(format!(
-            "{source_label}: ignoring unknown key `{}` under `[network.reserve.\"{shown}\"]` — a \
+            "{source_label}: ignoring unknown key `{}` under `[{under}.\"{shown}\"]` — a \
              reservation reads `by` only",
             crate::diag::visible(key)
         ));
@@ -4625,13 +4652,21 @@ fn parse_reservations(
     warnings: &mut Vec<String>,
     refusals: &mut Vec<String>,
     source_label: &str,
+    folded: &load::FoldOrigin,
     raw: BTreeMap<String, schema::RawReserve>,
     groups: &NetGroups,
 ) -> Vec<crate::allowlist::Reservation> {
     let mut reserved: Vec<(String, crate::allowlist::Reservation)> = Vec::new();
     for (entry, table) in raw {
         let shown = crate::diag::visible(&entry);
-        warn_unknown_reserve_keys(warnings, source_label, &entry, &table);
+        let bundle = folded.bundle(load::Folded::Reserve, &entry);
+        let origin = load::entry_source(source_label, bundle);
+        // A bundle writes its reservations at its top level, an app or a layer under `[network]`.
+        let under = match bundle {
+            Some(_) => "reserve",
+            None => "network.reserve",
+        };
+        warn_unknown_reserve_keys(warnings, &origin, under, &entry, &table);
         let mut reasons = Vec::new();
         match reservation_by(&table) {
             Err(reason) => reasons.push(reason),
@@ -4642,6 +4677,7 @@ fn parse_reservations(
                     warnings,
                     refusals,
                     source_label,
+                    folded,
                     Slot::Reserve,
                     vec![entry.clone()],
                     groups,
@@ -4666,7 +4702,7 @@ fn parse_reservations(
         }
         for reason in reasons {
             let said = format!(
-                "{source_label}: ignoring reserve entry `{shown}` — {reason} (a launch stops rather \
+                "{origin}: ignoring reserve entry `{shown}` — {reason} (a launch stops rather \
                  than leave it open to every program)"
             );
             refusals.push(said.clone());
@@ -4801,6 +4837,7 @@ fn classify_entries(
     warnings: &mut Vec<String>,
     refusals: &mut Vec<String>,
     source_label: &str,
+    folded: &load::FoldOrigin,
     slot: Slot,
     entries: Vec<String>,
     groups: &NetGroups,
@@ -4821,8 +4858,19 @@ fn classify_entries(
         }
         warnings.push(said);
     };
+    let field = match slot {
+        Slot::Allow => Some(load::Folded::Allow),
+        Slot::Deny => Some(load::Folded::Deny),
+        Slot::Mute => Some(load::Folded::Mute),
+        Slot::Reserve => Some(load::Folded::Reserve),
+        Slot::Target => None,
+    };
     let mut rules = Vec::new();
     for entry in entries {
+        let origin = field.map_or(std::borrow::Cow::Borrowed(source_label), |field| {
+            folded.label(source_label, field, &entry)
+        });
+        let source_label: &str = &origin;
         if let Some(name) = group_ref(&entry) {
             match groups.get(name) {
                 Some(group) => {

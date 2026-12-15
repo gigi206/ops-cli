@@ -2198,7 +2198,12 @@ fn admit_egress_lists(
         }
     }
     let mut dropped = Vec::new();
-    super::parse_shared_credential(&mut dropped, "", shared_credential.to_vec());
+    super::parse_shared_credential(
+        &mut dropped,
+        "",
+        &super::load::FoldOrigin::NONE,
+        shared_credential.to_vec(),
+    );
     refuse_dropped_entry(dropped)
 }
 

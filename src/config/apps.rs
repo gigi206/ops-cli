@@ -532,16 +532,30 @@ fn resolve_app(
         let source = global_app_source(name);
         warn_unknown_app_keys(&mut warnings, &source, &app.rest);
         absorb_provisions(app.provisions, &mut provisions);
-        apply_env(&mut env, None, &mut warnings, &source, app.env, false);
+        apply_env(
+            &mut env,
+            None,
+            &mut warnings,
+            &source,
+            &app.folded,
+            app.env,
+            false,
+        );
         apply_binds(&mut binds, None, &mut warnings, &source, app.binds);
         // The bundles this app names were folded under it at load, so this table already holds
         // theirs beneath the app's own.
-        open.extend(validate_open(&mut warnings, &source, app.open));
-        service.extend(validate_service(&mut warnings, &source, app.service));
+        open.extend(validate_open(&mut warnings, &source, &app.folded, app.open));
+        service.extend(validate_service(
+            &mut warnings,
+            &source,
+            &app.folded,
+            app.service,
+        ));
         apply_tools(
             &mut packages,
             &mut warnings,
             &source,
+            &app.folded,
             app.packages,
             app.flakes,
             app.tarball,
@@ -566,13 +580,15 @@ fn resolve_app(
             // own rules are kept). At the global app layer nothing has overridden it yet, so the
             // parent is the baseline.
             let parent = network.as_ref().unwrap_or(baseline_network);
-            let resolved = validate_network(
+            let resolved = validate::validate_network_layered(
                 &mut warnings,
                 &mut refusals,
                 &source,
+                &app.folded,
                 field,
                 net_groups,
                 parent,
+                validate::Layering::Replace,
             );
             if let Some(policy) = resolved {
                 // The profile's posture drops the baseline's `deny` rules it does not keep, the
@@ -744,7 +760,15 @@ fn resolve_app(
         // Only a trusted layer was folded, so only a trusted layer can carry steps; the untrusted
         // case is already reported above rather than silently dropped.
         absorb_provisions(app.provisions, &mut provisions);
-        apply_env(&mut env, None, &mut warnings, &source, app.env, !trusted);
+        apply_env(
+            &mut env,
+            None,
+            &mut warnings,
+            &source,
+            &app.folded,
+            app.env,
+            !trusted,
+        );
         if !app.binds.is_empty() {
             if trusted {
                 apply_binds(&mut binds, None, &mut warnings, &source, app.binds);
@@ -757,7 +781,7 @@ fn resolve_app(
         // on someone else's click, so an untrusted layer never supplies one.
         if !app.open.is_empty() {
             if trusted {
-                open.extend(validate_open(&mut warnings, &source, app.open));
+                open.extend(validate_open(&mut warnings, &source, &app.folded, app.open));
             } else {
                 gate.refuse("`[open]` URI handlers", &mut warnings);
             }
@@ -766,7 +790,12 @@ fn resolve_app(
         // it either: a service is not the app's identity, it is a second program the launch runs.
         if !app.service.is_empty() {
             if trusted {
-                service.extend(validate_service(&mut warnings, &source, app.service));
+                service.extend(validate_service(
+                    &mut warnings,
+                    &source,
+                    &app.folded,
+                    app.service,
+                ));
             } else {
                 gate.refuse("`[service]` auxiliary processes", &mut warnings);
             }
@@ -777,6 +806,7 @@ fn resolve_app(
             &mut packages,
             &mut warnings,
             &source,
+            &app.folded,
             app.packages,
             app.flakes,
             app.tarball,
@@ -812,13 +842,15 @@ fn resolve_app(
                     // A table that does name a `mode` still replaces, which is the shape the
                     // repository intends: declaring a posture is declaring a policy of one's own.
                     let parent = current.as_ref().unwrap_or(baseline_network);
-                    let policy = validate_network_amending(
+                    let policy = validate::validate_network_layered(
                         w,
                         &mut refusals,
                         &source,
+                        &app.folded,
                         field,
                         net_groups,
                         parent,
+                        validate::Layering::Amend,
                     )?;
                     // A posture of the project's own drops the `deny` rules below it, the profile's
                     // or the baseline's, and each opens a host: named, see `replaced_deny_note`. An

@@ -1298,7 +1298,12 @@ fn every_shipped_service_survives_the_validation_that_will_read_it() {
         carriers += 1;
         let declared: Vec<String> = service.keys().cloned().collect();
         let mut warnings = Vec::new();
-        let kept = super::validate::validate_service(&mut warnings, &source, service);
+        let kept = super::validate::validate_service(
+            &mut warnings,
+            &source,
+            &super::load::FoldOrigin::NONE,
+            service,
+        );
         // The warnings name what was dropped and why, so they are the finding rather than a detail
         // of it. The key check stands beside them for the drop that ever stops warning.
         dropped.extend(warnings);
@@ -1344,7 +1349,12 @@ fn every_shipped_open_handler_survives_the_validation_that_will_read_it() {
         carriers += 1;
         let declared: Vec<String> = open.keys().cloned().collect();
         let mut warnings = Vec::new();
-        let kept = super::validate::validate_open(&mut warnings, &source, open);
+        let kept = super::validate::validate_open(
+            &mut warnings,
+            &source,
+            &super::load::FoldOrigin::NONE,
+            open,
+        );
         dropped.extend(warnings);
         for scheme in declared {
             if !kept.contains_key(&scheme.to_ascii_lowercase()) {
