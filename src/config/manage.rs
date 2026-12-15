@@ -1723,7 +1723,10 @@ fn dropped_path(notice: &str) -> &str {
 /// assumed covered: a `binds` entry is checked below for the command line's `:ro`/`:rw` spelling
 /// and not for the absoluteness [`super::apply_binds`] requires, so `sbx config add binds
 /// relative/dir` still commits and is still dropped at the next load; an `[open]` key is not held
-/// to the URI scheme [`super::validate::validate_open`] reads it as; a host secret is held to its
+/// to the URI scheme [`super::validate::validate_open`] reads it as; nor is a `[service]` entry to
+/// the program it must name, `[redact] min_len`, `timezone`, `nixpkgs` or `distro` to the form each
+/// is read by, or a `[network]` table's `ask_timeout`, `idle_timeout`, `max_connections`,
+/// `body_max_mb` and `default_methods` to what the resolver takes; a host secret is held to its
 /// source alone and not to the rest of what [`super::secrets::validate_host_secret`] checks, so a
 /// `header` that is not an HTTP token still commits and is still dropped at the next load; a
 /// bundle's `shared_credential` group is judged on the file alone, so one that overlaps a group of
@@ -1731,9 +1734,9 @@ fn dropped_path(notice: &str) -> &str {
 /// another (a `cmd` at all, a parameter and the placeholder that uses it, an `inject` and the
 /// `network` that reaches its host) is left to [`super::tasks::validate_task`], since a task
 /// written one key at a time owes it until its last key, and the loader drops the whole task that
-/// still does; and a `[packages]` name is not held to the charset
-/// [`super::tools::apply_packages`] admits. Each of those writes reports success and changes
-/// nothing, which is what a check here would end.
+/// still does; and a `[packages]` name is not held to the charset [`super::tools::apply_packages`]
+/// admits. Each of those writes reports success and changes nothing, which is what a check here
+/// would end.
 fn validate_layer(before: &str, doc: &DocumentMut, shape: ConfigShape) -> Result<(), String> {
     let (raw, read) = read_layer(before, doc, shape)?;
     if matches!(read, ReadAs::Layer | ReadAs::App(_)) {
@@ -7991,6 +7994,7 @@ mod tests {
             ("add", "env_allow", "B"),
             ("set", "inject.\"api.test\".from", "env://T"),
             ("set", "inject.\"api.test\".header", "X-T"),
+            ("set", "inject.\"api.test\".type", "raw"),
             ("add", "network", "api.test"),
             ("add", "packages", "mise:jq"),
             ("set", "cmd", "[\"echo\", \"{x}\"]"),
@@ -7998,6 +8002,11 @@ mod tests {
             write(&fresh, verb, &format!("task.n.{field}"), value)
                 .unwrap_or_else(|e| panic!("{verb} {field}: {e}"));
         }
+        let text = std::fs::read_to_string(&fresh).unwrap();
+        let trusted = crate::trust::TrustState::Trusted;
+        let read = super::super::load_as(home.path(), text.as_bytes(), trusted).unwrap();
+        assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+        assert_eq!(read.tasks.len(), 1, "the operation is whole: {text}");
         // One kind of bound cannot stand beside the other, nor a parameter without either, so the
         // parameter goes out first and the new bound is written on its own.
         let bounds = "[task.t]\ncmd = [\"true\"]\n[task.t.params.x]\nmatch = \"y\"\n";
