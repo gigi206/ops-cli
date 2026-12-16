@@ -306,6 +306,11 @@ It names as well what the profile's `network` leaves behind of the global config
 the `deny` rules it replaces, and the posture a table with no `mode` does not take up
 ([what a table does not inherit](../configuration/network#what-a-table-does-not-inherit)).
 
+And it names each credential of the profile, and each task that uses one, that the load leaves out
+for what another file or a plugin does not answer: a `header` or a `type` no `[secret.defaults]`
+gives, a scheme no installed plugin claims
+([a secret entry's fields](../configuration/secret#a-secret-entrys-fields)).
+
 ### Importing what it references, in one gesture
 
 `--with-deps` follows those references instead of naming them, taking each from the file

@@ -104,6 +104,12 @@ never sent. `sbx config set` and `sbx config add` therefore refuse to write one,
 host no credential goes to, a `header`, `type`, `prefix`, `name`, `by` or `by_other` that is not
 one, a `sign` beside the `header`, `type` or `prefix` it answers.
 
+What another file or a plugin decides is written: a `header` or a `type` that a `[secret.defaults]`
+may give, a `key` it may expand, a scheme or a signer that an installed plugin may claim. The write
+then names each credential, and each [task](task) that uses one, that the load now leaves out, with
+the reason. So does removing such a default, for the project and the apps that relied on it, and so
+do `sbx config edit`, `sbx app import` and `sbx bundle import`.
+
 A key the entry does not know, such as a misspelled `heder`, is named in a warning and ignored,
 as it is elsewhere in a config, so that a file written for a newer sbx still loads. The entry is
 read without it: a `heder` that was meant as the `header` leaves the entry with no header, and

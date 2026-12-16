@@ -344,8 +344,8 @@ pub(super) fn net_groups_import(args: &[OsString]) -> ExitCode {
             &replaced.kept,
         ));
     }
-    installed.warn_of_faults(&bytes, &mut Vec::new());
-    launches.warn_of_stops();
+    let said = installed.warn_of_faults(&bytes, &mut Vec::new());
+    launches.warn_of_introduced(&said);
     ExitCode::SUCCESS
 }
 

@@ -29,10 +29,15 @@ pub(super) fn apply_secret_section(
             let label = super::load::entry_source(source, raw.from_bundle.as_deref()).into_owned();
             match validate_host_secret(&host, &raw, defaults, plugins) {
                 Ok(secret) => upsert_secret(out, warnings, &label, secret),
-                Err(e) => warnings.push(format!("{label}: ignoring secret for `{host}` — {e}")),
+                Err(e) => warnings.push(secret_left_out(&label, &host, &e)),
             }
         }
     }
+}
+
+/// The load's warning for the secret for `host` of `source` it leaves out, for `why`.
+pub(super) fn secret_left_out(source: &str, host: &str, why: &str) -> String {
+    format!("{source}: ignoring secret for `{host}` — {why}")
 }
 
 /// Name every key a host entry of `hosts` declared that sbx does not know, under `table`, the path

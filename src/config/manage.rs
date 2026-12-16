@@ -3336,11 +3336,15 @@ fn secret_source_faults(
                     faults.push(unsourced_secret(doc, &path, missing, held));
                 }
                 let label = key_path(&path);
+                let dropped = match prefix.last() {
+                    Some(&"inject") => TASK_DROPPED,
+                    _ => SECRET_DROPPED,
+                };
                 for why in secret.from.iter().flat_map(super::secrets::from_faults) {
-                    faults.push(format!("`{label}.from`: {why} — {SECRET_DROPPED}"));
+                    faults.push(format!("`{label}.from`: {why} — {dropped}"));
                 }
                 for why in super::secrets::host_secret_faults(host, secret) {
-                    faults.push(format!("`{label}`: {why} — {SECRET_DROPPED}"));
+                    faults.push(format!("`{label}`: {why} — {dropped}"));
                 }
             }
         }
@@ -3348,8 +3352,9 @@ fn secret_source_faults(
     faults
 }
 
-/// What the loader does with a task credential the gate refuses, said in every such refusal: the
-/// task goes with it, its command and every other credential.
+/// What the loader does with a credential of a task the gate refuses, one of its `secret` or of its
+/// `inject`, said in every such refusal: the task goes with it, its command and every other
+/// credential.
 const TASK_DROPPED: &str = "the loader would drop the whole task, not only this credential";
 
 /// What the loader does with a task whose value the gate refuses, said in every such refusal.
@@ -12745,8 +12750,9 @@ mod tests {
 
     /// A `from` the file alone shows the loader cannot read is refused at the write, in every table
     /// that declares host secrets, as a single ref, a list and each element of one, with the reason
-    /// the loader would drop it for; a scheme only a plugin claims is left to the plugins. A file
-    /// that already holds such a `from` is refused for it as it stands, and the repair passes.
+    /// the loader would drop it for, or the whole task for one of its `inject`; a scheme only a
+    /// plugin claims is left to the plugins. A file that already holds such a `from` is refused for
+    /// it as it stands, and the repair passes.
     #[test]
     fn a_from_the_file_alone_shows_unreadable_is_refused_with_the_loaders_reason() {
         let _lock = crate::testutil::env_lock();
@@ -12781,16 +12787,17 @@ mod tests {
         ];
         for (base, table) in tables {
             let key = format!("{table}.from");
+            let dropped = match table.contains("inject") {
+                true => TASK_DROPPED,
+                false => SECRET_DROPPED,
+            };
             for (value, why) in refusals {
                 let p = at(base);
                 let err = set(&p, &key, value).unwrap_err();
                 let said = err.to_string();
                 assert!(said.contains(why), "{key} = {value}: {said}");
                 assert_eq!(said.matches(key.as_str()).count(), 1, "{value}: {said}");
-                assert!(
-                    said.contains("the loader would drop it"),
-                    "{key} = {value}: {said}"
-                );
+                assert!(said.contains(dropped), "{key} = {value}: {said}");
                 assert_eq!(
                     std::fs::read_to_string(&p).unwrap(),
                     base,
@@ -12884,7 +12891,11 @@ mod tests {
             let p = doc_at(tmp.path(), before);
             let err = set(&p, key, val).expect_err(key).to_string();
             assert!(err.contains(why), "{key}: {err}");
-            assert!(err.contains("the loader would drop"), "{key}: {err}");
+            let dropped = match key.starts_with("task.") {
+                true => TASK_DROPPED,
+                false => SECRET_DROPPED,
+            };
+            assert!(err.contains(dropped), "{key}: {err}");
             assert_eq!(std::fs::read_to_string(&p).unwrap(), before, "{key}");
         }
         for (before, key, val) in [

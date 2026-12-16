@@ -440,7 +440,7 @@ pub(super) fn config_set(args: &[OsString]) -> ExitCode {
             for note in &written.notes {
                 diag::note(&reach.commands_in(note));
             }
-            launch.note_introduced(&written.text, Some(&key));
+            launch.note_introduced(&written.text, Some(&key), &written.notes);
             report_write_trust(
                 &path,
                 &key,
@@ -462,8 +462,9 @@ pub(super) fn config_set(args: &[OsString]) -> ExitCode {
     }
 }
 
-/// What a launch from the working directory stops on, read before a write so the verb that writes
-/// can name each refusal its write adds ([`config::refusals_introduced`]).
+/// What a launch from the working directory reads, taken before a write so the verb that writes can
+/// name what its write changes of it ([`config::Introduced`]): each refusal it adds, and each
+/// credential, task or broker the load then leaves out.
 ///
 /// The project config a launch from there reads is compared as its two contents resolved as
 /// approved ([`config::load_as`]), whatever its verdict: a write re-arms an approved file's gate,
@@ -546,12 +547,15 @@ impl LaunchRefusals {
             .is_some_and(|after| read(before) == read(&after))
     }
 
-    /// Note each refusal a launch stops on once the file holds `written` that it did not stop on
-    /// before ([`Self::introduced`]), then what the write means for the layers below the file
+    /// Note what the file now holding `written` changes of a launch ([`Self::introduced`]): each
+    /// refusal it stops on, and each credential, task or broker left out that the write's own notes,
+    /// `said`, do not name. Then what the write means for the layers below the file
     /// ([`Self::below`]). `key` is the key the write set, for a verb that sets one.
-    fn note_introduced(&self, written: &str, key: Option<&str>) {
-        for note in self.introduced(written) {
-            diag::note(&note);
+    fn note_introduced(&self, written: &str, key: Option<&str>, said: &[String]) {
+        let introduced = self.introduced(written);
+        let left_out = introduced.left_out_beyond(said);
+        for note in introduced.stops.iter().chain(&left_out) {
+            diag::note(note);
         }
         self.note_below(written, key);
     }
@@ -568,21 +572,21 @@ impl LaunchRefusals {
         }
     }
 
-    /// The note of each refusal a launch stops on once the file holds `written` that it did not
-    /// stop on before.
-    fn introduced(&self, written: &str) -> Vec<String> {
+    /// What a launch reads otherwise once the file holds `written`: what it stops on and what it
+    /// leaves out that it did not before.
+    fn introduced(&self, written: &str) -> config::Introduced {
         let Some(before) = &self.before else {
-            return Vec::new();
+            return config::Introduced::default();
         };
         let after = if self.project {
             match Self::approved(&self.cwd, written.as_bytes()) {
                 Some(after) => after,
-                None => return Vec::new(),
+                None => return config::Introduced::default(),
             }
         } else {
             config::load(&self.cwd)
         };
-        config::refusals_introduced(before, &after)
+        config::Introduced::between(before, &after)
     }
 }
 
@@ -662,7 +666,7 @@ pub(super) fn config_list_edit(args: &[OsString], op: ListEdit) -> ExitCode {
                 diag::note(&reach.commands_in(note));
             }
             let set = matches!(op, ListEdit::Add).then_some(key.as_str());
-            launch.note_introduced(&written.text, set);
+            launch.note_introduced(&written.text, set, &written.notes);
             report_write_trust(
                 &path,
                 &key,
@@ -738,7 +742,7 @@ pub(super) fn config_unset(args: &[OsString]) -> ExitCode {
             for note in &written.notes {
                 diag::note(&reach.commands_in(note));
             }
-            launch.note_introduced(&written.text, None);
+            launch.note_introduced(&written.text, None, &written.notes);
             report_write_trust(
                 &path,
                 &key,
@@ -1234,22 +1238,28 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
     // The file the editor left, read as the load and the key-writing verbs read it: through the
     // safety gate, which refuses a FIFO rather than wait on it. The refusals a launch now stops on
     // come first, then what a key-writing verb would say of the file
-    // ([`config::manage::edit_notes`]); a read the gate refuses is named as those verbs name it,
-    // and a file not there was not saved. The refusals are left to the review of a file trusted
-    // here, which says what the approval stops a launch on.
+    // ([`config::manage::edit_notes`]) and what a launch now leaves out that those notes do not
+    // name; a read the gate refuses is named as those verbs name it, and a file not there was not
+    // saved. The refusals are left to the review of a file trusted here, which says what the
+    // approval stops a launch on.
     let reviewed = gated && trust_flag && store_dir.is_some();
     let mut stops = Vec::new();
     match config::safety::read_safe_bytes(&path) {
         Ok(saved) => {
-            stops = std::str::from_utf8(&saved)
+            let introduced = std::str::from_utf8(&saved)
                 .map(|text| launch.introduced(text))
                 .unwrap_or_default();
+            stops.clone_from(&introduced.stops);
             let notes = config::manage::edit_notes(&path, &before, &saved, &mut stops);
+            let left_out = introduced.left_out_beyond(&notes);
             for note in stops.iter().filter(|_| !reviewed) {
                 diag::note(note);
             }
             for note in notes {
                 diag::note(&reach.commands_in(&note));
+            }
+            for note in left_out {
+                diag::note(&note);
             }
             if let Ok(text) = std::str::from_utf8(&saved) {
                 launch.note_below(text, None);

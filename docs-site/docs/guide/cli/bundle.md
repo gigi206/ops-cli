@@ -154,6 +154,9 @@ sbx: warning: app `my`: uses a bundle whose `deny` entries (`evil.example`) have
      land in: …
 ```
 
+It names the same way each credential, and each task that uses one, that the load now leaves out of
+an app ([a secret entry's fields](../configuration/secret#a-secret-entrys-fields)).
+
 `sbx app import` and `sbx net groups import` do the same. The apps weighed are the ones a launch
 from the current directory reads: every app profile, and the apps the project there declares. An
 app that was already stopped for the same reason is not named again, except the one whose

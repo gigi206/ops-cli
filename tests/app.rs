@@ -2444,6 +2444,61 @@ fn an_import_says_which_tables_the_load_leaves_out() {
     assert!(!said.contains("ignoring `contract`"), "{said}");
 }
 
+/// An import names each credential and each task the load leaves out of the file installed for what
+/// another file decides, which no check of the file alone can tell: a `header` no
+/// `[secret.defaults]` gives, a scheme no plugin claims. A bundle's is said through the app that
+/// uses it, and one the file itself shows at fault once, by the fault that names it.
+#[test]
+fn an_import_names_the_credential_the_load_leaves_out() {
+    let given = "[secret.defaults]\nheader = \"X-A\"\ntype = \"raw\"\n";
+    let source = "[secret.\"a.test\"]\nfrom = \"env://X\"\n";
+    let task = "[task.t]\ncmd = [\"sh\"]\nsecret = { K = \"zzz://x\" }\n";
+    let wild = "[secret.\"*.test\"]\nfrom = \"env://X\"\n";
+    for (global, table, why) in [
+        ("", source, Some("set `header`")),
+        (given, source, None),
+        ("", task, Some("unknown secret resolver scheme `zzz://`")),
+        ("", wild, Some("must be a concrete host")),
+    ] {
+        let fx = Project::new("app");
+        fx.write_global(global);
+        let app = fx.catalogue("app", "demo", &format!("cmd = \"x\"\n{table}"));
+        let bundle = fx.catalogue("bundle", "b", table);
+        let uses = fx.catalogue("app", "other", "cmd = \"x\"\nuse = [\"b\"]\n");
+        for (verb, file, flags) in [
+            (&["app", "import"][..], &app, &[][..]),
+            (&["app", "import"], &uses, &["--with-deps"]),
+            (&["bundle", "import"], &bundle, &["--force"]),
+        ] {
+            let out = fx.run_with_path(verb, file, flags);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{verb:?} {flags:?}: {err}");
+            // The bundle written again over itself changes nothing a launch reads.
+            let again = verb[0] == "bundle" && why != Some("must be a concrete host");
+            let times = usize::from(why.is_some() && !again);
+            let why = why.unwrap_or("ignoring ");
+            assert_eq!(err.matches(why).count(), times, "{verb:?} {flags:?}: {err}");
+        }
+    }
+    // A bundle that gains one, under an app that uses it.
+    let fx = Project::new("app");
+    fx.catalogue("bundle", "b", "deny = []\n");
+    let uses = fx.catalogue("app", "other", "cmd = \"x\"\nuse = [\"b\"]\n");
+    let out = fx.run_with_path(&["app", "import"], &uses, &["--with-deps"]);
+    assert!(out.status.success(), "{}", text(&out));
+    for (table, why, through) in [
+        (source, "set `header`", true),
+        (wild, "must be a concrete host", false),
+    ] {
+        let bundle = fx.catalogue("bundle", "b", table);
+        let out = fx.run_with_path(&["bundle", "import"], &bundle, &["--force"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        assert_eq!(err.contains("app `other`: "), through, "{err}");
+        assert_eq!(err.matches(why).count(), 1, "{err}");
+    }
+}
+
 /// An import says what the profile's `network` leaves behind of the global config, in the words
 /// `sbx config show -a` gives it: the settings and the `deny` rules a posture laid over it
 /// replaces, and the posture a table with no `mode` does not take up. It is said of the app as it

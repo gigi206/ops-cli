@@ -6533,6 +6533,195 @@ fn a_table_given_as_one_value_is_not_stored_as_text() {
     }
 }
 
+/// A write that leaves the load without a credential, a task or a broker it read before says so, in
+/// the words of the load: what decides it may be in another layer, or in a plugin not installed, so
+/// the write is not refused. Said once where the write's own note of the file says it too, and of
+/// any file the removal reaches: an app's profile and an approved project both lose what the
+/// `[secret.defaults]` of the global config gave them. Nothing is said where the other layer gives
+/// what is missing, nor of what the load left out already.
+#[test]
+fn a_write_names_the_credential_the_load_now_leaves_out() {
+    const GIVEN: &str = "[secret.defaults]\nheader = \"X-A\"\ntype = \"raw\"\n";
+    const TASK: &str = "[task.t]\ncmd = [\"sh\"]\nnetwork = [\"https://api.test/\"]\n";
+    const FROM: &str = r#"task.t.inject."api.test".from"#;
+    let inject = format!("{TASK}[task.t.inject.\"api.test\"]\nfrom = \"env://X\"\n");
+    let source = "[secret.\"api.test\"]\nfrom = \"env://X\"\n";
+    let profile = format!("cmd = \"sh\"\n{source}");
+    let socket = "[broker.x]\nsocket = \"/run/x.sock\"\n";
+    let no_header = "set `header` (or a `[secret.defaults] header`)";
+    let no_scheme = "unknown secret resolver scheme `zzz://`";
+    // The global config, the project, the profile of the app `my`, the write, and what it says is
+    // left out, by whom and why.
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a [&'a str],
+        &'a [(&'a str, &'a str)],
+    );
+    let cases: [Case; 16] = [
+        (
+            "",
+            TASK,
+            "",
+            &["set", FROM, "env://X", "-l"],
+            &[("task `t`", no_header)],
+        ),
+        (GIVEN, TASK, "", &["set", FROM, "env://X", "-l"], &[]),
+        (
+            "",
+            TASK,
+            "",
+            &["set", "task.t.secret.K.key", "k", "-l"],
+            &[("task `t`", "no resolver for key `k`")],
+        ),
+        (
+            "",
+            TASK,
+            "",
+            &["set", "task.t.secret.K.from", "zzz://k", "-l"],
+            &[("task `t`", no_scheme)],
+        ),
+        (
+            "",
+            "gpu = false\n",
+            "",
+            &["set", r#"secret."api.test".from"#, "env://X", "-l"],
+            &[("secret for `api.test`", no_header)],
+        ),
+        (
+            GIVEN,
+            "",
+            "",
+            &["set", r#"secret."api.test".from"#, "zzz://X", "-g"],
+            &[("secret for `api.test`", no_scheme)],
+        ),
+        (
+            "",
+            "",
+            "cmd = \"sh\"\n",
+            &[
+                "set",
+                r#"secret."api.test".from"#,
+                "env://X",
+                "--app",
+                "my",
+                "-g",
+            ],
+            &[("app `my`: ", no_header)],
+        ),
+        (
+            socket,
+            "",
+            "",
+            &["set", "broker.x.secret", "zzz://k", "-g"],
+            &[("`[broker.x] secret`", no_scheme)],
+        ),
+        (
+            GIVEN,
+            &inject,
+            &profile,
+            &["unset", "secret.defaults.header", "-g"],
+            &[("task `t`", no_header), ("app `my`: ", no_header)],
+        ),
+        // Said by the write's own note of the file, and not again.
+        (
+            "",
+            TASK,
+            "",
+            &["unset", "task.t.cmd", "-l"],
+            &[("task `t`", "set `cmd`")],
+        ),
+        (
+            socket,
+            "",
+            "",
+            &["unset", "broker.x.socket", "-g"],
+            &[("`[broker.x]`", "names no `socket`")],
+        ),
+        (
+            "",
+            "gpu = false\n",
+            "",
+            &["set", "task.n.description", "a", "-l"],
+            &[("task `n`", "set `cmd`")],
+        ),
+        (
+            "",
+            "gpu = false\n",
+            "",
+            &["add", "task.n.network", "https://a.test/", "-l"],
+            &[("task `n`", "set `cmd`")],
+        ),
+        // Left out before the write, for the same reason.
+        (
+            "",
+            &inject,
+            "",
+            &["set", "task.t.description", "a", "-l"],
+            &[],
+        ),
+        ("", &inject, "", &["add", "fs.deny", ".env", "-l"], &[]),
+        // Another reason is said.
+        (
+            "",
+            &inject,
+            "",
+            &["set", r#"task.t.inject."api.test".header"#, "X-A", "-l"],
+            &[("task `t`", "missing `type`")],
+        ),
+    ];
+    for (global, project, app, args, said) in cases {
+        let fx = Project::new("net");
+        fx.write_global(global);
+        if !app.is_empty() {
+            let dir = fx.config_home.path().join("sbx/apps");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("my.toml"), app).unwrap();
+        }
+        if !project.is_empty() {
+            fx.write_project(project);
+            let out = fx.run(&["trust", "--yes"]);
+            assert!(out.status.success(), "{args:?}");
+        }
+        let out = fx.run(&[&["config"], args].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {err}");
+        let left: Vec<&str> = err
+            .lines()
+            .filter(|l| {
+                ["ignoring secret", "ignoring task", "not started"]
+                    .iter()
+                    .any(|w| l.contains(w))
+            })
+            .collect();
+        assert_eq!(left.len(), said.len(), "{args:?}: {err}");
+        for (what, why) in said {
+            assert!(
+                left.iter().any(|l| l.contains(what) && l.contains(why)),
+                "{args:?}: {what} {why}: {err}"
+            );
+        }
+    }
+    // `config edit` says it as well, once, beside the fault of a file it leaves refused.
+    for (body, why) in [
+        (source, no_header),
+        ("[secret.\"*.test\"]\nfrom = \"env://X\"\n", "concrete host"),
+    ] {
+        let fx = Project::new("net");
+        fx.write_global("");
+        let out = fx
+            .cmd(&["config", "edit", "-g"])
+            .env("VISUAL", "sh -c 'printf %s \"$FIX_BODY\" > \"$1\"' sh")
+            .env("FIX_BODY", body)
+            .output()
+            .expect("spawn sbx");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{body}: {err}");
+        assert_eq!(err.matches(why).count(), 1, "{body}: {err}");
+    }
+}
+
 /// A project's `[broker.<name>]` is never read for its `socket` or its `secret`: one of no readable
 /// form there is written with the note that the load ignores it, and not refused for its form.
 #[test]

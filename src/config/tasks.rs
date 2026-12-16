@@ -77,7 +77,7 @@ pub(super) fn apply_task_section(
 }
 
 /// The load's warning for the task `name` of `source` it leaves out, for `why`.
-fn task_left_out(source: &str, name: &str, why: &str) -> String {
+pub(super) fn task_left_out(source: &str, name: &str, why: &str) -> String {
     format!("{source}: ignoring task `{name}` — {why}")
 }
 

@@ -574,13 +574,15 @@ impl Installed {
     /// ([`crate::config::manage::import_notes`]), each command the warning recommends reaching the
     /// installed file. Said by every import, of every file it installs, once all of them are there:
     /// the file is another author's, and nothing else reads it before a launch does. The refusal
-    /// among `stops` that such a warning states is taken out of them.
-    pub(crate) fn warn_of_faults(&self, bytes: &[u8], stops: &mut Vec<String>) {
+    /// among `stops` that such a warning states is taken out of them. Returns the notes warned of.
+    pub(crate) fn warn_of_faults(&self, bytes: &[u8], stops: &mut Vec<String>) -> Vec<String> {
         use crate::config::manage::{Reach, Scope, import_notes};
         let reach = Reach::of(&Scope::File(self.dest.clone()), None, &self.dest);
-        for note in import_notes(&self.dest, bytes, stops) {
-            diag::warn(&reach.commands_in(&note));
+        let notes = import_notes(&self.dest, bytes, stops);
+        for note in &notes {
+            diag::warn(&reach.commands_in(note));
         }
+        notes
     }
 }
 
@@ -590,11 +592,12 @@ impl Installed {
 pub(crate) const WITHOUT_ITS_GROUP: &str = "leaves out the entries naming what is missing: it \
      reaches less than it names, or does not launch where one is a `deny` or a reservation";
 
-/// What a launch from the working directory stopped on before an import, for the import to name
-/// each refusal it adds ([`crate::config::refusals_introduced`]): a bundle whose `deny` entries
-/// have no table to land in under an app that uses it, a group left short of an entry a `deny`
-/// relies on. Only a load of the configuration the file joins sees one, and nothing else says it
-/// before the launch it stops.
+/// What a launch from the working directory read before an import, for the import to name what it
+/// changes of it ([`crate::config::Introduced`]): each refusal it adds, as a bundle whose `deny`
+/// entries have no table to land in under an app that uses it, or a group left short of an entry a
+/// `deny` relies on, and each credential or task the load leaves out, as a secret no layer gives a
+/// `header`. Only a load of the configuration the file joins sees one, and nothing else says it
+/// before the launch.
 pub(crate) struct LaunchesBefore {
     /// The directory and what it resolved to, or nothing when it cannot be told.
     read: Option<(PathBuf, crate::config::Resolved)>,
@@ -602,8 +605,8 @@ pub(crate) struct LaunchesBefore {
 
 impl LaunchesBefore {
     /// Read before the import writes. The `app` whose profile is imported is read as having no
-    /// refusal, since its import says what that app launches with, and so all it stops on, whether
-    /// or not the profile it replaces stopped on the same.
+    /// refusal and nothing left out, since its import says what that app launches with, and so all
+    /// of both, whether or not the profile it replaces had the same.
     pub(crate) fn read(app: Option<&str>) -> Self {
         let read = std::env::current_dir().ok().map(|cwd| {
             let mut resolved = crate::config::load(&cwd);
@@ -615,17 +618,20 @@ impl LaunchesBefore {
         LaunchesBefore { read }
     }
 
-    /// Each refusal a launch stops on now that the files are written and did not before.
-    pub(crate) fn stops(&self) -> Vec<String> {
-        self.read.as_ref().map_or_else(Vec::new, |(cwd, before)| {
-            crate::config::refusals_introduced(before, &crate::config::load(cwd))
+    /// What the files now written change of it.
+    pub(crate) fn introduced(&self) -> crate::config::Introduced {
+        let read = self.read.as_ref();
+        read.map_or_else(Default::default, |(cwd, before)| {
+            crate::config::Introduced::between(before, &crate::config::load(cwd))
         })
     }
 
-    /// Warn of each of them.
-    pub(crate) fn warn_of_stops(&self) {
-        for stop in self.stops() {
-            diag::warn(&stop);
+    /// Warn of each of them the notes of the files, `said`, do not give already.
+    pub(crate) fn warn_of_introduced(&self, said: &[String]) {
+        let introduced = self.introduced();
+        let left_out = introduced.left_out_beyond(said);
+        for warning in introduced.stops.iter().chain(&left_out) {
+            diag::warn(warning);
         }
     }
 }

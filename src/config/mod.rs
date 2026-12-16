@@ -39,7 +39,9 @@ pub(crate) use apps::{
 };
 pub(crate) use below::LayersBelow;
 pub(crate) use gate::{applies_untrusted, is_trust_drop, untrusted_reason};
-pub(crate) use grants::{Grant, Risk, grants, mise_grants, refusals_introduced, sort_grants};
+pub(crate) use grants::{
+    Grant, Introduced, Risk, grants, mise_grants, refusals_introduced, sort_grants,
+};
 pub(crate) use load::{
     FILE_NAME_RULE, Source, apps_using_bundle, bundles, bundles_dir, control_plane_pins,
     control_plane_root_of, export_profile, is_project_config_file, is_valid_bundle_name,
@@ -4766,6 +4768,11 @@ fn broker_without_socket(name: &str) -> String {
     )
 }
 
+/// The load's warning for a `[broker.<name>]` whose `secret` holds a ref it cannot read, for `why`.
+fn broker_secret_unread(name: &str, why: &str) -> String {
+    format!("`[broker.{name}] secret`: {why} — the broker is not started")
+}
+
 /// What the `socket` `raw` of a `[broker.<name>]` names: the endpoint of `tcp://host:port`, or a
 /// path on this machine, expanded with `home` and `runtime` as [`expand_bind_path`] does. The error
 /// is the load's warning for one that names neither, which the write gate refuses with
@@ -4845,9 +4852,7 @@ fn resolve_brokers(
                 match crate::config::secrets::parse_secret_ref(reff, plugins) {
                     Ok(source) => secret.push(source),
                     Err(why) => {
-                        warnings.push(format!(
-                            "`[broker.{name}] secret`: {why} — the broker is not started"
-                        ));
+                        warnings.push(broker_secret_unread(&name, &why));
                         unresolved = true;
                     }
                 }

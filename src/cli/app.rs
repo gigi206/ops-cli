@@ -678,22 +678,24 @@ fn app_import(args: &[OsString]) -> ExitCode {
     // refusal of the launch it stops, its app's own. A refusal of the same words is, when it comes
     // from a bundle the app uses or stops another app.
     let of_profile = format!("app `{name}`: apps/{name}.toml: ");
-    let mut stops = launches.stops();
+    let introduced = launches.introduced();
+    let mut stops = introduced.stops.clone();
     stops.retain(|stop| !told.contains(stop));
     let (mut own, others) = stops
         .into_iter()
         .partition::<Vec<_>, _>(|stop| stop.starts_with(&of_profile));
-    installed.warn_of_faults(&bytes, &mut own);
+    let mut said = installed.warn_of_faults(&bytes, &mut own);
     for (dep, bytes) in &deps {
-        dep.warn_of_faults(bytes, &mut Vec::new());
+        said.extend(dep.warn_of_faults(bytes, &mut Vec::new()));
     }
     // What its `network` leaves behind is read off the app as it resolves, its bundles' rules
     // included, so once they are there too.
     for note in below.replaced(&String::from_utf8_lossy(&bytes)) {
         diag::warn(&note);
     }
-    for stop in own.iter().chain(&others) {
-        diag::warn(stop);
+    let left_out = introduced.left_out_beyond(&said);
+    for warning in own.iter().chain(&others).chain(&left_out) {
+        diag::warn(warning);
     }
     code.unwrap_or(ExitCode::SUCCESS)
 }

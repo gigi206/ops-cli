@@ -13,6 +13,7 @@
 
 use std::collections::BTreeSet;
 
+use super::manage::notes_beyond;
 use super::{GuiPolicy, NetworkPolicy, Resolved};
 use crate::allowlist::{DefaultAction, EgressPolicy, Layer, Ports, Reservation, Rule, RuleKind};
 use crate::proc_policy::{ProcMode, ProcPolicy};
@@ -63,7 +64,6 @@ const EPHEMERAL_FROM: u16 = 49152;
 /// the verb that wrote names it rather than leave it to the launch it stops. An approval stops one
 /// the same way, when what it lets apply is what is refused.
 pub(crate) fn refusals_introduced(before: &Resolved, after: &Resolved) -> Vec<String> {
-    use super::manage::notes_beyond;
     let mut out = notes_beyond(after.refusals.clone(), before.refusals.clone());
     for (name, app) in &after.apps {
         let had = before
@@ -78,6 +78,99 @@ pub(crate) fn refusals_introduced(before: &Resolved, after: &Resolved) -> Vec<St
         );
     }
     out
+}
+
+/// What a file just written changes of a launch besides what it grants, for the verb that wrote it
+/// to name: the configuration `before` the write and `after` it, compared.
+#[derive(Default)]
+pub(crate) struct Introduced {
+    /// What a launch now stops on ([`refusals_introduced`]).
+    pub(crate) stops: Vec<String>,
+    /// The load's warning for each credential, task or broker it now leaves out, or leaves out for
+    /// another reason ([`LeftOut`]).
+    left_out: Vec<String>,
+}
+
+impl Introduced {
+    /// What `after` holds of it that `before` did not.
+    ///
+    /// What leaves one out may be in another file than the one written, or in none: the header a
+    /// `[secret.defaults]` gives, the scheme an installed plugin claims. The write gate reads one
+    /// file and refuses nothing for it, so only a load of the whole configuration tells.
+    pub(crate) fn between(before: &Resolved, after: &Resolved) -> Self {
+        let of = |warnings: &[String]| -> Vec<String> {
+            let left_out = warnings.iter().filter(|w| LeftOut::read(w).is_some());
+            left_out.cloned().collect()
+        };
+        let beyond = |now: &[String], had: &[String]| notes_beyond(of(now), of(had));
+        let mut left_out = beyond(&after.warnings, &before.warnings);
+        for (name, app) in &after.apps {
+            let had = before.apps.get(name).map(|app| app.warnings.as_slice());
+            let of_app = beyond(&app.warnings, had.unwrap_or_default());
+            left_out.extend(of_app.iter().map(|why| format!("app `{name}`: {why}")));
+        }
+        Introduced {
+            stops: refusals_introduced(before, after),
+            left_out,
+        }
+    }
+
+    /// The warnings of what is now left out, less those the verb's own notes of the file, `said`,
+    /// already give.
+    pub(crate) fn left_out_beyond(&self, said: &[String]) -> Vec<String> {
+        let unsaid = self.left_out.iter().filter(|warning| {
+            let out = LeftOut::read(warning);
+            !out.is_some_and(|out| said.iter().any(|note| out.is_in(note)))
+        });
+        unsaid.map(|w| crate::diag::visible(w)).collect()
+    }
+}
+
+/// One thing the load leaves out that a launch may need the credential of, read off the warning it
+/// gives: a secret ([`super::secrets::secret_left_out`]), a task
+/// ([`super::tasks::task_left_out`]), or a broker it does not start
+/// ([`super::broker_secret_unread`], [`super::broker_without_socket`]).
+#[derive(Debug, PartialEq)]
+struct LeftOut<'a> {
+    /// Its name: the secret's host, the task's or the broker's.
+    name: &'a str,
+    /// Why, in the words of the load.
+    why: &'a str,
+}
+
+impl<'a> LeftOut<'a> {
+    /// What `warning` names, or `None` for one that is about something else.
+    fn read(warning: &'a str) -> Option<Self> {
+        for opening in ["ignoring secret for `", "ignoring task `"] {
+            if let Some((_, rest)) = warning.split_once(opening) {
+                let (name, why) = rest.split_once("` — ")?;
+                return Some(LeftOut { name, why });
+            }
+        }
+        let (_, rest) = warning.split_once("`[broker.")?;
+        let (name, rest) = rest.split_once(']')?;
+        rest.ends_with("the broker is not started")
+            .then(|| LeftOut {
+                name,
+                why: rest.strip_prefix(" secret`: ").unwrap_or(rest),
+            })
+    }
+
+    /// Whether `note`, one a verb prints of the file it wrote, says the same: in the words of the
+    /// load, or as the fault the write gate refuses the file for, which writes the name as a segment
+    /// of a key (`task.t.cmd`, `secret."a.test"`).
+    fn is_in(&self, note: &str) -> bool {
+        match LeftOut::read(note) {
+            Some(out) => out == *self,
+            None => {
+                let segment = |(at, name): (usize, &str)| {
+                    note[..at].ends_with(['.', '"'])
+                        && note[at + name.len()..].starts_with(['.', '"', '`'])
+                };
+                note.contains(self.why) && note.match_indices(self.name).any(segment)
+            }
+        }
+    }
 }
 
 /// What `after` grants that `before` did not, for the baseline and for every app overlay `after`
@@ -929,6 +1022,75 @@ fn gui_rank(gui: GuiPolicy) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the load leaves out is read off the warning its own constructors word, the name and the
+    /// reason apart, and nothing else is taken for one. A warning a verb's note of the file gives
+    /// already is not given again, whichever app it is said of, and one about another name or for
+    /// another reason is; one that quotes a name holding a line break is written on one line.
+    #[test]
+    fn what_the_load_leaves_out_is_read_off_its_own_warnings() {
+        use crate::config::{broker_secret_unread, broker_without_socket};
+        use crate::config::{secrets::secret_left_out, tasks::task_left_out};
+        let unread = "names no `socket`";
+        for (warning, name, why) in [
+            (
+                secret_left_out("sbx.toml", "a.test", "w — x"),
+                "a.test",
+                "w — x",
+            ),
+            (task_left_out("bundle `b`", "t", "w"), "t", "w"),
+            (
+                broker_secret_unread("b", "w"),
+                "b",
+                "w — the broker is not started",
+            ),
+        ] {
+            assert_eq!(LeftOut::read(&warning), Some(LeftOut { name, why }));
+        }
+        let socketless = broker_without_socket("b");
+        let out = LeftOut::read(&socketless).expect("a broker left out");
+        assert!(out.name == "b" && out.why.contains(unread), "{out:?}");
+        for other in [
+            "sbx.toml: ignoring unknown key `gpuu`",
+            "`[broker.b]` is ignored in a project",
+        ] {
+            assert_eq!(LeftOut::read(other), None, "{other}");
+        }
+        let beyond = |left_out: &[String], said: &[&str]| {
+            let introduced = Introduced {
+                stops: Vec::new(),
+                left_out: left_out.to_vec(),
+            };
+            let said: Vec<String> = said.iter().map(|s| (*s).to_string()).collect();
+            introduced.left_out_beyond(&said)
+        };
+        let two = ["t", "tt"].map(|name| task_left_out("sbx.toml", name, "w"));
+        assert_eq!(beyond(&two, &[]), two);
+        assert_eq!(
+            beyond(&two, &["/c/sbx.toml: ignoring task `tt` — w"]),
+            two[..1]
+        );
+        assert_eq!(beyond(&two, &["/c/sbx.toml: ignoring task `t` — v"]), two);
+        let refused = "/c/sbx.toml is refused as it stands (`task.t.cmd`: w — the loader drops it)";
+        assert_eq!(beyond(&two, &[refused]), two[1..]);
+        for other in [
+            "`task.tt.cmd`: w",
+            "`a.task`: w",
+            "`task.t.cmd`: v",
+            "a t: w",
+        ] {
+            let refused = format!("/c/sbx.toml is refused as it stands ({other})");
+            assert_eq!(beyond(&two[..1], &[&refused]), two[..1], "{other}");
+        }
+        let wild = [secret_left_out("sbx.toml", "*.test", "w")];
+        let refused = "/c/sbx.toml is refused as it stands (`secret.\"*.test\"`: w)";
+        assert_eq!(beyond(&wild, &[refused]), Vec::<String>::new());
+        let of_apps = ["a", "b"].map(|app| format!("app `{app}`: {}", two[0]));
+        let said = "/c/b.toml: ignoring task `t` — w";
+        assert_eq!(beyond(&of_apps, &[said]), Vec::<String>::new());
+        let broken = [task_left_out("sbx.toml", "a\nb", "w")];
+        assert!(!beyond(&broken, &[])[0].contains('\n'));
+    }
     use crate::config::schema::{self, RawConfig};
     use crate::plugins::PluginRegistry;
     use crate::trust::TrustState;
