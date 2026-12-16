@@ -689,6 +689,71 @@ fn a_learning_run_refused_before_its_app_ran_keeps_the_refusals_code() {
     }
 }
 
+/// A learning run whose rules the project config would not take is refused before its app is looked
+/// at, whichever lens learns: what it learned would be lost with the run. The refusal names the two
+/// flags that learn without that write, and neither they nor a plain launch meet it.
+///
+/// The app declares no command, so a run this gate lets through stops there, short of any cage.
+#[test]
+fn a_learning_run_that_could_not_write_its_rules_is_refused_before_its_launch() {
+    let fx = Project::new("app");
+    fx.write_profile("ghost", "[network]\nmode = \"deny\"\n");
+    let config = fx.proj.path().join(".sbx.toml");
+    let mise = fx.proj.path().join("mise.toml");
+    let learning = [
+        &["--net-learn"][..],
+        &["--proc-learn", "-l"],
+        &["--net-learn", "--proc-learn"],
+    ];
+    let writing_elsewhere = [
+        &[][..],
+        &["--net-learn", "--dry-run"],
+        &["--proc-learn", "-g"],
+    ];
+    let mut failed = Vec::new();
+    for (state, refused) in [
+        ("absent", None),
+        ("beside a mise file", Some("also trusts mise.toml")),
+        ("untrusted", Some("is not trusted")),
+        ("trusted", None),
+    ] {
+        let _ = std::fs::remove_file(&mise);
+        match state {
+            "beside a mise file" => std::fs::write(&mise, "[env]\nA = \"1\"\n").unwrap(),
+            "untrusted" => std::fs::write(&config, "gpu = false\n").unwrap(),
+            "trusted" => assert!(fx.run(&["trust", "--yes"]).status.success()),
+            _ => {}
+        }
+        for (flags, refused) in learning
+            .iter()
+            .map(|flags| (flags, refused))
+            .chain(writing_elsewhere.iter().map(|flags| (flags, None)))
+        {
+            let out = fx.run(&[&["app", "run", "ghost"][..], flags].concat());
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            let launched = err.contains("declares no command");
+            let told = match refused {
+                None => launched && out.status.code() == Some(1),
+                Some(why) => {
+                    !launched
+                        && out.status.code() == Some(2)
+                        && [why, "`-g`", "`--dry-run`"]
+                            .iter()
+                            .all(|said| err.contains(said))
+                }
+            };
+            if !told || !out.stdout.is_empty() {
+                failed.push(format!(
+                    "{state}, {flags:?}: {}\n{}",
+                    out.status,
+                    text(&out)
+                ));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// Each token `app run` refuses in its head is named, under the verb's own name: a second name,
 /// text or not, an app name that is not text, whole or after an `=`, and a flag whose name is not
 /// text. A refusal that only said what was wrong would leave the user to find which token it read;

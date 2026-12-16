@@ -1261,11 +1261,12 @@ fn refuse_an_untrustable_local_config(path: &Path) -> Result<(), (u8, String)> {
     ))
 }
 
-/// Pre-flight the trust gate for a `--local` save at `cwd`, *before* any irreversible action (a bulk
-/// drain unblocks agents and cannot be undone). Mirrors [`persist_egress_rule`]'s gate exactly — same
-/// `scope_path`, same trust-store, same refusal of a path no trust can be recorded for, same
-/// "existing config must be trusted" rule — so a save that would later refuse refuses here instead,
-/// with nothing answered. Absent or already-trusted is fine (sbx's append is then the sole delta).
+/// Pre-flight the trust gate for a `--local` save at `cwd`, *before* any irreversible action (a
+/// bulk drain unblocks agents and cannot be undone, and what a learning run taught is gone with the
+/// run). Mirrors [`persist_egress_rule`]'s gate exactly — same `scope_path`, same trust-store, same
+/// refusal of a path no trust can be recorded for, same "existing config must be trusted" rule — so
+/// a save that would later refuse refuses here instead, with nothing answered and no app launched.
+/// Absent or already-trusted is fine (sbx's append is then the sole delta).
 fn precheck_local_save(cwd: &Path) -> Result<(), (u8, String)> {
     use config::manage::{self, Scope};
     let store = trust::default_store_dir().ok_or((
@@ -1658,15 +1659,9 @@ impl RuleWriteFailure {
 }
 
 /// `why`, the refusal of a write that left `rules` unwritten, as a verb tells it that cannot be run
-/// again: the request it answered is gone from its session, so the rule is all that is left to
-/// write. The commands that write it take the place of the retry the refusal ends on
-/// ([`config::manage::THEN_RETRY`]), or follow a refusal that ends on none. A rule the grammar
-/// refuses has no such command and is left out.
-///
-/// `base` is the directory the write resolved against ([`open_rule_write`]), `None` when the
-/// project is not known. A rule verb names no project but the one it is run in, so a `--local` rule
-/// of another is written from there. Where no trust can be recorded for the project, the refusal
-/// names `--global` instead, and so does the command.
+/// again: the request it answered is gone from its session, or the run that learned them is over,
+/// so the rules are all that is left to write ([`left_to_write`]). A rule the grammar refuses has
+/// no command that writes it and is left out.
 fn rules_left(
     why: &str,
     list: config::manage::EgressList,
@@ -1674,6 +1669,58 @@ fn rules_left(
     scope: &config::manage::Scope,
     app: Option<&str>,
     base: Option<&Path>,
+) -> String {
+    left_to_write(why, scope, app, base, |flags, _| {
+        rules
+            .iter()
+            .filter(|rule| admit_egress_rule(rule, list.slot()).is_ok())
+            .map(|rule| {
+                let rule = config::view::shell_word(&diag::visible(rule));
+                format!("sbx net {} {rule}{flags}", list.key())
+            })
+            .collect()
+    })
+}
+
+/// [`rules_left`] for the exec `rules` a learning run could not write
+/// ([`persist_learned_proc_rules`]). The posture comes first, since `sbx proc allow` takes a rule
+/// only under the one its list is live under, and a `--local` one is trusted in the same command,
+/// which the rules after it need.
+fn learned_execs_left(
+    why: &str,
+    rules: &[String],
+    scope: &config::manage::Scope,
+    app: Option<&str>,
+    base: Option<&Path>,
+) -> String {
+    if rules.is_empty() {
+        return why.to_string();
+    }
+    left_to_write(why, scope, app, base, |flags, local| {
+        let trusted = if local { " --trust" } else { "" };
+        std::iter::once(format!("sbx config set proc.mode ask{flags}{trusted}"))
+            .chain(rules.iter().map(|rule| {
+                let rule = config::view::shell_word(&diag::visible(rule));
+                format!("sbx proc allow {rule}{flags}")
+            }))
+            .collect()
+    })
+}
+
+/// `why`, the refusal of a write, with the commands that do what it left undone: they take the place
+/// of the retry the refusal ends on ([`config::manage::THEN_RETRY`]), or follow a refusal that ends
+/// on none. `commands` is given the flags that reach the file, and whether that file is a project's.
+///
+/// `base` is the directory the write resolved against ([`open_rule_write`]), `None` when the
+/// project is not known. A rule verb names no project but the one it is run in, so a `--local` rule
+/// of another is written from there. Where no trust can be recorded for the project, the refusal
+/// names `--global` instead, and so does the command.
+fn left_to_write(
+    why: &str,
+    scope: &config::manage::Scope,
+    app: Option<&str>,
+    base: Option<&Path>,
+    commands: impl FnOnce(&str, bool) -> Vec<String>,
 ) -> String {
     use config::manage::{Reach, Scope, THEN_RETRY, path_word};
     let trustable = trust::default_store_dir().is_some()
@@ -1693,13 +1740,9 @@ fn rules_left(
         }
         _ => (String::new(), ""),
     };
-    let commands: Vec<String> = rules
+    let commands: Vec<String> = commands(flags, matches!(scope, Scope::Local))
         .iter()
-        .filter(|rule| admit_egress_rule(rule, list.slot()).is_ok())
-        .map(|rule| {
-            let rule = config::view::shell_word(&diag::visible(rule));
-            format!("`{there}sbx net {} {rule}{flags}`", list.key())
-        })
+        .map(|command| format!("`{there}{command}`"))
         .collect();
     let left = match commands.len() {
         0 => return why.to_string(),
@@ -2015,7 +2058,7 @@ fn persist_learned_proc_rules(
     scope: &config::manage::Scope,
     app: Option<&str>,
     base: &Path,
-) -> Result<String, (u8, String)> {
+) -> Result<String, RuleWriteFailure> {
     use config::manage;
     let RuleWrite {
         path,
@@ -2045,16 +2088,16 @@ fn persist_learned_proc_rules(
     if let Some((store, mise, _)) = &store
         && wrote_anything
     {
-        ensure_admitted(&path)?;
+        ensure_admitted(&path).map_err(RuleWriteFailure::after_write)?;
         trust::trust_written(store, &path, written.text.as_bytes(), mise).map_err(|e| {
-            (
+            RuleWriteFailure::after_write((
                 1,
                 format!(
                     "wrote the rules but could not re-trust {e} — run `sbx trust {}` so they \
                      take effect",
                     config::manage::path_word(&path)
                 ),
-            )
+            ))
         })?;
     }
 

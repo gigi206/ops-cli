@@ -130,7 +130,9 @@ reaches for, so an app that fails on what it has no rule for is expected, and it
 is not the run's result. Once the app is launched, the run exits 0 unless writing what
 it learned failed. A learning run stopped before its launch learned nothing, and exits
 with the code the same launch without the flag stops with (2 for an undeclared app, 1 for
-an app that declares no command), or with 2 for a posture the flag cannot learn under.
+an app that declares no command), or with 2 for a posture the flag cannot learn under. A run
+whose rules the project config would not take, because it is not trusted, is refused with 2 ahead
+of all of these, before the app is looked up.
 
 A cage that never started is no launch either. When the sandbox could not be prepared or
 spawned, or its terminal could not be set up, the run exits 1 as the launch without the flag

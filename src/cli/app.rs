@@ -13,8 +13,9 @@ use std::process::ExitCode;
 use crate::cli::confirm::{render_app_exported, render_app_imported, render_removed};
 use crate::cli::{import_remedy, refuse_flag_value};
 use crate::{
-    build_override, config_cwd, egress_write_target, flag_name, net_mode_word, persist_egress_rule,
-    print_json, take_override_flag,
+    build_override, config_cwd, egress_write_target, flag_name, learned_execs_left, net_mode_word,
+    persist_egress_rules, persist_learned_proc_rules, precheck_local_save, print_json, rules_left,
+    take_override_flag,
 };
 use crate::{config, diag, help, layout_or_fail, sandbox, session, store, style, trust};
 
@@ -65,6 +66,9 @@ fn app_run(args: &[OsString]) -> ExitCode {
                 Ok(ov) => ov,
                 Err(code) => return code,
             };
+            if let Some(Err(code)) = launch.learn.as_ref().map(precheck_learning) {
+                return code;
+            }
             let outcome = sandbox::app(
                 &launch.name,
                 launch.detach,
@@ -85,35 +89,37 @@ fn app_run(args: &[OsString]) -> ExitCode {
     }
 }
 
+/// Refuse a learning run that would end on a project config its rules cannot be written to
+/// ([`precheck_local_save`]), before the app is launched: the session would have to be run again to
+/// learn the same thing. A preview writes nothing and a profile is trusted by location, so neither
+/// is held to it.
+fn precheck_learning(learn: &Learning) -> Result<(), ExitCode> {
+    if learn.dry_run || !matches!(learn.scope, config::manage::Scope::Local) {
+        return Ok(());
+    }
+    precheck_local_save(&config_cwd()?).map_err(|(code, msg)| {
+        diag::error(&format!("sbx: {msg}"));
+        diag::hint(
+            "       the app was not launched, since what it taught could not be written: `-g` \
+             writes it to the app's own profile, and `--dry-run` only prints it",
+        );
+        ExitCode::from(code)
+    })
+}
+
 /// Apply what a learning run synthesized: the egress rules, the exec rules, or both, each through
 /// the same review-then-write path. The exit code reflects the *learning* outcome, not the agent's —
 /// a learning run is expected to hit things it has no rule for, so its non-zero exit is not this
 /// command's failure; only a write error is. A run that stopped before its launch never gets here:
 /// [`sandbox::app`] hands back nothing learned for it, and the code it stopped with stands.
 fn finish_learning(name: &str, learned: &sandbox::Learned, learn: &Learning) -> ExitCode {
-    use config::manage::EgressList;
     let cwd = match config_cwd() {
         Ok(c) => c,
         Err(code) => return code,
     };
     let mut code = ExitCode::SUCCESS;
     if let Some((synth, gran)) = learned.net.as_ref().zip(learn.net) {
-        // Written one rule at a time: each re-trusts a gated project write, and the messages are
-        // joined so the whole list is reported in one place.
-        let persist = |rules: &[String]| {
-            let mut lines: Vec<String> = Vec::new();
-            let mut errs: Vec<String> = Vec::new();
-            for rule in rules {
-                match persist_egress_rule(EgressList::Allow, rule, &learn.scope, Some(name), &cwd) {
-                    Ok(msg) => lines.push(msg),
-                    Err(failed) => errs.push(failed.message),
-                }
-            }
-            Written {
-                lines,
-                failure: (!errs.is_empty()).then(|| errs.join("\n")),
-            }
-        };
+        let persist = |rules: &[String]| write_learned_egress(rules, &learn.scope, name, &cwd);
         let target = match egress_write_target(&learn.scope, Some(name), &cwd) {
             Ok((_, _, target)) => target,
             Err((c, msg)) => {
@@ -137,23 +143,7 @@ fn finish_learning(name: &str, learned: &sandbox::Learned, learn: &Learning) -> 
         );
     }
     if let Some((synth, gran)) = learned.proc.as_ref().zip(learn.proc) {
-        // One call for the whole list, so a gated project config is re-trusted once: either every
-        // rule landed or none did, and there is no half-written list to name.
-        let persist = |rules: &[String]| match crate::persist_learned_proc_rules(
-            rules,
-            &learn.scope,
-            Some(name),
-            &cwd,
-        ) {
-            Ok(msg) => Written {
-                lines: vec![msg],
-                failure: None,
-            },
-            Err((_, msg)) => Written {
-                lines: Vec::new(),
-                failure: Some(msg),
-            },
-        };
+        let persist = |rules: &[String]| write_learned_execs(rules, &learn.scope, name, &cwd);
         let target = match egress_write_target(&learn.scope, Some(name), &cwd) {
             Ok((_, _, target)) => target,
             Err((c, msg)) => {
@@ -217,6 +207,50 @@ type Persist<'a> = dyn Fn(&[String]) -> Written + 'a;
 struct Written {
     lines: Vec<String>,
     failure: Option<String>,
+}
+
+/// Write the egress rules a run learned, one at a time: each re-trusts a gated project write. The
+/// first that fails stops the list, whether the file or the rule is at fault, and the refusal names
+/// the commands that write what is left ([`rules_left`]): the run is over, so nothing else holds
+/// what it learned.
+fn write_learned_egress(
+    rules: &[String],
+    scope: &config::manage::Scope,
+    name: &str,
+    cwd: &Path,
+) -> Written {
+    let list = config::manage::EgressList::Allow;
+    let (lines, failed) = persist_egress_rules(list, rules, scope, Some(name), cwd);
+    let failure = failed.map(|failed| {
+        let left = &rules[lines.len() + usize::from(failed.written)..];
+        rules_left(&failed.message, list, left, scope, Some(name), Some(cwd))
+    });
+    Written { lines, failure }
+}
+
+/// Write the exec rules a run learned, in one call for the whole list, so a gated project config is
+/// re-trusted once: either every rule landed or none did. A refusal names the commands that write
+/// them, as [`write_learned_egress`] does.
+fn write_learned_execs(
+    rules: &[String],
+    scope: &config::manage::Scope,
+    name: &str,
+    cwd: &Path,
+) -> Written {
+    match persist_learned_proc_rules(rules, scope, Some(name), cwd) {
+        Ok(msg) => Written {
+            lines: vec![msg],
+            failure: None,
+        },
+        Err(failed) => {
+            let left = if failed.written { &[][..] } else { rules };
+            let why = learned_execs_left(&failed.message, left, scope, Some(name), Some(cwd));
+            Written {
+                lines: Vec::new(),
+                failure: Some(why),
+            }
+        }
+    }
 }
 
 /// Surface the notes (nothing is dropped silently), then either preview the diff (`--dry-run`) or
@@ -3652,8 +3686,8 @@ mod tests {
             },
         );
         assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::FAILURE));
-        // The whole list reached the writer: a failure part way does not stop the rules after it
-        // from being attempted, and what it wrote is carried back to be named.
+        // The whole list reached the writer in one call, so what it wrote before a failure part way,
+        // and what it left, are its own to name.
         assert_eq!(*seen.borrow(), vec!["a".to_string(), "b".to_string()]);
 
         // A dry run writes nothing at all, whatever the persister would have done.
@@ -3674,6 +3708,135 @@ mod tests {
         );
         assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::SUCCESS));
         assert!(seen.borrow().is_empty(), "a dry run must not write");
+    }
+
+    /// What a learning run could not write is named with the commands that write it, since the run
+    /// that learned it is over: each egress rule, and each exec rule behind the posture its list is
+    /// live under. The reason is said once, and the commands stand where a retry would.
+    #[test]
+    fn what_a_learning_run_could_not_write_is_named_with_its_commands() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        use config::manage::Scope;
+        let _env = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.join("config"));
+        let _state = EnvVar::set("XDG_STATE_HOME", home.join("state"));
+        let project = home.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let path = project.join(config::PROJECT_CONFIG);
+        std::fs::write(&path, "gpu = false\n").unwrap();
+        let there = format!("`cd {} && sbx", project.display());
+
+        let hosts = ["{*} https://a.test".to_string(), "b.test".to_string()];
+        let written = write_learned_egress(&hosts, &Scope::Local, "demo-app", &project);
+        let said = written.failure.expect("the project is not trusted");
+        assert!(written.lines.is_empty(), "{:?}", written.lines);
+        assert_eq!(said.matches("is not trusted").count(), 1, "{said}");
+        let commands = format!(
+            ", then run {there} net allow '{{*}} https://a.test' -a demo-app`, \
+             {there} net allow b.test -a demo-app`"
+        );
+        assert!(said.ends_with(&commands), "{said}");
+
+        let programs = ["git".to_string(), "a b".to_string()];
+        let written = write_learned_execs(&programs, &Scope::Local, "demo-app", &project);
+        let said = written.failure.expect("the project is not trusted");
+        assert!(written.lines.is_empty(), "{:?}", written.lines);
+        let commands = format!(
+            ", then run {there} config set proc.mode ask -a demo-app --trust`, \
+             {there} proc allow git -a demo-app`, {there} proc allow 'a b' -a demo-app`"
+        );
+        assert!(said.ends_with(&commands), "{said}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "gpu = false\n");
+
+        // A rule written before the one that fails is named as written, not as left.
+        std::fs::remove_file(&path).unwrap();
+        let hosts = ["a.test", "https://", "c.test"].map(str::to_string);
+        let written = write_learned_egress(&hosts, &Scope::Local, "demo-app", &project);
+        let said = written
+            .failure
+            .expect("the grammar refuses the second rule");
+        assert!(
+            written.lines.len() == 1 && written.lines[0].contains("added allow a.test"),
+            "{:?}",
+            written.lines
+        );
+        assert!(
+            said.ends_with(&format!(
+                " — the rule left to write: {there} net allow c.test -a demo-app`"
+            )),
+            "{said}"
+        );
+
+        // An app profile is trusted by location, so nothing there is blessed by a command.
+        let profile = config::manage::scope_app_path(&Scope::Global, &project, "demo-app").unwrap();
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        std::fs::write(&profile, "proc = 1\n").unwrap();
+        let written = write_learned_execs(&programs[..1], &Scope::Global, "demo-app", &project);
+        let said = written
+            .failure
+            .expect("the `proc` of the profile is no table");
+        assert!(
+            said.ends_with(
+                " — the rules left to write: `sbx config set proc.mode ask -a demo-app -g`, \
+                 `sbx proc allow git -a demo-app -g`"
+            ),
+            "{said}"
+        );
+    }
+
+    /// A learned rule written into a project config whose trust could not be recorded is in the
+    /// file: it is not named as left to write, and the rules after it are. An exec list lands in
+    /// one write, so nothing of it is left.
+    ///
+    /// A directory stands where the config's trust marker goes, which no marker can replace.
+    #[test]
+    fn a_learned_rule_that_could_not_be_trusted_is_not_left_to_write() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        use config::manage::Scope;
+        let _env = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.join("config"));
+        let _state = EnvVar::set("XDG_STATE_HOME", home.join("state"));
+        let project = home.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let path = project.join(config::PROJECT_CONFIG);
+        let store = trust::default_store_dir().unwrap();
+        std::fs::write(&path, "gpu = false\n").unwrap();
+        trust::trust(&store, &path).unwrap();
+        for entry in std::fs::read_dir(&store).unwrap() {
+            let marker = entry.unwrap().path();
+            if marker.is_file() && marker.extension().is_none() {
+                std::fs::remove_file(&marker).unwrap();
+                std::fs::create_dir(&marker).unwrap();
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+
+        let hosts = ["a.test".to_string(), "b.test".to_string()];
+        let written = write_learned_egress(&hosts, &Scope::Local, "demo-app", &project);
+        let said = written.failure.expect("no trust could be recorded");
+        assert!(
+            said.contains("wrote the rule but could not re-trust")
+                && !said.contains("net allow a.test")
+                && said.contains("sbx net allow b.test -a demo-app`"),
+            "{said}"
+        );
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("\"a.test\"")
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        let programs = ["git".to_string()];
+        let written = write_learned_execs(&programs, &Scope::Local, "demo-app", &project);
+        let said = written.failure.expect("no trust could be recorded");
+        assert!(
+            said.contains("wrote the rules but could not re-trust") && !said.contains("proc"),
+            "{said}"
+        );
+        assert!(std::fs::read_to_string(&path).unwrap().contains("\"git\""));
     }
 
     #[test]

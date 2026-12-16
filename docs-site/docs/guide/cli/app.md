@@ -90,6 +90,12 @@ profile with `-g`, which, for an app defined only inline in a project `sbx.toml`
 a partial `apps/<name>.toml` the inline table then shadows on load; prefer `-g` for an
 app that is already an imported profile. It is foreground-only (not with `--detach`).
 
+A project config takes a rule only once you have [trusted it](../concepts/trust), so a learning
+run that would write to one you have not is refused before the app is launched, whichever flag
+asked for it: a session is not spent on rules that could not be kept. Trust the config first, or
+pass `-g` or `--dry-run`, which do not write there. If a write is refused once the app has run all
+the same, the refusal names the commands that write what is left.
+
 ### Learning what an app runs (`--proc-learn`)
 
 `--proc-learn` is the exec half of the same idea, and it reads the opposite half of a
