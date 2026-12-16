@@ -2858,7 +2858,7 @@ fn named_fault(refusal: &str) -> Option<&str> {
 fn unread_value(refusal: &str) -> Option<&str> {
     named_fault(refusal).or_else(|| {
         let (path, why) = refusal.strip_prefix('`')?.split_once('`')?;
-        why.contains(super::schema::WRONG_TYPE).then_some(path)
+        super::schema::is_drop_reason(why).then_some(path)
     })
 }
 
@@ -3031,8 +3031,8 @@ pub(crate) fn edit_notes(
 /// stands and names neither the key nor a type ([`ManageError::LayerRefused`]). Otherwise a first
 /// try whose document read is reported, a rule having turned down a value whose type was right,
 /// which the string a value is retried as would only trade for a type error; failing that, the
-/// retry. `retry` stands, except that a refusal whose document read sends nowhere to check a type
-/// ([`Retry::Named`]).
+/// retry. `retry` stands, except that a refusal whose document read, or for a field a table lacks,
+/// sends nowhere to check a type ([`Retry::Named`]).
 fn edit_refusal(
     key: &str,
     before: &str,
@@ -3058,7 +3058,7 @@ fn edit_refusal(
         _ => first,
     };
     let retry = match retry {
-        Retry::Edit if read => Retry::Named,
+        Retry::Edit if read || super::schema::names_a_missing_field(&detail) => Retry::Named,
         retry => retry,
     };
     // The refusal leads with the key, so a reason led by the same one does not repeat it.
@@ -8333,8 +8333,9 @@ mod tests {
     /// valid there (run on the same file) and the file holds no single value there for `add` to
     /// refuse, to the array form when it does, to the rule verb that owns a rule list, and
     /// otherwise to the editor when a type is at fault, and nowhere when a rule turned down a value
-    /// of the right type; `add`, `unset` and the rule writers never to `config add`. A refusal that
-    /// named `config add` whatever the key sent `config add env zz` back to itself.
+    /// of the right type or when a table lacks a field; `add`, `unset` and the rule writers never to
+    /// `config add`. A refusal that named `config add` whatever the key sent `config add env zz`
+    /// back to itself.
     #[test]
     fn a_refused_value_is_sent_to_what_takes_it_and_never_to_its_own_verb() {
         let tmp = crate::testutil::TmpDir::new();
@@ -8456,7 +8457,7 @@ mod tests {
             (
                 "unset",
                 unset(&q, "flakes.hello.flake").map(drop),
-                Retry::Edit,
+                Retry::Named,
             ),
             (
                 "net allow",
@@ -13255,6 +13256,7 @@ mod tests {
             matches!(&err, ManageError::InvalidValue(key, ..) if key == "flakes.hello.flake"),
             "got {err:?}"
         );
+        assert!(err.to_string().contains("it has no `flake`"), "{err}");
         assert_eq!(
             std::fs::read_to_string(&p).unwrap(),
             before,
@@ -13267,6 +13269,34 @@ mod tests {
             "attr is optional"
         );
         assert_eq!(get(&p, "network").unwrap().as_deref(), Some("deny"));
+    }
+
+    /// A key set in a table that lacks the one field it is read by is refused for that field, not
+    /// for a type that was right, and the field itself mistyped still sends to check it. Whichever
+    /// the reason, the refusal names the table as the value that does not read.
+    #[test]
+    fn a_key_set_before_the_field_its_table_needs_names_that_field() {
+        let tmp = crate::testutil::TmpDir::new();
+        let before = "[service.s]\ncmd = [\"true\"]\n";
+        let p = doc_at(tmp.path(), before);
+        let refused = |key: &str, val: &str| match set(&p, key, val) {
+            Err(ManageError::InvalidValue(_, detail, retry)) => (detail, retry),
+            other => panic!("{key}: {other:?}"),
+        };
+        let (detail, retry) = refused("service.s.ready.timeout", "5s");
+        assert!(
+            detail.contains("it has no `tcp`, which it needs"),
+            "{detail}"
+        );
+        assert!(matches!(retry, Retry::Named), "{retry:?}");
+        assert_eq!(unread_value(&detail), Some("service.s.ready"));
+        let (detail, retry) = refused("service.s.ready.tcp", "x");
+        assert!(detail.contains("its `tcp` is not the type"), "{detail}");
+        assert!(matches!(retry, Retry::Edit), "{retry:?}");
+        assert_eq!(unread_value(&detail), Some("service.s.ready"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), before);
+        set(&p, "service.s.ready.tcp", "80").expect("the field first");
+        set(&p, "service.s.ready.timeout", "5s").expect("then the rest");
     }
 
     /// The gate has to ask the question the loader asks. Parsing the edited document with the

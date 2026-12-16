@@ -2799,6 +2799,7 @@ fn parse_layer_within(
                  restriction, so the file is refused rather than applied without it"
             ));
         }
+        let why = drop_reason(&doc, &steps);
         if !remove_at(&mut doc, parents, key) {
             break;
         }
@@ -2808,8 +2809,8 @@ fn parse_layer_within(
         // was dropped entire — the one outcome this recovery exists to prevent.
         let path = render_path(&steps);
         dropped.push(match line {
-            Some(n) => format!("ignoring `{path}` (line {n}): {WRONG_TYPE}"),
-            None => format!("ignoring `{path}`: {WRONG_TYPE}"),
+            Some(n) => format!("ignoring `{path}` (line {n}): {why}"),
+            None => format!("ignoring `{path}`: {why}"),
         });
         if let Some(Ok(cfg)) = budget.parse::<RawConfig>(&doc) {
             return Ok(cfg);
@@ -2819,9 +2820,50 @@ fn parse_layer_within(
     Err(with_location::<RawConfig>(text, first, budget))
 }
 
-/// Why [`parse_layer`] drops a value, said in every such notice: what the write gate of
+/// Why [`parse_layer`] drops the value at `steps` of `doc`. A table that cannot be read without one
+/// field ([`REQUIRED_FIELDS`]) is of the right type: the search names it only when that field is at
+/// fault, not there or itself mistyped, since a mistyped value it can be read without is dropped
+/// alone.
+fn drop_reason(doc: &toml_edit::DocumentMut, steps: &[String]) -> String {
+    let mut node = Some(Node::Table(doc.as_table()));
+    for step in steps {
+        node = node.and_then(|at| at.step(step));
+    }
+    let of_shape = |(shape, _): &&(&[&str], &str)| has_shape(shape, own_steps(steps));
+    match (node, REQUIRED_FIELDS.iter().find(of_shape)) {
+        (Some(Node::Table(table)), Some((_, field))) if table.contains_key(field) => {
+            format!("its `{field}` is {WRONG_TYPE}")
+        }
+        (Some(Node::Table(_)), Some((_, field))) => format!("it has no `{field}`, {REQUIRED}"),
+        _ => format!("it is {WRONG_TYPE}"),
+    }
+}
+
+/// How [`drop_reason`] says that a value is mistyped.
+const WRONG_TYPE: &str = "not the type this field takes";
+
+/// How [`drop_reason`] says that a table lacks a field.
+const REQUIRED: &str = "which it needs";
+
+/// Whether `why` is a reason [`parse_layer`] drops a value for: what the write gate of
 /// [`crate::config::manage`] tells one by.
-pub(crate) const WRONG_TYPE: &str = "it is not the type this field takes";
+pub(crate) fn is_drop_reason(why: &str) -> bool {
+    why.contains(WRONG_TYPE) || names_a_missing_field(why)
+}
+
+/// Whether the reason is a field the table lacks, so that no type is to be checked.
+pub(crate) fn names_a_missing_field(why: &str) -> bool {
+    why.contains("it has no `") && why.contains(REQUIRED)
+}
+
+/// The tables read whole or not at all for want of one field, and that field, each a path of keys
+/// as in [`WIDENING_DROPS`]. One left out is said to be of the wrong type when it is dropped.
+const REQUIRED_FIELDS: &[(&[&str], &str)] = &[
+    (&["service", "*", "ready"], "tcp"),
+    (&["flakes", "*"], "flake"),
+    (&["secret", "defaults", "sops"], "file"),
+    (&["secret", "defaults", "file"], "dir"),
+];
 
 /// How many mistyped values [`parse_layer`] will drop before giving the file up. Elimination names
 /// a culprit only when removing one key makes the document parse, so in practice the loop runs
@@ -2878,17 +2920,25 @@ const WIDENING_DROPS: &[&[&str]] = &[
 
 /// Whether dropping the value at `steps` would widen the layer: see [`WIDENING_DROPS`].
 fn widens(steps: &[String]) -> bool {
-    let steps = match steps {
+    let steps = own_steps(steps);
+    WIDENING_DROPS.iter().any(|shape| has_shape(shape, steps))
+}
+
+/// `steps` from the table of the app that holds them, when one does: a shape applies alike there.
+fn own_steps(steps: &[String]) -> &[String] {
+    match steps {
         [app, _, own @ ..] if app == "app" => own,
         _ => steps,
-    };
-    WIDENING_DROPS.iter().any(|shape| {
-        shape.len() == steps.len()
-            && shape
-                .iter()
-                .zip(steps)
-                .all(|(want, step)| *want == "*" || want == step)
-    })
+    }
+}
+
+/// Whether `steps` is a path of `shape`, whose `*` stands for any one key.
+fn has_shape(shape: &[&str], steps: &[String]) -> bool {
+    shape.len() == steps.len()
+        && shape
+            .iter()
+            .zip(steps)
+            .all(|(want, step)| *want == "*" || want == step)
 }
 
 /// Parse config bytes as TOML, with no recovery. The error is a human-readable string for the
@@ -3274,6 +3324,59 @@ allow = \"github.com\"
             render_path(&["plain".into(), "api.github.com".into()]),
             "plain.\"api.github.com\""
         );
+    }
+
+    /// A table dropped for want of the one field it cannot do without is said to lack it, and one
+    /// whose field is there and mistyped to hold it so: the table itself is of the right type. One
+    /// that is no table is of the wrong type, whatever it would need.
+    #[test]
+    fn a_dropped_table_names_the_field_it_lacks() {
+        for (at, field) in [
+            ("service.s.ready", "tcp"),
+            ("flakes.f", "flake"),
+            ("secret.defaults.sops", "file"),
+            ("secret.defaults.file", "dir"),
+        ] {
+            for base in ["", "app.my."] {
+                let cmd = match at.starts_with("service") {
+                    true => format!("[{base}service.s]\ncmd = [\"x\"]\n"),
+                    false => String::new(),
+                };
+                let path = format!("{base}{at}");
+                let (parents, leaf) = path.rsplit_once('.').unwrap();
+                for (text, why) in [
+                    (
+                        format!("{cmd}[{path}]\nothre = \"a\"\n"),
+                        format!("it has no `{field}`, which it needs"),
+                    ),
+                    (
+                        format!("{cmd}[{path}]\n{field} = []\n"),
+                        format!("its `{field}` is not the type this field takes"),
+                    ),
+                    (
+                        format!("{cmd}[[{path}]]\nothre = \"a\"\n"),
+                        "it is not the type this field takes".to_string(),
+                    ),
+                    (
+                        match cmd.is_empty() {
+                            true => format!("[{parents}]\n{leaf} = true\n"),
+                            false => format!("{cmd}{leaf} = true\n"),
+                        },
+                        "it is not the type this field takes".to_string(),
+                    ),
+                ] {
+                    let mut dropped = Vec::new();
+                    parse_layer(text.as_bytes(), &mut dropped).expect(&text);
+                    assert_eq!(dropped.len(), 1, "{text}: {dropped:?}");
+                    let said = &dropped[0];
+                    assert!(
+                        said.starts_with(&format!("ignoring `{path}"))
+                            && said.ends_with(&format!("): {why}")),
+                        "{text}: {said}"
+                    );
+                }
+            }
+        }
     }
 
     /// One mistyped element of an array of tables costs that element's field, not its siblings.
