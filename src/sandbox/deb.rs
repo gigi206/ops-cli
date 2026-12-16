@@ -1576,86 +1576,100 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         openpgp::verify_clearsigned(armored, &key, &key.fingerprint).expect("fixture verifies")
     }
 
+    /// The index a stand-in repository serves, whose one stanza names its `.deb` by digest, so a
+    /// resolve over it runs to its end.
+    const SERVED_INDEX: &str = concat!(
+        "Package: demo-app\n",
+        "Version: 1.2.3\n",
+        "Architecture: amd64\n",
+        "Filename: pool/main/d/demo-app/demo-app_1.2.3_amd64.deb\n",
+        "SHA256: 2a97516c354b68848cdbd8f54a226a0a55b21ed138e207ad6c5cbb9c00aa5aea\n"
+    );
+    /// Where that index is served from.
+    const SERVED_FROM: &str = "https://vendor.test/apt/dists/stable/main/binary-amd64/Packages";
+
+    /// A stand-in engine that serves the files of `dir` under their own names, and its `key.asc` as
+    /// the keyserver's answer. A file that is not there is a fetch that fails.
+    fn serving(tmp: &TmpDir, dir: &Path) -> std::path::PathBuf {
+        std::fs::create_dir_all(dir).expect("the served directory is made");
+        std::fs::write(dir.join("Packages"), SERVED_INDEX).expect("the index is served");
+        std::fs::write(dir.join("key.asc"), include_str!("openpgp/release_key.asc"))
+            .expect("the key is served");
+        let nix = tmp.join("fake-nix");
+        crate::testutil::write_script(
+            &nix,
+            &format!(
+                "cd {} || exit 1\n\
+                 case \"$*\" in *by-fingerprint*) exec cat key.asc;; esac\n\
+                 for f in Packages InRelease Release.gpg Release; do\n\
+                 case \"$*\" in *\"/$f\\\"\"*) exec cat \"$f\";; esac\n\
+                 done\n\
+                 exit 1",
+                crate::testutil::sh_word(dir)
+            ),
+        );
+        let layout = Layout::under(&tmp.join("probe"));
+        crate::testutil::result_past_etxtbsy("the stand-in engine", || {
+            crate::sandbox::nixhub::fetch_url_text(&nix, &layout, SERVED_FROM, false)
+        })
+        .expect("the stand-in engine answers");
+        nix
+    }
+
+    /// A repository whose signature is not by the pinned key is refused over that signature: a
+    /// resolve that merely warned there would leave the first use open at every upgrade. The
+    /// document names another issuer than the pin, so the refusal comes from choosing the packet to
+    /// verify.
+    ///
+    /// With the pin removed the same repository attests again, so the refusal is about the pin and
+    /// not about what is served. That check is a **first pin**: the key is learned from the
+    /// signature's own claim, the signature checked against it, and the key recorded. The resolve
+    /// after it carries the digest the index publishes, which is what binds the artifact to the
+    /// index that names it.
     #[test]
     fn a_pin_that_no_longer_signs_the_repository_refuses_instead_of_resolving() {
-        let Some(nix) = store::resolve_nix(None) else {
-            skip_incapable!("skipping deb:apt pin enforcement: no nix on PATH");
-            return;
-        };
-        let data = TmpDir::new();
-        let layout = Layout::under(data.path());
-        const INDEX: &str = "https://downloads.claude.ai/claude-desktop/apt/stable/dists/stable/main/binary-amd64/Packages";
-        // Pin a key that did not sign this repository — the shape of a repository that was re-keyed,
-        // or of an index served by someone else. Everything else about the resolve is unchanged, so
-        // what the refusal is about is the pin and nothing else.
-        let pin = pinned_key_path(&layout, &inrelease_url(INDEX).unwrap());
+        let tmp = TmpDir::new();
+        let dir = tmp.join("served");
+        let nix = serving(&tmp, &dir);
+        std::fs::write(
+            dir.join("InRelease"),
+            include_str!("openpgp/release_clearsigned.txt"),
+        )
+        .expect("the InRelease is served");
+        let layout = Layout::under(&tmp.join("data"));
+        let pin = pinned_key_path(&layout, &inrelease_url(SERVED_FROM).unwrap());
         write_pinned_key(&pin, include_str!("openpgp/key.asc")).expect("the pin is written");
-        let err = match resolve_apt_deb_url(&nix, &layout, INDEX, true, false) {
+        let resolve = || resolve_apt_deb_url(&nix, &layout, SERVED_FROM, true, false);
+        let err = match resolve() {
             Err(e) => e.to_string(),
             Ok((url, _)) => {
                 panic!("a repository whose pinned key no longer signs it resolved to {url}")
             }
         };
-        // Refused over the signature, which is the enforcement: this is the whole value of
-        // pinning, and a resolve that merely warned here would leave the TOFU open at every
-        // upgrade. The document carries one signature and it names another issuer, so the refusal
-        // comes from choosing the packet to verify rather than from verifying it — one step
-        // earlier, and the same fact about the pin.
         assert!(err.contains("is not valid"), "{err}");
         assert!(err.contains("naming the pinned issuer"), "{err}");
-        // And with the pin removed the same repository attests again, so the refusal is not the
-        // network or the index failing under another name. Removing the pin does not make this
-        // index unattested, it makes the next check a **first pin**: the key is learned again and
-        // the signature checked against it, so `Attested::Yes`. That verdict means "the signature
-        // is by the pinned key", not "the key is one you had reason to trust", which is the
-        // distinction the guide draws about a first pin.
-        //
-        // The first pin is checked through `attest_index` rather than through the resolve, because
-        // the resolve turns `Attested::Unpinned` into a warning and its reason with it. A first pin
-        // fetches the key from a key server by the fingerprint the signature claims, and a key
-        // server that does not answer leaves the resolve unattested by design: only that reason,
-        // a fetch sbx could not make, is the network. Any other is the pin path failing.
+
         std::fs::remove_file(&pin).expect("the pin is removed");
-        let index = match crate::sandbox::nixhub::fetch_url_text(&nix, &layout, INDEX, true) {
-            Ok(index) => index,
-            Err(e) => {
-                skip_unreachable!("skipping deb:apt pin enforcement (network/nix): {e}");
-                return;
-            }
-        };
-        match attest_index(&nix, &layout, INDEX, &index, true) {
+        match attest_index(&nix, &layout, SERVED_FROM, SERVED_INDEX, true) {
             Ok(Attested::Yes) => {}
-            Ok(Attested::Unpinned(why)) if why.contains("sbx could fetch") => {
-                skip_unreachable!("skipping deb:apt pin enforcement (network): {why}");
-                return;
-            }
             Ok(Attested::Unpinned(why)) => {
                 panic!("a repository that signs with a published key must be pinned again: {why}")
             }
-            Err(e) => {
-                skip_unreachable!("skipping deb:apt pin enforcement (network/nix): {e}");
-                return;
-            }
+            Err(e) => panic!("a first pin over a signature that holds refused: {e}"),
         }
-        assert!(
-            pin.exists(),
-            "a first pin that attests the index must record the key it was attested by"
+        assert_eq!(
+            std::fs::read_to_string(&pin).expect("the first pin records its key"),
+            include_str!("openpgp/release_key.asc")
         );
-        // With the key pinned again the resolve enforces it, and the digest travels. Carrying it
-        // is worth it for a reason the key does not touch: it binds the artifact to the index that
-        // named it, closing the gap between the signed `dists/` and the `pool/` tree it points
-        // into, commonly a different bucket. `Attested::Unpinned` is the case where no digest
-        // travels, and it is reached only when no key could be learned at all.
-        match resolve_apt_deb_url(&nix, &layout, INDEX, true, false) {
-            Ok((url, expected)) => {
-                assert!(url.ends_with("_amd64.deb"), "{url}");
-                assert!(
-                    expected.is_some(),
-                    "an attested index must hand its digest to the fetch"
-                );
-            }
-            Err(e) => skip_unreachable!("skipping deb:apt pin enforcement (network/nix): {e}"),
-        }
+        let (url, expected) = resolve().expect("the pinned key signs the repository");
+        assert_eq!(
+            url,
+            "https://vendor.test/apt/pool/main/d/demo-app/demo-app_1.2.3_amd64.deb"
+        );
+        assert!(
+            expected.is_some_and(|digest| SERVED_INDEX.contains(&digest)),
+            "an attested index hands its digest to the fetch"
+        );
     }
 
     /// Only an *absent* pin means "never pinned". `.ok()` collapsed every read error to that — and

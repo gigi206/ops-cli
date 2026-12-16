@@ -1,0 +1,34 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Origin: demo-repo
+Label: demo-repo
+Suite: stable
+Codename: stable
+Date: Tue, 15 Dec 2026 22:20:49 UTC
+Architectures: amd64
+Components: main
+MD5Sum:
+ 09d06367405782aff0729df51b8018e2 182 main/binary-amd64/Packages
+SHA1:
+ 087b7888ab1a15e2af31fe958a6361e04ea30672 182 main/binary-amd64/Packages
+SHA256:
+ eade10ffdfe7ee11ae0b9b1e8141e0cc22439e4665b6cb2b93a374611b07a51f 182 main/binary-amd64/Packages
+SHA512:
+ 1a6d5c67b13c549f8cc914836bc29c403a1dc496eaef8ada71312d4dc189b815a99a97712696bbbd34f2e969d2f634c6b4192a6722696f3b66b1523deddf0d80 182 main/binary-amd64/Packages
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCgAdFiEEwEInGITVdz685vQb8WoWZ8Zm24UFAmsi1uEACgkQ8WoWZ8Zm
+24VBVhAAgUjweFYaV/36ozkz+yU+/80+fvnhMmoh/hv22YIIAeC2jeevywkHLewI
+ATk1huuq72/0GXQQ6Brf+rsGFJdnecGJABk7YLe2xld7/Lz/GjuTfEO6d7OTpfba
+Zh9nBya/2oSy5t2ueedAcqBLy3kwxGlYqd8AjSHhrxsovkccfbgtI8DuLgNipKrt
+tT/KUeX62nT/FpZ8SPGkCECD1DN4CvKqJzwECUO5CLijNDWhcFJN1rXgcRF733l7
+g4tftsSs6MaHxwSzK+vcMhu7a4l7M16eFxTf23pDFjehzn6o93SIjbTew3BcCmEX
+iZ+NPhHd/oivT44ba+55dBaYCtTgRWhRrb48T6k8DIjBCP3kmgyIjFKAcYlSOHcg
+Id16lNPHVoloyUTmWVBGS/uE6GAzYN11IH0PyUFJPE59ZtC/ej26uvDIikPrOLpO
+v6r03Y515/bb1WgIM4tr0ICTxlflIT99PnWtEPDkqHHyF73m56rxhxZqMA8v4sRW
+qqZxS+BwRYH+t7OQmRwOts0Keo58NhqyI22sGef7S2kkm4ikBLNfBZ1LCP690O6D
+6dVDbXE+/QY7m914rL8BWRYHl31nR+Nr1FKXY89yb+joEaiHUvxltVdx/wuFerrb
+49map2dEmZIetWV/X9fV5+V17gtXYJod/M1v7Wd2D017+1YYMo4=
+=kf3v
+-----END PGP SIGNATURE-----
