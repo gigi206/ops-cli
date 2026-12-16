@@ -859,6 +859,16 @@ fn a_descriptor_named_outright_is_not_read_for_the_name_its_link_shows() {
     );
 }
 
+/// The caller's numbers and its umask are read whatever its name holds: neither is left undecided,
+/// which refuses the call, because a program's name was cut inside a letter.
+#[test]
+fn a_caller_is_read_whatever_bytes_its_name_holds() {
+    let named = crate::testutil::Named::cut_mid_letter();
+    let ids = caller_ns_ids(named.pid);
+    assert!(matches!(&ids, Ok(Some((tgids, _))) if tgids.first() == Some(&named.pid)));
+    assert!(caller_umask(named.pid).is_some());
+}
+
 #[test]
 fn the_umask_line_is_read_as_the_octal_it_is_written_in() {
     // `status` writes the mask in octal without a prefix, so reading it as decimal turns `0022`

@@ -148,13 +148,13 @@ pub(crate) fn read_proc_table() -> BTreeMap<u32, ProcInfo> {
         else {
             continue;
         };
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        let Ok(stat) = crate::session::proc_text(format!("/proc/{pid}/stat")) else {
             continue;
         };
         let Some(ppid) = parse_ppid(&stat) else {
             continue;
         };
-        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        let comm = crate::session::proc_text(format!("/proc/{pid}/comm"))
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
         let args = read_cmdline(pid);
@@ -266,6 +266,17 @@ mod tests {
 
     fn table(rows: &[(u32, ProcInfo)]) -> BTreeMap<u32, ProcInfo> {
         rows.iter().cloned().collect()
+    }
+
+    /// A process is in the table whatever its name holds: one left out takes with it every process
+    /// below it, and a process names itself.
+    #[test]
+    fn a_process_is_in_the_table_whatever_bytes_its_name_holds() {
+        let named = crate::testutil::Named::cut_mid_letter();
+        let table = read_proc_table();
+        let shown = table.get(&named.pid).map(|i| (i.ppid, i.comm.as_str()));
+        let me = std::process::id();
+        assert_eq!(shown, Some((me, "abcdefghijklmn\u{fffd}")));
     }
 
     #[test]

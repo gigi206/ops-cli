@@ -912,7 +912,7 @@ fn mapped(pid: libc::pid_t, timeout: std::time::Duration) -> io::Result<()> {
 /// the command name's closing parenthesis, which is found from the end because the name itself may
 /// hold one.
 fn alive(pid: libc::pid_t) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+    crate::session::proc_text(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
         stat.rsplit_once(')')
             .and_then(|(_, rest)| rest.trim_start().chars().next())
             .is_some_and(|state| !matches!(state, 'Z' | 'X'))
@@ -1782,6 +1782,12 @@ fn die(code: i32, msg: &str) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_runs_whatever_bytes_its_name_holds() {
+        let named = crate::testutil::Named::cut_mid_letter();
+        assert!(alive(named.pid as libc::pid_t));
+    }
 
     /// The tap holds none of this process's standard streams, which in a launch on a terminal are
     /// the cage's terminal: its standard error is a pipe of its own. What it wrote there, its reason

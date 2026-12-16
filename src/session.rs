@@ -994,7 +994,18 @@ pub(crate) fn read_start_ticks(pid: u32) -> Option<u64> {
 
 /// What `/proc/<pid>/stat` holds.
 fn read_stat(pid: u32) -> io::Result<String> {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+    proc_text(format!("/proc/{pid}/stat"))
+}
+
+/// What the file at `path` holds, for one that `/proc` writes a process's name into: its `stat`, its
+/// `status` and its `comm`.
+///
+/// The name is bytes the process chose, or the first 15 of its program's, cut wherever they fall, so
+/// it need not be UTF-8. What is not is replaced, which changes no byte outside the name, all of
+/// them ASCII. Read as UTF-8 or nothing, a process could leave every view of the cage, and what a
+/// stop signals, by its name alone.
+pub(crate) fn proc_text(path: impl AsRef<Path>) -> io::Result<String> {
+    std::fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// This process's own start-time ticks, pairing with its pid to identify this incarnation across
@@ -1723,6 +1734,41 @@ mod tests {
     fn a_process_is_live_whatever_bytes_its_name_holds() {
         let named = crate::testutil::Named::new(b"\xffname");
         assert!(incarnation_is_live(named.pid, named.start_ticks));
+    }
+
+    /// What `/proc` says of a process is read whatever its name holds: a name cut inside a letter
+    /// hid the process, and with it the ones below it, from what a stop signals.
+    #[test]
+    fn a_process_is_read_whatever_bytes_its_name_holds() {
+        let named = crate::testutil::Named::cut_mid_letter();
+        assert_eq!(read_start_ticks(named.pid), Some(named.start_ticks));
+        assert!(read_state(named.pid).is_some());
+        let below = descendants(std::process::id());
+        assert!(below.contains(&(named.pid, named.start_ticks)), "{below:?}");
+    }
+
+    /// The fields after a name are found where they are, the name ending in a sequence cut before
+    /// the parenthesis that closes it, or holding a parenthesis of its own.
+    #[test]
+    fn the_fields_after_a_name_survive_the_bytes_of_the_name() {
+        let dir = TmpDir::new();
+        let file = dir.join("stat");
+        for name in [
+            &b"cut\xc3"[..],
+            b"cut\xf0\x9f\x98",
+            b"a) R 9 \xff",
+            b"plain",
+        ] {
+            let tail = format!(") S 7 {}42 0", "0 ".repeat(17));
+            std::fs::write(&file, [b"5 (", name, tail.as_bytes()].concat()).unwrap();
+            let stat = proc_text(&file).expect("a file that reads");
+            let read = (
+                parse_state(&stat),
+                parse_ppid(&stat),
+                parse_start_ticks(&stat),
+            );
+            assert_eq!(read, (Some('S'), Some(7), Some(42)), "{stat:?}");
+        }
     }
 
     /// The body of [`a_start_time_that_cannot_be_read_is_not_an_end`], in a process of its own whose

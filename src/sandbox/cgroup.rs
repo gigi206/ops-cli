@@ -852,7 +852,7 @@ fn lost_its_monitor(pids: &[&str], proc_root: &Path) -> bool {
     };
     let mut inits = 0usize;
     for pid in pids {
-        let Ok(status) = std::fs::read_to_string(proc_root.join(pid).join("status")) else {
+        let Ok(status) = crate::session::proc_text(proc_root.join(pid).join("status")) else {
             return false;
         };
         if !leads_a_pid_namespace(&status) {
@@ -1772,6 +1772,21 @@ mod tests {
         assert_eq!(
             occupancy("4711\n4712\n4713\n", tmp.path()),
             Occupancy::Running
+        );
+    }
+
+    /// A process of the cage whose name is not UTF-8 is judged like any other, and the cage whose
+    /// monitor is gone is reclaimed.
+    #[test]
+    fn a_cage_that_lost_its_monitor_is_told_whatever_bytes_a_name_holds() {
+        let tmp = TmpDir::new();
+        fake_proc_with_parent(tmp.path(), "4711", "2745", "4711 1", Some("4712\n"));
+        fake_proc_with_parent(tmp.path(), "4712", "4711", "4712 2", Some(""));
+        let status = b"Name:\tabcdefghijklmn\xc3\nPPid:\t4711\nNSpid:\t4712 2\n";
+        std::fs::write(tmp.path().join("4712/status"), status).unwrap();
+        assert_eq!(
+            occupancy("4711\n4712\n", tmp.path()),
+            Occupancy::Unmonitored
         );
     }
 

@@ -497,6 +497,7 @@ impl Drop for ForeignServer {
 
 /// A running process whose command name is bytes of a test's choosing, which a process gives itself
 /// and the kernel copies as they are into what `/proc` says of it. Dropped, it is killed and reaped.
+/// Its parent is the process of the test.
 pub(crate) struct Named {
     child: std::process::Child,
     pub(crate) pid: u32,
@@ -505,6 +506,12 @@ pub(crate) struct Named {
 }
 
 impl Named {
+    /// A process named as the kernel names one whose program is `abcdefghijklmné`: the first 15
+    /// bytes, which end inside the last letter.
+    pub(crate) fn cut_mid_letter() -> Self {
+        Self::new(b"abcdefghijklmn\xc3")
+    }
+
     /// A process named `name`, of 15 bytes at most: the shell that renames itself, held on a read
     /// of its input.
     pub(crate) fn new(name: &[u8]) -> Self {

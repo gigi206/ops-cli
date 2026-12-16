@@ -554,7 +554,7 @@ fn ns_link(pid: u32, kind: &str) -> Option<String> {
 
 /// The process command name from `/proc/<pid>/comm` (trimmed of its trailing newline).
 fn comm(pid: u32) -> Option<String> {
-    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+    crate::session::proc_text(format!("/proc/{pid}/comm"))
         .ok()
         .map(|s| s.trim_end().to_string())
 }
@@ -584,7 +584,7 @@ fn parent_map() -> BTreeMap<u32, u32> {
 
 /// Parse the parent pid from a process's `/proc/<pid>/stat`.
 pub(in crate::sandbox) fn read_ppid(pid: u32) -> Option<u32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let stat = crate::session::proc_text(format!("/proc/{pid}/stat")).ok()?;
     let after_comm = &stat[stat.rfind(')')? + 1..];
     // Fields after `)`: state, ppid, … — ppid is the second whitespace token.
     after_comm.split_whitespace().nth(1)?.parse().ok()
@@ -842,6 +842,15 @@ unsafe fn drop_all_capabilities() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The walk to a cage's payload passes through every process, whatever its name holds: one it
+    /// could not read hid the ones below it.
+    #[test]
+    fn a_process_is_walked_whatever_bytes_its_name_holds() {
+        let named = crate::testutil::Named::cut_mid_letter();
+        assert_eq!(read_ppid(named.pid), Some(std::process::id()));
+        assert!(comm(named.pid).is_some());
+    }
 
     /// A clock that moves only when [`again_while_moving`] pauses, and the tries made before each
     /// pause.

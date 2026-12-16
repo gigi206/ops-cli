@@ -594,7 +594,7 @@ fn stdio_drivers(relay: u32, net: &Path) -> Option<Vec<u32>> {
 
 /// The parent of `pid`, from the `PPid:` line of its status.
 fn parent_pid(pid: u32) -> Option<u32> {
-    std::fs::read_to_string(format!("/proc/{pid}/status"))
+    crate::session::proc_text(format!("/proc/{pid}/status"))
         .ok()?
         .lines()
         .find_map(|line| line.strip_prefix("PPid:"))?
@@ -851,6 +851,12 @@ mod tests {
         assert_eq!(whole, Some(Sha256::digest(b"0123456789").into()));
         assert_eq!(sha256_read(open(), 9).unwrap(), None);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_process_parent_is_read_whatever_bytes_its_name_holds() {
+        let named = crate::testutil::Named::cut_mid_letter();
+        assert_eq!(parent_pid(named.pid), Some(std::process::id()));
     }
 
     #[test]

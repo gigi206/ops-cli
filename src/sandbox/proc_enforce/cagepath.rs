@@ -219,8 +219,8 @@ enum Named {
 /// [`ns_ids`] of the caller's own `status`, read from this process's `/proc`: `None` where the
 /// caller is not there, and [`Unread`] where this process could not read it or read no `status`
 /// the kernel writes.
-fn caller_ns_ids(pid: u32) -> Result<Option<NsIds>, Unread> {
-    match std::fs::read_to_string(format!("/proc/{pid}/status")) {
+pub(super) fn caller_ns_ids(pid: u32) -> Result<Option<NsIds>, Unread> {
+    match crate::session::proc_text(format!("/proc/{pid}/status")) {
         Ok(status) => ns_ids(&status).map(Some).ok_or(Unread),
         Err(e) if e.raw_os_error().is_some_and(|e| !unread(e)) => Ok(None),
         Err(_) => Err(Unread),
@@ -243,7 +243,7 @@ pub(super) fn unread(e: libc::c_int) -> bool {
 
 /// The umask the caller creates files under, as its own `status` reports it.
 pub(super) fn caller_umask(pid: u32) -> Option<u32> {
-    umask_of(&std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?)
+    umask_of(&crate::session::proc_text(format!("/proc/{pid}/status")).ok()?)
 }
 
 /// The `Umask` line of a `status` file, read as the octal it is written in.
