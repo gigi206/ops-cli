@@ -2614,6 +2614,20 @@ pub(super) fn render_path(path: &[String]) -> String {
     out
 }
 
+/// The header of the table `name` under `parents` (`app`, `secret.defaults.resolver`), as TOML
+/// spells it: a name that is not a bare key is quoted, so `[app."my.app"]` is one app where
+/// `[app.my.app]` would be a table of an app `my`.
+pub(crate) fn table_header(parents: &str, name: &str) -> String {
+    format!("[{parents}.{}]", shown_key(name))
+}
+
+/// The key `name` as TOML spells it, bare where it can be and quoted where it cannot, for a message
+/// that writes the line it belongs on. Shown as [`crate::diag::visible`] writes it, once it is
+/// quoted, since the name is whatever the file holds.
+pub(crate) fn shown_key(name: &str) -> String {
+    crate::diag::visible(&toml_edit::Key::new(name).display_repr())
+}
+
 /// The index a path step names, when it names an element of an array of tables (`[n]`).
 ///
 /// Spelled with brackets so that the step can be told apart from a key named by digits, which is

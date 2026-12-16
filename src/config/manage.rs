@@ -10284,11 +10284,13 @@ mod tests {
             "{:?}",
             written.notes
         );
-        // A key, and a broker's name, are cited the way `diag::visible` writes them, so one that
-        // carries a line break starts no line of its own, in the note or in the load's warning.
+        // A key is cited the way `diag::visible` writes it and a broker's or a plugin's name the way
+        // TOML quotes it, so one that carries a line break starts no line of its own, in the note or
+        // in the load's warning.
         let forged = "a\nsbx: note: forged";
         let drives_nothing = |note: &str| {
-            note.contains(r"a\x0asbx: note: forged")
+            (note.contains(r"a\x0asbx: note: forged")
+                || note.contains(r#"."a\nsbx: note: forged"]"#))
                 && !note
                     .chars()
                     .any(|c| c.is_control() || crate::diag::reorders(c))

@@ -397,15 +397,16 @@ fn apply_prebuilt_decor(
             (true, false) => "`main`",
             _ => "`libs`/`main`",
         };
+        let table = super::table_header(label, name);
         let Some(slot) = out.iter_mut().find(|p| &p.name == name) else {
             warnings.push(format!(
-                "{source}: ignoring {what} in [{label}.{name}] — no `{name}` in [packages]"
+                "{source}: ignoring {what} in {table} — no `{name}` in [packages]"
             ));
             continue;
         };
         if slot.backend.label() != label {
             warnings.push(format!(
-                "{source}: ignoring {what} in [{label}.{name}] — `{name}` is a `{}` package, and \
+                "{source}: ignoring {what} in {table} — `{name}` is a `{}` package, and \
                  they only apply to a prebuilt one",
                 slot.backend.label()
             ));
@@ -415,7 +416,7 @@ fn apply_prebuilt_decor(
         // choosing, exactly as it may not replace the tool itself.
         if protect_trusted && slot.state == TrustState::Trusted {
             warnings.push(format!(
-                "{source}: ignoring {what} in [{label}.{name}] — it would override a trusted app's \
+                "{source}: ignoring {what} in {table} — it would override a trusted app's \
                  package"
             ));
             continue;
@@ -435,7 +436,7 @@ fn apply_prebuilt_decor(
             refuse_untrusted(
                 warnings,
                 source,
-                &format!("{what} in [{label}.{name}] — it decorates a trusted package"),
+                &format!("{what} in {table} — it decorates a trusted package"),
                 state,
             );
             continue;
@@ -447,11 +448,11 @@ fn apply_prebuilt_decor(
         for attr in raw.libs.iter().cloned() {
             if !is_valid_attr(&attr) {
                 warnings.push(format!(
-                    "{source}: ignoring invalid library attribute `{attr}` in [{label}.{name}]"
+                    "{source}: ignoring invalid library attribute `{attr}` in {table}"
                 ));
             } else if !is_bare_nix_attr(&attr) {
                 warnings.push(format!(
-                    "{source}: ignoring library attribute `{attr}` in [{label}.{name}] — this list \
+                    "{source}: ignoring library attribute `{attr}` in {table} — this list \
                      is written into the generated derivation, where nix reads its `+` as the \
                      addition operator rather than as part of a name"
                 ));
@@ -469,14 +470,14 @@ fn apply_prebuilt_decor(
         // and ignored: a field that silently does nothing reads as a setting that did not work.
         if label == "binary" {
             warnings.push(format!(
-                "{source}: ignoring `main` in [{label}.{name}] — a `binary:` download is the \
+                "{source}: ignoring `main` in {table} — a `binary:` download is the \
                  program, so there is no archive to name a file in"
             ));
             continue;
         }
         if !is_safe_archive_path(&raw.main) {
             warnings.push(format!(
-                "{source}: ignoring `main` in [{label}.{name}] — `{}` is not a plain relative path \
+                "{source}: ignoring `main` in {table} — `{}` is not a plain relative path \
                  inside the archive (no leading `/`, no `..`, and only letters, digits and \
                  `. _ - + /`), and it is written into the generated derivation's shell",
                 raw.main
@@ -543,6 +544,7 @@ pub(super) fn apply_resolvers(
     for (name, raw) in tables {
         let origin = folded.label(source, field, &name);
         let source: &str = &origin;
+        let table = super::table_header(label, &name);
         if !resolve_names.contains(&name) {
             // A table carrying only a decoration is not a resolver declaration at all: it decorates
             // a package declared with a fixed URL or a `github:` locator, and `apply_prebuilt_decor`
@@ -553,13 +555,13 @@ pub(super) fn apply_resolvers(
                 // So the warning names the one field ignored here, rather than the whole table
                 // while its `libs` decorate a package declared with a fixed URL.
                 let what = if raw.libs.is_empty() && raw.main.is_empty() {
-                    format!("[{label}.{name}]")
+                    table
                 } else {
-                    format!("`resolve` in [{label}.{name}]")
+                    format!("`resolve` in {table}")
                 };
                 warnings.push(format!(
-                    "{source}: ignoring {what} — no matching `{name} = \"{sentinel}\"` in \
-                     [packages]"
+                    "{source}: ignoring {what} — no matching `{} = \"{sentinel}\"` in [packages]",
+                    super::shown_key(&name)
                 ));
             }
             continue;
@@ -585,7 +587,7 @@ pub(super) fn apply_resolvers(
         }
         if raw.resolve.iter().all(|a| a.trim().is_empty()) {
             warnings.push(format!(
-                "{source}: ignoring [{label}.{name}]: the `resolve` command is empty"
+                "{source}: ignoring {table}: the `resolve` command is empty"
             ));
             continue;
         }
@@ -604,8 +606,9 @@ pub(super) fn apply_resolvers(
         let source: &str = &origin;
         if !table_names.contains(name) {
             warnings.push(format!(
-                "{source}: ignoring package `{name}`: `{sentinel}` needs a `[{label}.{name}]` \
-                 table declaring a `resolve` command"
+                "{source}: ignoring package `{name}`: `{sentinel}` needs a `{}` table declaring a \
+                 `resolve` command",
+                super::table_header(label, name)
             ));
         }
     }

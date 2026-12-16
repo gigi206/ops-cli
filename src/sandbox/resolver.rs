@@ -807,9 +807,9 @@ fn resolve_brokers<'a>(plugin: &CagePlan<'a>) -> Vec<&'a super::broker::Reachabl
             Some(reachable) => out.push(reachable),
             None => warn_once(&format!(
                 "the `{}` plugin needs the `{name}` broker, which this launch has not stood up — \
-                 bind it with `[broker.{name}] socket` in the global config, or the plugin runs \
-                 without it",
-                plugin.called
+                 bind it with `{} socket` in the global config, or the plugin runs without it",
+                plugin.called,
+                crate::config::table_header("broker", name)
             )),
         }
     }
@@ -974,9 +974,10 @@ fn resolve_programs(plugin: &CagePlan<'_>) -> io::Result<Vec<Program>> {
             format!(
                 "the `{}` plugin needs the program `{name}`, which is not on sbx's PATH and has \
                  not been provisioned — install it (or add its directory to PATH), or name it in \
-                 `[plugin.{}] programs` as `{name} = \"nix:<attribute>\"` and build it {}",
+                 `{} programs` as `{} = \"nix:<attribute>\"` and build it {}",
                 plugin.called,
-                plugin.configured_as,
+                crate::config::table_header("plugin", plugin.configured_as),
+                crate::config::shown_key(name),
                 crate::plugins::rebuild_remedy(plugin.dir),
             ),
         ));
@@ -2762,6 +2763,29 @@ printf 'run-%s' "$n""#,
             run(&bwrap, &reader, "test://x", &[]).expect("the resolver should run"),
             "the-fixture-wrote-this"
         );
+    }
+
+    /// The line a missing program is told to be named by is one TOML reads as that plugin's table
+    /// and that program: a name holding a `.` is quoted in both.
+    #[test]
+    fn a_missing_program_is_told_the_line_that_names_it() {
+        for (name, program, table, key) in [
+            ("ab", "sbx-none", "[plugin.ab]", "sbx-none"),
+            ("a.b", "sbx.none", "[plugin.\"a.b\"]", "\"sbx.none\""),
+        ] {
+            let (_dir, mut p) = fake_resolver_with(
+                "printf x",
+                SandboxGrant {
+                    programs: vec![program.to_string()],
+                    ..SandboxGrant::default()
+                },
+            );
+            p.name = name.to_string();
+            let err = resolve_programs(&plan_for(&p, "test://x")).err();
+            let said = err.expect("no such program").to_string();
+            let line = format!("`{table} programs` as `{key} = \"nix:<attribute>\"`");
+            assert!(said.contains(&line), "{said}");
+        }
     }
 
     #[test]

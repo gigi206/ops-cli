@@ -128,7 +128,7 @@ plausibly runs.
 | a section for the command itself | what the command may run is `spawn`; two declarations would each be half of one |
 | `[exec.git.ssh]` | a program is the whole address |
 | `[exec.git] spawn = []` | that is what having no section already means |
-| `[exec.git*]` | a caller is one executable, so two patterns matching it would both claim it |
+| `[exec."git*"]` | a caller is one executable, so two patterns matching it would both claim it |
 | `spawn = { git = [...] }` or `spawn = ["git", { ssh = [...] }]` | the per-parent graph: parsed only to be refused by name, since the filter governs the whole tree at any depth |
 
 Each costs the whole task, so `sbx config set` and `sbx config add` refuse to write one, with the

@@ -10320,6 +10320,127 @@ fn two_secrets_sharing_a_name_warn_and_both_survive() {
     assert!(w.contains("api.npmjs.org"), "and the second target: {w}");
 }
 
+/// Every message that heads a table by its name spells the header as TOML reads it: a name that is
+/// not a bare key is quoted, since `[exec.python3.14]` is a table `14` under `exec.python3`. A bare
+/// name is left as it is.
+#[test]
+fn a_message_heads_a_table_the_way_toml_reads_it() {
+    let reg = PluginRegistry::with([plugin("ab1"), plugin("a.b1")]);
+    for name in ["ab", "a.b"] {
+        // `@1` stands for the key of the first name, and `~1` for the name itself.
+        let fill = |text: &str| {
+            (1..=9).fold(text.to_string(), |text, n| {
+                let key = match name {
+                    "ab" => format!("ab{n}"),
+                    _ => format!("\"a.b{n}\""),
+                };
+                text.replace(&format!("@{n}"), &key)
+                    .replace(&format!("~{n}"), &format!("{name}{n}"))
+            })
+        };
+        let layer = |text: &str| {
+            let mut dropped = Vec::new();
+            let raw = schema::parse_layer(fill(text).as_bytes(), &mut dropped).expect("a layer");
+            assert_eq!(dropped, [""; 0]);
+            raw
+        };
+        let global = layer(
+            "[broker.@1]\ntypo = 1\n[broker.@2]\nsocket = \"x\"\n\
+             [broker.@3]\nsocket = \"/run/x\"\nsecret = \"zzz\"\n[broker.@4]\nsocket = \"tcp://\"\n\
+             [plugin.@1]\ntypo = 1\n[secret.defaults.resolver.@2]\nlocator = \"x\"\n\
+             [packages]\n@1 = \"mise:x\"\n@3 = \"deb:https://h.test/a.deb\"\n\
+             @4 = \"binary:https://h.test/a\"\n@7 = \"deb:resolve\"\n@8 = \"deb:resolve\"\n\
+             [deb.@1]\nlibs = [\"x\"]\n[deb.@2]\nlibs = [\"x\"]\n\
+             [deb.@3]\nlibs = [\"x y\", \"z+\"]\nmain = \"/a\"\n[binary.@4]\nmain = \"x\"\n\
+             [deb.@5]\nresolve = [\"x\"]\n[deb.@6]\nresolve = [\"x\"]\nlibs = [\"x\"]\n\
+             [deb.@7]\nmain = \"b\"\n\
+             [task.t1]\ncmd = [\"x\"]\nspawn = [\"ls\"]\n[task.t1.exec.\"~1*\"]\nspawn = [\"ls\"]\n\
+             [task.t2]\ncmd = [\"~1\"]\nspawn = [\"ls\"]\n[task.t2.exec.@1]\nspawn = [\"ls\"]\n\
+             [task.t3]\ncmd = [\"x\"]\nspawn = [\"~1\"]\n[task.t3.exec.@1]\ntypo = 1\n\
+             [task.t4]\ncmd = [\"x\"]\nspawn = [\"~1\"]\n[task.t4.exec.@1]\n\
+             [task.t5]\ncmd = [\"x\"]\nspawn = [\"~1\"]\n[task.t5.exec.@1]\nspawn = []\n\
+             [task.t6]\ncmd = [\"x\"]\nspawn = [\"ls\"]\n[task.t6.exec.@1]\nspawn = [\"ls\"]\n\
+             [task.t7]\ncmd = [\"x\"]\nspawn = [\"~1\"]\n[task.t7.exec.@1]\nspawn = [\"*\"]\n",
+        );
+        let project = layer("[broker.@1]\nsocket = \"/x\"\nsecret = \"env://X\"\n[broker.@9]\n");
+        let resolved = super::resolve(global, Some((project, TrustState::Trusted)), &reg);
+        let mut said = resolved.warnings;
+        let (first, third) = (fill("~1"), fill("~3"));
+        said.extend(broker_name_fault(&first.repeat(40)));
+        said.extend(broker_target(&first, "~/x", None, None).err());
+        let inline = BTreeMap::from([(first.clone(), Default::default())]);
+        said.extend(load::inline_bundles_ignored(&inline, true));
+        let sent = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            let owned = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            owned.collect()
+        };
+        let programs = sent(&[(&first, "mise:x"), ("q", "nix:x"), (&third, "nix:x y")]);
+        let asked = [first.clone(), third.clone()];
+        validated_programs(&first, &asked, &programs, &mut said);
+        let asked = schema::RawPluginConfig {
+            env: sent(&[("V", "1")]),
+            ..Default::default()
+        };
+        host_config_for(&first, &Default::default(), &asked, &mut said);
+        for locator in ["{key}/{x", "{x}", "x"] {
+            let raw = raw_plugin_defaults(&[&first], &first, Some(locator));
+            let defaults = SecretDefaults::from_raw(&raw);
+            said.push(vhs_with_defaults(terse("k"), &defaults, &reg).unwrap_err());
+        }
+        let long = fill("~1").repeat(40);
+        let long = match name {
+            "ab" => long,
+            _ => format!("\"{long}\""),
+        };
+        for wanted in [
+            "ignoring `[broker.@1] socket` —",
+            "ignoring `[broker.@1] secret` —",
+            "ignoring `[broker.@9]` — no `[broker.@9] socket` in the global config",
+            "unknown key `typo` in `[broker.@1]`",
+            &format!("`[broker.{long}]` has a name of"),
+            "`[broker.@1]` names no `socket`",
+            "`[broker.@3] secret`: ",
+            "`[broker.@4] socket`: ",
+            "`[broker.@1] socket` cannot be resolved",
+            "`[broker.@2] socket` is `x`",
+            "unknown key `typo` under `[plugin.@1]`",
+            "`[plugin.@1]`: no secret uses",
+            "`[plugin.@1] env`: ignoring `V`",
+            "`[plugin.@1] programs`: ignoring `@1 = \"mise:x\"`",
+            "`[plugin.@1] programs`: ignoring `q` —",
+            "`[plugin.@1] programs`: ignoring `@3 = \"nix:x y\"`",
+            "an inline [bundle.@1] in ",
+            "`[secret.defaults.resolver.@2]`: no installed",
+            "`[secret.defaults.resolver.@1] locator` `{key}/{x` opens",
+            "`[secret.defaults.resolver.@1] locator` names `{x}`",
+            "`[secret.defaults.resolver.@1] locator` `x` never writes",
+            "`[exec.\"~1*\"]` is a pattern",
+            "`[exec.@1]` is the command itself",
+            "`[exec.@1]` holds `typo`",
+            "`[exec.@1]` declares nothing",
+            "`[exec.@1]` allows nothing, which is what having no section for `~1`",
+            "`[exec.@1]` says what `~1` may run",
+            "`[exec.@1]`'s `spawn` lists `*`",
+            "ignoring `libs` in [deb.@1] — `~1` is a ",
+            "ignoring `libs` in [deb.@2] — no `~2` in",
+            "attribute `x y` in [deb.@3]",
+            "attribute `z+` in [deb.@3]",
+            "ignoring `main` in [deb.@3] — `/a`",
+            "ignoring `main` in [binary.@4] —",
+            "ignoring [deb.@5] — no matching `@5 = \"deb:resolve\"` in",
+            "ignoring `resolve` in [deb.@6] — no matching",
+            "ignoring [deb.@7]: the `resolve` command is empty",
+            "needs a `[deb.@8]` table",
+        ] {
+            let wanted = fill(wanted);
+            assert!(
+                said.iter().any(|w| w.contains(&wanted)),
+                "{wanted} in {said:#?}"
+            );
+        }
+    }
+}
+
 /// [`validate_host_secret`] with no installed plugins — the default for the secret tests,
 /// which exercise the built-in resolvers. The plugin-scheme tests build a registry explicitly.
 fn vhs(
@@ -13929,9 +14050,12 @@ fn an_unknown_plugin_key_is_named_once_for_each_file_that_holds_it() {
             "`{key}`: {said:?}"
         );
     }
-    for text in [
-        "[plugin.\"a\\nforged\"]\nkey = 1\n",
-        "[plugin.vault]\n\"a\\nforged\" = 1\n",
+    for (text, shown) in [
+        (
+            "[plugin.\"a\\nforged\"]\nkey = 1\n",
+            r#"`[plugin."a\nforged"]`"#,
+        ),
+        ("[plugin.vault]\n\"a\\nforged\" = 1\n", r"`a\x0aforged`"),
     ] {
         let r = resolve_no_plugins(read(text), None);
         let said: Vec<_> = r
@@ -13940,9 +14064,7 @@ fn an_unknown_plugin_key_is_named_once_for_each_file_that_holds_it() {
             .filter(|w| w.contains("unknown key"))
             .collect();
         assert!(
-            said.len() == 1
-                && said[0].contains(r"a\x0aforged")
-                && !said[0].chars().any(char::is_control),
+            said.len() == 1 && said[0].contains(shown) && !said[0].chars().any(char::is_control),
             "{text:?}: {said:?}"
         );
     }

@@ -584,9 +584,9 @@ pub(super) fn warn_resolver_bindings(
             ));
         } else if plugins.resolver(scheme).is_none() {
             warnings.push(format!(
-                "{source}: `[secret.defaults.resolver.{scheme}]`: no installed resolver plugin \
-                 claims `{scheme}://` — check the spelling against `sbx plugins list` (the table \
-                 is otherwise inert)"
+                "{source}: `{}`: no installed resolver plugin claims `{scheme}://` — check the \
+                 spelling against `sbx plugins list` (the table is otherwise inert)",
+                resolver_table(scheme)
             ));
         }
     }
@@ -715,6 +715,12 @@ fn build_ref(
     }
 }
 
+/// The header of the table that binds the plugin scheme `scheme` ([`super::table_header`]): a scheme
+/// may hold a `.` or a `+`, which a bare key may not.
+fn resolver_table(scheme: &str) -> String {
+    super::table_header("secret.defaults.resolver", scheme)
+}
+
 /// Write `key` into a plugin scheme's `locator` template, `{key}` being the one placeholder.
 ///
 /// Three refusals, all fail-closed. A template that never writes `{key}` would give every terse key
@@ -723,6 +729,7 @@ fn build_ref(
 /// locator the user believes carries a value and that the plugin will look up literally — and a
 /// `{` that never closes is refused for the same reason.
 fn expand_locator(template: &str, scheme: &str, key: &str) -> Result<String, String> {
+    let table = resolver_table(scheme);
     let mut out = String::with_capacity(template.len() + key.len());
     let mut rest = template;
     let mut wrote_key = false;
@@ -730,14 +737,14 @@ fn expand_locator(template: &str, scheme: &str, key: &str) -> Result<String, Str
         let after = &rest[open + 1..];
         let Some(close) = after.find('}') else {
             return Err(format!(
-                "the `[secret.defaults.resolver.{scheme}] locator` `{template}` opens a `{{` that \
+                "the `{table} locator` `{template}` opens a `{{` that \
                  never closes"
             ));
         };
         let name = &after[..close];
         if name != "key" {
             return Err(format!(
-                "the `[secret.defaults.resolver.{scheme}] locator` names `{{{name}}}`, and the \
+                "the `{table} locator` names `{{{name}}}`, and the \
                  only placeholder a locator takes is `{{key}}`"
             ));
         }
@@ -749,7 +756,7 @@ fn expand_locator(template: &str, scheme: &str, key: &str) -> Result<String, Str
     out.push_str(rest);
     if !wrote_key {
         return Err(format!(
-            "the `[secret.defaults.resolver.{scheme}] locator` `{template}` never writes `{{key}}`, \
+            "the `{table} locator` `{template}` never writes `{{key}}`, \
              so every terse key would resolve the same secret"
         ));
     }

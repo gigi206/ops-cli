@@ -1284,13 +1284,9 @@ pub(super) fn app_source(file: &str, name: &str) -> String {
     format!("{file} {}", app_table(name))
 }
 
-/// The header of the table that declares the app `name` in a config, as TOML spells it: a name that
-/// is not a bare key is quoted, so `[app."my.app"]` is one app where `[app.my.app]` would be a
-/// table of an app `my`. Shown as [`crate::diag::visible`] writes it, once it is quoted, since the
-/// name is whatever the file holds.
+/// The header of the table that declares the app `name` in a config ([`super::table_header`]).
 pub(crate) fn app_table(name: &str) -> String {
-    let key = toml_edit::Key::new(name);
-    crate::diag::visible(&format!("[app.{}]", key.display_repr()))
+    super::table_header("app", name)
 }
 
 /// Name what an `[apps]` table carries that is not applied: in the `global` config the whole table,

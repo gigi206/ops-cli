@@ -884,8 +884,9 @@ fn provision_configured_programs(layout: &store::Layout, plugin_name: &str) -> E
         return ExitCode::SUCCESS;
     };
     let Some(resolved) = config_here(&format!(
-        "`[plugin.{plugin_name}] programs` is not read, so nothing it names is built: if it names \
-         a program the plugin runs, build it {}, from a readable current directory",
+        "`{} programs` is not read, so nothing it names is built: if it names a program the plugin \
+         runs, build it {}, from a readable current directory",
+        crate::config::table_header("plugin", plugin_name),
         plugins::rebuild_remedy(dir)
     )) else {
         return ExitCode::SUCCESS;
@@ -904,9 +905,8 @@ fn provision_configured_programs(layout: &store::Layout, plugin_name: &str) -> E
     }
     let Some(nix) = store::resolve_nix(Some(layout)) else {
         diag::error(&format!(
-            "sbx: `[plugin.{}] programs` names a package to provision, but there is no nix to \
-             build it with",
-            plugin_name
+            "sbx: `{} programs` names a package to provision, but there is no nix to build it with",
+            crate::config::table_header("plugin", plugin_name)
         ));
         return ExitCode::FAILURE;
     };
@@ -3020,8 +3020,8 @@ fn info_broker(
             );
         }
         Some(None) => outln!(
-            "  bound by the global config: no — add `[broker.{}] socket` to stand it up",
-            p.name
+            "  bound by the global config: no — add `{} socket` to stand it up",
+            crate::config::table_header("broker", &p.name)
         ),
     }
     outln!("  sandbox grant:");
@@ -3139,7 +3139,10 @@ fn print_plugin_host_config(
     if raw.env.is_empty() {
         return;
     }
-    outln!("  host config (`[plugin.{name}]`):");
+    outln!(
+        "  host config (`{}`):",
+        crate::config::table_header("plugin", name)
+    );
     for (k, v) in &raw.env {
         let declared =
             grant.allow_env.iter().any(|d| d == k) || grant.allow_env_paths.iter().any(|d| d == k);
@@ -3191,11 +3194,12 @@ fn print_grant_brokers(names: &[String], here: Option<&crate::config::Resolved>)
         here.map(|cfg| cfg.brokers.iter().map(|b| b.name.as_str()).collect());
     let shown: Vec<String> = names
         .iter()
-        .map(|name| match &bound {
-            None => format!("{name} (whether a `[broker.{name}]` binds it cannot be told)"),
-            Some(bound) if bound.contains(&name.as_str()) => name.clone(),
-            Some(_) => {
-                format!("{name} (no `[broker.{name}]` binds it — the plugin runs without it)")
+        .map(|name| {
+            let table = crate::config::table_header("broker", name);
+            match &bound {
+                None => format!("{name} (whether a `{table}` binds it cannot be told)"),
+                Some(bound) if bound.contains(&name.as_str()) => name.clone(),
+                Some(_) => format!("{name} (no `{table}` binds it — the plugin runs without it)"),
             }
         })
         .collect();

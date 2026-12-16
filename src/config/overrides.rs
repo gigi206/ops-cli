@@ -1982,7 +1982,7 @@ mod tests {
             .find(|n| n.contains("[plugin."))
             .unwrap_or_else(|| panic!("{:?}", ov.notices()));
         assert!(!n.contains('\n'), "{n:?}");
-        assert!(n.contains("`[plugin.p\\x0asbx: note: forged]`"), "{n:?}");
+        assert!(n.contains(r#"`[plugin."p\nsbx: note: forged"]`"#), "{n:?}");
 
         // And for the path of the bind it sits in.
         let ov = collect_cli(Cli {

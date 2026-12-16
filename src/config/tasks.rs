@@ -531,9 +531,15 @@ fn spawn_entries(
 /// How a message names a task's own `spawn` list, beside [`node_spawn`] for a node's.
 const ROOT_SPAWN: &str = "`spawn`";
 
+/// The header of a task's `[exec.<program>]` section, from the task's own table
+/// ([`super::table_header`]).
+fn exec_section(program: &str) -> String {
+    super::table_header("exec", program)
+}
+
 /// How a message names the `spawn` list of the `[exec.<program>]` section.
 fn node_spawn(program: &str) -> String {
-    format!("`[exec.{program}]`'s `spawn`")
+    format!("`{}`'s `spawn`", exec_section(program))
 }
 
 /// What each program a task's `[exec.<program>]` sections name may run, by program.
@@ -713,13 +719,14 @@ fn read_task_exec(
             faults.push(why);
             continue;
         }
+        let section = exec_section(&program);
         // A glob may say what *may run*, because there the answer is only yes or no. It cannot say
         // *who is running*: a caller is one program, and two overlapping patterns would both claim
         // it with no honest way to pick. So a name here is literal, and a program admitted by a
         // pattern simply has no node — it may run nothing, which is the fail-closed answer.
         if program.contains('*') || program.contains('?') {
             faults.push(format!(
-                "`[exec.{program}]` is a pattern, and a section names one program: the caller of an \
+                "`{section}` is a pattern, and a section names one program: the caller of an \
                  `execve` is a single executable, so two patterns matching it would both claim it. \
                  Write the program, or leave it without a section — it may then run nothing."
             ));
@@ -727,7 +734,7 @@ fn read_task_exec(
         }
         if cmd.first().is_some_and(|c| c.trim() == program) {
             faults.push(format!(
-                "`[exec.{program}]` is the command itself, and what the command may run is `spawn`. \
+                "`{section}` is the command itself, and what the command may run is `spawn`. \
                  Two declarations of one thing would each be half of it."
             ));
             continue;
@@ -736,14 +743,14 @@ fn read_task_exec(
             // A deeper section arrives here as a table under the node, which is the same message: a
             // node is addressed by its program and by nothing else.
             faults.push(format!(
-                "`[exec.{program}]` holds `{unknown}`, which is not a key of a node — a node \
+                "`{section}` holds `{unknown}`, which is not a key of a node — a node \
                  declares `spawn`, the programs it may run. A section addresses a program, wherever \
                  that program was reached from, so there is nothing deeper to address."
             ));
         }
         let Some(spawn) = node.spawn else {
             faults.push(format!(
-                "`[exec.{program}]` declares nothing — a node without `spawn` says what a program \
+                "`{section}` declares nothing — a node without `spawn` says what a program \
                  may run and then names none of it, which is what having no section already means."
             ));
             continue;
@@ -760,7 +767,7 @@ fn read_task_exec(
         // already run nothing, so this would be the second way to say one thing.
         if entries.is_empty() {
             faults.push(format!(
-                "`[exec.{program}]` allows nothing, which is what having no section for `{program}` \
+                "`{section}` allows nothing, which is what having no section for `{program}` \
                  already means. Remove the section, or name what it may run."
             ));
         }
@@ -786,9 +793,10 @@ fn read_task_exec(
     }
     for orphan in graph.keys().filter(|k| !reached.contains(k.as_str())) {
         faults.push(format!(
-            "`[exec.{orphan}]` says what `{orphan}` may run, but nothing may run `{orphan}`: it is \
-             in neither `spawn` nor any section that is itself reachable. Name it where it is run, \
-             spelled as it is there."
+            "`{}` says what `{orphan}` may run, but nothing may run `{orphan}`: it is in neither \
+             `spawn` nor any section that is itself reachable. Name it where it is run, spelled as \
+             it is there.",
+            exec_section(orphan)
         ));
     }
     graph

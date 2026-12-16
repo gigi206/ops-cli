@@ -2837,9 +2837,10 @@ pub(super) fn inline_bundles_ignored(
             .keys()
             .map(|name| {
                 format!(
-                    "{}: an inline [bundle.{name}] in {GLOBAL_CONFIG} is ignored — a bundle lives \
-                     as a file under {BUNDLES_DIR}/<name>.toml",
-                    bundle_source(name)
+                    "{}: an inline {} in {GLOBAL_CONFIG} is ignored — a bundle lives as a file \
+                     under {BUNDLES_DIR}/<name>.toml",
+                    bundle_source(name),
+                    super::table_header("bundle", name)
                 )
             })
             .collect();

@@ -5881,7 +5881,7 @@ fn a_write_names_a_project_broker_no_socket_binds() {
             "",
             "",
             &["config", "set", dotted, "[\"b\"]", "-l"],
-            Some("a.b"),
+            Some("\"a.b\""),
         ),
         ("", "", &elsewhere, Some("x")),
         ("", "gpu = false\n", &edit, Some("x")),

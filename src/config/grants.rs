@@ -1096,6 +1096,11 @@ mod tests {
             let refused = format!("/c/sbx.toml is refused as it stands ({other})");
             assert_eq!(beyond(&two[..1], &[&refused]), two[..1], "{other}");
         }
+        let dotted = [broker_secret_unread("a.b", "w")];
+        let refused = "/c/sbx.toml is refused as it stands \
+                       (`broker.\"a.b\".secret`: w — the broker is not started)";
+        assert_eq!(beyond(&dotted, &[refused]), [""; 0]);
+        assert_eq!(beyond(&dotted, &[&refused.replace("a.b", "b")]), dotted);
         let wild = [secret_left_out("sbx.toml", "*.test", "w")];
         let refused = "/c/sbx.toml is refused as it stands (`secret.\"*.test\"`: w)";
         assert_eq!(beyond(&wild, &[refused]), Vec::<String>::new());

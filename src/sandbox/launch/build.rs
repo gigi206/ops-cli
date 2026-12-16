@@ -1577,17 +1577,18 @@ fn broker_plugins(
         broker_feed = Some(feed);
         for binding in &prep.cfg.brokers {
             let name = &binding.name;
+            let table = crate::config::table_header("broker", name);
             let Some(plugin) = registry.broker(name) else {
                 // Told apart, because the remedy differs: an ambiguous name is fixed by removing a
                 // plugin, a missing one by installing it.
                 match registry.name_conflict(name) {
                     Some(claimants) => crate::diag::warn_config(&format!(
-                        "`[broker.{name}]` names a broker claimed by more than one installed \
+                        "`{table}` names a broker claimed by more than one installed \
                          plugin ({}) — they are all disabled, so the cage gets no broker",
                         crate::plugins::quoted_list(claimants)
                     )),
                     None => crate::diag::warn_config(&format!(
-                        "`[broker.{name}]` names no installed broker plugin — install one with \
+                        "`{table}` names no installed broker plugin — install one with \
                          `sbx plugins install`, or drop the table. The cage gets no broker."
                     )),
                 }
@@ -1601,7 +1602,7 @@ fn broker_plugins(
                 // misbehaving rather than as a configuration that does not hold.
                 crate::config::BrokerTarget::Unix(path) if !path.exists() => {
                     crate::diag::warn_config(&format!(
-                        "`[broker.{name}] socket` names {}, which does not exist — the cage gets \
+                        "`{table} socket` names {}, which does not exist — the cage gets \
                          no broker",
                         path.display()
                     ));
@@ -1613,7 +1614,7 @@ fn broker_plugins(
                 // questions, and standing the broker up anyway would put it where nothing looks.
                 crate::config::BrokerTarget::Tcp { .. } if plugin.broker.at_host_path => {
                     crate::diag::warn_config(&format!(
-                        "`[broker.{name}] socket` names a tcp:// endpoint, but the plugin's clients \
+                        "`{table} socket` names a tcp:// endpoint, but the plugin's clients \
                          find the socket at a fixed path (`at_host_path`) — a tcp:// target has \
                          none, so the cage gets no broker"
                     ));
@@ -1638,7 +1639,7 @@ fn broker_plugins(
                         // suggestion would admit something other than the broker's own target.
                         let shown = crate::allowlist::display_host(host);
                         crate::diag::warn_config(&format!(
-                            "`[broker.{name}] socket` names tcp://{shown}:{port}, which the \
+                            "`{table} socket` names tcp://{shown}:{port}, which the \
                              network allowlist does not admit — add `tcp://{shown}:{port}` to \
                              `[network] allow`, or the cage gets no broker"
                         ));
@@ -1656,7 +1657,7 @@ fn broker_plugins(
                 // The grant is the manifest's to make: a credential is not handed to a plugin that
                 // was not written to place one, whatever the config says.
                 crate::diag::warn_config(&format!(
-                    "`[broker.{name}] secret` names a credential, but the plugin's manifest does \
+                    "`{table} secret` names a credential, but the plugin's manifest does \
                      not declare `uses_secret` — the broker runs without it"
                 ));
                 None
@@ -1671,7 +1672,7 @@ fn broker_plugins(
                         && !plugin.sandbox.brokers.is_empty()
                     {
                         crate::diag::warn_config(&format!(
-                            "`[broker.{name}] secret` resolves through the `{}` plugin, which needs \
+                            "`{table} secret` resolves through the `{}` plugin, which needs \
                              the {} broker — a broker's own credential is resolved before any \
                              broker is standing, so that grant is not answered here",
                             plugin.scheme,

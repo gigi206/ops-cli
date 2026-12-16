@@ -59,7 +59,7 @@ pub(crate) use schema::RawCmd;
 /// attributes a build patches against, or both. Reached by name from the `bundle` renderer, which
 /// reports the two halves apart because a table may carry either.
 pub(crate) use schema::RawResolve;
-pub(crate) use schema::{RawBundle, serialize_bundle, serialize_group};
+pub(crate) use schema::{RawBundle, serialize_bundle, serialize_group, shown_key, table_header};
 // The locator grammar, reached from the fetching backends and the store as `crate::config::…`:
 // every URL a backend derives is re-validated through the same predicate the declaration passed.
 pub(crate) use tools::{
@@ -1979,8 +1979,9 @@ fn apply_plugin_host_config(
     for name in cfg.keys() {
         if !matched.contains(name) {
             warnings.push(format!(
-                "`[plugin.{name}]`: no secret uses a plugin by that name — check the spelling \
-                 against `sbx plugins list` (the table is otherwise inert)"
+                "`{}`: no secret uses a plugin by that name — check the spelling against `sbx \
+                 plugins list` (the table is otherwise inert)",
+                table_header("plugin", name)
             ));
         }
     }
@@ -2044,8 +2045,9 @@ fn host_config_for(
             env.push((key.clone(), value.clone()));
         } else {
             warnings.push(format!(
-                "`[plugin.{name}] env`: ignoring `{key}` — the plugin's manifest does not read it \
-                 (it declares: {})",
+                "`{} env`: ignoring `{key}` — the plugin's manifest does not read it (it declares: \
+                 {})",
+                table_header("plugin", name),
                 declared_vars_of(grant)
             ));
         }
@@ -2080,6 +2082,7 @@ pub(crate) fn validated_programs(
     warnings: &mut Vec<String>,
 ) -> Vec<(String, String)> {
     let mut out = Vec::with_capacity(raw.len());
+    let table = table_header("plugin", plugin_name);
     for (program, locator) in raw {
         if !manifest_programs.iter().any(|p| p == program) {
             let declared = if manifest_programs.is_empty() {
@@ -2088,21 +2091,22 @@ pub(crate) fn validated_programs(
                 manifest_programs.join(", ")
             };
             warnings.push(format!(
-                "`[plugin.{plugin_name}] programs`: ignoring `{program}` — the plugin's manifest \
+                "`{table} programs`: ignoring `{program}` — the plugin's manifest \
                  does not run it (it declares: {declared})"
             ));
             continue;
         }
+        let key = shown_key(program);
         let Some(attr) = locator.strip_prefix("nix:").filter(|a| !a.is_empty()) else {
             warnings.push(format!(
-                "`[plugin.{plugin_name}] programs`: ignoring `{program} = \"{locator}\"` — only a \
+                "`{table} programs`: ignoring `{key} = \"{locator}\"` — only a \
                  `nix:<attribute>` value can be provisioned for a plugin"
             ));
             continue;
         };
         if !is_valid_attr(attr) {
             warnings.push(format!(
-                "`[plugin.{plugin_name}] programs`: ignoring `{program} = \"{locator}\"` — \
+                "`{table} programs`: ignoring `{key} = \"{locator}\"` — \
                  `{attr}` is not a nix attribute"
             ));
             continue;
@@ -3850,10 +3854,10 @@ pub(super) fn warn_unknown_keys(warnings: &mut Vec<String>, source: &str, raw: &
     for (name, plugin) in &raw.plugin {
         for key in plugin.rest.keys() {
             warnings.push(format!(
-                "{source}: ignoring unknown key `{}` under `[plugin.{}]` — the table supplies \
-                 `env` and `programs`, and the plugin reads nothing else from it",
+                "{source}: ignoring unknown key `{}` under `{}` — the table supplies `env` and \
+                 `programs`, and the plugin reads nothing else from it",
                 crate::diag::visible(key),
-                crate::diag::visible(name)
+                table_header("plugin", name)
             ));
         }
     }
@@ -4699,8 +4703,9 @@ fn project_mise_ignored(source: &str) -> String {
 /// ([`unknown_key_notes`]).
 fn project_broker_socket_ignored(source: &str, name: &str) -> String {
     format!(
-        "{source}: ignoring `[broker.{name}] socket` — which host resource a broker stands in \
-         front of is declared in the global config, beside the plugin's installation"
+        "{source}: ignoring `{} socket` — which host resource a broker stands in front of is \
+         declared in the global config, beside the plugin's installation",
+        table_header("broker", name)
     )
 }
 
@@ -4708,8 +4713,9 @@ fn project_broker_socket_ignored(source: &str, name: &str) -> String {
 /// is declared in the global config too.
 fn project_broker_secret_ignored(source: &str, name: &str) -> String {
     format!(
-        "{source}: ignoring `[broker.{name}] secret` — the credential a broker places on the wire \
-         is declared in the global config, beside the plugin's installation"
+        "{source}: ignoring `{} secret` — the credential a broker places on the wire is declared \
+         in the global config, beside the plugin's installation",
+        table_header("broker", name)
     )
 }
 
@@ -4717,9 +4723,10 @@ fn project_broker_secret_ignored(source: &str, name: &str) -> String {
 /// load leaves out whole. Written by the load of a trusted project and by a write that brings one
 /// ([`LayersBelow::unbound_brokers`]).
 fn unbound_broker_ignored(source: &str, name: &str) -> String {
+    let table = table_header("broker", name);
     format!(
-        "{source}: ignoring `[broker.{name}]` — no `[broker.{name}] socket` in the global config, \
-         so nothing binds that broker to a host resource"
+        "{source}: ignoring `{table}` — no `{table} socket` in the global config, so nothing binds \
+         that broker to a host resource"
     )
 }
 
@@ -4734,7 +4741,8 @@ fn warn_unknown_broker_keys(
 ) {
     for key in table.rest.keys() {
         warnings.push(format!(
-            "{source}: ignoring unknown key `{key}` in `[broker.{name}]`"
+            "{source}: ignoring unknown key `{key}` in `{}`",
+            table_header("broker", name)
         ));
     }
 }
@@ -4750,9 +4758,10 @@ fn warn_unknown_broker_keys(
 fn broker_name_fault(name: &str) -> Option<String> {
     (name.len() > crate::store::BROKER_NAME_MAX).then(|| {
         format!(
-            "`[broker.{name}]` has a name of {} characters, more than the {} a broker name may \
-             carry — its host socket would not fit the length the kernel allows. Shorten the \
-             name; the broker is not started",
+            "`{}` has a name of {} characters, more than the {} a broker name may carry — its host \
+             socket would not fit the length the kernel allows. Shorten the name; the broker is \
+             not started",
+            table_header("broker", name),
             name.len(),
             crate::store::BROKER_NAME_MAX
         )
@@ -4763,14 +4772,16 @@ fn broker_name_fault(name: &str) -> Option<String> {
 /// which a write that brings or leaves such a table gives too ([`ignored_table_notes`]).
 fn broker_without_socket(name: &str) -> String {
     format!(
-        "`[broker.{name}]` names no `socket`, so nothing says which host resource it brokers — the \
-         broker is not started"
+        "`{}` names no `socket`, so nothing says which host resource it brokers — the broker is \
+         not started",
+        table_header("broker", name)
     )
 }
 
 /// The load's warning for a `[broker.<name>]` whose `secret` holds a ref it cannot read, for `why`.
 fn broker_secret_unread(name: &str, why: &str) -> String {
-    format!("`[broker.{name}] secret`: {why} — the broker is not started")
+    let table = table_header("broker", name);
+    format!("`{table} secret`: {why} — the broker is not started")
 }
 
 /// What the `socket` `raw` of a `[broker.<name>]` names: the endpoint of `tcp://host:port`, or a
@@ -4783,16 +4794,17 @@ fn broker_target(
     home: Option<&Path>,
     runtime: Option<&Path>,
 ) -> Result<BrokerTarget, String> {
+    let table = table_header("broker", name);
     if let Some(endpoint) = raw.strip_prefix("tcp://") {
         return parse_tcp_endpoint(endpoint)
-            .map_err(|why| format!("`[broker.{name}] socket`: {why} — the broker is not started"));
+            .map_err(|why| format!("`{table} socket`: {why} — the broker is not started"));
     }
     let path = expand_bind_path(raw, home, runtime).map_err(|why| {
-        format!("`[broker.{name}] socket` cannot be resolved ({why}) — the broker is not started")
+        format!("`{table} socket` cannot be resolved ({why}) — the broker is not started")
     })?;
     if !path.is_absolute() {
         return Err(format!(
-            "`[broker.{name}] socket` is `{}`, which is neither an absolute path nor a \
+            "`{table} socket` is `{}`, which is neither an absolute path nor a \
              `tcp://host:port` endpoint — the broker is not started",
             path.display()
         ));
