@@ -466,6 +466,11 @@ its `resolve` command included, so adding a library does not mean copying the co
 has a `resolve` replaces the bundle's table whole. The same holds for `[tarball.<name>]`,
 `[appimage.<name>]` and `[binary.<name>]`, and for a later bundle over an earlier one.
 
+From one layer to the next, a table beside no `[packages]` line of its own dresses the package the
+layer below declares: `libs` and `main` each replace what the layer below set, and one the table
+does not write stays. A layer that writes the line again declares the package anew, and takes its
+decoration from its own table alone.
+
 The wrapper also points `GST_PLUGIN_SYSTEM_PATH_1_0` at every input's `lib/gstreamer-1.0`, so a
 WebKit app that declares the GStreamer packages above actually finds their elements (they are
 `dlopen`'d, so `LD_LIBRARY_PATH` alone never resolves them).
