@@ -21,6 +21,10 @@ Liveness is `(pid, start_time)`: the process start time from `/proc/<pid>/stat`,
 survives an `execve`, defeats pid reuse (a `kill(pid, 0)` alone could match a recycled
 pid; the start-time match is decisive).
 
+Only another start time, or no process at all, says a session ended. A start time that
+cannot be read says nothing of it, so the session counts as running and nothing of its own
+is removed. A record that cannot be read while its session runs is an error naming the file.
+
 The record stores the **canonical** project path: the same identity the sandbox
 derives its runtime id from: so the registry and the runtime never disagree.
 

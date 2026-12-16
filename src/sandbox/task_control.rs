@@ -1896,13 +1896,12 @@ fn sweep_stale(root: &Path, prune: bool) -> Vec<u32> {
 /// keeping is the safe direction: a directory kept one read too long is a stale row, while one
 /// removed too early takes a running session's sockets with it.
 fn plane_is_live(dir: &Path, pid: u32) -> bool {
-    let running = crate::session::read_start_ticks(pid);
     match std::fs::read_to_string(dir.join(INCARNATION))
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
     {
-        Some(stamped) => running == Some(stamped),
-        None => running.is_some(),
+        Some(stamped) => crate::session::incarnation_is_live(pid, stamped),
+        None => crate::session::pid_is_live(pid),
     }
 }
 

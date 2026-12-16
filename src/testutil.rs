@@ -495,6 +495,61 @@ impl Drop for ForeignServer {
     }
 }
 
+/// A running process whose command name is bytes of a test's choosing, which a process gives itself
+/// and the kernel copies as they are into what `/proc` says of it. Dropped, it is killed and reaped.
+pub(crate) struct Named {
+    child: std::process::Child,
+    pub(crate) pid: u32,
+    /// When it started, as `/proc/<pid>/stat` counts it.
+    pub(crate) start_ticks: u64,
+}
+
+impl Named {
+    /// A process named `name`, of 15 bytes at most: the shell that renames itself, held on a read
+    /// of its input.
+    pub(crate) fn new(name: &[u8]) -> Self {
+        let octal: String = name.iter().map(|b| format!("\\{b:03o}")).collect();
+        let child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf \"$1\" > /proc/$$/comm; read -r _",
+                "sh",
+                &octal,
+            ])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("a shell to rename");
+        let pid = child.id();
+        let mut named = Self {
+            child,
+            pid,
+            start_ticks: 0,
+        };
+        let shown = [name, b"\n"].concat();
+        let deadline = std::time::Instant::now() + END_WITHIN;
+        while std::fs::read(format!("/proc/{pid}/comm")).expect("its name") != shown {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{pid} never took its name"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).expect("its state");
+        let after = stat.iter().rposition(|&b| b == b')').expect("a name") + 1;
+        let fields = std::str::from_utf8(&stat[after..]).expect("plain fields after the name");
+        let start = fields.split_whitespace().nth(19).expect("a start time");
+        named.start_ticks = start.parse().expect("a number of ticks");
+        named
+    }
+}
+
+impl Drop for Named {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// How a process [`run_within`] ran ended, and what it wrote.
 pub(crate) struct Ran {
     pub(crate) status: std::process::ExitStatus,

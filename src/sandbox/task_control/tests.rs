@@ -774,6 +774,18 @@ fn a_dead_sessions_directory_is_neither_listed_nor_left_behind() {
     assert!(mine.exists(), "the live session's directory must survive");
 }
 
+/// What a process is called does not say it ended: a name that is not UTF-8, in what `/proc` shows
+/// of it beside its start time, keeps its session's directory, stamped or not yet.
+#[test]
+fn a_running_sessions_directory_is_kept_whatever_its_process_is_named() {
+    let named = crate::testutil::Named::new(b"\xffname");
+    let dir = TmpDir::new();
+    let unstamped = plane_is_live(dir.path(), named.pid);
+    std::fs::write(dir.join(INCARNATION), named.start_ticks.to_string()).unwrap();
+    let stamped = plane_is_live(dir.path(), named.pid);
+    assert!(unstamped && stamped, "{unstamped} {stamped}");
+}
+
 /// A directory with no stamp yet is the one being created right now, so it is left alone while
 /// its pid runs. Removing it would take a starting session's sockets with it.
 #[test]

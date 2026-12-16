@@ -591,7 +591,7 @@ fn is_finished(name: &str) -> bool {
         return false;
     };
     match (pid.parse::<u32>(), ticks.parse::<u64>()) {
-        (Ok(pid), Ok(ticks)) => crate::session::read_start_ticks(pid) != Some(ticks),
+        (Ok(pid), Ok(ticks)) => !crate::session::incarnation_is_live(pid, ticks),
         _ => false,
     }
 }
@@ -1061,6 +1061,15 @@ mod tests {
             3,
             "the live file and the fold are both still counted"
         );
+    }
+
+    /// What a process is called does not say it ended: a name that is not UTF-8, in what `/proc`
+    /// shows of it beside its start time, leaves its session's file where it is.
+    #[test]
+    fn a_running_sessions_file_is_kept_whatever_its_process_is_named() {
+        let named = crate::testutil::Named::new(b"\xffname");
+        let file = |ticks: u64| format!("stats-{}-{ticks}", named.pid);
+        assert!(!is_finished(&file(named.start_ticks)));
     }
 
     /// Folding repeatedly converges: a second pass over an already-folded directory has nothing to

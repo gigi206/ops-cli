@@ -596,7 +596,7 @@ pub(crate) fn descendants(root: u32) -> Vec<(u32, u64)> {
             else {
                 continue;
             };
-            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            let Ok(stat) = read_stat(pid) else {
                 continue;
             };
             let (Some(ppid), Some(start)) = (parse_ppid(&stat), parse_start_ticks(&stat)) else {
@@ -931,8 +931,23 @@ fn is_alive(session: &Session) -> bool {
 /// Whether `pid` still names the process that started at `start_ticks`: [`pid_is_live`], paired
 /// with the start-time match it asks of a caller that recorded one. What [`is_alive`] asks of a
 /// session, for a caller that holds the pair without a session record around it.
+///
+/// What is asked of this is whether something the process owns may go, so a start time that cannot
+/// be read keeps the process live ([`may_have_started_at`]). [`read_start_ticks`] answers `None`
+/// there, as it does for a process that is gone, which is right for a caller about to signal one.
 pub(crate) fn incarnation_is_live(pid: u32, start_ticks: u64) -> bool {
-    pid_is_live(pid) && read_start_ticks(pid) == Some(start_ticks)
+    pid_is_live(pid) && may_have_started_at(read_stat(pid), start_ticks)
+}
+
+/// Whether the process whose `/proc/<pid>/stat` read as `stat` may have started at `start_ticks`:
+/// not when it says another time, nor when there is no such process, which is `ENOENT` on the open
+/// and `ESRCH` on the read of one that ended in between. Any other failure, out of descriptors
+/// above all, is about the reader.
+fn may_have_started_at(stat: io::Result<String>, start_ticks: u64) -> bool {
+    match stat {
+        Ok(stat) => parse_start_ticks(&stat).is_none_or(|started| started == start_ticks),
+        Err(e) => !matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)),
+    }
 }
 
 /// Whether `pid` names a process that is still **running** — the cheap pre-filter half of
@@ -972,10 +987,14 @@ pub(crate) fn pid_is_live(pid: u32) -> bool {
     read_state(pid) != Some('Z')
 }
 
-/// The start time (clock ticks since boot) of `pid`, or `None` if it is gone.
+/// The start time (clock ticks since boot) of `pid`, or `None` if it is gone or cannot be read.
 pub(crate) fn read_start_ticks(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    parse_start_ticks(&stat)
+    parse_start_ticks(&read_stat(pid).ok()?)
+}
+
+/// What `/proc/<pid>/stat` holds.
+fn read_stat(pid: u32) -> io::Result<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
 }
 
 /// This process's own start-time ticks, pairing with its pid to identify this incarnation across
@@ -1001,7 +1020,7 @@ fn parse_start_ticks(stat: &str) -> Option<u64> {
 ///
 /// Read by [`pid_is_live`] to tell a finished process from a running one, which `kill(2)` cannot.
 pub(crate) fn read_state(pid: u32) -> Option<char> {
-    parse_state(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    parse_state(&read_stat(pid).ok()?)
 }
 
 /// Extract field 3 (state) from the contents of `/proc/<pid>/stat`, by the same rule
@@ -1674,6 +1693,69 @@ mod tests {
 
         let _ = child.wait();
         assert!(!is_alive(&s), "still gone once reaped");
+    }
+
+    /// A process is told to have ended by another start time or by its absence, and by no failure to
+    /// look.
+    #[test]
+    fn only_another_start_time_or_an_absence_ends_a_process() {
+        let failed = |errno| Err(io::Error::from_raw_os_error(errno));
+        let stat = |start: &str| Ok(format!("7 (a b) c) S 1 {}{start} 0", "0 ".repeat(17)));
+        let rows = [
+            (stat("42"), true),
+            (stat("43"), false),
+            (stat("not a number"), true),
+            (failed(libc::ENOENT), false),
+            (failed(libc::ESRCH), false),
+            (failed(libc::EMFILE), true),
+            (failed(libc::EACCES), true),
+            (Err(io::Error::from(io::ErrorKind::InvalidData)), true),
+        ];
+        for (stat, live) in rows {
+            let said = format!("{stat:?}");
+            assert_eq!(may_have_started_at(stat, 42), live, "{said}");
+        }
+    }
+
+    /// A process whose command name is not UTF-8 is as live as any other, and under its own start
+    /// time alone.
+    #[test]
+    fn a_process_is_live_whatever_bytes_its_name_holds() {
+        let named = crate::testutil::Named::new(b"\xffname");
+        assert!(incarnation_is_live(named.pid, named.start_ticks));
+    }
+
+    /// The body of [`a_start_time_that_cannot_be_read_is_not_an_end`], in a process of its own whose
+    /// limit on open files no open passes; anywhere else it does nothing.
+    #[test]
+    #[ignore = "run alone by the test that reads how it ended"]
+    fn a_process_is_live_under_a_limit_no_open_passes() {
+        crate::testutil::when_run_alone(|_| {
+            let me = std::process::id();
+            let start = read_start_ticks(me).expect("this process's start time");
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `none` is a live struct the kernel reads.
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &none) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            assert!(std::fs::File::open("/proc/self/stat").is_err());
+            assert!(incarnation_is_live(me, start));
+            Ok(())
+        });
+    }
+
+    /// `/proc` that cannot be read says nothing of a process, so the caller about to delete what the
+    /// process owns is not told it ended.
+    #[test]
+    fn a_start_time_that_cannot_be_read_is_not_an_end() {
+        let ran = crate::testutil::run_alone(concat!(
+            module_path!(),
+            "::a_process_is_live_under_a_limit_no_open_passes"
+        ));
+        assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
     }
 
     #[test]
