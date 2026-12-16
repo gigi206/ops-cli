@@ -1001,11 +1001,11 @@ pub(crate) fn directory_at(path: &Path) -> io::Result<bool> {
     }
 }
 
-/// `e`, met reading the directory `dir`, as an error that names it.
-fn unreadable(dir: &Path, e: io::Error) -> io::Error {
+/// `e`, met reading `path`, as an error that names it.
+pub(crate) fn unreadable(path: &Path, e: io::Error) -> io::Error {
     io::Error::new(
         e.kind(),
-        format!("cannot read {}: {e}", crate::diag::visible_path(dir)),
+        format!("cannot read {}: {e}", crate::diag::visible_path(path)),
     )
 }
 

@@ -2706,8 +2706,8 @@ fn app_prune(args: &[OsString]) -> ExitCode {
     // here would turn "cannot know" into "nothing is running", so the one check standing between
     // `--yes` and a running agent's home would pass by failing. [`session::Registry::scan`] treats a
     // missing directory as no sessions; what reaches this `Err` is a sessions directory that could
-    // not be read, or not listed whole, which is exactly the state a destructive verb must not act
-    // through.
+    // not be read, or not listed whole, or a running session's record that could not be read, which
+    // is exactly the state a destructive verb must not act through.
     //
     // The same rule and the same shape as [`app_rm`]'s purge path above, which reads the registry
     // once for its batch and refuses all of it when it cannot: the two destructive verbs in this

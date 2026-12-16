@@ -38,8 +38,9 @@ See also: [`sbx store`](store) · [`sbx projects`](projects) · [Garbage collect
 ## When the session registry cannot be read
 
 Both sweeps below are gated on which sessions are live, and an unreadable registry is not
-an empty one, nor is one whose listing stops partway a shorter one. So `sbx gc` fails
-closed, differently per scope, and says which on stderr:
+an empty one. Nor is one whose listing stops partway, or that holds a running session's
+record nobody can read, a shorter one. So `sbx gc` fails closed, differently per scope,
+and says which on stderr:
 
 - **this project's store**: the collection is refused outright, because a live sandbox
   holding this project cannot be ruled out. The same refusal appears when a sandbox really

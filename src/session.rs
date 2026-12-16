@@ -740,15 +740,17 @@ impl Registry {
     /// disagree on what "live" means — which is the whole reason a caller that only asks is allowed
     /// to skip the tidying.
     fn scan(&self, prune: bool) -> io::Result<(Vec<Session>, usize)> {
-        self.scan_read_by(prune, |dir| std::fs::read_dir(dir))
+        self.scan_read_by(prune, |dir| std::fs::read_dir(dir), record_bytes)
     }
 
-    /// [`scan`](Self::scan), with `read_dir` listing the records: where a test cuts the listing
-    /// short, which no filesystem a test can set up does.
+    /// [`scan`](Self::scan), with `read_dir` listing the records and `read` reading one: where a
+    /// test cuts the listing short, or fails a read, which no filesystem a test can set up does for
+    /// every user it may run as.
     fn scan_read_by<I>(
         &self,
         prune: bool,
         read_dir: impl Fn(&Path) -> io::Result<I>,
+        read: impl Fn(&Path) -> io::Result<Option<Vec<u8>>>,
     ) -> io::Result<(Vec<Session>, usize)>
     where
         I: Iterator<Item = io::Result<std::fs::DirEntry>>,
@@ -767,15 +769,28 @@ impl Registry {
         let mut pruned = 0;
         for entry in entries {
             let path = entry.path();
-            // Skip dotfiles (in-flight temp records) and anything not a plain file.
+            // Skip dotfiles (in-flight temp records).
             let is_dotfile = path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with('.'));
-            if is_dotfile || !path.is_file() {
+            if is_dotfile {
                 continue;
             }
-            match parse_record(&path) {
+            let record = match read(&path) {
+                Ok(None) => continue,
+                Ok(Some(bytes)) => parse_record(&bytes),
+                // Its session ended since the listing, and took the record with it.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                // What it records is unknown, which is not nothing: a session that runs would go
+                // missing from what a guard in front of a deletion reads, and from the registry for
+                // good. One that ended is reclaimed, or its record would fail every walk to come.
+                Err(e) if names_a_live_session(&path) => {
+                    return Err(crate::sandbox::gc::unreadable(&path, e));
+                }
+                Err(_) => None,
+            };
+            match record {
                 Some(session) if is_alive(&session) => live.push(session),
                 // Dead or corrupt: reclaim it, if reclaiming is what this walk is for.
                 _ => {
@@ -839,10 +854,32 @@ fn serialize(s: &Session) -> String {
     )
 }
 
-/// Parse a record file back into a [`Session`], or `None` if any field is missing
+/// The bytes of the record at `path`, or `None` for what is there and is not a plain file. A path
+/// whose type cannot be told is an error: it may well be a record.
+fn record_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Ok(None);
+    }
+    std::fs::read(path).map(Some)
+}
+
+/// Whether the name of the record at `path` ([`Session::file_name`]) is that of a session still
+/// running, for a record that cannot be read to say so.
+fn names_a_live_session(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str());
+    let Some((pid, ticks)) = name.and_then(|n| n.split_once('-')) else {
+        return false;
+    };
+    match (pid.parse(), ticks.parse()) {
+        (Ok(pid), Ok(ticks)) => incarnation_is_live(pid, ticks),
+        _ => false,
+    }
+}
+
+/// Parse a record's bytes back into a [`Session`], or `None` if any field is missing
 /// or malformed (so a corrupt record is treated as prunable, never trusted).
-fn parse_record(path: &Path) -> Option<Session> {
-    let content = std::fs::read_to_string(path).ok()?;
+fn parse_record(bytes: &[u8]) -> Option<Session> {
+    let content = std::str::from_utf8(bytes).ok()?;
     let (mut kind, mut pid, mut start, mut project) = (None, None, None, None);
     // Absent in records written before the field; defaults to the project home (back-compat).
     let mut runtime = SessionRuntime::Project;
@@ -1232,7 +1269,7 @@ mod tests {
         let dir = TmpDir::new();
         let path = dir.join("rec");
         std::fs::write(&path, serialize(&s)).unwrap();
-        assert_eq!(parse_record(&path), Some(s));
+        assert_eq!(parse_record(&std::fs::read(&path).unwrap()), Some(s));
     }
 
     #[test]
@@ -1243,7 +1280,9 @@ mod tests {
         let legacy = dir.join("legacy");
         std::fs::write(&legacy, "kind=run\npid=7\nstart=42\nproject=2f70\n").unwrap();
         assert_eq!(
-            parse_record(&legacy).unwrap().runtime,
+            parse_record(&std::fs::read(&legacy).unwrap())
+                .unwrap()
+                .runtime,
             SessionRuntime::Project
         );
 
@@ -1257,7 +1296,7 @@ mod tests {
         };
         let path = dir.join("pa");
         std::fs::write(&path, serialize(&pa)).unwrap();
-        assert_eq!(parse_record(&path), Some(pa));
+        assert_eq!(parse_record(&std::fs::read(&path).unwrap()), Some(pa));
     }
 
     #[test]
@@ -1273,7 +1312,11 @@ mod tests {
             "kind=run\npid=7\nstart=42\nruntime=project\nproject=2f70\n",
         )
         .unwrap();
-        assert!(!parse_record(&legacy).unwrap().detached);
+        assert!(
+            !parse_record(&std::fs::read(&legacy).unwrap())
+                .unwrap()
+                .detached
+        );
 
         // An unparseable value is not "detached" either: only the exact `1` sets it.
         let odd = dir.join("odd");
@@ -1282,7 +1325,11 @@ mod tests {
             "kind=run\npid=7\nstart=42\ndetached=yes\nproject=2f70\n",
         )
         .unwrap();
-        assert!(!parse_record(&odd).unwrap().detached);
+        assert!(
+            !parse_record(&std::fs::read(&odd).unwrap())
+                .unwrap()
+                .detached
+        );
     }
 
     #[test]
@@ -1411,7 +1458,7 @@ mod tests {
         let live = reg.register(&me).unwrap();
         let sessions = live.parent().unwrap().to_path_buf();
         for prune in [false, true] {
-            let cut = reg.scan_read_by(prune, listing_cut_in(sessions.clone(), 0));
+            let cut = reg.scan_read_by(prune, listing_cut_in(sessions.clone(), 0), record_bytes);
             let e = cut.expect_err("the live record is after the cut");
             assert!(e.to_string().contains(&*sessions.to_string_lossy()), "{e}");
         }
@@ -1419,8 +1466,57 @@ mod tests {
         std::fs::remove_file(&live).unwrap();
         let dead = session_at("/work/gone", PID_ABOVE_CEILING, 1, Kind::Run);
         let record = reg.register(&dead).unwrap();
-        let cut = reg.scan_read_by(true, listing_cut_in(sessions, 1));
+        let cut = reg.scan_read_by(true, listing_cut_in(sessions, 1), record_bytes);
         assert!(cut.is_err() && record.exists(), "{cut:?}");
+    }
+
+    /// A record that is there and cannot be read says nothing of its session, and its name says
+    /// whether that session runs. One that does is an error naming the record, which stays where it
+    /// is; one that ended is reclaimed, so it cannot block the registry for good. A record gone
+    /// since it was listed is a session that ended.
+    #[test]
+    fn a_record_that_cannot_be_read_is_an_error_while_its_session_runs() {
+        let dir = TmpDir::new();
+        let reg = Registry::at(dir.path());
+        let runtime = SessionRuntime::Project;
+        let me = Session::current(PathBuf::from("/work/live"), Kind::Run, runtime).unwrap();
+        let live = reg.register(&me).unwrap();
+        let listed = |dir: &Path| std::fs::read_dir(dir);
+        let failing = |kind: io::ErrorKind| move |_: &Path| Err(io::Error::from(kind));
+        for prune in [false, true] {
+            let unread = reg.scan_read_by(prune, listed, failing(io::ErrorKind::PermissionDenied));
+            let e = unread.expect_err("the session runs and its record was not read");
+            assert!(e.to_string().contains(&*live.to_string_lossy()), "{e}");
+            assert!(live.exists(), "the record of a running session is kept");
+        }
+        let gone = reg.scan_read_by(true, listed, failing(io::ErrorKind::NotFound));
+        assert!(gone.is_ok_and(|(live, pruned)| live.is_empty() && pruned == 0));
+        std::fs::remove_file(&live).unwrap();
+
+        // Ended: its pid names nothing, or names a process that started at another time.
+        for (pid, ticks) in [(PID_ABOVE_CEILING, 1), (me.pid, me.start_ticks + 1)] {
+            let dead = session_at("/work/gone", pid, ticks, Kind::Run);
+            let record = reg.register(&dead).unwrap();
+            let ended = reg.scan_read_by(true, listed, failing(io::ErrorKind::PermissionDenied));
+            assert!(ended.is_ok_and(|(live, pruned)| live.is_empty() && pruned == 1));
+            assert!(!record.exists(), "a session that ended leaves no record");
+        }
+    }
+
+    /// What fails to be looked at is not taken for something that is no record: a path whose type
+    /// cannot be told is an error, as a file that cannot be read is, where a directory is neither.
+    #[test]
+    fn a_record_whose_type_cannot_be_told_is_not_taken_for_no_record() {
+        let dir = TmpDir::new();
+        let file = dir.join("rec");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(record_bytes(&file).unwrap(), Some(b"x".to_vec()));
+        assert_eq!(record_bytes(dir.path()).unwrap(), None);
+        let under_a_file = record_bytes(&file.join("rec"));
+        assert!(under_a_file.is_err(), "{under_a_file:?}");
+        // A regular file whose first read fails, whoever reads it.
+        let unreadable = record_bytes(Path::new("/proc/self/mem"));
+        assert!(unreadable.is_err(), "{unreadable:?}");
     }
 
     #[test]

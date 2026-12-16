@@ -398,10 +398,10 @@ fn inline_flake_gcroot_names(packages: &[crate::config::Package]) -> Vec<String>
 /// registry is consulted first. The unreadable case is the point of this function: the check used
 /// to be `if let Ok(sessions) = …`, which turned "I cannot tell you what is running" into "nothing
 /// is running" and let the sweep proceed unguarded against a live cage. Not being able to read the
-/// registry is not evidence that it is empty, so it refuses, as it does on a listing cut short,
-/// which `Registry::scan` reports as an error rather than as fewer sessions. A missing `sessions/`
-/// directory is not an error there (it lists empty), so this cannot refuse on a cold data
-/// directory.
+/// registry is not evidence that it is empty, so it refuses, as it does on a listing cut short or
+/// on a running session's record that cannot be read, which `Registry::scan` reports as an error
+/// rather than as fewer sessions. A missing `sessions/` directory is not an error there (it lists
+/// empty), so this cannot refuse on a cold data directory.
 fn gc_live_session_refusal(
     listed: std::io::Result<Vec<crate::session::Session>>,
     project: &Path,
