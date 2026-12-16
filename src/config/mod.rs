@@ -3897,7 +3897,7 @@ struct EntryTables<'a> {
     flakes: &'a BTreeMap<String, schema::RawInlineFlake>,
     /// The package sources, each by the name of its table.
     fetched: [(
-        load::Folded,
+        load::ResolverTable,
         &'static str,
         &'a BTreeMap<String, schema::RawResolve>,
     ); 4],
@@ -3999,7 +3999,7 @@ fn warn_unknown_entry_keys(
     }
     for (field, table, entries) in &tables.fetched {
         for (name, entry) in *entries {
-            let source = folded.label(source, *field, name);
+            let source = folded.label(source, field(load::ResolverField::Unknown), name);
             report(&source, &under_table(&[table, name]), &entry.rest);
         }
     }

@@ -17056,6 +17056,13 @@ fn a_tool_is_replaced_by_name_over_every_table() {
                 format!("{label}:high"),
                 "",
             ),
+            // A table with no `resolve` dresses the source below rather than declaring one.
+            (
+                low.clone(),
+                format!("[{label}.x]\nlibs = [\"gtk3\"]\n"),
+                format!("{label}:low gtk3"),
+                "",
+            ),
             (low, line(url), format!("{url} zlib"), ""),
             (bare, line(url), url.to_string(), ""),
             (
@@ -17073,7 +17080,18 @@ fn a_tool_is_replaced_by_name_over_every_table() {
         ]);
         if label != "binary" {
             let low = line(&format!("{label}:resolve")) + &table(label, "low", "main = \"bin/x\"");
-            cases.push((low, line(url), format!("{url} bin/x"), ""));
+            cases.push((low.clone(), line(url), format!("{url} bin/x"), ""));
+            let decor = format!("[{label}.x]\nlibs = [\"gtk3\"]\n");
+            cases.push((
+                low.clone(),
+                decor.clone(),
+                format!("{label}:low gtk3 bin/x"),
+                "",
+            ));
+            cases.push((low, line(url) + &decor, format!("{url} gtk3 bin/x"), ""));
+            let low = line(&format!("{label}:resolve")) + &table(label, "low", libs);
+            let decor = format!("[{label}.x]\nmain = \"bin/y\"\n");
+            cases.push((low, decor, format!("{label}:low zlib bin/y"), ""));
         }
     }
     for (low, high, stands, said) in cases {
@@ -17110,6 +17128,115 @@ fn a_tool_is_replaced_by_name_over_every_table() {
                     app.warnings.len() == 1 && app.warnings[0].contains(said),
                     "{what}"
                 ),
+            }
+        }
+    }
+}
+
+/// A resolver table an app writes over its bundle's holds fields of both files, and a warning about
+/// one names the file that wrote it: the bundle for its `resolve`, its `main` and a key sbx does
+/// not know, the app for its `libs` and for the table, which is the one on top.
+#[test]
+fn a_field_of_a_resolver_table_is_named_by_the_file_that_wrote_it() {
+    use crate::testutil::{EnvVar, TmpDir, env_lock};
+    let _lock = env_lock();
+    let (cfg_home, data, state, proj) =
+        (TmpDir::new(), TmpDir::new(), TmpDir::new(), TmpDir::new());
+    let _cfg = EnvVar::set("XDG_CONFIG_HOME", cfg_home.path());
+    let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+    let _state = EnvVar::set("XDG_STATE_HOME", state.path());
+    let sbx = cfg_home.path().join("sbx");
+    for dir in ["apps", "bundles"] {
+        std::fs::create_dir_all(sbx.join(dir)).unwrap();
+    }
+    let (bundle, app) = ("bundle `b`: ", "apps/p.toml: ");
+    for label in ["tarball", "deb", "appimage"] {
+        let calls = format!("[packages]\nx = \"{label}:resolve\"\n");
+        let fixed = "[packages]\nx = \"nix:y\"\n".to_string();
+        for (packages, low, high, named) in [
+            (
+                &calls,
+                "resolve = [\"\"]",
+                "libs = [\"gtk3\"]",
+                vec![(bundle, "`resolve`")],
+            ),
+            (
+                &calls,
+                "libs = [\"zlib\"]",
+                "main = \"bin/y\"",
+                vec![(app, "`resolve`")],
+            ),
+            (
+                &calls,
+                "resolve = [\"low\"]\nmain = \"/x\"",
+                "libs = [\"gtk3\"]",
+                vec![(bundle, "ignoring `main`")],
+            ),
+            (
+                &calls,
+                "resolve = [\"low\"]\nlibs = [\"a b\"]",
+                "main = \"bin/y\"",
+                vec![(bundle, "library attribute `a b`")],
+            ),
+            (
+                &calls,
+                "resolve = [\"low\"]",
+                "libs = [\"a b\"]",
+                vec![(app, "library attribute `a b`")],
+            ),
+            (
+                &calls,
+                "resolve = [\"low\"]",
+                "main = \"/x\"",
+                vec![(app, "ignoring `main`")],
+            ),
+            (
+                &calls,
+                "resolve = [\"low\"]\nmian = \"x\"",
+                "libs = [\"gtk3\"]",
+                vec![(bundle, "`mian`")],
+            ),
+            (
+                &calls,
+                "resolve = [\"low\"]\nmian = \"x\"",
+                "lisb = [\"gtk3\"]",
+                vec![(app, "`lisb`")],
+            ),
+            // The app writes no table: the bundle's is the one with no `resolve`.
+            (&calls, "libs = [\"zlib\"]", "", vec![(bundle, "`resolve`")]),
+            // The bundle calls for no resolver, and its package is not one `libs` dresses.
+            (
+                &fixed,
+                "resolve = [\"low\"]",
+                "libs = [\"gtk3\"]",
+                vec![(bundle, "no matching"), (app, "is a `nix` package")],
+            ),
+        ] {
+            let table = |body: &str| format!("[{label}.x]\n{body}\n");
+            std::fs::write(
+                sbx.join("bundles/b.toml"),
+                format!("{packages}{}", table(low)),
+            )
+            .unwrap();
+            let high_table = if high.is_empty() {
+                String::new()
+            } else {
+                table(high)
+            };
+            let own = format!("cmd = [\"true\"]\nuse = [\"b\"]\n{high_table}");
+            std::fs::write(sbx.join("apps/p.toml"), own).unwrap();
+            let resolved = crate::config::load(proj.path());
+            let warnings = &resolved.apps["p"].warnings;
+            for (whose, said) in named {
+                assert!(
+                    warnings
+                        .iter()
+                        .any(|w| w.starts_with(whose) && w.contains(said))
+                        && !warnings
+                            .iter()
+                            .any(|w| !w.starts_with(whose) && w.contains(said)),
+                    "{label}: {low} under {high}: {warnings:#?}"
+                );
             }
         }
     }

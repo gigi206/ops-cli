@@ -460,6 +460,12 @@ operator. No package of the pinned nixpkgs is named with one, so nothing you can
 reach; the drop is warned about by name, which the build's own `syntax error` would not have been.
 `libs` is a [trusted-only](../concepts/trust) field, like the package it decorates.
 
+The package may come from a [bundle](bundles) the app uses. An app's `[deb.<name>]` with no
+`resolve` replaces the `libs` or the `main` it writes and keeps the rest of the bundle's table,
+its `resolve` command included, so adding a library does not mean copying the command. One that
+has a `resolve` replaces the bundle's table whole. The same holds for `[tarball.<name>]`,
+`[appimage.<name>]` and `[binary.<name>]`, and for a later bundle over an earlier one.
+
 The wrapper also points `GST_PLUGIN_SYSTEM_PATH_1_0` at every input's `lib/gstreamer-1.0`, so a
 WebKit app that declares the GStreamer packages above actually finds their elements (they are
 `dlopen`'d, so `LD_LIBRARY_PATH` alone never resolves them).

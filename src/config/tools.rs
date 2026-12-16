@@ -221,13 +221,14 @@ pub(super) fn apply_tools(
     let appimage_resolve: fn(Vec<String>) -> Backend =
         |command| Backend::AppImageResolve { command };
     let binary_resolve: fn(Vec<String>) -> Backend = |command| Backend::BinaryResolve { command };
+    let tarball_field: load::ResolverTable = load::Folded::Tarball;
     let backends = [
         (
             tarball,
             TARBALL_RESOLVE_SENTINEL,
             "tarball",
             tarball_resolve,
-            load::Folded::Tarball,
+            tarball_field,
         ),
         (
             deb,
@@ -380,7 +381,7 @@ fn apply_prebuilt_decor(
     folded: &load::FoldOrigin,
     tables: &BTreeMap<String, RawResolve>,
     label: &str,
-    field: load::Folded,
+    field: load::ResolverTable,
     protect_trusted: bool,
     state: TrustState,
 ) {
@@ -388,7 +389,12 @@ fn apply_prebuilt_decor(
         if raw.libs.is_empty() && raw.main.is_empty() {
             continue;
         }
-        let origin = folded.label(source, field, name);
+        let wrote = |part: load::ResolverField| folded.label(source, field(part), name);
+        let (of_libs, of_main) = (
+            wrote(load::ResolverField::Libs),
+            wrote(load::ResolverField::Main),
+        );
+        let origin = wrote(load::ResolverField::Table);
         let source: &str = &origin;
         // One word for both fields in every message below, so a table carrying the two is not
         // reported twice under two names for the same mistake.
@@ -448,11 +454,11 @@ fn apply_prebuilt_decor(
         for attr in raw.libs.iter().cloned() {
             if !is_valid_attr(&attr) {
                 warnings.push(format!(
-                    "{source}: ignoring invalid library attribute `{attr}` in {table}"
+                    "{of_libs}: ignoring invalid library attribute `{attr}` in {table}"
                 ));
             } else if !is_bare_nix_attr(&attr) {
                 warnings.push(format!(
-                    "{source}: ignoring library attribute `{attr}` in {table} — this list \
+                    "{of_libs}: ignoring library attribute `{attr}` in {table} — this list \
                      is written into the generated derivation, where nix reads its `+` as the \
                      addition operator rather than as part of a name"
                 ));
@@ -470,14 +476,14 @@ fn apply_prebuilt_decor(
         // and ignored: a field that silently does nothing reads as a setting that did not work.
         if label == "binary" {
             warnings.push(format!(
-                "{source}: ignoring `main` in {table} — a `binary:` download is the \
+                "{of_main}: ignoring `main` in {table} — a `binary:` download is the \
                  program, so there is no archive to name a file in"
             ));
             continue;
         }
         if !is_safe_archive_path(&raw.main) {
             warnings.push(format!(
-                "{source}: ignoring `main` in {table} — `{}` is not a plain relative path \
+                "{of_main}: ignoring `main` in {table} — `{}` is not a plain relative path \
                  inside the archive (no leading `/`, no `..`, and only letters, digits and \
                  `. _ - + /`), and it is written into the generated derivation's shell",
                 raw.main
@@ -534,7 +540,7 @@ pub(super) fn apply_resolvers(
     protect_trusted: bool,
     sentinel: &str,
     label: &str,
-    field: load::Folded,
+    field: load::ResolverTable,
     make_backend: fn(Vec<String>) -> Backend,
 ) {
     // Which sentinels actually have a `[<label>.<name>]` table (valid or not) — so the no-table
@@ -542,7 +548,12 @@ pub(super) fn apply_resolvers(
     // was present but rejected above.
     let table_names: BTreeSet<String> = tables.keys().cloned().collect();
     for (name, raw) in tables {
-        let origin = folded.label(source, field, &name);
+        // What is wrong with a `resolve` is the file's that wrote it, and its absence the table's.
+        let part = match raw.resolve.is_empty() {
+            true => load::ResolverField::Table,
+            false => load::ResolverField::Resolve,
+        };
+        let origin = folded.label(source, field(part), &name);
         let source: &str = &origin;
         let table = super::table_header(label, &name);
         if !resolve_names.contains(&name) {

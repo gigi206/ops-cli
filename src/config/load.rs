@@ -754,15 +754,16 @@ pub(crate) fn entry_source<'a>(
 
 /// A field of an app that a bundle's entries fold into ([`fold_bundle_into_app`]), by which
 /// [`FoldOrigin`] files an entry: by its name in a table, by its text in a list ([`group_key`]
-/// for a `shared_credential` group).
+/// for a `shared_credential` group). A resolver table is filed by its fields, which two files may
+/// each write some of ([`fold_resolver_tables`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Folded {
     Package,
     Flake,
-    Tarball,
-    Deb,
-    AppImage,
-    Binary,
+    Tarball(ResolverField),
+    Deb(ResolverField),
+    AppImage(ResolverField),
+    Binary(ResolverField),
     Open,
     Service,
     Env,
@@ -772,6 +773,45 @@ pub(crate) enum Folded {
     Mute,
     SharedCredential,
     Reserve,
+}
+
+/// The table of one backend, as the [`Folded`] that files a field of it: `Folded::Deb`.
+pub(crate) type ResolverTable = fn(ResolverField) -> Folded;
+
+/// A field of a resolver table (`[deb.<name>]` and its three siblings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ResolverField {
+    /// The table itself, whichever field it holds.
+    Table,
+    Resolve,
+    Libs,
+    Main,
+    /// The keys sbx does not know.
+    Unknown,
+}
+
+impl ResolverField {
+    const ALL: [Self; 5] = [
+        Self::Table,
+        Self::Resolve,
+        Self::Libs,
+        Self::Main,
+        Self::Unknown,
+    ];
+
+    /// Whether this field is read from `table` when another of the same name is folded under it
+    /// ([`fold_resolver_tables`]): every field is when it has a `resolve`, and only those it writes
+    /// when it has none.
+    fn is_set_by(self, table: &schema::RawResolve) -> bool {
+        !table.resolve.is_empty()
+            || match self {
+                Self::Table => true,
+                Self::Resolve => false,
+                Self::Libs => !table.libs.is_empty(),
+                Self::Main => !table.main.is_empty(),
+                Self::Unknown => !table.rest.is_empty(),
+            }
+    }
 }
 
 /// Which bundle each entry of an app came from, where the fold put it there
@@ -805,13 +845,9 @@ impl FoldOrigin {
     /// bundle takes a key of a table, and the first bundle to write an entry of a list keeps it,
     /// since the fold drops the repeats after it.
     fn absorb(&mut self, name: &str, bundle: &RawBundle) {
-        let tables: [(Folded, Vec<&String>); 10] = [
+        let tables: [(Folded, Vec<&String>); 6] = [
             (Folded::Package, bundle.packages.keys().collect()),
             (Folded::Flake, bundle.flakes.keys().collect()),
-            (Folded::Tarball, bundle.tarball.keys().collect()),
-            (Folded::Deb, bundle.deb.keys().collect()),
-            (Folded::AppImage, bundle.appimage.keys().collect()),
-            (Folded::Binary, bundle.binary.keys().collect()),
             (Folded::Open, bundle.open.keys().collect()),
             (Folded::Service, bundle.service.keys().collect()),
             (Folded::Env, bundle.env.keys().collect()),
@@ -820,6 +856,21 @@ impl FoldOrigin {
         for (field, keys) in tables {
             for key in keys {
                 self.0.insert((field, key.clone()), name.to_string());
+            }
+        }
+        let resolvers: [(ResolverTable, _); 4] = [
+            (Folded::Tarball, &bundle.tarball),
+            (Folded::Deb, &bundle.deb),
+            (Folded::AppImage, &bundle.appimage),
+            (Folded::Binary, &bundle.binary),
+        ];
+        for (of, tables) in resolvers {
+            for (key, table) in tables {
+                for field in ResolverField::ALL {
+                    if field.is_set_by(table) {
+                        self.0.insert((of(field), key.clone()), name.to_string());
+                    }
+                }
             }
         }
         let lists = [
@@ -861,13 +912,16 @@ fn declares(app: &RawApp, field: Folded, key: &str) -> bool {
     let listed = |list: fn(&NetworkTable) -> &Vec<String>| {
         network.is_some_and(|table| list(table).iter().any(|entry| entry == key))
     };
+    let set = |tables: &BTreeMap<String, schema::RawResolve>, field: ResolverField| {
+        tables.get(key).is_some_and(|table| field.is_set_by(table))
+    };
     match field {
         Folded::Package => app.packages.contains_key(key),
         Folded::Flake => app.flakes.contains_key(key),
-        Folded::Tarball => app.tarball.contains_key(key),
-        Folded::Deb => app.deb.contains_key(key),
-        Folded::AppImage => app.appimage.contains_key(key),
-        Folded::Binary => app.binary.contains_key(key),
+        Folded::Tarball(of) => set(&app.tarball, of),
+        Folded::Deb(of) => set(&app.deb, of),
+        Folded::AppImage(of) => set(&app.appimage, of),
+        Folded::Binary(of) => set(&app.binary, of),
         Folded::Open => app.open.contains_key(key),
         Folded::Service => app.service.contains_key(key),
         Folded::Env => app.env.contains_key(key),
@@ -2461,6 +2515,36 @@ fn yield_tools(
     }
 }
 
+/// Folds the resolver tables `lower` under those of `tables`. One that has a `resolve` declares
+/// where its package is found, and stands over its namesake whole, as the other's `libs` and `main`
+/// dress another declaration. One that has none only dresses the package, as a layer's does over
+/// the layer below ([`super::tools::apply_tools`]), so it takes from its namesake each field it
+/// does not write. [`FoldOrigin`] files the fields by the same rule ([`ResolverField::is_set_by`]).
+fn fold_resolver_tables(
+    tables: &mut BTreeMap<String, schema::RawResolve>,
+    lower: BTreeMap<String, schema::RawResolve>,
+) {
+    for (name, under) in lower {
+        let Some(table) = tables.get_mut(&name) else {
+            tables.insert(name, under);
+            continue;
+        };
+        if !table.resolve.is_empty() {
+            continue;
+        }
+        table.resolve = under.resolve;
+        if table.libs.is_empty() {
+            table.libs = under.libs;
+        }
+        if table.main.is_empty() {
+            table.main = under.main;
+        }
+        if table.rest.is_empty() {
+            table.rest = under.rest;
+        }
+    }
+}
+
 /// Merge `higher` onto `acc` with `higher` winning per key — the "a later `use` entry overrides an
 /// earlier one" half of the fold. A tool is won by name over every table ([`yield_tools`]).
 fn absorb_bundle(acc: &mut RawBundle, higher: RawBundle, notes: &mut Vec<String>) {
@@ -2484,10 +2568,15 @@ fn absorb_bundle(acc: &mut RawBundle, higher: RawBundle, notes: &mut Vec<String>
     );
     acc.service.extend(higher.service);
     acc.flakes.extend(higher.flakes);
-    acc.tarball.extend(higher.tarball);
-    acc.deb.extend(higher.deb);
-    acc.appimage.extend(higher.appimage);
-    acc.binary.extend(higher.binary);
+    for (into, over) in [
+        (&mut acc.tarball, higher.tarball),
+        (&mut acc.deb, higher.deb),
+        (&mut acc.appimage, higher.appimage),
+        (&mut acc.binary, higher.binary),
+    ] {
+        let under = std::mem::replace(into, over);
+        fold_resolver_tables(into, under);
+    }
     if let Some(secret) = higher.secret {
         match acc.secret.as_mut() {
             Some(base) => {
@@ -2559,18 +2648,10 @@ fn fold_bundle_into_app(
     for (k, v) in acc.flakes {
         app.flakes.entry(k).or_insert(v);
     }
-    for (k, v) in acc.tarball {
-        app.tarball.entry(k).or_insert(v);
-    }
-    for (k, v) in acc.deb {
-        app.deb.entry(k).or_insert(v);
-    }
-    for (k, v) in acc.appimage {
-        app.appimage.entry(k).or_insert(v);
-    }
-    for (k, v) in acc.binary {
-        app.binary.entry(k).or_insert(v);
-    }
+    fold_resolver_tables(&mut app.tarball, acc.tarball);
+    fold_resolver_tables(&mut app.deb, acc.deb);
+    fold_resolver_tables(&mut app.appimage, acc.appimage);
+    fold_resolver_tables(&mut app.binary, acc.binary);
     if let Some(secret) = acc.secret {
         match app.secret.as_mut() {
             Some(own) => {
