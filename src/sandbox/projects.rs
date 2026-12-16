@@ -455,6 +455,9 @@ struct ProjectShowView {
     store_roots: StoreRootsView,
     mise_tools: Vec<ProjToolView>,
     unbuilt: Vec<UnbuiltView>,
+    /// The files the project's declarations are read from that could not be read, each with why:
+    /// what they declare is unknown, so `unbuilt` may not be all of it.
+    unread: Vec<String>,
     /// Whether the project directory still exists, so its declared config could be read (a dead tree
     /// shows realized state only — there is nothing left to compare against).
     config_available: bool,
@@ -467,8 +470,6 @@ struct ProjectShowView {
 /// **not** built yet (an untrusted one flagged `withheld`). Read-only: no sandbox, no nix, no
 /// network. The counterpart of `sbx app show` for a project rather than an app.
 pub(crate) fn projects_show(id: &str, json: bool, pal: &crate::style::Palette) -> ExitCode {
-    use crate::config::Backend;
-
     let layout = match crate::layout_or_fail() {
         Ok(l) => l,
         Err(code) => return code,
@@ -487,8 +488,7 @@ pub(crate) fn projects_show(id: &str, json: bool, pal: &crate::style::Palette) -
         ));
         return ExitCode::from(2);
     }
-    let data = layout.data_dir();
-    let dir = data.join("projects").join(id);
+    let dir = layout.data_dir().join("projects").join(id);
     if !is_runtime_tree(&dir) {
         crate::diag::error(&format!(
             "sbx projects show: no runtime tree `{}` — run `sbx projects list` to see them.",
@@ -497,21 +497,40 @@ pub(crate) fn projects_show(id: &str, json: bool, pal: &crate::style::Palette) -
         // A name that names nothing is a usage error, the exit every verb gives it.
         return ExitCode::from(2);
     }
+    let view = match project_show(&layout, id, &dir) {
+        Ok(view) => view,
+        Err(code) => return code,
+    };
+    if json {
+        if let Err(code) = crate::print_json("projects show", &view) {
+            return code;
+        }
+        return ExitCode::SUCCESS;
+    }
+    crate::cli::print_document(&render_project_show(&view, pal));
+    ExitCode::SUCCESS
+}
 
-    let live_ids = registry_or_note(
-        super::launch::session_housekeeping(&layout),
-        "projects show",
-    );
-    let class = super::gc::classify_tree(&dir, live_ids.as_ref());
+/// What [`projects_show`] shows of tree `id`, whose directory is `dir`. An error is already said.
+fn project_show(
+    layout: &crate::store::Layout,
+    id: &str,
+    dir: &Path,
+) -> Result<ProjectShowView, ExitCode> {
+    use crate::config::Backend;
+
+    let data = layout.data_dir();
+    let live_ids = registry_or_note(super::launch::session_housekeeping(layout), "projects show");
+    let class = super::gc::classify_tree(dir, live_ids.as_ref());
 
     // One walk for all three figures: the seeded store paths and `home` are inside the tree, so
     // sizing them separately visited every one of their inodes twice. The store part is its seeded
     // paths alone ([`super::gc::seeded_store`]); the store's own database and roots under `nix/var`
     // are the tree's, and land in `other`.
     let (total, parts) = super::gc::tree_usage_parts(
-        &dir,
+        dir,
         &[
-            super::gc::seeded_store(&dir),
+            super::gc::seeded_store(dir),
             dir.join("home"),
             dir.join("apps"),
         ],
@@ -527,9 +546,9 @@ pub(crate) fn projects_show(id: &str, json: bool, pal: &crate::style::Palette) -
     // what was built into it; where it was copied, every byte is the tree's.
     // One probe for both figures: the shared store's names are read once, and the built-here paths
     // walked once.
-    let reclaim = super::gc::Reclaim::for_layout(&layout);
-    let store_built_here_bytes = reclaim.built_here(&dir);
-    let own_bytes = reclaim.given_figures(&dir, total_bytes, store_bytes, store_built_here_bytes);
+    let reclaim = super::gc::Reclaim::for_layout(layout);
+    let store_built_here_bytes = reclaim.built_here(dir);
+    let own_bytes = reclaim.given_figures(dir, total_bytes, store_bytes, store_built_here_bytes);
 
     // Realized signals, read once from the tree.
     let gcroots = match super::inspect::gcroot_names(data, id) {
@@ -541,14 +560,14 @@ pub(crate) fn projects_show(id: &str, json: bool, pal: &crate::style::Palette) -
                 "sbx projects show: {e}, so what tree `{}` has built cannot be shown",
                 crate::diag::visible(id)
             ));
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     };
     let gcroot_set: std::collections::BTreeSet<&str> = gcroots.iter().map(String::as_str).collect();
-    let tools_locked = super::inspect::nix_tools_locked(&dir);
+    let tools_locked = super::inspect::nix_tools_locked(dir);
     let home_tools = super::inspect::mise_installed(&dir.join("home"));
     let nixpkgs =
-        super::inspect::nixpkgs_pin(&dir, data).map(|(source, rev, per_project)| NixpkgsView {
+        super::inspect::nixpkgs_pin(dir, data).map(|(source, rev, per_project)| NixpkgsView {
             source,
             rev,
             per_project,
@@ -594,8 +613,11 @@ pub(crate) fn projects_show(id: &str, json: bool, pal: &crate::style::Palette) -
         .map(Path::is_dir)
         .unwrap_or(false);
     let mut unbuilt = Vec::new();
+    let mut unread = Vec::new();
     if let Some(ppath) = class.project_path.as_deref().filter(|p| p.is_dir()) {
         let resolved = crate::config::load(ppath);
+        // Folded: the global config's reason keeps the parser's drawing, over several lines.
+        unread.extend(resolved.unread_layers().map(crate::diag::one_line));
         for pkg in &resolved.packages {
             let realized = match &pkg.backend {
                 Backend::Mise(token) => home_tools.iter().any(|t| t.is(token)),
@@ -634,6 +656,19 @@ pub(crate) fn projects_show(id: &str, json: bool, pal: &crate::style::Palette) -
         if let Some(mise) = resolved.mise.as_ref() {
             let mise_trusted = mise.state == crate::trust::TrustState::Trusted;
             let declared = super::nixhub::parse_nix_tools(&mise.files);
+            unread.extend(
+                declared
+                    .unparsed
+                    .iter()
+                    .map(|file| format!("{file}: cannot be read as a mise file")),
+            );
+            // No file travels when one the project's trust covers could not be read.
+            if mise.files.is_empty() {
+                unread.push(format!(
+                    "{}: left unread, as the trust of the project cannot be verified",
+                    mise.name
+                ));
+            }
             for tool in &declared.nix {
                 if !tools_locked.contains_key(&tool.pkg) {
                     unbuilt.push(UnbuiltView {
@@ -655,7 +690,7 @@ pub(crate) fn projects_show(id: &str, json: bool, pal: &crate::style::Palette) -
         }
     }
 
-    let view = ProjectShowView {
+    Ok(ProjectShowView {
         id: id.to_string(),
         state: class.state.label(),
         project,
@@ -671,17 +706,9 @@ pub(crate) fn projects_show(id: &str, json: bool, pal: &crate::style::Palette) -
         store_roots,
         mise_tools,
         unbuilt,
+        unread,
         config_available,
-    };
-
-    if json {
-        if let Err(code) = crate::print_json("projects show", &view) {
-            return code;
-        }
-        return ExitCode::SUCCESS;
-    }
-    crate::cli::print_document(&render_project_show(&view, pal));
-    ExitCode::SUCCESS
+    })
 }
 
 /// Render the `sbx projects show` model — a pure presenter (every color span is empty under a
@@ -796,13 +823,15 @@ fn render_project_show(v: &ProjectShowView, pal: &crate::style::Palette) -> Stri
             "project path unknown"
         };
         let _ = writeln!(s, "  {dim}({why} — showing realized state only){r}");
-    } else if v.unbuilt.is_empty() {
+    } else if v.unbuilt.is_empty() && v.unread.is_empty() {
         let _ = writeln!(
             s,
             "  declared: {ok}all declared packages/tools are built{r}"
         );
     } else {
-        let _ = writeln!(s, "  declared but not built:");
+        if !v.unbuilt.is_empty() {
+            let _ = writeln!(s, "  declared but not built:");
+        }
         for u in &v.unbuilt {
             let (tag, hue) = if u.withheld {
                 ("withheld (untrusted — run `sbx trust`)", warn)
@@ -818,6 +847,12 @@ fn render_project_show(v: &ProjectShowView, pal: &crate::style::Palette) -> Stri
                 u.kind,
                 crate::diag::visible(&u.locator)
             );
+        }
+        if !v.unread.is_empty() {
+            let _ = writeln!(s, "  not read, so what is declared there is unknown:");
+        }
+        for file in &v.unread {
+            let _ = writeln!(s, "    {warn}{}{r}", crate::diag::visible(file));
         }
     }
     s
@@ -1582,6 +1617,7 @@ mod projects_show_tests {
             store_roots: StoreRootsView::default(),
             mise_tools: vec![],
             unbuilt: vec![],
+            unread: vec![],
             config_available: true,
         }
     }
@@ -1655,6 +1691,110 @@ mod projects_show_tests {
                 "{state}: {text}"
             );
         }
+    }
+
+    /// A file the project's declarations are read from, and that could not be read, is named, and
+    /// nothing is said to be all built: what it declares is unknown, not nothing. What the other
+    /// files declare is still listed beside it. One row per file and per way of not reading it.
+    #[test]
+    fn a_declaration_file_that_cannot_be_read_is_not_taken_for_an_empty_one() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        use std::os::unix::fs::PermissionsExt;
+        let root = TmpDir::new();
+        let _lock = env_lock();
+        let _data = EnvVar::set("SBX_DATA_DIR", root.join("data"));
+        let _config = EnvVar::set("XDG_CONFIG_HOME", root.join("config"));
+        let _state = EnvVar::set("XDG_STATE_HOME", root.join("state"));
+        let layout = crate::store::Layout::from_env().expect("a layout under the fixture root");
+        let global = root.join("config/sbx/sbx.toml");
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        let not_toml = "cannot be read as a mise file";
+        let unsafe_file = "mise.toml: left unread, as the trust of the project cannot be verified";
+        let no_project = "the project config exists but cannot be read: ";
+        let no_global = "the global config exists but cannot be read: ";
+        type Row<'a> = (&'a str, &'a [u8], &'a str, &'a [u8], u32, &'a [&'a str]);
+        let rows: [Row; 6] = [
+            ("", b"", "mise.toml", b"[tools]\n", 0o644, &[]),
+            (
+                "",
+                b"",
+                "mise.toml",
+                b"[tools\n",
+                0o644,
+                &["mise.toml: ", not_toml],
+            ),
+            (
+                "",
+                b"",
+                ".tool-versions",
+                b"fd 1\n\xff 2\n",
+                0o644,
+                &[".tool-versions: ", not_toml],
+            ),
+            ("", b"", "mise.toml", b"[tools]\n", 0o666, &[unsafe_file]),
+            ("", b"[packages\n", "", b"", 0o644, &[no_project]),
+            ("[packages\n", b"", "", b"", 0o644, &[no_global]),
+        ];
+        let mut wrong = Vec::new();
+        for (at, (in_global, config, mise, tools, mode, named)) in rows.into_iter().enumerate() {
+            let (id, project) = (format!("{at:016x}"), root.join(&format!("project-{at}")));
+            let tree = layout.data_dir().join("projects").join(&id);
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::create_dir_all(&tree).unwrap();
+            let marker = tree.join(crate::sandbox::projectstore::PROJECT_MARKER);
+            std::fs::write(marker, project.to_str().unwrap()).unwrap();
+            std::fs::write(&global, in_global).unwrap();
+            std::fs::write(project.join(".sbx.toml"), config).unwrap();
+            if !mise.is_empty() {
+                let file = project.join(mise);
+                std::fs::write(&file, tools).unwrap();
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let view = project_show(&layout, &id, &tree).expect("the tree is shown");
+            let text = render_project_show(&view, &crate::style::Palette::plain());
+            let unread = text
+                .lines()
+                .skip_while(|l| *l != "  not read, so what is declared there is unknown:")
+                .nth(1)
+                .unwrap_or_default();
+            let whole = text.contains("all declared packages/tools are built");
+            // Nothing here is declared and not built, and a reason is one line as it reads.
+            if whole != named.is_empty()
+                || text.contains("not read") == whole
+                || !named.iter().all(|part| unread.contains(part))
+                || text.contains("declared but not built")
+                || text.contains("\\x0a")
+            {
+                wrong.push(format!("row {at}, {named:?}:\n{text}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// What could be read is listed beside what could not, and alone when everything was read.
+    #[test]
+    fn what_is_not_built_is_listed_beside_what_was_not_read() {
+        let mut view = ProjectShowView {
+            unbuilt: vec![UnbuiltView {
+                kind: "mise tool".into(),
+                locator: "jq = 1.7".into(),
+                withheld: false,
+            }],
+            unread: vec!["a\u{1b}[7m.toml: x".into(), "b.toml: y".into()],
+            ..a_view()
+        };
+        let text = render_project_show(&view, &crate::style::Palette::plain());
+        assert!(
+            text.ends_with(
+                "  declared but not built:\n    mise tool jq = 1.7  not built yet\n  \
+                 not read, so what is declared there is unknown:\n    \
+                 a\\x1b[7m.toml: x\n    b.toml: y\n"
+            ),
+            "{text}"
+        );
+        view.unread.clear();
+        let text = render_project_show(&view, &crate::style::Palette::plain());
+        assert!(text.ends_with("= 1.7  not built yet\n"), "{text}");
     }
 
     /// A link at a tree's name is not a runtime tree: `sbx projects list` does not list it, and

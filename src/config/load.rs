@@ -45,6 +45,23 @@ pub(crate) fn load(cwd: &Path) -> Resolved {
     load_scoped(cwd, Source::All)
 }
 
+/// How the refusal of a layer that is there and cannot be read begins, by which
+/// [`Resolved::unread_layers`] tells it from the refusal of one that was read.
+const UNREAD_GLOBAL: &str = "the global config exists but cannot be read";
+const UNREAD_PROJECT: &str = "the project config exists but cannot be read";
+
+impl Resolved {
+    /// The refusals of the layers that are there and could not be read. What such a layer declares
+    /// is unknown, where every other refusal is of a layer that was read: a project changed since
+    /// it was trusted declares what it declares.
+    pub(crate) fn unread_layers(&self) -> impl Iterator<Item = &str> {
+        self.refusals
+            .iter()
+            .map(String::as_str)
+            .filter(|why| why.starts_with(UNREAD_GLOBAL) || why.starts_with(UNREAD_PROJECT))
+    }
+}
+
 /// Resolve the configuration for `cwd` restricted to `source`'s layers. `load_scoped(cwd,
 /// Source::All)` is [`load()`] — the launch and full-view path; the restricted forms read fewer
 /// config files but are otherwise byte-identical (same plugins, mise gating, bind
@@ -94,9 +111,7 @@ fn load_layers(
     let mut global = if source.includes_global() {
         let (mut global, why) = read_global(&mut warnings);
         if let Some(why) = why {
-            refusals.push(format!(
-                "the global config exists but cannot be read: {why}"
-            ));
+            refusals.push(format!("{UNREAD_GLOBAL}: {why}"));
         }
         let profiles = read_profile_apps(&mut warnings);
         loaded_profiles.extend(profiles.keys().cloned());
@@ -128,10 +143,7 @@ fn load_layers(
             // Folded onto one line: the reason quotes what the file wrote (the path of the value
             // at fault spells its keys, and a quoted key may carry a line break), and the file is
             // the project's, not the user's. The global config's keeps the parser's drawing.
-            refusals.push(format!(
-                "the project config exists but cannot be read: {}",
-                crate::diag::one_line(&why)
-            ));
+            refusals.push(format!("{UNREAD_PROJECT}: {}", crate::diag::one_line(&why)));
             None
         })
     } else {
@@ -3010,6 +3022,35 @@ pub(crate) fn nothing_to_export(name: &str) -> String {
 mod tests {
     use super::*;
     use crate::testutil::TmpDir;
+
+    /// Only a layer that could not be read declares what nobody can tell. A project changed since it
+    /// was trusted is refused at launch too, and was read.
+    #[test]
+    fn an_unread_layer_is_told_from_a_refused_one_that_was_read() {
+        let _lock = crate::testutil::env_lock();
+        let root = TmpDir::new();
+        let _config = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", root.join("config"));
+        let _state = crate::testutil::EnvVar::set("XDG_STATE_HOME", root.join("state"));
+        let config = root.join(PROJECT_CONFIG);
+        std::fs::write(&config, "[packages]\njq = \"nix:jq\"\n").unwrap();
+        let store = trust::default_store_dir().expect("a trust store under the fixture root");
+        trust::trust(&store, &config).unwrap();
+        std::fs::write(&config, "[packages]\nfd = \"nix:fd\"\n").unwrap();
+        let changed = load(root.path());
+        assert!(
+            !changed.refusals.is_empty() && changed.unread_layers().next().is_none(),
+            "{:?}",
+            changed.refusals
+        );
+
+        std::fs::write(&config, "[packages\n").unwrap();
+        let unread = load(root.path());
+        let unread: Vec<_> = unread.unread_layers().collect();
+        assert!(
+            unread.len() == 1 && unread[0].contains(PROJECT_CONFIG),
+            "{unread:?}"
+        );
+    }
 
     /// What a second reading of a bundle repeats is dropped, and only that: one note more of the
     /// bundle in the same words is one fault more, and a note of the layer's own is kept whatever
