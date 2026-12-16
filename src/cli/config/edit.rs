@@ -530,6 +530,22 @@ impl LaunchRefusals {
         config::load_as(cwd, bytes, trust::TrustState::Trusted).ok()
     }
 
+    /// Whether a launch from `cwd` reads of its project config, now holding `written`, what it read
+    /// before the write, its warnings aside: the write took out something no launch read. `false`
+    /// for any other file, and for contents that cannot be told.
+    fn reads_the_same(&self, written: &str) -> bool {
+        let (true, Some(before)) = (self.project, &self.before) else {
+            return false;
+        };
+        let read = |resolved: &config::Resolved| {
+            let mut resolved = resolved.clone();
+            resolved.warnings.clear();
+            format!("{resolved:?}")
+        };
+        Self::approved(&self.cwd, written.as_bytes())
+            .is_some_and(|after| read(before) == read(&after))
+    }
+
     /// Note each refusal a launch stops on once the file holds `written` that it did not stop on
     /// before ([`Self::introduced`]), then what the write means for the layers below the file
     /// ([`Self::below`]). `key` is the key the write set, for a verb that sets one.
@@ -650,7 +666,7 @@ pub(super) fn config_list_edit(args: &[OsString], op: ListEdit) -> ExitCode {
             report_write_trust(
                 &path,
                 &key,
-                written.ignored,
+                written.ignored || (set.is_none() && launch.reads_the_same(&written.text)),
                 was_trusted,
                 trust,
                 store_dir.as_deref(),
@@ -726,7 +742,7 @@ pub(super) fn config_unset(args: &[OsString]) -> ExitCode {
             report_write_trust(
                 &path,
                 &key,
-                written.ignored,
+                written.ignored || launch.reads_the_same(&written.text),
                 was_trusted,
                 trust,
                 store_dir.as_deref(),
@@ -1446,7 +1462,8 @@ fn record_trust(
 
 /// Whether a write of `key` earns the note that it applies only once its file is trusted: a field
 /// trust gates ([`is_security_key`]), unless the write is one the load ignores (`ignored`,
-/// [`config::manage::Written::ignored`]). Such a key applies trusted or not as little as it does
+/// [`config::manage::Written::ignored`]) or a removal that changes nothing a launch reads
+/// ([`LaunchRefusals::reads_the_same`]). Such a key applies trusted or not as little as it does
 /// now: the note of the write that put it there has named it as ignored, and taking it out changes
 /// nothing a launch reads.
 fn trust_note_applies(key: &str, ignored: bool) -> bool {

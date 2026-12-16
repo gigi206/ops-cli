@@ -708,8 +708,9 @@ fn a_file_trusted_by_location_is_told_so_rather_than_given_a_marker() {
 /// applies no more once the file is trusted, and the write's own note has named it as ignored; so
 /// does a value the loader drops for its type, written over one it already dropped. A key the load
 /// reads, and a table the write creates, still wait for trust and say so. Taking a key out answers
-/// as writing it would, and prints the note the load gives what is left. `set`, `add`, `rm` and
-/// `unset` answer alike.
+/// as writing it would, and prints the note the load gives what is left; taking out what a load
+/// reads nothing of, such as an entry it leaves out whole, does not wait for trust either. `set`,
+/// `add`, `rm` and `unset` answer alike.
 #[test]
 fn a_write_the_load_ignores_is_not_said_to_wait_for_trust() {
     let state = TmpDir::new("trust");
@@ -727,6 +728,46 @@ fn a_write_the_load_ignores_is_not_said_to_wait_for_trust() {
             true,
         ),
         ("listx = [\"a\"]\n", "rm", "listx", "a", false),
+        (
+            "[task.\"a b\"]\ncmd = [\"x\"]\n",
+            "unset",
+            "task.\"a b\"",
+            "",
+            false,
+        ),
+        (
+            "[task.t]\ndescription = \"x\"\n",
+            "unset",
+            "task.t",
+            "",
+            false,
+        ),
+        ("[task.t]\ncmd = [\"x\"]\n", "unset", "task.t", "", true),
+        ("[task.t]\ncmd = [\"x\"]\n", "unset", "task.t.cmd", "", true),
+        (
+            "[service.s]\nready = { tcp = 80 }\n",
+            "unset",
+            "service.s",
+            "",
+            false,
+        ),
+        ("binds = [\"a\", \"/opt\"]\n", "rm", "binds", "a", false),
+        // An entry added where nothing is read yet waits for trust all the same: the global config
+        // may bind the broker later, and the list then applies to it.
+        (
+            "[broker.x]\nallow = [\"a\"]\n",
+            "add",
+            "broker.x.allow",
+            "b",
+            true,
+        ),
+        (
+            "[broker.x]\nallow = [\"a\", \"b\"]\n",
+            "rm",
+            "broker.x.allow",
+            "b",
+            false,
+        ),
         ("binds = [\"/opt\"]\n", "rm", "binds", "/opt", true),
         ("gpu = true\n", "set", "gpuu", "1", false),
         ("listx = [\"a\"]\n", "add", "listx", "b", false),
@@ -773,6 +814,34 @@ fn a_write_the_load_ignores_is_not_said_to_wait_for_trust() {
             );
         }
     }
+}
+
+/// The file a config verb writes may be one no launch from here reads: what a launch reads here
+/// says nothing of it, and a key taken out of it waits for trust as it would over there, even when
+/// what is left of it is what the approved project here holds.
+#[test]
+fn a_key_taken_out_of_another_project_still_waits_for_trust() {
+    let (state, proj, other) = (
+        TmpDir::new("trust"),
+        TmpDir::new("trust"),
+        TmpDir::new("trust"),
+    );
+    let cfg = other.path().join(".sbx.toml");
+    std::fs::write(&cfg, "gpu = true\nforward = [80]\n").unwrap();
+    std::fs::write(proj.path().join(".sbx.toml"), "forward = [80]\n").unwrap();
+    let run = |args: &[&str]| {
+        let out = sbx()
+            .args(args)
+            .current_dir(proj.path())
+            .env("XDG_STATE_HOME", state.path())
+            .output();
+        out.expect("spawn sbx")
+    };
+    assert!(run(&["trust", "--yes"]).status.success());
+    let out = run(&["config", "unset", "gpu", "-c", cfg.to_str().unwrap()]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("`gpu` is a security field"), "{err}");
 }
 
 /// The review says what a launch stops on once the contents are approved, and did not stop on
