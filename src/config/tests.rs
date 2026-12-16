@@ -7255,6 +7255,70 @@ fn a_trusted_project_may_still_decorate_a_baseline_package() {
     );
 }
 
+/// A layer's table replaces the fields it writes of the decoration the layer below gave a package,
+/// and leaves the other as it was.
+#[test]
+fn a_layer_replaces_only_the_decoration_it_writes() {
+    for (libs, main, kept) in [
+        (&["webkitgtk_4_1"][..], "", ("webkitgtk_4_1", "bin/low")),
+        (&[], "bin/high", ("gtk3", "bin/high")),
+        (
+            &["webkitgtk_4_1"],
+            "bin/high",
+            ("webkitgtk_4_1", "bin/high"),
+        ),
+    ] {
+        let mut global = raw_deb_libs("app", "deb:https://example.com/app.deb", &["gtk3"]);
+        global.deb.get_mut("app").unwrap().main = "bin/low".to_string();
+        let mut project = raw_deb_libs("app", "", libs);
+        project.packages.clear();
+        project.deb.get_mut("app").unwrap().main = main.to_string();
+        let r = resolve_no_plugins(global, Some((project, TrustState::Trusted)));
+        let p = pkg(&r.packages, "app").unwrap();
+        let found = (p.libs.join(" "), p.main.as_str());
+        assert_eq!((found.0.as_str(), found.1), kept, "{libs:?} {main:?}");
+    }
+}
+
+/// A decoration whose package its own layer declares and the load leaves out is not said to have
+/// none: the note that names what is wrong with the declaration is the one to act on. One that no
+/// line declares is named.
+#[test]
+fn a_decoration_of_a_package_left_out_is_not_said_to_have_none() {
+    let orphan = "ignoring `libs` in [deb.app] — no `app` in [packages]";
+    let mut undeclared = raw_deb_libs("app", "", &["gtk3"]);
+    undeclared.packages.clear();
+    let r = resolve_no_plugins(undeclared, None);
+    assert!(
+        r.warnings.len() == 1 && r.warnings[0].contains(orphan),
+        "{:?}",
+        r.warnings
+    );
+    let mut empty = raw_deb_libs("app", "", &["gtk3"]);
+    empty.packages.clear();
+    empty
+        .flakes
+        .insert("app".to_string(), RawInlineFlake::default());
+    for (raw, said) in [
+        (
+            raw_deb_libs("app", "nixpkgs:app", &["gtk3"]),
+            "ignoring package `app`",
+        ),
+        (
+            raw_deb_libs("app", DEB_RESOLVE_SENTINEL, &["gtk3"]),
+            "ignoring [deb.app]: the `resolve` command is empty",
+        ),
+        (empty, "ignoring inline flake `app`"),
+    ] {
+        let r = resolve_no_plugins(raw, None);
+        assert!(
+            r.warnings.len() == 1 && r.warnings[0].contains(said),
+            "{said}: {:?}",
+            r.warnings
+        );
+    }
+}
+
 #[test]
 fn a_deb_table_carrying_only_libs_decorates_the_package_without_a_sentinel() {
     // The shape a GTK/WebKit app needs: the package is declared the ordinary way, and its table

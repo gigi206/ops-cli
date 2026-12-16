@@ -252,6 +252,7 @@ pub(super) fn apply_tools(
             load::Folded::Binary,
         ),
     ];
+    let declared: BTreeSet<String> = packages.keys().chain(flakes.keys()).cloned().collect();
     let mut resolve_names: Vec<BTreeSet<String>> = backends
         .iter()
         .map(|(_, sentinel, _, _, _)| collect_sentinel(&packages, sentinel))
@@ -352,6 +353,7 @@ pub(super) fn apply_tools(
             source,
             folded,
             tables,
+            &declared,
             label,
             *field,
             protect_trusted,
@@ -369,10 +371,12 @@ pub(super) fn apply_tools(
 /// sentinel), so this runs once every package of this layer is in `out`. Both are interpolated into
 /// the generated derivation, so each passes a barrier of its own — a library name the same charset
 /// barrier as a `nix:` attribute, `main` a path barrier — and an invalid value is dropped on its own
-/// rather than voiding the rest. A table naming a package this layer never declared, or one whose
-/// backend is not this prebuilt backend, is warned about — both are config mistakes whose silent
-/// form would be a package built against the wrong library set, or wrapped around the wrong
-/// program.
+/// rather than voiding the rest. A field the table does not write leaves the package what the layer
+/// below decorated it with. A table naming a package no layer declared, or one whose backend is not
+/// this prebuilt backend, is warned about — both are config mistakes whose silent form would be a
+/// package built against the wrong library set, or wrapped around the wrong program. One whose
+/// package is among the `declared` of this layer, and was left out, is not: the warning about the
+/// declaration says what to mend.
 #[allow(clippy::too_many_arguments)]
 fn apply_prebuilt_decor(
     out: &mut [Package],
@@ -380,6 +384,7 @@ fn apply_prebuilt_decor(
     source: &str,
     folded: &load::FoldOrigin,
     tables: &BTreeMap<String, RawResolve>,
+    declared: &BTreeSet<String>,
     label: &str,
     field: load::ResolverTable,
     protect_trusted: bool,
@@ -405,9 +410,11 @@ fn apply_prebuilt_decor(
         };
         let table = super::table_header(label, name);
         let Some(slot) = out.iter_mut().find(|p| &p.name == name) else {
-            warnings.push(format!(
-                "{source}: ignoring {what} in {table} — no `{name}` in [packages]"
-            ));
+            if !declared.contains(name) {
+                warnings.push(format!(
+                    "{source}: ignoring {what} in {table} — no `{name}` in [packages]"
+                ));
+            }
             continue;
         };
         if slot.backend.label() != label {
@@ -466,7 +473,9 @@ fn apply_prebuilt_decor(
                 valid.push(attr);
             }
         }
-        slot.libs = valid;
+        if !raw.libs.is_empty() {
+            slot.libs = valid;
+        }
 
         if raw.main.is_empty() {
             continue;
