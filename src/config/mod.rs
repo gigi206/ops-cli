@@ -3896,11 +3896,7 @@ struct EntryTables<'a> {
     service: &'a BTreeMap<String, schema::RawService>,
     flakes: &'a BTreeMap<String, schema::RawInlineFlake>,
     /// The package sources, each by the name of its table.
-    fetched: [(
-        load::ResolverTable,
-        &'static str,
-        &'a BTreeMap<String, schema::RawResolve>,
-    ); 4],
+    fetched: [(&'static str, &'a BTreeMap<String, schema::RawResolve>); 4],
     defaults: Option<&'a schema::RawSecretDefaults>,
 }
 
@@ -3914,10 +3910,10 @@ macro_rules! entry_tables {
             service: &$raw.service,
             flakes: &$raw.flakes,
             fetched: [
-                (load::Folded::Tarball, "tarball", &$raw.tarball),
-                (load::Folded::Deb, "deb", &$raw.deb),
-                (load::Folded::AppImage, "appimage", &$raw.appimage),
-                (load::Folded::Binary, "binary", &$raw.binary),
+                ("tarball", &$raw.tarball),
+                ("deb", &$raw.deb),
+                ("appimage", &$raw.appimage),
+                ("binary", &$raw.binary),
             ],
             defaults: $raw.secret.as_ref().and_then(|s| s.defaults.as_ref()),
         }
@@ -3945,7 +3941,8 @@ impl<'a> EntryTables<'a> {
 /// effect, or is dropped, on the keys sbx knows, and a misspelled one is what changes it unseen: a
 /// bind whose `mod` asks for `"rw"` is mounted read-only.
 ///
-/// An entry a bundle brought is named by the bundle, as `folded` or its own stamp has it.
+/// An entry a bundle brought is named by the bundle, as `folded` or its own stamp has it, and so is
+/// what a bundle wrote in a package source that another file dresses.
 fn warn_unknown_entry_keys(
     warnings: &mut Vec<String>,
     source: &str,
@@ -3997,10 +3994,13 @@ fn warn_unknown_entry_keys(
         let source = folded.label(source, load::Folded::Flake, name);
         report(&source, &under_table(&["flakes", name]), &flake.rest);
     }
-    for (field, table, entries) in &tables.fetched {
+    for (table, entries) in &tables.fetched {
         for (name, entry) in *entries {
-            let source = folded.label(source, field(load::ResolverField::Unknown), name);
-            report(&source, &under_table(&[table, name]), &entry.rest);
+            let under = under_table(&[table, name]);
+            report(source, &under, &entry.rest);
+            for (bundle, unknown) in &entry.rest_of_bundles {
+                report(&load::bundle_source(bundle), &under, unknown);
+            }
         }
     }
     if let Some(defaults) = tables.defaults {

@@ -701,7 +701,7 @@ pub(crate) fn bundles() -> (BTreeMap<String, RawBundle>, Vec<String>) {
     // when a misspelling is likeliest — was never read by it: `sbx bundle` listed the stray key as
     // "a section" and said nothing was wrong with it.
     for (name, bundle) in &global.bundle {
-        warnings.extend(unread_bundle_keys(name, bundle));
+        warnings.extend(super::unknown_bundle_key_notes(bundle, name));
     }
     (global.bundle, warnings)
 }
@@ -786,18 +786,10 @@ pub(crate) enum ResolverField {
     Resolve,
     Libs,
     Main,
-    /// The keys sbx does not know.
-    Unknown,
 }
 
 impl ResolverField {
-    const ALL: [Self; 5] = [
-        Self::Table,
-        Self::Resolve,
-        Self::Libs,
-        Self::Main,
-        Self::Unknown,
-    ];
+    const ALL: [Self; 4] = [Self::Table, Self::Resolve, Self::Libs, Self::Main];
 
     /// Whether this field is read from `table` when another of the same name is folded under it
     /// ([`fold_resolver_tables`]): every field is when it has a `resolve`, and only those it writes
@@ -809,7 +801,6 @@ impl ResolverField {
                 Self::Resolve => false,
                 Self::Libs => !table.libs.is_empty(),
                 Self::Main => !table.main.is_empty(),
-                Self::Unknown => !table.rest.is_empty(),
             }
     }
 }
@@ -2192,6 +2183,19 @@ pub(super) fn expand_bundles(
                     }
                 }
             }
+            // The keys sbx does not know in a resolver table are stamped too, and moved out of the
+            // way of those the table it dresses holds: the fold merges the two tables by field.
+            for tables in [
+                &mut bundle.tarball,
+                &mut bundle.deb,
+                &mut bundle.appimage,
+                &mut bundle.binary,
+            ] {
+                for table in tables.values_mut().filter(|table| !table.rest.is_empty()) {
+                    let unknown = std::mem::take(&mut table.rest);
+                    table.rest_of_bundles.insert(name.clone(), unknown);
+                }
+            }
             // An install step does not merge like a key: two bundles each finish their own tool, so
             // both run, in the order the app named them. Collected here rather than in `acc`, which
             // is a `RawBundle` and could hold only the last one.
@@ -2502,17 +2506,19 @@ fn yield_tools(
                 continue;
             }
             match tables.get_mut(name) {
-                Some(table)
-                    if alike.is_some() && !(table.libs.is_empty() && table.main.is_empty()) =>
-                {
-                    table.resolve.clear();
-                }
+                Some(table) if alike.is_some() && dresses(table) => table.resolve.clear(),
                 _ => {
                     tables.remove(name);
                 }
             }
         }
     }
+}
+
+/// Whether `table` holds anything for a package besides the `resolve` that finds it: the `libs` and
+/// the `main` that dress it, or a key sbx does not know, which may be one of them misspelled.
+fn dresses(table: &schema::RawResolve) -> bool {
+    !(table.libs.is_empty() && table.main.is_empty() && table.rest_of_bundles.is_empty())
 }
 
 /// Folds the resolver tables `lower` under those of `tables`. One that has a `resolve` declares
@@ -2539,9 +2545,7 @@ fn fold_resolver_tables(
         if table.main.is_empty() {
             table.main = under.main;
         }
-        if table.rest.is_empty() {
-            table.rest = under.rest;
-        }
+        table.rest_of_bundles.extend(under.rest_of_bundles);
     }
 }
 

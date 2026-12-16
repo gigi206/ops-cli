@@ -6920,7 +6920,7 @@ fn raw_tarball_resolve(name: &str, command: &[&str]) -> RawConfig {
             resolve: command.iter().map(|s| s.to_string()).collect(),
             libs: Vec::new(),
             main: String::new(),
-            rest: BTreeMap::new(),
+            ..Default::default()
         },
     );
     raw
@@ -6957,7 +6957,7 @@ fn an_orphan_tarball_table_is_ignored_with_a_warning() {
             resolve: CMD.iter().map(|s| s.to_string()).collect(),
             libs: Vec::new(),
             main: String::new(),
-            rest: BTreeMap::new(),
+            ..Default::default()
         },
     );
     let r = resolve_no_plugins(raw, None);
@@ -7026,7 +7026,7 @@ fn apply_tarball_resolvers_refuses_an_untrusted_override_of_a_trusted_tool() {
                     resolve: CMD.iter().map(|s| s.to_string()).collect(),
                     libs: Vec::new(),
                     main: String::new(),
-                    rest: BTreeMap::new(),
+                    ..Default::default()
                 },
             )
         })
@@ -7069,7 +7069,7 @@ fn raw_deb_resolve(name: &str, command: &[&str]) -> RawConfig {
             resolve: command.iter().map(|s| s.to_string()).collect(),
             libs: Vec::new(),
             main: String::new(),
-            rest: BTreeMap::new(),
+            ..Default::default()
         },
     );
     raw
@@ -7101,7 +7101,7 @@ fn an_orphan_deb_table_is_ignored_with_a_warning() {
             resolve: CMD.iter().map(|s| s.to_string()).collect(),
             libs: Vec::new(),
             main: String::new(),
-            rest: BTreeMap::new(),
+            ..Default::default()
         },
     );
     let r = resolve_no_plugins(raw, None);
@@ -7123,7 +7123,7 @@ fn raw_deb_libs(name: &str, locator: &str, libs: &[&str]) -> RawConfig {
             resolve: Vec::new(),
             libs: libs.iter().map(|s| s.to_string()).collect(),
             main: String::new(),
-            rest: BTreeMap::new(),
+            ..Default::default()
         },
     );
     raw
@@ -7197,7 +7197,7 @@ fn an_untrusted_project_cannot_repatch_a_trusted_baseline_package() {
             resolve: Vec::new(),
             libs: vec!["attacker_lib".to_string()],
             main: String::new(),
-            rest: BTreeMap::new(),
+            ..Default::default()
         },
     );
 
@@ -7238,7 +7238,7 @@ fn a_trusted_project_may_still_decorate_a_baseline_package() {
             resolve: Vec::new(),
             libs: vec!["webkitgtk_4_1".to_string()],
             main: String::new(),
-            rest: BTreeMap::new(),
+            ..Default::default()
         },
     );
 
@@ -7358,7 +7358,7 @@ fn main_lands_on_the_package_and_is_refused_where_it_cannot_apply() {
             resolve: Vec::new(),
             libs: Vec::new(),
             main: main.to_string(),
-            rest: BTreeMap::new(),
+            ..Default::default()
         };
         match label {
             "binary" => raw.binary.insert(name.to_string(), entry),
@@ -7453,7 +7453,7 @@ fn an_apps_decoration_survives_the_merge_onto_the_baseline() {
             resolve: Vec::new(),
             libs: vec!["webkitgtk_4_1".to_string()],
             main: "opt/demo/demo-desktop".to_string(),
-            rest: BTreeMap::new(),
+            ..Default::default()
         },
     ))
     .collect();
@@ -7554,7 +7554,7 @@ fn an_untrusted_project_cannot_repatch_a_trusted_apps_package() {
                 resolve: Vec::new(),
                 libs: libs.iter().map(|s| s.to_string()).collect(),
                 main: String::new(),
-                rest: BTreeMap::new(),
+                ..Default::default()
             },
         ))
         .collect::<BTreeMap<_, _>>()
@@ -7603,7 +7603,7 @@ fn libs_naming_no_package_at_all_are_ignored_with_a_warning() {
             resolve: Vec::new(),
             libs: vec!["webkitgtk_4_1".to_string()],
             main: String::new(),
-            rest: BTreeMap::new(),
+            ..Default::default()
         },
     );
     let r = resolve_no_plugins(raw, None);
@@ -7660,7 +7660,7 @@ fn raw_appimage_resolve(name: &str, command: &[&str]) -> RawConfig {
             resolve: command.iter().map(|s| s.to_string()).collect(),
             libs: Vec::new(),
             main: String::new(),
-            rest: BTreeMap::new(),
+            ..Default::default()
         },
     );
     raw
@@ -7691,7 +7691,7 @@ fn an_orphan_appimage_table_is_ignored_with_a_warning() {
             resolve: CMD.iter().map(|s| s.to_string()).collect(),
             libs: Vec::new(),
             main: String::new(),
-            rest: BTreeMap::new(),
+            ..Default::default()
         },
     );
     let r = resolve_no_plugins(raw, None);
@@ -7744,7 +7744,7 @@ fn the_three_resolve_forms_coexist_as_distinct_backends() {
         resolve: CMD.iter().map(|s| s.to_string()).collect(),
         libs: Vec::new(),
         main: String::new(),
-        rest: BTreeMap::new(),
+        ..Default::default()
     };
     raw.tarball.insert("web".to_string(), cmd());
     raw.deb.insert("app".to_string(), cmd());
@@ -17051,6 +17051,107 @@ fn every_table_of_an_entry_names_the_key_it_does_not_know() {
     let unclaimed = "bundle `b`: `[secret.defaults.resolver.zz]`: no installed resolver plugin";
     let uses = &resolved.apps["uses"].warnings;
     assert!(uses.iter().any(|w| w.starts_with(unclaimed)), "{uses:#?}");
+}
+
+/// A resolver table two files dress, an app over its bundle or a bundle over an earlier one, names
+/// the keys sbx does not know in each: one the bundle misspells is not lost under the app's own. A
+/// table that is replaced whole says nothing. `sbx bundle` names every such key of a bundle, in the
+/// tables of its secrets and its tasks too, whether an app uses it or not.
+#[test]
+fn each_file_that_dresses_a_resolver_table_names_its_unknown_keys() {
+    use crate::testutil::{EnvVar, TmpDir, env_lock};
+    let _lock = env_lock();
+    let (cfg_home, data, state, proj) =
+        (TmpDir::new(), TmpDir::new(), TmpDir::new(), TmpDir::new());
+    let _cfg = EnvVar::set("XDG_CONFIG_HOME", cfg_home.path());
+    let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+    let _state = EnvVar::set("XDG_STATE_HOME", state.path());
+    let (apps, bundles) = (
+        cfg_home.path().join("sbx/apps"),
+        cfg_home.path().join("sbx/bundles"),
+    );
+    std::fs::create_dir_all(&apps).unwrap();
+    std::fs::create_dir_all(&bundles).unwrap();
+    let resolve = "resolve = [\"true\"]\n";
+    let mut failed = Vec::new();
+    for kind in ["tarball", "deb", "appimage", "binary"] {
+        let line = |source: &str| format!("[packages]\nx = \"{kind}:{source}\"\n");
+        let url = "https://a.test/x";
+        // What the first bundle, the second and the app write, and who names which key.
+        for (what, first, second, app, named) in [
+            (
+                "the app dresses the bundle's table",
+                format!("{}[{kind}.x]\n{resolve}lisb = 1\n", line("resolve")),
+                String::new(),
+                format!("[{kind}.x]\nmian = 1\nlisb = 1\n"),
+                &[
+                    ("bundle `one`", "lisb"),
+                    ("apps/p.toml", "mian"),
+                    ("apps/p.toml", "lisb"),
+                ][..],
+            ),
+            (
+                "a bundle dresses an earlier one's",
+                format!("{}[{kind}.x]\n{resolve}lisb = 1\n", line("resolve")),
+                format!("[{kind}.x]\nmian = 1\n"),
+                String::new(),
+                &[("bundle `one`", "lisb"), ("bundle `two`", "mian")],
+            ),
+            (
+                "the app replaces the bundle's",
+                format!("{}[{kind}.x]\n{resolve}lisb = 1\n", line("resolve")),
+                String::new(),
+                format!("{}[{kind}.x]\n{resolve}mian = 1\n", line("resolve")),
+                &[("apps/p.toml", "mian")],
+            ),
+            (
+                "the app's line leaves the bundle's table dressing it",
+                format!("{}[{kind}.x]\nlisb = 1\n", line(url)),
+                String::new(),
+                line("https://b.test/x"),
+                &[("bundle `one`", "lisb")],
+            ),
+        ] {
+            std::fs::write(bundles.join("one.toml"), first).unwrap();
+            std::fs::write(bundles.join("two.toml"), second).unwrap();
+            let head = "cmd = [\"true\"]\nuse = [\"one\", \"two\"]\n";
+            std::fs::write(apps.join("p.toml"), format!("{head}{app}")).unwrap();
+            let resolved = crate::config::load(proj.path());
+            let mut said: Vec<_> = resolved.apps["p"]
+                .warnings
+                .iter()
+                .filter(|w| w.contains("unknown key"))
+                .map(|w| w.split(" — ").next().unwrap_or_default().to_string())
+                .collect();
+            said.sort();
+            let mut wanted: Vec<_> = named
+                .iter()
+                .map(|(by, key)| format!("{by}: ignoring unknown key `{key}` under `[{kind}.x]`"))
+                .collect();
+            wanted.sort();
+            if said != wanted {
+                failed.push(format!("{kind}, {what}:\n  {said:?}\n  {wanted:?}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+
+    std::fs::remove_file(apps.join("p.toml")).unwrap();
+    std::fs::write(
+        bundles.join("one.toml"),
+        "top = 1\n[deb.x]\nlisb = 1\n[service.s]\ncmd = [\"true\"]\nstypo = 1\n\
+         [secret.\"h.test\"]\nfrom = \"env://A\"\nhtypo = 1\n\
+         [task.t]\ncmd = [\"true\"]\nttypo = 1\n\
+         [reserve.\"r.test\"]\nfor = [\"git\"]\nrtypo = 1\n",
+    )
+    .unwrap();
+    let (_, said) = crate::config::bundles();
+    for key in ["top", "lisb", "stypo", "htypo", "ttypo", "rtypo"] {
+        let named = said
+            .iter()
+            .filter(|w| w.starts_with(&format!("bundle `one`: ignoring unknown key `{key}`")));
+        assert_eq!(named.count(), 1, "{key}: {said:#?}");
+    }
 }
 
 /// A tool is one name over every table it is declared in: the source an app writes stands over a

@@ -1573,6 +1573,11 @@ pub(crate) struct RawResolve {
     /// Unknown keys in this table, kept so they can be reported.
     #[serde(flatten)]
     pub(crate) rest: BTreeMap<String, RawIgnored>,
+    /// The unknown keys of the bundle tables folded into this one, by the bundle that wrote them:
+    /// two files may write the same one, and each is told of its own. Filled by the fold
+    /// (`load::expand_bundles`), never read from a file.
+    #[serde(skip)]
+    pub(crate) rest_of_bundles: BTreeMap<String, BTreeMap<String, RawIgnored>>,
 }
 
 /// The `[secret]` section: a reserved `defaults` table plus one entry per destination host.

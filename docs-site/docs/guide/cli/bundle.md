@@ -56,6 +56,10 @@ values in full, because the export is the portable artifact. A bundle holds no p
 credential in any case, a `[secret]` names a *source* (`env://`, `sops://`), and the
 real value is read on the host at launch and never enters the cage.
 
+A key sbx does not know, at the top of a bundle or in one of its tables, is named in a
+warning, whether an app uses the bundle or not: a misspelled `libs` is ignored wherever it is
+read.
+
 A name that matches no bundle is an error naming what *is* declared, never a blank
 success. `export`, `import` and `rm` are reserved subcommand verbs, so a bundle named
 `export` is listable and usable in a `use` list but not resolvable by bare name here.

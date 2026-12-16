@@ -1105,7 +1105,7 @@ mod tests {
                 resolve: Vec::new(),
                 libs: vec!["libusb1".to_string(), "qt6.qtbase.out".to_string()],
                 main: String::new(),
-                rest: BTreeMap::new(),
+                ..Default::default()
             },
         );
         let name = "libs-only".to_string();
@@ -1136,7 +1136,7 @@ mod tests {
                 resolve: vec!["sh".to_string(), "-c".to_string(), "echo url".to_string()],
                 libs: vec!["webkitgtk_4_1".to_string()],
                 main: String::new(),
-                rest: BTreeMap::new(),
+                ..Default::default()
             },
         );
         let name = "both".to_string();
