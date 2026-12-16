@@ -461,6 +461,9 @@ struct ProjectShowView {
     /// The files the project's declarations are read from that could not be read, each with why:
     /// what they declare is unknown, so `unbuilt` may not be all of it.
     unread: Vec<String>,
+    /// What reading the project's configuration warned of, also written to stderr. A declaration
+    /// that is refused is named there alone, so with any of them `unbuilt` may not be all of it.
+    warnings: Vec<String>,
     /// Whether the project directory still exists, so its declared config could be read (a dead tree
     /// shows realized state only — there is nothing left to compare against).
     config_available: bool,
@@ -500,12 +503,11 @@ pub(crate) fn projects_show(id: &str, json: bool, pal: &crate::style::Palette) -
         // A name that names nothing is a usage error, the exit every verb gives it.
         return ExitCode::from(2);
     }
-    let (view, warnings) = match project_show(&layout, id, &dir) {
-        Ok(shown) => shown,
+    let view = match project_show(&layout, id, &dir) {
+        Ok(view) => view,
         Err(code) => return code,
     };
-    // An entry the load dropped is declared and will never be built, and is in no list below.
-    for w in &warnings {
+    for w in &view.warnings {
         crate::diag::warn_config(w);
     }
     if json {
@@ -518,13 +520,12 @@ pub(crate) fn projects_show(id: &str, json: bool, pal: &crate::style::Palette) -
     ExitCode::SUCCESS
 }
 
-/// What [`projects_show`] shows of tree `id`, whose directory is `dir`, and what reading its
-/// project's configuration warned of. An error is already said.
+/// What [`projects_show`] shows of tree `id`, whose directory is `dir`. An error is already said.
 fn project_show(
     layout: &crate::store::Layout,
     id: &str,
     dir: &Path,
-) -> Result<(ProjectShowView, Vec<String>), ExitCode> {
+) -> Result<ProjectShowView, ExitCode> {
     use crate::config::Backend;
 
     let data = layout.data_dir();
@@ -711,7 +712,7 @@ fn project_show(
         }
     }
 
-    let view = ProjectShowView {
+    Ok(ProjectShowView {
         id: id.to_string(),
         state: class.state.label(),
         project,
@@ -728,9 +729,9 @@ fn project_show(
         mise_tools,
         unbuilt,
         unread,
+        warnings,
         config_available,
-    };
-    Ok((view, warnings))
+    })
 }
 
 /// Render the `sbx projects show` model — a pure presenter (every color span is empty under a
@@ -846,10 +847,20 @@ fn render_project_show(v: &ProjectShowView, pal: &crate::style::Palette) -> Stri
         };
         let _ = writeln!(s, "  {dim}({why} — showing realized state only){r}");
     } else if v.unbuilt.is_empty() && v.unread.is_empty() {
-        let _ = writeln!(
-            s,
-            "  declared: {ok}all declared packages/tools are built{r}"
-        );
+        // A refused declaration is in what the load warned of and in no list here, so with any
+        // warning the claim stops at what was read.
+        let _ = match v.warnings.len() {
+            0 => writeln!(
+                s,
+                "  declared: {ok}all declared packages/tools are built{r}"
+            ),
+            count => writeln!(
+                s,
+                "  declared: all packages/tools read are built ({warn}{count} warning{}{r} on \
+                 stderr)",
+                if count == 1 { "" } else { "s" }
+            ),
+        };
     } else {
         if !v.unbuilt.is_empty() {
             let _ = writeln!(s, "  declared but not built:");
@@ -1642,6 +1653,7 @@ mod projects_show_tests {
             mise_tools: vec![],
             unbuilt: vec![],
             unread: vec![],
+            warnings: vec![],
             config_available: true,
         }
     }
@@ -1775,7 +1787,7 @@ mod projects_show_tests {
                 std::fs::write(&file, tools).unwrap();
                 std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
             }
-            let (view, _) = project_show(&layout, &id, &tree).expect("the tree is shown");
+            let view = project_show(&layout, &id, &tree).expect("the tree is shown");
             let text = render_project_show(&view, &crate::style::Palette::plain());
             let unread = text
                 .lines()
@@ -1797,8 +1809,8 @@ mod projects_show_tests {
     }
 
     /// What the project declares and no launch will build is said: a `nix:` tool whose name names
-    /// nothing is listed as not built, with why, and a package entry the load dropped is in what it
-    /// warned of.
+    /// nothing is listed as not built, with why, and a package entry the load refused is in what it
+    /// warned of, which the page counts rather than call everything declared built.
     #[test]
     fn a_declaration_that_can_never_be_built_is_said() {
         use crate::testutil::{EnvVar, TmpDir, env_lock};
@@ -1819,14 +1831,31 @@ mod projects_show_tests {
         std::fs::write(marker, project.to_str().unwrap()).unwrap();
         std::fs::write(project.join(".sbx.toml"), "[packages]\njq = \"nope:jq\"\n").unwrap();
         std::fs::write(project.join("mise.toml"), "[tools]\n\"nix:a b\" = \"1\"\n").unwrap();
-        let (view, warnings) = project_show(&layout, id, &tree).expect("the tree is shown");
-        let text = render_project_show(&view, &crate::style::Palette::plain());
+        let show = || {
+            let view = project_show(&layout, id, &tree).expect("the tree is shown");
+            let text = render_project_show(&view, &crate::style::Palette::plain());
+            (text, serde_json::to_value(&view).unwrap())
+        };
+        let (text, json) = show();
         let listed = "  declared but not built:\n    \
                       nix tool nix:a b  ignored (malformed `nix:` name or version)\n";
+        assert!(text.ends_with(listed), "{text}");
         assert!(
-            text.ends_with(listed) && warnings.iter().any(|w| w.contains("`nope:jq`")),
-            "{text}{warnings:?}"
+            json["warnings"][0]
+                .as_str()
+                .is_some_and(|w| w.contains("`nope:jq`")),
+            "{json}"
         );
+
+        // With nothing else to list, the page does not say the refused entry is built.
+        std::fs::remove_file(project.join("mise.toml")).unwrap();
+        let (text, _) = show();
+        let said = "  declared: all packages/tools read are built (1 warning on stderr)\n";
+        assert!(text.ends_with(said), "{text}");
+        let config = "[packages]\njq = \"nope:jq\"\nfd = \"nope:fd\"\n";
+        std::fs::write(project.join(".sbx.toml"), config).unwrap();
+        let (text, _) = show();
+        assert!(text.ends_with("(2 warnings on stderr)\n"), "{text}");
     }
 
     /// What could be read is listed beside what could not, and alone when everything was read.

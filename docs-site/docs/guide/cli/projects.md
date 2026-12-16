@@ -91,8 +91,10 @@ rather than seeded:
   **not built yet**. An untrusted declaration is flagged `withheld` (a launch would not
   provision it), distinct from a trusted one simply not equipped yet. A `nix:` tool whose name
   or version is malformed is `ignored` until it is fixed (`malformed` in `--json`). A refused
-  `[packages]` entry is in no list: what reading the configuration warned of is written to
-  stderr, as a launch writes it. A dead tree shows realized state only.
+  `[packages]` entry is in no list: it is in what reading the configuration warned of, written
+  to stderr as a launch writes it, and under `warnings` in `--json`. With any warning, the page
+  says that what was read is built, and not that everything declared is. A dead tree shows
+  realized state only.
 
   A file that declares them and cannot be read (the global config, the project's `.sbx.toml`,
   a mise file) is named with the reason, under `unread` in `--json`: what it declares is
