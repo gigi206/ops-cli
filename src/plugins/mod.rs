@@ -525,10 +525,10 @@ fn exec_metadata(dir: &Path, exec: &Path) -> Result<std::fs::Metadata, String> {
     Err("the plugin's directory itself".to_string())
 }
 
-/// Whether an executable would be accepted by a runner: a regular file owned by us and not
-/// writable by group or other, reached from the plugin's directory `dir` through no link (see
-/// [`exec_metadata`]). Shared by every plugin type and by `sbx plugins`, so what a listing flags
-/// and what a runner refuses can never disagree.
+/// Whether an executable would be accepted by a runner: a regular file owned by us, executable by
+/// us and not writable by group or other, reached from the plugin's directory `dir` through no link
+/// (see [`exec_metadata`]). Shared by every plugin type and by `sbx plugins`, so what a listing
+/// flags and what a runner refuses can never disagree.
 ///
 /// The reason carries no path: callers already name the plugin or its executable, so prefixing it
 /// here would print the path twice.
@@ -541,11 +541,11 @@ pub(crate) fn check_exec_at(dir: &Path, exec: &Path) -> Result<(), String> {
     verdict_exec(meta.mode(), meta.uid(), euid)
 }
 
-/// Whether a *source* executable may be copied in: a regular file we own and that no other user
-/// can rewrite. Deliberately weaker than [`verdict_exec`], which governs the artifact about to run
-/// — a checkout under `umask 002` is group-writable, and refusing that would make a plugin
-/// uninstallable from its own repository, while the copy that is actually executed is placed
-/// `0755` under an owner-only tree.
+/// Whether a *source* executable may be copied in: a regular file we own, that no other user can
+/// rewrite and that someone may execute. Deliberately weaker than [`verdict_exec`], which governs
+/// the artifact about to run — a checkout under `umask 002` is group-writable, and refusing that
+/// would make a plugin uninstallable from its own repository, while the copy that is actually
+/// executed is placed `0755` under an owner-only tree.
 fn verdict_source(dir: &Path, exec: &Path) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     // A path under the source the user named: a line break in it is written out.
@@ -572,13 +572,21 @@ fn verdict_source(dir: &Path, exec: &Path) -> Result<(), String> {
              installing"
         ));
     }
+    // Any bit will do, as it does for the copy ([`copy_file`]), which is placed with all three.
+    if meta.mode() & 0o111 == 0 {
+        return Err(format!(
+            "the plugin's executable {shown} may not be executed — `chmod u+x {shown}` before \
+             installing"
+        ));
+    }
     Ok(())
 }
 
 /// Pure ownership/mode decision for a plugin executable, shared by the runner (which refuses to
 /// launch a failing one) and `sbx plugins` (which flags it). Refuses a non-regular file, one not
-/// owned by us, or one writable by group or other — stricter than the config-file safety gate,
-/// because this is code about to run in the trusted computing base. Split from the I/O so the
+/// owned by us, one writable by group or other — stricter than the config-file safety gate,
+/// because this is code about to run in the trusted computing base — or one we may not execute,
+/// which would fail at the exec with nothing to say which program it was. Split from the I/O so the
 /// foreign-owner branch is unit-testable without a file owned by another uid.
 pub(crate) fn verdict_exec(mode: u32, file_uid: u32, euid: u32) -> Result<(), String> {
     if mode & libc::S_IFMT != libc::S_IFREG {
@@ -589,6 +597,9 @@ pub(crate) fn verdict_exec(mode: u32, file_uid: u32, euid: u32) -> Result<(), St
     }
     if mode & 0o022 != 0 {
         return Err("writable by group or other".to_string());
+    }
+    if mode & libc::S_IXUSR == 0 {
+        return Err("not executable by its owner".to_string());
     }
     Ok(())
 }
@@ -4269,6 +4280,51 @@ mod tests {
         );
     }
 
+    /// A program its owner may not execute is one no runner starts: refused by the verdict the
+    /// runners and the listing share, whatever the bits of the others say.
+    #[test]
+    fn verdict_exec_refuses_a_program_its_owner_may_not_execute() {
+        for mode in [0o644, 0o600, 0o655] {
+            let said = verdict_exec(libc::S_IFREG | mode, 1000, 1000);
+            assert_eq!(
+                said,
+                Err("not executable by its owner".to_string()),
+                "{mode:o}"
+            );
+        }
+    }
+
+    /// A plugin whose program carries no executable bit is not installed, from a directory, where
+    /// the refusal names the command that sets one, or from a store, whose copy is not the user's to
+    /// change. A bit for the others alone is enough in a directory: the copy is placed with all
+    /// three.
+    #[test]
+    fn install_refuses_a_plugin_whose_program_cannot_be_run() {
+        let data = crate::testutil::TmpDir::new();
+        let src_root = crate::testutil::TmpDir::new();
+        let layout = crate::store::Layout::under(data.path());
+        let manifest = "name=\"pass\"\ntype=\"resolver\"\nscheme=\"pass\"\nexec=\"resolve\"\n";
+        let source = source_plugin(src_root.path(), "inert", manifest, 0o644);
+        let err = install(&layout, &source).unwrap_err();
+        let exec = source.join("resolve");
+        let remedy = format!("`chmod u+x {}` before installing", exec.display());
+        assert!(
+            err.contains("may not be executed") && err.contains(&remedy),
+            "{err}"
+        );
+        let claim = resolver_claim(&source, "pass", "pass");
+        let err = install_from_store(&layout, &source, claim, store_origin()).unwrap_err();
+        assert!(
+            err.contains("the staged executable is not executable by its owner")
+                && !err.contains("chmod"),
+            "{err}"
+        );
+        assert!(!layout.plugins_dir().join("pass").exists());
+
+        let others = source_plugin(src_root.path(), "others", manifest, 0o645);
+        install(&layout, &others).expect("the copy carries the bit");
+    }
+
     #[test]
     fn check_exec_flags_a_group_writable_executable() {
         use std::os::unix::fs::PermissionsExt;
@@ -4393,9 +4449,8 @@ mod tests {
         assert!(dest.join("plugin.toml").is_file());
         assert!(dest.join("resolve").is_file());
         // the executable bit must survive the copy — the load-bearing property of `copy_into` for
-        // an executable plugin. `check_exec` does not test it (it checks ownership / regular-file /
-        // not-group-or-world-writable), so assert the mode directly: a future copy that lost the bit
-        // (e.g. a read+write rewrite under a 0644 umask) would silently break every install.
+        // an executable plugin — and the mode is the canonical one, which `check_exec` does not
+        // hold it to.
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(dest.join("resolve"))
             .unwrap()

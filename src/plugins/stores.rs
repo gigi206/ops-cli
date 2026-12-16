@@ -316,6 +316,7 @@ pub(crate) struct Published {
 /// counterpart of [`add`]: it builds exactly what `add`/`update`/`install` later verify, reusing
 /// the very digest function the verifier reproduces so the two can never drift.
 pub(crate) fn publish(dir: &Path, key_path: &Path, rev: Option<u64>) -> Result<Published, String> {
+    use std::os::unix::fs::MetadataExt as _;
     let dir = dir
         .canonicalize()
         .map_err(|e| format!("cannot access `{}`: {e}", crate::diag::visible_path(dir)))?;
@@ -416,11 +417,23 @@ pub(crate) fn publish(dir: &Path, key_path: &Path, rev: Option<u64>) -> Result<P
         // parse failure of the catalogue we are about to write.
         crate::plugins::validate_install_name(p.name)
             .map_err(|e| format!("plugin in `{}`: {e}", crate::diag::visible_path(p.dir)))?;
-        if !p.exec.is_file() {
+        let meta = std::fs::metadata(p.exec).ok();
+        let Some(meta) = meta.filter(std::fs::Metadata::is_file) else {
             return Err(format!(
                 "plugin `{}` names an executable that is not a regular file: {}",
                 p.name,
                 crate::diag::visible_path(p.exec)
+            ));
+        };
+        // The owner's bit is the one git records, so the tree a consumer clones is executable by
+        // nobody without it, whatever the others are allowed here.
+        if meta.mode() & libc::S_IXUSR == 0 {
+            let exec = crate::diag::visible_path(p.exec);
+            return Err(format!(
+                "plugin `{}` names an executable its owner may not execute, and git keeps no other \
+                 executable bit, so no clone of the store could run it — `chmod u+x {exec}` before \
+                 publishing",
+                p.name
             ));
         }
         let rel = p
@@ -3846,6 +3859,31 @@ mod tests {
             err.contains("stray") && err.contains("plugin.toml"),
             "{err}"
         );
+    }
+
+    /// A program its owner may not execute is refused before anything is signed: git keeps that bit
+    /// alone, so every clone of the store would hold a plugin nobody can run, the bits of the others
+    /// lost with it.
+    #[test]
+    fn publish_refuses_a_program_its_owner_may_not_execute() {
+        for mode in [0o644, 0o655] {
+            let repo = crate::testutil::TmpDir::new();
+            write_source_plugin(repo.path(), "pass", "secret-store");
+            let exec = repo.path().join("plugins/pass/resolve");
+            std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(mode)).unwrap();
+            let key = repo.path().join("store.key");
+            let err = publish(repo.path(), &key, Some(1)).unwrap_err();
+            let exec = exec.canonicalize().unwrap();
+            assert!(
+                err.contains("plugin `pass`")
+                    && err.contains(&format!("`chmod u+x {}`", exec.display())),
+                "{mode:o}: {err}"
+            );
+            assert!(
+                !repo.path().join(CATALOGUE).exists() && !key.exists(),
+                "{mode:o}"
+            );
+        }
     }
 
     #[test]

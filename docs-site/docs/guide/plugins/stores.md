@@ -256,9 +256,10 @@ catalogued path refuses the install: it is never followed.
 reachable from a cage. It walks a directory of plugins, pins each by its
 `dir_digest`, and builds and signs `catalogue.toml` with `--rev` (monotonic, so
 consumers refuse a rollback). A publish refuses an empty tree, a subdirectory without
-a `plugin.toml`, two plugins sharing one name, and a field a consumer would refuse
-(such as a description carrying one of the characters above), named by plugin and
-field; an omitted `--rev` continues the sequence (`1`, then `+1`). It writes
+a `plugin.toml`, two plugins sharing one name, an executable its owner may not execute
+(git keeps that executable bit and no other, so no clone could run it), and a field a
+consumer would refuse (such as a description carrying one of the characters above),
+named by plugin and field; an omitted `--rev` continues the sequence (`1`, then `+1`). It writes
 `.gitattributes` (`* -text`) so the signed bytes survive a clone verbatim. The four
 root files it writes (`catalogue.toml`, `catalogue.toml.sig`, `pubkey`,
 `.gitattributes`) are written themselves: one that is a symlink, or anything but a
