@@ -1049,7 +1049,7 @@ pub(super) fn entry_is_dir(entry: &impl ListedEntry) -> io::Result<bool> {
 /// What the readers' tests list with: an entry whose type cannot be read, which std reads from
 /// the listing itself on every filesystem a test can set up.
 #[cfg(test)]
-pub(super) mod listing_doubles {
+pub(crate) mod listing_doubles {
     use super::ListedEntry;
     use std::io;
     use std::path::{Path, PathBuf};
@@ -1101,7 +1101,7 @@ pub(super) mod listing_doubles {
     /// A `read_dir` that lists each directory as it is, except `failing`, whose listing gives its
     /// first `kept` entries, then an entry that cannot be read (EIO), and nothing after it: the
     /// shape std's `ReadDir` gives, which ends at its first error.
-    pub(in crate::sandbox) fn listing_cut_in(
+    pub(crate) fn listing_cut_in(
         failing: PathBuf,
         kept: usize,
     ) -> impl Fn(&Path) -> io::Result<std::vec::IntoIter<io::Result<std::fs::DirEntry>>> {
@@ -1120,7 +1120,7 @@ pub(super) mod listing_doubles {
 /// as `dir` itself is ([`unreadable`]): a listing that fails part of the way through is one that
 /// could not be read whole, and std's `ReadDir` lists nothing after such an error. `None` when
 /// `dir` does not exist.
-pub(super) fn listed<I, E>(
+pub(crate) fn listed<I, E>(
     read_dir: &impl Fn(&Path) -> io::Result<I>,
     dir: PathBuf,
 ) -> io::Result<Option<impl Iterator<Item = io::Result<E>>>>

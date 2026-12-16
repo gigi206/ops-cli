@@ -740,21 +740,32 @@ impl Registry {
     /// disagree on what "live" means — which is the whole reason a caller that only asks is allowed
     /// to skip the tidying.
     fn scan(&self, prune: bool) -> io::Result<(Vec<Session>, usize)> {
-        let entries = match std::fs::read_dir(&self.dir) {
-            Ok(e) => e,
-            // No sessions directory yet means no sessions — not an error.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
-            Err(e) => return Err(e),
+        self.scan_read_by(prune, |dir| std::fs::read_dir(dir))
+    }
+
+    /// [`scan`](Self::scan), with `read_dir` listing the records: where a test cuts the listing
+    /// short, which no filesystem a test can set up does.
+    fn scan_read_by<I>(
+        &self,
+        prune: bool,
+        read_dir: impl Fn(&Path) -> io::Result<I>,
+    ) -> io::Result<(Vec<Session>, usize)>
+    where
+        I: Iterator<Item = io::Result<std::fs::DirEntry>>,
+    {
+        // No sessions directory yet means no sessions — not an error.
+        let Some(entries) = crate::sandbox::gc::listed(&read_dir, self.dir.clone())? else {
+            return Ok((Vec::new(), 0));
         };
+        // Listed whole before a record is read or removed. A listing that fails part of the way
+        // through gives nothing after the failure, so the records it did give are not all of them,
+        // and a caller's live-session guard (`sbx gc` skips a project with a running session) would
+        // read the missing ones as sessions that ended. Every such caller refuses on the error.
+        let entries: Vec<_> = entries.collect::<io::Result<_>>()?;
 
         let mut live = Vec::new();
         let mut pruned = 0;
         for entry in entries {
-            // A single unreadable directory entry must not abort the whole listing: the caller's
-            // live-session guard (used by `sbx gc` to skip a project with a running session) would
-            // then see zero live sessions and could collect an in-use one. Skip the bad entry so
-            // every other live record still appears — a far smaller exposure than losing them all.
-            let Ok(entry) = entry else { continue };
             let path = entry.path();
             // Skip dotfiles (in-flight temp records) and anything not a plain file.
             let is_dotfile = path
@@ -1385,6 +1396,31 @@ mod tests {
             "the verb that reclaims still gets the work to do"
         );
         assert!(!record.exists());
+    }
+
+    /// A listing cut short says nothing of the records after the cut: it is an error naming the
+    /// directory, whether the walk asks or reclaims, and a walk that reclaims removes nothing on it.
+    /// Read as whole, it would show a guard in front of a deletion fewer live sessions than run.
+    #[test]
+    fn a_listing_cut_short_is_an_error_and_not_fewer_sessions() {
+        use crate::sandbox::gc::listing_doubles::listing_cut_in;
+        let dir = TmpDir::new();
+        let reg = Registry::at(dir.path());
+        let runtime = SessionRuntime::Project;
+        let me = Session::current(PathBuf::from("/work/live"), Kind::Run, runtime).unwrap();
+        let live = reg.register(&me).unwrap();
+        let sessions = live.parent().unwrap().to_path_buf();
+        for prune in [false, true] {
+            let cut = reg.scan_read_by(prune, listing_cut_in(sessions.clone(), 0));
+            let e = cut.expect_err("the live record is after the cut");
+            assert!(e.to_string().contains(&*sessions.to_string_lossy()), "{e}");
+        }
+
+        std::fs::remove_file(&live).unwrap();
+        let dead = session_at("/work/gone", PID_ABOVE_CEILING, 1, Kind::Run);
+        let record = reg.register(&dead).unwrap();
+        let cut = reg.scan_read_by(true, listing_cut_in(sessions, 1));
+        assert!(cut.is_err() && record.exists(), "{cut:?}");
     }
 
     #[test]

@@ -2704,10 +2704,10 @@ fn app_prune(args: &[OsString]) -> ExitCode {
     // app once it holds that app's project store locks. An error reading it refuses the run rather
     // than defaulting to an empty answer. `unwrap_or_default`
     // here would turn "cannot know" into "nothing is running", so the one check standing between
-    // `--yes` and a running agent's home would pass by failing. [`session::Registry::scan`] already
-    // skips a single unreadable record so one bad entry cannot blank the answer, and treats a
-    // missing directory as no sessions; what reaches this `Err` is the sessions directory itself
-    // being unreadable, which is exactly the state a destructive verb must not act through.
+    // `--yes` and a running agent's home would pass by failing. [`session::Registry::scan`] treats a
+    // missing directory as no sessions; what reaches this `Err` is a sessions directory that could
+    // not be read, or not listed whole, which is exactly the state a destructive verb must not act
+    // through.
     //
     // The same rule and the same shape as [`app_rm`]'s purge path above, which reads the registry
     // once for its batch and refuses all of it when it cannot: the two destructive verbs in this
