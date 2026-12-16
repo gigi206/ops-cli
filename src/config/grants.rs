@@ -229,7 +229,7 @@ fn grant(app: Option<&String>, field: &'static str, what: String, risk: Risk, wh
 /// global layer's alone, or I/O the pure resolution leaves empty.
 fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Vec<Grant>) {
     let Resolved {
-        env: _,
+        env,
         env_layer: _,
         binds,
         bind_layer: _,
@@ -306,6 +306,20 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
     let mut push = |field: &'static str, what: String, risk: Risk, why: &str| {
         out.push(grant(app, field, what, risk, why))
     };
+
+    // A free name is no grant: an untrusted project sets it already. The value is left to the diff,
+    // since a proxy's may carry a password.
+    let reserved = env
+        .iter()
+        .filter(|(name, _)| super::is_reserved_env_key(name));
+    for (name, _) in reserved.filter(|set| !before.env.contains(set)) {
+        push(
+            "env",
+            name.clone(),
+            Risk::Notable,
+            "can change what the cage's programs load, run or reach",
+        );
+    }
 
     for bind in binds {
         let was = before.binds.iter().find(|b| b.path == bind.path);
@@ -1194,6 +1208,46 @@ mod tests {
         let before = "[network]\nmode = \"deny\"\nallow = [\"example.com\"]\n";
         let after = "# reworded\n[env]\nA = \"1\"\n\n[network]\nmode = \"deny\"\nallow = [\"example.com\"]\n";
         assert_eq!(over(before, after), vec![]);
+    }
+
+    /// An `env` name an untrusted project may not set is one the approval lets apply, so it is
+    /// named, for every launch and for the app that sets it, when it is new and when its value
+    /// changes. Its value is not: a proxy's may carry a password. A free name is no grant, nor is
+    /// one set to what it held.
+    #[test]
+    fn a_reserved_variable_is_named_and_its_value_is_not() {
+        let text = "[env]\nLD_PRELOAD = \"/hidden.so\"\nFOO = \"1\"\n\
+                    [app.my]\ncmd = \"sh\"\n[app.my.env]\nBASH_ENV = \"/hidden\"\nBAR = \"2\"\n";
+        let first = grants(
+            &resolved(text, TrustState::Untrusted),
+            &resolved(text, TrustState::Trusted),
+        );
+        let named = |grants: &[Grant]| -> Vec<(Option<String>, String)> {
+            let env = grants.iter().filter(|g| g.field == "env");
+            env.map(|g| {
+                assert!(
+                    g.risk == Risk::Notable && !g.why.contains("hidden"),
+                    "{g:?}"
+                );
+                (g.app.clone(), g.what.clone())
+            })
+            .collect()
+        };
+        let preload = (None, "LD_PRELOAD".to_string());
+        let hook = (Some("my".to_string()), "BASH_ENV".to_string());
+        assert_eq!(named(&first), [preload.clone(), hook.clone()]);
+        assert_eq!(named(&over("", text)), [preload.clone(), hook.clone()]);
+        assert_eq!(named(&over(text, text)), []);
+        assert_eq!(
+            named(&over(text, &text.replace("/hidden.so", "/other.so"))),
+            [preload]
+        );
+        assert_eq!(
+            named(&over(text, &text.replace("\"/hidden\"", "\"/other\""))),
+            [hook]
+        );
+        assert_eq!(named(&over(text, &text.replace("\"1\"", "\"3\""))), []);
+        assert_eq!(named(&over(text, "")), []);
     }
 
     #[test]

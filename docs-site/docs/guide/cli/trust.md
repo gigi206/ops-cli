@@ -84,13 +84,14 @@ new destination or able to do more where it already goes, a writable host path, 
 unfiltered host network, a syscall back, an ssh key. One marked `!` opens a named hole
 whose cost is written beside it: a filtered network where there was none, a wildcard, a
 raw `tcp://` splice, cleartext `http://`, a private address, a port a database or cache
-listens on, a lifted `deny`, a display, a device. An unmarked line is a grant with no
-shape that calls for more. A grant that only one app receives is named under that app.
-The marks are heuristics over what is granted, not a verdict: none of them refuses
-anything.
+listens on, a lifted `deny`, a display, a device, or an `env` name
+[reserved](../configuration/env#the-reserved-key-denylist-untrusted-only) from an untrusted
+project, whose value is left to the diff. An unmarked line is a grant with no shape that
+calls for more. A grant that only one app receives is named under that app. The marks are
+heuristics over what is granted, not a verdict: none of them refuses anything.
 
-A change that touches no security field (a comment, `[env]`, `timezone`) says so: `no
-security field changes`. When the contents do not resolve at all, the review says the
+A change that touches no security field (a comment, a free name of `[env]`, `timezone`) says so:
+`no security field changes`. When the contents do not resolve at all, the review says the
 grants could not be computed and shows the diff alone.
 
 Approving contents can also stop a launch, when what they let apply is refused there. The
