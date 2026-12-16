@@ -104,6 +104,11 @@ fn resolved_for(
             diag::error(&format!("sbx: {verb}: {e}"));
             ExitCode::from(2)
         })?;
+    // What a launch says of the override as it collects it ([`crate::build_override`]): a key or a
+    // table of it that goes unread changes no verdict, and is taken for applied unless named.
+    for notice in ov.notices() {
+        diag::warn_config(notice);
+    }
     let before = resolved.warnings.len();
     let applied = resolved.apply_override(ov, Some(cwd)).map_err(|errs| {
         for e in &errs {

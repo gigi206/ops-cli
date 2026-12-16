@@ -3530,6 +3530,42 @@ fn the_override_reaches_every_test_verb_and_not_only_the_one_that_wanted_it() {
     );
 }
 
+/// What a launch says of the ambient override, each `test` verb says too: a key of it sbx does not
+/// know, a table an override does not carry, and a security field read from the environment. The
+/// verdict is the launch's, and without the notice the part that went unread is taken for applied.
+#[test]
+fn every_test_verb_says_what_a_launch_says_of_the_ambient_override() {
+    let fx = Project::new("net");
+    for (args, blob, said) in [
+        (
+            &["test", "net", "https://a.test"][..],
+            "bindz = []\n",
+            "`bindz`",
+        ),
+        (
+            &["test", "fs", "./x"],
+            "[mise]\nengine = \"x\"\n",
+            "`[mise]`",
+        ),
+        (
+            &["test", "proc", "sh"],
+            "network = \"deny\"\n",
+            "security field `network`",
+        ),
+    ] {
+        for (blob, times) in [(Some(blob), 1), (None, 0)] {
+            let mut cmd = fx.cmd(args);
+            if let Some(blob) = blob {
+                cmd.env("SBX_CONFIG", blob);
+            }
+            let out = common::output_ok(&mut cmd);
+            let err = String::from_utf8_lossy(&out.stderr);
+            let named = err.lines().filter(|l| l.contains(said)).count();
+            assert_eq!(named, times, "{args:?} {blob:?}: {err}");
+        }
+    }
+}
+
 #[test]
 fn test_net_targets_an_app_effective_policy() {
     let fx = Project::new("net");

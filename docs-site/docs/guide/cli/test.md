@@ -23,6 +23,8 @@ beats that overlay exactly as it does at launch. A verdict read while the shell 
 override is therefore the verdict that launch would get. Override flags on the command line
 belong to the launching verbs, so `sbx test` does not take them; export the variable instead if
 you want to ask about a posture you have not written to the file.
+What a launch says of the variable is said here too: a key or a table of it that goes unread, and
+each security field it sets.
 
 It also refuses where that launch would refuse (exit 2): a config file that cannot be read, or a
 restriction sbx cannot apply, such as an `[fs]` entry the grammar refuses or a `deny` entry it
