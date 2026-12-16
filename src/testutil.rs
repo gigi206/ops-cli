@@ -918,8 +918,12 @@ fn gated_modules<'a>(lines: &[&'a str]) -> Vec<GatedModule<'a>> {
 /// reading it as production reports a site no shipped binary contains, and the author who reads the
 /// failure has nothing to fix. The declaration is the only place that fact is written, so it is
 /// where this reads it, whatever attributes or visibility stand between the two.
+///
+/// A file taken in by `include!` is declared by no `mod`, and is compiled where its includers are:
+/// it is here when each of them is test-only ([`included_by_tests_alone`]).
 pub(crate) fn test_only_sources() -> std::collections::BTreeSet<PathBuf> {
     let mut out = std::collections::BTreeSet::new();
+    let mut includes = Vec::new();
     for file in crate_sources() {
         let text = std::fs::read_to_string(&file)
             .unwrap_or_else(|e| panic!("reading {}: {e}", file.display()));
@@ -935,6 +939,8 @@ pub(crate) fn test_only_sources() -> std::collections::BTreeSet<PathBuf> {
             parent.join(stem)
         };
         let lines: Vec<&str> = text.lines().collect();
+        let included = lines.iter().filter_map(|line| included_file(line));
+        includes.extend(included.map(|name| (file.clone(), parent.join(name))));
         // A `mod x { … }` written inline carries its own `#[cfg(test)]` into the file this walk
         // already reads; only the `mod x;` form names a second file.
         for module in gated_modules(&lines).iter().filter(|m| !m.inline) {
@@ -948,7 +954,37 @@ pub(crate) fn test_only_sources() -> std::collections::BTreeSet<PathBuf> {
             }
         }
     }
+    let included = included_by_tests_alone(&includes, &out);
+    out.extend(included);
     out
+}
+
+/// The path `line` takes a file in from, when it is an `include!` of a literal path alone on its
+/// line, as rustfmt lays one out. A mention in a string or a comment includes nothing, and a path
+/// built by `concat!` names what the build writes rather than a source.
+fn included_file(line: &str) -> Option<&str> {
+    let path = line.trim_start().strip_prefix("include!(\"")?;
+    path.strip_suffix("\");")
+}
+
+/// The files that `includes`, pairs of a source and a file it takes in, has only test-only sources
+/// take in: those of `declared`, and those [`is_test_only_source`] knows by their path. One that a
+/// production source takes in too is in the shipped binary, and is left to the guards.
+fn included_by_tests_alone(
+    includes: &[(PathBuf, PathBuf)],
+    declared: &std::collections::BTreeSet<PathBuf>,
+) -> Vec<PathBuf> {
+    let in_production = |by: &Path| !is_test_only_source(by) && !declared.contains(by);
+    let shipped: Vec<&PathBuf> = includes
+        .iter()
+        .filter(|(by, _)| in_production(by))
+        .map(|(_, file)| file)
+        .collect();
+    let files = includes.iter().map(|(_, file)| file);
+    files
+        .filter(|file| !shipped.contains(file))
+        .cloned()
+        .collect()
 }
 
 /// The production half of a source file: the text with every test module written inline in it
@@ -2817,5 +2853,37 @@ mod helper_tests {
         );
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         assert!(test_only_sources().contains(&root.join("src/testskip.rs")));
+    }
+
+    /// `src/testutil.rs`, declared under `#[cfg(test)]`, takes `testgit.rs` in by `include!`, so no
+    /// `mod` says that it is compiled for the tests only.
+    #[test]
+    fn a_file_only_tests_include_is_test_only_and_one_production_includes_is_not() {
+        assert_eq!(included_file("include!(\"a.rs\");"), Some("a.rs"));
+        assert_eq!(included_file("    include!(\"a.rs\");"), Some("a.rs"));
+        for other in [
+            "// include!(\"a.rs\");",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/a.rs\"));",
+            "const TEXT: &str = include_str!(\"a.rs\");",
+        ] {
+            assert_eq!(included_file(other), None, "{other}");
+        }
+
+        let pair = |by: &str, file: &str| (PathBuf::from(by), PathBuf::from(file));
+        let includes = [
+            pair("src/helpers.rs", "src/declared.rs"),
+            pair("src/x/tests.rs", "src/by_name.rs"),
+            pair("src/helpers.rs", "src/both.rs"),
+            pair("src/shipped.rs", "src/both.rs"),
+            pair("src/shipped.rs", "src/production.rs"),
+        ];
+        let declared = [PathBuf::from("src/helpers.rs")].into();
+        assert_eq!(
+            included_by_tests_alone(&includes, &declared),
+            ["src/declared.rs", "src/by_name.rs"].map(PathBuf::from)
+        );
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(test_only_sources().contains(&root.join("src/testgit.rs")));
     }
 }
