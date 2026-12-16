@@ -2147,6 +2147,12 @@ fn rule_faults(
                 [&bundle.allow, &bundle.deny, &bundle.mute],
                 shared,
             ));
+            // An app that uses the bundle reads its rules under the posture it sets, and `deny` is
+            // one that reads them.
+            let mode = Some("deny".to_string());
+            for (key, found) in closing_rule_faults(mode, &bundle.reserve, &bundle.deny) {
+                faults.extend(under_key(&[], &[key], found));
+            }
             faults.extend(fresh_release_faults(&[], &bundle.accepts_fresh_releases));
             faults.extend(package_faults(&[], &bundle.packages));
         }
@@ -3755,6 +3761,49 @@ fn fs_key_faults(place: &Place<'_>) -> Vec<String> {
     held.collect()
 }
 
+/// What a launch stops on in `field`, read by the resolver over the `groups` defined and a default
+/// layer below.
+fn network_stops(field: super::schema::NetworkField, groups: &super::NetGroups) -> Vec<String> {
+    stopped_by(|stopped| {
+        let _ = super::validate::validate_network(
+            &mut Vec::new(),
+            stopped,
+            "",
+            field,
+            groups,
+            &super::NetworkPolicy::default(),
+        );
+    })
+}
+
+/// What a launch stops on in the `reserve` table and the `deny` list of a `[network]` under `mode`,
+/// or of a bundle, each with its key: what closes a destination, so that nothing of it is left out.
+/// A `deny` rule that reads on its own ([`egress_list_faults`]) may still name a group that is not
+/// defined, or that left one of its entries out.
+fn closing_rule_faults(
+    mode: Option<String>,
+    reserve: &BTreeMap<String, super::schema::RawReserve>,
+    deny: &[String],
+) -> [(&'static str, Vec<String>); 2] {
+    use super::schema::{NetworkField, NetworkTable};
+    if reserve.is_empty() && deny.is_empty() {
+        return [("reserve", Vec::new()), ("deny", Vec::new())];
+    }
+    let groups = super::load::built_net_groups();
+    let reserved = NetworkTable {
+        mode: mode.clone(),
+        reserve: reserve.clone(),
+        ..NetworkTable::default()
+    };
+    let denied = NetworkTable {
+        mode,
+        deny: deny.to_vec(),
+        ..NetworkTable::default()
+    };
+    let stops = |table| network_stops(NetworkField::Table(table), &groups);
+    [("reserve", stops(reserved)), ("deny", stops(denied))]
+}
+
 /// The values of `place` the resolver reads out of a fixed set or by a fixed form, each held to the
 /// resolver's own reading of it: the half of [`entry_faults`] for scalars.
 ///
@@ -3775,48 +3824,23 @@ fn known_value_faults(place: &Place<'_>) -> Vec<String> {
     let mut faults = Vec::new();
     let at = place.at.as_slice();
     let mut hold = |key: &[&str], found: Vec<String>| faults.extend(under_key(at, key, found));
-    let groups = place.network.map(|_| super::load::built_net_groups());
-    let groups = groups.unwrap_or_default();
-    let network = |field: NetworkField| {
-        stopped_by(|stopped| {
-            let _ = validate::validate_network(
-                &mut Vec::new(),
-                stopped,
-                "",
-                field,
-                &groups,
-                &super::NetworkPolicy::default(),
-            );
-        })
-    };
     match place.network {
         Some(NetworkField::Table(table)) => {
-            let unknown = network(NetworkField::Table(NetworkTable {
-                mode: table.mode.clone(),
-                ..NetworkTable::default()
-            }));
+            let unknown = network_stops(
+                NetworkField::Table(NetworkTable {
+                    mode: table.mode.clone(),
+                    ..NetworkTable::default()
+                }),
+                &super::NetGroups::new(),
+            );
             let mode = match unknown.is_empty() {
                 true => table.mode.clone(),
                 false => Some("deny".to_string()),
             };
             hold(&["network", "mode"], unknown);
-            let reserved = NetworkTable {
-                mode: mode.clone(),
-                reserve: table.reserve.clone(),
-                ..NetworkTable::default()
-            };
-            hold(
-                &["network", "reserve"],
-                network(NetworkField::Table(reserved)),
-            );
-            // A `deny` rule that reads on its own ([`egress_list_faults`]) may still name a group
-            // that is not defined, or that left one of its entries out.
-            let denied = NetworkTable {
-                mode,
-                deny: table.deny.clone(),
-                ..NetworkTable::default()
-            };
-            hold(&["network", "deny"], network(NetworkField::Table(denied)));
+            for (key, found) in closing_rule_faults(mode, &table.reserve, &table.deny) {
+                hold(&["network", key], found);
+            }
             // A duration is held to its form whatever posture stands beside it: the load reads
             // `ask_timeout` under `ask` alone, and the posture is a key of its own to write.
             if let Some(raw) = &table.ask_timeout {
@@ -3868,7 +3892,10 @@ fn known_value_faults(place: &Place<'_>) -> Vec<String> {
                 );
             }
         }
-        Some(posture) => hold(&["network"], network(posture.clone())),
+        Some(posture) => {
+            let found = network_stops(posture.clone(), &super::NetGroups::new());
+            hold(&["network"], found);
+        }
         None => {}
     }
     if let Some(field) = place.proc {
@@ -9967,6 +9994,59 @@ mod tests {
                 let other = set(path, &format!("{prefix}gpu"), "true");
                 assert_eq!(other.is_ok(), why.is_none(), "{group}: {other:?}");
             }
+        }
+    }
+
+    /// A bundle's `deny` rules and reservations are held to what a layer's are: an app that uses the
+    /// bundle stops on one its file cannot answer for, so the write is refused, and any other write
+    /// to a file that holds one. The write that takes it out passes.
+    #[test]
+    fn a_bundle_is_refused_a_rule_losing_which_stops_the_apps_that_use_it() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let groups = home.path().join("sbx/net-groups");
+        std::fs::create_dir_all(&groups).unwrap();
+        std::fs::write(groups.join("known.toml"), "entries = [\"a.example\"]\n").unwrap();
+        std::fs::write(groups.join("short.toml"), "entries = [\"b.test\", \"*\"]\n").unwrap();
+        let path = bundle_at(home.path(), "");
+        let by = |entry: &str| format!("reserve.\"{entry}\".by");
+        for (key, value, why) in [
+            ("deny".to_string(), "[\"@known\"]", None),
+            (
+                "deny".into(),
+                "[\"@ghost\"]",
+                Some("undefined group `@ghost`"),
+            ),
+            ("deny".into(), "[\"@short\"]", Some("which left out 1")),
+            (by("@known"), "[\"git\"]", None),
+            (by("@ghost"), "[\"git\"]", Some("undefined group `@ghost`")),
+            (by("@short"), "[\"git\"]", Some("which left out 1")),
+            (by("a.test"), "[\"git\"]", None),
+            (by("a.test"), "[]", Some("names no program")),
+            (by("a.test/x"), "[\"git\"]", Some("a.test/x")),
+        ] {
+            std::fs::write(&path, "").unwrap();
+            let said = set(&path, &key, value).err().map(|e| e.to_string());
+            match why {
+                None => assert_eq!(said, None, "{key}"),
+                Some(why) => assert!(
+                    said.as_ref().is_some_and(|said| said.contains(why)),
+                    "{key}: {said:?}"
+                ),
+            }
+            std::fs::write(&path, format!("{key} = {value}\n")).unwrap();
+            let other = set(&path, "env.A", "1").err().map(|e| e.to_string());
+            assert_eq!(other.is_none(), why.is_none(), "{key}: {other:?}");
+            if let (Some(why), Some(other)) = (why, other) {
+                let section = key.split('.').next().unwrap();
+                assert!(
+                    other.contains(&format!("(`{section}`: ")) && other.contains(why),
+                    "{other}"
+                );
+            }
+            unset(&path, &key).expect("the repair");
         }
     }
 

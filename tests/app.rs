@@ -2384,6 +2384,32 @@ fn every_import_says_what_a_launch_will_not_read_of_the_file_it_installed() {
     assert!(out.status.success(), "{}", text(&out));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(says(&err, &fx.bundle_path("by-hand")), "{err}");
+
+    // A rule of a bundle that a launch stops on rather than go without: before its group is there,
+    // and once it is.
+    let by_hand = |body: &str| {
+        let bundle = fx.catalogue("bundle", "closes", body);
+        let out = fx.run_with_path(&["bundle", "import"], &bundle, &["--force"]);
+        assert!(out.status.success(), "{}", text(&out));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    for (body, why) in [
+        ("deny = [\"@later\"]\n", "undefined group `@later`"),
+        (
+            "reserve.\"@later\".by = [\"git\"]\n",
+            "undefined group `@later`",
+        ),
+        ("reserve.\"a.test\".by = []\n", "names no program"),
+    ] {
+        let err = by_hand(body);
+        assert!(says(&err, &fx.bundle_path("closes")), "{body}{err}");
+        assert_eq!(err.matches(why).count(), 1, "{body}{err}");
+    }
+    let group = fx.catalogue("net-groups", "later", "entries = [\"a.test\"]\n");
+    let out = fx.run_with_path(&["net", "groups", "import"], &group, &[]);
+    assert!(out.status.success(), "{}", text(&out));
+    let err = by_hand("deny = [\"@later\"]\nreserve.\"@later\".by = [\"git\"]\n");
+    assert!(!err.contains("is refused as it stands"), "{err}");
 }
 
 /// An import says which tables of a file it installed the load leaves out whole, in the words of
