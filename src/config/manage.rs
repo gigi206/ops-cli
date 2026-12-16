@@ -2354,8 +2354,9 @@ enum ReadAs {
 /// and a bundle file's its bundle's ([`super::unknown_bundle_key_notes`]), for the same reason: a
 /// bundle's `allow` or `provision` sits at the top level of its file. A group file's is the
 /// loader's note for its group ([`super::load::unknown_group_key`]), whose one known key is
-/// `entries`. With them come the notes for the tables the load leaves out whole ([`table_notes`])
-/// and for the interpreters a task may run ([`interpreter_notes`]).
+/// `entries`. With them come the notes for the tables the load leaves out whole ([`table_notes`]),
+/// for the interpreters a task may run ([`interpreter_notes`]) and for the groups a list names
+/// that no file defines ([`missing_group_notes`]).
 ///
 /// What `before` already held is not repeated, so a key from a newer sbx is not named again at
 /// every write of another key (the key a write wrote is named on each write to it, by
@@ -2375,7 +2376,12 @@ fn introduced_notes(
     doc: &DocumentMut,
     shape: ConfigShape,
 ) -> Vec<String> {
-    let notes = |doc: &DocumentMut| load_notes(path, before, doc, shape);
+    let groups = super::load::built_net_groups();
+    let notes = |doc: &DocumentMut| {
+        let mut notes = load_notes(path, before, doc, shape)?;
+        notes.extend(missing_group_notes(path, before, doc, shape, &groups));
+        Some(notes)
+    };
     let Some(introduced) = notes(doc) else {
         return Vec::new();
     };
@@ -2486,6 +2492,36 @@ fn interpreter_notes(
             let name =
                 crate::diag::visible(&path.file_stem().unwrap_or_default().to_string_lossy());
             of(&super::load::bundle_source(&name), &bundle.task)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The load's warnings for the groups the `allow` and `mute` lists of `doc` name and `groups` does
+/// not define, read and labelled as [`unknown_notes`] reads it. The load leaves the reference out
+/// and goes on, and the group may be written after it, so the write is kept and says so. Apart from
+/// [`load_notes`], as the import of a profile or a bundle names the groups it lacks itself, with
+/// the files to import for them.
+fn missing_group_notes(
+    path: &Path,
+    before: &str,
+    doc: &DocumentMut,
+    shape: ConfigShape,
+    groups: &super::NetGroups,
+) -> Vec<String> {
+    let file = crate::diag::visible_path(path);
+    match read_layer(before, doc, shape) {
+        Ok((raw, ReadAs::Layer)) => {
+            super::missing_group_notes(&raw, &file, shape == ConfigShape::Global, groups)
+        }
+        Ok((_, ReadAs::App(app))) => {
+            super::network_missing_group_notes(&file, app.network.as_ref(), groups)
+        }
+        Ok((_, ReadAs::Bundle(bundle))) => {
+            let name =
+                crate::diag::visible(&path.file_stem().unwrap_or_default().to_string_lossy());
+            let label = super::load::bundle_source(&name);
+            super::list_missing_group_notes(&label, &bundle.allow, &bundle.mute, groups)
         }
         _ => Vec::new(),
     }
@@ -4275,11 +4311,12 @@ pub(crate) fn add_egress_rule(
         return Err(refusal_of(path, &before, &doc, &key, detail));
     }
     let text = commit_rule(path, &doc, &before, &outcome)?;
+    let notes = introduced_notes(path, &before, &doc, super::load::config_shape(path));
     Ok(Written {
         outcome,
         text,
         writing,
-        notes: Vec::new(),
+        notes,
         ignored: false,
     })
 }
@@ -10791,6 +10828,151 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&at).unwrap(), bounds);
         assert!(unset(&at, param).unwrap().outcome);
         set(&at, choices, "[\"y\"]").expect(choices);
+    }
+
+    /// A write that names a group no file defines in an `allow` or a `mute` list is kept, since the
+    /// group may be written after it, and says so with the load's own warning: by `set`, `add`, an
+    /// edit and the verbs that write one rule, wherever a list is read. It is said of the
+    /// reference the write brings, not again at the next write, and not where no rule is read: a
+    /// posture that has none, or a table the load ignores.
+    #[test]
+    fn a_write_that_names_a_group_no_file_defines_says_so() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let sbx = home.path().join("sbx");
+        for dir in ["apps", "bundles", "net-groups"] {
+            std::fs::create_dir_all(sbx.join(dir)).unwrap();
+        }
+        for (name, entries) in [
+            ("known", "[\"a.example\"]"),
+            ("short", "[\"b.test\", \"*\"]"),
+        ] {
+            let group = sbx.join(format!("net-groups/{name}.toml"));
+            std::fs::write(group, format!("entries = {entries}\n")).unwrap();
+        }
+        let (layer, global) = (home.path().join(".sbx.toml"), sbx.join("sbx.toml"));
+        let (profile, bundle) = (sbx.join("apps/p.toml"), sbx.join("bundles/b.toml"));
+        let shown = crate::diag::visible_path;
+        let net = "[network]\nmode = \"deny\"\n";
+        let inline = "[app.a]\ncmd = \"x\"\n[app.a.network]\nmode = \"deny\"\n".to_string();
+        let of_app = super::super::apps::app_source(&shown(&layer), "a");
+        let shared = format!("{} [apps.network]", shown(&layer));
+        // Each place a list is read from, with the app the rule verbs are given, when one of them
+        // writes there.
+        let places = [
+            (
+                &layer,
+                "network.",
+                net.to_string(),
+                shown(&layer),
+                Some(None),
+            ),
+            (
+                &global,
+                "network.",
+                net.to_string(),
+                shown(&global),
+                Some(None),
+            ),
+            (&layer, "app.a.network.", inline, of_app, Some(Some("a"))),
+            (&layer, "apps.network.", String::new(), shared, None),
+            (
+                &profile,
+                "network.",
+                format!("cmd = \"x\"\n{net}"),
+                shown(&profile),
+                Some(None),
+            ),
+            (&bundle, "", String::new(), "bundle `b`".to_string(), None),
+        ];
+        for (path, at, head, label) in places.iter().map(|(p, a, h, l, _)| (*p, *a, h, l)) {
+            for (list, lost) in [("allow", "allowed"), ("mute", "muted")] {
+                let says = |notes: &[String], groups: &[&str]| {
+                    assert_eq!(notes.len(), groups.len(), "{label} {list}: {notes:?}");
+                    for (note, group) in notes.iter().zip(groups) {
+                        let wanted =
+                            format!("{label}: {list} references undefined group `@{group}` — ");
+                        assert!(note.starts_with(&wanted), "{wanted}: {notes:?}");
+                        assert!(
+                            note.contains(&format!("nothing is {lost} for it")),
+                            "{note}"
+                        );
+                    }
+                };
+                let key = format!("{at}{list}");
+                std::fs::write(path, head).unwrap();
+                says(
+                    &set(path, &key, "[\"a.test\", \"@known\"]").unwrap().notes,
+                    &[],
+                );
+                // A group one of whose entries is left out is named by its own file.
+                says(&set(path, &key, "[\"@short\"]").unwrap().notes, &[]);
+                let wrote = set(path, &key, "[\"a.test\", \"@ghost\"]").unwrap();
+                says(&wrote.notes, &["ghost"]);
+                assert!(!wrote.ignored, "{label}");
+                let wrote = set(path, &key, "[\"a.test\", \"@ghost\", \"@gone\"]").unwrap();
+                says(&wrote.notes, &["gone"]);
+                says(
+                    &set(path, &format!("{at}{list}"), "[\"@ghost\"]")
+                        .unwrap()
+                        .notes,
+                    &[],
+                );
+                let text = std::fs::read_to_string(path).unwrap();
+                let edited = edit_notes(path, head, text.as_bytes(), &mut Vec::new());
+                says(&edited, &["ghost"]);
+                let again = edit_notes(path, &text, text.as_bytes(), &mut Vec::new());
+                says(&again, &[]);
+                // The import of a bundle or a profile names the missing groups itself.
+                if path == &profile || path == &bundle {
+                    let import = import_notes(path, text.as_bytes(), &mut Vec::new());
+                    says(&import, &[]);
+                }
+            }
+        }
+        for (path, _, head, label, app) in &places {
+            let Some(app) = app else { continue };
+            std::fs::write(path, head).unwrap();
+            for (list, name) in [(EgressList::Allow, "allow"), (EgressList::Mute, "mute")] {
+                let write = |rule| {
+                    let wrote = add_egress_rule(path, *app, list, rule, Inherited::Nothing);
+                    wrote.unwrap().notes
+                };
+                let wanted = format!("{label}: {name} references undefined group `@ghost` — ");
+                let notes = write("@ghost");
+                assert!(
+                    notes.len() == 1 && notes[0].starts_with(&wanted),
+                    "{notes:?}"
+                );
+                for rule in ["@ghost", "@known", "a.test"] {
+                    assert_eq!(write(rule), [""; 0], "{label}: {rule}");
+                }
+            }
+        }
+
+        // No rule is read under a posture with no proxy, so the write that gives it one says what
+        // the list then loses.
+        for (path, at) in [(&layer, "network"), (&layer, "app.a.network")] {
+            for posture in ["none", "shared"] {
+                let held = format!("[{at}]\nmode = \"{posture}\"\nallow = [\"@ghost\"]\n");
+                let notes = edit_notes(path, "", held.as_bytes(), &mut Vec::new());
+                assert!(!notes.iter().any(|n| n.contains("@ghost")), "{notes:?}");
+                std::fs::write(path, &held).unwrap();
+                let opened = set(path, &format!("{at}.mode"), "deny").unwrap().notes;
+                assert!(opened.iter().any(|n| n.contains("`@ghost`")), "{opened:?}");
+            }
+        }
+        // The load reads neither table of the global config.
+        for table in ["app.a.network", "apps.network"] {
+            let held = format!("[{table}]\nallow = [\"@ghost\"]\n");
+            let notes = edit_notes(&global, "", held.as_bytes(), &mut Vec::new());
+            assert!(!notes.iter().any(|n| n.contains("@ghost")), "{notes:?}");
+        }
+        let held = "[app.\"a/b\".network]\nallow = [\"@ghost\"]\n";
+        let notes = edit_notes(&layer, "", held.as_bytes(), &mut Vec::new());
+        assert!(!notes.iter().any(|n| n.contains("@ghost")), "{notes:?}");
     }
 
     /// A write that lets a task run an interpreter says so with the load's own warning, for that

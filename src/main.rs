@@ -1734,8 +1734,9 @@ fn persist_egress_rule(
 }
 
 /// [`persist_egress_rule`] for each of `rules` in turn, up to the first that fails: the success
-/// line of each one written, and why it stopped. What the table the rules land in means for the
-/// layers around it is noted here, once for all of them ([`config::LayersBelow::replaced`]).
+/// line of each one written, and why it stopped. What each write introduced is noted here, as
+/// `sbx config set` notes it, and so is what the table the rules land in means for the layers around
+/// it, once for all of them ([`config::LayersBelow::replaced`]).
 fn persist_egress_rules(
     list: config::manage::EgressList,
     rules: &[String],
@@ -1747,9 +1748,12 @@ fn persist_egress_rules(
     let (mut below, mut text) = (None, None);
     for rule in rules {
         match write_egress_rule(list, rule, scope, app, base, &mut below) {
-            Ok((line, written)) => {
+            Ok((line, written, notes)) => {
                 said.push(line);
                 text = Some(written);
+                for note in &notes {
+                    diag::note(note);
+                }
             }
             Err(why) => {
                 failed = Some(why);
@@ -1765,9 +1769,9 @@ fn persist_egress_rules(
     (said, failed)
 }
 
-/// The write of one rule for [`persist_egress_rules`]: its success line and what the file then
-/// holds. `below` is given the file as it stood before the first write, read once that write is
-/// admitted.
+/// The write of one rule for [`persist_egress_rules`]: its success line, what the file then holds
+/// and the notes the write earned ([`config::manage::Written::notes`]). `below` is given the file
+/// as it stood before the first write, read once that write is admitted.
 fn write_egress_rule(
     list: config::manage::EgressList,
     rule: &str,
@@ -1775,7 +1779,7 @@ fn write_egress_rule(
     app: Option<&str>,
     base: &Path,
     below: &mut Option<config::LayersBelow>,
-) -> Result<(String, String), RuleWriteFailure> {
+) -> Result<(String, String, Vec<String>), RuleWriteFailure> {
     use config::manage::{self, AddOutcome};
     let verb = list.key();
     // Admitted before anything is opened, so a refused rule touches no file, no trust marker and no
@@ -1849,7 +1853,7 @@ fn write_egress_rule(
             msg
         }
     };
-    Ok((line, written.text))
+    Ok((line, written.text, written.notes))
 }
 
 /// Persist a process/exec `rule` to the scoped config file's `[proc]` list, trust-gating a project

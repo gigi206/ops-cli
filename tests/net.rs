@@ -744,6 +744,20 @@ fn net_allow_accepts_a_group_reference_and_persists_it_verbatim() {
         body.contains("\"@mcp\""),
         "the reference lands verbatim in the allow list:\n{body}"
     );
+    // No file defines the group yet, which the load would say and the write says too, once.
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        said.matches("allow references undefined group `@mcp`")
+            .count(),
+        1,
+        "{said}"
+    );
+    let again = fx.run(&["net", "allow", "@mcp", "--global"]);
+    let said = String::from_utf8_lossy(&again.stderr);
+    assert!(
+        again.status.success() && !said.contains("undefined group"),
+        "{said}"
+    );
     // An invalid group name is refused (fail-closed), like a malformed host rule — nothing is
     // written that a later load could not resolve to a legal reference.
     let bad = fx.run(&["net", "allow", "@bad name", "--global"]);

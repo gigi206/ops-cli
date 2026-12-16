@@ -1284,6 +1284,12 @@ pub(super) fn app_source(file: &str, name: &str) -> String {
     format!("{file} {}", app_table(name))
 }
 
+/// The warning source label for a rule every app of a project shares, written in the
+/// `[apps.network]` of the config labelled `file`.
+pub(super) fn shared_rules_source(file: &str) -> String {
+    format!("{file} [apps.network]")
+}
+
 /// The header of the table that declares the app `name` in a config ([`super::table_header`]).
 pub(crate) fn app_table(name: &str) -> String {
     super::table_header("app", name)
@@ -1390,7 +1396,7 @@ pub(super) fn apply_apps_section(
         mute: table.mute,
         ..Default::default()
     });
-    let source = format!("{PROJECT_CONFIG} [apps.network]");
+    let source = shared_rules_source(PROJECT_CONFIG);
     for app in apps.values_mut() {
         let current = app.network.as_ref().unwrap_or(baseline_network);
         if !matches!(current, NetworkPolicy::Allowlist(_)) {

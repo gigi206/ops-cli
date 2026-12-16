@@ -90,9 +90,10 @@ that costs depends on the list:
   stops the launch on the same terms.
 
 `sbx net deny` and `sbx config set` refuse to write a `deny` entry or a `reserve` key that
-names no defined group, so define or import the group first. Always check `sbx config` (or
-[`sbx net rules`](observability)) after editing groups so an undefined reference is caught
-before a launch.
+names no defined group, so define or import the group first. An `allow` or `mute` entry is
+written, since the group may be defined after it, with a note that says the load ignores it
+until then. Always check `sbx config` (or [`sbx net rules`](observability)) after editing
+groups so an undefined reference is caught before a launch.
 
 A group is a **flat list**: a group entry may **not** itself be a `@other`
 reference. A nested reference is rejected with a warning (the offending entry is

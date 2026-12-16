@@ -4227,6 +4227,80 @@ fn interpreter_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec<S
         .collect()
 }
 
+/// The load's warnings for the references to a group `groups` does not define, in each `allow` and
+/// `mute` list of the config `file`: its own `[network]`'s, and, but in the `global` config, whose
+/// load reads neither, those of each inline app it reads and of `[apps.network]`.
+fn missing_group_notes(
+    raw: &schema::RawConfig,
+    file: &str,
+    global: bool,
+    groups: &NetGroups,
+) -> Vec<String> {
+    let mut notes = network_missing_group_notes(file, raw.network.as_ref(), groups);
+    if global {
+        return notes;
+    }
+    for (name, app) in raw.app.iter().filter(|(name, _)| is_valid_app_name(name)) {
+        let source = apps::app_source(file, name);
+        notes.extend(network_missing_group_notes(
+            &source,
+            app.network.as_ref(),
+            groups,
+        ));
+    }
+    if let Some(shared) = raw.apps.as_ref().and_then(|apps| apps.network.as_ref()) {
+        let source = apps::shared_rules_source(file);
+        notes.extend(list_missing_group_notes(
+            &source,
+            &shared.allow,
+            &shared.mute,
+            groups,
+        ));
+    }
+    notes
+}
+
+/// [`list_missing_group_notes`] for the lists of a `network` field labelled `source`, none when
+/// its posture is one whose rules the load does not read.
+fn network_missing_group_notes(
+    source: &str,
+    network: Option<&NetworkField>,
+    groups: &NetGroups,
+) -> Vec<String> {
+    match network {
+        Some(NetworkField::Table(table))
+            if !matches!(table.mode.as_deref(), Some("none" | "shared")) =>
+        {
+            list_missing_group_notes(source, &table.allow, &table.mute, groups)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// What [`classify_entries`] says of an `allow` and a `mute` list labelled `source`, whose every
+/// entry of another kind the write gate reads ([`manage`]): the references to a group `groups` does
+/// not define. The gate refuses one in a `deny` list.
+fn list_missing_group_notes(
+    source: &str,
+    allow: &[String],
+    mute: &[String],
+    groups: &NetGroups,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    for (slot, list) in [(Slot::Allow, allow), (Slot::Mute, mute)] {
+        classify_entries(
+            &mut notes,
+            &mut Vec::new(),
+            source,
+            &load::FoldOrigin::NONE,
+            slot,
+            list.to_vec(),
+            groups,
+        );
+    }
+    notes
+}
+
 /// The notes the loader prints for the unknown keys of a `[network]` table labelled `source`: each
 /// group it declares inline, whatever its `mode` ([`inline_group_ignored`]), its own keys
 /// ([`validate::warn_unknown_network_keys`]), and each `[network.reserve."<entry>"]` key other
