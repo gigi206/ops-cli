@@ -3350,6 +3350,13 @@ allow = \"github.com\"
                         format!("it has no `{field}`, which it needs"),
                     ),
                     (
+                        match cmd.is_empty() {
+                            true => format!("[{parents}]\n{leaf} = {{ othre = \"a\" }}\n"),
+                            false => format!("{cmd}{leaf} = {{ othre = \"a\" }}\n"),
+                        },
+                        format!("it has no `{field}`, which it needs"),
+                    ),
+                    (
                         format!("{cmd}[{path}]\n{field} = []\n"),
                         format!("its `{field}` is not the type this field takes"),
                     ),
@@ -3376,6 +3383,28 @@ allow = \"github.com\"
                     );
                 }
             }
+        }
+    }
+
+    /// A field mistyped beside the one its table cannot do without is dropped alone, and the table
+    /// is kept.
+    #[test]
+    fn a_field_mistyped_beside_the_needed_one_spares_the_table() {
+        for (text, path) in [
+            (
+                "[service.s]\ncmd = [\"x\"]\n[service.s.ready]\ntcp = 81\ntimeout = 5\n",
+                "service.s.ready.timeout",
+            ),
+            ("[flakes.f]\nflake = \"{ }\"\nattr = 5\n", "flakes.f.attr"),
+        ] {
+            let mut dropped = Vec::new();
+            parse_layer(text.as_bytes(), &mut dropped).expect(text);
+            assert_eq!(dropped.len(), 1, "{dropped:?}");
+            assert!(
+                dropped[0].starts_with(&format!("ignoring `{path}` "))
+                    && dropped[0].ends_with(": it is not the type this field takes"),
+                "{dropped:?}"
+            );
         }
     }
 

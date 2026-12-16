@@ -4030,10 +4030,9 @@ fn layer_value_faults(raw: &super::schema::RawConfig) -> Vec<String> {
 /// names "a `set`/`unset` that leaves the layer unparseable" as the thing it exists to prevent. A
 /// removal can make a layer unparseable as readily as a bad value can: a schema table carrying a
 /// required field with no `#[serde(default)]` stops parsing when that field is taken away, and the
-/// loader then drops the whole layer with only a warning. `RawInlineFlake.flake` and
-/// `RawServiceReady.tcp` are the two such fields; `RawServiceTable.cmd` and `RawOpenTable.cmd`
-/// carry defaults precisely so a hand-edited file costs its own entry rather than the file, which
-/// is the same tolerance this guard extends to an edit sbx makes itself.
+/// loader then drops that table with only a warning, which names the field ([`super::schema`] lists
+/// such tables). `RawServiceTable.cmd` and `RawOpenTable.cmd` carry defaults so that their entry is
+/// dropped for a reason of its own.
 ///
 /// The check is the layer's own parser rather than a list of field names, so it stays right as the
 /// schema's required set changes.
@@ -13234,23 +13233,20 @@ mod tests {
         assert_eq!(get(&p, "env.BAZ").unwrap().as_deref(), Some("qux"));
     }
 
-    /// `validate_layer`'s doc names "a `set`/`unset` that leaves the layer unparseable" as the
-    /// thing it exists to prevent — because the loader drops the WHOLE layer with only a warning,
-    /// silently reverting every security field it carried. `unset` asks as `set`, `add` and
-    /// `remove` do, since a removal invalidates a layer as readily as a bad value does: a table
-    /// whose required field is taken away stops parsing, and takes the document with it.
+    /// `unset` asks [`validate_layer`] as `set`, `add` and `remove` do, since a removal costs a
+    /// table as readily as a bad value does: one whose required field is taken away no longer
+    /// reads, and the loader drops it with only a warning.
     ///
     /// Unasked, the CLI would report such a write as a success and exit 0, so the revert would be
     /// invisible on both sides.
     #[test]
-    fn unset_refuses_a_removal_that_would_make_the_loader_drop_the_layer() {
+    fn unset_refuses_a_removal_that_would_make_the_loader_drop_the_table() {
         let tmp = crate::testutil::TmpDir::new();
         let before = "network = \"deny\"\n\n[flakes.hello]\nflake = \"{ outputs = _: {}; }\"\nattr = \"default\"\n";
         let p = doc_at(tmp.path(), before);
 
         // `RawInlineFlake.flake` has no `#[serde(default)]`, so a `[flakes.hello]` left without it
-        // stops parsing — and the whole layer, the `network = "deny"` posture included, goes with
-        // it.
+        // no longer reads, and the package it declares goes with it.
         let err = unset(&p, "flakes.hello.flake").expect_err("the removal must be refused");
         assert!(
             matches!(&err, ManageError::InvalidValue(key, ..) if key == "flakes.hello.flake"),
@@ -13277,26 +13273,35 @@ mod tests {
     #[test]
     fn a_key_set_before_the_field_its_table_needs_names_that_field() {
         let tmp = crate::testutil::TmpDir::new();
-        let before = "[service.s]\ncmd = [\"true\"]\n";
-        let p = doc_at(tmp.path(), before);
-        let refused = |key: &str, val: &str| match set(&p, key, val) {
-            Err(ManageError::InvalidValue(_, detail, retry)) => (detail, retry),
-            other => panic!("{key}: {other:?}"),
-        };
-        let (detail, retry) = refused("service.s.ready.timeout", "5s");
-        assert!(
-            detail.contains("it has no `tcp`, which it needs"),
-            "{detail}"
-        );
-        assert!(matches!(retry, Retry::Named), "{retry:?}");
-        assert_eq!(unread_value(&detail), Some("service.s.ready"));
-        let (detail, retry) = refused("service.s.ready.tcp", "x");
-        assert!(detail.contains("its `tcp` is not the type"), "{detail}");
-        assert!(matches!(retry, Retry::Edit), "{retry:?}");
-        assert_eq!(unread_value(&detail), Some("service.s.ready"));
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), before);
-        set(&p, "service.s.ready.tcp", "80").expect("the field first");
-        set(&p, "service.s.ready.timeout", "5s").expect("then the rest");
+        for (at, other, field, wrong, right) in [
+            ("service.s.ready", "timeout", "tcp", "x", "80"),
+            ("flakes.f", "attr", "flake", "[]", "{ outputs = _: {}; }"),
+            ("secret.defaults.sops", "flie", "file", "[]", "s.yaml"),
+            ("secret.defaults.file", "dri", "dir", "[]", "/run/s"),
+        ] {
+            let before = match at {
+                "service.s.ready" => "[service.s]\ncmd = [\"true\"]\n",
+                _ => "",
+            };
+            let p = doc_at(tmp.path(), before);
+            let refused = |key: &str, val: &str| match set(&p, &format!("{at}.{key}"), val) {
+                Err(ManageError::InvalidValue(_, detail, retry)) => (detail, retry),
+                other => panic!("{at}.{key}: {other:?}"),
+            };
+            let (detail, retry) = refused(other, "5s");
+            let lacks = format!("it has no `{field}`, which it needs");
+            assert!(detail.contains(&lacks), "{detail}");
+            assert!(matches!(retry, Retry::Named), "{at}: {retry:?}");
+            assert_eq!(unread_value(&detail), Some(at));
+            let (detail, retry) = refused(field, wrong);
+            let mistyped = format!("its `{field}` is not the type");
+            assert!(detail.contains(&mistyped), "{detail}");
+            assert!(matches!(retry, Retry::Edit), "{at}: {retry:?}");
+            assert_eq!(unread_value(&detail), Some(at));
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), before);
+            set(&p, &format!("{at}.{field}"), right).expect("the field first");
+            set(&p, &format!("{at}.{other}"), "5s").expect("then the rest");
+        }
     }
 
     /// The gate has to ask the question the loader asks. Parsing the edited document with the
