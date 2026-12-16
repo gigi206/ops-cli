@@ -3430,6 +3430,23 @@ fn spawn_shim(cmd: &mut std::process::Command) -> std::process::Child {
     crate::testutil::spawn_past_etxtbsy(cmd)
 }
 
+/// Run the freshly written script at `path` once with no supervisor, waiting out the same
+/// `ETXTBSY`, and check that it exits 7.
+///
+/// For a script a supervised run executes next. The shim makes that exec, where it cannot be
+/// retried, and reports any refusal of it but `EPERM` as 127. One exec opens every script its `#!`
+/// chain names, so once it has run none of them is still held open for writing.
+fn settle_script(path: &std::path::Path) {
+    let ran = crate::testutil::output_past_etxtbsy(&mut std::process::Command::new(path));
+    assert_eq!(
+        ran.status.code(),
+        Some(7),
+        "{} must run with no supervisor: {}",
+        path.display(),
+        String::from_utf8_lossy(&ran.stderr)
+    );
+}
+
 /// The wait above is what keeps the tests below deterministic, so it is proved rather than
 /// assumed: a descriptor held open for writing does refuse the exec, and releasing it lets the
 /// very same spawn through.
@@ -3992,6 +4009,7 @@ fn the_interpreter_a_shebang_names_is_decided_too() {
     let path = dir.join("s.sh");
     std::fs::write(&path, "#!/bin/sh\nexit 7\n").expect("write the script");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    settle_script(&path);
     let script = path.to_str().expect("utf-8 script path").to_string();
 
     // The witness: the script really runs here, so the refusal below is the rule and not the
@@ -4053,6 +4071,7 @@ fn a_shebang_chain_is_followed_to_the_program_the_kernel_runs() {
     for script in [&inner, &outer] {
         std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     }
+    settle_script(&outer);
     let script = outer.to_str().expect("utf-8 script path").to_string();
 
     // The witness: the chain really resolves here, so the refusal below is the rule and not the
@@ -4135,7 +4154,9 @@ fn a_shebang_chain_past_the_kernels_limit_is_refused_as_too_deep() {
     let policy = ProcPolicy::new(ProcMode::Enforce, &[], &["/bin/nonexistent".to_string()]);
 
     // Four scripts and the shell: five interpreters, the most the kernel follows.
-    let (code, _) = run_under_supervisor(&[&chain(4)], &policy, &ProcOverlay::new());
+    let four = chain(4);
+    settle_script(std::path::Path::new(&four));
+    let (code, _) = run_under_supervisor(&[&four], &policy, &ProcOverlay::new());
     assert_eq!(code, Some(7), "a chain at the kernel's limit must run");
 
     let seen = Arc::new(Mutex::new(Vec::new()));
