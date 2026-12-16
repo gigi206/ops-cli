@@ -1325,7 +1325,7 @@ fn every_file_trusted_by_location_is_answered_so_by_each_trust_verb() {
         let full = sbx_dir.join(file);
         let dir = full.parent().unwrap().to_path_buf();
         let name = full.file_name().unwrap().to_owned();
-        let dotted = dir.join("..").join(dir.file_name().unwrap()).join(&name);
+        let dotted = config.path().join("sbx/../sbx").join(file);
         for (spelling, cwd, path) in [
             ("full path", config.path(), full.clone()),
             ("bare name", dir.as_path(), std::path::PathBuf::from(&name)),

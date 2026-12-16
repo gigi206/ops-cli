@@ -1427,7 +1427,8 @@ mod fixture_root_tests {
                  config is read",
             ),
             ("logs.rs", 31, NEITHER),
-            ("netns.rs", 7, NEITHER),
+            ("net.rs", 1, SET_BY_SITE),
+            ("netns.rs", 8, NEITHER),
             (
                 "plugins.rs",
                 2,
