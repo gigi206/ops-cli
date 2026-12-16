@@ -5462,7 +5462,7 @@ fn take_net_groups(field: &mut Option<NetworkField>) -> BTreeMap<String, Vec<Str
 fn inline_group_ignored(source: &str, name: &str) -> String {
     format!(
         "{source}: ignoring group `{name}` under `[network]` — a group is declared in a file of \
-         its own, `{NET_GROUPS_DIR}/{name}.toml` beside the global config (`sbx net groups import \
+         its own, `{NET_GROUPS_DIR}/<name>.toml` beside the global config (`sbx net groups import \
          <file>` writes one), and referenced from here as `@{name}`"
     )
 }

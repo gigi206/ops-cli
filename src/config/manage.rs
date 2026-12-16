@@ -12392,7 +12392,7 @@ mod tests {
         // The note sends the reader where a group is declared, the one place a load reads it.
         let said = inline_group_ignored(&file, "g");
         assert!(
-            said.contains("net-groups/g.toml") && said.contains("sbx net groups import"),
+            said.contains("net-groups/<name>.toml") && said.contains("sbx net groups import"),
             "{said}"
         );
         let profile = tmp.path().join("sbx/apps/my.toml");

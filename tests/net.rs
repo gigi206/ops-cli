@@ -6334,7 +6334,7 @@ fn a_config_write_names_a_group_or_a_broker_field_no_load_reads() {
     ] {
         let err = write(&fx, &args);
         assert_eq!(naming(&err, said), 1, "{args:?}:\n{err}");
-        assert!(err.contains("net-groups/g.toml"), "{args:?}:\n{err}");
+        assert!(err.contains("net-groups/<name>.toml"), "{args:?}:\n{err}");
     }
     let err = write(
         &fx,
