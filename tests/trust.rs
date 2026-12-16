@@ -816,6 +816,114 @@ fn a_write_the_load_ignores_is_not_said_to_wait_for_trust() {
     }
 }
 
+/// Every field trust gates is one whose removal changes what a launch reads, so taking it out of a
+/// project not approved says that it waits for trust: the comparison the note is decided on misses
+/// none of them, whichever table holds it.
+#[test]
+fn every_gated_field_taken_out_waits_for_trust() {
+    let (state, home, proj) = (
+        TmpDir::new("trust"),
+        TmpDir::new("trust"),
+        TmpDir::new("trust"),
+    );
+    std::fs::create_dir_all(home.path().join("sbx")).unwrap();
+    let global = "[broker.x]\nsocket = \"/run/x.sock\"\n";
+    std::fs::write(home.path().join("sbx/sbx.toml"), global).unwrap();
+    let cfg = proj.path().join(".sbx.toml");
+    let network = |field: &str| format!("[network]\nmode = \"ask\"\n{field}\n");
+    let cases = [
+        ("allow_insecure_http", "true"),
+        ("audio", "true"),
+        ("binds", "[\"/opt\"]"),
+        ("distro", "\"oci:docker.io/library/debian:12\""),
+        ("forward", "[80]"),
+        ("gpu", "true"),
+        ("gui", "\"offer\""),
+        ("network", "\"allow\""),
+        ("nixpkgs", "\"nixos-25.05\""),
+        ("notify", "\"off\""),
+        ("proc", "\"enforce\""),
+        ("accepts_fresh_releases", "[\"x\"]"),
+    ]
+    .map(|(key, value)| (key, format!("{key} = {value}\n")));
+    let networks = [
+        ("network.allow", "allow = [\"a.test\"]"),
+        ("network.ask_notice", "ask_notice = false"),
+        ("network.ask_timeout", "ask_timeout = \"5s\""),
+        ("network.body_max_mb", "body_max_mb = 3"),
+        ("network.ca_roots", "ca_roots = false"),
+        ("network.capture", "capture = \"headers\""),
+        ("network.deny", "deny = [\"a.test\"]"),
+        ("network.dns_cache_ttl", "dns_cache_ttl = 5"),
+        ("network.http2", "http2 = [\"a.test\"]"),
+        ("network.idle_timeout", "idle_timeout = \"5s\""),
+        ("network.max_connections", "max_connections = 3"),
+        ("network.mute", "mute = [\"a.test\"]"),
+        ("network.pool", "pool = false"),
+        (
+            "network.reserve",
+            "reserve = { \"a.test\" = { by = [\"t\"] } }",
+        ),
+        (
+            "network.shared_credential",
+            "shared_credential = [[\"a.test\", \"b.test\"]]",
+        ),
+        ("network.stats", "stats = false"),
+        ("network.websocket_secret", "websocket_secret = \"allow\""),
+    ]
+    .map(|(key, field)| (key, network(field)));
+    let secret = "[secret.defaults]\nheader = \"X-A\"\n\
+                  [secret.\"a.test\"]\nfrom = \"env://X\"\ntype = \"raw\"\n";
+    let task = "[task.defaults]\ntimeout = \"5s\"\n[task.t]\ncmd = [\"x\"]\n";
+    let tables = [
+        ("app.my", "[app.my]\ncmd = \"x\"\n"),
+        ("apps", "[apps]\nshare_install_pools = true\n"),
+        (
+            "apps.read_project_pool",
+            "[apps]\nread_project_pool = true\n",
+        ),
+        ("broker.x", "[broker.x]\nallow = [\"a\"]\n"),
+        ("dbus", "[dbus]\ntalk = [\"a.b\"]\n"),
+        ("devices", "[devices]\nallow = [\"/dev/kvm\"]\n"),
+        ("env.LD_PRELOAD", "[env]\nLD_PRELOAD = \"/x\"\n"),
+        ("flakes.f", "[flakes.f]\nflake = \"{ }\"\n"),
+        ("fs.scan_max_kb", "[fs]\ndeny = [\"a\"]\nscan_max_kb = 64\n"),
+        ("limits.memory_max", "[limits]\nmemory_max = \"1G\"\n"),
+        ("open.web", "[open.web]\ncmd = [\"x\"]\n"),
+        ("packages.jq", "[packages]\njq = \"nix:jq\"\n"),
+        ("plugin.x", "[plugin.x]\nenv = { A = \"1\" }\n"),
+        ("redact.min_len", "[redact]\nmin_len = 12\n"),
+        ("seccomp", "[seccomp]\nallow = [\"ptrace\"]\n"),
+        ("secret.\"a.test\"", secret),
+        ("secret.defaults", secret),
+        ("service.s", "[service.s]\ncmd = [\"x\"]\n"),
+        ("ssh_agent", "[ssh_agent]\nallow = [\"k\"]\n"),
+        (
+            "ssh_agent.confirm",
+            "[ssh_agent]\nallow = [\"k\"]\nconfirm = true\n",
+        ),
+        ("task.defaults.timeout", task),
+        ("task.t", task),
+    ]
+    .map(|(key, text)| (key, text.to_string()));
+    for (key, text) in cases.into_iter().chain(networks).chain(tables) {
+        std::fs::write(&cfg, &text).unwrap();
+        let out = sbx()
+            .args(["config", "unset", key, "--local"])
+            .current_dir(proj.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .env("XDG_STATE_HOME", state.path())
+            .output()
+            .expect("spawn sbx config");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{key}: {err}");
+        assert!(
+            err.contains("is a security field"),
+            "{key} of {text:?}: {err}"
+        );
+    }
+}
+
 /// The file a config verb writes may be one no launch from here reads: what a launch reads here
 /// says nothing of it, and a key taken out of it waits for trust as it would over there, even when
 /// what is left of it is what the approved project here holds.
