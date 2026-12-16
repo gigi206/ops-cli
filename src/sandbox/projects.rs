@@ -417,6 +417,9 @@ struct UnbuiltView {
     kind: String,
     locator: String,
     withheld: bool,
+    /// Whether it is a `nix:` tool whose name or version names nothing to build: no launch builds it
+    /// until the declaration is fixed.
+    malformed: bool,
 }
 
 /// The nixpkgs channel/revision a project resolves against, for `sbx projects show`.
@@ -497,10 +500,14 @@ pub(crate) fn projects_show(id: &str, json: bool, pal: &crate::style::Palette) -
         // A name that names nothing is a usage error, the exit every verb gives it.
         return ExitCode::from(2);
     }
-    let view = match project_show(&layout, id, &dir) {
-        Ok(view) => view,
+    let (view, warnings) = match project_show(&layout, id, &dir) {
+        Ok(shown) => shown,
         Err(code) => return code,
     };
+    // An entry the load dropped is declared and will never be built, and is in no list below.
+    for w in &warnings {
+        crate::diag::warn_config(w);
+    }
     if json {
         if let Err(code) = crate::print_json("projects show", &view) {
             return code;
@@ -511,12 +518,13 @@ pub(crate) fn projects_show(id: &str, json: bool, pal: &crate::style::Palette) -
     ExitCode::SUCCESS
 }
 
-/// What [`projects_show`] shows of tree `id`, whose directory is `dir`. An error is already said.
+/// What [`projects_show`] shows of tree `id`, whose directory is `dir`, and what reading its
+/// project's configuration warned of. An error is already said.
 fn project_show(
     layout: &crate::store::Layout,
     id: &str,
     dir: &Path,
-) -> Result<ProjectShowView, ExitCode> {
+) -> Result<(ProjectShowView, Vec<String>), ExitCode> {
     use crate::config::Backend;
 
     let data = layout.data_dir();
@@ -614,6 +622,7 @@ fn project_show(
         .unwrap_or(false);
     let mut unbuilt = Vec::new();
     let mut unread = Vec::new();
+    let mut warnings = Vec::new();
     if let Some(ppath) = class.project_path.as_deref().filter(|p| p.is_dir()) {
         let resolved = crate::config::load(ppath);
         // Folded: the global config's reason keeps the parser's drawing, over several lines.
@@ -647,9 +656,11 @@ fn project_show(
                     kind: pkg.backend.label().to_string(),
                     locator: format!("{} = {}", pkg.name, pkg.backend.locator()),
                     withheld: pkg.state != crate::trust::TrustState::Trusted,
+                    malformed: false,
                 });
             }
         }
+        warnings = resolved.warnings;
         // Declared mise `[tools]`: a `nix:` tool is host-provisioned (trusted-only), recorded in
         // tools.lock; any other backend is auto-equipped in-cage into the project home. A withheld
         // `nix:` tool is one the (untrusted) mise config would not have provisioned.
@@ -675,8 +686,17 @@ fn project_show(
                         kind: "nix tool".to_string(),
                         locator: format!("nix:{} = {}", tool.pkg, tool.version),
                         withheld: !mise_trusted,
+                        malformed: false,
                     });
                 }
+            }
+            for token in declared.malformed {
+                unbuilt.push(UnbuiltView {
+                    kind: "nix tool".to_string(),
+                    locator: token,
+                    withheld: false,
+                    malformed: true,
+                });
             }
             for tool in &declared.non_nix {
                 if !home_tools.iter().any(|t| t.is(&tool.token)) {
@@ -684,13 +704,14 @@ fn project_show(
                         kind: "mise tool".to_string(),
                         locator: format!("{} = {}", tool.token, tool.version),
                         withheld: false,
+                        malformed: false,
                     });
                 }
             }
         }
     }
 
-    Ok(ProjectShowView {
+    let view = ProjectShowView {
         id: id.to_string(),
         state: class.state.label(),
         project,
@@ -708,7 +729,8 @@ fn project_show(
         unbuilt,
         unread,
         config_available,
-    })
+    };
+    Ok((view, warnings))
 }
 
 /// Render the `sbx projects show` model — a pure presenter (every color span is empty under a
@@ -833,7 +855,9 @@ fn render_project_show(v: &ProjectShowView, pal: &crate::style::Palette) -> Stri
             let _ = writeln!(s, "  declared but not built:");
         }
         for u in &v.unbuilt {
-            let (tag, hue) = if u.withheld {
+            let (tag, hue) = if u.malformed {
+                ("ignored (malformed `nix:` name or version)", warn)
+            } else if u.withheld {
                 ("withheld (untrusted — run `sbx trust`)", warn)
             } else {
                 ("not built yet", dim)
@@ -1629,6 +1653,7 @@ mod projects_show_tests {
                 kind: "mise tool".into(),
                 locator: "npm:P01\u{1b}[7m\nforged\u{202e}X = 1.0".into(),
                 withheld: false,
+                malformed: false,
             }],
             ..a_view()
         };
@@ -1750,7 +1775,7 @@ mod projects_show_tests {
                 std::fs::write(&file, tools).unwrap();
                 std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
             }
-            let view = project_show(&layout, &id, &tree).expect("the tree is shown");
+            let (view, _) = project_show(&layout, &id, &tree).expect("the tree is shown");
             let text = render_project_show(&view, &crate::style::Palette::plain());
             let unread = text
                 .lines()
@@ -1771,6 +1796,39 @@ mod projects_show_tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// What the project declares and no launch will build is said: a `nix:` tool whose name names
+    /// nothing is listed as not built, with why, and a package entry the load dropped is in what it
+    /// warned of.
+    #[test]
+    fn a_declaration_that_can_never_be_built_is_said() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let root = TmpDir::new();
+        let _lock = env_lock();
+        let _data = EnvVar::set("SBX_DATA_DIR", root.join("data"));
+        let _config = EnvVar::set("XDG_CONFIG_HOME", root.join("config"));
+        let _state = EnvVar::set("XDG_STATE_HOME", root.join("state"));
+        let layout = crate::store::Layout::from_env().expect("a layout under the fixture root");
+        let id = "0123456789abcdef";
+        let (project, tree) = (
+            root.join("project"),
+            layout.data_dir().join("projects").join(id),
+        );
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        let marker = tree.join(crate::sandbox::projectstore::PROJECT_MARKER);
+        std::fs::write(marker, project.to_str().unwrap()).unwrap();
+        std::fs::write(project.join(".sbx.toml"), "[packages]\njq = \"nope:jq\"\n").unwrap();
+        std::fs::write(project.join("mise.toml"), "[tools]\n\"nix:a b\" = \"1\"\n").unwrap();
+        let (view, warnings) = project_show(&layout, id, &tree).expect("the tree is shown");
+        let text = render_project_show(&view, &crate::style::Palette::plain());
+        let listed = "  declared but not built:\n    \
+                      nix tool nix:a b  ignored (malformed `nix:` name or version)\n";
+        assert!(
+            text.ends_with(listed) && warnings.iter().any(|w| w.contains("`nope:jq`")),
+            "{text}{warnings:?}"
+        );
+    }
+
     /// What could be read is listed beside what could not, and alone when everything was read.
     #[test]
     fn what_is_not_built_is_listed_beside_what_was_not_read() {
@@ -1779,6 +1837,7 @@ mod projects_show_tests {
                 kind: "mise tool".into(),
                 locator: "jq = 1.7".into(),
                 withheld: false,
+                malformed: false,
             }],
             unread: vec!["a\u{1b}[7m.toml: x".into(), "b.toml: y".into()],
             ..a_view()
