@@ -900,7 +900,7 @@ fn leads_a_pid_namespace(status: &str) -> bool {
 /// the caller reclaims what this returns true for, so silence must never read as emptiness.
 fn is_childless_cage_init(pid: &str, proc_root: &Path) -> bool {
     let dir = proc_root.join(pid);
-    let Ok(status) = std::fs::read_to_string(dir.join("status")) else {
+    let Ok(status) = crate::session::proc_text(dir.join("status")) else {
         return false;
     };
     if !leads_a_pid_namespace(&status) {
@@ -1773,6 +1773,16 @@ mod tests {
             occupancy("4711\n4712\n4713\n", tmp.path()),
             Occupancy::Running
         );
+    }
+
+    /// A cage init alone, with no child, is told by its namespaces and not by its name.
+    #[test]
+    fn a_stillborn_cage_is_told_whatever_bytes_a_name_holds() {
+        let tmp = TmpDir::new();
+        fake_proc(tmp.path(), "4711", "4711 1", Some(""));
+        let status = b"Name:\tabcdefghijklmn\xc3\nNSpid:\t4711 1\n";
+        std::fs::write(tmp.path().join("4711/status"), status).unwrap();
+        assert_eq!(occupancy("4711\n", tmp.path()), Occupancy::Stillborn);
     }
 
     /// A process of the cage whose name is not UTF-8 is judged like any other, and the cage whose

@@ -867,6 +867,18 @@ fn a_caller_is_read_whatever_bytes_its_name_holds() {
     let ids = caller_ns_ids(named.pid);
     assert!(matches!(&ids, Ok(Some((tgids, _))) if tgids.first() == Some(&named.pid)));
     assert!(caller_umask(named.pid).is_some());
+
+    let innermost = std::fs::read_link(format!("/proc/{}/ns/pid", named.pid)).unwrap();
+    let depth = match ids {
+        Ok(Some((tgids, _))) => tgids.len(),
+        _ => unreachable!("read above"),
+    };
+    let proc = match cage_proc(named.pid) {
+        Ok(Some(proc)) => proc,
+        _ => panic!("a process of this host is under its `/proc`"),
+    };
+    let shown = proc.names(named.pid, innermost.to_str().unwrap(), depth);
+    assert!(matches!(shown, Named::Caller));
 }
 
 #[test]

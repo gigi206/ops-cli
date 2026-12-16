@@ -206,7 +206,7 @@ pub(super) fn caller_ids_in_cage(pid: u32, proc: &ProcDir) -> Shown {
 }
 
 /// What one of the caller's numbers names in the cage's `/proc` ([`ProcDir::names`]).
-enum Named {
+pub(super) enum Named {
     /// The caller.
     Caller,
     /// Another process, or nothing.
@@ -496,7 +496,7 @@ impl ProcDir {
     /// over something in it, and plant there a `status` of its choosing, a namespace bound from
     /// the caller's own, or a FIFO that parks this read: so nothing is followed across a mount or
     /// through a link, and an entry where that leaves something unread is [`Named::Covered`].
-    fn names(&self, n: u32, innermost: &str, depth: usize) -> Named {
+    pub(super) fn names(&self, n: u32, innermost: &str, depth: usize) -> Named {
         use std::io::Read as _;
         use std::os::fd::AsFd as _;
         let entry = match on_this_mount(self.dir.as_fd(), &n.to_string(), libc::O_PATH) {
@@ -507,11 +507,13 @@ impl ProcDir {
         let ns = on_this_mount(entry.as_fd(), "ns/pid", libc::O_PATH | libc::O_NOFOLLOW)
             .ok()
             .and_then(|link| link_text(link.as_fd()));
-        let mut status = String::new();
+        let mut status = Vec::new();
         let shown = on_this_mount(entry.as_fd(), "status", libc::O_RDONLY)
             .ok()
-            .filter(|mut file| file.read_to_string(&mut status).is_ok())
-            .and_then(|_| ns_ids(&status));
+            .filter(|mut file| file.read_to_end(&mut status).is_ok())
+            // As `crate::session::proc_text` reads one, for a file already open: the name in it is
+            // bytes the process chose.
+            .and_then(|_| ns_ids(&String::from_utf8_lossy(&status)));
         match (ns, shown) {
             (Some(ns), Some((shown, _))) if ns == innermost && shown.len() == depth => {
                 Named::Caller
