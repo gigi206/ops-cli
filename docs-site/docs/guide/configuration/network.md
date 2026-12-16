@@ -776,9 +776,13 @@ The rules are added after the project's `[app.<name>.network]`, so an overlay th
 still decides last, and the project's own shell (`sbx run`) is not an app: its policy stays the
 project's `[network]`.
 
+`sbx config add apps.network.allow <entry> -l` adds one entry, and `sbx config rm` takes one out:
+`sbx net allow` writes the project's `[network]`, or one app's with `-a`.
+
 An entry that cannot be read is left out with a warning, as in any `[network]` table, except a
 `deny` entry: leaving it out would leave the host it named reachable, so it stops the launch of
-every app the table amends until it is fixed.
+every app the table amends until it is fixed. `sbx config` refuses to write an entry that does
+not parse, and a `deny` entry that names a group no file defines.
 
 A rule written here reaches every app, those that hold credentials among them. The table is
 therefore a security field, read from a **trusted project only** and never from the global

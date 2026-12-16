@@ -1680,7 +1680,12 @@ fn set_retry(
 /// The `sbx` verb owning a rule list ([`RULE_LISTS`]), if `key` names one — matched on the tail so
 /// an app's own list (`app.demo.network.allow`) is caught alongside the baseline's. An app's list
 /// is named with the app (`net allow -a demo`), since the verb without it writes the baseline's.
+/// The lists of `[apps.network]` are none's: no verb writes them, and the table has no posture for
+/// one to carry.
 fn rule_list_verb(key: &str) -> Option<String> {
+    if split_key(key).is_ok_and(|segments| segments[0] == "apps") {
+        return None;
+    }
     for &(table, namespace, verbs) in RULE_LISTS {
         // The table name must be a whole segment: `anetwork.allow` names no `[network]` list.
         if let Some(tail) = key
@@ -1991,12 +1996,12 @@ fn dropped_path(notice: &str) -> &str {
 /// The rule lists are the third: `network.allow`/`deny`/`mute` and `proc.allow`/`deny` hold plain
 /// strings the resolver drops entry by entry, and the verbs that write one rule admit it first, so
 /// a whole list written at once meets the same grammar. A bundle file's `allow`, `deny` and `mute`
-/// are held the same way, since every app that names the bundle in `use` reads them as its own, and
-/// so is a group file's `entries`, by the loader's rule for a group ([`super::group_rule`]), which
-/// refuses a nested `@reference` a list would admit. `[seccomp] allow` is the fourth: without an
-/// admission, `sbx config add seccomp.allow 'bad!!!'` would report the entry as added and the
-/// launch would then drop it, leaving a cage the config says reopened a syscall and the kernel says
-/// did not.
+/// are held the same way, since every app that names the bundle in `use` reads them as its own, as
+/// are those of a project's `[apps.network]`, which its apps all read, and so is a group file's
+/// `entries`, by the loader's rule for a group ([`super::group_rule`]), which refuses a nested
+/// `@reference` a list would admit. `[seccomp] allow` is the fourth: without an admission,
+/// `sbx config add seccomp.allow 'bad!!!'` would report the entry as added and the launch would
+/// then drop it, leaving a cage the config says reopened a syscall and the kernel says did not.
 ///
 /// `[devices] allow`, `[ssh_agent] allow`, the `[network]` table's `http2` and `shared_credential`,
 /// a bundle file's `shared_credential`, and every `accepts_fresh_releases`, `binds` and
@@ -2132,6 +2137,14 @@ fn rule_faults(
         let apps = raw.app.iter();
         faults.extend(apps.flat_map(|(name, app)| app_value_faults(&["app", name], app)));
     }
+    // Read from a project's config alone, and ignored whole in the global one.
+    let shared = raw.apps.iter().filter(|_| shape == ConfigShape::Layer);
+    for table in shared.filter_map(|apps| apps.network.as_ref()) {
+        let at = ["apps", "network"];
+        let lists: [&[String]; 3] = [&table.allow, &table.deny, &table.mute];
+        faults.extend(egress_list_faults(&at, lists, &[]));
+        faults.extend(joining_rule_faults(&at, &BTreeMap::new(), &table.deny));
+    }
     let before_doc = before.parse::<DocumentMut>().ok();
     faults.extend(secret_source_faults(&raw, doc, before_doc.as_ref()));
     faults.extend(task_value_faults(&raw, read, before_doc.as_ref()));
@@ -2147,12 +2160,7 @@ fn rule_faults(
                 [&bundle.allow, &bundle.deny, &bundle.mute],
                 shared,
             ));
-            // An app that uses the bundle reads its rules under the posture it sets, and `deny` is
-            // one that reads them.
-            let mode = Some("deny".to_string());
-            for (key, found) in closing_rule_faults(mode, &bundle.reserve, &bundle.deny) {
-                faults.extend(under_key(&[], &[key], found));
-            }
+            faults.extend(joining_rule_faults(&[], &bundle.reserve, &bundle.deny));
             faults.extend(fresh_release_faults(&[], &bundle.accepts_fresh_releases));
             faults.extend(package_faults(&[], &bundle.packages));
         }
@@ -3777,9 +3785,9 @@ fn network_stops(field: super::schema::NetworkField, groups: &super::NetGroups) 
 }
 
 /// What a launch stops on in the `reserve` table and the `deny` list of a `[network]` under `mode`,
-/// or of a bundle, each with its key: what closes a destination, so that nothing of it is left out.
-/// A `deny` rule that reads on its own ([`egress_list_faults`]) may still name a group that is not
-/// defined, or that left one of its entries out.
+/// each with its key: what closes a destination, so that nothing of it is left out. A `deny` rule
+/// that reads on its own ([`egress_list_faults`]) may still name a group that is not defined, or
+/// that left one of its entries out.
 fn closing_rule_faults(
     mode: Option<String>,
     reserve: &BTreeMap<String, super::schema::RawReserve>,
@@ -3802,6 +3810,20 @@ fn closing_rule_faults(
     };
     let stops = |table| network_stops(NetworkField::Table(table), &groups);
     [("reserve", stops(reserved)), ("deny", stops(denied))]
+}
+
+/// [`closing_rule_faults`] of a table at `at` that sets no posture, a bundle or `[apps.network]`,
+/// each led by its key: the app it joins reads its rules under the posture it has, and `deny` is
+/// one that reads them.
+fn joining_rule_faults(
+    at: &[&str],
+    reserve: &BTreeMap<String, super::schema::RawReserve>,
+    deny: &[String],
+) -> Vec<String> {
+    closing_rule_faults(Some("deny".to_string()), reserve, deny)
+        .into_iter()
+        .flat_map(|(key, found)| under_key(at, &[key], found))
+        .collect()
 }
 
 /// The values of `place` the resolver reads out of a fixed set or by a fixed form, each held to the
@@ -10050,6 +10072,58 @@ mod tests {
         }
     }
 
+    /// The rules a project adds to each of its apps are held to what a `[network]`'s are: one the
+    /// load leaves out is refused, the `deny` a launch of every app would stop on among them, and so
+    /// is any other write to a file that holds one. The write that takes it out passes, and the
+    /// global config's table, which the load ignores whole, is not judged.
+    #[test]
+    fn a_rule_every_app_of_the_project_shares_is_held_to_what_the_load_reads() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let sbx = home.path().join("sbx");
+        std::fs::create_dir_all(sbx.join("net-groups")).unwrap();
+        std::fs::write(
+            sbx.join("net-groups/known.toml"),
+            "entries = [\"a.example\"]\n",
+        )
+        .unwrap();
+        let (project, global) = (home.path().join(".sbx.toml"), sbx.join("sbx.toml"));
+        for (list, entry, why) in [
+            ("allow", "a.test", None),
+            ("deny", "a.test", None),
+            ("mute", "a.test", None),
+            ("deny", "@known", None),
+            ("allow", "bad!!!", Some("unrecognized entry `bad!!!`")),
+            ("deny", "bad!!!", Some("unrecognized entry `bad!!!`")),
+            ("mute", "bad!!!", Some("unrecognized entry `bad!!!`")),
+            ("deny", "@ghost", Some("undefined group `@ghost`")),
+        ] {
+            let key = format!("apps.network.{list}");
+            let value = format!("[\"{entry}\"]");
+            let held = format!("{key} = {value}\n");
+            let refused = |got: Result<(), ManageError>| {
+                let said = got.err().map(|e| e.to_string());
+                match why {
+                    None => assert_eq!(said, None, "{held}"),
+                    Some(why) => {
+                        let said = said.unwrap_or_else(|| panic!("{held}"));
+                        assert!(said.contains(why), "{said}");
+                    }
+                }
+            };
+            std::fs::write(&project, "").unwrap();
+            refused(set(&project, &key, &value).map(drop));
+            refused(add(&project, &key, entry).map(drop));
+            std::fs::write(&project, &held).unwrap();
+            refused(set(&project, "env.A", "1").map(drop));
+            unset(&project, &key).expect("the repair");
+            std::fs::write(&global, &held).unwrap();
+            set(&global, "env.A", "1").expect("a table the load ignores whole");
+        }
+    }
+
     /// Every list the write checks, each holding a value the cage could have written into a
     /// project's `.sbx.toml`, and each refused. The refusal is printed as it is, so it carries no
     /// control character and no character that reorders a line: the ones a value held are written
@@ -14714,6 +14788,9 @@ mod tests {
             Some("net allow")
         );
         assert_eq!(rule_list_verb("anetwork.allow"), None);
+        // The rules every app of a project shares: `net allow` writes another table.
+        assert_eq!(rule_list_verb("apps.network.allow"), None);
+        assert_eq!(rule_list_verb("\"apps\".network.deny"), None);
         assert_eq!(rule_list_verb("app.myproc.deny"), None);
     }
 
