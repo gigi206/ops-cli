@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use super::load::ConfigShape;
 
-use toml_edit::{Array, DocumentMut, Item, RawString, Table, TableLike, Value, value};
+use toml_edit::{Array, DocumentMut, InlineTable, Item, RawString, Table, TableLike, Value, value};
 
 /// Which config file an operation targets.
 pub(crate) enum Scope {
@@ -1270,7 +1270,8 @@ pub(crate) fn set(path: &Path, key: &str, val: &str) -> Result<Written<SetOutcom
         }
     }
     let put = |doc: &mut DocumentMut, table| put_value(doc, key, table).is_ok();
-    if let Some(refused) = table_as_text(&before, &doc, key, val, shape, put) {
+    let each = || setting_each(&before, key, val, shape);
+    if let Some(refused) = table_as_text(&before, &doc, key, val, put, each, shape) {
         return Err(refused);
     }
     commit(path, &doc, &before, key, existed, created, writing)
@@ -1278,36 +1279,33 @@ pub(crate) fn set(path: &Path, key: &str, val: &str) -> Result<Written<SetOutcom
 
 /// The refusal of `val`, which `doc` holds at `key` as text, when it is written as a table and the
 /// field takes one there as well as a name: the text would be read as that name, of a program or of
-/// a credential, and start or send nothing. `put` has `doc` hold the table in its place. Each key
-/// of the table is then given the command that sets it, unless the braces hold no TOML or the table
-/// is refused too, as under a `spawn`, where the editor shows what the field takes. `None` for a
-/// field that takes text alone, such as an `[env]` value, which may well be written so.
+/// a credential, and start or send nothing. `put` has `doc` hold a table in its place. Where the
+/// commands of `setting` set what the table says they are given, and the editor, which shows what
+/// the field takes, where there are none. `None` for a field that takes text alone, such as an
+/// `[env]` value, which may well be written so.
 fn table_as_text(
     before: &str,
     doc: &DocumentMut,
     key: &str,
     val: &str,
-    shape: ConfigShape,
     put: impl FnOnce(&mut DocumentMut, Value) -> bool,
+    setting: impl FnOnce() -> Vec<String>,
+    shape: ConfigShape,
 ) -> Option<ManageError> {
     let val = val.trim();
     if !(val.starts_with('{') && val.ends_with('}')) {
         return None;
     }
-    let parsed = format!("x = {val}").parse::<DocumentMut>().ok();
-    let table = parsed.and_then(|doc| doc.get("x")?.as_inline_table().cloned());
-    let table = table.unwrap_or_default();
+    // An empty one, so that a value of the wrong type in what was typed is not taken for a field
+    // that takes no table.
     let mut holding = doc.clone();
-    let takes = put(&mut holding, Value::InlineTable(table.clone()))
+    let takes = put(&mut holding, Value::InlineTable(InlineTable::new()))
         && read_layer(before, &holding, shape).is_ok()
         && drops_beyond(&holding, doc, shape).is_empty();
     if !takes {
         return None;
     }
-    let commands = match admit_edit(before, &holding, key, shape) {
-        Ok(()) => setting_each(&split_key(key).ok()?, &table),
-        Err(_) => Vec::new(),
-    };
+    let commands = setting();
     let retry = match commands.is_empty() {
         true => Retry::Edit,
         false => Retry::Keys(commands),
@@ -1320,28 +1318,71 @@ fn table_as_text(
     ))
 }
 
-/// The `sbx config set` command of each value `table` holds, at `path`, the tables in it walked. A
-/// value the flags given to the command ([`Reach::commands_in`]) could not be told from, or that
-/// would end its quotes, is left to the user to write.
-fn setting_each(path: &[String], table: &toml_edit::InlineTable) -> Vec<String> {
+/// The `sbx config` commands that have the file `before` hold at `key` the inline table `val` is
+/// written as, one for each value in it, in an order each is admitted in ([`admit_edit`]): a key
+/// may be refused until another is there. One that takes out the value the file holds at `key`
+/// comes first. None when `val` is no table, or an empty one, or when no order has them all
+/// admitted.
+fn setting_each(before: &str, key: &str, val: &str, shape: ConfigShape) -> Vec<String> {
+    let parsed = format!("x = {}", val.trim()).parse::<DocumentMut>().ok();
+    let table = parsed.and_then(|doc| doc.get("x")?.as_inline_table().cloned());
+    let (Some(table), Ok(path)) = (table, split_key(key)) else {
+        return Vec::new();
+    };
+    let mut left = values_in(&path, &table);
+    if left.is_empty() {
+        return Vec::new();
+    }
+    let mut doc = before.parse::<DocumentMut>().unwrap_or_default();
     let mut commands = Vec::new();
-    for (key, value) in table {
-        let path = [path, &[key.to_string()]].concat();
-        if let Value::InlineTable(table) = value {
-            commands.extend(setting_each(&path, table));
-            continue;
-        }
-        let text = value
-            .as_str()
-            .map_or_else(|| render_value(value), str::to_string);
-        let shown = match text.contains('`') || text.split(' ').any(|word| word.starts_with('-')) {
-            true => "<value>".to_string(),
-            false => super::view::shell_word(&crate::diag::visible(&text)),
+    if let Some(without) = without_key(&doc, key)
+        && without.to_string() != doc.to_string()
+    {
+        commands.push(format!("sbx config unset {}", command_key(key, "")));
+        doc = without;
+    }
+    while !left.is_empty() {
+        let now = doc.to_string();
+        let next = left.iter().enumerate().find_map(|(at, (key, value))| {
+            let mut next = doc.clone();
+            put_value(&mut next, key, value.clone()).ok()?;
+            admit_edit(&now, &next, key, shape).ok()?;
+            Some((at, next))
+        });
+        let Some((at, next)) = next else {
+            return Vec::new();
         };
-        let key = command_key(&super::schema::render_path(&path), "");
-        commands.push(format!("sbx config set {key} {shown}"));
+        let (key, value) = left.remove(at);
+        commands.push(setting(&key, &value));
+        doc = next;
     }
     commands
+}
+
+/// Each value `table`, at `path`, holds and the key it is at, the tables in it walked.
+fn values_in(path: &[String], table: &InlineTable) -> Vec<(String, Value)> {
+    let each = table.iter().flat_map(|(key, value)| {
+        let path = [path, &[key.to_string()]].concat();
+        match value {
+            Value::InlineTable(table) => values_in(&path, table),
+            value => vec![(super::schema::render_path(&path), value.clone())],
+        }
+    });
+    each.collect()
+}
+
+/// The `sbx config set` command that writes `value` at `key`. A value the flags given to the
+/// command ([`Reach::commands_in`]) could not be told from, or that would end its quotes, is left
+/// to the user to write.
+fn setting(key: &str, value: &Value) -> String {
+    let text = value
+        .as_str()
+        .map_or_else(|| render_value(value), str::to_string);
+    let shown = match text.contains('`') || text.split(' ').any(|word| word.starts_with('-')) {
+        true => "<value>".to_string(),
+        false => super::view::shell_word(&crate::diag::visible(&text)),
+    };
+    format!("sbx config set {} {shown}", command_key(key, ""))
 }
 
 /// Write `doc` unless it renders exactly as `before`, and name the outcome. The tail both arms of
@@ -1448,7 +1489,7 @@ pub(crate) fn add(path: &Path, key: &str, entry: &str) -> Result<Written<bool>, 
             true
         })
     };
-    if let Some(refused) = table_as_text(&before, &doc, key, entry, shape, put) {
+    if let Some(refused) = table_as_text(&before, &doc, key, entry, put, Vec::new, shape) {
         return Err(refused);
     }
     let (notes, ignored) = write_notes(path, existed, &before, &doc, key, shape);

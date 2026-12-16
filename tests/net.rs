@@ -6388,8 +6388,10 @@ fn a_write_names_a_global_broker_the_load_would_not_start() {
 /// A value written as a table is refused where the field takes a table as well as a name, which the
 /// text would be read as: a link, a service, a task's credential, an entry of a `spawn`. Nothing is
 /// written, and each key of the table is given the command that sets it, which run as a shell reads
-/// them write what the table said. A field that takes no table keeps the text: an `[env]` value may
-/// be written so.
+/// them, in the order given, write what the table said: a key another one is refused without comes
+/// first, and a value the field holds is taken out before them. A table with a value of the wrong
+/// type is sent to the editor. A field that takes no table keeps the text: an `[env]` value may be
+/// written so.
 #[test]
 fn a_table_given_as_one_value_is_not_stored_as_text() {
     let task = "[task.t]\ncmd = [\"sh\"]\n";
@@ -6426,6 +6428,48 @@ fn a_table_given_as_one_value_is_not_stored_as_text() {
             &["sbx config set task.t.secret.K.from env://X -g"],
             "[task.t]\ncmd = [\"sh\"]\n\n[task.t.secret.K]\nfrom = \"env://X\"\n",
         ),
+        (
+            task,
+            &[
+                "set",
+                "task.t.secret.K",
+                r#"{ encode = "base64", from = "env://X" }"#,
+            ],
+            &[
+                "sbx config set task.t.secret.K.from env://X -g",
+                "sbx config set task.t.secret.K.encode base64 -g",
+            ],
+            "[task.t]\ncmd = [\"sh\"]\n\n[task.t.secret.K]\nfrom = \"env://X\"\nencode = \"base64\"\n",
+        ),
+        (
+            "[open]\nweb = \"b\"\n",
+            &["set", "open.web", r#"{ cmd = ["a"], mode = "detach" }"#],
+            &[
+                "sbx config unset open.web -g",
+                r#"sbx config set open.web.cmd '["a"]' -g"#,
+                "sbx config set open.web.mode detach -g",
+            ],
+            "[open]\n\n[open.web]\ncmd = [\"a\"]\nmode = \"detach\"\n",
+        ),
+        (
+            "[open]\npdf = \"b\"\n",
+            &["set", "open.web", r#"{ cmd = ["a"] }"#],
+            &[r#"sbx config set open.web.cmd '["a"]' -g"#],
+            "[open]\npdf = \"b\"\n\n[open.web]\ncmd = [\"a\"]\n",
+        ),
+        ("", &["set", "open.web", "{ cmd = 5 }"], &[], ""),
+        (
+            "[open]\nweb = \"b\"\n",
+            &["set", "open.web", "{ }"],
+            &[],
+            "[open]\nweb = \"b\"\n",
+        ),
+        (
+            "",
+            &["set", "open.web", r#"{ cmd = ["a"], mode = 5 }"#],
+            &[],
+            "",
+        ),
         ("", &["set", "open.web", r#"{"cmd": ["a"]}"#], &[], ""),
         ("", &["set", "open.web", "{}"], &[], ""),
         (
@@ -6454,7 +6498,9 @@ fn a_table_given_as_one_value_is_not_stored_as_text() {
         );
         assert!(err.contains("is written as a table"), "{args:?}: {err}");
         let named = err.split('`').skip(1).step_by(2);
-        let named: Vec<&str> = named.filter(|s| s.starts_with("sbx config set ")).collect();
+        let named: Vec<&str> = named
+            .filter(|s| s.starts_with("sbx config ") && !s.contains(" edit "))
+            .collect();
         assert_eq!(named, commands, "{args:?}: {err}");
         if commands.is_empty() {
             assert!(err.contains("`sbx config edit -g`"), "{args:?}: {err}");
@@ -6464,11 +6510,26 @@ fn a_table_given_as_one_value_is_not_stored_as_text() {
         }
         assert_eq!(std::fs::read_to_string(&global).unwrap(), left, "{args:?}");
     }
-    let fx = Project::new("net");
-    for value in ["{ a = 1 }", r#"{"a": 1}"#] {
-        let out = fx.run(&["config", "set", "env.A", value, "-g"]);
+    // A field that takes text alone, whether or not the file holds there a value of another type
+    // already, which the table would be dropped in place of.
+    for (before, app, key, value) in [
+        ("", None, "env.A", "{ a = 1 }"),
+        ("", None, "env.A", r#"{"a": 1}"#),
+        (
+            "[flakes.f]\nflake = 5\n",
+            None,
+            "flakes.f.flake",
+            "{ outputs = 1 }",
+        ),
+        ("", Some("my"), "cmd", "{ a = 1 }"),
+        ("", Some("my"), "env.A", "{ a = 1 }"),
+    ] {
+        let fx = Project::new("net");
+        fx.write_global(before);
+        let app = app.map_or(vec![], |app| vec!["--app", app]);
+        let out = fx.run(&[&["config", "set", key, value, "-g"], &app[..]].concat());
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{value}: {err}");
+        assert!(out.status.success(), "{key} {value} over {before:?}: {err}");
     }
 }
 
