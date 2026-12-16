@@ -810,7 +810,7 @@ pub(crate) fn fetch_url_text(
 /// `https://` into `http://` silently, so a body reaching this function may have been served in
 /// plaintext by a later hop. What each caller does with that differs, and the difference is the
 /// point. The apt index is unaffected in substance, because `deb::attest_index` checks the bytes
-/// against the digest an `InRelease` signature covers, and substituted bytes fail that check. The
+/// against the digest a signed `Release` covers, and substituted bytes fail that check. The
 /// metadata callers have no such backstop: the nixhub answer selects a `nixpkgs` revision and
 /// attribute, and the GitHub release document selects an asset URL, so for those the transport is
 /// the whole of the trust. This is the same limit [`super::prebuilt::prefetch_hash`] carries, for

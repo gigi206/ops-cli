@@ -208,7 +208,7 @@ impl Layout {
         self.data_dir.join("distro")
     }
 
-    /// Where the signing key of an apt repository is pinned once sbx has verified an `InRelease`
+    /// Where the signing key of an apt repository is pinned once sbx has verified a `Release`
     /// against it, one armored key per repository. Trusted by location like the plugins and stores
     /// trees: a project cannot write here, so what is pinned is what sbx itself verified. The pin is
     /// deliberately **not** per project — a repository's signing key is a property of that

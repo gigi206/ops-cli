@@ -55,7 +55,7 @@
 # app in this catalogue.
 #
 # WHAT THE STORE DOES NOT CARRY. It is plain HTTPS pinned by content hash on first use, exactly like
-# the GitHub release asset it replaces, and unlike the `deb:apt:` pools whose signed `InRelease` sbx
+# the GitHub release asset it replaces, and unlike the `deb:apt:` pools whose signed `Release` sbx
 # verifies. The resolver buys a current version, not a stronger chain.
 #
 # CA TRUST (why `--use-system-ca`). Under the allowlist sbx runs a TLS-terminating proxy with a

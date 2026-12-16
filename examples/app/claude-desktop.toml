@@ -37,7 +37,7 @@
 # bundle uses the `deb:apt:` backend pointed at the pool's `Packages` index: sbx reads the index,
 # picks the **newest** version's `.deb`, and pins it per project on first launch. `sbx upgrade --app
 # claude-desktop` re-reads the index and **rolls forward** to the newest — no manual URL bump. The
-# bundle's header says how the pool's signed `InRelease` is verified and its key pinned, and why one
+# bundle's header says how the pool's signed `Release` is verified and its key pinned, and why one
 # declaration serves x86_64 and arm64 alike (sbx reads the index of the host's own architecture).
 #
 # CA TRUST (why `--use-system-ca`). Under the allowlist sbx runs a TLS-terminating proxy with a

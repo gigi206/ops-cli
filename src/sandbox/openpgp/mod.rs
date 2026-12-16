@@ -1,16 +1,19 @@
-//! A deliberately small OpenPGP reader: enough to verify the clearsigned `InRelease` an apt
-//! repository publishes, and nothing else.
+//! A deliberately small OpenPGP reader: enough to verify the two forms in which an apt repository
+//! signs its index, the clearsigned `InRelease` and the `Release` with a detached `Release.gpg`,
+//! and nothing else.
 //!
 //! Security keystone. This is not an OpenPGP implementation and must never grow into one. It
 //! accepts exactly the shape the chain it serves actually uses and refuses everything else, so the
 //! surface a reviewer has to audit is the list below rather than the standard:
 //!
-//! * a clearsigned document carrying **exactly one** signature packet that names the pinned issuer,
-//!   which is the one verified. Packets naming another issuer are passed over, since a repository
+//! * a document signed by **exactly one** signature packet that names the pinned issuer, which is
+//!   the one verified. Packets naming another issuer are passed over, since a repository
 //!   rotating its key signs with the old one and the new; a second packet naming the pinned issuer
 //!   is refused rather than searched, because "accept if any signature verifies" is the bypass this
 //!   whole module exists to prevent (an attacker appends a packet of their own beside the real one);
-//! * a **version 4** signature over a **canonical text document** (type `0x01`);
+//! * a **version 4** signature over a **canonical text document** (type `0x01`) in a clearsigned
+//!   document, and over a **binary document** (type `0x00`) in a detached signature. Each form
+//!   takes its own type and never the other's;
 //! * **RSA** (public-key algorithm 1) with **SHA-512** or **SHA-256** — the two an apt vendor
 //!   signs with. MD5 and SHA-1 are refused, not merely deprecated;
 //! * a **version 4** RSA public key, as a single packet.
@@ -298,6 +301,35 @@ fn split_clearsigned(text: &str) -> Result<Clearsigned, String> {
     })
 }
 
+/// The two forms a signature is read in, each with the one signature type it may carry. The type is
+/// part of what a signature hashes, so a packet moved from one form to the other does not verify;
+/// refusing it by its type says why.
+#[derive(Clone, Copy)]
+enum Form {
+    /// In the document itself, over its text in canonical form.
+    Clearsigned,
+    /// In a file beside the document, over the document's exact bytes.
+    Detached,
+}
+
+impl Form {
+    /// The OpenPGP signature type this form carries.
+    fn signature_type(self) -> u8 {
+        match self {
+            Form::Clearsigned => 0x01,
+            Form::Detached => 0x00,
+        }
+    }
+
+    /// What a signature of this form is over, as a refusal names it.
+    fn over(self) -> &'static str {
+        match self {
+            Form::Clearsigned => "a canonical text document",
+            Form::Detached => "a binary document",
+        }
+    }
+}
+
 /// What a signature packet carries that this module acts on.
 struct Signature {
     hash_algorithm: u8,
@@ -309,10 +341,10 @@ struct Signature {
 /// Parse the signature packet the **pinned** issuer wrote, refusing anything outside the shape this
 /// module serves.
 ///
-/// A clearsigned document may carry more than one signature, and an apt repository rotating its
-/// signing key publishes exactly that: the old key and the new one over the same `InRelease`, so
-/// that clients holding either keep working. Refusing on the count made such a document unreadable
-/// — a hard error, not a fall back to unpinned — which is the one thing a rotation must not do.
+/// A document may carry more than one signature, and an apt repository rotating its signing key
+/// publishes exactly that: the old key and the new one over the same index, so that clients holding
+/// either keep working. Refusing on the count made such a document unreadable — a hard error, not a
+/// fall back to unpinned — which is the one thing a rotation must not do.
 ///
 /// So the packet is chosen by the issuer fingerprint it names, and only the packet naming the
 /// pinned one is parsed. That choice is not a verdict: the fingerprint is an unverified claim by
@@ -321,7 +353,7 @@ struct Signature {
 /// the pinned one and then fails to verify under it. Zero candidates and more than one are both
 /// refused: the second is a document naming the same issuer twice, which no rotation produces and
 /// which would leave the choice to this function rather than to the key.
-fn parse_signature(bytes: &[u8], pinned: &Fingerprint) -> Result<Signature, String> {
+fn parse_signature(bytes: &[u8], pinned: &Fingerprint, form: Form) -> Result<Signature, String> {
     let packets = packets(bytes)?;
     let signatures: Vec<_> = packets.iter().filter(|(tag, _)| *tag == 2).collect();
     if signatures.len() != packets.len() {
@@ -347,8 +379,8 @@ fn parse_signature(bytes: &[u8], pinned: &Fingerprint) -> Result<Signature, Stri
     if head[0] != 4 {
         return Err("only a version 4 signature is read".to_string());
     }
-    if head[1] != 0x01 {
-        return Err("only a signature over a canonical text document is read".to_string());
+    if head[1] != form.signature_type() {
+        return Err(format!("only a signature over {} is read", form.over()));
     }
     if head[2] != 1 {
         return Err("only an RSA signature is read".to_string());
@@ -387,18 +419,50 @@ fn parse_signature(bytes: &[u8], pinned: &Fingerprint) -> Result<Signature, Stri
     })
 }
 
+/// The refusal of a signature in a form this module reads that does not hold over what it was
+/// checked against.
+pub(crate) const DOES_NOT_HOLD: &str = "signature verification failed";
+
 /// Verify a clearsigned document against a key already bound to the fingerprint the caller pinned,
 /// returning the message **only** when the signature holds over exactly those bytes.
-///
-/// The order here is the security property, not a style: the fingerprint is compared first, so the
-/// key never reaches the verifier unless it is the pinned one, and no observable outcome
-/// distinguishes "verified under a key you did not pin" from "refused". Fail-closed at every step,
-/// with one opaque class of error, so nothing here answers questions about a key it rejected.
 pub(crate) fn verify_clearsigned(
     text: &str,
     key: &PublicKey,
     pinned: &Fingerprint,
 ) -> Result<String, String> {
+    let doc = split_clearsigned(text)?;
+    verify(doc.signed, &doc.signature, Form::Clearsigned, key, pinned)?;
+    Ok(doc.plain)
+}
+
+/// Verify `document` against the armored detached `signature` published beside it, under the same
+/// rules as [`verify_clearsigned`]. Nothing is returned, because the signature covers the
+/// document's exact bytes: the ones the caller already holds are the ones that were verified.
+pub(crate) fn verify_detached(
+    document: &str,
+    signature: &str,
+    key: &PublicKey,
+    pinned: &Fingerprint,
+) -> Result<(), String> {
+    let packets = dearmor(signature, SIGNATURE_HEADER)?;
+    let message = document.as_bytes().to_vec();
+    verify(message, &packets, Form::Detached, key, pinned)
+}
+
+/// Verify the `message` a signature of `form` hashes against the signature packets published over
+/// it.
+///
+/// The order here is the security property, not a style: the fingerprint is compared first, so the
+/// key never reaches the verifier unless it is the pinned one, and no observable outcome
+/// distinguishes "verified under a key you did not pin" from "refused". Fail-closed at every step,
+/// with one opaque class of error, so nothing here answers questions about a key it rejected.
+fn verify(
+    mut message: Vec<u8>,
+    packets: &[u8],
+    form: Form,
+    key: &PublicKey,
+    pinned: &Fingerprint,
+) -> Result<(), String> {
     if key.fingerprint != *pinned {
         return Err(format!(
             "this signing key is not the pinned one\n  pinned: {}\n  offered: {}",
@@ -406,9 +470,7 @@ pub(crate) fn verify_clearsigned(
             hex(&key.fingerprint)
         ));
     }
-    let doc = split_clearsigned(text)?;
-    let signature = parse_signature(&doc.signature, pinned)?;
-    let mut message = doc.signed;
+    let signature = parse_signature(packets, pinned, form)?;
     message.extend_from_slice(&signature.trailer);
     let algorithm = if signature.hash_algorithm == 10 {
         &RSA_PKCS1_2048_8192_SHA512
@@ -420,8 +482,17 @@ pub(crate) fn verify_clearsigned(
         e: key.exponent.as_slice(),
     }
     .verify(algorithm, &message, &signature.value)
-    .map_err(|_| "signature verification failed".to_string())?;
-    Ok(doc.plain)
+    .map_err(|_| DOES_NOT_HOLD.to_string())
+}
+
+/// The fingerprint a clearsigned document's signature names as its issuer, as [`issuer`] reads it.
+pub(crate) fn issuer_fingerprint(text: &str) -> Result<Fingerprint, String> {
+    issuer(&split_clearsigned(text)?.signature, Form::Clearsigned)
+}
+
+/// The fingerprint an armored detached signature names as its issuer, as [`issuer`] reads it.
+pub(crate) fn detached_issuer_fingerprint(signature: &str) -> Result<Fingerprint, String> {
+    issuer(&dearmor(signature, SIGNATURE_HEADER)?, Form::Detached)
 }
 
 /// The fingerprint a signature names as its issuer, read from hashed subpacket 33 (issuer
@@ -429,28 +500,27 @@ pub(crate) fn verify_clearsigned(
 /// wrote the signature and attests nothing, which is why the key fetched by it is bound back to it
 /// before any verification happens.
 ///
-/// The document is also held to the form [`verify_clearsigned`] reads, and one it does not read is
-/// an error here, before any key is fetched: a first pin then keeps the trust level of a repository
-/// that publishes no signature, rather than fetching a key and refusing over the form.
-pub(crate) fn issuer_fingerprint(text: &str) -> Result<Fingerprint, String> {
-    let doc = split_clearsigned(text)?;
-    let packets = packets(&doc.signature)?;
+/// The signature is also held to the form [`verify`] reads, and one it does not read is an error
+/// here, before any key is fetched: a first pin then keeps the trust level of a repository that
+/// publishes no signature, rather than fetching a key and refusing over the form.
+fn issuer(signature: &[u8], form: Form) -> Result<Fingerprint, String> {
+    let packets = packets(signature)?;
     let (_, body) = packets
         .iter()
         .find(|(tag, _)| *tag == 2)
         .ok_or("the document carries no signature packet")?;
     let issuer = issuer_of(body)?;
-    parse_signature(&doc.signature, &issuer)?;
+    parse_signature(signature, &issuer, form)?;
     Ok(issuer)
 }
 
 /// The issuer fingerprint one signature packet's body names, read from hashed subpacket 33.
 ///
-/// One definition, because two callers ask it for opposite reasons: [`issuer_fingerprint`] asks it
-/// of a document nobody has pinned yet, to learn which key to fetch, and [`parse_signature`] asks
-/// it of each packet to pick the one the pinned key signed. Neither reading attests anything on its
-/// own — it is a claim by whoever wrote the signature — which is why one binds the fetched key back
-/// to it and the other only uses it to choose what to verify.
+/// One definition, because two callers ask it for opposite reasons: [`issuer`] asks it of a
+/// document nobody has pinned yet, to learn which key to fetch, and [`parse_signature`] asks it of
+/// each packet to pick the one the pinned key signed. Neither reading attests anything on its own —
+/// it is a claim by whoever wrote the signature — which is why one binds the fetched key back to it
+/// and the other only uses it to choose what to verify.
 fn issuer_of(body: &[u8]) -> Result<Fingerprint, String> {
     let hashed_len = u16::from_be_bytes([
         *body.get(4).ok_or("truncated signature packet")?,

@@ -132,7 +132,7 @@ fn a_second_signature_is_refused_rather_than_searched_for_a_good_one() {
     // are the bypass: an attacker appends a packet beside a real one.
     let mut two = doc.signature.clone();
     two.extend_from_slice(&doc.signature);
-    let err = parse_signature(&two, &pinned())
+    let err = parse_signature(&two, &pinned(), Form::Clearsigned)
         .err()
         .expect("two signature packets from the pinned issuer must be refused");
     assert!(
@@ -141,7 +141,7 @@ fn a_second_signature_is_refused_rather_than_searched_for_a_good_one() {
     );
     // One packet still reads, so the refusal is about the count and not about the concatenation
     // being unparseable.
-    assert!(parse_signature(&doc.signature, &pinned()).is_ok());
+    assert!(parse_signature(&doc.signature, &pinned(), Form::Clearsigned).is_ok());
     assert!(verify_clearsigned(CLEARSIGNED, &key, &pinned()).is_ok());
 }
 
@@ -173,13 +173,15 @@ fn a_document_signed_by_two_issuers_verifies_under_the_pinned_one() {
         Some(pinned()),
         "the doctored packet leads, so a reader taking the first would take the wrong one"
     );
-    let chosen = parse_signature(&both, &pinned()).expect("the pinned issuer's packet is chosen");
-    let alone = parse_signature(&doc.signature, &pinned()).expect("and it is the same packet");
+    let chosen = parse_signature(&both, &pinned(), Form::Clearsigned)
+        .expect("the pinned issuer's packet is chosen");
+    let alone = parse_signature(&doc.signature, &pinned(), Form::Clearsigned)
+        .expect("and it is the same packet");
     assert_eq!(chosen.value, alone.value);
     assert_eq!(chosen.trailer, alone.trailer);
 
     // And a document carrying only the other issuer's packet is refused, not searched.
-    let err = parse_signature(&other, &pinned())
+    let err = parse_signature(&other, &pinned(), Form::Clearsigned)
         .err()
         .expect("no packet names the pinned issuer");
     assert!(err.contains("found 0 of 1"), "{err}");
@@ -321,11 +323,11 @@ fn a_signature_packet_with_bytes_past_its_signature_is_refused() {
     let len = u16::from_be_bytes([grown[1], grown[2]]) + 1;
     grown[1..3].copy_from_slice(&len.to_be_bytes());
     grown.push(0);
-    let err = parse_signature(&grown, &pinned())
+    let err = parse_signature(&grown, &pinned(), Form::Clearsigned)
         .err()
         .expect("a byte past the signature must be refused");
     assert!(err.contains("past its signature"), "{err}");
-    assert!(parse_signature(&doc.signature, &pinned()).is_ok());
+    assert!(parse_signature(&doc.signature, &pinned(), Form::Clearsigned).is_ok());
 }
 
 /// A public-key packet ends with its exponent: a byte after it, inside the packet, is refused. The
@@ -366,4 +368,90 @@ fn an_issuer_subpacket_running_past_the_hashed_area_is_refused() {
     let mut short = body.to_vec();
     short[4..6].copy_from_slice(&10u16.to_be_bytes());
     assert!(issuer_of(&short).is_err(), "{:?}", issuer_of(&short));
+}
+
+/// A `Release` and the two signatures GnuPG made over it under one key: the detached one of its
+/// `Release.gpg`, and the one inside the same text clearsigned.
+const RELEASE: &str = include_str!("release.txt");
+const RELEASE_SIGNATURE: &str = include_str!("release_signature.asc");
+const RELEASE_CLEARSIGNED: &str = include_str!("release_clearsigned.txt");
+const RELEASE_KEY: &str = include_str!("release_key.asc");
+
+/// The fingerprint GnuPG prints for that key.
+const RELEASE_FINGERPRINT: &str = "C042271884D5773EBCE6F41BF16A1667C666DB85";
+
+/// A detached signature holds over the exact bytes of its document, so a change a clearsigned
+/// document would absorb, such as a space at the end of a line, is refused here. It holds under the
+/// pinned key alone.
+#[test]
+fn a_detached_signature_holds_over_the_exact_bytes_of_its_document() {
+    let key = parse_public_key(RELEASE_KEY).expect("the key parses");
+    let pin = key.fingerprint;
+    assert_eq!(hex(&pin), RELEASE_FINGERPRINT);
+    let issuer = detached_issuer_fingerprint(RELEASE_SIGNATURE).expect("it names its issuer");
+    assert_eq!(hex(&issuer), RELEASE_FINGERPRINT);
+    verify_detached(RELEASE, RELEASE_SIGNATURE, &key, &pin).expect("the fixture verifies");
+
+    for changed in [
+        RELEASE.replacen("Suite: stable", "Suite: x", 1),
+        RELEASE.replacen("Suite: stable\n", "Suite: stable \n", 1),
+        RELEASE.replace('\n', "\r\n"),
+        RELEASE.trim_end().to_string(),
+        format!("{RELEASE}\n"),
+        String::new(),
+    ] {
+        assert_ne!(changed, RELEASE);
+        let err = verify_detached(&changed, RELEASE_SIGNATURE, &key, &pin)
+            .expect_err("a document the signature does not cover");
+        assert_eq!(err, "signature verification failed", "{changed:?}");
+    }
+
+    let other = parse_public_key(KEY).expect("the other key parses");
+    let err = verify_detached(RELEASE, RELEASE_SIGNATURE, &other, &pin)
+        .expect_err("a key that is not the pinned one");
+    assert!(err.contains("not the pinned one"), "{err}");
+    let err = verify_detached(RELEASE, RELEASE_SIGNATURE, &other, &other.fingerprint)
+        .expect_err("a signature that is not by the pinned key");
+    assert!(err.contains("naming the pinned issuer"), "{err}");
+}
+
+/// Each form takes its own signature type: the signature of a clearsigned document is refused as a
+/// detached one, and the detached one is refused inside a clearsigned document, by the verification
+/// and by the reading of the issuer alike.
+#[test]
+fn a_signature_of_one_form_is_refused_in_the_other() {
+    let key = parse_public_key(RELEASE_KEY).expect("the key parses");
+    let pin = key.fingerprint;
+    let at = RELEASE_CLEARSIGNED
+        .find(SIGNATURE_HEADER)
+        .expect("the document is signed");
+    let (message, inline) = RELEASE_CLEARSIGNED.split_at(at);
+    assert!(verify_clearsigned(RELEASE_CLEARSIGNED, &key, &pin).is_ok());
+    let swapped = format!("{message}{RELEASE_SIGNATURE}");
+    for err in [
+        verify_detached(RELEASE, inline, &key, &pin).expect_err("a text signature, detached"),
+        detached_issuer_fingerprint(inline).expect_err("a text signature, detached"),
+    ] {
+        assert!(err.contains("over a binary document"), "{err}");
+    }
+    for err in [
+        verify_clearsigned(&swapped, &key, &pin).expect_err("a binary signature, inline"),
+        issuer_fingerprint(&swapped).expect_err("a binary signature, inline"),
+    ] {
+        assert!(err.contains("over a canonical text document"), "{err}");
+    }
+}
+
+/// A detached signature cut anywhere is an error and never a panic.
+#[test]
+fn a_truncated_detached_signature_is_refused() {
+    let key = parse_public_key(RELEASE_KEY).expect("the key parses");
+    let end = RELEASE_SIGNATURE
+        .rfind("\n=")
+        .expect("the armor ends on its checksum");
+    for cut in 0..end - 4 {
+        let cut = &RELEASE_SIGNATURE[..cut];
+        assert!(verify_detached(RELEASE, cut, &key, &key.fingerprint).is_err());
+        let _ = detached_issuer_fingerprint(cut);
+    }
 }

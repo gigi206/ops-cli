@@ -414,12 +414,12 @@ For `deb:github:` and `deb:apt:` the URL sbx derives from the remote index/relea
 so a compromised index cannot inject a URL. `deb:apt:` reads the **uncompressed** `Packages` only
 and expects a **single-application** repo, not a general Debian mirror; its version order is plain
 dotted-decimal (a non-numeric version is refused rather than mis-ordered). The index it reads is
-checked against the repository's signed `InRelease`; see [Signed apt indexes](#signed-apt-indexes).
+checked against the repository's signed `Release`; see [Signed apt indexes](#signed-apt-indexes).
 
 **You do not write the architecture.** A Debian repository publishes one index per architecture at
 `<root>/dists/<suite>/<component>/binary-<arch>/Packages`, and that segment belongs to the layout
 rather than to the vendor, so a declaration names an index and sbx reads the sibling for the
-machine it is running on, exactly as `apt` itself does. The same repository, the same `InRelease`,
+machine it is running on, exactly as `apt` itself does. The same repository, the same `Release`,
 the same signing key; only the artifact changes, to the one that can run here. A URL with no
 `/dists/` segment is taken as declared, because a repository laid out some other way says nothing
 about where its other architectures live.
@@ -751,7 +751,7 @@ backends do not, and each stops at a different place:
 |---|---|---|
 | `nix:` | the revision is pinned and realised as a **locked** flake, its sources fetched under nix's own integrity checks, and the revision is checked against nixpkgs history before it is pinned | the build is reproducible from that revision, and the revision is one the repository's history actually contains. *Which* revision answers your `(package, version)` still comes from the [nixhub](../reference/glossary) index, and `sbx` validates its **shape** (40 lowercase hex characters) |
 | `deb:`, `appimage:`, `tarball:`, `binary:` | the URL charset, then a hash **recorded on the first fetch** and re-checked on every later one | the artefact has not changed since `sbx` first saw it. It does **not** prove that first fetch was the publisher's: the hash is whatever the download returned, and `sbx upgrade` re-resolves from the same place |
-| `deb:apt:` | the above, plus the `Packages` index checked against the repository's signed `InRelease`, under a signing key pinned on first use | the index is the one the holder of that key published. The **first** pin is trust on first use and proves nothing on its own; from then on a re-keyed repository, or an index served by someone else, is refused |
+| `deb:apt:` | the above, plus the `Packages` index checked against the repository's signed `Release`, under a signing key pinned on first use | the index is the one the holder of that key published. The **first** pin is trust on first use and proves nothing on its own; from then on a re-keyed repository, or an index served by someone else, is refused |
 
 **How much a prebuilt may unpack to.** A download's size says nothing about what it expands to, so
 the ceiling is put on the **decompressed** stream: `tarball:` and `deb:` count it first, and an
@@ -881,7 +881,7 @@ exposure is the first fetch of a source whose publisher has that flaw, and the
 `https://` requirement stays worth having, because it keeps that from being the ordinary case rather
 than the rare one.
 
-One source form is unaffected. A `deb:apt:` repository signs an `InRelease` covering the digest of
+One source form is unaffected. A `deb:apt:` repository signs a `Release` covering the digest of
 its index, and `sbx` checks the bytes it received against that signature, so how those bytes
 travelled does not decide whether they are accepted. See [Signed apt indexes](#signed-apt-indexes)
 below.
@@ -890,10 +890,13 @@ below.
 
 An apt repository signs the list of what it publishes. `deb:apt:` reads that signature.
 
-Alongside the `Packages` index, an apt repository publishes an `InRelease`: a signed file that
-carries the digest of every index under the same suite. `sbx` fetches it, verifies the signature,
-looks up the digest it attests for the very index just downloaded, and compares it against those
-bytes before a single line of the index is read.
+Alongside the `Packages` index, an apt repository publishes a signed `Release`: the digest of every
+index under the same suite. It comes in one of two forms, an `InRelease` that carries its own
+signature, or a `Release` whose signature is in the `Release.gpg` beside it. `sbx` fetches the
+`InRelease`, or the other two files where it cannot fetch that one, verifies the signature, looks up
+the digest it attests for the very index just downloaded, and compares it against those bytes before
+a single line of the index is read. An `InRelease` that was fetched is the one that counts: a
+signature that fails in it is never a reason to read the other form.
 
 The chain then runs one hop further, to the artifact. Each `Packages` stanza publishes the `SHA256:`
 of the `.deb` it names, so once the index is attested that digest is attested with it: `sbx` hands it
@@ -928,18 +931,19 @@ signature by that same key. A repository that is re-keyed, or an index served by
 
 Two behaviours are worth knowing before you meet them.
 
-A repository that publishes no `InRelease`, or one signed in a form `sbx` does not read, keeps the
+A repository that publishes neither form, or one signed in a way `sbx` does not read, keeps the
 plain TLS trust level a direct `deb:` URL has and **says so** on the resolve. Nothing is pinned, so
 nothing is enforced later, and the warning returns the first time each project resolves that
 locator, since that is each time the question is actually asked. Once a key has been pinned that
-latitude ends: an `InRelease` that then disappears is refused, because a missing attestation on a
+latitude ends: a signature that then disappears is refused, because a missing attestation on a
 repository that used to carry one is not the same event as one that never did. The pin itself is not
 per project, so a key learned while working on one project is enforced in all of them.
 
-An `InRelease` carries a `Valid-Until`, usually a week out. Past it, `sbx` **warns** and goes on. The
-signature still holds; what has lapsed is the repository's promise to keep republishing, and refusing
-there would strand a machine that has merely been offline for a fortnight. What does refuse is a
-signature that fails, a key that is not the pinned one, and an index the signature does not cover.
+A signed `Release` may carry a `Valid-Until`, the date by which its repository means to have
+republished it. Past it, `sbx` **warns** and goes on. The signature still holds; what has lapsed is
+the repository's promise to keep republishing, and refusing there would strand a machine that has
+merely been offline for a while. What does refuse is a signature that fails, a key that is not the
+pinned one, and an index the signature does not cover.
 
 To pin a repository again from scratch, delete its key file under `apt-keys/` in the `sbx` data
 directory. The next resolve pins whatever the repository is serving then, with the same first-use

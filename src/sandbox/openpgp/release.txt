@@ -1,0 +1,15 @@
+Origin: demo-repo
+Label: demo-repo
+Suite: stable
+Codename: stable
+Date: Tue, 15 Dec 2026 22:20:49 UTC
+Architectures: amd64
+Components: main
+MD5Sum:
+ 09d06367405782aff0729df51b8018e2 182 main/binary-amd64/Packages
+SHA1:
+ 087b7888ab1a15e2af31fe958a6361e04ea30672 182 main/binary-amd64/Packages
+SHA256:
+ eade10ffdfe7ee11ae0b9b1e8141e0cc22439e4665b6cb2b93a374611b07a51f 182 main/binary-amd64/Packages
+SHA512:
+ 1a6d5c67b13c549f8cc914836bc29c403a1dc496eaef8ada71312d4dc189b815a99a97712696bbbd34f2e969d2f634c6b4192a6722696f3b66b1523deddf0d80 182 main/binary-amd64/Packages

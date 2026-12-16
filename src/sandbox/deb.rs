@@ -20,10 +20,10 @@
 //!     index and sbx reads the sibling for this host ([`index_for_host_arch`]), because that segment
 //!     belongs to the repository layout rather than to the vendor. sbx fetches the uncompressed
 //!     `Packages` index, **checks those very bytes
-//!     against the repository's clearsigned `InRelease`** ([`attest_index`]), picks the newest
+//!     against the repository's signed `Release`** ([`attest_index`]), picks the newest
 //!     version, and **re-validates the derived `.deb` URL** through the same charset check a
 //!     hand-written `deb:` URL passes. The signing key is pinned on first encounter, and a
-//!     repository that is later re-keyed, or whose `InRelease` disappears once pinned, is refused
+//!     repository that is later re-keyed, or whose signature disappears once pinned, is refused
 //!     rather than downgraded. Scope, not a gap: uncompressed index only, a single-application
 //!     repo, and a first encounter that has nothing but TLS to judge the key by — which warns,
 //!     naming what is and is not attested, rather than failing.
@@ -68,7 +68,7 @@ enum DebSource {
 /// `<root>/dists/<suite>/<component>/binary-<arch>/Packages`. That segment is fixed by the
 /// repository layout, not chosen by the vendor — which is why it is sbx's to fill in rather than a
 /// profile author's to spell, and why `apt` itself never asks anyone to write it. A declaration
-/// names an index; sbx reads the sibling for this host. Same repository, same `InRelease`, same
+/// names an index; sbx reads the sibling for this host. Same repository, same `Release`, same
 /// signing key: only the artifact changes, to the one that can run here.
 ///
 /// Only a `binary-…` segment **inside** the `/dists/` tree is rewritten, so a host or pool path
@@ -198,7 +198,7 @@ fn locate(
 /// Resolve an `apt:` locator's Packages index to the concrete `.deb` URL of its highest-version
 /// package — the one network+derivation step `deb:apt:` adds over a direct `deb:` URL, kept as a
 /// seam so it is testable against a real index without the heavy `.deb` prefetch. Fetches the index
-/// (fresh past the cache on `sbx upgrade`), **checks it against the repository's signed `InRelease`**
+/// (fresh past the cache on `sbx upgrade`), **checks it against the repository's signed `Release`**
 /// ([`attest_index`]), selects the newest version, resolves its `Filename:`
 /// against the repo root, and **re-validates that derived URL through [`is_valid_deb_url`](crate::config::is_valid_deb_url)** — the
 /// index is remote-controlled, so this is the injection boundary before the URL is fetched or
@@ -260,18 +260,112 @@ fn resolve_apt_deb_url(
     Ok((url, expected))
 }
 
-/// The `InRelease` that attests an apt repository's indexes: the signed file at the root of the
-/// suite whose `Packages` a locator names. Derived from the locator rather than configured, because
-/// the layout is fixed — `<root>/dists/<suite>/<component>/binary-<arch>/Packages` — and a second
-/// place to write the same fact is a second place for it to be wrong.
-fn inrelease_url(packages_url: &str) -> Option<String> {
+/// The root of the suite whose `Packages` a locator names, where an apt repository publishes the
+/// signed `Release` that attests it. Derived from the locator rather than configured, because the
+/// layout is fixed — `<root>/dists/<suite>/<component>/binary-<arch>/Packages` — and a second place
+/// to write the same fact is a second place for it to be wrong.
+fn suite_url(packages_url: &str) -> Option<String> {
     let (root, rest) = packages_url.split_once("/dists/")?;
     let suite = rest.split('/').next().filter(|s| !s.is_empty())?;
-    Some(format!("{root}/dists/{suite}/InRelease"))
+    Some(format!("{root}/dists/{suite}"))
 }
 
-/// The index's path as `InRelease` names it — everything after the suite, which is what the signed
-/// digest lines are keyed by (`main/binary-amd64/Packages`).
+/// The `InRelease` of the suite whose `Packages` a locator names. It names the repository's pin
+/// ([`pinned_key_path`]) whichever form the suite is signed in, so a repository that moves from one
+/// form to the other stays held to the key it was pinned with.
+fn inrelease_url(packages_url: &str) -> Option<String> {
+    Some(format!("{}/InRelease", suite_url(packages_url)?))
+}
+
+/// The signed `Release` of one suite, in whichever of the two forms its repository publishes: an
+/// `InRelease`, which carries its signature, or a `Release` with a `Release.gpg` beside it.
+struct SignedRelease {
+    /// Where [`Self::text`] was fetched from.
+    url: String,
+    text: String,
+    /// The signature `Release.gpg` holds over a `Release`. An `InRelease` carries its own.
+    detached: Option<String>,
+}
+
+impl SignedRelease {
+    /// Fetch a suite's `InRelease`, or, where it has none to fetch, its `Release` and the
+    /// `Release.gpg` beside it. Both forms attest the same index under the same key, so the second
+    /// is no weaker than the first.
+    ///
+    /// The second is for a suite whose `InRelease` could not be fetched, which a body that is not
+    /// text or runs past the fetch's ceiling counts as, and for nothing else: one that was fetched
+    /// is the one held to the key, and a fault in its signature is never a reason to look for
+    /// another.
+    fn fetch(nix: &Path, layout: &Layout, suite: &str, fresh: bool) -> io::Result<Self> {
+        let fetch = |file: &str| {
+            let url = format!("{suite}/{file}");
+            super::nixhub::fetch_url_text(nix, layout, &url, fresh).map(|text| (url, text))
+        };
+        let inline = match fetch("InRelease") {
+            Ok((url, text)) => {
+                return Ok(SignedRelease {
+                    url,
+                    text,
+                    detached: None,
+                });
+            }
+            Err(e) => e,
+        };
+        let beside = fetch("Release").and_then(|(url, text)| {
+            let (_, signature) = fetch("Release.gpg")?;
+            Ok(SignedRelease {
+                url,
+                text,
+                detached: Some(signature),
+            })
+        });
+        beside.map_err(|e| io::Error::other(format!("{inline}; {e}")))
+    }
+
+    /// The file a message names: the one holding the digests.
+    fn file(&self) -> &'static str {
+        match self.detached {
+            None => "InRelease",
+            Some(_) => "Release",
+        }
+    }
+
+    /// The fingerprint its signature names as its issuer, an unverified claim.
+    fn issuer(&self) -> Result<openpgp::Fingerprint, String> {
+        match &self.detached {
+            None => openpgp::issuer_fingerprint(&self.text),
+            Some(signature) => openpgp::detached_issuer_fingerprint(signature),
+        }
+    }
+
+    /// The text its signature covers, once that signature holds under `key`.
+    fn verify(
+        &self,
+        key: &openpgp::PublicKey,
+        pinned: &openpgp::Fingerprint,
+    ) -> Result<String, String> {
+        match &self.detached {
+            None => openpgp::verify_clearsigned(&self.text, key, pinned),
+            Some(signature) => {
+                let held = openpgp::verify_detached(&self.text, signature, key, pinned);
+                // The document and its signature are two fetches, so a repository that published
+                // between them fails here for a reason that is not an attack.
+                let said = |e: String| match e.as_str() {
+                    openpgp::DOES_NOT_HOLD => format!(
+                        "{e}. Either the repository published between the two fetches, in which \
+                         case resolving again succeeds, or the `Release` served is not the one it \
+                         signed"
+                    ),
+                    _ => e,
+                };
+                held.map(|()| self.text.clone()).map_err(said)
+            }
+        }
+    }
+}
+
+/// The index's path as the signed `Release` names it — everything after the suite, which is what
+/// the signed digest lines are keyed by (`main/binary-amd64/Packages`).
 fn index_path(packages_url: &str) -> Option<&str> {
     let (_, rest) = packages_url.split_once("/dists/")?;
     let (_, path) = rest.split_once('/')?;
@@ -392,8 +486,8 @@ enum Attested {
     Unpinned(String),
 }
 
-/// Check an apt index against the `InRelease` its repository publishes, pinning the signing key on
-/// a first encounter and enforcing that pin ever after.
+/// Check an apt index against the signed `Release` its repository publishes ([`SignedRelease`]),
+/// pinning the signing key on a first encounter and enforcing that pin ever after.
 ///
 /// The chain this closes runs signature -> index digest -> the `.deb` hash the caller already pins,
 /// and it is only a chain if every link is checked against the artefact the next one consumes.
@@ -408,7 +502,7 @@ enum Attested {
 /// rather than resolved. This is the trust model [`crate::plugins::stores`] already applies to a
 /// plugin store, for the same reason.
 ///
-/// A first pin that cannot be established — no `InRelease`, no reachable key, a signature this
+/// A first pin that cannot be established — no signed `Release`, no reachable key, a signature this
 /// module does not read — leaves the resolve at the trust level it has always had and says so. It
 /// does not fail the launch: the repository's own availability, and a keyserver's, would otherwise
 /// decide whether a project can be provisioned. Once a key is pinned that latitude ends.
@@ -419,9 +513,9 @@ fn attest_index(
     index: &str,
     fresh: bool,
 ) -> io::Result<Attested> {
-    let Some(url) = inrelease_url(packages_url) else {
+    let (Some(suite), Some(url)) = (suite_url(packages_url), inrelease_url(packages_url)) else {
         return Ok(Attested::Unpinned(
-            "its URL names no `/dists/<suite>/` to find an `InRelease` under".to_string(),
+            "its URL names no `/dists/<suite>/` to find a signed `Release` under".to_string(),
         ));
     };
     let path = index_path(packages_url).ok_or_else(|| {
@@ -438,10 +532,10 @@ fn attest_index(
     // pin that merely could not be read re-pinned the repository, silently, which is the one
     // outcome pinning exists to prevent.
     //
-    // The refusal beside it, for an `InRelease` that stopped being published, already states the
-    // rule: a repository whose key is pinned has attested before, so the attestation going missing
-    // "is the shape of an attacker removing the attestation, not of a repository that never had
-    // one". An unreadable pin is the same shape one file over.
+    // The refusal beside it, for a signed `Release` that stopped being published, already states
+    // the rule: a repository whose key is pinned has attested before, so the attestation going
+    // missing "is the shape of an attacker removing the attestation, not of a repository that never
+    // had one". An unreadable pin is the same shape one file over.
     let pinned = match std::fs::read_to_string(&pin) {
         Ok(armored) => Some(armored),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -453,20 +547,22 @@ fn attest_index(
             )));
         }
     };
-    let signed = match super::nixhub::fetch_url_text(nix, layout, &url, fresh) {
-        Ok(text) => text,
+    let signed = match SignedRelease::fetch(nix, layout, &suite, fresh) {
+        Ok(signed) => signed,
         Err(e) if pinned.is_none() => {
             return Ok(Attested::Unpinned(format!(
-                "it publishes no `InRelease` sbx could fetch ({e})"
+                "it publishes neither an `InRelease` nor a `Release` with its `Release.gpg` that \
+                 sbx could fetch ({e})"
             )));
         }
-        // A repository whose key is pinned has published an `InRelease` before. Its disappearance
-        // is the shape of an attacker removing the attestation, not of a repository that never had
-        // one, so it is refused rather than downgraded.
+        // A repository whose key is pinned has published a signed `Release` before. Its
+        // disappearance is the shape of an attacker removing the attestation, not of a repository
+        // that never had one, so it is refused rather than downgraded.
         Err(e) => {
             return Err(io::Error::other(format!(
-                "the apt repository at {url} no longer publishes the `InRelease` whose signing key \
-                 sbx pinned, so the index it serves cannot be attested: {e}"
+                "the apt repository at {suite} no longer publishes the `InRelease`, or the \
+                 `Release` with its `Release.gpg`, whose signing key sbx pinned, so the index it \
+                 serves cannot be attested: {e}"
             )));
         }
     };
@@ -486,11 +582,12 @@ fn attest_index(
             (key, None, anchor)
         }
         None => {
-            let claimed = match openpgp::issuer_fingerprint(&signed) {
+            let claimed = match signed.issuer() {
                 Ok(fingerprint) => fingerprint,
                 Err(e) => {
                     return Ok(Attested::Unpinned(format!(
-                        "its `InRelease` carries no signature sbx can read ({e})"
+                        "its `{}` carries no signature sbx can read ({e})",
+                        signed.file()
                     )));
                 }
             };
@@ -499,9 +596,10 @@ fn attest_index(
                     Ok(armored) => armored,
                     Err(e) => {
                         return Ok(Attested::Unpinned(format!(
-                            "the key {} its `InRelease` is signed with is published nowhere sbx \
-                             could fetch it ({e})",
-                            openpgp::hex(&claimed)
+                            "the key {} its `{}` is signed with is published nowhere sbx could \
+                             fetch it ({e})",
+                            openpgp::hex(&claimed),
+                            signed.file()
                         )));
                     }
                 };
@@ -509,22 +607,25 @@ fn attest_index(
                 Ok((key, anchor)) => (key, Some(armored), anchor),
                 Err(e) => {
                     return Ok(Attested::Unpinned(format!(
-                        "the key {} its `InRelease` names cannot be read ({e})",
-                        openpgp::hex(&claimed)
+                        "the key {} its `{}` names cannot be read ({e})",
+                        openpgp::hex(&claimed),
+                        signed.file()
                     )));
                 }
             }
         }
     };
-    // The comparison happens inside `verify_clearsigned`, before the key reaches the verifier, so a
-    // key that is not the expected one is refused rather than tried. On a first pin that rejects a
-    // keyserver answering with something other than what was asked for; afterwards `expected` is the
-    // pinned key's own, and it is the signature that has to hold.
-    let release = openpgp::verify_clearsigned(&signed, &key, &expected)
-        .map_err(|e| io::Error::other(format!("the `InRelease` at {url} is not valid: {e}")))?;
+    // The comparison happens inside `SignedRelease::verify`, before the key reaches the verifier,
+    // so a key that is not the expected one is refused rather than tried. On a first pin that
+    // rejects a keyserver answering with something other than what was asked for; afterwards
+    // `expected` is the pinned key's own, and it is the signature that has to hold.
+    let (file, at) = (signed.file(), &signed.url);
+    let release = signed
+        .verify(&key, &expected)
+        .map_err(|e| io::Error::other(format!("the `{file}` at {at} is not valid: {e}")))?;
     let (algorithm, digest, size) = signed_digest(&release, path).ok_or_else(|| {
         io::Error::other(format!(
-            "the signed `InRelease` at {url} attests no SHA-256 or SHA-512 digest for `{path}`, so \
+            "the signed `{file}` at {at} attests no SHA-256 or SHA-512 digest for `{path}`, so \
              the index it serves is not covered by its signature"
         ))
     })?;
@@ -534,7 +635,7 @@ fn attest_index(
         // reason that is not an attack. Retrying on a mismatch is deliberately not done, since it
         // would let whoever controls the index decide how many attempts a refusal costs.
         return Err(io::Error::other(format!(
-            "the apt index at {packages_url} is not the one its signed `InRelease` attests \
+            "the apt index at {packages_url} is not the one its signed `{file}` attests \
              ({algorithm} mismatch). Either the repository published between the two fetches, in \
              which case resolving again succeeds, or the index served is not the one it signed"
         )));
@@ -544,7 +645,7 @@ fn attest_index(
         // merely because it parsed.
         write_pinned_key(&pin, &armored)?;
         crate::diag::note(&format!(
-            "pinned the signing key of the apt repository at {url} ({}); every later `sbx upgrade \
+            "pinned the signing key of the apt repository at {at} ({}); every later `sbx upgrade \
              deb` must present a signature by this key",
             openpgp::hex(&key.fingerprint)
         ));
@@ -557,7 +658,7 @@ fn attest_index(
         // been offline past the window still resolves, while a repository that has stopped being
         // republished is named.
         crate::diag::warn(&format!(
-            "the signed `InRelease` at {url} expired on {until}; its signature still holds, but the \
+            "the signed `{file}` at {at} expired on {until}; its signature still holds, but the \
              repository has not republished it, so what it attests may have been superseded"
         ));
     }
@@ -690,7 +791,7 @@ struct Stanza {
 /// against a captured index.
 ///
 /// The digest is what carries the repository's signature the last hop, to the artifact itself. The
-/// index is checked against the `InRelease` a pinned key signed; reading `Filename:` and dropping
+/// index is checked against the `Release` a pinned key signed; reading `Filename:` and dropping
 /// `SHA256:` ended that chain one step short of the object it exists to authenticate, leaving the
 /// `.deb` pinned on whatever the `pool/` tree served — commonly a different bucket from the signed
 /// `dists/`.
@@ -1616,6 +1717,25 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         nix
     }
 
+    /// The two forms a repository signs its index in, as the files it serves for each.
+    const FORMS: [&[(&str, &str)]; 2] = [
+        &[("InRelease", include_str!("openpgp/release_clearsigned.txt"))],
+        &[
+            ("Release", include_str!("openpgp/release.txt")),
+            ("Release.gpg", include_str!("openpgp/release_signature.asc")),
+        ],
+    ];
+
+    /// Serve `files` from `dir`, and no other signed file.
+    fn serve_signed(dir: &Path, files: &[(&str, &str)]) {
+        for file in ["InRelease", "Release", "Release.gpg"] {
+            let _ = std::fs::remove_file(dir.join(file));
+        }
+        for (file, text) in files {
+            std::fs::write(dir.join(file), text).expect("the signed file is served");
+        }
+    }
+
     /// A repository whose signature is not by the pinned key is refused over that signature: a
     /// resolve that merely warned there would leave the first use open at every upgrade. The
     /// document names another issuer than the pin, so the refusal comes from choosing the packet to
@@ -1626,16 +1746,21 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
     /// signature's own claim, the signature checked against it, and the key recorded. The resolve
     /// after it carries the digest the index publishes, which is what binds the artifact to the
     /// index that names it.
+    ///
+    /// Both hold in either form, and over one pin: the key is found where an `InRelease` would have
+    /// pinned it, so a repository that moves to the other form is not met as a new one.
     #[test]
     fn a_pin_that_no_longer_signs_the_repository_refuses_instead_of_resolving() {
+        for files in FORMS {
+            a_pin_holds_over(files);
+        }
+    }
+
+    fn a_pin_holds_over(files: &[(&str, &str)]) {
         let tmp = TmpDir::new();
         let dir = tmp.join("served");
         let nix = serving(&tmp, &dir);
-        std::fs::write(
-            dir.join("InRelease"),
-            include_str!("openpgp/release_clearsigned.txt"),
-        )
-        .expect("the InRelease is served");
+        serve_signed(&dir, files);
         let layout = Layout::under(&tmp.join("data"));
         let pin = pinned_key_path(&layout, &inrelease_url(SERVED_FROM).unwrap());
         write_pinned_key(&pin, include_str!("openpgp/key.asc")).expect("the pin is written");
@@ -1646,8 +1771,12 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
                 panic!("a repository whose pinned key no longer signs it resolved to {url}")
             }
         };
-        assert!(err.contains("is not valid"), "{err}");
+        let file = files[0].0;
+        let named =
+            format!("the `{file}` at https://vendor.test/apt/dists/stable/{file} is not valid");
+        assert!(err.contains(&named), "{err}");
         assert!(err.contains("naming the pinned issuer"), "{err}");
+        assert!(!err.contains("between the two fetches"), "{err}");
 
         std::fs::remove_file(&pin).expect("the pin is removed");
         match attest_index(&nix, &layout, SERVED_FROM, SERVED_INDEX, true) {
@@ -1670,6 +1799,116 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
             expected.is_some_and(|digest| SERVED_INDEX.contains(&digest)),
             "an attested index hands its digest to the fetch"
         );
+    }
+
+    /// An `InRelease` that is fetched is the one held to the key. A fault in it is refused, or
+    /// leaves a first pin unmade, with a `Release` that would attest the index served beside it:
+    /// reading that one instead would attest the index and leave the fault unsaid.
+    #[test]
+    fn a_served_inrelease_is_never_passed_over_for_the_release_beside_it() {
+        let tmp = TmpDir::new();
+        let dir = tmp.join("served");
+        let nix = serving(&tmp, &dir);
+        let signed = include_str!("openpgp/release_clearsigned.txt");
+        let changed = signed.replacen("Suite: stable", "Suite: x", 1);
+        assert_ne!(changed, signed, "the fixture names its suite differently");
+        let unread = openpgp::fixture_signed_with_sha384();
+        let attest = |data: &str, pinned: bool, inrelease: &str| {
+            let beside = FORMS[1].iter().copied();
+            let files: Vec<_> = beside.chain([("InRelease", inrelease)]).collect();
+            serve_signed(&dir, &files);
+            let layout = Layout::under(&tmp.join(data));
+            let pin = pinned_key_path(&layout, &inrelease_url(SERVED_FROM).unwrap());
+            if pinned {
+                write_pinned_key(&pin, include_str!("openpgp/release_key.asc")).unwrap();
+            }
+            let verdict = attest_index(&nix, &layout, SERVED_FROM, SERVED_INDEX, false);
+            assert_eq!(pin.exists(), pinned, "nothing is pinned by {data}");
+            verdict
+        };
+        for pinned in [true, false] {
+            match attest(&format!("changed-{pinned}"), pinned, &changed) {
+                Err(e) => assert!(
+                    e.to_string().contains("signature verification failed"),
+                    "{e}"
+                ),
+                Ok(_) => panic!("an `InRelease` that does not hold was passed over"),
+            }
+        }
+        match attest("unread-pinned", true, &unread) {
+            Err(e) => assert!(e.to_string().contains("naming the pinned issuer"), "{e}"),
+            Ok(_) => panic!("an `InRelease` by another issuer was passed over"),
+        }
+        match attest("unread", false, &unread) {
+            Ok(Attested::Unpinned(why)) => assert!(why.contains("SHA-256 or SHA-512"), "{why}"),
+            Ok(Attested::Yes) => panic!("an `InRelease` not read was passed over"),
+            Err(e) => panic!("a first pin over a form sbx does not read refused: {e}"),
+        }
+    }
+
+    /// A `Release` its `Release.gpg` does not cover is refused, on a first pin as under a pinned
+    /// key, and pins nothing. The two are fetched one after the other, so the refusal names the
+    /// publication that may have fallen between them beside the change it cannot rule out.
+    #[test]
+    fn a_release_its_signature_does_not_cover_is_refused_with_both_causes() {
+        let tmp = TmpDir::new();
+        let dir = tmp.join("served");
+        let nix = serving(&tmp, &dir);
+        let [release, signature] = FORMS[1] else {
+            panic!("the second form is two files");
+        };
+        let changed = release.1.replacen("Suite: stable", "Suite: x", 1);
+        assert_ne!(
+            changed, release.1,
+            "the fixture names its suite differently"
+        );
+        serve_signed(&dir, &[(release.0, &changed), *signature]);
+        for pinned in [true, false] {
+            let layout = Layout::under(&tmp.join(&format!("pinned-{pinned}")));
+            let pin = pinned_key_path(&layout, &inrelease_url(SERVED_FROM).unwrap());
+            if pinned {
+                write_pinned_key(&pin, include_str!("openpgp/release_key.asc")).unwrap();
+            }
+            match attest_index(&nix, &layout, SERVED_FROM, SERVED_INDEX, false) {
+                Err(e) => {
+                    let said = e.to_string();
+                    assert!(said.contains(openpgp::DOES_NOT_HOLD), "{said}");
+                    assert!(said.contains("between the two fetches"), "{said}");
+                }
+                Ok(_) => panic!("a `Release` its signature does not cover was accepted"),
+            }
+            assert_eq!(pin.exists(), pinned, "nothing is pinned");
+        }
+    }
+
+    /// A repository that serves neither form whole attests nothing: one whose key is pinned is
+    /// refused, and one met for the first time is left unpinned. A `Release` without its signature,
+    /// or a signature without what it signs, is neither form.
+    #[test]
+    fn a_repository_that_serves_neither_signed_form_is_refused_once_pinned() {
+        let tmp = TmpDir::new();
+        let dir = tmp.join("served");
+        let nix = serving(&tmp, &dir);
+        let attest = |layout: &Layout| attest_index(&nix, layout, SERVED_FROM, SERVED_INDEX, false);
+        let (pinned, fresh) = (
+            Layout::under(&tmp.join("pinned")),
+            Layout::under(&tmp.join("fresh")),
+        );
+        let pin = |layout| pinned_key_path(layout, &inrelease_url(SERVED_FROM).unwrap());
+        write_pinned_key(&pin(&pinned), include_str!("openpgp/release_key.asc")).unwrap();
+        for files in [&[][..], &FORMS[1][..1], &FORMS[1][1..]] {
+            serve_signed(&dir, files);
+            match attest(&pinned) {
+                Err(e) => assert!(e.to_string().contains("no longer publishes"), "{e}"),
+                Ok(_) => panic!("a pinned repository serving {files:?} was not refused"),
+            }
+            match attest(&fresh) {
+                Ok(Attested::Unpinned(why)) => assert!(why.contains("sbx could fetch"), "{why}"),
+                Ok(Attested::Yes) => panic!("{files:?} attested the index"),
+                Err(e) => panic!("a repository met for the first time was refused: {e}"),
+            }
+            assert!(!pin(&fresh).exists(), "nothing is pinned");
+        }
     }
 
     /// Only an *absent* pin means "never pinned". `.ok()` collapsed every read error to that — and
@@ -1723,7 +1962,7 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         let pin = pinned_key_path(&layout, &url);
         // A stand-in engine that answers every fetch, so a resolve reaches the pinned key. It is
         // run once past `ETXTBSY` here, where a spawn failure is still an `io::Error` of its own:
-        // inside the attestation it would come back wrapped as an unpublished `InRelease`.
+        // inside the attestation it would come back wrapped as an unpublished `Release`.
         let nix = tmp.join("fake-nix");
         crate::testutil::write_script(&nix, "printf 'x'");
         crate::testutil::result_past_etxtbsy("the stand-in engine", || {
