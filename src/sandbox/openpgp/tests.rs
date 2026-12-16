@@ -378,7 +378,7 @@ const RELEASE_CLEARSIGNED: &str = include_str!("release_clearsigned.txt");
 const RELEASE_KEY: &str = include_str!("release_key.asc");
 
 /// The fingerprint GnuPG prints for that key.
-const RELEASE_FINGERPRINT: &str = "C042271884D5773EBCE6F41BF16A1667C666DB85";
+const RELEASE_FINGERPRINT: &str = "26ACE327BA7E05F4EA034779C5F90367D49ED880";
 
 /// A detached signature holds over the exact bytes of its document, so a change a clearsigned
 /// document would absorb, such as a space at the end of a line, is refused here. It holds under the

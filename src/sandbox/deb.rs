@@ -1678,12 +1678,13 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
     }
 
     /// The index a stand-in repository serves, whose one stanza names its `.deb` by digest, so a
-    /// resolve over it runs to its end.
+    /// resolve over it runs to its end. The package is for `all` architectures: a stanza for one of
+    /// them is passed over on a host of another, which then has nothing to resolve.
     const SERVED_INDEX: &str = concat!(
         "Package: demo-app\n",
         "Version: 1.2.3\n",
-        "Architecture: amd64\n",
-        "Filename: pool/main/d/demo-app/demo-app_1.2.3_amd64.deb\n",
+        "Architecture: all\n",
+        "Filename: pool/main/d/demo-app/demo-app_1.2.3_all.deb\n",
         "SHA256: 2a97516c354b68848cdbd8f54a226a0a55b21ed138e207ad6c5cbb9c00aa5aea\n"
     );
     /// Where that index is served from.
@@ -1793,7 +1794,7 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         let (url, expected) = resolve().expect("the pinned key signs the repository");
         assert_eq!(
             url,
-            "https://vendor.test/apt/pool/main/d/demo-app/demo-app_1.2.3_amd64.deb"
+            "https://vendor.test/apt/pool/main/d/demo-app/demo-app_1.2.3_all.deb"
         );
         assert!(
             expected.is_some_and(|digest| SERVED_INDEX.contains(&digest)),
