@@ -2032,7 +2032,9 @@ fn dropped_path(notice: &str) -> &str {
 /// A host secret's source is the eighth ([`secret_source_faults`]): an entry with neither `key` nor
 /// `from`, or with both, or a `from` the file alone shows the loader cannot read (an empty list, a
 /// ref with no scheme, a built-in one's malformed locator), is dropped by the loader along with the
-/// credential it declares, and one in a task's `inject` takes the whole task with it.
+/// credential it declares, and one in a task's `inject` takes the whole task with it. So is one at
+/// fault for anything else its entry says, as a host no credential is sent to or a `header` that is
+/// not an HTTP token.
 ///
 /// A task credential is the ninth, through the same function: a name a credential may not take, an
 /// `encode` the renderer does not know, no source or two, or a ref the file alone shows unreadable
@@ -2049,9 +2051,9 @@ fn dropped_path(notice: &str) -> &str {
 /// `packages` and `unmask`, and the `allow` and `deny` a task may not carry.
 ///
 /// What the list does not yet reach, so that the next field added is added knowingly rather than
-/// assumed covered: a host secret is held to its source alone and not to the rest of what
-/// [`super::secrets::validate_host_secret`] checks, so a `header` that is not an HTTP token still
-/// commits and is still dropped at the next load; a bundle's `shared_credential` group is judged on
+/// assumed covered: a host secret whose `header` or `type` no layer gives, or whose key, scheme or
+/// signer nothing answers, is left to the load that reads the other layers and the plugins
+/// ([`super::secrets::validate_host_secret`]); a bundle's `shared_credential` group is judged on
 /// the file alone, so one that overlaps a group of an app that names the bundle is left to the load
 /// that unites them; and what one field of a task owes another (a `cmd` at all, a parameter and the
 /// placeholder that uses it, an `inject` and the `network` that reaches its host) is left to
@@ -3283,13 +3285,15 @@ fn task_value_faults(
 }
 
 /// Every host secret of a parsed layer ([`secret_tables`]) held to the one source form the
-/// loader reads it by ([`super::secrets::source_form`]), and a `from` to the checks of it the file
+/// loader reads it by ([`super::secrets::source_form`]), a `from` to the checks of it the file
 /// alone answers ([`super::secrets::from_faults`]): at least one ref, each with a scheme, and the
-/// locator of a built-in one. The loader drops an entry that fails either, warning about a file the
-/// writer was just told had been written, and the credential is never sent. The rest of what the
-/// loader checks is not read here: a terse `key` expands through the `[secret.defaults]` a
-/// project's file inherits from the global one, and a scheme no built-in resolver claims is the
-/// installed plugins' to answer.
+/// locator of a built-in one, and the rest of the entry to those it answers by itself
+/// ([`super::secrets::host_secret_faults`]): its host, its header, its type and the others. The
+/// loader drops an entry that fails one, warning about a file the writer was just told had been
+/// written, and the credential is never sent. The rest of what the loader checks is not read here:
+/// a terse `key`, like a `header` or a `type` left out, is answered by the `[secret.defaults]` a
+/// project's file inherits from the global one, and a scheme no built-in resolver claims, or a
+/// signer, by the installed plugins.
 ///
 /// Every task credential is held to the loader's own reading of it
 /// ([`super::tasks::credential_faults`]): its name, its `encode`, and the same source form and
@@ -3331,11 +3335,12 @@ fn secret_source_faults(
                     let held = before.is_some_and(|b| table_at(b, &path).is_some());
                     faults.push(unsourced_secret(doc, &path, missing, held));
                 }
+                let label = key_path(&path);
                 for why in secret.from.iter().flat_map(super::secrets::from_faults) {
-                    faults.push(format!(
-                        "`{}.from`: {why} — {SECRET_DROPPED}",
-                        key_path(&path)
-                    ));
+                    faults.push(format!("`{label}.from`: {why} — {SECRET_DROPPED}"));
+                }
+                for why in super::secrets::host_secret_faults(host, secret) {
+                    faults.push(format!("`{label}`: {why} — {SECRET_DROPPED}"));
                 }
             }
         }
@@ -12810,6 +12815,91 @@ mod tests {
         assert!(matches!(err, ManageError::LayerRefused(_)), "{err}");
         set(&p, r#"secret."h.example".from"#, "env://Y").expect("the repair");
         set(&p, "gpu", "true").expect("the file repaired, the edit passes");
+    }
+
+    /// A host secret the loader would drop for what its own entry says is refused, in the loader's
+    /// words, wherever the loader reads one: a host no credential is sent to, a kind, a header, a
+    /// type or a name it does not take, a signer beside the header it would set, a program list it
+    /// cannot read. What a `[secret.defaults]` or an installed plugin may answer is written: the
+    /// header or the type left out, a key to expand, a scheme or a signer unknown here.
+    #[test]
+    fn a_host_secret_at_fault_by_itself_is_refused_in_the_loaders_words() {
+        let tmp = crate::testutil::TmpDir::new();
+        let held = "[secret.\"a.test\"]\nfrom = \"env://Y\"\n";
+        let task = "[task.t]\ncmd = [\"sh\"]\n";
+        for (before, key, val, why) in [
+            ("", r#"secret."*.test".from"#, "env://Y", "concrete host"),
+            ("", r#"secret."re:a".from"#, "env://Y", "concrete host"),
+            (
+                "",
+                r#"secret."tcp://a.test:1".from"#,
+                "env://Y",
+                "remove the `tcp://`",
+            ),
+            (
+                "",
+                r#"secret."{GET} a.test".from"#,
+                "env://Y",
+                "no method prefix",
+            ),
+            ("", r#"app.demo.secret."*.test".key"#, "k", "concrete host"),
+            (
+                task,
+                r#"task.t.inject."*.test".from"#,
+                "env://Y",
+                "concrete host",
+            ),
+            (held, r#"secret."a.test".kind"#, "cookie", "unknown kind"),
+            (held, r#"secret."a.test".header"#, "a b", "HTTP token"),
+            (held, r#"secret."a.test".header"#, "Host", "sbx's to write"),
+            (held, r#"secret."a.test".type"#, "digest", "unknown `type`"),
+            (
+                held,
+                r#"secret."a.test".prefix"#,
+                "a\tb",
+                "control character",
+            ),
+            (held, r#"secret."a.test".name"#, "a b", "`name` contains"),
+            (held, r#"secret."a.test".by"#, "[\"a/b\"]", "relative path"),
+            (held, r#"secret."a.test".by_other"#, "deny", "without `by`"),
+            (
+                "[secret.\"a.test\"]\nfrom = \"env://Y\"\nheader = \"A\"\n",
+                r#"secret."a.test".sign"#,
+                "s",
+                "`sign` and `header`",
+            ),
+            (
+                "[secret.\"a.test\"]\nfrom = \"env://Y\"\nsign = \"s\"\n",
+                r#"secret."a.test".type"#,
+                "raw",
+                "`sign` and `type`",
+            ),
+            (
+                "[secret.\"a.test\"]\nfrom = \"env://Y\"\nsign = \"s\"\n",
+                r#"secret."a.test".prefix"#,
+                "p",
+                "`sign` and `prefix`",
+            ),
+        ] {
+            let p = doc_at(tmp.path(), before);
+            let err = set(&p, key, val).expect_err(key).to_string();
+            assert!(err.contains(why), "{key}: {err}");
+            assert!(err.contains("the loader would drop"), "{key}: {err}");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), before, "{key}");
+        }
+        for (before, key, val) in [
+            ("", r#"secret."a.test".from"#, "env://Y"),
+            ("", r#"secret."a.test:8443".from"#, "zzz://Y"),
+            ("", r#"secret."https://a.test/v1".key"#, "k"),
+            (held, r#"secret."a.test".sign"#, "absent"),
+            (held, r#"secret."a.test".prefix"#, "p"),
+            (held, r#"secret."a.test".header"#, "X-A"),
+            (held, r#"secret."a.test".type"#, "basic"),
+            (held, r#"secret."a.test".by"#, "[\"git\"]"),
+        ] {
+            let p = doc_at(tmp.path(), before);
+            set(&p, key, val).expect(key);
+        }
     }
 
     /// A host secret the loader would drop for its source form is refused, and the refusal names a

@@ -99,6 +99,11 @@ a `type` outside `bearer` / `basic` / `raw` is an error. The destination is alwa
 concrete inspected-TLS host: no `{verb}` prefix, no `tcp://` or `http://` scheme, no
 `*.domain` wildcard, no `re:` regex.
 
+An entry at fault for what it says itself is dropped when the config loads, and the credential is
+never sent. `sbx config set` and `sbx config add` therefore refuse to write one, and say why: a
+host no credential goes to, a `header`, `type`, `prefix`, `name`, `by` or `by_other` that is not
+one, a `sign` beside the `header`, `type` or `prefix` it answers.
+
 A key the entry does not know, such as a misspelled `heder`, is named in a warning and ignored,
 as it is elsewhere in a config, so that a file written for a newer sbx still loads. The entry is
 read without it: a `heder` that was meant as the `header` leaves the entry with no header, and

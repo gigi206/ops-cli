@@ -148,40 +148,21 @@ pub(super) fn upsert_secret(
 /// Validate one host entry into a [`HeaderSecret`], or report why it is malformed. `host` is the
 /// section key (the injection target). Every check fails closed: an unknown kind, a missing or
 /// both-set source, a non-concrete target, a bad header name, or a missing/unknown type each
-/// drops the secret. `kind` is optional, defaulting to the only kind today.
+/// drops the secret. What the entry alone shows is asked first ([`host_secret_faults`]).
 pub(super) fn validate_host_secret(
     host: &str,
     raw: &RawHostSecret,
     defaults: &SecretDefaults,
     plugins: &PluginRegistry,
 ) -> Result<HeaderSecret, String> {
-    let kind = raw.kind.as_deref().unwrap_or("http-header");
-    if kind != "http-header" {
-        return Err(format!(
-            "unknown kind `{kind}` (the only secret kind today is \"http-header\")"
-        ));
+    if let Some(why) = host_secret_faults(host, raw).into_iter().next() {
+        return Err(why);
     }
     let sources = resolve_host_sources(raw, defaults, plugins)?;
     let to = validate_secret_target(host)?;
-    // A signer answers what a fixed value cannot, and it answers *all* of it: which headers this
-    // request carries comes from the plugin's reviewed manifest, so a declaration may not also
-    // state one. Refused rather than ignored, because a `header` that looked honoured and was not
-    // is exactly the silent misconfiguration this layer refuses everywhere else.
     let signer = match raw.sign.as_deref() {
         None => None,
         Some(name) => {
-            for (field, present) in [
-                ("header", raw.header.is_some()),
-                ("type", raw.value_type.is_some()),
-                ("prefix", raw.prefix.is_some()),
-            ] {
-                if present {
-                    return Err(format!(
-                        "`sign` and `{field}` cannot both be set — a signer's manifest says which \
-                         headers it sets and how, so `{field}` here would state a second answer"
-                    ));
-                }
-            }
             let plugin = plugins
                 .signer(name)
                 .ok_or_else(|| match plugins.name_conflict(name) {
@@ -278,6 +259,52 @@ pub(super) fn validate_host_secret(
         by: validate_by(raw.by.as_deref().unwrap_or_default())?,
         by_other: validate_by_other(raw)?,
     })
+}
+
+/// Every fault of the secret for `host` its entry alone shows, for the loader
+/// ([`validate_host_secret`]) and for the write gate ([`super::manage`]) alike: a kind, a target, a
+/// header, a type, a prefix, a name, a `by` or a `by_other` that is not one, and a signer beside
+/// what it answers. Its source is held apart ([`source_form`], [`from_faults`]). What is left reads
+/// more than the entry: a `header` or a `type` it leaves out, like a terse key, comes from the
+/// `[secret.defaults]` a project's file inherits from the global one, and a scheme or a signer is
+/// the installed plugins' to answer.
+pub(super) fn host_secret_faults(host: &str, raw: &RawHostSecret) -> Vec<String> {
+    let mut faults = Vec::new();
+    // Optional, defaulting to the only kind today.
+    let kind = raw.kind.as_deref().unwrap_or("http-header");
+    if kind != "http-header" {
+        faults.push(format!(
+            "unknown kind `{kind}` (the only secret kind today is \"http-header\")"
+        ));
+    }
+    faults.extend(validate_secret_target(host).err());
+    // A signer answers what a fixed value cannot, and it answers *all* of it: which headers this
+    // request carries comes from the plugin's reviewed manifest, so a declaration may not also
+    // state one. Refused rather than ignored, because a `header` that looked honoured and was not
+    // is exactly the silent misconfiguration this layer refuses everywhere else.
+    let beside = [
+        ("header", raw.header.is_some()),
+        ("type", raw.value_type.is_some()),
+        ("prefix", raw.prefix.is_some()),
+    ];
+    for (field, present) in beside {
+        if raw.sign.is_some() && present {
+            faults.push(format!(
+                "`sign` and `{field}` cannot both be set — a signer's manifest says which headers \
+                 it sets and how, so `{field}` here would state a second answer"
+            ));
+        }
+    }
+    let header = raw.header.as_deref();
+    faults.extend(header.and_then(|header| validate_header_name(header).err()));
+    // A type left out may be the defaults' to give: the prefix is checked beside one that stands.
+    let value_type = raw.value_type.as_deref().or(Some("raw"));
+    faults.extend(validate_header_shape(value_type, raw.prefix.as_deref()).err());
+    let name = raw.name.as_deref();
+    faults.extend(name.and_then(|name| validate_secret_name(name).err()));
+    faults.extend(validate_by(raw.by.as_deref().unwrap_or_default()).err());
+    faults.extend(validate_by_other(raw).err());
+    faults
 }
 
 /// A credential's `by_other`: what a program its `by` does not name gets. Refused without a `by`,
