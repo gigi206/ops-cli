@@ -729,7 +729,7 @@ fn app_import(args: &[OsString]) -> ExitCode {
     }
     let left_out = introduced.left_out_beyond(&said);
     for warning in own.iter().chain(&others).chain(&left_out) {
-        diag::warn(warning);
+        diag::warn_config(warning);
     }
     code.unwrap_or(ExitCode::SUCCESS)
 }

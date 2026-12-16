@@ -631,7 +631,7 @@ impl LaunchesBefore {
         let introduced = self.introduced();
         let left_out = introduced.left_out_beyond(said);
         for warning in introduced.stops.iter().chain(&left_out) {
-            diag::warn(warning);
+            diag::warn_config(warning);
         }
     }
 }
