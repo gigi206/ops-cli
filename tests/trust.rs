@@ -816,9 +816,10 @@ fn a_write_the_load_ignores_is_not_said_to_wait_for_trust() {
     }
 }
 
-/// Every field trust gates is one whose removal changes what a launch reads, so taking it out of a
-/// project not approved says that it waits for trust: the comparison the note is decided on misses
-/// none of them, whichever table holds it.
+/// Taking a field trust gates out of a project not approved says that it waits for trust, as its
+/// removal changes what a launch reads: the comparison the note is decided on has to hold each
+/// field below, one of every gated table a project may carry and every key of `[network]`. A field
+/// added to the configuration is added here.
 #[test]
 fn every_gated_field_taken_out_waits_for_trust() {
     let (state, home, proj) = (
@@ -883,12 +884,25 @@ fn every_gated_field_taken_out_waits_for_trust() {
             "[apps]\nread_project_pool = true\n",
         ),
         ("broker.x", "[broker.x]\nallow = [\"a\"]\n"),
+        (
+            "app.my.home_scope",
+            "[app.my]\ncmd = \"x\"\nhome_scope = \"project\"\n",
+        ),
+        (
+            "app.my.network.default_methods",
+            "[app.my]\ncmd = \"x\"\n[app.my.network]\ndefault_methods = [\"GET\"]\n",
+        ),
         ("dbus", "[dbus]\ntalk = [\"a.b\"]\n"),
         ("devices", "[devices]\nallow = [\"/dev/kvm\"]\n"),
         ("env.LD_PRELOAD", "[env]\nLD_PRELOAD = \"/x\"\n"),
         ("flakes.f", "[flakes.f]\nflake = \"{ }\"\n"),
         ("fs.scan_max_kb", "[fs]\ndeny = [\"a\"]\nscan_max_kb = 64\n"),
+        (
+            "fs.git_writable",
+            "[fs]\ndeny = [\"a\"]\ngit_writable = true\n",
+        ),
         ("limits.memory_max", "[limits]\nmemory_max = \"1G\"\n"),
+        ("observe", "[observe]\nrecord = true\n"),
         ("open.web", "[open.web]\ncmd = [\"x\"]\n"),
         ("packages.jq", "[packages]\njq = \"nix:jq\"\n"),
         ("plugin.x", "[plugin.x]\nenv = { A = \"1\" }\n"),
@@ -906,7 +920,17 @@ fn every_gated_field_taken_out_waits_for_trust() {
         ("task.t", task),
     ]
     .map(|(key, text)| (key, text.to_string()));
-    for (key, text) in cases.into_iter().chain(networks).chain(tables) {
+    let resolvers = ["appimage", "binary", "deb", "tarball"].map(|kind| {
+        let text = format!(
+            "[packages]\nx = \"{kind}:resolve\"\n[{kind}.x]\nresolve = [\"sh\", \"-c\", \"true\"]\n"
+        );
+        (format!("{kind}.x"), text)
+    });
+    let resolvers = resolvers
+        .iter()
+        .map(|(key, text)| (key.as_str(), text.clone()));
+    let cases = cases.into_iter().chain(networks).chain(tables);
+    for (key, text) in cases.chain(resolvers) {
         std::fs::write(&cfg, &text).unwrap();
         let out = sbx()
             .args(["config", "unset", key, "--local"])

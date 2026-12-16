@@ -12911,6 +12911,32 @@ mod tests {
             let p = doc_at(tmp.path(), before);
             set(&p, key, val).expect(key);
         }
+        // A file that holds two faults is refused for them as it stands, and repaired one by one; a
+        // host no credential goes to is taken out.
+        let two = format!("{held}header = \"a b\"\ntype = \"digest\"\n");
+        let wild = held.replace("a.test", "*.test");
+        let repairs: [(&str, &[(&str, &str)]); 2] = [
+            (
+                &two,
+                &[
+                    (r#"secret."a.test".header"#, "X-A"),
+                    (r#"secret."a.test".type"#, "raw"),
+                ],
+            ),
+            (&wild, &[(r#"secret."*.test""#, "")]),
+        ];
+        for (file, steps) in repairs {
+            let p = doc_at(tmp.path(), file);
+            for (key, val) in steps {
+                let err = set(&p, "gpu", "true").expect_err(key);
+                assert!(matches!(err, ManageError::LayerRefused(_)), "{key}: {err}");
+                match val.is_empty() {
+                    true => assert!(unset(&p, key).expect(key).outcome, "{key}"),
+                    false => drop(set(&p, key, val).expect(key)),
+                }
+            }
+            set(&p, "gpu", "true").expect("the file repaired, the edit passes");
+        }
     }
 
     /// A host secret the loader would drop for its source form is refused, and the refusal names a
