@@ -797,8 +797,8 @@ pub(crate) enum DrainOutcome {
 /// also records each as a live manual rule. An empty queue is `Drained(vec![])`; a control server too
 /// old to know `ALLOW *` (it replies `err …`) is `Unsupported` — distinct from a clean empty drain,
 /// so the caller can tell "nothing parked" from "this session predates --all". A connect error (the
-/// session is gone, or a stale socket) propagates, and so does an answer cut before its `ok`, after
-/// which what the session answered is not known.
+/// session is gone, or a stale socket) propagates, and so does an answer cut before its `ok` or
+/// running past [`DRAIN_MAX`], after which what the session answered is not known.
 pub(crate) fn drain_session(
     data_dir: &Path,
     pid: u32,
@@ -821,8 +821,8 @@ pub(crate) fn drain_session(
     // Read whole or not at all ([`crate::sandbox::reply::answer`]): an answer that ends before its
     // `ok` was cut, and some of the parked requests may have been answered by then, so the cut is
     // the error that says what was answered is not known rather than a short list read as all there
-    // was.
-    for line in crate::sandbox::reply::answer(BufReader::new(&stream)) {
+    // was. One that runs past the longest a session writes is cut at that bound, and says the same.
+    for line in crate::sandbox::reply::answer(BufReader::new((&stream).take(DRAIN_MAX))) {
         let line = line?;
         if let Some(host) = line.strip_prefix("answered host=") {
             hosts.push(host.to_string());
@@ -1124,6 +1124,34 @@ mod tests {
             "an answer cut short must be the error that says so:\n{}",
             taken_as_answers.join("\n")
         );
+    }
+
+    /// A drain's answer is read up to the longest a session writes and no further: one line past a
+    /// full queue's is an answer cut short, though an `ok` closes it.
+    #[test]
+    fn a_drain_answered_past_the_longest_a_session_writes_is_cut_short() {
+        let data = crate::testutil::TmpDir::new();
+        std::fs::create_dir(control_dir(data.path())).unwrap();
+        let listener = UnixListener::bind(control_socket(data.path(), 14)).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let host = "\u{1d11e}".repeat(crate::sandbox::SANITIZED_CHARS);
+            let reply = format!("answered host={host}\n").repeat(ASK_PENDING_CAP + 1) + "ok\n";
+            // The reader hangs up before the end, so the write is cut under it.
+            let _ = (&stream).write_all(reply.as_bytes());
+        });
+        let drained = drain_session(data.path(), 14, Verdict::Allow, false);
+        server.join().unwrap();
+        match drained {
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof, "{e}"),
+            Ok(DrainOutcome::Drained(hosts)) => panic!("{} hosts taken as whole", hosts.len()),
+            Ok(_) => panic!("another outcome"),
+        }
     }
 
     /// A `LOG` answered with an `err` line is an error, never an empty log whose `head` of 0 would

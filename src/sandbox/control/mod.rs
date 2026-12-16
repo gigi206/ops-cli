@@ -1874,6 +1874,13 @@ pub(crate) const UNCONFIRMED: &str = "err unconfirmed";
 /// they answer two questions and either could move alone.
 const REPLY_MAX: u64 = 8 * 1024;
 
+/// The most an answer to `ALLOW *` or `DENY *` can hold: a line for each of the most a session parks
+/// at once ([`ASK_PENDING_CAP`]), its host as long as [`PendingState::enqueue`] keeps one, then its
+/// `ok`. A reader stops there, so an answer that runs on is read as one cut short
+/// ([`crate::sandbox::reply`]) and never held in full.
+const DRAIN_MAX: u64 = (ASK_PENDING_CAP * ("answered host=\n".len() + 4 * super::SANITIZED_CHARS)
+    + "ok\n".len()) as u64;
+
 /// Handle one control connection: read a single command line, dispatch it, write the response, and
 /// close; a command `dispatch` gives no response is closed with nothing written. The bound read and
 /// the timeout hold against a stuck or malformed caller.
@@ -4293,6 +4300,53 @@ mod tests {
             DrainOutcome::Unsupported | DrainOutcome::Unconfirmed => {
                 panic!("an empty healthy queue is Drained, not Unsupported")
             }
+        }
+    }
+
+    /// The longest answer a drain is given is read whole: a full queue, each host as long as the queue
+    /// keeps one and written in four-byte characters. It fills the reader's bound to the byte, so the
+    /// bound is neither short of an answer a session writes nor past it.
+    #[test]
+    fn a_full_queue_of_the_longest_hosts_is_drained_whole() {
+        let data = crate::testutil::TmpDir::new();
+        std::fs::create_dir_all(control_dir(data.path())).unwrap();
+        let pid = 23232u32;
+        let host = "\u{1d11e}".repeat(crate::sandbox::SANITIZED_CHARS);
+        let fill = |state: &PendingState| -> Vec<Parked> {
+            (0..ASK_PENDING_CAP)
+                .map(|_| state.enqueue(&host, 443, "/", ASK_PENDING_CAP).unwrap())
+                .collect()
+        };
+        let pending = Arc::new(PendingState::new());
+        let manual = Arc::new(ManualRules::new());
+        let log = Arc::new(LogRing::new(LOG_RING_CAP));
+        let flows = Arc::new(FlowRegistry::new());
+
+        let _parked = fill(&pending);
+        let answer = dispatch("ALLOW *", &pending, &manual, &log, &flows, None);
+        assert_eq!(answer.len() as u64, DRAIN_MAX);
+
+        let _parked = fill(&pending);
+        let listener = UnixListener::bind(control_socket(data.path(), pid)).unwrap();
+        let planes = Planes {
+            state: pending,
+            manual,
+            log,
+            flows,
+            capture: None,
+        };
+        thread::spawn(move || {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _ = serve(listener, planes, stop);
+        });
+        match drain_session(data.path(), pid, Verdict::Allow, false) {
+            Ok(DrainOutcome::Drained(hosts)) => assert!(
+                hosts.len() == ASK_PENDING_CAP && hosts.iter().all(|h| *h == host),
+                "{} hosts",
+                hosts.len()
+            ),
+            Ok(_) => panic!("a full queue is drained"),
+            Err(e) => panic!("a whole answer read as {e}"),
         }
     }
 
