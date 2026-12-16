@@ -6808,9 +6808,12 @@ fn self_from_a_nested_pid_namespace_names_the_caller() {
                 false,
                 None,
             );
+            // The head stops at `SCRIPT_HEAD` bytes, which a script quoting long paths goes past.
+            let mut start = std::fs::read(own).expect("the caller's own file is read");
+            start.truncate(crate::proc_policy::SCRIPT_HEAD);
             assert_eq!(
                 head.ok(),
-                std::fs::read(own).ok(),
+                Some(start),
                 "and an exec's head is read from it too, {covered} covered"
             );
         }
