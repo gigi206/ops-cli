@@ -3951,8 +3951,10 @@ fn an_execve_naming_a_denied_program_from_secret_memory_is_refused() {
 fn own_dynamic_loader() -> Option<PathBuf> {
     let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
     maps.lines()
-        .filter_map(|l| l.split_whitespace().nth(5))
-        .map(PathBuf::from)
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        // Mapped to be run: `ld.so.cache`, which the loader maps to read, is named like one.
+        .filter(|fields| fields.get(1).is_some_and(|perms| perms.contains('x')))
+        .filter_map(|fields| fields.get(5).map(PathBuf::from))
         .find(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
@@ -4425,18 +4427,27 @@ fn a_target_that_can_be_reached_and_not_read_is_refused() {
 /// the loader alone under the denying policy must still be allowed.
 #[test]
 fn a_program_a_loader_is_asked_to_run_is_decided_by_its_own_name() {
-    need_host_programs!("/usr/bin/sh", "/bin/true");
+    need_host_programs!("/usr/bin/sh");
     let Some(loader) = own_dynamic_loader() else {
         skip_incapable!("skipping: this test binary maps no dynamic loader to name");
         return;
     };
     let loader = loader.to_str().expect("utf-8 loader path").to_string();
+    // A copy of the shell under a name of its own. The loader is the process's program here, and a
+    // coreutils that checks the two agree, as some hosts carry, would not run through it.
+    let dir = TmpDir::new();
+    let program = dir.join("asked-for");
+    std::fs::copy("/usr/bin/sh", &program).expect("copy the shell");
+    let program = program.to_str().expect("a utf-8 fixture path");
 
     // The witness: the same command under a policy that denies something else runs to completion,
     // so the refusal below is the rule and not the loader failing to work here at all.
     let elsewhere = ProcPolicy::new(ProcMode::Enforce, &[], &["/bin/nonexistent".to_string()]);
-    let (code, ring) =
-        run_under_supervisor(&[&loader, "/bin/true"], &elsewhere, &ProcOverlay::new());
+    let (code, ring) = run_under_supervisor(
+        &[&loader, program, "-c", ":"],
+        &elsewhere,
+        &ProcOverlay::new(),
+    );
     assert_eq!(
         code,
         Some(0),
@@ -4451,8 +4462,9 @@ fn a_program_a_loader_is_asked_to_run_is_decided_by_its_own_name() {
     );
 
     // The finding: a `deny` on the program's own name stops it, even named through the loader.
-    let denied = ProcPolicy::new(ProcMode::Enforce, &[], &["true".to_string()]);
-    let (code, ring) = run_under_supervisor(&[&loader, "/bin/true"], &denied, &ProcOverlay::new());
+    let denied = ProcPolicy::new(ProcMode::Enforce, &[], &["asked-for".to_string()]);
+    let (code, ring) =
+        run_under_supervisor(&[&loader, program, "-c", ":"], &denied, &ProcOverlay::new());
     assert_eq!(
         code,
         Some(126),
@@ -4466,7 +4478,7 @@ fn a_program_a_loader_is_asked_to_run_is_decided_by_its_own_name() {
     assert!(
         events
             .iter()
-            .any(|e| e.verdict == "deny" && e.command.contains("/bin/true")),
+            .any(|e| e.verdict == "deny" && e.command.contains(program)),
         "the record names the program the rule spoke about, not only the loader: {events:?}"
     );
 
@@ -4478,7 +4490,9 @@ fn a_program_a_loader_is_asked_to_run_is_decided_by_its_own_name() {
             &loader,
             "--library-path",
             "/nonexistent-libpath",
-            "/bin/true",
+            program,
+            "-c",
+            ":",
         ],
         &denied,
         &ProcOverlay::new(),
