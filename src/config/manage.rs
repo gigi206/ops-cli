@@ -205,6 +205,8 @@ pub(crate) enum Retry {
     /// Nowhere: the value read as the type its field takes and a rule turned it down, which the
     /// refusal's detail names, so the editor would only show a type that was right.
     Named,
+    /// The commands that set each key of the table the value was written as ([`table_as_text`]).
+    Keys(Vec<String>),
 }
 
 /// A typed failure from a management operation. The CLI renders it (and picks an exit code); a
@@ -863,6 +865,9 @@ impl std::fmt::Display for ManageError {
                          TOML array (e.g. `'[\"<entry>\"]'`)"
                     ),
                     Retry::Named => Ok(()),
+                    Retry::Keys(commands) => {
+                        write!(f, "; set its keys one by one: `{}`", commands.join("`, `"))
+                    }
                 }
             }
             ManageError::LayerRefused(detail) => write!(
@@ -1205,7 +1210,8 @@ fn refuse_unread_open_entry(name: &str, key: impl Fn() -> String) -> Result<(), 
 /// that makes the layer invalid in BOTH forms is **refused without writing**: a committed
 /// unparseable layer is silently dropped whole at the next load (e.g. a filtering `network` posture
 /// reverting to open egress), so this fails closed and loud rather than reporting success over a
-/// broken file.
+/// broken file. So is one written as a table where the text would be taken for a name
+/// ([`table_as_text`]).
 pub(crate) fn set(path: &Path, key: &str, val: &str) -> Result<Written<SetOutcome>, ManageError> {
     refuse_ignored_table(path, key, "set")?;
     let writing = hold_for_write(path)?;
@@ -1263,7 +1269,79 @@ pub(crate) fn set(path: &Path, key: &str, val: &str) -> Result<Written<SetOutcom
             ));
         }
     }
+    let put = |doc: &mut DocumentMut, table| put_value(doc, key, table).is_ok();
+    if let Some(refused) = table_as_text(&before, &doc, key, val, shape, put) {
+        return Err(refused);
+    }
     commit(path, &doc, &before, key, existed, created, writing)
+}
+
+/// The refusal of `val`, which `doc` holds at `key` as text, when it is written as a table and the
+/// field takes one there as well as a name: the text would be read as that name, of a program or of
+/// a credential, and start or send nothing. `put` has `doc` hold the table in its place. Each key
+/// of the table is then given the command that sets it, unless the braces hold no TOML or the table
+/// is refused too, as under a `spawn`, where the editor shows what the field takes. `None` for a
+/// field that takes text alone, such as an `[env]` value, which may well be written so.
+fn table_as_text(
+    before: &str,
+    doc: &DocumentMut,
+    key: &str,
+    val: &str,
+    shape: ConfigShape,
+    put: impl FnOnce(&mut DocumentMut, Value) -> bool,
+) -> Option<ManageError> {
+    let val = val.trim();
+    if !(val.starts_with('{') && val.ends_with('}')) {
+        return None;
+    }
+    let parsed = format!("x = {val}").parse::<DocumentMut>().ok();
+    let table = parsed.and_then(|doc| doc.get("x")?.as_inline_table().cloned());
+    let table = table.unwrap_or_default();
+    let mut holding = doc.clone();
+    let takes = put(&mut holding, Value::InlineTable(table.clone()))
+        && read_layer(before, &holding, shape).is_ok()
+        && drops_beyond(&holding, doc, shape).is_empty();
+    if !takes {
+        return None;
+    }
+    let commands = match admit_edit(before, &holding, key, shape) {
+        Ok(()) => setting_each(&split_key(key).ok()?, &table),
+        Err(_) => Vec::new(),
+    };
+    let retry = match commands.is_empty() {
+        true => Retry::Edit,
+        false => Retry::Keys(commands),
+    };
+    let detail = "it is written as a table, and stored as text it would be read as a name";
+    Some(ManageError::InvalidValue(
+        key.to_string(),
+        detail.to_string(),
+        retry,
+    ))
+}
+
+/// The `sbx config set` command of each value `table` holds, at `path`, the tables in it walked. A
+/// value the flags given to the command ([`Reach::commands_in`]) could not be told from, or that
+/// would end its quotes, is left to the user to write.
+fn setting_each(path: &[String], table: &toml_edit::InlineTable) -> Vec<String> {
+    let mut commands = Vec::new();
+    for (key, value) in table {
+        let path = [path, &[key.to_string()]].concat();
+        if let Value::InlineTable(table) = value {
+            commands.extend(setting_each(&path, table));
+            continue;
+        }
+        let text = value
+            .as_str()
+            .map_or_else(|| render_value(value), str::to_string);
+        let shown = match text.contains('`') || text.split(' ').any(|word| word.starts_with('-')) {
+            true => "<value>".to_string(),
+            false => super::view::shell_word(&crate::diag::visible(&text)),
+        };
+        let key = command_key(&super::schema::render_path(&path), "");
+        commands.push(format!("sbx config set {key} {shown}"));
+    }
+    commands
 }
 
 /// Write `doc` unless it renders exactly as `before`, and name the outcome. The tail both arms of
@@ -1362,6 +1440,16 @@ pub(crate) fn add(path: &Path, key: &str, entry: &str) -> Result<Written<bool>, 
                 Retry::Edit,
             ));
         }
+    }
+    let put = |doc: &mut DocumentMut, table| {
+        let list = list_at(doc, key).ok();
+        list.is_some_and(|list| {
+            list.replace(list.len() - 1, table);
+            true
+        })
+    };
+    if let Some(refused) = table_as_text(&before, &doc, key, entry, shape, put) {
+        return Err(refused);
     }
     let (notes, ignored) = write_notes(path, existed, &before, &doc, key, shape);
     let text = write_doc(path, &doc)?;
@@ -8229,6 +8317,25 @@ mod tests {
             (app, "app.x", "y", Retry::Edit),
             ("", "gpu", "maybe", Retry::Edit),
             ("[fs]\nreadonly = \"x\"\n", "fs.readonly", "y", Retry::Array),
+            // A value that reads as a flag or ends the quotes of the command is left to fill in.
+            (
+                "",
+                "open.web",
+                r#"{ cmd = "a -g", mode = "detach" }"#,
+                Retry::Keys(vec![
+                    "sbx config set open.web.cmd <value>".to_string(),
+                    "sbx config set open.web.mode detach".to_string(),
+                ]),
+            ),
+            (
+                "",
+                "service.s",
+                r#"{ cmd = ["a`b"], "o k" = "o k" }"#,
+                Retry::Keys(vec![
+                    "sbx config set service.s.cmd <value>".to_string(),
+                    "sbx config set 'service.s.\"o k\"' 'o k'".to_string(),
+                ]),
+            ),
         ];
         for (text, key, val, expected) in set_shapes {
             let p = doc_at(tmp.path(), text);
@@ -8273,6 +8380,11 @@ mod tests {
                 Retry::Named => {
                     assert!(!said.contains("config add"), "{said}");
                     assert!(!said.contains("check the expected type"), "{said}");
+                }
+                Retry::Keys(commands) => {
+                    let each = commands.iter().map(|command| format!("`{command}`"));
+                    let each = each.collect::<Vec<_>>().join(", ");
+                    assert!(said.ends_with(&format!("one by one: {each}")), "{said}");
                 }
             }
         }

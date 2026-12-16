@@ -6385,6 +6385,93 @@ fn a_write_names_a_global_broker_the_load_would_not_start() {
     }
 }
 
+/// A value written as a table is refused where the field takes a table as well as a name, which the
+/// text would be read as: a link, a service, a task's credential, an entry of a `spawn`. Nothing is
+/// written, and each key of the table is given the command that sets it, which run as a shell reads
+/// them write what the table said. A field that takes no table keeps the text: an `[env]` value may
+/// be written so.
+#[test]
+fn a_table_given_as_one_value_is_not_stored_as_text() {
+    let task = "[task.t]\ncmd = [\"sh\"]\n";
+    for (before, args, commands, left) in [
+        (
+            "",
+            &[
+                "set",
+                "open.web",
+                r#"{ cmd = ["a", "b c"], mode = "detach" }"#,
+            ][..],
+            &[
+                r#"sbx config set open.web.cmd '["a", "b c"]' -g"#,
+                "sbx config set open.web.mode detach -g",
+            ][..],
+            "[open.web]\ncmd = [\"a\", \"b c\"]\nmode = \"detach\"\n",
+        ),
+        (
+            "",
+            &[
+                "set",
+                "service.s",
+                r#" { cmd = "a", ready = { tcp = 80 } } "#,
+            ],
+            &[
+                "sbx config set service.s.cmd a -g",
+                "sbx config set service.s.ready.tcp 80 -g",
+            ],
+            "[service.s]\ncmd = \"a\"\n\n[service.s.ready]\ntcp = 80\n",
+        ),
+        (
+            task,
+            &["set", "task.t.secret.K", r#"{ from = "env://X" }"#],
+            &["sbx config set task.t.secret.K.from env://X -g"],
+            "[task.t]\ncmd = [\"sh\"]\n\n[task.t.secret.K]\nfrom = \"env://X\"\n",
+        ),
+        ("", &["set", "open.web", r#"{"cmd": ["a"]}"#], &[], ""),
+        ("", &["set", "open.web", "{}"], &[], ""),
+        (
+            task,
+            &["add", "task.t.spawn", r#"{ ls = ["sh"] }"#],
+            &[],
+            task,
+        ),
+        (
+            task,
+            &["set", "task.t.spawn", r#"{ ls = ["sh"] }"#],
+            &[],
+            task,
+        ),
+    ] {
+        let fx = Project::new("net");
+        fx.write_global(before);
+        let global = fx.config_home.path().join("sbx/sbx.toml");
+        let out = fx.run(&[&["config"], args, &["-g"]].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}: {err}");
+        assert_eq!(
+            std::fs::read_to_string(&global).unwrap(),
+            before,
+            "{args:?}"
+        );
+        assert!(err.contains("is written as a table"), "{args:?}: {err}");
+        let named = err.split('`').skip(1).step_by(2);
+        let named: Vec<&str> = named.filter(|s| s.starts_with("sbx config set ")).collect();
+        assert_eq!(named, commands, "{args:?}: {err}");
+        if commands.is_empty() {
+            assert!(err.contains("`sbx config edit -g`"), "{args:?}: {err}");
+        }
+        for command in named {
+            run_as_a_shell_reads_it(&fx, command, "", &format!("{args:?}"));
+        }
+        assert_eq!(std::fs::read_to_string(&global).unwrap(), left, "{args:?}");
+    }
+    let fx = Project::new("net");
+    for value in ["{ a = 1 }", r#"{"a": 1}"#] {
+        let out = fx.run(&["config", "set", "env.A", value, "-g"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{value}: {err}");
+    }
+}
+
 /// A project's `[broker.<name>]` is never read for its `socket` or its `secret`: one of no readable
 /// form there is written with the note that the load ignores it, and not refused for its form.
 #[test]
