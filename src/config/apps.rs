@@ -760,6 +760,7 @@ fn resolve_app(
     if let Some((app, state)) = project {
         let trusted = state == TrustState::Trusted;
         let source = project_app_source(name);
+        let told = (warnings.len(), refusals.len());
         // Reported whatever the verdict, like the baseline's: an unknown key is a spelling
         // question, not a capability, so an untrusted project hears about its own typo too.
         warn_unknown_app_keys(&mut warnings, &source, &app);
@@ -1187,6 +1188,11 @@ fn resolve_app(
                     &mut warnings,
                 );
             }
+        }
+        for (all, told) in [(&mut warnings, told.0), (&mut refusals, told.1)] {
+            let said = all.split_off(told);
+            let said = super::load::beyond_the_bundles_of(all, said);
+            all.extend(said);
         }
     }
 

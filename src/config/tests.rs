@@ -17154,6 +17154,75 @@ fn each_file_that_dresses_a_resolver_table_names_its_unknown_keys() {
     }
 }
 
+/// A bundle both layers of an app name, its profile and the project's `[app.<name>]`, is read once
+/// for each, and what is said of it is said once: the keys it misspells, at its top and in its
+/// tables, the refusal of a name nothing declares, and the egress entries that find no table. Two
+/// of its entries refused in the same words are two faults all the same. The task it brings twice
+/// replaces nothing, where the one of another bundle does. What each layer is told of its own stays
+/// apart.
+#[test]
+fn a_bundle_both_layers_of_an_app_name_is_told_of_once() {
+    use crate::testutil::{EnvVar, TmpDir, env_lock};
+    let _lock = env_lock();
+    let (cfg_home, data, state, proj) =
+        (TmpDir::new(), TmpDir::new(), TmpDir::new(), TmpDir::new());
+    let _cfg = EnvVar::set("XDG_CONFIG_HOME", cfg_home.path());
+    let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+    let _state = EnvVar::set("XDG_STATE_HOME", state.path());
+    let sbx = cfg_home.path().join("sbx");
+    std::fs::create_dir_all(sbx.join("apps")).unwrap();
+    std::fs::create_dir_all(sbx.join("bundles")).unwrap();
+    std::fs::write(
+        sbx.join("bundles/b.toml"),
+        "top = 1\ndeny = [\"*\", \"*:443\"]\n[service.s]\ncmd = [\"true\"]\nstypo = 1\n\
+         [secret.\"h.test\"]\nfrom = \"env://A\"\nhtypo = 1\n\
+         [task.t]\ncmd = [\"true\"]\nttypo = 1\n",
+    )
+    .unwrap();
+    // One task name two other bundles share, each used by one layer.
+    for bundle in ["c", "d"] {
+        let task = "[task.r]\ncmd = [\"true\"]\n";
+        std::fs::write(sbx.join(format!("bundles/{bundle}.toml")), task).unwrap();
+    }
+    std::fs::write(sbx.join("bundles/open.toml"), "allow = [\"a.test\"]\n").unwrap();
+    let network = "network = { mode = \"deny\" }\n";
+    let uses = "cmd = [\"true\"]\nuse = [\"b\", \"nope\", \"c\"]\nowntypo = 1\n";
+    std::fs::write(sbx.join("apps/q.toml"), format!("{uses}{network}")).unwrap();
+    let bare = "cmd = [\"true\"]\nuse = [\"open\"]\n";
+    std::fs::write(sbx.join("apps/bare.toml"), bare).unwrap();
+    let uses = uses.replace("\"c\"", "\"d\"");
+    let resolved = crate::config::load_as(
+        proj.path(),
+        format!("[app.q]\n{uses}{network}[app.bare]\n{bare}").as_bytes(),
+        crate::trust::TrustState::Trusted,
+    )
+    .expect("the project parses");
+    let app = &resolved.apps["q"];
+    let (warnings, refusals) = (&app.warnings, &app.refusals);
+    for (said, about, times) in [
+        (warnings, "`top`", 1),
+        (warnings, "`stypo`", 1),
+        (warnings, "`htypo`", 1),
+        (warnings, "`ttypo`", 1),
+        (warnings, "uses bundle `nope`", 1),
+        (refusals, "uses bundle `nope`", 1),
+        (warnings, "apps/q.toml: ignoring unknown key `owntypo`", 1),
+        (warnings, "[app.q]: ignoring unknown key `owntypo`", 1),
+        (warnings, "task `t` overrides", 0),
+        (warnings, "bundle `d`: task `r` overrides", 1),
+        (warnings, "bundle `b`: ignoring deny entry", 2),
+        (refusals, "bundle `b`: ignoring deny entry", 2),
+        (
+            &resolved.apps["bare"].warnings,
+            "declares no `[network]` table",
+            1,
+        ),
+    ] {
+        let named = said.iter().filter(|line| line.contains(about)).count();
+        assert_eq!(named, times, "{about}: {warnings:#?}\n{refusals:#?}");
+    }
+}
+
 /// A tool is one name over every table it is declared in: the source an app writes stands over a
 /// bundle's, and a later bundle's over an earlier one's, whether each is a `[packages]` line or a
 /// `[flakes]` table. What is replaced says nothing, the table that held its `resolve` included, and

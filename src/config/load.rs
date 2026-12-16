@@ -2136,16 +2136,13 @@ pub(super) fn expand_bundles(
         let mut acc = RawBundle::default();
         let mut provisions = Vec::new();
         let mut origin = FoldOrigin::default();
-        let notes = fold.notes.entry(app_name.clone()).or_default();
+        let (mut notes, mut refusals) = (Vec::new(), Vec::new());
         for name in &app.uses {
             let bundle = match resolve_use(name, bundles) {
                 Ok(bundle) => bundle,
                 Err(said) => {
                     notes.push(said.clone());
-                    fold.refusals
-                        .entry(app_name.clone())
-                        .or_default()
-                        .push(said);
+                    refusals.push(said);
                     continue;
                 }
             };
@@ -2217,16 +2214,31 @@ pub(super) fn expand_bundles(
                 }
             }
             origin.absorb(name, &bundle);
-            absorb_bundle(&mut acc, bundle, notes);
+            absorb_bundle(&mut acc, bundle, &mut notes);
         }
-        if let Some(lost) = fold_bundle_into_app(app, acc, origin, notes, layer) {
+        if let Some(lost) = fold_bundle_into_app(app, acc, origin, &mut notes, layer) {
             fold.lost_egress
                 .entry(app_name.clone())
                 .or_default()
                 .push(lost);
         }
         app.provisions = provisions;
+        // The app's other layer may have named the same bundle, and been told the same of it.
+        for (all, said) in [(&mut fold.notes, notes), (&mut fold.refusals, refusals)] {
+            let told = all.entry(app_name.clone()).or_default();
+            told.extend(super::manage::notes_beyond(said, told.clone()));
+        }
     }
+}
+
+/// What `said`, the notes of one layer of an app, adds to `earlier`, those of the layer read before
+/// it. A bundle both layers use is read once for each, so a note that names it ([`bundle_source`])
+/// is dropped when the first reading gave it. The notes are counted
+/// ([`super::manage::notes_beyond`]): two entries of one bundle may be refused in the same words,
+/// and are two faults.
+pub(super) fn beyond_the_bundles_of(earlier: &[String], said: Vec<String>) -> Vec<String> {
+    let of_bundles = earlier.iter().filter(|note| note.starts_with("bundle `"));
+    super::manage::notes_beyond(said, of_bundles.cloned().collect())
 }
 
 /// The bundle a `use` entry names, or the sentence saying why it names none: a name no bundle
@@ -2391,7 +2403,10 @@ fn settle_bundles(resolved: &mut Resolved, fold: BundleFold) {
         for lost in lost {
             let restricting = !lost.deny.is_empty() || !lost.reserve.is_empty();
             if lost.posture.is_none() && (!restricting || mode.is_none()) {
-                app.warnings.push(NO_TABLE_NOTE.to_string());
+                // Both layers of the app may have lost entries, and the note names neither.
+                if !app.warnings.iter().any(|said| said == NO_TABLE_NOTE) {
+                    app.warnings.push(NO_TABLE_NOTE.to_string());
+                }
                 continue;
             }
             let Some(mode) = mode else {
@@ -2995,6 +3010,20 @@ pub(crate) fn nothing_to_export(name: &str) -> String {
 mod tests {
     use super::*;
     use crate::testutil::TmpDir;
+
+    /// What a second reading of a bundle repeats is dropped, and only that: one note more of the
+    /// bundle in the same words is one fault more, and a note of the layer's own is kept whatever
+    /// the first layer said.
+    #[test]
+    fn a_second_reading_of_a_bundle_adds_what_the_first_did_not_say() {
+        let notes = |said: &[&str]| said.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let earlier = notes(&["bundle `b`: x", "own", "bundle `c`: z"]);
+        let later = notes(&["own", "bundle `b`: x", "bundle `b`: x", "bundle `d`: y"]);
+        assert_eq!(
+            beyond_the_bundles_of(&earlier, later),
+            notes(&["own", "bundle `b`: x", "bundle `d`: y"])
+        );
+    }
 
     /// What a bundle or group file is refused for names the file, and the name its stem gives,
     /// written out: either is whoever unpacked or named the file's to spell, a line break included,

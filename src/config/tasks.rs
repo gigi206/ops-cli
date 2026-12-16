@@ -120,7 +120,8 @@ pub(super) struct TaskLayer<'a> {
     pub(super) origin: TaskOrigin,
 }
 
-/// Set a task, replacing a same-named earlier one (last-wins) with a warning.
+/// Set a task, replacing a same-named earlier one (last-wins) with a warning. The same task brought
+/// twice, by a bundle both layers of an app use, replaces nothing and earns none.
 pub(super) fn upsert_task(
     out: &mut Vec<TaskSpec>,
     warnings: &mut Vec<String>,
@@ -128,6 +129,7 @@ pub(super) fn upsert_task(
     task: TaskSpec,
 ) {
     match out.iter_mut().find(|t| t.name == task.name) {
+        Some(slot) if *slot == task => {}
         Some(slot) => {
             warnings.push(format!(
                 "{source}: task `{}` overrides an earlier declaration of the same name",
