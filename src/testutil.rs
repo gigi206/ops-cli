@@ -548,6 +548,21 @@ impl Named {
         named.start_ticks = start.parse().expect("a number of ticks");
         named
     }
+
+    /// End it without reaping it, as a session's process is left when whatever it was orphaned to
+    /// reaps nothing: `/proc` still lists it, under the start time it had.
+    pub(crate) fn end_unreaped(&mut self) {
+        self.child.kill().expect("the process is killed");
+        let deadline = std::time::Instant::now() + END_WITHIN;
+        while crate::session::read_state(self.pid) != Some('Z') {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} never ended",
+                self.pid
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
 }
 
 impl Drop for Named {

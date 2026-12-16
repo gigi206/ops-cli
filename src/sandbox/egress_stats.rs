@@ -1072,6 +1072,16 @@ mod tests {
         assert!(!is_finished(&file(named.start_ticks)));
     }
 
+    /// A session whose process ended and was not reaped writes no more, so its file is folded.
+    #[test]
+    fn the_file_of_a_session_that_ended_unreaped_is_finished() {
+        let mut named = crate::testutil::Named::new(b"ended");
+        let file = format!("stats-{}-{}", named.pid, named.start_ticks);
+        assert!(!is_finished(&file), "the precondition: it runs");
+        named.end_unreaped();
+        assert!(is_finished(&file));
+    }
+
     /// Folding repeatedly converges: a second pass over an already-folded directory has nothing to
     /// do, so the file count stays at one rather than growing a rollup per pass.
     #[test]

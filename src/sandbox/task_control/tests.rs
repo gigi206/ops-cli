@@ -786,6 +786,20 @@ fn a_running_sessions_directory_is_kept_whatever_its_process_is_named() {
     assert!(unstamped && stamped, "{unstamped} {stamped}");
 }
 
+/// A session whose process ended and was not reaped serves nothing, so its directory is not a live
+/// one's, stamped or not.
+#[test]
+fn the_directory_of_a_session_that_ended_unreaped_is_not_live() {
+    let mut named = crate::testutil::Named::new(b"ended");
+    let dir = TmpDir::new();
+    assert!(plane_is_live(dir.path(), named.pid), "it runs");
+    named.end_unreaped();
+    let unstamped = plane_is_live(dir.path(), named.pid);
+    std::fs::write(dir.join(INCARNATION), named.start_ticks.to_string()).unwrap();
+    let stamped = plane_is_live(dir.path(), named.pid);
+    assert!(!unstamped && !stamped, "{unstamped} {stamped}");
+}
+
 /// A directory with no stamp yet is the one being created right now, so it is left alone while
 /// its pid runs. Removing it would take a starting session's sockets with it.
 #[test]
