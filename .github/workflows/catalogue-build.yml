@@ -58,7 +58,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: catalogue-build
+  # One group per branch: a bot's push to its own branch must not cancel the run of this one.
+  group: catalogue-build-${{ github.ref }}
   cancel-in-progress: true
 
 env:

@@ -2374,6 +2374,113 @@ fn the_cage_suites_are_the_same_list_in_the_task_and_the_workflow() {
     );
 }
 
+/// The lines under the top-level key `key` of a workflow, up to the next top-level key.
+fn workflow_block<'a>(text: &'a str, key: &str) -> Vec<&'a str> {
+    text.lines()
+        .skip_while(|line| line.trim_end() != format!("{key}:"))
+        .skip(1)
+        .take_while(|line| line.is_empty() || line.starts_with([' ', '#']))
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect()
+}
+
+/// Whether one branch cancels this workflow's run for another: it runs on a push to any branch or
+/// on a pull request, whichever branch that one comes from, cancels the run in progress of its
+/// concurrency group, and names that group without the ref. A workflow that names no group cancels
+/// nothing.
+fn cancels_another_branchs_run(text: &str) -> bool {
+    let on = workflow_block(text, "on");
+    let on_a_pull_request = on.iter().any(|line| line.trim_end() == "  pull_request:");
+    let mut push = on
+        .into_iter()
+        .skip_while(|line| line.trim_end() != "  push:");
+    let on_a_push = push.next().is_some();
+    let narrowed = push
+        .take_while(|line| line.is_empty() || line.starts_with("    "))
+        .any(|line| ["    branches:", "    tags:"].contains(&line.trim_end()));
+    let concurrency = workflow_block(text, "concurrency");
+    let cancels = concurrency
+        .iter()
+        .any(|line| line.trim() == "cancel-in-progress: true");
+    let per_ref = concurrency
+        .iter()
+        .any(|line| line.trim_start().starts_with("group:") && line.contains("github.ref"));
+    (on_a_pull_request || (on_a_push && !narrowed)) && cancels && !per_ref
+}
+
+/// A branch's run is cancelled by that branch's next push, never by another branch's: a bot that
+/// rebases its own branch on a push would otherwise cancel the run that push had just started, and
+/// leave the commit unjudged.
+#[test]
+fn no_workflow_lets_one_branch_cancel_the_run_of_another() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows");
+    let mut read = 0;
+    for entry in std::fs::read_dir(&dir).expect("the workflows are listed") {
+        let path = entry.expect("a workflow entry").path();
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} is readable: {e}", path.display()));
+        // The shape the reader goes by, asserted on every file: one it does not recognise would
+        // pass unread.
+        assert!(
+            !workflow_block(&text, "on").is_empty(),
+            "{} writes `on:` in a form this test does not read",
+            path.display()
+        );
+        assert!(
+            !cancels_another_branchs_run(&text),
+            "{} runs for any branch and cancels the run in progress of a group every \
+             branch shares: name `github.ref` in the group",
+            path.display()
+        );
+        read += 1;
+    }
+    assert!(read >= 5, "only {read} workflows were read");
+}
+
+/// Each condition of [`cancels_another_branchs_run`] is needed: the shared group is a defect only
+/// where any branch starts the workflow and the run in progress is cancelled.
+#[test]
+fn a_shared_group_is_refused_only_where_any_branch_can_cancel_it() {
+    let workflow = |on: &str, group: &str, cancel: &str| {
+        format!(
+            "on:\n{on}\nconcurrency:\n  group: {group}\n  cancel-in-progress: {cancel}\n\njobs:\n"
+        )
+    };
+    let any = "  push:\n    paths:\n      - src/**\n";
+    for (on, group, cancel, refused) in [
+        (any, "build", "true", true),
+        ("  push:\n", "build", "true", true),
+        (any, "build-${{ github.ref }}", "true", false),
+        (any, "build", "false", false),
+        ("  schedule:\n    - cron: x\n", "build", "true", false),
+        (
+            "  push:\n    branches:\n      - main\n",
+            "build",
+            "true",
+            false,
+        ),
+        ("  push:\n    tags:\n      - v1\n", "build", "true", false),
+        ("  pull_request:\n", "build", "true", true),
+        ("  pull_request:\n", "pr-${{ github.ref }}", "true", false),
+        (
+            "  push:\n    branches:\n      - main\n  pull_request:\n",
+            "build",
+            "true",
+            true,
+        ),
+        (
+            "  push:\n  schedule:\n    branches:\n",
+            "build",
+            "true",
+            true,
+        ),
+    ] {
+        let text = workflow(on, group, cancel);
+        assert_eq!(cancels_another_branchs_run(&text), refused, "{text}");
+    }
+    assert!(!cancels_another_branchs_run("on:\n  push:\n\njobs:\n"));
+}
+
 #[cfg(test)]
 mod helper_tests {
     use super::*;
