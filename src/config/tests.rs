@@ -17961,6 +17961,43 @@ fn what_a_bundle_folds_into_an_app_is_named_by_the_bundle() {
     );
 }
 
+/// A variable that chooses which project files the cage's mise reads is sbx's in every cage, so no
+/// layer sets one, a trusted project and the global config included, and the one that tries is
+/// told why, an untrusted project too: `sbx trust` would not let it set the key. The rest of mise's
+/// namespace stays a trusted layer's to set.
+#[test]
+fn no_layer_chooses_the_project_files_the_cage_s_mise_reads() {
+    for key in crate::sandbox::MISE_FILE_ENV_KEYS {
+        for untrusted in [None, Some(TrustState::Untrusted)] {
+            let (mut out, mut warnings) = (Vec::new(), Vec::new());
+            let env = [(key, "prod"), ("MISE_JOBS", "2")]
+                .map(|(key, value)| (key.to_string(), value.to_string()));
+            super::apply_env(
+                &mut out,
+                None,
+                &mut warnings,
+                ".sbx.toml",
+                &Default::default(),
+                env.into(),
+                untrusted,
+            );
+            let kept = [("MISE_JOBS".to_string(), "2".to_string())];
+            assert_eq!(
+                out,
+                if untrusted.is_none() { &kept[..] } else { &[] },
+                "{key}, {untrusted:?}"
+            );
+            let why = format!("ignoring env key `{key}`: the cage's mise reads the project files");
+            let named = format!("`{key}`");
+            let said: Vec<&String> = warnings.iter().filter(|w| w.contains(&named)).collect();
+            assert!(
+                matches!(said.as_slice(), [w] if w.contains(&why)),
+                "{key}, {untrusted:?}: {warnings:?}"
+            );
+        }
+    }
+}
+
 /// A launch keeps the cage's mise off the project when its mise files are not honoured: files no
 /// `.sbx.toml` anchors, or those of a project not approved as it stands. A project with none, or
 /// whose files are approved, has nothing to be kept from.

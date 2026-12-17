@@ -1120,12 +1120,18 @@ fn read_project(
 /// never silent; an unsafe or unparseable `.sbx.toml` already warned on its own
 /// account. `validated` carries the safety-gated `(filename, bytes)` read in
 /// [`read_project`] (empty when none was safely readable).
+///
+/// A file mise would read under a name the trust gate does not cover is named in a warning whatever
+/// the verdict: a cage's mise is kept off it in every case.
 fn mise_status(
     cwd: &Path,
     project_state: Option<TrustState>,
     validated: trust::MiseInputs,
     warnings: &mut Vec<String>,
 ) -> (Option<MiseConfig>, Vec<std::path::PathBuf>) {
+    if let Some(warning) = uncovered_mise_warning(&trust::uncovered_mise_files(cwd)) {
+        warnings.push(warning);
+    }
     let files = trust::mise_files_for(&cwd.join(PROJECT_CONFIG));
     if files.is_empty() {
         return (None, Vec::new());
@@ -1159,6 +1165,30 @@ fn mise_status(
             (None, files)
         }
     }
+}
+
+/// The warning for the project files mise would read and a cage's mise is kept off
+/// ([`trust::uncovered_mise_files`]); `None` when there are none. The names are the project's, so
+/// they are written out, and a few stand for the rest.
+fn uncovered_mise_warning(files: &[String]) -> Option<String> {
+    const NAMED: usize = 3;
+    if files.is_empty() {
+        return None;
+    }
+    let named = files
+        .iter()
+        .take(NAMED)
+        .map(|file| crate::diag::visible(file))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = match files.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        more => format!(" (and {more} more)"),
+    };
+    Some(format!(
+        "mise file ({named}){more} not read: the cage's mise reads only the names `sbx trust` \
+         covers — declare what it holds in `mise.toml`"
+    ))
 }
 
 /// Read, safety-gate, and parse a config file with no trust marker (the global
@@ -3022,6 +3052,54 @@ pub(crate) fn nothing_to_export(name: &str) -> String {
 mod tests {
     use super::*;
     use crate::testutil::TmpDir;
+
+    /// A project file mise would read under a name the trust gate does not cover is named whatever
+    /// the project's verdict, beside what is said of its covered files and without changing it. A
+    /// name is the project's to choose, so one that would start a line of its own is written out,
+    /// and past three the rest are counted.
+    #[test]
+    fn a_mise_file_outside_the_trust_gate_is_named_in_every_state() {
+        let states = [
+            None,
+            Some(TrustState::Trusted),
+            Some(TrustState::Untrusted),
+            Some(TrustState::Changed),
+        ];
+        for state in states {
+            for covered in [false, true] {
+                let dir = crate::testutil::TmpDir::new();
+                std::fs::create_dir_all(dir.path().join("mise/conf.d")).unwrap();
+                std::fs::write(dir.path().join("mise/conf.d/x.toml"), "").unwrap();
+                if covered {
+                    std::fs::write(dir.path().join("mise.toml"), "").unwrap();
+                }
+                let mut warnings = Vec::new();
+                let (mise, ignored) = mise_status(dir.path(), state, Vec::new(), &mut warnings);
+                let here = format!("{state:?}, covered {covered}: {warnings:?}");
+                assert_eq!(mise.is_some(), covered && state.is_some(), "{here}");
+                assert_eq!(
+                    ignored.len(),
+                    usize::from(covered && state.is_none()),
+                    "{here}"
+                );
+                assert_eq!(
+                    warnings
+                        .iter()
+                        .filter(|w| w.contains("mise file (mise/conf.d/x.toml) not read"))
+                        .count(),
+                    1,
+                    "{here}"
+                );
+            }
+        }
+        assert_eq!(uncovered_mise_warning(&[]), None);
+        let names = ["a\nsbx: b", "c", "d", "e", "f"].map(String::from);
+        let said = uncovered_mise_warning(&names).expect("five files are named");
+        assert!(said.contains("c, d) (and 2 more) not read"), "{said}");
+        assert_eq!(said.lines().count(), 1, "{said}");
+        let said = uncovered_mise_warning(&names[..3]).expect("three files are named");
+        assert!(!said.contains("more)"), "{said}");
+    }
 
     /// Only a layer that could not be read declares what nobody can tell. A project changed since it
     /// was trusted is refused at launch too, and was read.

@@ -62,14 +62,14 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> String {
 
 /// Candidate mise config paths beside the `.sbx.toml`, highest precedence first. Every one
 /// that exists is part of "the project's mise configuration" — all are folded into the trust
-/// hash. The set is mise's *same-directory* discovery, all of it: the two local overrides, the
-/// two canonical config files, the three a project may keep in a subdirectory rather than at
-/// its top level, and the idiomatic `.tool-versions`. It stays in lockstep with the set a later
-/// stage authorizes mise to read, or an unhashed file would reach resolution — which is why the
-/// wider reaches of mise's own discovery (parent-directory configs, the user-global config,
-/// env-specific `mise.<env>.toml`) are deliberately *out*: they live outside the project root
-/// the trust gate anchors on, so admitting them would let a file sbx never hashed steer
-/// resolution.
+/// hash: the two local overrides, the two canonical config files, the three a project may keep in
+/// a subdirectory rather than at its top level, and the idiomatic `.tool-versions`.
+///
+/// mise looks for more names than these in a project: a `conf.d` directory, a `config.local.toml`
+/// ([`uncovered_mise_files`]), the `mise.<env>.toml` of an environment. This is the set sbx
+/// authorizes, and what keeps the two from parting is that a cage's mise is given these names and
+/// no other (`crate::sandbox::mise::covered_project_env`): a name added here is hashed, bound
+/// read-only and read; one that is not is none of the three.
 ///
 /// Three of these name a file in a subdirectory, so an entry here is a relative path rather
 /// than a filename. Two of them end in `config.toml`, which is why [`mise_inputs_for`] tags a
@@ -84,8 +84,52 @@ pub(crate) const MISE_CONFIG_NAMES: &[&str] = &[
     ".mise/config.toml",
     ".config/mise.toml",
     ".config/mise/config.toml",
-    ".tool-versions",
+    TOOL_VERSIONS_NAME,
 ];
+
+/// The one entry of [`MISE_CONFIG_NAMES`] that is not a mise configuration file: a list of tools
+/// and versions, which mise looks for under a setting of its own.
+pub(crate) const TOOL_VERSIONS_NAME: &str = ".tool-versions";
+
+/// The files of the project at `dir` that mise reads by default and a cage's mise is kept off,
+/// since none is in [`MISE_CONFIG_NAMES`]: what a launch names, so a tool or a variable one of them
+/// declares is not missing without a word. Relative to `dir`, as a reader would type them.
+///
+/// The files of an environment (`mise.<env>.toml`) are left out: mise reads them only for a project
+/// that selects one, and a project that keeps one for its CI would be warned at every launch.
+pub(crate) fn uncovered_mise_files(dir: &Path) -> Vec<String> {
+    const FILES: [&str; 6] = [
+        "mise/config.local.toml",
+        ".mise/config.local.toml",
+        ".config/mise/config.local.toml",
+        ".config/mise.local.toml",
+        ".config/mise/mise.toml",
+        ".config/mise/mise.local.toml",
+    ];
+    const DIRECTORIES: [&str; 3] = ["mise/conf.d", ".mise/conf.d", ".config/mise/conf.d"];
+    // The directory is the project's to fill, and a warning names a few files of it.
+    const READ: usize = 64;
+    let mut found: Vec<String> = FILES
+        .iter()
+        .filter(|name| dir.join(name).exists())
+        .map(|name| name.to_string())
+        .collect();
+    for name in DIRECTORIES {
+        let Ok(entries) = std::fs::read_dir(dir.join(name)) else {
+            continue;
+        };
+        let mut held: Vec<String> = entries
+            .take(READ)
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|file| file.ends_with(".toml"))
+            .map(|file| format!("{name}/{file}"))
+            .collect();
+        held.sort();
+        found.append(&mut held);
+    }
+    found
+}
 
 /// Every mise file under the directory of `config_path` (the `.sbx.toml`) that
 /// exists, in precedence order — empty when the directory has none. *All* of them are folded
@@ -2176,6 +2220,55 @@ mod tests {
         assert_ne!(
             content_hash(b"sbx", &[(".mise.toml".into(), b"x".to_vec())]),
             content_hash(b"sbx", &[("mise.toml".into(), b"x".to_vec())])
+        );
+    }
+
+    /// A project file mise reads by default is either covered by the trust hash or named as one the
+    /// cage's mise is kept off: the fixed names, and every `.toml` of the three directories. A
+    /// covered file, another kind of file and an environment's file are not named.
+    #[test]
+    fn a_mise_file_the_trust_hash_leaves_out_is_named() {
+        let left_out = [
+            "mise/config.local.toml",
+            ".mise/config.local.toml",
+            ".config/mise/config.local.toml",
+            ".config/mise.local.toml",
+            ".config/mise/mise.toml",
+            ".config/mise/mise.local.toml",
+            "mise/conf.d/b.toml",
+            ".mise/conf.d/b.toml",
+            ".config/mise/conf.d/b.toml",
+        ];
+        let write = |dir: &Path, name: &str| {
+            let file = dir.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        };
+        for name in left_out {
+            let dir = TmpDir::new();
+            write(dir.path(), name);
+            assert_eq!(uncovered_mise_files(dir.path()), [name]);
+            assert!(
+                mise_files_for(&dir.path().join(".sbx.toml")).is_empty(),
+                "{name}"
+            );
+        }
+        let dir = TmpDir::new();
+        assert!(uncovered_mise_files(dir.path()).is_empty());
+        for name in MISE_CONFIG_NAMES {
+            write(dir.path(), name);
+        }
+        for name in [
+            "mise.prod.toml",
+            "mise/conf.d/README.md",
+            "mise/conf.d/b.toml",
+            "mise/conf.d/a.toml",
+        ] {
+            write(dir.path(), name);
+        }
+        assert_eq!(
+            uncovered_mise_files(dir.path()),
+            ["mise/conf.d/a.toml", "mise/conf.d/b.toml"]
         );
     }
 

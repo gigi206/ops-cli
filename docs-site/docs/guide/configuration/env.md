@@ -165,6 +165,13 @@ The denylist is **untrusted-only** by design: a *trusted* config overriding `PAT
 to protect the *host* user's later Mode-A sessions from an untrusted project, not to
 police the already-in-cage agent.
 
+One group is refused from every layer, your global config included: the variables that
+choose which of the project's files the cage's mise reads, `MISE_ENV`, `MISE_AUTO_ENV`,
+`MISE_OVERRIDE_CONFIG_FILENAMES`, `MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES` and
+`MISE_DEFAULT_CONFIG_FILENAME`. sbx sets them itself, to the files
+[the trust gate](../concepts/trust) covers, so a value of yours would have no effect: a
+warning names it instead.
+
 ## Environment overrides for a single launch
 
 To set a cage variable for one launch without editing the file, use the one-shot

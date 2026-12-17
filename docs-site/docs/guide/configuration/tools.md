@@ -6,9 +6,8 @@ description: "Honoring a project's mise configuration as its per-project dev too
 # `[tools]`: a project's mise toolchain
 
 `sbx` honors a project's [mise](https://mise.jdx.dev/) configuration
-(`.mise.toml` / `mise.toml` / `.tool-versions`, and every other name mise reads from
-the project directory: see [the trust gate](../concepts/trust)) as its per-project
-dev toolchain.
+(`.mise.toml` / `mise.toml` / `.tool-versions`, and the other names
+[the trust gate](../concepts/trust) covers) as its per-project dev toolchain.
 Like the [`[packages]`](packages) field it is trusted-only. What sets `[tools]` apart
 is its scope: it is the project's own toolchain, installed for that project alone.
 

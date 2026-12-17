@@ -550,6 +550,58 @@ pub(super) fn ignored_project_env(project: &Path, home: &Path) -> Vec<(String, S
         .collect()
 }
 
+/// The variables that choose which of a project's files a cage's mise reads, which
+/// [`covered_project_env`] sets in every cage that does not ignore the project. Its own, so a layer
+/// of the configuration that declares one is told it has no effect.
+pub(crate) const FILE_ENV_KEYS: [&str; 5] = [
+    "MISE_OVERRIDE_CONFIG_FILENAMES",
+    "MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES",
+    "MISE_ENV",
+    "MISE_AUTO_ENV",
+    "MISE_DEFAULT_CONFIG_FILENAME",
+];
+
+/// The variables that hold a cage's own mise to the project files the trust gate covers
+/// ([`crate::trust::MISE_CONFIG_NAMES`]), for every cage whose project is not ignored whole
+/// ([`ignored_project_env`]): one whose files are approved, and one that has none of those names.
+///
+/// mise looks for more names than these, and runs what any of them holds, an `_.source` or a hook,
+/// as soon as it reads the file: `MISE_YES` answers its own trust question for a project that is
+/// nowhere in `MISE_TRUSTED_CONFIG_PATHS`. Such a file is in no trust hash, and the cage can write
+/// one for the next launch to run. So mise is given the covered names, lowest precedence first,
+/// which is the reverse of the order they are listed in.
+///
+/// A name is looked for in every directory mise walks, so a `sub/mise.toml` is read by a mise that
+/// runs in `sub`. Absolute paths would leave it out and cost more: mise then reads the project's
+/// files from any directory, over the tools of the cage's own home.
+///
+/// The other four keep those two lists from being moved. A project's `.miserc.toml`, which mise
+/// reads before anything else, may name environments, whose `mise.<env>.toml` the names do not
+/// govern, and may rename either list; mise takes its environment over that file. The last one is
+/// the file `mise use` and `mise set` create, which would otherwise be the first name of the list.
+/// The configuration of the cage's home is found by none of these, `conf.d` included.
+pub(super) fn covered_project_env() -> Vec<(String, String)> {
+    let names: Vec<&str> = crate::trust::MISE_CONFIG_NAMES
+        .iter()
+        .rev()
+        .filter(|name| **name != crate::trust::TOOL_VERSIONS_NAME)
+        .copied()
+        .collect();
+    let names = names.join(":");
+    let values = [
+        names.as_str(),
+        crate::trust::TOOL_VERSIONS_NAME,
+        "",
+        "false",
+        "mise.toml",
+    ];
+    FILE_ENV_KEYS
+        .iter()
+        .zip(values)
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect()
+}
+
 /// Join in-sandbox paths into a single `:`-separated value, for `MISE_TRUSTED_CONFIG_PATHS`. The
 /// paths are sbx-constructed under [`MISE_PROJECT`] from validated file names, so a colon
 /// separator is unambiguous; one that is not UTF-8 refuses the cage rather than crossing altered.

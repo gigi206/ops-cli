@@ -153,8 +153,7 @@ trusted. Without a terminal, `sbx trust` refuses unless `--yes` is given.
 
 When a project also has mise config files, they are hashed **together** with
 `.sbx.toml`, so editing either re-arms the gate and a mise `[env]` cannot change under
-a trusted posture without re-trusting. The set is mise's whole same-directory
-discovery, in its precedence order:
+a trusted posture without re-trusting. The set, in mise's precedence order:
 
 ```
 .mise.local.toml  mise.local.toml  .mise.toml  mise.toml
@@ -163,9 +162,19 @@ mise/config.toml  .mise/config.toml  .config/mise.toml  .config/mise/config.toml
 ```
 
 Three of them sit in a subdirectory of the project, which mise reads exactly as it
-reads the top-level ones. What stays out is what lives outside the project root the
-gate anchors on: a parent directory's config, the user-global one, and the
-env-specific `mise.<env>.toml`.
+reads the top-level ones. mise on its own looks for more: the files of a `conf.d`
+directory under `mise`, `.mise` or `.config/mise`, a `config.local.toml` beside a
+`config.toml`, a few other names under `.config`, and the `mise.<env>.toml` of the
+environment `MISE_ENV` selects. `sbx trust` covers none of these, so the cage's mise is
+kept off them: a launch names the ones it finds, except an environment's, and what they
+declare belongs in one of the files above. `MISE_ENV`, `MISE_AUTO_ENV` and the variables
+that rename mise's files have no effect in an `[env]`, and sbx says so. A parent
+directory's config and the user-global one lie outside the project, so the gate does not
+read them.
+
+mise looks for these names in every directory from the one it runs in up to the project's
+root. A `sub/mise.toml` is therefore read by a `mise` that runs in `sub`, though no
+approval covers it; it is not read at launch, which runs from the directory you launch in.
 
 That is also why a command that **writes and trusts in one step** (`sbx net allow
 --local`, `sbx proc allow --local`, `sbx config set --trust`) declines to create a

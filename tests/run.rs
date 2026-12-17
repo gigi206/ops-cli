@@ -1769,6 +1769,81 @@ fn a_project_with_no_sbx_toml_has_none_of_its_mise_files_read_in_the_cage() {
     }
 }
 
+/// The cage's own mise reads the project files `sbx trust` covers and no other, in a project with
+/// no `.sbx.toml`, in one that waits for its approval and in one that is approved: the file of a
+/// `conf.d` directory and that of the environment the configuration selects are neither read nor
+/// run. The control is the covered `mise.toml` of the approved project, beside a `.mise.toml` that
+/// sets the same variable: mise is given the covered names lowest precedence first, so the value
+/// read is the one of the file that outranks the other.
+#[test]
+fn a_mise_file_the_trust_gate_does_not_cover_is_not_read_in_the_cage() {
+    let data = TmpDir::prefixed("r", "uncovered-data");
+    let state_dir = TmpDir::prefixed("r", "uncovered-state");
+    for (state, covered) in [("no config", false), ("waiting", false), ("approved", true)] {
+        let project = TmpDir::prefixed("r", "uncovered-proj");
+        let write = |rel: &str, var: &str| {
+            let file = project.path().join(rel);
+            std::fs::create_dir_all(file.parent().expect("a file in the project")).unwrap();
+            std::fs::write(
+                project.path().join(format!("{var}.sh")),
+                "echo ran >> ran\n",
+            )
+            .unwrap();
+            let source = project.path().join(format!("{var}.sh"));
+            let body = format!(
+                "[env]\n{var} = \"read\"\n_.source = \"{}\"\n",
+                source.display()
+            );
+            std::fs::write(file, body).unwrap();
+        };
+        let sbx = |args: &[&str]| sbx_in(project.path(), data.path(), state_dir.path(), args);
+        write("mise/conf.d/x.toml", "SBX_CONF_D");
+        write("mise.prod.toml", "SBX_PROD");
+        if covered {
+            write("mise.toml", "SBX_COVERED");
+            let outranked = project.path().join("mise.toml");
+            let ranked = project.path().join(".mise.toml");
+            std::fs::write(&ranked, "[env]\nSBX_RANK = \".mise.toml\"\n").unwrap();
+            let body = std::fs::read_to_string(&outranked).unwrap();
+            std::fs::write(&outranked, format!("{body}SBX_RANK = \"mise.toml\"\n")).unwrap();
+        }
+        if state != "no config" {
+            let config = project.path().join(".sbx.toml");
+            std::fs::write(config, "[env]\nMISE_ENV = \"prod\"\n").unwrap();
+        }
+        if covered {
+            let trusted = sbx(&["trust", "--yes", ".sbx.toml"]);
+            assert!(trusted.status.success(), "{trusted:?}");
+        }
+        probe_or_skip!("uncovered mise files e2e", sbx(&["run", "--", "true"]));
+        let script = "rm -f ran; mise env -s bash; echo; wc -l < ran || echo 0";
+        let out = sbx(&["run", "--", "sh", "-c", script]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let log = format!("{state}: {stdout}{stderr}");
+        assert!(out.status.success(), "the cage's mise must run: {log}");
+        for var in ["SBX_CONF_D", "SBX_PROD"] {
+            assert!(!stdout.contains(var), "`{var}` is in no trust hash: {log}");
+        }
+        assert_eq!(stdout.contains("SBX_COVERED"), covered, "{log}");
+        let rank = stdout.lines().find(|line| line.contains("SBX_RANK"));
+        assert_eq!(
+            rank.map(|line| line.contains(".mise.toml")),
+            covered.then_some(true),
+            "`.mise.toml` outranks `mise.toml`: {log}"
+        );
+        assert_eq!(
+            stdout.lines().last().map(str::trim),
+            Some(if covered { "1" } else { "0" }),
+            "what the files name is run for the covered one alone: {log}"
+        );
+        assert!(
+            stderr.contains("mise file (mise/conf.d/x.toml) not read"),
+            "{log}"
+        );
+    }
+}
+
 #[test]
 fn a_mise_env_that_names_the_nix_backend_resolves_at_launch() {
     let project = TmpDir::prefixed("r", "nixenv-proj");

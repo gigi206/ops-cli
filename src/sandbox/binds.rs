@@ -1486,6 +1486,10 @@ fn cage_env(
     // its own, and the project it runs on is no more approved for it.
     if overlay.ignore_project_mise {
         keep_mise_off(&mut env, paths.project);
+    } else {
+        for (key, value) in super::mise::covered_project_env() {
+            upsert_env(&mut env, &key, &value);
+        }
     }
     env
 }

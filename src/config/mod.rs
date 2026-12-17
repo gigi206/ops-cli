@@ -4633,8 +4633,9 @@ fn warn_l4_l7_conflicts(network: &NetworkPolicy, warnings: &mut Vec<String>) {
 
 /// Fold a layer's environment into `out`: drop a malformed key, refuse a reserved
 /// key for want of trust when `untrusted` carries the project's verdict ([`refuse_untrusted`]; a
-/// layer that may set one passes `None`), and upsert the rest so a later layer overrides an
-/// earlier one at the same key.
+/// layer that may set one passes `None`), refuse from any layer a key that chooses the project
+/// files a cage's mise reads ([`crate::sandbox::MISE_FILE_ENV_KEYS`]), and upsert the rest so a
+/// later layer overrides an earlier one at the same key.
 fn apply_env(
     out: &mut Vec<(String, String)>,
     mut origin: Option<(Provenance, &mut BTreeMap<String, Provenance>)>,
@@ -4649,6 +4650,17 @@ fn apply_env(
         let source: &str = &label;
         if !is_valid_env_key(&key) {
             warnings.push(format!("{source}: ignoring malformed env key `{key}`"));
+            continue;
+        }
+        // sbx writes over these in every cage, whoever set them: `MISE_ENV` has mise read a
+        // `mise.<env>.toml`, and the project's trust covers no such file. Refused where it is
+        // declared, by name, rather than lost at launch, and before the trust question, which
+        // would send an untrusted project to `sbx trust` for a key it still could not set.
+        if crate::sandbox::MISE_FILE_ENV_KEYS.contains(&key.as_str()) {
+            warnings.push(format!(
+                "{source}: ignoring env key `{key}`: the cage's mise reads the project files \
+                 `sbx trust` covers and no other"
+            ));
             continue;
         }
         if let Some(state) = untrusted.filter(|_| is_reserved_env_key(&key)) {

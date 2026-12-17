@@ -2046,10 +2046,10 @@ fn an_empty_config_adds_nothing() {
 /// What the launch decides about the project's mise files reaches the cage's environment, under the
 /// path the project is mounted at, and is said last there: a configuration may write any of these
 /// keys, and its list of ignored paths is kept beside the project while its other values give way.
-/// A project with no such file, or whose files are honoured, has none of these keys set for it, and
-/// a configuration's own reach the cage as written.
+/// A project with no such file, or whose files are honoured, is not ignored: the cage's mise is
+/// given the names the trust gate covers, each under its own variable, and no other.
 #[test]
-fn the_cage_s_mise_is_kept_off_the_project_whatever_the_configuration_sets() {
+fn the_cage_s_mise_reads_no_project_file_but_the_covered_ones_whatever_the_configuration_sets() {
     let nix = NixMount {
         src: PathBuf::from("/data/sbx/store/nix"),
         writable: false,
@@ -2061,6 +2061,7 @@ fn the_cage_s_mise_is_kept_off_the_project_whatever_the_configuration_sets() {
         "MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES",
         "MISE_ENV",
         "MISE_AUTO_ENV",
+        "MISE_DEFAULT_CONFIG_FILENAME",
     ];
     type Vars<'a> = &'a [(&'a str, &'a str)];
     let list = "MISE_IGNORED_CONFIG_PATHS";
@@ -2079,14 +2080,26 @@ fn the_cage_s_mise_is_kept_off_the_project_whatever_the_configuration_sets() {
         ("MISE_ENV", ""),
         ("MISE_AUTO_ENV", "false"),
     ];
+    // Lowest precedence first, as mise takes the list: its last name is the one that wins.
+    let names = ".config/mise/config.toml:.config/mise.toml:.mise/config.toml:mise/config.toml:\
+                 mise.toml:.mise.toml:mise.local.toml:.mise.local.toml";
+    let covered: [(&str, &str); 5] = [
+        ("MISE_OVERRIDE_CONFIG_FILENAMES", names),
+        ("MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES", ".tool-versions"),
+        ("MISE_ENV", ""),
+        ("MISE_AUTO_ENV", "false"),
+        ("MISE_DEFAULT_CONFIG_FILENAME", "mise.toml"),
+    ];
+    let theirs_and_list: Vec<(&str, &str)> = [
+        &[(list, "/else")],
+        theirs,
+        &[("MISE_DEFAULT_CONFIG_FILENAME", "mine.toml")],
+    ]
+    .concat();
+    let covered_and_list: Vec<(&str, &str)> = [&[(list, "/else")], &covered[..]].concat();
     let cases: &[(&str, bool, Vars, Vars)] = &[
-        ("/srv/proj", false, &[], &[]),
-        (
-            "/srv/proj",
-            false,
-            &[(list, "/else"), ("MISE_ENV", "prod")],
-            &[(list, "/else"), ("MISE_ENV", "prod")],
-        ),
+        ("/srv/proj", false, &[], &covered),
+        ("/srv/proj", false, &theirs_and_list, &covered_and_list),
         ("/srv/proj", true, &[], &[(list, "/srv/proj")]),
         ("/srv/proj", true, &[(list, "")], &[(list, "/srv/proj")]),
         (
