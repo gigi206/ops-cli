@@ -104,7 +104,7 @@ jobs:
       # read here is the one `mise run audit` makes locally. Built from source rather than fetched
       # as a prebuilt: that keeps the trust in crates.io and the toolchain already on this runner,
       # with no third-party action added to the chain.
-      - run: cargo install cargo-audit --locked --version 0.22.2
+      - run: cargo install cargo-audit --locked --version 0.23.0
       - run: cargo audit
       # `proc-shim/` is its own workspace root (see the fmt job), so its lockfile is named here.
       - run: cargo audit -f proc-shim/Cargo.lock

@@ -94,13 +94,13 @@ runs:
     - name: Install zig (linker for the musl target)
       uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
       with:
-        version: 0.15.2
+        version: 0.17.1
 
     - name: Install cargo-zigbuild
       # Pinned to the version `mise.toml` names, so the local musl build and the published one go
       # through the same wrapper. Bump the two together.
       shell: bash
-      run: cargo install cargo-zigbuild@0.24.1 --locked
+      run: cargo install cargo-zigbuild@0.25.0 --locked
 
     - name: Install Nix
       uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31
