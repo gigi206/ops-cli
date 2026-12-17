@@ -2003,8 +2003,8 @@ fn an_empty_config_adds_nothing() {
     // the additive promise: no config changes nothing — the first bind is still
     // the store, and the only environment is the structural set. That set carries
     // the always-on mise self-equip variables (the cage always lets an agent drive
-    // mise); they come from the assembler, not the config, so an empty config still
-    // adds nothing of its own.
+    // mise) and the names of the project files the cage's mise reads; they come from
+    // the assembler, not the config, so an empty config still adds nothing of its own.
     let spec = assemble_with(&[], &[], &[]);
     let argv = argv_strings(&spec);
     let first_ro = argv.iter().position(|s| s == "--ro-bind").unwrap();
@@ -2039,6 +2039,11 @@ fn an_empty_config_adds_nothing() {
             "MISE_EXPERIMENTAL",
             "MISE_YES",
             "NIX_CONFIG",
+            "MISE_OVERRIDE_CONFIG_FILENAMES",
+            "MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES",
+            "MISE_ENV",
+            "MISE_AUTO_ENV",
+            "MISE_DEFAULT_CONFIG_FILENAME",
         ]
     );
 }
