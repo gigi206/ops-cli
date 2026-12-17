@@ -2044,34 +2044,91 @@ fn an_empty_config_adds_nothing() {
 }
 
 /// What the launch decides about the project's mise files reaches the cage's environment, under the
-/// path the project is mounted at.
+/// path the project is mounted at, and is said last there: a configuration may write any of these
+/// keys, and its list of ignored paths is kept beside the project while its other values give way.
+/// A project with no such file, or whose files are honoured, has none of these keys set for it, and
+/// a configuration's own reach the cage as written.
 #[test]
-fn a_cage_whose_project_mise_files_are_not_honoured_carries_the_ignoring_variable() {
-    let paths = base_paths();
+fn the_cage_s_mise_is_kept_off_the_project_whatever_the_configuration_sets() {
     let nix = NixMount {
         src: PathBuf::from("/data/sbx/store/nix"),
         writable: false,
         on_btrfs: false,
     };
-    let named = |ignore_project_mise: bool| {
+    let keys = [
+        "MISE_IGNORED_CONFIG_PATHS",
+        "MISE_OVERRIDE_CONFIG_FILENAMES",
+        "MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES",
+        "MISE_ENV",
+        "MISE_AUTO_ENV",
+    ];
+    type Vars<'a> = &'a [(&'a str, &'a str)];
+    let list = "MISE_IGNORED_CONFIG_PATHS";
+    let theirs: Vars = &[
+        ("MISE_OVERRIDE_CONFIG_FILENAMES", "mine.toml"),
+        ("MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES", "mine"),
+        ("MISE_ENV", "prod"),
+        ("MISE_AUTO_ENV", "true"),
+    ];
+    let nowhere: Vars = &[
+        (
+            "MISE_OVERRIDE_CONFIG_FILENAMES",
+            "/proc/sbx-no-mise-config.toml",
+        ),
+        ("MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES", "none"),
+        ("MISE_ENV", ""),
+        ("MISE_AUTO_ENV", "false"),
+    ];
+    let cases: &[(&str, bool, Vars, Vars)] = &[
+        ("/srv/proj", false, &[], &[]),
+        (
+            "/srv/proj",
+            false,
+            &[(list, "/else"), ("MISE_ENV", "prod")],
+            &[(list, "/else"), ("MISE_ENV", "prod")],
+        ),
+        ("/srv/proj", true, &[], &[(list, "/srv/proj")]),
+        ("/srv/proj", true, &[(list, "")], &[(list, "/srv/proj")]),
+        (
+            "/srv/proj",
+            true,
+            &[(list, "/else:/more")],
+            &[(list, "/else:/more:/srv/proj")],
+        ),
+        // A project that holds the cage's own home, whose configuration has to stay readable.
+        ("/home", true, &[], nowhere),
+        ("/home", true, theirs, nowhere),
+    ];
+    for (project, ignore_project_mise, configured, want) in cases {
+        let env: Vec<(String, String)> = configured
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        let mut paths = base_paths();
+        paths.project = Path::new(project);
         let overlay = Overlay {
-            env: &[],
+            env: &env,
             binds: &[],
             bin_paths: &[],
             timezone: DEFAULT_ZONE,
             fresh_release_tokens: &[],
-            ignore_project_mise,
+            ignore_project_mise: *ignore_project_mise,
             share_install_pools: false,
             share_project_pool: false,
             git_config_read_only: false,
         };
-        cage_env(&paths, &userland(), &nix, &overlay)
-            .into_iter()
-            .find(|(key, _)| key == "MISE_IGNORED_CONFIG_PATHS")
-            .map(|(_, value)| value)
-    };
-    assert_eq!(named(false), None);
-    assert_eq!(named(true).as_deref(), paths.project.to_str());
+        let cage = cage_env(&paths, &userland(), &nix, &overlay);
+        let mut got: Vec<(&str, &str)> = cage
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .filter(|(key, _)| keys.contains(key))
+            .collect();
+        got.sort_by_key(|(key, _)| keys.iter().position(|k| k == key));
+        assert_eq!(
+            got, *want,
+            "{project}, ignored {ignore_project_mise}, configured {configured:?}"
+        );
+    }
 }
 
 #[test]
@@ -2317,7 +2374,7 @@ fn a_named_package_lifts_the_freshness_delay_and_an_unnamed_cage_carries_no_sett
     // default in place, which is what almost every cage wants.
     assert_eq!(
         get(
-            &mise_env(false, false, &[], None, &[]),
+            &mise_env(false, false, &[], &[]),
             "MISE_MINIMUM_RELEASE_AGE_EXCLUDES"
         ),
         None
@@ -2333,7 +2390,7 @@ fn a_named_package_lifts_the_freshness_delay_and_an_unnamed_cage_carries_no_sett
     ];
     assert_eq!(
         get(
-            &mise_env(false, false, &two, None, &[]),
+            &mise_env(false, false, &two, &[]),
             "MISE_MINIMUM_RELEASE_AGE_EXCLUDES"
         ),
         Some("npm:@ampcode/cli,npm:@deepseek-ai/dsh".to_string())
@@ -2341,44 +2398,10 @@ fn a_named_package_lifts_the_freshness_delay_and_an_unnamed_cage_carries_no_sett
     // The setting rides the ambient environment, so it reaches the equip and the roll alike
     // rather than only whichever script it was written beside.
     assert!(
-        mise_env(true, false, &two, None, &[])
+        mise_env(true, false, &two, &[])
             .iter()
             .any(|(k, _)| k == "MISE_MINIMUM_RELEASE_AGE_EXCLUDES"),
         "the per-project primary cage must carry it too"
-    );
-}
-
-/// A project whose mise files sbx does not honour is kept from the cage's own mise by its
-/// directory, and one that has none, or whose files are honoured, leaves mise's discovery alone:
-/// the variables are then absent rather than empty.
-#[test]
-fn a_project_whose_mise_files_are_not_honoured_is_named_to_the_cage_s_own_mise() {
-    let ignoring = |env: &[(String, String)]| -> Vec<(String, String)> {
-        env.iter()
-            .filter(|(key, _)| {
-                key == "MISE_IGNORED_CONFIG_PATHS" || key.starts_with("MISE_OVERRIDE_")
-            })
-            .cloned()
-            .collect()
-    };
-    assert_eq!(ignoring(&mise_env(false, false, &[], None, &[])), []);
-    let named =
-        |project: &str| ignoring(&mise_env(false, false, &[], Some(Path::new(project)), &[]));
-    assert_eq!(
-        named("/home/u/proj"),
-        [(
-            "MISE_IGNORED_CONFIG_PATHS".to_string(),
-            "/home/u/proj".to_string()
-        )]
-    );
-    // The cage's own home is the one whose configuration has to stay readable.
-    let above_home = named("/home");
-    assert!(
-        !above_home.is_empty()
-            && above_home
-                .iter()
-                .all(|(key, _)| key.starts_with("MISE_OVERRIDE_")),
-        "{above_home:?}"
     );
 }
 
@@ -2392,7 +2415,7 @@ fn mise_env_moves_the_primary_and_adds_a_shared_fallback_for_a_global_app() {
         env.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone())
     };
 
-    let single = mise_env(false, false, &[], None, &[]);
+    let single = mise_env(false, false, &[], &[]);
     assert_eq!(
         get(&single, "MISE_DATA_DIR"),
         Some(format!("{SANDBOX_HOME}/{MISE_DATA_REL}"))
@@ -2402,7 +2425,7 @@ fn mise_env_moves_the_primary_and_adds_a_shared_fallback_for_a_global_app() {
         "a single-pool cage has no shared-install fallback"
     );
 
-    let split = mise_env(true, false, &[], None, &[]);
+    let split = mise_env(true, false, &[], &[]);
     assert_eq!(
         get(&split, "MISE_DATA_DIR"),
         Some(MISE_PROJECT_INCAGE.to_string()),
@@ -2431,7 +2454,7 @@ fn a_btrfs_backed_store_makes_in_cage_nix_ignore_the_compression_attribute() {
     // The flag adds the ignore line; elsewhere the attribute cannot exist and the
     // line stays out.
     let nix_config = |on_btrfs: bool| {
-        mise_env(false, on_btrfs, &[], None, &[])
+        mise_env(false, on_btrfs, &[], &[])
             .into_iter()
             .find(|(k, _)| k == "NIX_CONFIG")
             .map(|(_, v)| v)

@@ -94,8 +94,10 @@ only variables whose source is an authorized mise file are kept.
 An untrusted project's mise files are withheld whole. The `[env]` is not mapped, no tool is
 installed, and the in-cage mise is kept off the project directory as it is for a project with no
 `.sbx.toml`: neither an interactive shell, nor a shim, nor an `sbx mise` there reads them. The
-launch says so in a warning, and `sbx trust` puts them in effect. A tool named on the command line
-is another matter: [`sbx mise`](../cli/mise) installs it either way.
+launch says so in a warning, and `sbx trust` puts them in effect. No `[env]` undoes it, your global
+config's included: a `MISE_IGNORED_CONFIG_PATHS` you set there is kept, with the project added to
+it. A tool named on the command line is another matter: [`sbx mise`](../cli/mise) installs it either
+way.
 
 ## `[tools]` vs `[packages]`
 

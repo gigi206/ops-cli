@@ -1472,7 +1472,6 @@ fn cage_env(
         paths.mise_project_src.is_some(),
         nix.on_btrfs,
         overlay.fresh_release_tokens,
-        overlay.ignore_project_mise.then_some(paths.project),
         paths.mise_shared_pools,
     ));
     for (key, val) in overlay.env {
@@ -1483,7 +1482,36 @@ fn cage_env(
     if overlay.git_config_read_only {
         git_config_env(&mut env, "push.autoSetupRemote", "true");
     }
+    // After the configured entries too: a trusted `[env]` may set any of these keys for a reason of
+    // its own, and the project it runs on is no more approved for it.
+    if overlay.ignore_project_mise {
+        keep_mise_off(&mut env, paths.project);
+    }
     env
+}
+
+/// Keep the cage's own mise off `project`, whose mise files sbx does not honour, whatever `env`
+/// already says ([`super::mise::ignored_project_env`]). Without this the verdict holds on one side
+/// of the cage wall only: sbx refuses to fold the files into the resolved configuration and says
+/// so, while mise, which walks the working directory where the project is bound at its real path,
+/// reads them anyway, runs what they name and fetches the tools they declare.
+///
+/// These are read while mise is still discovering its configuration files, before any of them is
+/// parsed, so they are environment variables or nothing: set inside a file they would arrive after
+/// the decision they govern.
+///
+/// A list of ignored paths the configuration wrote is kept, with the project after it. The other
+/// keys hold one value, and it is the one set here.
+fn keep_mise_off(env: &mut Vec<(String, String)>, project: &Path) {
+    for (key, ours) in super::mise::ignored_project_env(project, Path::new(SANDBOX_HOME)) {
+        let listed = env
+            .iter()
+            .find(|(k, theirs)| {
+                k == &key && key == "MISE_IGNORED_CONFIG_PATHS" && !theirs.is_empty()
+            })
+            .map(|(_, theirs)| format!("{theirs}:{ours}"));
+        upsert_env(env, &key, &listed.unwrap_or(ours));
+    }
 }
 
 /// Add one git configuration setting to a cage's environment through git's indexed channel
@@ -1921,7 +1949,6 @@ fn mise_env(
     per_project_primary: bool,
     store_on_btrfs: bool,
     fresh_release_tokens: &[String],
-    ignored_project: Option<&Path>,
     shared_pools: &[(String, PathBuf)],
 ) -> Vec<(String, String)> {
     let mut nix_config = "extra-experimental-features = nix-command flakes\n\
@@ -1974,23 +2001,6 @@ fn mise_env(
         env.push((
             "MISE_MINIMUM_RELEASE_AGE_EXCLUDES".to_string(),
             fresh_release_tokens.join(","),
-        ));
-    }
-
-    // The project whose mise files sbx does not honour, kept from the cage's own mise too. Without
-    // this the verdict holds on one side of the cage wall only: sbx refuses to fold the files into
-    // the resolved configuration and says so, while mise — which walks the working directory, and
-    // the project tree is bound there at its real path — reads them anyway, resolves the tools they
-    // declare and reaches for the network to do it. What the user sees of that is a refused request
-    // against a host their configuration never named.
-    //
-    // These are read while mise is still discovering config files, before any of them is parsed, so
-    // they are environment variables or nothing: set inside a config file they would arrive after
-    // the decision they govern.
-    if let Some(project) = ignored_project {
-        env.extend(super::mise::ignored_project_env(
-            project,
-            Path::new(SANDBOX_HOME),
         ));
     }
     env
