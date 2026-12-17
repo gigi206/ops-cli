@@ -3086,7 +3086,7 @@ pub(super) fn build(
         bin_paths: &provisioned.bin_paths,
         timezone: &timezone,
         fresh_release_tokens: &fresh_release_tokens,
-        ignored_mise_paths: &prep.cfg.mise_ignored,
+        ignore_project_mise: !prep.cfg.mise_ignored.is_empty(),
         share_install_pools: prep.cfg.apps_share_install_pools,
         share_project_pool: prep.cfg.apps_read_project_pool
             && super::cage::bwrap_binds_descriptors(&prep.bwrap),

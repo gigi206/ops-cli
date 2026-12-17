@@ -2267,8 +2267,8 @@ fn the_binary_a_multicall_warning_names_is_written_out() {
 
 /// What sbx sets after the declaration and the caller keeps every task's mise off the project's own
 /// mise files, with a pool or without one (the base userland puts `mise` on `PATH`), and is the
-/// last value given for its name. A project path mise cannot be given in that list falls back to
-/// `MISE_PARANOID`, never to nothing.
+/// last value given for its name. A project mise cannot be given in that list, one that holds the
+/// task's own home among them, falls back to the names that are nowhere, never to nothing.
 #[test]
 fn a_task_cage_names_the_project_to_its_mise_as_ignored() {
     use std::os::unix::ffi::OsStrExt as _;
@@ -2294,20 +2294,29 @@ fn a_task_cage_names_the_project_to_its_mise_as_ignored() {
             Some("/home/u/proj"),
             "pool {bins:?}: {env:?}"
         );
-        assert_eq!(last(&env, "MISE_PARANOID"), None, "pool {bins:?}: {env:?}");
+        assert_eq!(
+            last(&env, "MISE_OVERRIDE_CONFIG_FILENAMES"),
+            None,
+            "pool {bins:?}: {env:?}"
+        );
     }
     for project in [
         PathBuf::from("/home/u/a:b"),
         PathBuf::from(std::ffi::OsStr::from_bytes(b"/home/u/p\xff")),
+        PathBuf::from("/tmp"),
     ] {
-        let mut env = vec![("MISE_PARANOID".to_string(), "0".to_string())];
+        let mut env = vec![(
+            "MISE_OVERRIDE_CONFIG_FILENAMES".to_string(),
+            "mine.toml".to_string(),
+        )];
         push_sbx_owned_env(&mut env, "build", Some(&pool[..]), &project, false);
         assert_eq!(
             (
-                last(&env, "MISE_PARANOID").as_deref(),
+                last(&env, "MISE_OVERRIDE_CONFIG_FILENAMES").as_deref(),
+                last(&env, "MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES").as_deref(),
                 last(&env, "MISE_IGNORED_CONFIG_PATHS")
             ),
-            (Some("1"), None),
+            (Some("/proc/sbx-no-mise-config.toml"), Some("none"), None),
             "{project:?}: {env:?}"
         );
     }

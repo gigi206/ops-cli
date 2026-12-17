@@ -81,6 +81,12 @@ the hashed mise files into the cage and runs mise with
 an unhashed file mise might otherwise discover (a parent-directory or user-global
 config) never reaches resolution.
 
+A project with mise files and no `.sbx.toml` has nothing to anchor them on, so sbx ignores them and
+says so. The in-cage mise is kept off the whole project directory then: a mise file in a
+subdirectory, or under a name sbx does not look for, is not read either, and a `mise` command that
+writes the project's own file is refused by mise. `mise use -g` is not affected. Add a `.sbx.toml`,
+which may be empty, and approve it with `sbx trust` to use them.
+
 A trusted project's mise `[env]` also maps into the cage, extracted by provenance so
 only variables whose source is an authorized mise file are kept.
 

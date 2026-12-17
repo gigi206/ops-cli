@@ -762,9 +762,10 @@ pub(crate) struct Overlay<'a> {
     /// no cooling-off period for them. Empty for almost every cage; when it is empty no variable is
     /// set at all, so mise keeps its own default.
     pub(crate) fresh_release_tokens: &'a [String],
-    /// The project mise files sbx declared inert, named to the cage's own mise so it skips them
-    /// too. Empty whenever the project has none, or has one that is honored.
-    pub(crate) ignored_mise_paths: &'a [std::path::PathBuf],
+    /// Whether the project has mise files sbx does not honour, which the cage's own mise is then
+    /// kept off too ([`super::mise::ignored_project_env`]). `false` when it has none, or when they
+    /// are honoured.
+    pub(crate) ignore_project_mise: bool,
     /// Whether this project's apps may read each other's per-project mise install pools
     /// (`[apps] share_install_pools`, a trusted project's grant). Only a global app has such a pool,
     /// so it changes nothing for the other runtimes.
@@ -1471,7 +1472,7 @@ fn cage_env(
         paths.mise_project_src.is_some(),
         nix.on_btrfs,
         overlay.fresh_release_tokens,
-        overlay.ignored_mise_paths,
+        overlay.ignore_project_mise.then_some(paths.project),
         paths.mise_shared_pools,
     ));
     for (key, val) in overlay.env {
@@ -1920,7 +1921,7 @@ fn mise_env(
     per_project_primary: bool,
     store_on_btrfs: bool,
     fresh_release_tokens: &[String],
-    ignored_mise_paths: &[std::path::PathBuf],
+    ignored_project: Option<&Path>,
     shared_pools: &[(String, PathBuf)],
 ) -> Vec<(String, String)> {
     let mut nix_config = "extra-experimental-features = nix-command flakes\n\
@@ -1976,28 +1977,21 @@ fn mise_env(
         ));
     }
 
-    // The project mise files sbx declared inert, named to the cage's own mise so it declines them
-    // too. Without this the verdict holds on one side of the cage wall only: sbx refuses to fold
-    // the file into the resolved configuration and says so, while mise — which walks the working
-    // directory, and the project tree is bound there at its real path — reads it anyway, resolves
-    // the tools it declares and reaches for the network to do it. What the user sees of that is a
-    // refused request against a host their configuration never named.
+    // The project whose mise files sbx does not honour, kept from the cage's own mise too. Without
+    // this the verdict holds on one side of the cage wall only: sbx refuses to fold the files into
+    // the resolved configuration and says so, while mise — which walks the working directory, and
+    // the project tree is bound there at its real path — reads them anyway, resolves the tools they
+    // declare and reaches for the network to do it. What the user sees of that is a refused request
+    // against a host their configuration never named.
     //
-    // This one is read while mise is still discovering config files, before any of them is parsed,
-    // so it is an environment variable or nothing: setting it inside a config file would arrive
-    // after the decision it governs.
-    //
-    // The separator is the platform's path separator. A path that contains one cannot be expressed
-    // in such a list at all, so it is left out rather than joined into an entry that would name
-    // neither it nor its neighbour — an unexpressible path is one file still read, where corrupting
-    // the list would be every file in it.
-    let nameable: Vec<String> = ignored_mise_paths
-        .iter()
-        .map(|p| p.display().to_string())
-        .filter(|p| !p.contains(':'))
-        .collect();
-    if !nameable.is_empty() {
-        env.push(("MISE_IGNORED_CONFIG_PATHS".to_string(), nameable.join(":")));
+    // These are read while mise is still discovering config files, before any of them is parsed, so
+    // they are environment variables or nothing: set inside a config file they would arrive after
+    // the decision they govern.
+    if let Some(project) = ignored_project {
+        env.extend(super::mise::ignored_project_env(
+            project,
+            Path::new(SANDBOX_HOME),
+        ));
     }
     env
 }

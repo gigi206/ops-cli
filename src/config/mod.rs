@@ -656,9 +656,11 @@ pub(crate) struct Resolved {
     /// Kept because saying a file is ignored does not make it so. The project tree is bound into
     /// the cage at its real path, and mise walks the working directory on every invocation, so
     /// the cage's own mise would find these files and act on them — resolving their tools, and
-    /// reaching for the network to do it — while sbx reported them ignored. The launcher names
-    /// them to mise (`MISE_IGNORED_CONFIG_PATHS`) so the verdict holds on both sides of the cage
-    /// wall. Discovered in [`load()`] (it is I/O), so the pure [`resolve`] always leaves it empty.
+    /// reaching for the network to do it — while sbx reported them ignored. When there is one, the
+    /// launcher keeps the cage's mise off the whole project directory
+    /// (`crate::sandbox::mise::ignored_project_env`), so the verdict holds on both sides of the
+    /// cage wall. Discovered in [`load()`] (it is I/O), so the pure [`resolve`] always leaves it
+    /// empty.
     pub(crate) mise_ignored: Vec<std::path::PathBuf>,
     /// The resolved network posture: [`NetworkPolicy`]'s built-in default — the deny-by-default
     /// filtering allowlist, which reaches only the proxy's self-equip set — unless the global

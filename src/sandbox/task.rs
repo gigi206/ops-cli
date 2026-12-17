@@ -2060,7 +2060,16 @@ fn push_sbx_owned_env(
         prepend_path(env, dirs);
         env.extend(super::taskpool::task_env(TASK_HOME));
     }
-    env.push(project_mise_guard(project));
+    // The project is the task's working directory, where mise looks for its files on every
+    // invocation: a pool tool's shim, or a command that runs the `mise` the base userland puts on
+    // `PATH`. With approval given in advance, `MISE_YES` for a pool or a `CI` the caller may set,
+    // mise trusts what it finds and runs it beside the task's credentials, and the agent writes the
+    // project. A task's tools come from its own declaration and its environment from its `env`, so
+    // the project's mise files are not the task's to read.
+    env.extend(super::mise::ignored_project_env(
+        project,
+        Path::new(TASK_HOME),
+    ));
     // The operation's own name, so a command that runs both by hand and as a declared operation
     // can tell which it is. What actually stops a tool from prompting is the closed stdin
     // `exec` gives it (`Stdio::null`): a prompt then reads EOF and the tool fails fast rather
@@ -2071,28 +2080,6 @@ fn push_sbx_owned_env(
     // rather than from an argument.
     if output {
         env.push((TASK_OUT_ENV.to_string(), TASK_OUT_INCAGE.to_string()));
-    }
-}
-
-/// The variable that keeps a task's mise off the project's own mise files.
-///
-/// The project is mounted in the task's cage at its real path and is the cage's working directory,
-/// and mise walks the working directory on every invocation: a pool tool's shim, or a command that
-/// runs the `mise` the base userland puts on `PATH`, reads a `mise.toml`, `.mise.toml` or
-/// `.tool-versions` there. With approval given in advance, `MISE_YES` for a pool or a `CI` the
-/// caller may set, mise trusts such a file without asking and runs its `_.source` and hooks beside
-/// the task's credentials, and the agent writes the project. A task's tools come from its own
-/// declaration and its environment from its `env`, so the project's mise files are not the task's
-/// to read: the project is named to mise as ignored.
-///
-/// A path that is not UTF-8 text, or that holds the `:` the list is separated by, cannot be named
-/// that way. Such a project gets `MISE_PARANOID` instead, under which mise refuses a project file
-/// it was not told to trust rather than reading it, so a task that reaches one fails instead of
-/// running it.
-fn project_mise_guard(project: &Path) -> (String, String) {
-    match project.to_str().filter(|path| !path.contains(':')) {
-        Some(path) => ("MISE_IGNORED_CONFIG_PATHS".to_string(), path.to_string()),
-        None => ("MISE_PARANOID".to_string(), "1".to_string()),
     }
 }
 

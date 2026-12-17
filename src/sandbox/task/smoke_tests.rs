@@ -108,7 +108,7 @@ fn engine_on(
         bin_paths: &[],
         timezone: super::super::binds::DEFAULT_ZONE,
         fresh_release_tokens: &[],
-        ignored_mise_paths: &[],
+        ignore_project_mise: false,
         share_install_pools: false,
         share_project_pool: false,
         git_config_read_only: false,

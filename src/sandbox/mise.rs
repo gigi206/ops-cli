@@ -509,6 +509,42 @@ fn cage_spec(
     .map_err(|e| io::Error::other(format!("cannot build the mise cage: {e:?}")))
 }
 
+/// The file name mise is given in place of its own when a project cannot be named as ignored
+/// ([`ignored_project_env`]). Absolute, so mise looks at this one path from whatever directory it
+/// walks, and under `/proc`, where no process can create a file: a name the cage could write in the
+/// project would be read there.
+const NO_MISE_CONFIG: &str = "/proc/sbx-no-mise-config.toml";
+
+/// The variables that keep a cage's own mise off every mise file under `project`, for a cage whose
+/// `HOME` is `home`.
+///
+/// The project is mounted in its cage at its real path and mise walks the working directory on
+/// every invocation, so a file sbx does not honour is read there all the same, and its `_.source`
+/// and its hooks run. The directory is what is named, not the files found in it: mise reads more
+/// names than sbx looks for, and a subdirectory's own file besides.
+///
+/// Three projects cannot be named that way: one whose path is not UTF-8 text or holds the `:` the
+/// list is separated by, and one that holds `home`, whose own mise configuration would be ignored
+/// with the rest. For those mise is given a file name that is nowhere ([`NO_MISE_CONFIG`]) in place
+/// of the ones it looks for, and none for its `.tool-versions`. The configuration of `home` is not
+/// found by those names, so the tools it activates still resolve. The list is used wherever it can
+/// be written, because the names reach every directory the cage holds and not the project alone.
+pub(super) fn ignored_project_env(project: &Path, home: &Path) -> Vec<(String, String)> {
+    let nameable = project
+        .to_str()
+        .filter(|path| !path.contains(':') && !home.starts_with(project));
+    let vars = match nameable {
+        Some(path) => vec![("MISE_IGNORED_CONFIG_PATHS", path)],
+        None => vec![
+            ("MISE_OVERRIDE_CONFIG_FILENAMES", NO_MISE_CONFIG),
+            ("MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES", "none"),
+        ],
+    };
+    vars.into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect()
+}
+
 /// Join in-sandbox paths into a single `:`-separated value, for `MISE_TRUSTED_CONFIG_PATHS`. The
 /// paths are sbx-constructed under [`MISE_PROJECT`] from validated file names, so a colon
 /// separator is unambiguous; one that is not UTF-8 refuses the cage rather than crossing altered.
@@ -532,6 +568,49 @@ fn join_paths<'a>(paths: impl Iterator<Item = &'a Path>) -> io::Result<String> {
 mod tests {
     use super::*;
     use crate::testutil::TmpDir;
+
+    /// The project is named where it can be, and where it cannot mise is given names that are
+    /// nowhere: a path with the list's separator or that is no text, and a project that holds the
+    /// cage's own home, whose configuration has to stay readable. A home beside the project, or one
+    /// whose name only starts like it, is not held by it, and nor is one the project is under.
+    #[test]
+    fn a_project_is_kept_from_mise_by_its_directory_or_by_names_that_are_nowhere() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let nowhere = [
+            (
+                "MISE_OVERRIDE_CONFIG_FILENAMES",
+                "/proc/sbx-no-mise-config.toml",
+            ),
+            ("MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES", "none"),
+        ];
+        let no_text = Path::new(std::ffi::OsStr::from_bytes(b"/srv/p\xff"));
+        let cases: &[(&Path, &[(&str, &str)])] = &[
+            (
+                Path::new("/srv/proj"),
+                &[("MISE_IGNORED_CONFIG_PATHS", "/srv/proj")],
+            ),
+            (
+                Path::new("/home/sand"),
+                &[("MISE_IGNORED_CONFIG_PATHS", "/home/sand")],
+            ),
+            (
+                Path::new("/home/sandbox/proj"),
+                &[("MISE_IGNORED_CONFIG_PATHS", "/home/sandbox/proj")],
+            ),
+            (Path::new("/srv/a:b"), &nowhere),
+            (no_text, &nowhere),
+            (Path::new("/home"), &nowhere),
+            (Path::new("/home/sandbox"), &nowhere),
+        ];
+        for (project, want) in cases {
+            let got = ignored_project_env(project, Path::new("/home/sandbox"));
+            let got: Vec<(&str, &str)> = got
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect();
+            assert_eq!(got, *want, "{project:?}");
+        }
+    }
 
     /// A `mise env` that failed is relayed on one line: mise quotes the project's files, and a line
     /// break in what it says would start a line of its own that reads as sbx's.

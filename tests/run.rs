@@ -1722,6 +1722,53 @@ fn a_trusted_mise_env_reaches_the_sandbox_only_once_trusted() {
     );
 }
 
+/// The cage's own mise reads no mise file of a project sbx ignores them in, whatever their name and
+/// wherever the cage stands: beside a `mise.toml` sbx knows of, one under a name it does not look
+/// for and one in a subdirectory. The control is the cage home's own file, which the same commands
+/// do read.
+#[test]
+fn a_project_with_no_sbx_toml_has_none_of_its_mise_files_read_in_the_cage() {
+    let project = TmpDir::prefixed("r", "noanchor-proj");
+    let data = TmpDir::prefixed("r", "noanchor-data");
+    let write = |rel: &str, var: &str| {
+        let file = project.path().join(rel);
+        std::fs::create_dir_all(file.parent().expect("a file in the project")).unwrap();
+        std::fs::write(file, format!("[env]\n{var} = \"read\"\n")).unwrap();
+    };
+    write("mise.toml", "SBX_KNOWN");
+    write("mise/config.local.toml", "SBX_OTHER_NAME");
+    write("sub/mise.toml", "SBX_SUBDIRECTORY");
+
+    probe_or_skip!(
+        "ignored mise files e2e",
+        run_in(project.path(), data.path(), &["true"])
+    );
+    let out = run_in(
+        project.path(),
+        data.path(),
+        &[
+            "sh",
+            "-c",
+            "mkdir -p ~/.config/mise && printf '[env]\\nSBX_HOME_FILE = \"read\"\\n' \
+             > ~/.config/mise/config.toml && mise env -s bash && cd sub && mise env -s bash",
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let log = format!("{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "the cage's mise must run: {log}");
+    assert_eq!(
+        stdout.matches("SBX_HOME_FILE").count(),
+        2,
+        "the cage home's own file is read from both directories: {log}"
+    );
+    for var in ["SBX_KNOWN", "SBX_OTHER_NAME", "SBX_SUBDIRECTORY"] {
+        assert!(
+            !stdout.contains(var),
+            "`{var}` comes from a project file sbx ignores: {log}"
+        );
+    }
+}
+
 #[test]
 fn a_mise_env_that_names_the_nix_backend_resolves_at_launch() {
     let project = TmpDir::prefixed("r", "nixenv-proj");

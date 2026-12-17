@@ -258,8 +258,8 @@ directory, so the cage names it to mise as ignored (`MISE_IGNORED_CONFIG_PATHS`)
 tool's shim nor a command that runs `mise` reads a `mise.toml`, `.mise.toml` or `.tool-versions`
 there, and their `[env]`, hooks and versions never reach the task, whose environment is what its
 declaration fixes in `env`. A project whose path cannot be named that way, because it is not UTF-8
-text or holds a `:`, gets `MISE_PARANOID` instead, under which mise refuses such a file rather
-than reading it, and a pool tool then fails with mise's message.
+text, holds a `:` or contains the task's own home, has mise look for file names that are nowhere
+instead (`MISE_OVERRIDE_CONFIG_FILENAMES`), with the same effect.
 
 `sbx upgrade mise` rolls the pool forward with everything else, under a `task pool` line. A pinned
 `mise:node@22` stays where you pinned it; a bare `mise:node` moves to the current release. An

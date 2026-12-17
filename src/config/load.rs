@@ -1155,7 +1155,7 @@ fn mise_status(
                 ));
             }
             // Returned rather than dropped: saying the file is ignored is not the same as making
-            // it inert, and the launcher needs the paths to tell the cage's own mise to skip them.
+            // it inert, and the launcher has to keep the cage's own mise off the project too.
             (None, files)
         }
     }
