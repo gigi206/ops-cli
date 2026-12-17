@@ -375,7 +375,8 @@ pub(crate) struct PackageView {
     pub(crate) pinned_rev: Option<String>,
 }
 
-/// The project's mise file: its name and whether the project's trust would honor it.
+/// The project's mise files, each by its path in the project, and whether the project's trust
+/// would honor them.
 #[derive(Serialize)]
 pub(crate) struct MiseView {
     pub(crate) name: String,
@@ -1428,9 +1429,10 @@ fn flake_pinned_rev(backend: &Backend, flake_pins: &BTreeMap<String, String>) ->
         | Backend::AppImage(url)
         | Backend::Tarball(url)
         | Backend::Binary(url) => flake_pins.get(url).cloned(),
-        // An inline flake floats — no persisted lock, so nothing to show. A `tarball:resolve`
-        // package's pin is keyed by `resolve:<name>` (not a locator in this map), so its rev is not
-        // surfaced here; it is reported by `sbx app show`/inspect from the per-project lock.
+        // An inline flake floats — no persisted lock, so nothing to show. A `*:resolve` package's
+        // pin is keyed by `resolve:<name>#<digest of its command>` (not a locator in this map), so
+        // its rev is not surfaced here; it is reported by `sbx app show`/inspect from the
+        // per-project lock.
         Backend::Nix(_)
         | Backend::Mise(_)
         | Backend::FlakeInline { .. }

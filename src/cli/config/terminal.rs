@@ -375,7 +375,8 @@ fn package(package: &PackageView) -> PackageView {
     }
 }
 
-/// The project's mise file: its name, and why it is withheld when it is.
+/// The project's mise files, each by its path in the project, and why they are withheld when they
+/// are.
 fn mise_file(mise: &MiseView) -> MiseView {
     let MiseView {
         name,
