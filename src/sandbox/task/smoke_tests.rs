@@ -109,6 +109,7 @@ fn engine_on(
         timezone: super::super::binds::DEFAULT_ZONE,
         fresh_release_tokens: &[],
         ignore_project_mise: false,
+        mise_files: &[],
         share_install_pools: false,
         share_project_pool: false,
         git_config_read_only: false,

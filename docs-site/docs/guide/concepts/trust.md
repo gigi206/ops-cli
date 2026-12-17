@@ -167,7 +167,8 @@ directory under `mise`, `.mise` or `.config/mise`, a `config.local.toml` beside 
 `config.toml`, a few other names under `.config`, and the `mise.<env>.toml` of the
 environment `MISE_ENV` selects. `sbx trust` covers none of these, so the cage's mise is
 kept off them: a launch names the ones it finds, except an environment's, and what they
-declare belongs in one of the files above. `MISE_ENV`, `MISE_AUTO_ENV` and the variables
+declare belongs in one of the files above, or in a file the project lists under
+[`mise_files`](#other-mise-files-mise_files). `MISE_ENV`, `MISE_AUTO_ENV` and the variables
 that rename mise's files have no effect in an `[env]`, and sbx says so. A parent
 directory's config and the user-global one lie outside the project, so the gate does not
 read them.
@@ -175,6 +176,32 @@ read them.
 mise looks for these names in every directory from the one it runs in up to the project's
 root. A `sub/mise.toml` is therefore read by a `mise` that runs in `sub`, though no
 approval covers it; it is not read at launch, which runs from the directory you launch in.
+
+### Other mise files: `mise_files`
+
+A project that keeps mise configuration under another name lists the files at the top
+of its `.sbx.toml`, as paths relative to the project:
+
+```toml
+mise_files = ["mise.dev.toml", "mise/conf.d/tools.toml"]
+```
+
+Each file listed is then treated as the fixed names are: hashed with `.sbx.toml`, so
+`sbx trust` shows it and editing it re-arms the gate; read-only in the cage when it is
+there at launch; and read by the cage's mise, under that name and no other. A file in a
+`conf.d` directory ranks below the fixed names, as mise ranks such a file below the
+configuration beside it; any other ranks above them, and of two such files the later in
+the list wins. A file listed that is not there at launch is not read, even if it appears
+during the session: there was nothing to approve.
+
+A name is a path inside the project that only descends: no absolute path, no `.` or
+`..`, no `:` (mise's separator), no pattern, and it ends in `.toml`. A file that resolves
+out of the project through a link is not read. Up to sixteen files; an entry that breaks
+one of these rules, or leads out through a link, is named in a warning and ignored. The key is read from a project's
+`.sbx.toml` only: the global config, an app profile and a one-shot `--config` say so and
+ignore it, since the files belong to the project and to its approval. Like the fixed
+names, a listed name is looked for in every directory a `mise` walks up from, so a
+`sub/mise.dev.toml` is read by a `mise` run in `sub`.
 
 That is also why a command that **writes and trusts in one step** (`sbx net allow
 --local`, `sbx proc allow --local`, `sbx config set --trust`) declines to create a

@@ -766,6 +766,10 @@ pub(crate) struct Overlay<'a> {
     /// kept off too ([`super::mise::ignored_project_env`]). `false` when it has none, or when they
     /// are honoured.
     pub(crate) ignore_project_mise: bool,
+    /// The project's mise files its config adds to the fixed names, of those the trust verdict was
+    /// computed over ([`crate::trust::declared_in`]): its cage's mise reads them too. Empty for a
+    /// project that adds none, and for one whose files are ignored.
+    pub(crate) mise_files: &'a [String],
     /// Whether this project's apps may read each other's per-project mise install pools
     /// (`[apps] share_install_pools`, a trusted project's grant). Only a global app has such a pool,
     /// so it changes nothing for the other runtimes.
@@ -1487,7 +1491,7 @@ fn cage_env(
     if overlay.ignore_project_mise {
         keep_mise_off(&mut env, paths.project);
     } else {
-        for (key, value) in super::mise::covered_project_env() {
+        for (key, value) in super::mise::covered_project_env(overlay.mise_files) {
             upsert_env(&mut env, &key, &value);
         }
     }

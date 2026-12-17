@@ -208,11 +208,15 @@ fn load_layers(
     // usable project config there is nothing to gate it, so it is only flagged, not
     // honored. The bytes travel into `MiseConfig` so the launcher maps exactly the
     // content the verdict covered, without a second read.
+    let listed = project
+        .as_ref()
+        .map(|(raw, ..)| raw.mise_files.clone())
+        .unwrap_or_default();
     let (project_layer, project_state, mise_files) = match project {
         Some((raw, state, files)) => (Some((raw, state)), Some(state), files),
         None => (None, None, Default::default()),
     };
-    let (mise, mise_ignored) = mise_status(cwd, project_state, mise_files, &mut warnings);
+    let (mise, mise_ignored) = mise_status(cwd, project_state, mise_files, &listed, &mut warnings);
 
     let mut resolved = resolve(global, project_layer, &plugins);
     resolved.mise = mise;
@@ -1069,7 +1073,19 @@ fn read_project(
     // be parsed (closes the trust→parse window): hash these bytes — framed with the covered
     // files — and compare to the marker, never re-reading. Only the mise half travels on to
     // the launcher; the sops half is read again, and checked again, at each resolution.
-    let covered = trust::mise_inputs_for(&path).and_then(|mise| {
+    let (declared, refused) = trust::declared_mise_files(&bytes);
+    for refused in refused {
+        warnings.push(format!("{}: {refused}", path.display()));
+    }
+    for name in trust::declared_out_of_project(&path, &declared) {
+        warnings.push(format!(
+            "{}: `{}` entry `{}` ignored: it leads out of the project through a link",
+            path.display(),
+            trust::MISE_FILES_KEY,
+            crate::diag::visible(name)
+        ));
+    }
+    let covered = trust::mise_inputs_for(&path, &bytes).and_then(|mise| {
         let sops = trust::sops_inputs_for(&path, &bytes)?;
         Ok((mise, sops))
     });
@@ -1127,21 +1143,31 @@ fn mise_status(
     cwd: &Path,
     project_state: Option<TrustState>,
     validated: trust::MiseInputs,
+    listed: &[String],
     warnings: &mut Vec<String>,
 ) -> (Option<MiseConfig>, Vec<std::path::PathBuf>) {
-    if let Some(warning) = uncovered_mise_warning(&trust::uncovered_mise_files(cwd)) {
+    let declared = trust::declared_in(&validated);
+    // A file the config lists is not named as one to list: if it is not read, the load has said
+    // why under its entry.
+    if let Some(warning) = uncovered_mise_warning(&trust::uncovered_mise_files(cwd, listed)) {
         warnings.push(warning);
     }
-    let files = trust::mise_files_for(&cwd.join(PROJECT_CONFIG));
+    let files = trust::mise_files_named(&cwd.join(PROJECT_CONFIG), &declared);
     if files.is_empty() {
         return (None, Vec::new());
     }
     // List every discovered file — all of them are folded into trust and would be
-    // read together, so showing only the first would understate the gated surface.
+    // read together, so showing only the first would understate the gated surface. By its path in
+    // the project: `.mise/config.toml` and `.config/mise/config.toml` share a file name, and so may
+    // the files a config adds.
     let name = files
         .iter()
-        .filter_map(|p| p.file_name())
-        .map(|n| n.to_string_lossy().into_owned())
+        .map(|p| {
+            p.strip_prefix(cwd)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect::<Vec<_>>()
         .join(", ");
     match project_state {
@@ -1187,7 +1213,9 @@ fn uncovered_mise_warning(files: &[String]) -> Option<String> {
     };
     Some(format!(
         "mise file ({named}){more} not read: the cage's mise reads only the names `sbx trust` \
-         covers — declare what it holds in `mise.toml`"
+         covers — declare what it holds in `mise.toml`, or list the file in `{}` in \
+         {PROJECT_CONFIG}",
+        trust::MISE_FILES_KEY
     ))
 }
 
@@ -3074,7 +3102,8 @@ mod tests {
                     std::fs::write(dir.path().join("mise.toml"), "").unwrap();
                 }
                 let mut warnings = Vec::new();
-                let (mise, ignored) = mise_status(dir.path(), state, Vec::new(), &mut warnings);
+                let (mise, ignored) =
+                    mise_status(dir.path(), state, Vec::new(), &[], &mut warnings);
                 let here = format!("{state:?}, covered {covered}: {warnings:?}");
                 assert_eq!(mise.is_some(), covered && state.is_some(), "{here}");
                 assert_eq!(
@@ -3099,6 +3128,105 @@ mod tests {
         assert_eq!(said.lines().count(), 1, "{said}");
         let said = uncovered_mise_warning(&names[..3]).expect("three files are named");
         assert!(!said.contains("more)"), "{said}");
+    }
+
+    /// An entry of `mise_files` that cannot be a file the cage's mise reads is named by the load,
+    /// with the config's path and why, once: one the shape refuses, and one that leads out of the
+    /// project through a link. A listed file is not named again as one to list.
+    #[test]
+    fn a_mise_files_entry_the_load_does_not_read_is_named_once() {
+        let (dir, outside) = (
+            crate::testutil::TmpDir::new(),
+            crate::testutil::TmpDir::new(),
+        );
+        std::fs::create_dir_all(dir.path().join("mise/conf.d")).unwrap();
+        std::fs::write(outside.path().join("x.toml"), "").unwrap();
+        let link = dir.path().join("mise/conf.d/x.toml");
+        std::os::unix::fs::symlink(outside.path().join("x.toml"), link).unwrap();
+        std::fs::write(dir.path().join("mise.dev.toml"), "").unwrap();
+        std::fs::write(
+            dir.path().join(PROJECT_CONFIG),
+            "mise_files = [\"../y.toml\", \"mise/conf.d/x.toml\", \"mise.dev.toml\"]\n",
+        )
+        .unwrap();
+        let mut warnings = Vec::new();
+        let (raw, _, files) = read_project(dir.path(), &mut warnings)
+            .expect("the project config reads")
+            .expect("there is one");
+        let path = dir.path().join(PROJECT_CONFIG);
+        let at = |entry: &str, why: &str| {
+            format!(
+                "{}: `mise_files` entry `{entry}` ignored: {why}",
+                path.display()
+            )
+        };
+        assert_eq!(
+            warnings,
+            [
+                at(
+                    "../y.toml",
+                    "it names a file in the project, by a path that only descends"
+                ),
+                at(
+                    "mise/conf.d/x.toml",
+                    "it leads out of the project through a link"
+                ),
+            ]
+        );
+        assert_eq!(trust::declared_in(&files), ["mise.dev.toml"]);
+        let mut warnings = Vec::new();
+        mise_status(dir.path(), None, files, &raw.mise_files, &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// A `mise_files` that is not a list of file names is named by the load and adds no file, and
+    /// the rest of the config still reads: the key is no restriction whose loss would widen it.
+    #[test]
+    fn a_mise_files_of_another_type_is_named_and_adds_nothing() {
+        let dir = crate::testutil::TmpDir::new();
+        std::fs::write(dir.path().join("mise.dev.toml"), "").unwrap();
+        for value in ["\"mise.dev.toml\"", "[\"mise.dev.toml\", 1]"] {
+            let config = format!("mise_files = {value}\n[env]\nA = \"1\"\n");
+            std::fs::write(dir.path().join(PROJECT_CONFIG), config).unwrap();
+            let mut warnings = Vec::new();
+            let (raw, _, files) = read_project(dir.path(), &mut warnings)
+                .expect("the rest of the config reads")
+                .expect("there is one");
+            assert!(raw.env.contains_key("A"), "{value}");
+            assert!(trust::declared_in(&files).is_empty(), "{value}: {files:?}");
+            assert!(
+                matches!(warnings.as_slice(), [w] if w.contains("ignoring `mise_files`")),
+                "{value}: {warnings:?}"
+            );
+        }
+    }
+
+    /// The files a project's mise reads are shown by their path in the project, the files its
+    /// config adds after the fixed names: two of them can share a file name, and the name alone
+    /// would not say which file it is. A file the config adds is no longer named as one not read.
+    #[test]
+    fn the_mise_files_are_shown_by_their_path_in_the_project() {
+        let dir = crate::testutil::TmpDir::new();
+        for rel in [
+            "mise.toml",
+            ".config/mise/config.toml",
+            "mise/conf.d/x.toml",
+        ] {
+            let file = dir.path().join(rel);
+            std::fs::create_dir_all(file.parent().expect("a file in the project")).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        let added = vec![("mise/conf.d/x.toml".to_string(), Vec::new())];
+        let listed = ["mise/conf.d/x.toml".to_string()];
+        let mut warnings = Vec::new();
+        let state = Some(TrustState::Trusted);
+        let (mise, _) = mise_status(dir.path(), state, added, &listed, &mut warnings);
+        let mise = mise.expect("the project's mise files are read");
+        assert_eq!(
+            mise.name,
+            "mise.toml, .config/mise/config.toml, mise/conf.d/x.toml"
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     /// Only a layer that could not be read declares what nobody can tell. A project changed since it

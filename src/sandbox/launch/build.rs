@@ -3078,6 +3078,12 @@ pub(super) fn build(
         &prep.cfg.packages,
         &prep.cfg.accepts_fresh_releases,
     );
+    let mise_files = prep
+        .cfg
+        .mise
+        .as_ref()
+        .map(|mise| crate::trust::declared_in(&mise.files))
+        .unwrap_or_default();
     let overlay = binds::Overlay {
         env: &extra_env,
         binds: &config_binds,
@@ -3085,6 +3091,7 @@ pub(super) fn build(
         timezone: &timezone,
         fresh_release_tokens: &fresh_release_tokens,
         ignore_project_mise: prep.cfg.withholds_project_mise(),
+        mise_files: &mise_files,
         share_install_pools: prep.cfg.apps_share_install_pools,
         share_project_pool: prep.cfg.apps_read_project_pool
             && super::cage::bwrap_binds_descriptors(&prep.bwrap),

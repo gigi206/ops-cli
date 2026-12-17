@@ -96,6 +96,7 @@ location**; a project `.sbx.toml` is **trusted by content**.
 | `nixpkgs` | security | [nixpkgs](nixpkgs) |
 | `distro` | security | [distro](distro) |
 | `[mise]` (`engine`) | security, global only | [nixpkgs](nixpkgs#mise-engine-the-engines-own-source) |
+| `mise_files` | covered by trust, project only | [The trust gate](../concepts/trust#other-mise-files-mise_files) |
 | `[limits]` | security | [limits](limits) |
 | `[seccomp]` | security | [seccomp](seccomp) |
 | `[devices]` | security | [devices](devices) |

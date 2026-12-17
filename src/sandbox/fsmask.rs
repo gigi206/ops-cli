@@ -809,9 +809,15 @@ fn builtin_readonly_names(root: &Path, git_writable: bool) -> Vec<String> {
     };
     let mut out: Vec<String> = Vec::new();
     if present(crate::config::PROJECT_CONFIG) {
+        // The files the config adds for mise, as the trust hash reads them: an unreadable config
+        // adds none, and is no trusted one either.
+        let config = root.join(crate::config::PROJECT_CONFIG);
+        let bytes = crate::config::safety::read_safe_bytes(&config).unwrap_or_default();
+        let declared = crate::trust::declared_mise_files(&bytes).0;
         out.extend(
             std::iter::once(crate::config::PROJECT_CONFIG)
                 .chain(crate::trust::MISE_CONFIG_NAMES.iter().copied())
+                .chain(declared.iter().map(String::as_str))
                 .filter(|name| present(name))
                 .map(str::to_string),
         );
@@ -5651,6 +5657,22 @@ mod tests {
             ],
             "the present files only, in the gate's order"
         );
+
+        // And the files the config adds for mise, the present ones, after the fixed names.
+        std::fs::write(
+            root.join(".sbx.toml"),
+            b"mise_files = [\"mise.dev.toml\", \"absent.toml\"]\nnetwork = \"none\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("mise.dev.toml"), b"[tools]\n").unwrap();
+        let e = expand(&root, &FsPolicy::default(), &[], None);
+        let ro: Vec<&Path> = e.readonly.iter().map(|m| m.path.as_path()).collect();
+        assert_eq!(
+            ro.last().copied(),
+            Some(root.join("mise.dev.toml").as_path()),
+            "{ro:?}"
+        );
+        assert_eq!(ro.len(), 4, "{ro:?}");
         assert!(e.denied.is_empty());
         assert!(
             e.warnings.is_empty(),

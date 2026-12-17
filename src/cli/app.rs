@@ -2959,7 +2959,12 @@ fn app_prune(args: &[OsString]) -> ExitCode {
             // that file asks to keep.
             let wanted = || -> std::io::Result<std::collections::BTreeMap<String, Vec<String>>> {
                 let mut specs = sandbox::mise_tool_specs(&activation_of(app_name))?;
-                for file in crate::trust::mise_files_for(&project.join(".sbx.toml")) {
+                // The files the config adds are read whatever its verdict: a version kept for a
+                // file no launch reads is the side a sweep that deletes errs on.
+                let config = project.join(crate::config::PROJECT_CONFIG);
+                let config_bytes =
+                    crate::config::safety::read_safe_bytes(&config).unwrap_or_default();
+                for file in crate::trust::mise_files_for(&config, &config_bytes) {
                     for (tool, versions) in sandbox::project_mise_tool_specs(&file)? {
                         specs.entry(tool).or_default().extend(versions);
                     }

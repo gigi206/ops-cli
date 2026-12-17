@@ -242,7 +242,7 @@ fn admit_config_write(
         read,
         untrustable,
     } = trust::admission(dir, path);
-    let has_mise = !trust::mise_files_for(path).is_empty();
+    let has_mise = !trust::mise_files_for(path, read.bytes()).is_empty();
     if trust_flag && !crate::local_save_permitted(read.exists(), state, has_mise) {
         // The config's path as each refusal names it: a line break in it is written out.
         let shown = diag::visible_path(path);
@@ -260,7 +260,7 @@ fn admit_config_write(
         // about to write. Saying the missing config "is not trusted" would point at the wrong file
         // and offer a command that cannot run on a file that does not exist.
         if !read.exists() {
-            let names = trust::mise_files_for(path)
+            let names = trust::mise_files_for(path, read.bytes())
                 .iter()
                 .filter_map(|p| p.file_name())
                 .map(|n| n.to_string_lossy().into_owned())

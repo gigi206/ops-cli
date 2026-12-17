@@ -1293,6 +1293,8 @@ impl Resolved {
             // `--config` blob is the wrong place to assert it, for the same reason the inline
             // package tables above are dropped here.
             accepts_fresh_releases: _,
+            // Read from a project's `.sbx.toml` under its trust, never folded from a layer.
+            mise_files: _,
             // Reported per blob when the override was collected, which is the only place it can
             // be: the merge that builds this overlay carries the fields it understands and drops
             // the bag with them, so by here there is nothing left to name.
@@ -2382,6 +2384,9 @@ fn resolve(
         && proj.mise.take().is_some()
     {
         warnings.push(project_mise_ignored(PROJECT_CONFIG));
+    }
+    if !global.mise_files.is_empty() {
+        warnings.push(global_mise_files_ignored(GLOBAL_CONFIG));
     }
     // The network posture is trusted by location at the global layer; an invalid or
     // unset value falls back to the default (the deny-by-default allowlist). The origin is
@@ -4116,7 +4121,8 @@ fn task_defaults_unread(source: &str, section: &schema::RawTaskSection) -> Optio
 /// ([`secrets::warn_unknown_secret_keys`]), the tasks and their `inject`
 /// ([`warn_unknown_task_keys`]), and each inline app's own keys and tables
 /// ([`unknown_app_key_notes`]). A table the loader ignores whole is named itself, and no key in it:
-/// the `[mise]` of any other config than the `global` one ([`project_mise_ignored`]), an inline app
+/// the `[mise]` of any other config than the `global` one ([`project_mise_ignored`]) and the
+/// `mise_files` of the `global` one ([`global_mise_files_ignored`]), an inline app
 /// of the `global` config ([`load::inline_apps_ignored`]), one whose name no app can carry in any
 /// other ([`apps::app_name_ignored`]), and an inline `[bundle.<name>]`
 /// ([`load::inline_bundles_ignored`]). An unknown key under `[fs]` is no note: the loader stops a
@@ -4126,6 +4132,9 @@ fn unknown_key_notes(mut raw: schema::RawConfig, file: &str, global: bool) -> Ve
     // Taken out, as the load takes it, so that no key in it is named.
     if !global && raw.mise.take().is_some() {
         notes.push(project_mise_ignored(file));
+    }
+    if global && !raw.mise_files.is_empty() {
+        notes.push(global_mise_files_ignored(file));
     }
     warn_unknown_keys(&mut notes, file, &raw);
     name_ignored_open_keys(&mut notes, file, &raw.open);
@@ -4795,6 +4804,17 @@ fn project_mise_ignored(source: &str) -> String {
     format!(
         "{source}: ignoring `[mise]` — the engine that installs every `mise:` tool is set in the \
          global config only, and it governs every cage"
+    )
+}
+
+/// The note for the `mise_files` of the global config, which no load reads: the files a project
+/// adds for mise are its own, covered by its trust and named in its `.sbx.toml`. Written by the
+/// load and by a write that brings the key there ([`unknown_key_notes`]).
+fn global_mise_files_ignored(source: &str) -> String {
+    format!(
+        "{source}: ignoring `{}` — it names a project's own mise files, which are covered by its \
+         trust and named in its {PROJECT_CONFIG}",
+        crate::trust::MISE_FILES_KEY
     )
 }
 

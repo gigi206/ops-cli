@@ -523,8 +523,12 @@ pub(super) fn env_args(spec: &SandboxSpec) -> Vec<OsString> {
     };
     let mut raw = Vec::new();
     file.read_to_end(&mut raw).expect("read the descriptor");
+    // Each argument ends in its NUL, so an empty one, a variable set to nothing, is an argument
+    // like any other: only the NUL that closes the last argument has nothing after it.
+    let Some(raw) = raw.strip_suffix(&[0]) else {
+        return Vec::new();
+    };
     raw.split(|b| *b == 0)
-        .filter(|part| !part.is_empty())
         .map(|part| OsString::from(String::from_utf8_lossy(part).into_owned()))
         .collect()
 }

@@ -1189,7 +1189,7 @@ fn local_save_refusal(path: &Path, judged: &trust::Judged) -> String {
         return format!("cannot trust {why}{THEN_RETRY}");
     }
     if !judged.read.exists() {
-        let names = trust::mise_files_for(path)
+        let names = trust::mise_files_for(path, judged.read.bytes())
             .iter()
             .filter_map(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
@@ -1285,7 +1285,7 @@ fn precheck_local_save(cwd: &Path) -> Result<(), (u8, String)> {
     if !local_save_permitted(
         judged.read.exists(),
         judged.state,
-        !trust::mise_files_for(&path).is_empty(),
+        !trust::mise_files_for(&path, judged.read.bytes()).is_empty(),
     ) {
         return Err((
             2,
@@ -1485,7 +1485,7 @@ fn open_rule_write<'a>(
         if !local_save_permitted(
             judged.read.exists(),
             judged.state,
-            !trust::mise_files_for(&path).is_empty(),
+            !trust::mise_files_for(&path, judged.read.bytes()).is_empty(),
         ) {
             return Err((2, local_save_refusal(&path, &judged)));
         }

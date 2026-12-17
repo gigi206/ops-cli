@@ -227,7 +227,8 @@ pub(crate) struct Package {
 /// content the verdict covers. `None` when the project declares no mise file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MiseConfig {
-    /// The discovered filename(s), e.g. `.mise.toml` — for display only.
+    /// The discovered files, each by its path in the project, e.g. `.mise.toml` or
+    /// `.config/mise/config.toml` — for display only.
     pub(crate) name: String,
     /// The project's trust verdict — a mise file is honored only when `Trusted`.
     pub(crate) state: TrustState,

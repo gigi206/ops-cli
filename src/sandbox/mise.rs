@@ -476,12 +476,19 @@ fn cage_spec(
     .map(|(key, value)| (key.to_string(), value))
     .collect();
     // Name the bound files as trusted, so mise loads them without prompting and
-    // never treats one as an untrusted config to ignore.
+    // never treats one as an untrusted config to ignore. And hold it to their names, the ones a
+    // launch's cage reads: a file the project adds is found by no name mise looks for on its own.
     if !project_binds.is_empty() {
         env.push((
             "MISE_TRUSTED_CONFIG_PATHS".to_string(),
             join_paths(project_binds.iter().map(|b| b.dest.as_path()))?,
         ));
+        let bound: Vec<(String, Vec<u8>)> = project_binds
+            .iter()
+            .filter_map(|b| b.dest.strip_prefix(MISE_PROJECT).ok())
+            .map(|name| (name.to_string_lossy().into_owned(), Vec::new()))
+            .collect();
+        env.extend(covered_project_env(&crate::trust::declared_in(&bound)));
     }
 
     // Pin the working directory: into the project mount when reading a config (so
@@ -562,14 +569,17 @@ pub(crate) const FILE_ENV_KEYS: [&str; 5] = [
 ];
 
 /// The variables that hold a cage's own mise to the project files the trust gate covers
-/// ([`crate::trust::MISE_CONFIG_NAMES`]), for every cage whose project is not ignored whole
+/// ([`crate::trust::MISE_CONFIG_NAMES`], and `declared`, the files the project's config adds that
+/// the verdict was computed over), for every cage whose project is not ignored whole
 /// ([`ignored_project_env`]): one whose files are approved, and one that has none of those names.
 ///
 /// mise looks for more names than these, and runs what any of them holds, an `_.source` or a hook,
 /// as soon as it reads the file: `MISE_YES` answers its own trust question for a project that is
 /// nowhere in `MISE_TRUSTED_CONFIG_PATHS`. Such a file is in no trust hash, and the cage can write
 /// one for the next launch to run. So mise is given the covered names, lowest precedence first,
-/// which is the reverse of the order they are listed in.
+/// which is the reverse of the order they are listed in. A file the project adds from a `conf.d`
+/// directory ranks below all of them, as mise ranks such a file below the configuration beside it;
+/// any other ranks above them, the later of two above the earlier.
 ///
 /// A name is looked for in every directory mise walks, so a `sub/mise.toml` is read by a mise that
 /// runs in `sub`. Absolute paths would leave it out and cost more: mise then reads the project's
@@ -580,12 +590,28 @@ pub(crate) const FILE_ENV_KEYS: [&str; 5] = [
 /// govern, and may rename either list; mise takes its environment over that file. The last one is
 /// the file `mise use` and `mise set` create, which would otherwise be the first name of the list.
 /// The configuration of the cage's home is found by none of these, `conf.d` included.
-pub(super) fn covered_project_env() -> Vec<(String, String)> {
-    let names: Vec<&str> = crate::trust::MISE_CONFIG_NAMES
+pub(super) fn covered_project_env(declared: &[String]) -> Vec<(String, String)> {
+    let in_conf_d = |name: &&String| {
+        Path::new(name.as_str())
+            .parent()
+            .is_some_and(|dir| dir.ends_with("conf.d"))
+    };
+    let fixed = crate::trust::MISE_CONFIG_NAMES
         .iter()
         .rev()
         .filter(|name| **name != crate::trust::TOOL_VERSIONS_NAME)
-        .copied()
+        .copied();
+    let names: Vec<&str> = declared
+        .iter()
+        .filter(in_conf_d)
+        .map(String::as_str)
+        .chain(fixed)
+        .chain(
+            declared
+                .iter()
+                .filter(|name| !in_conf_d(name))
+                .map(String::as_str),
+        )
         .collect();
     let names = names.join(":");
     let values = [
@@ -925,6 +951,28 @@ mod tests {
         ensure_home(&layout).unwrap();
     }
 
+    /// The files a project adds rank as mise ranks them beside the fixed names: one in a `conf.d`
+    /// directory below all of these, any other above them in the order listed. Without any, the
+    /// list is the fixed names alone.
+    #[test]
+    fn the_files_a_project_adds_rank_around_the_fixed_names() {
+        let names = |declared: &[&str]| {
+            let declared: Vec<String> = declared.iter().map(|name| name.to_string()).collect();
+            let env = covered_project_env(&declared);
+            env.into_iter()
+                .find(|(key, _)| key == "MISE_OVERRIDE_CONFIG_FILENAMES")
+                .map(|(_, value)| value)
+                .expect("the names are given")
+        };
+        let fixed = ".config/mise/config.toml:.config/mise.toml:.mise/config.toml:\
+                     mise/config.toml:mise.toml:.mise.toml:mise.local.toml:.mise.local.toml";
+        assert_eq!(names(&[]), fixed);
+        assert_eq!(
+            names(&["a.toml", "mise/conf.d/x.toml", "b.toml", "conf.d.toml"]),
+            format!("mise/conf.d/x.toml:{fixed}:a.toml:b.toml:conf.d.toml")
+        );
+    }
+
     #[test]
     fn the_argv_binds_only_authorized_project_files_and_trusts_them() {
         let binds = vec![
@@ -975,6 +1023,37 @@ mod tests {
             .map(|w| w[2].clone())
             .collect();
         assert_eq!(writable, vec![OsString::from("/mise")]);
+
+        // mise is held to the names of the bound files, as a launch's cage is: a file the project
+        // adds is read under its own name, and nothing else under a name mise finds by itself.
+        let added = vec![
+            ProjectBind {
+                src: PathBuf::from("/stage/.mise.toml"),
+                dest: PathBuf::from("/project/.mise.toml"),
+            },
+            ProjectBind {
+                src: PathBuf::from("/stage/mise.dev.toml"),
+                dest: PathBuf::from("/project/mise.dev.toml"),
+            },
+        ];
+        let spec = cage_spec(
+            Path::new("/data/store/nix"),
+            Path::new("/data/mise"),
+            &added,
+            None,
+            Path::new("/nix/store/abc-mise/bin/mise"),
+            &[OsString::from("env")],
+        )
+        .expect("a valid spec");
+        let (_, held) = argv_and_env(&spec);
+        let names = setenv(&held, "MISE_OVERRIDE_CONFIG_FILENAMES")
+            .expect("the names are given")
+            .to_string_lossy();
+        assert!(
+            names.ends_with(":.mise.local.toml:mise.dev.toml"),
+            "{names}"
+        );
+        assert_eq!(setenv(&held, "MISE_ENV"), Some(&OsString::new()));
 
         // The `nix:` backend plugin rides along read-only, at the path its registration symlink
         // names. Without it this mise does not know the backend, and a project that writes `_.nix`
@@ -1112,6 +1191,20 @@ mod tests {
                 & 0o777,
             0o700
         );
+    }
+
+    /// A file a project adds for mise may sit in a directory of its own: it is staged under that
+    /// path inside the stage, and bound at the same path under the project, where its name puts it.
+    #[test]
+    fn a_nested_mise_file_is_staged_and_bound_at_its_own_path() {
+        let base = TmpDir::new();
+        let stage = base.join("mise-config");
+        let files = vec![("mise/conf.d/x.toml".to_string(), b"[env]\n".to_vec())];
+        let binds = stage_files(&stage, &files).unwrap();
+        assert_eq!(binds.len(), 1);
+        assert_eq!(binds[0].src, stage.join("mise/conf.d/x.toml"));
+        assert_eq!(binds[0].dest, PathBuf::from("/project/mise/conf.d/x.toml"));
+        assert_eq!(std::fs::read(&binds[0].src).unwrap(), b"[env]\n");
     }
 
     #[test]
@@ -1344,7 +1437,7 @@ mod run_tests {
 
         // the trust-hashed set is exactly the same-directory files — it includes the
         // local override (now honored) and excludes the parent-directory config
-        let files = crate::trust::mise_inputs_for(&proj.join(".sbx.toml"))
+        let files = crate::trust::mise_inputs_for(&proj.join(".sbx.toml"), &[])
             .expect("read the authorized mise files");
         let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
         assert!(

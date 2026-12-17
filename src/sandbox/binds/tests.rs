@@ -108,6 +108,7 @@ fn assembled_from(paths: &SandboxPaths) -> SandboxSpec {
         timezone: DEFAULT_ZONE,
         fresh_release_tokens: &[],
         ignore_project_mise: false,
+        mise_files: &[],
         share_install_pools: false,
         share_project_pool: false,
         git_config_read_only: false,
@@ -196,6 +197,7 @@ fn assembled_on_distro() -> SandboxSpec {
         timezone: DEFAULT_ZONE,
         fresh_release_tokens: &[],
         ignore_project_mise: false,
+        mise_files: &[],
         share_install_pools: false,
         share_project_pool: false,
         git_config_read_only: false,
@@ -903,6 +905,7 @@ fn assemble_binds_a_device_after_the_minimal_dev() {
         timezone: DEFAULT_ZONE,
         fresh_release_tokens: &[],
         ignore_project_mise: false,
+        mise_files: &[],
         share_install_pools: false,
         share_project_pool: false,
         git_config_read_only: false,
@@ -1170,6 +1173,7 @@ fn assemble_emits_launcher_extra_binds_after_the_structural_mounts() {
         timezone: DEFAULT_ZONE,
         fresh_release_tokens: &[],
         ignore_project_mise: false,
+        mise_files: &[],
         share_install_pools: false,
         share_project_pool: false,
         git_config_read_only: false,
@@ -1250,6 +1254,7 @@ fn assemble_with_zone(
         timezone: zone,
         fresh_release_tokens: &[],
         ignore_project_mise: false,
+        mise_files: &[],
         share_install_pools: false,
         share_project_pool: false,
         git_config_read_only: false,
@@ -1567,6 +1572,7 @@ fn build_spec_refuses_an_open_pin_parent_the_cage_pointed_out_of_the_home() {
         timezone: DEFAULT_ZONE,
         fresh_release_tokens: &[],
         ignore_project_mise: false,
+        mise_files: &[],
         share_install_pools: false,
         share_project_pool: false,
         git_config_read_only: false,
@@ -1624,6 +1630,7 @@ fn a_pin_over_the_home_is_mounted_from_the_directory_the_plan_made() {
         timezone: DEFAULT_ZONE,
         fresh_release_tokens: &[],
         ignore_project_mise: false,
+        mise_files: &[],
         share_install_pools: false,
         share_project_pool: false,
         git_config_read_only: false,
@@ -1747,6 +1754,7 @@ fn the_staged_router_carries_the_cages_final_path() {
         timezone: DEFAULT_ZONE,
         fresh_release_tokens: &[],
         ignore_project_mise: false,
+        mise_files: &[],
         share_install_pools: false,
         share_project_pool: false,
         git_config_read_only: false,
@@ -2131,6 +2139,7 @@ fn the_cage_s_mise_reads_no_project_file_but_the_covered_ones_whatever_the_confi
             timezone: DEFAULT_ZONE,
             fresh_release_tokens: &[],
             ignore_project_mise: *ignore_project_mise,
+            mise_files: &[],
             share_install_pools: false,
             share_project_pool: false,
             git_config_read_only: false,
@@ -2146,6 +2155,37 @@ fn the_cage_s_mise_reads_no_project_file_but_the_covered_ones_whatever_the_confi
             got, *want,
             "{project}, ignored {ignore_project_mise}, configured {configured:?}"
         );
+    }
+
+    // The files the project lists are named to its mise only when its files are honoured: a
+    // project whose files are ignored, an approval pending, has none read whatever it lists.
+    let listed = [
+        "mise/conf.d/x.toml".to_string(),
+        "mise.dev.toml".to_string(),
+    ];
+    for ignore_project_mise in [false, true] {
+        let mut paths = base_paths();
+        paths.project = Path::new("/srv/proj");
+        let overlay = Overlay {
+            env: &[],
+            binds: &[],
+            bin_paths: &[],
+            timezone: DEFAULT_ZONE,
+            fresh_release_tokens: &[],
+            ignore_project_mise,
+            mise_files: &listed,
+            share_install_pools: false,
+            share_project_pool: false,
+            git_config_read_only: false,
+        };
+        let cage = cage_env(&paths, &userland(), &nix, &overlay);
+        let read = cage
+            .iter()
+            .find(|(key, _)| key == "MISE_OVERRIDE_CONFIG_FILENAMES")
+            .map(|(_, value)| value.as_str());
+        let want = format!("mise/conf.d/x.toml:{names}:mise.dev.toml");
+        let want = (!ignore_project_mise).then_some(want.as_str());
+        assert_eq!(read, want, "ignored {ignore_project_mise}");
     }
 }
 
@@ -2167,6 +2207,7 @@ fn a_writable_nix_mount_is_a_read_write_bind_of_the_per_project_store() {
         timezone: DEFAULT_ZONE,
         fresh_release_tokens: &[],
         ignore_project_mise: false,
+        mise_files: &[],
         share_install_pools: false,
         share_project_pool: false,
         git_config_read_only: false,
@@ -2575,6 +2616,7 @@ fn assemble_binds_the_per_project_mise_pool_and_puts_both_shims_on_path() {
         timezone: DEFAULT_ZONE,
         fresh_release_tokens: &[],
         ignore_project_mise: false,
+        mise_files: &[],
         share_install_pools: false,
         share_project_pool: false,
         git_config_read_only: false,
@@ -2678,6 +2720,7 @@ fn build_spec_registers_the_nix_plugin_under_both_pools_for_a_global_app() {
         timezone: DEFAULT_ZONE,
         fresh_release_tokens: &[],
         ignore_project_mise: false,
+        mise_files: &[],
         share_install_pools: false,
         share_project_pool: false,
         git_config_read_only: false,
@@ -2815,6 +2858,7 @@ fn every_runtime_names_the_host_directory_a_declared_tool_installs_into() {
             timezone: DEFAULT_ZONE,
             fresh_release_tokens: &[],
             ignore_project_mise: false,
+            mise_files: &[],
             share_install_pools: false,
             share_project_pool: false,
             git_config_read_only: false,
@@ -2887,6 +2931,7 @@ fn the_grant_puts_the_other_apps_pools_behind_the_apps_own_and_read_only() {
             timezone: DEFAULT_ZONE,
             fresh_release_tokens: &[],
             ignore_project_mise: false,
+            mise_files: &[],
             share_install_pools: share,
             share_project_pool: false,
             git_config_read_only: false,
@@ -2984,6 +3029,7 @@ fn the_grant_reaches_the_pool_sbx_run_fills_only_from_a_held_descriptor() {
             timezone: DEFAULT_ZONE,
             fresh_release_tokens: &[],
             ignore_project_mise: false,
+            mise_files: &[],
             share_install_pools: apps,
             share_project_pool: project_pool,
             git_config_read_only: false,
@@ -3399,6 +3445,7 @@ fn the_capture_tap_replaces_the_cages_resolver_with_exactly_one_mount() {
         timezone: DEFAULT_ZONE,
         fresh_release_tokens: &[],
         ignore_project_mise: false,
+        mise_files: &[],
         share_install_pools: false,
         share_project_pool: false,
         git_config_read_only: false,

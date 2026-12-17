@@ -84,6 +84,7 @@ fn validate_network(
 fn raw(env: &[(&str, &str)], binds: &[&str]) -> RawConfig {
     RawConfig {
         apps: None,
+        mise_files: Vec::new(),
         accepts_fresh_releases: Default::default(),
         net_group_files: Default::default(),
         timezone: None,
@@ -17996,6 +17997,35 @@ fn no_layer_chooses_the_project_files_the_cage_s_mise_reads() {
             );
         }
     }
+}
+
+/// `mise_files` names a project's own files and is read from its `.sbx.toml` alone: the global
+/// config is told it has no effect there, and so is a one-shot `--config`, which a test of the
+/// override plane covers. A project's carries no note.
+#[test]
+fn mise_files_in_the_global_config_is_named_and_ignored() {
+    let declares = |raw: &mut RawConfig| raw.mise_files = vec!["mise.dev.toml".to_string()];
+    let mut global = RawConfig::default();
+    declares(&mut global);
+    let r = resolve_no_plugins(global, None);
+    let said: Vec<&String> = r
+        .warnings
+        .iter()
+        .filter(|w| w.contains("`mise_files`"))
+        .collect();
+    assert!(
+        matches!(said.as_slice(), [w] if w.contains(GLOBAL_CONFIG) && w.contains(PROJECT_CONFIG)),
+        "{:?}",
+        r.warnings
+    );
+    let mut project = RawConfig::default();
+    declares(&mut project);
+    let r = resolve_no_plugins(RawConfig::default(), Some((project, TrustState::Trusted)));
+    assert!(
+        !r.warnings.iter().any(|w| w.contains("mise_files")),
+        "{:?}",
+        r.warnings
+    );
 }
 
 /// A launch keeps the cage's mise off the project when its mise files are not honoured: files no

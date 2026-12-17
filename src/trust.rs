@@ -66,10 +66,11 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> String {
 /// a subdirectory rather than at its top level, and the idiomatic `.tool-versions`.
 ///
 /// mise looks for more names than these in a project: a `conf.d` directory, a `config.local.toml`
-/// ([`uncovered_mise_files`]), the `mise.<env>.toml` of an environment. This is the set sbx
-/// authorizes, and what keeps the two from parting is that a cage's mise is given these names and
-/// no other (`crate::sandbox::mise::covered_project_env`): a name added here is hashed, bound
-/// read-only and read; one that is not is none of the three.
+/// ([`uncovered_mise_files`]), the `mise.<env>.toml` of an environment. A project adds the ones it
+/// uses in its `.sbx.toml` ([`declared_mise_files`]). This set and those are what sbx authorizes,
+/// and what keeps the two from parting is that a cage's mise is given these names and no other
+/// (`crate::sandbox::mise::covered_project_env`): a name added here is hashed, bound read-only and
+/// read; one that is not is none of the three.
 ///
 /// Three of these name a file in a subdirectory, so an entry here is a relative path rather
 /// than a filename. Two of them end in `config.toml`, which is why [`mise_inputs_for`] tags a
@@ -87,6 +88,97 @@ pub(crate) const MISE_CONFIG_NAMES: &[&str] = &[
     TOOL_VERSIONS_NAME,
 ];
 
+/// The `.sbx.toml` key that names the project's other mise files ([`declared_mise_files`]).
+pub(crate) const MISE_FILES_KEY: &str = "mise_files";
+
+/// The most files [`MISE_FILES_KEY`] may name. Each is read through the safety gate by every
+/// command that loads the project's config, and the list is a few files a project chose, not a
+/// directory.
+const MAX_DECLARED_MISE_FILES: usize = 16;
+
+/// The mise files the `.sbx.toml` bytes add to [`MISE_CONFIG_NAMES`] under [`MISE_FILES_KEY`], in
+/// the order written, with a refusal for each entry that cannot be one. Read from the raw TOML, as
+/// the sops files are ([`sops_files_named`]), so the trust hash, the read-only binds and the list a
+/// cage's mise reads all come from this one reading of the bytes the verdict is over. A key at the
+/// top of the file only: the same name in a table is another key.
+///
+/// A name is a path relative to the project, which mise looks for under that spelling in every
+/// directory it walks, as it does the fixed names. So it cannot be absolute, step through `.` or
+/// `..`, hold the `:` that separates mise's list, a pattern mise would not expand, or a control
+/// character; it ends in `.toml`, the one kind of file the list holds, and it is neither the
+/// `.sbx.toml` nor a name already covered. Past [`MAX_DECLARED_MISE_FILES`] the rest is refused.
+pub(crate) fn declared_mise_files(sbx_bytes: &[u8]) -> (Vec<String>, Vec<String>) {
+    let Some(value) = std::str::from_utf8(sbx_bytes)
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .and_then(|mut table| table.remove(MISE_FILES_KEY))
+    else {
+        return (Vec::new(), Vec::new());
+    };
+    // A value that is not a list of strings is dropped whole by the schema, which says so: read
+    // here as nothing, so no file is read that the loaded config does not name.
+    let Some(entries) = value.as_array().and_then(|entries| {
+        entries
+            .iter()
+            .map(toml::Value::as_str)
+            .collect::<Option<Vec<&str>>>()
+    }) else {
+        return (Vec::new(), Vec::new());
+    };
+    let (mut names, mut refused) = (Vec::new(), Vec::new());
+    for name in entries {
+        let why = mise_file_name_refusal(name).or_else(|| {
+            if names.iter().any(|kept| kept == name) {
+                Some("it is named twice")
+            } else if names.len() == MAX_DECLARED_MISE_FILES {
+                Some("the list holds at most sixteen")
+            } else {
+                None
+            }
+        });
+        match why {
+            Some(why) => refused.push(format!(
+                "`{MISE_FILES_KEY}` entry `{}` ignored: {why}",
+                crate::diag::visible(name)
+            )),
+            None => names.push(name.to_string()),
+        }
+    }
+    (names, refused)
+}
+
+/// Why `name` cannot be a file of [`MISE_FILES_KEY`], or `None` when it can.
+fn mise_file_name_refusal(name: &str) -> Option<&'static str> {
+    use std::path::Component;
+    if name.chars().any(char::is_control) {
+        return Some("a file name holds no control character");
+    }
+    if name.contains(':') {
+        return Some("mise's list of names is separated by `:`");
+    }
+    if name.contains(['*', '?', '[', ']', '{', '}']) {
+        return Some("mise reads the name as written and expands no pattern");
+    }
+    if name.is_empty()
+        || name.ends_with('/')
+        || !Path::new(name)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Some("it names a file in the project, by a path that only descends");
+    }
+    if !name.ends_with(".toml") {
+        return Some("mise reads a `.toml` file from this list");
+    }
+    if name == crate::config::PROJECT_CONFIG {
+        return Some("it is sbx's own config");
+    }
+    if MISE_CONFIG_NAMES.contains(&name) {
+        return Some("sbx already reads it");
+    }
+    None
+}
+
 /// The one entry of [`MISE_CONFIG_NAMES`] that is not a mise configuration file: a list of tools
 /// and versions, which mise looks for under a setting of its own.
 pub(crate) const TOOL_VERSIONS_NAME: &str = ".tool-versions";
@@ -96,8 +188,9 @@ pub(crate) const TOOL_VERSIONS_NAME: &str = ".tool-versions";
 /// declares is not missing without a word. Relative to `dir`, as a reader would type them.
 ///
 /// The files of an environment (`mise.<env>.toml`) are left out: mise reads them only for a project
-/// that selects one, and a project that keeps one for its CI would be warned at every launch.
-pub(crate) fn uncovered_mise_files(dir: &Path) -> Vec<String> {
+/// that selects one, and a project that keeps one for its CI would be warned at every launch. A
+/// file the project names in its `.sbx.toml` (`declared`) is read, and so not named either.
+pub(crate) fn uncovered_mise_files(dir: &Path, declared: &[String]) -> Vec<String> {
     const FILES: [&str; 6] = [
         "mise/config.local.toml",
         ".mise/config.local.toml",
@@ -128,26 +221,80 @@ pub(crate) fn uncovered_mise_files(dir: &Path) -> Vec<String> {
         held.sort();
         found.append(&mut held);
     }
+    found.retain(|file| !declared.contains(file));
     found
 }
 
 /// Every mise file under the directory of `config_path` (the `.sbx.toml`) that
-/// exists, in precedence order — empty when the directory has none. *All* of them are folded
+/// exists: the fixed names in precedence order, then the ones `sbx_bytes`, the config's contents,
+/// adds ([`declared_mise_files`]) — empty when the directory has none. *All* of them are folded
 /// into the trust hash, not just the first: the direnv "any change re-prompts"
 /// superset, so a tool entry hidden in a lower-precedence file cannot ride along
 /// unhashed. Pure path logic; the authoritative, safety-gated read is
 /// [`mise_inputs_for`]. The set folded here is the contract for what a later stage
 /// may authorize mise to read — they must stay identical, or an unhashed file
 /// would reach resolution.
-pub(crate) fn mise_files_for(config_path: &Path) -> Vec<PathBuf> {
-    match config_path.parent() {
-        Some(dir) => MISE_CONFIG_NAMES
-            .iter()
-            .map(|name| dir.join(name))
-            .filter(|p| p.exists())
-            .collect(),
-        None => Vec::new(),
-    }
+///
+/// A file the config adds is left out when resolving it leaves the project: the cage is not given
+/// it to write, and no approval of the project is one of it. A caller with no config to read passes
+/// no bytes, and so reads the fixed names alone.
+pub(crate) fn mise_files_for(config_path: &Path, sbx_bytes: &[u8]) -> Vec<PathBuf> {
+    mise_files_named(config_path, &declared_mise_files(sbx_bytes).0)
+}
+
+/// [`mise_files_for`], for a caller that holds the names the config adds rather than its bytes: the
+/// names of the files a verdict was computed over ([`declared_in`]).
+pub(crate) fn mise_files_named(config_path: &Path, declared: &[String]) -> Vec<PathBuf> {
+    let Some(dir) = config_path.parent() else {
+        return Vec::new();
+    };
+    let root = project_root_of(config_path);
+    let declared = declared
+        .iter()
+        .filter(|name| stays_in_project(&root, name))
+        .map(|name| dir.join(name));
+    MISE_CONFIG_NAMES
+        .iter()
+        .map(|name| dir.join(name))
+        .chain(declared)
+        .filter(|p| p.exists())
+        .collect()
+}
+
+/// The files among `inputs` that the config added to [`MISE_CONFIG_NAMES`]: of those its
+/// [`MISE_FILES_KEY`] names, the ones that were there and were read for the verdict. What a cage's
+/// mise is given beside the fixed names, so a file created after the verdict is not read unhashed.
+pub(crate) fn declared_in(inputs: &[(String, Vec<u8>)]) -> Vec<String> {
+    inputs
+        .iter()
+        .map(|(name, _)| name)
+        .filter(|name| !MISE_CONFIG_NAMES.contains(&name.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// The entries of `declared` that lead out of the project of the config at `config_path` through a
+/// link, which [`mise_files_named`] leaves unread: what a load names, so that such an entry is not
+/// dropped in silence.
+pub(crate) fn declared_out_of_project<'a>(
+    config_path: &Path,
+    declared: &'a [String],
+) -> Vec<&'a str> {
+    let root = project_root_of(config_path);
+    declared
+        .iter()
+        .filter(|name| !stays_in_project(&root, name))
+        .map(String::as_str)
+        .collect()
+}
+
+/// Whether `name`, a path that only descends ([`declared_mise_files`]), resolves inside the project
+/// at `root`, the project's directory resolved: a file a project names for mise to read has to be
+/// its own, not a link out of it. Judged from `root` rather than from the config's path as given,
+/// which may be relative or reach the project through a link, so that every spelling of one project
+/// reads the same files and the verdicts computed over them agree.
+fn stays_in_project(root: &Path, name: &str) -> bool {
+    canonicalize_existing_prefix(&root.join(name)).starts_with(root)
 }
 
 /// Read every mise file beside `config_path` through the same safety gate the
@@ -156,10 +303,10 @@ pub(crate) fn mise_files_for(config_path: &Path) -> Vec<PathBuf> {
 /// present but unsafe or unreadable. The error is load-bearing: an unverifiable
 /// companion file means the project's trusted content cannot be confirmed, so every
 /// caller must fail closed rather than fall back to the `.sbx.toml` alone.
-pub(crate) fn mise_inputs_for(config_path: &Path) -> io::Result<MiseInputs> {
+pub(crate) fn mise_inputs_for(config_path: &Path, sbx_bytes: &[u8]) -> io::Result<MiseInputs> {
     let dir = config_path.parent();
     let mut out = Vec::new();
-    for path in mise_files_for(config_path) {
+    for path in mise_files_for(config_path, sbx_bytes) {
         // Worded as `sops_inputs_for` words its refusal, for the same reason: `sbx trust` reads
         // this file too, so the way out is the file itself.
         let bytes = crate::config::safety::read_safe_bytes(&path).map_err(|e| {
@@ -410,7 +557,7 @@ pub(crate) fn sops_inputs_for(config_path: &Path, sbx_bytes: &[u8]) -> io::Resul
 /// Every file the trust of `config_path` covers beside it: the mise files, then the sops files
 /// `sbx_bytes` names. What the gate hashes and records, and what [`trust_written`] compares.
 pub(crate) fn trust_inputs_for(config_path: &Path, sbx_bytes: &[u8]) -> io::Result<TrustInputs> {
-    let mut inputs = mise_inputs_for(config_path)?;
+    let mut inputs = mise_inputs_for(config_path, sbx_bytes)?;
     inputs.extend(sops_inputs_for(config_path, sbx_bytes)?);
     Ok(inputs)
 }
@@ -909,6 +1056,14 @@ impl ConfigRead {
     pub(crate) fn exists(&self) -> bool {
         !matches!(self, ConfigRead::Absent)
     }
+
+    /// The bytes read, or none when the file is absent or could not be read.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        match self {
+            ConfigRead::Bytes(bytes) => bytes,
+            ConfigRead::Absent | ConfigRead::Unreadable => &[],
+        }
+    }
 }
 
 /// What one read of a config and of the files its trust covers says to a verb about to write it
@@ -942,7 +1097,9 @@ pub(crate) fn admission(store_dir: &Path, config_path: &Path) -> Judged {
                 state: TrustState::Untrusted,
                 inputs: Vec::new(),
                 read: ConfigRead::Absent,
-                untrustable: mise_inputs_for(config_path).err().map(|e| e.to_string()),
+                untrustable: mise_inputs_for(config_path, &[])
+                    .err()
+                    .map(|e| e.to_string()),
             };
         }
         Err(e) => {
@@ -2223,6 +2380,108 @@ mod tests {
         );
     }
 
+    /// The files a `.sbx.toml` adds for mise are read from its top-level `mise_files`, in the order
+    /// written. An entry that cannot be such a file is refused by name, with why; a value the
+    /// schema drops whole (not a list of strings) adds nothing and is the schema's to report.
+    #[test]
+    fn the_mise_files_a_config_adds_are_read_and_held_to_a_shape() {
+        let read = |text: &str| declared_mise_files(text.as_bytes());
+        assert_eq!(read(""), (Vec::new(), Vec::new()));
+        let (names, refused) =
+            read("mise_files = [\"mise.dev.toml\", \"mise/conf.d/x.toml\", \".a/b.toml\"]\n");
+        assert_eq!(names, ["mise.dev.toml", "mise/conf.d/x.toml", ".a/b.toml"]);
+        assert!(refused.is_empty(), "{refused:?}");
+        for value in ["\"mise.dev.toml\"", "[\"a.toml\", 1]", "{ a = \"b.toml\" }"] {
+            assert_eq!(
+                read(&format!("mise_files = {value}\n")),
+                (Vec::new(), Vec::new())
+            );
+        }
+        assert_eq!(
+            read("[env]\nmise_files = [\"a.toml\"]\n").0,
+            Vec::<String>::new()
+        );
+        for (name, why) in [
+            ("/etc/x.toml", "only descends"),
+            ("../x.toml", "only descends"),
+            ("./x.toml", "only descends"),
+            ("a/../x.toml", "only descends"),
+            ("a/", "only descends"),
+            ("", "only descends"),
+            ("a:b.toml", "separated by `:`"),
+            ("*.toml", "no pattern"),
+            ("conf.d/[ab].toml", "no pattern"),
+            ("a\nsbx b.toml", "control character"),
+            ("mise.dev.json", "a `.toml` file"),
+            (".sbx.toml", "sbx's own config"),
+            ("mise.toml", "already reads it"),
+            (".config/mise/config.toml", "already reads it"),
+        ] {
+            let quoted = toml::Value::String(name.to_string());
+            let (names, refused) = read(&format!("mise_files = [{quoted}]\n"));
+            assert!(names.is_empty(), "{name:?}: {names:?}");
+            assert!(
+                matches!(refused.as_slice(), [line] if line.contains(why) && !line.contains('\n')),
+                "{name:?}: {refused:?}"
+            );
+        }
+        let twice = read("mise_files = [\"a.toml\", \"a.toml\"]\n");
+        assert_eq!(twice.0, ["a.toml"]);
+        assert!(twice.1[0].contains("named twice"), "{twice:?}");
+        let many: Vec<String> = (0..17).map(|n| format!("\"f{n}.toml\"")).collect();
+        let (names, refused) = read(&format!("mise_files = [{}]\n", many.join(", ")));
+        assert_eq!(names.len(), 16);
+        assert!(
+            matches!(refused.as_slice(), [line] if line.contains("`f16.toml`")),
+            "{refused:?}"
+        );
+    }
+
+    /// A file the config adds is part of what its trust covers when it is there and stays in the
+    /// project: hashed after the fixed names, so an edit to it re-arms the gate, and named beside
+    /// them. One that is absent, or that resolves out of the project through a link, is not read.
+    #[test]
+    fn a_mise_file_the_config_adds_is_covered_by_its_trust() {
+        let (store, proj, outside) = (TmpDir::new(), TmpDir::new(), TmpDir::new());
+        let cfg = proj.join(".sbx.toml");
+        let config = b"mise_files = [\"mise.dev.toml\", \"gone.toml\", \"out.toml\"]\n";
+        std::fs::write(&cfg, config).unwrap();
+        std::fs::write(proj.join("mise.toml"), b"[tools]\n").unwrap();
+        std::fs::write(proj.join("mise.dev.toml"), b"[env]\nA = \"1\"\n").unwrap();
+        std::fs::write(outside.join("out.toml"), b"[env]\nB = \"1\"\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("out.toml"), proj.join("out.toml")).unwrap();
+
+        let files = mise_files_for(&cfg, config);
+        assert_eq!(files, [proj.join("mise.toml"), proj.join("mise.dev.toml")]);
+        assert!(mise_files_for(&cfg, &[]) == [proj.join("mise.toml")]);
+        let inputs = mise_inputs_for(&cfg, config).unwrap();
+        assert_eq!(declared_in(&inputs), ["mise.dev.toml"]);
+        let fixed = [TOOL_VERSIONS_NAME, "mise.toml", ".config/mise/config.toml"];
+        let fixed: Vec<(String, Vec<u8>)> = fixed
+            .iter()
+            .map(|name| (name.to_string(), Vec::new()))
+            .collect();
+        assert!(
+            declared_in(&fixed).is_empty(),
+            "a fixed name is not one a config adds"
+        );
+        // Spelled through a link to the project, as a relative path or a linked checkout spells
+        // it, the config adds the same file: the verdict a launch computes and the one `sbx trust`
+        // records are over one set of files whatever the spelling.
+        let linked = outside.join("linked");
+        std::os::unix::fs::symlink(proj.path(), &linked).unwrap();
+        let through = mise_files_for(&linked.join(".sbx.toml"), config);
+        assert_eq!(
+            through,
+            [linked.join("mise.toml"), linked.join("mise.dev.toml")]
+        );
+
+        trust(store.path(), &cfg).unwrap();
+        assert_eq!(admission(store.path(), &cfg).state, TrustState::Trusted);
+        std::fs::write(proj.join("mise.dev.toml"), b"[env]\nA = \"2\"\n").unwrap();
+        assert_eq!(admission(store.path(), &cfg).state, TrustState::Changed);
+    }
+
     /// A project file mise reads by default is either covered by the trust hash or named as one the
     /// cage's mise is kept off: the fixed names, and every `.toml` of the three directories. A
     /// covered file, another kind of file and an environment's file are not named.
@@ -2247,14 +2506,19 @@ mod tests {
         for name in left_out {
             let dir = TmpDir::new();
             write(dir.path(), name);
-            assert_eq!(uncovered_mise_files(dir.path()), [name]);
+            assert_eq!(uncovered_mise_files(dir.path(), &[]), [name]);
+            let added = [name.to_string()];
             assert!(
-                mise_files_for(&dir.path().join(".sbx.toml")).is_empty(),
+                uncovered_mise_files(dir.path(), &added).is_empty(),
+                "{name}"
+            );
+            assert!(
+                mise_files_for(&dir.path().join(".sbx.toml"), &[]).is_empty(),
                 "{name}"
             );
         }
         let dir = TmpDir::new();
-        assert!(uncovered_mise_files(dir.path()).is_empty());
+        assert!(uncovered_mise_files(dir.path(), &[]).is_empty());
         for name in MISE_CONFIG_NAMES {
             write(dir.path(), name);
         }
@@ -2267,7 +2531,7 @@ mod tests {
             write(dir.path(), name);
         }
         assert_eq!(
-            uncovered_mise_files(dir.path()),
+            uncovered_mise_files(dir.path(), &[]),
             ["mise/conf.d/a.toml", "mise/conf.d/b.toml"]
         );
     }
@@ -2276,11 +2540,11 @@ mod tests {
     fn mise_files_for_discovers_every_candidate_in_precedence_order() {
         let proj = TmpDir::new();
         let cfg = proj.join(".sbx.toml");
-        assert!(mise_files_for(&cfg).is_empty(), "no mise file yet");
+        assert!(mise_files_for(&cfg, &[]).is_empty(), "no mise file yet");
 
         // the lowest-precedence name alone is found
         std::fs::write(proj.join(".tool-versions"), b"").unwrap();
-        assert_eq!(mise_files_for(&cfg), vec![proj.join(".tool-versions")]);
+        assert_eq!(mise_files_for(&cfg, &[]), vec![proj.join(".tool-versions")]);
 
         // every same-directory candidate is returned, highest precedence first —
         // none is dropped, so a tool or env entry in any of them is hashed. Three sit in a
@@ -2301,7 +2565,7 @@ mod tests {
             std::fs::write(proj.join(name), b"").unwrap();
         }
         assert_eq!(
-            mise_files_for(&cfg),
+            mise_files_for(&cfg, &[]),
             vec![
                 proj.join(".mise.local.toml"),
                 proj.join("mise.local.toml"),
@@ -2370,15 +2634,15 @@ mod tests {
         std::fs::create_dir_all(proj.join(".config/mise")).unwrap();
         std::fs::write(proj.join(".mise/config.toml"), b"a\n").unwrap();
         std::fs::write(proj.join(".config/mise/config.toml"), b"b\n").unwrap();
-        let before = content_hash(b"x = 1\n", &mise_inputs_for(&cfg).unwrap());
+        let before = content_hash(b"x = 1\n", &mise_inputs_for(&cfg, &[]).unwrap());
 
         // Swap the two bodies: the set of (name, bytes) pairs is different, so the hash must be.
         std::fs::write(proj.join(".mise/config.toml"), b"b\n").unwrap();
         std::fs::write(proj.join(".config/mise/config.toml"), b"a\n").unwrap();
-        let after = content_hash(b"x = 1\n", &mise_inputs_for(&cfg).unwrap());
+        let after = content_hash(b"x = 1\n", &mise_inputs_for(&cfg, &[]).unwrap());
         assert_ne!(before, after, "the two files are told apart by their tag");
 
-        let tags: Vec<String> = mise_inputs_for(&cfg)
+        let tags: Vec<String> = mise_inputs_for(&cfg, &[])
             .unwrap()
             .into_iter()
             .map(|(n, _)| n)

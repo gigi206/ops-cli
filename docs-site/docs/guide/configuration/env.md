@@ -111,7 +111,9 @@ few structural keys:
   namespace that carries data paths carries the keys deciding **which files mise
   executes**: `MISE_TRUSTED_CONFIG_PATHS` is mise's own trust gate, and `CI` tells
   mise to approve without asking. A project's own mise file is read in its cage once
-  the project is trusted; which other files are is not the project's to say.
+  the project is trusted; a file under another name is read when its `.sbx.toml` lists
+  it under [`mise_files`](../concepts/trust#other-mise-files-mise_files), never because
+  a variable says so.
 - A search path an interpreter imports from: `PYTHONPATH`, `PYTHONHOME`, `NODE_PATH`,
   `PERL5LIB`, `PERLLIB`, `GITPERLLIB` (git's spelling, read by the perl scripts git
   ships), `RUBYLIB`, `CLASSPATH`, `LUA_PATH`, `LUA_CPATH`, `GEM_PATH`, `R_LIBS`,
@@ -169,8 +171,8 @@ One group is refused from every layer, your global config included: the variable
 choose which of the project's files the cage's mise reads, `MISE_ENV`, `MISE_AUTO_ENV`,
 `MISE_OVERRIDE_CONFIG_FILENAMES`, `MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES` and
 `MISE_DEFAULT_CONFIG_FILENAME`. sbx sets them itself, to the files
-[the trust gate](../concepts/trust) covers, so a value of yours would have no effect: a
-warning names it instead.
+[the trust gate](../concepts/trust) covers, those the project lists under `mise_files`
+included, so a value of yours would have no effect: a warning names it instead.
 
 ## Environment overrides for a single launch
 

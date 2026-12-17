@@ -1489,8 +1489,9 @@ pub(super) const PAGES: &[Page] = &[
             so it applies whether or not the file is trusted, except its two keys that widen\n\
             instead (`scan_max_kb`, `git_writable`).\n\
             \n\
-            The trust also covers the mise files beside the config and every sops file it names\n\
-            in the project: a `sops://` source there is decrypted only as the bytes approved here.\n\
+            The trust also covers the mise files beside the config, those its `mise_files`\n\
+            lists, and every sops file it names in the project: a `sops://` source there is\n\
+            decrypted only as the bytes approved here.\n\
             \n\
             Before recording, it prints what the trust grants: first each host, credential,\n\
             bind, port or relaxation the approval opens, resolved as a launch would and marked\n\

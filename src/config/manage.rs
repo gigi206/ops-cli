@@ -7429,6 +7429,37 @@ mod tests {
         );
     }
 
+    /// `mise_files` names a project's own files: a write that puts it in the global config is noted
+    /// with the load's own warning, and one that puts it in a project's `.sbx.toml` says nothing.
+    #[test]
+    fn a_write_of_mise_files_into_the_global_config_is_noted_as_ignored() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let global = home.path().join("sbx/sbx.toml");
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        std::fs::write(&global, "").unwrap();
+        let layer = doc_at(home.path(), "");
+        let value = "[\"mise.dev.toml\"]";
+        let written = set(&global, "mise_files", value).unwrap();
+        let note = format!(
+            "{}: ignoring `mise_files` — it names a project's own mise files",
+            crate::diag::visible_path(&global)
+        );
+        assert!(
+            written.ignored && written.notes.len() == 1 && written.notes[0].starts_with(&note),
+            "{:?}",
+            written.notes
+        );
+        let written = set(&layer, "mise_files", value).unwrap();
+        assert!(
+            !written.ignored && written.notes.is_empty(),
+            "{:?}",
+            written.notes
+        );
+    }
+
     /// A `[distro]` table whose keys do not go together is written, since it is written one key at
     /// a time, and the write that leaves it so says with the load's own warning that the load
     /// ignores it. The write that settles it says nothing, nor does one that does not touch it.

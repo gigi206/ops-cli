@@ -154,6 +154,16 @@ pub(crate) struct RawConfig {
     pub(crate) distro: Option<DistroField>,
     /// The `[mise]` table: which build of the mise engine provisions the cage's tools.
     pub(crate) mise: Option<RawMise>,
+    /// The project's mise files read beside the fixed names, as paths relative to the project
+    /// (`mise_files = ["mise.dev.toml"]`). Covered by the project's trust like the fixed names,
+    /// read-only in its cage, and the only other files its cage's mise reads. Read from a project's
+    /// `.sbx.toml` alone, and from its raw bytes, by [`crate::trust::declared_mise_files`], for
+    /// everything that decides what is read. The field is here so the key is a known one, a value
+    /// of another type is named, and a config that cannot carry it is told so; the load also uses
+    /// the names written here to keep a listed file out of its warning about the files mise is
+    /// kept off, since such an entry is named on its own account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) mise_files: Vec<String>,
     /// The sandbox's network posture. Either a simple string — `"none"` (a fresh, empty
     /// network namespace), `"shared"` (the host network), `"deny"`
     /// (filtered egress, deny-by-default — only the built-in hosts reach, and the posture a config

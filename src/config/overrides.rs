@@ -532,6 +532,12 @@ const DROPPED_TABLES: &[(&str, fn(&RawConfig) -> bool, &str)] = &[
          governs every cage",
     ),
     (
+        "mise_files",
+        |r| !r.mise_files.is_empty(),
+        "the files a project adds for mise are covered by its trust, so they are named in its \
+         `.sbx.toml`",
+    ),
+    (
         "[flakes.*]",
         |r| !r.flakes.is_empty(),
         "an inline `flake.nix` is arbitrary build source, vetted in a config someone reads rather \
@@ -666,6 +672,8 @@ fn push_env_source_notices(env_side: &RawConfig, cli_side: &RawConfig, notices: 
         // The engine that installs every `mise:` tool: global-only by construction,
         // so neither a project layer nor a one-shot override redirects it.
         mise: _,
+        // Read from a project's `.sbx.toml` under its trust, never folded from a layer.
+        mise_files: _,
         flakes: _,
         tarball: _,
         deb: _,
@@ -786,6 +794,8 @@ fn overlay_into(mut base: RawConfig, higher: RawConfig) -> RawConfig {
         // The engine that installs every `mise:` tool: global-only by construction,
         // so neither a project layer nor a one-shot override redirects it.
         mise: _,
+        // Read from a project's `.sbx.toml` under its trust, never folded from a layer.
+        mise_files: _,
         flakes: _,
         tarball: _,
         deb: _,

@@ -1844,6 +1844,83 @@ fn a_mise_file_the_trust_gate_does_not_cover_is_not_read_in_the_cage() {
     }
 }
 
+/// The files a project lists under `mise_files` are read by the cage's mise once the project is
+/// approved, and not before: the one from a `conf.d` directory below `mise.toml`, the other above
+/// it. They are read-only in the cage, and an edit to one stops the next launch until the project
+/// is approved again. A `conf.d` file it does not list stays unread.
+#[test]
+fn the_mise_files_a_project_lists_are_read_once_it_is_approved() {
+    let project = TmpDir::prefixed("r", "listed-proj");
+    let data = TmpDir::prefixed("r", "listed-data");
+    let state = TmpDir::prefixed("r", "listed-state");
+    let sbx = |args: &[&str]| sbx_in(project.path(), data.path(), state.path(), args);
+    let write = |rel: &str, body: &str| {
+        let file = project.path().join(rel);
+        std::fs::create_dir_all(file.parent().expect("a file in the project")).unwrap();
+        std::fs::write(file, body).unwrap();
+    };
+    write(
+        "mise.toml",
+        "[env]\nSBX_RANK = \"mise.toml\"\nSBX_LOW = \"mise.toml\"\n",
+    );
+    write(
+        "mise/conf.d/x.toml",
+        "[env]\nSBX_RANK = \"conf.d\"\nSBX_LOW = \"conf.d\"\nSBX_CONF_D = \"read\"\n",
+    );
+    write("mise/conf.d/y.toml", "[env]\nSBX_UNLISTED = \"read\"\n");
+    write(
+        "mise.dev.toml",
+        "[env]\nSBX_RANK = \"mise.dev.toml\"\nSBX_DEV = \"read\"\n",
+    );
+    write(
+        ".sbx.toml",
+        "mise_files = [\"mise/conf.d/x.toml\", \"mise.dev.toml\"]\n",
+    );
+    probe_or_skip!("listed mise files e2e", sbx(&["run", "--", "true"]));
+    let script = "mise env -s bash; touch mise.dev.toml 2>/dev/null || echo read-only";
+    let mise_env = || {
+        let out = sbx(&["run", "--", "sh", "-c", script]);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let log = format!("{stdout}{}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "the cage's mise must run: {log}");
+        (stdout, log)
+    };
+
+    let (pending, log) = mise_env();
+    for var in ["SBX_CONF_D", "SBX_DEV", "SBX_RANK"] {
+        assert!(
+            !pending.contains(var),
+            "`{var}` is read before approval: {log}"
+        );
+    }
+
+    let trusted = sbx(&["trust", "--yes", ".sbx.toml"]);
+    assert!(trusted.status.success(), "{trusted:?}");
+    let (approved, log) = mise_env();
+    for var in [
+        "SBX_CONF_D=read",
+        "SBX_DEV=read",
+        "SBX_RANK=mise.dev.toml",
+        "SBX_LOW=mise.toml",
+        "read-only",
+    ] {
+        assert!(approved.contains(var), "`{var}` is missing: {log}");
+    }
+    assert!(!approved.contains("SBX_UNLISTED"), "{log}");
+
+    write(
+        "mise.dev.toml",
+        "[env]\nSBX_RANK = \"mise.dev.toml\"\nSBX_DEV = \"edited\"\n",
+    );
+    let stopped = sbx(&["run", "--", "true"]);
+    let said = String::from_utf8_lossy(&stopped.stderr);
+    assert!(
+        !stopped.status.success(),
+        "an edited listed file stops the launch: {said}"
+    );
+    assert!(said.contains("changed since it was trusted"), "{said}");
+}
+
 #[test]
 fn a_mise_env_that_names_the_nix_backend_resolves_at_launch() {
     let project = TmpDir::prefixed("r", "nixenv-proj");
