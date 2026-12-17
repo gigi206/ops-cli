@@ -140,14 +140,14 @@ impl Backend {
             Backend::Tarball(url) => url,
             // A fixed short token (the sentinel form), so `sbx config` reads `tarball:resolve`; the
             // actual command is not a one-line locator, and the per-project lock keys the pin by the
-            // package name, not this string.
+            // package name and that command, not this string.
             Backend::TarballResolve { .. } => "resolve",
-            // Same fixed short token as `TarballResolve`; the pin is keyed by the package name.
+            // Same fixed short token as `TarballResolve`, and the same key for its pin.
             Backend::DebResolve { .. } => "resolve",
-            // Same fixed short token as the other resolvers; the pin is keyed by the package name.
+            // Same fixed short token as the other resolvers, and the same key for its pin.
             Backend::AppImageResolve { .. } => "resolve",
             Backend::Binary(url) => url,
-            // Same fixed short token as the other resolvers; the pin is keyed by the package name.
+            // Same fixed short token as the other resolvers, and the same key for its pin.
             Backend::BinaryResolve { .. } => "resolve",
             // The output attribute — a short locator for display; the bulky flake source is not
             // itself a one-line locator (rendered as `flake (inline) #<attr>` by the config view).

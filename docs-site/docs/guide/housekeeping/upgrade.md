@@ -184,6 +184,13 @@ download API but no `latest`/apt/`github:` locator. On upgrade, `sbx` re-runs th
 **in a hermetic sandbox** to discover the current download URL, so those packages still roll forward. The
 heavy artifact is re-fetched only when that URL actually changed.
 
+The pin belongs to the package's name **and** to that command. Two apps of one project that
+give the same name to two commands each keep their own pin, and each launches the program its
+own command names; two that share a command share its pin. Editing the command starts a new
+pin: the next launch runs it and takes the version it names then, without waiting for an
+upgrade, as editing a direct URL does. The pin it replaces leaves the lock at the next
+`sbx upgrade` that names no app.
+
 A direct `tarball:<url>` (no `resolve`) re-resolves the same URL, so a version-stamped one is
 effectively frozen: its path names the version.
 

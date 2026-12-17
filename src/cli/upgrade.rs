@@ -1518,56 +1518,67 @@ fn prebuilt_upgrade_summary(
         });
         return lines;
     }
+    // Two resolvers of one name are two entries of the lock, told apart by the digest of their
+    // command: it is written only where the name alone would give two lines one subject.
+    let shown = |key: &str| {
+        let name = sandbox::shown_prebuilt_key(key);
+        let shared = outcomes
+            .iter()
+            .filter(|o| sandbox::shown_prebuilt_key(o.key()) == name)
+            .count()
+            > 1;
+        // Written out: an entry no longer declared is a key read from the lock, held to no
+        // grammar but the line it sits on.
+        diag::visible(if shared { key } else { name })
+    };
     for outcome in outcomes {
+        let key = shown(outcome.key());
         lines.push(match outcome {
-            Unchanged { url, hash } => format!(
-                "  {n}{kind}:{url}{r}: {n}{}{r} — {dim}unchanged.{r}",
+            Unchanged { hash, .. } => format!(
+                "  {n}{kind}:{key}{r}: {n}{}{r} — {dim}unchanged.{r}",
                 short_hash(hash)
             ),
-            Rolled { url, from, to } => format!(
-                "  {n}{kind}:{url}{r}: {n}{}{r} → {n}{}{r} — {ok}{}{r}",
+            Rolled { from, to, .. } => format!(
+                "  {n}{kind}:{key}{r}: {n}{}{r} → {n}{}{r} — {ok}{}{r}",
                 short_hash(from),
                 short_hash(to),
                 mode.says("rolled forward.", "would roll forward.")
             ),
-            Pinned { url, hash } => format!(
-                "  {n}{kind}:{url}{r}: {n}{}{r} — {ok}{}{r}",
+            Pinned { hash, .. } => format!(
+                "  {n}{kind}:{key}{r}: {n}{}{r} — {ok}{}{r}",
                 short_hash(hash),
                 mode.says("newly pinned.", "would be pinned.")
             ),
-            // Written out: a locator no longer declared is a key read from the lock, held to no
-            // grammar but the line it sits on.
-            Pruned { url } => format!(
-                "  {n}{kind}:{}{r}: {dim}{} (no longer declared).{r}",
-                diag::visible(url),
+            Pruned { .. } => format!(
+                "  {n}{kind}:{key}{r}: {dim}{} (no longer declared).{r}",
                 mode.says("removed from the lock", "would be removed from the lock")
             ),
             // The three below come out of a dry run only, which downloads nothing and so knows a
             // URL but never the hash of what it serves. The URLs are a remote server's answer (a
             // release asset, an apt index entry), so they are sanitised before they reach the
             // terminal.
-            Moved { url, from, to } => format!(
-                "  {n}{kind}:{url}{r}: {n}{}{r} → {n}{}{r} — {ok}would roll forward{r} {dim}(the \
+            Moved { from, to, .. } => format!(
+                "  {n}{kind}:{key}{r}: {n}{}{r} → {n}{}{r} — {ok}would roll forward{r} {dim}(the \
                  new content is hashed when it is downloaded).{r}",
                 sandbox::sanitize(from),
                 sandbox::sanitize(to)
             ),
-            Unverified { url } => format!(
-                "  {n}{kind}:{url}{r}: {dim}same URL — whether its content changed is only known \
+            Unverified { .. } => format!(
+                "  {n}{kind}:{key}{r}: {dim}same URL — whether its content changed is only known \
                  by downloading it.{r}"
             ),
-            NotChecked { url, why } => {
-                format!("  {n}{kind}:{url}{r}: {dim}not checked — {why}.{r}")
+            NotChecked { why, .. } => {
+                format!("  {n}{kind}:{key}{r}: {dim}not checked — {why}.{r}")
             }
-            Unpinned { url, source } => format!(
-                "  {n}{kind}:{url}{r}: {dim}not pinned yet — would pin{r} {n}{}{r}{dim}.{r}",
+            Unpinned { source, .. } => format!(
+                "  {n}{kind}:{key}{r}: {dim}not pinned yet — would pin{r} {n}{}{r}{dim}.{r}",
                 sandbox::sanitize(source)
             ),
-            Failed { url, error } => {
+            Failed { error, .. } => {
                 // A resolve command's or nix's report, the latter carrying the endpoint's response
                 // body: one line, with nothing in it that drives the terminal.
                 let error = diag::one_line(error);
-                format!("  {n}{kind}:{url}{r}: {err}re-resolve failed{r} — {error}")
+                format!("  {n}{kind}:{key}{r}: {err}re-resolve failed{r} — {error}")
             }
         });
     }
@@ -3730,6 +3741,31 @@ mod tests {
             "{tools}"
         );
         assert!(tools.contains("would be removed from the lock"), "{tools}");
+    }
+
+    /// A resolver is named without its command's digest, unless another line would then carry the
+    /// same name: an app whose command is edited leaves a pin to remove beside the one it gains.
+    #[test]
+    fn two_resolvers_of_one_name_are_told_apart_in_a_roll_summary() {
+        use sandbox::PrebuiltUpgrade::*;
+        let hash = "sha256-jBGtMS5lpJWVXe+KzQgRSho8BcaEzGvONzIbAWled0w=".to_string();
+        let pinned = |url: &str| Pinned {
+            url: url.into(),
+            hash: hash.clone(),
+        };
+        let summary = |outcomes: &[sandbox::PrebuiltUpgrade]| {
+            let (mode, pal) = (sandbox::RollMode::Apply, style::Palette::plain());
+            prebuilt_upgrade_summary(mode, "deb", outcomes, 0, &pal).join("\n")
+        };
+        let (old, new, else_) = ("resolve:demo#0a", "resolve:demo#0b", "resolve:other#0c");
+        let alone = summary(&[pinned(new), pinned(else_)]);
+        assert!(alone.contains("deb:resolve:demo: ") && alone.contains("deb:resolve:other: "));
+        let both = summary(&[Pruned { url: old.into() }, pinned(new), pinned(else_)]);
+        assert!(
+            both.contains("deb:resolve:demo#0a: removed from the lock"),
+            "{both}"
+        );
+        assert!(both.contains("deb:resolve:demo#0b: ") && both.contains("deb:resolve:other: "));
     }
 
     #[test]

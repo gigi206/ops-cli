@@ -891,7 +891,7 @@ pub(crate) trait Kind {
     fn lock_key(&self, package: &crate::config::Package) -> Option<String> {
         match self.form(package)? {
             Form::Direct(locator) => Some(locator),
-            Form::Resolve(_) => Some(resolve_key(&package.name)),
+            Form::Resolve(command) => Some(resolve_key(&package.name, &command)),
         }
     }
 }
@@ -957,11 +957,11 @@ pub(crate) enum Ref {
 }
 
 impl Ref {
-    /// The per-project lock key: the declared locator, or `resolve:<name>`.
+    /// The per-project lock key: the declared locator, or a resolver's [`resolve_key`].
     pub(crate) fn key(&self) -> String {
         match self {
             Ref::Locator(locator) => locator.clone(),
-            Ref::Resolve { name, .. } => resolve_key(name),
+            Ref::Resolve { name, command } => resolve_key(name, command),
         }
     }
 }
@@ -982,9 +982,9 @@ pub(crate) struct Declared {
 /// universe — so `sbx upgrade` walks the apps once, not twice.
 ///
 /// The order of `trusted` is load-bearing for reproducibility: the baseline first, then the apps in
-/// name order, first occurrence kept. The two forms share **one** `seen` set, so a locator spelled
-/// literally `resolve:foo` and a resolver named `foo` collide on their single lock key rather than
-/// both claiming it.
+/// name order, first occurrence kept. The two forms share **one** `seen` set, as they share one
+/// lock: what is deduplicated is the lock key, so two apps that give one package name to two
+/// resolve commands are two entries, each rolled by its own command ([`resolve_key`]).
 ///
 /// Which layers are visited, and which of them `sbx upgrade --app <name>` still offers for
 /// rolling, is [`super::packages::walk_roll_layers`]'s rule — shared with the `flake:` roll. What
@@ -1013,7 +1013,7 @@ pub(crate) fn declared(
                 }
             }
             for (name, command) in kind.resolve_packages(pkgs) {
-                if seen.insert(resolve_key(&name)) {
+                if seen.insert(resolve_key(&name, &command)) {
                     trusted.push(Ref::Resolve { name, command });
                 }
             }
@@ -1074,12 +1074,38 @@ pub(crate) fn lock_file(kind: &dyn Kind) -> String {
     format!("{}-packages.lock", kind.name())
 }
 
-/// The per-project lock key of a `<backend>:resolve` package: prefixed by `resolve:` so its key space
-/// is disjoint from a direct package's download URL (which never carries a bare `resolve:` prefix),
-/// and keyed by the package name (unique per resolved config) rather than a URL, so a warm launch and
-/// `sbx gc`/`sbx upgrade` find the pin without re-running the resolve command.
-pub(crate) fn resolve_key(name: &str) -> String {
-    format!("resolve:{name}")
+/// The per-project lock key of a `<backend>:resolve` package, `resolve:<name>#<digest>`: prefixed by
+/// `resolve:` so its key space is disjoint from a direct package's download URL (which never carries
+/// a bare `resolve:` prefix), and made of what the config declares rather than of a URL, so a warm
+/// launch and `sbx gc`/`sbx upgrade` find the pin without re-running the resolve command.
+///
+/// The digest is that of the resolve command. A package name is unique in one resolved config, but
+/// the lock is the project's, read by every app launched there: two apps may give one name to two
+/// commands, and under the name alone the app launched second would run the program the first one
+/// resolved. A command that is edited is another command, so its package is resolved again at the
+/// next launch, as a direct package is when its URL is edited. Each argument is framed by its length,
+/// so no two commands share a digest by where one argument ends.
+///
+/// `#` is outside the package-name grammar, which is what lets [`shown_key`] find the name again.
+pub(crate) fn resolve_key(name: &str, command: &[String]) -> String {
+    let mut framed = Vec::new();
+    for arg in command {
+        framed.extend((arg.len() as u64).to_le_bytes());
+        framed.extend(arg.as_bytes());
+    }
+    let digest = crate::trust::hash_bytes(&framed);
+    format!("{RESOLVE_KEY_PREFIX}{name}#{}", &digest[..16])
+}
+
+/// What sets a resolver's lock key apart from a declared locator ([`resolve_key`]).
+const RESOLVE_KEY_PREFIX: &str = "resolve:";
+
+/// A lock key as a reader is shown it: a resolver's without its command's digest, a locator whole.
+pub(crate) fn shown_key(key: &str) -> &str {
+    if !key.starts_with(RESOLVE_KEY_PREFIX) {
+        return key;
+    }
+    key.rsplit_once('#').map_or(key, |(shown, _)| shown)
 }
 
 /// Build one already-resolved package (either form) into sbx's store and return `(bin dir, store
@@ -1160,11 +1186,12 @@ where
 
 /// The note a launch gives before it waits for another to mint the pin `key`. The guard it waits
 /// on lies under sbx's data directory, which the environment places, so it is named the way
-/// [`crate::diag::visible_path`] writes it; `key` is a declared locator or a `resolve:<name>`,
-/// which the config's grammar holds to characters that start no line.
+/// [`crate::diag::visible_path`] writes it; `key` is a declared locator or a resolver's key, shown
+/// by its name ([`shown_key`]), which the config's grammar holds to characters that start no line.
 fn mint_wait_note(key: &str, held: &Path) -> String {
     format!(
-        "waiting for another sbx pinning `{key}` (it holds `{}`)",
+        "waiting for another sbx pinning `{}` (it holds `{}`)",
+        shown_key(key),
         crate::diag::visible_path(held)
     )
 }
@@ -1260,7 +1287,7 @@ pub(crate) fn provision_resolve(
     cage: &super::resolve::ResolveCage,
     decor: &Decor<'_>,
 ) -> io::Result<(PathBuf, PathBuf)> {
-    provision_pinned(kind, ctx, name, &resolve_key(name), decor, || {
+    provision_pinned(kind, ctx, name, &resolve_key(name, command), decor, || {
         let url = super::resolve::resolve_url(
             cage,
             name,
@@ -1275,17 +1302,19 @@ pub(crate) fn provision_resolve(
 }
 
 /// Build a `<backend>:resolve` package from its EXISTING pin only — for the gc keep path, which must
-/// never run the resolve command or touch the network. Returns `None` when the package is not yet
-/// pinned (nothing has been built to keep), so gc skips it rather than resolving.
+/// never run the resolve command or touch the network: `command` is part of the pin's key
+/// ([`resolve_key`]), and is not run. Returns `None` when the package is not yet pinned (nothing has
+/// been built to keep), so gc skips it rather than resolving.
 pub(crate) fn provision_resolve_pinned(
     kind: &dyn Kind,
     ctx: &Ctx,
     name: &str,
+    command: &[String],
     decor: &Decor<'_>,
 ) -> io::Result<Option<(PathBuf, PathBuf)>> {
     let project_id = super::binds::project_runtime_id(ctx.project)?;
-    let Some(pin) =
-        read_pins(ctx.layout, project_id.as_str(), &lock_file(kind))?.remove(&resolve_key(name))
+    let Some(pin) = read_pins(ctx.layout, project_id.as_str(), &lock_file(kind))?
+        .remove(&resolve_key(name, command))
     else {
         return Ok(None);
     };
@@ -1302,8 +1331,8 @@ pub(crate) fn provision_resolve_pinned(
 }
 
 /// The outcome of re-resolving one declared reference during `sbx upgrade`. `url` is the lock *key*
-/// (the declared locator, or `resolve:<name>`) rather than the resolved download URL, so the summary
-/// names each entry the way the config declared it.
+/// (the declared locator, or a resolver's [`resolve_key`]) rather than the resolved download URL, so
+/// each outcome names one entry of the lock; [`shown_key`] is how a summary writes it.
 pub(crate) enum Upgrade {
     Pinned {
         url: String,
@@ -1349,6 +1378,23 @@ pub(crate) enum Upgrade {
         url: String,
         why: String,
     },
+}
+
+impl Upgrade {
+    /// The lock key this outcome is about.
+    pub(crate) fn key(&self) -> &str {
+        match self {
+            Upgrade::Pinned { url, .. }
+            | Upgrade::Rolled { url, .. }
+            | Upgrade::Unchanged { url, .. }
+            | Upgrade::Pruned { url }
+            | Upgrade::Failed { url, .. }
+            | Upgrade::Moved { url, .. }
+            | Upgrade::Unverified { url }
+            | Upgrade::Unpinned { url, .. }
+            | Upgrade::NotChecked { url, .. } => url,
+        }
+    }
 }
 
 /// What one reference resolved to: a URL with its content hash, or, on a dry run that would have
@@ -1733,6 +1779,122 @@ mod tests {
         assert_eq!(lock.len(), 1);
     }
 
+    /// A project's lock is read by every app launched in it, and two apps may give one package name
+    /// to two resolve commands: each holds its own pin, so neither builds what the other's command
+    /// resolved. Apps that share a command share its pin, which is one download for both.
+    #[test]
+    fn a_package_name_two_apps_resolve_differently_holds_a_pin_for_each() {
+        let command = |url: &str| vec!["echo".to_string(), url.to_string()];
+        let (one, two) = (command("https://e/1.tar.gz"), command("https://e/2.tar.gz"));
+        let app = |command: &[String]| {
+            let backend = crate::config::Backend::TarballResolve {
+                command: command.to_vec(),
+            };
+            crate::testutil::app_with(vec![pkg("tool", backend, true)])
+        };
+        let cfg = resolved(
+            vec![],
+            vec![
+                ("alpha", app(&one)),
+                ("beta", app(&two)),
+                ("gamma", app(&one)),
+            ],
+        );
+        let keys = |only: Option<&str>| -> Vec<String> {
+            let declared = declared(&Tarball, &cfg, only);
+            declared.trusted.iter().map(Ref::key).collect()
+        };
+        let (first, second) = (resolve_key("tool", &one), resolve_key("tool", &two));
+        assert_ne!(first, second);
+        assert_eq!(keys(None), [first.clone(), second.clone()]);
+        assert_eq!(keys(Some("beta")), std::slice::from_ref(&second));
+        assert_eq!(
+            declared(&Tarball, &cfg, None).all,
+            [first.clone(), second].into(),
+            "neither app's pin is pruned by the other's"
+        );
+
+        // Only the first command's pin is in the lock. The engine does not exist, so a build that is
+        // asked for fails: a pin that is found is one sbx tries to build.
+        let (data, project) = (TmpDir::new(), TmpDir::new());
+        let layout = Layout::under(data.path());
+        let id = super::super::binds::project_runtime_id(project.path()).unwrap();
+        let pin = Pin {
+            hash: RECORDED_HASH.to_string(),
+            url: "https://e/1.tar.gz".to_string(),
+        };
+        write_pins(&layout, &id, &lock_file(&Tarball), &[(first, pin)].into()).unwrap();
+        let missing = Path::new("/nonexistent/engine");
+        let ctx = Ctx {
+            nix: missing,
+            layout: &layout,
+            project: project.path(),
+            nixpkgs: "github:NixOS/nixpkgs/0000000000000000000000000000000000000000",
+            allow_insecure_http: false,
+        };
+        let decor = decor_of(&[], "tool");
+        let kept = |command: &[String]| {
+            provision_resolve_pinned(&Tarball, &ctx, "tool", command, &decor).map(|built| {
+                assert!(built.is_none(), "nothing can be built without an engine");
+            })
+        };
+        assert!(kept(&one).is_err(), "its own pin is found and built");
+        assert!(kept(&two).is_ok(), "the other command's pin is not taken");
+
+        let cage = crate::sandbox::resolve::ResolveCage {
+            bwrap: Path::new("/nonexistent/bwrap"),
+            store_src: data.path().to_path_buf(),
+            shell_bin: missing,
+            ca_bundle: missing,
+            bins: Vec::new(),
+            limits: &cfg.limits,
+            slug: "probe",
+        };
+        let launched = |command: &[String]| {
+            provision_resolve(&Tarball, &ctx, "tool", command, &cage, &decor)
+                .expect_err("neither engine exists")
+                .to_string()
+        };
+        let resolving = "resolve command";
+        assert!(
+            !launched(&one).contains(resolving),
+            "a pinned package runs no command: {}",
+            launched(&one)
+        );
+        assert!(
+            launched(&two).contains(resolving),
+            "a package with no pin of its own runs its command: {}",
+            launched(&two)
+        );
+    }
+
+    /// A resolver's key changes with the name, with the command, and with where one argument of it
+    /// ends; it is shown by the name alone. Any other key is shown whole, a `#` in a URL included.
+    #[test]
+    fn a_resolver_key_names_the_package_and_its_command() {
+        let key = |name: &str, argv: &[&str]| {
+            resolve_key(
+                name,
+                &argv.iter().map(|arg| arg.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        let here = key("tool", &["ab", "c"]);
+        assert_eq!(here, key("tool", &["ab", "c"]));
+        for other in [
+            key("tools", &["ab", "c"]),
+            key("tool", &["ab", "d"]),
+            key("tool", &["a", "bc"]),
+            key("tool", &["abc"]),
+            key("tool", &[]),
+        ] {
+            assert_ne!(here, other);
+        }
+        assert_eq!(shown_key(&here), "resolve:tool");
+        for whole in ["resolve:tool", "github:o/r", "https://e/a.tar.gz#frag"] {
+            assert_eq!(shown_key(whole), whole);
+        }
+    }
+
     /// The other half: a cold key runs the mint exactly once, records it, and reports that the lock
     /// is now worth writing back.
     #[test]
@@ -1949,6 +2111,8 @@ mod tests {
         let lock_name = lock_file(&Recording::default());
         let url = "https://example.com/demo-app.tar.gz";
         let gone = "https://example.com/gone.tar.gz";
+        let newest = vec!["print-the-newest-url".to_string()];
+        let other = resolve_key("other-app", &newest);
         let cfg = resolved(
             vec![
                 pkg(
@@ -1958,9 +2122,7 @@ mod tests {
                 ),
                 pkg(
                     "other-app",
-                    crate::config::Backend::TarballResolve {
-                        command: vec!["print-the-newest-url".to_string()],
-                    },
+                    crate::config::Backend::TarballResolve { command: newest },
                     true,
                 ),
             ],
@@ -1997,10 +2159,11 @@ mod tests {
             let layout = layout.clone();
             let id = id.clone();
             let lock_name = lock_name.clone();
+            let other = other.clone();
             move || {
                 let mut disk = pins(&layout, &id, &lock_name);
                 disk.insert(
-                    resolve_key("other-app"),
+                    other,
                     Pin {
                         hash: "sha256-OOOO".to_string(),
                         url: "https://example.com/other-app.tar.gz".to_string(),
@@ -2036,8 +2199,7 @@ mod tests {
         assert!(
             outcomes
                 .iter()
-                .any(|o| matches!(o, Upgrade::Failed { url, .. }
-                                             if url == &resolve_key("other-app"))),
+                .any(|o| matches!(o, Upgrade::Failed { url, .. } if *url == other)),
             "the resolver reference must be reported failed"
         );
         let after = pins(&layout, &id, &lock_name);
@@ -2047,9 +2209,7 @@ mod tests {
             "the roll records the pin it resolved"
         );
         assert_eq!(
-            after
-                .get(&resolve_key("other-app"))
-                .map(|p| p.hash.as_str()),
+            after.get(&other).map(|p| p.hash.as_str()),
             Some("sha256-OOOO"),
             "the concurrent launch's pin survives — writing the pre-network snapshot would drop it"
         );
@@ -2223,7 +2383,7 @@ mod tests {
         // rolled while the package stood still at whatever it was last pinned to.
         assert!(
             matches!(outcomes.as_slice(), [Upgrade::Failed { url, .. }]
-                     if url == &resolve_key("demo-app")),
+                     if shown_key(url) == "resolve:demo-app"),
             "a resolver must be reported, not silently skipped: got {} outcome(s)",
             outcomes.len()
         );
@@ -2384,7 +2544,7 @@ mod tests {
         .expect("a dry run reports");
         assert!(
             matches!(outcomes.as_slice(), [Upgrade::NotChecked { url, why: w }]
-                if url == "resolve:demo-app" && w == why),
+                if shown_key(url) == "resolve:demo-app" && w == why),
             "the resolver is named as not checked, and nothing is failed"
         );
         let id = super::super::binds::project_runtime_id(project.path()).unwrap();
@@ -2423,7 +2583,8 @@ mod tests {
         .expect("a dry run reports");
         assert!(
             matches!(outcomes.as_slice(), [Upgrade::NotChecked { url, why }]
-                if url == "resolve:demo-app" && why.contains("seed this project's store")),
+                if shown_key(url) == "resolve:demo-app"
+                    && why.contains("seed this project's store")),
             "the resolver is named as not checked for the store it would seed"
         );
         let id = super::super::binds::project_runtime_id(project.path()).unwrap();
@@ -2754,7 +2915,7 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
             ]
         });
 
-        let rows: [(&str, Result<(), String>, &str); 4] = [
+        let rows: [(&str, Result<(), String>, &str); 5] = [
             (
                 "a lock under a data directory named with a line break",
                 read_pins(&layout, "p1", "deb-packages.lock")
@@ -2791,6 +2952,14 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
                     &forged.join("deb-packages.lock.mint-0"),
                 )),
                 "waiting for another sbx pinning",
+            ),
+            (
+                "the same guard for a resolver, which is named without its command's digest",
+                Err(mint_wait_note(
+                    &resolve_key("demo", &["print-url".to_string()]),
+                    &forged.join("deb-packages.lock.mint-0"),
+                )),
+                "waiting for another sbx pinning `resolve:demo`",
             ),
         ];
         let failures: Vec<String> = rows

@@ -41,8 +41,8 @@ mute = [
 [packages]
 # The v2 agent itself. The key is the name the generated wrapper is installed as, so the command
 # the consuming profile writes is `opencode-v2`, although the archive holds one executable named
-# `opencode`. It cannot be `opencode`: a project keeps one pin per package name, shared by every
-# app launched in it, and the `opencode` bundle already resolves that name to v1.
+# `opencode`. The `opencode` bundle names its own package `opencode`: an app that uses both bundles
+# carries both programs, where one name would leave it only one of them.
 opencode-v2 = "tarball:resolve"
 
 # The `tarball:resolve` command for the package above. sbx runs it in a hermetic sandbox

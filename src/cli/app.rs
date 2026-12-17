@@ -2250,8 +2250,8 @@ fn package_installed(
             None => PackageInstalled::NotInstalled,
         }
     } else if let Some(lockfile) = sandbox::inspect::prebuilt_lockfile(&pkg.backend) {
-        // A `*:resolve` package's pin is keyed `resolve:<name>`, not by the `resolve`
-        // sentinel `locator` carries — look it up by that key so a built one is found.
+        // A `*:resolve` package's pin is keyed by its name and resolve command, not by the
+        // `resolve` sentinel `locator` carries — look it up by that key so a built one is found.
         let key = sandbox::inspect::prebuilt_pin_key(&pkg.backend, &pkg.name);
         let hits = sandbox::inspect::prebuilt_pin_trees(data_dir, &lockfile, &key)?;
         match hits.first() {

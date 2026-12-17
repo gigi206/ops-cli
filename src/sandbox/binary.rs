@@ -38,7 +38,7 @@ use std::io;
 use std::path::Path;
 
 /// A locked `binary:` package, keyed in the lock by its declared *locator* — the URL for a direct
-/// package, or `resolve:<name>` for a `binary:resolve` package, whose `url` is then the
+/// package, or [`prebuilt::resolve_key`] for a `binary:resolve` package, whose `url` is then the
 /// command-resolved download URL. See [`prebuilt::Pin`].
 #[cfg(test)]
 type BinaryPin = prebuilt::Pin;
@@ -56,7 +56,8 @@ fn lock_path(layout: &Layout, project_id: &str) -> std::path::PathBuf {
 }
 
 /// Read the per-project binary lock. A three-column line is a `binary:resolve` pin
-/// (`resolve:<name>` key, hash, the command-resolved URL); see [`prebuilt::pins`] for the format.
+/// ([`prebuilt::resolve_key`], hash, the command-resolved URL); see [`prebuilt::pins`] for the
+/// format.
 #[cfg(test)]
 fn pins(layout: &Layout, project_id: &str) -> BTreeMap<String, BinaryPin> {
     prebuilt::pins(layout, project_id, &prebuilt::lock_file(&Binary))

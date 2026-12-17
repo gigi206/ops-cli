@@ -833,9 +833,11 @@ fn equip_for_gc(prep: &Prepared) -> Result<crate::sandbox::projectstore::Project
     // command or touch the network. An unpinned package (never launched) has nothing built to keep,
     // so it is skipped rather than resolved.
     for kind in crate::sandbox::prebuilt::RESOLVE_ORDER {
-        for (name, _command) in kind.resolve_packages(&prep.cfg.packages) {
+        for (name, command) in kind.resolve_packages(&prep.cfg.packages) {
             let decor = crate::sandbox::prebuilt::decor_of(&prep.cfg.packages, &name);
-            match crate::sandbox::prebuilt::provision_resolve_pinned(kind, &ctx, &name, &decor) {
+            match crate::sandbox::prebuilt::provision_resolve_pinned(
+                kind, &ctx, &name, &command, &decor,
+            ) {
                 Ok(Some((_, root))) => packages.roots.push(root),
                 Ok(None) => {}
                 Err(e) => {

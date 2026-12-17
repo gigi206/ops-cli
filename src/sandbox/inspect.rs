@@ -522,10 +522,11 @@ pub(crate) fn prebuilt_lockfile(backend: &crate::config::Backend) -> Option<Stri
 }
 
 /// The key a prebuilt package's pin is stored under in its per-tree lock: the declared locator for a
-/// direct form (its URL / `github:` / `apt:` locator), or `resolve:<name>` for a `*:resolve` package
-/// — whose pin is keyed by name, not by the one-line `resolve` sentinel [`Backend::locator`](crate::config::Backend::locator) returns.
-/// So a built `deb:resolve` / `appimage:resolve` / `tarball:resolve` / `binary:resolve` package is
-/// found in its lock, not reported as un-built.
+/// direct form (its URL / `github:` / `apt:` locator), or the name and the resolve command of a
+/// `*:resolve` package, never the one-line `resolve` sentinel its
+/// [`Backend::locator`](crate::config::Backend::locator) is. So a built `deb:resolve` /
+/// `appimage:resolve` / `tarball:resolve` / `binary:resolve` package is found in its lock, not
+/// reported as un-built.
 ///
 /// Through [`super::prebuilt::resolve_key`], which is what the write side spells the key with, so
 /// the two cannot drift. Exhaustive for the same reason
@@ -535,10 +536,10 @@ pub(crate) fn prebuilt_lockfile(backend: &crate::config::Backend) -> Option<Stri
 pub(crate) fn prebuilt_pin_key(backend: &crate::config::Backend, name: &str) -> String {
     use crate::config::Backend;
     match backend {
-        Backend::TarballResolve { .. }
-        | Backend::DebResolve { .. }
-        | Backend::AppImageResolve { .. }
-        | Backend::BinaryResolve { .. } => super::prebuilt::resolve_key(name),
+        Backend::TarballResolve { command }
+        | Backend::DebResolve { command }
+        | Backend::AppImageResolve { command }
+        | Backend::BinaryResolve { command } => super::prebuilt::resolve_key(name, command),
         direct @ (Backend::Nix(_)
         | Backend::Mise(_)
         | Backend::Flake(_)
@@ -1508,7 +1509,7 @@ mod tests {
     }
 
     #[test]
-    fn prebuilt_pin_key_is_the_locator_for_a_direct_form_and_resolve_name_for_a_resolver() {
+    fn prebuilt_pin_key_is_the_key_the_lock_holds_for_every_form() {
         use crate::config::Backend;
         // A direct prebuilt looks its pin up by its declared locator (URL / github: / apt:).
         assert_eq!(
@@ -1519,15 +1520,44 @@ mod tests {
             prebuilt_pin_key(&Backend::AppImage("github:o/r".into()), "app"),
             "github:o/r"
         );
-        // A `*:resolve` package's pin is keyed `resolve:<name>` (not the `resolve` sentinel locator),
-        // so a built one is found in its lock instead of reported as un-built.
-        for backend in [
-            Backend::DebResolve { command: vec![] },
-            Backend::AppImageResolve { command: vec![] },
-            Backend::TarballResolve { command: vec![] },
-            Backend::BinaryResolve { command: vec![] },
-        ] {
-            assert_eq!(prebuilt_pin_key(&backend, "cursor"), "resolve:cursor");
+        // A `*:resolve` package's pin is keyed by its name and command (not the `resolve` sentinel
+        // locator), so a built one is found in its lock instead of reported as un-built. What the
+        // lock holds is what the backend's own `Kind` answers.
+        let command = vec!["print-url".to_string()];
+        let kinds: [(&dyn super::super::prebuilt::Kind, Backend); 4] = [
+            (
+                &super::super::deb::Deb,
+                Backend::DebResolve {
+                    command: command.clone(),
+                },
+            ),
+            (
+                &super::super::appimage::AppImage,
+                Backend::AppImageResolve {
+                    command: command.clone(),
+                },
+            ),
+            (
+                &super::super::tarball::Tarball,
+                Backend::TarballResolve {
+                    command: command.clone(),
+                },
+            ),
+            (
+                &super::super::binary::Binary,
+                Backend::BinaryResolve { command },
+            ),
+        ];
+        for (kind, backend) in kinds {
+            let key = prebuilt_pin_key(&backend, "cursor");
+            let package = crate::config::Package {
+                name: "cursor".to_string(),
+                backend,
+                state: crate::trust::TrustState::Trusted,
+                libs: Vec::new(),
+                main: String::new(),
+            };
+            assert_eq!(Some(key), kind.lock_key(&package), "{}", kind.name());
         }
     }
 

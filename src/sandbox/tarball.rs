@@ -45,8 +45,8 @@ use std::io;
 use std::path::Path;
 
 /// A locked `tarball:` package, keyed in the lock by its declared *locator* — the `.tar.gz` URL for
-/// a direct package, or `resolve:<name>` for a `tarball:resolve` package, whose `url` is then the
-/// command-resolved download URL. See [`prebuilt::Pin`].
+/// a direct package, or [`prebuilt::resolve_key`] for a `tarball:resolve` package, whose `url` is
+/// then the command-resolved download URL. See [`prebuilt::Pin`].
 #[cfg(test)]
 type TarballPin = prebuilt::Pin;
 
@@ -63,7 +63,8 @@ fn lock_path(layout: &Layout, project_id: &str) -> std::path::PathBuf {
 }
 
 /// Read the per-project tarball lock. A three-column line is a `tarball:resolve` pin
-/// (`resolve:<name>` key, hash, the command-resolved URL); see [`prebuilt::pins`] for the format.
+/// ([`prebuilt::resolve_key`], hash, the command-resolved URL); see [`prebuilt::pins`] for the
+/// format.
 #[cfg(test)]
 fn pins(layout: &Layout, project_id: &str) -> BTreeMap<String, TarballPin> {
     prebuilt::pins(layout, project_id, &prebuilt::lock_file(&Tarball))
@@ -585,9 +586,9 @@ mod tests {
         let data = TmpDir::new();
         let layout = Layout::under(data.path());
         let id = "projr";
-        // the lock key is `resolve:<name>`; the resolved url is the concrete versioned tarball, so
-        // key != url and the pin needs the third column.
-        let key = prebuilt::resolve_key("demo-app");
+        // the lock key names the package and its command; the resolved url is the concrete versioned
+        // tarball, so key != url and the pin needs the third column.
+        let key = prebuilt::resolve_key("demo-app", &["print-url".to_string()]);
         let concrete = "https://cdn.example.com/app/2.1.1-6123990880747520/linux-x64/App.tar.gz";
         let mut lock = BTreeMap::new();
         lock.insert(
@@ -602,7 +603,7 @@ mod tests {
         let raw = std::fs::read_to_string(lock_path(&layout, id)).unwrap();
         assert!(
             raw.contains(&format!("{key}\t{HASH}\t{concrete}\n")),
-            "a resolver pin keeps the three-column form (resolve:<name>, hash, resolved url):\n{raw}"
+            "a resolver pin keeps the three-column form (resolver key, hash, resolved url):\n{raw}"
         );
 
         let read = pins(&layout, id);
@@ -646,7 +647,7 @@ mod tests {
             vec![
                 tarball_pkg("a", "https://e/a.tar.gz", true),
                 tarball_pkg("evil", "https://e/evil.tar.gz", false), // untrusted: dropped
-                tarball_resolve_pkg("res", &["print-url"], true), // resolver form, key `resolve:res`
+                tarball_resolve_pkg("res", &["print-url"], true),    // resolver form
             ],
             vec![
                 (
@@ -670,7 +671,7 @@ mod tests {
             keys,
             vec![
                 "https://e/a.tar.gz".to_string(),
-                prebuilt::resolve_key("res"),
+                prebuilt::resolve_key("res", &["print-url".to_string()]),
                 "https://e/b.tar.gz".to_string(),
             ]
         );
@@ -697,7 +698,7 @@ mod tests {
             universe.contains("https://e/evil.tar.gz"),
             "a withheld-but-declared url must survive pruning"
         );
-        assert!(universe.contains(&prebuilt::resolve_key("badres")));
+        assert!(universe.contains(&prebuilt::resolve_key("badres", &["x".to_string()])));
         assert!(universe.contains("https://e/c.tar.gz"));
         // `withheld` counts every untrusted tarball package (both forms), across baseline and apps.
         assert_eq!(

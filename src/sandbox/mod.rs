@@ -202,11 +202,11 @@ pub(crate) use packages::flake_packages;
 /// The `mise:` tokens a set of packages equips, untrusted ones withheld. Re-exported so `sbx
 /// upgrade --app` can ask the same question the roll asks rather than a lookalike of its own.
 pub(crate) use packages::mise_packages;
+pub(crate) use prebuilt::prefetch_file;
 /// The one outcome type the three prebuilt backends share. `DebUpgrade` and its siblings are
 /// aliases of it, so a caller matching on outcomes names the variants through this — a `use` path
 /// resolves through modules, and an alias is not one.
-pub(crate) use prebuilt::Upgrade as PrebuiltUpgrade;
-pub(crate) use prebuilt::prefetch_file;
+pub(crate) use prebuilt::{Upgrade as PrebuiltUpgrade, shown_key as shown_prebuilt_key};
 pub(crate) use proclearn::Granularity as ProcGranularity;
 pub(crate) use projects::{
     projects_list, projects_rm, projects_show, rm_apply as projects_rm_apply,
