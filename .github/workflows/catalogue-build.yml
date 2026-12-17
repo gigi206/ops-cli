@@ -104,11 +104,26 @@ jobs:
         run: cargo build
 
       - name: Provision every app that carries a prebuilt package
-        env:
-          # Lifts the anonymous cap on the GitHub-backed locators and resolvers. Read only.
-          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
+
+          # GitHub answers sixty anonymous requests an hour to one address, and a runner shares its
+          # address. A GitHub-backed locator is read by the engine and a resolver runs in a hermetic
+          # cage: no token reaches either, so a spent quota reads as a package that does not build.
+          # Asking what is left costs nothing of it. An answer that cannot be read holds nothing up.
+          await_github_quota() {
+            local left reset pause
+            read -r left reset < <(curl -fsS --max-time 20 https://api.github.com/rate_limit \
+              | jq -r '.resources.core | "\(.remaining) \(.reset)"') || return 0
+            if [ "$left" -lt 10 ]; then
+              pause=$((reset - $(date +%s) + 5))
+              if [ "$pause" -gt 0 ]; then
+                echo "GitHub's anonymous quota is down to $left: waiting ${pause}s for the next hour"
+                sleep "$pause"
+              fi
+            fi
+          }
+
           sbx="$PWD/target/debug/sbx"
           root="$RUNNER_TEMP/sbx-catalogue"
           export XDG_DATA_HOME="$root/d" XDG_CONFIG_HOME="$root/c" XDG_STATE_HOME="$root/s"
@@ -128,6 +143,7 @@ jobs:
               continue
             fi
             checked=$((checked + 1))
+            await_github_quota
             echo "::group::$app"
             # The step's shell runs with `-e`, so the status is captured rather than left to end the
             # step: it is judged below, and only for a command-line agent.
