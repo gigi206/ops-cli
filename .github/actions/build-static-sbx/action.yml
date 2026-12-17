@@ -87,7 +87,7 @@ runs:
         fi
 
     - name: Install Rust (with the musl target)
-      uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+      uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
       with:
         targets: ${{ inputs.target }}
 
