@@ -96,8 +96,10 @@ installed, and the in-cage mise is kept off the project directory as it is for a
 `.sbx.toml`: neither an interactive shell, nor a shim, nor an `sbx mise` there reads them. The
 launch says so in a warning, and `sbx trust` puts them in effect. No `[env]` undoes it, your global
 config's included: a `MISE_IGNORED_CONFIG_PATHS` you set there is kept, with the project added to
-it. A tool named on the command line is another matter: [`sbx mise`](../cli/mise) installs it either
-way.
+it. The exception is a project whose path cannot go in that list (it is not UTF-8 text, holds a `:`
+or contains the cage's home): a key of yours that names one of its files outright, such as
+`MISE_GLOBAL_CONFIG_FILE`, still has mise read it. A tool named on the command line is another
+matter: [`sbx mise`](../cli/mise) installs it either way.
 
 ## `[tools]` vs `[packages]`
 
