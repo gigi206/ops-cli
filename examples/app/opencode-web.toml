@@ -22,8 +22,8 @@
 # Electron app). `opencode web` runs the SAME opencode server the desktop app wraps, but serves
 # its web UI over plain HTTP on the loopback instead of embedding a Chromium — so there is NO
 # Electron, NO `gui = "wayland"` hole, and no multi-minute in-cage build. It is the lightest way
-# to get the graphical opencode experience under sbx: the exact same `mise:opencode` binary as
-# the CLI profile, just launched with the `web` subcommand.
+# to get the graphical opencode experience under sbx: the exact same binary as the CLI profile,
+# from the same bundle, just launched with the `web` subcommand.
 #
 # HOW THE BROWSER REACHES IT. The cage runs in an empty network namespace (Model B), so a port
 # the server binds on the cage's `127.0.0.1` is NOT reachable from the host by default — that is

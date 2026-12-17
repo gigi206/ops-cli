@@ -22,31 +22,33 @@
 # `opencode-web` (the same server in your browser). opencode ships a native desktop app built with
 # Electron; on Linux upstream distributes it only as a `.deb`/`.rpm`, neither of which installs in
 # the hermetic cage. sbx packages it with the `deb:` backend.
-# This is the v1 line: GitHub Releases, where the `deb:github:` locator looks, only ever carry v1.
-# For the v2 line, see the `opencode-v2-desktop` profile and its bundle instead.
+# This is the v1 line, which upstream still publishes beside v2: an upgrade stays in it. For the v2
+# line, see the `opencode-v2-desktop` profile and its bundle instead.
 #
-# THE `deb:github:` BACKEND (no third party, tracks upstream automatically). The bundle names the
-# GitHub repo — `deb:github:anomalyco/opencode` — and sbx queries the repo's LATEST release, selects
-# its linux-amd64 `.deb` asset, resolves it to a content hash (asset URL and hash both pinned in the
-# per-project deb lock), and builds a generated derivation that `dpkg-deb -x`-unpacks it and
+# THE `deb:resolve` BACKEND (no third party, tracks upstream automatically). The bundle carries a
+# resolver that names the newest v1 release's `.deb` for this machine; sbx resolves it to a content
+# hash (asset URL and hash both pinned in the per-project deb lock), and builds a generated
+# derivation that `dpkg-deb -x`-unpacks it and
 # `autoPatchelfHook`s the Electron binaries against a curated library set — no bun, no from-source
 # build (opencode's own flake builds from source and needs a bun newer than nixpkgs ships, which
 # fails; a `.deb` sidesteps that entirely). The build is HOST-SIDE (like `nix:`), not in-cage: a
 # `.deb` runs no build script, so evaluating it host-side is safe, and the result is seeded into the
 # store and offline-reusable — no dependency on any community flake.
 #
-# Naming the REPO rather than upstream's `…/releases/latest/download/…` alias is what makes a warm
+# Naming a release rather than upstream's `…/releases/latest/download/…` alias is what makes a warm
 # launch stable: the pin records the release's VERSION-STAMPED asset URL, which never changes
 # content, so a new upstream release leaves your pinned build working (you stay on it until an
 # explicit upgrade). Pinning the moving `latest` alias instead makes every upstream release break
 # the next launch with a fixed-output hash mismatch, since the pinned hash no longer matches what
-# that URL now serves.
+# that URL now serves; and that alias serves v2.
 #
 # FIRST LAUNCH resolves the release asset (pinning URL + hash in the per-project deb lock) and builds
 # it host-side, pulling the Electron closure (hundreds of MiB) — a couple of minutes, over your host
 # network (the build does NOT use the cage allowlist). Later launches reuse the pinned build offline
-# and never query GitHub. `sbx upgrade --app opencode-desktop` re-queries the repo and rolls the pin forward
-# to the newest release (the rebuilt app lands at the next launch). No manual version bump.
+# and never run the resolver. `sbx upgrade --app opencode-desktop` re-runs it and rolls the pin
+# forward to the newest v1 release (the rebuilt app lands at the next launch). No manual version
+# bump. The app's own updater, which can also offer OpenCode 2, cannot replace it: sbx serves the
+# app from a read-only store.
 #
 # CA TRUST (why `--use-system-ca`). Under the allowlist sbx runs a TLS-terminating proxy with a
 # per-session CA. Electron/Chromium ignores the CA-file env vars sbx sets and trusts its own NSS

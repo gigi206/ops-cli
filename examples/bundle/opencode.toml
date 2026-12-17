@@ -13,8 +13,12 @@
 # egress, while the app keeps its own command, posture and BYOK choices. A test pins the two
 # artifacts together, so they cannot drift apart.
 #
-# This is the v1 line (`mise:opencode`, which only ever sees GitHub Releases). The v2 line lives
-# in the `opencode-v2` bundle, which rides `tarball:resolve` instead.
+# This is the v1 line, and `sbx upgrade` keeps it there. Upstream publishes v1 and v2 side by side
+# under one repository and one tool name, so a locator that follows the newest release
+# (`mise:opencode`, `mise:aqua:anomalyco/opencode`) installs v2, and a version written after it
+# (`…@1`) does not hold either: the roll moves a pin to the newest release, whatever its major.
+# The resolver below reads the version from npm instead, where v1 alone is published as
+# `opencode-ai`. The v2 line lives in the `opencode-v2` bundle.
 #
 # It carries no `cmd` and no posture: the consuming app keeps its own command, network mode,
 # `gui`/`gpu`/`audio`/`dbus`, limits and home scope. The egress entries below land in that app's
@@ -36,4 +40,36 @@ mute = [
 ]
 
 [packages]
-opencode = "mise:opencode"
+opencode = "tarball:resolve"
+
+# The `tarball:resolve` command for the `opencode` package above. sbx runs it in a hermetic sandbox
+# (its own base tools; the HOST network, because provisioning is host-side and an allowlist governs
+# runtime egress), captures the URL it prints, validates it is an https `.tar.gz`, and pins it with
+# its content hash, so `sbx upgrade` rolls the app forward. A warm launch reuses the pin offline
+# and never re-runs this.
+#
+# npm gives the version and the GitHub release of that version the program, an archive holding one
+# executable named `opencode`. The npm package itself is not what is installed: its install script
+# runs `node`, which this cage does not carry. A newest release that is not a v1 fails the resolve
+# by saying so rather than moving the agent to another line.
+#
+# ARCHITECTURE: x64 takes the `baseline` build (no AVX2 requirement, the same choice the vendor's
+# Homebrew formula makes); arm64 has no baseline variant. Anything else is refused by name.
+[tarball.opencode]
+resolve = [
+    "sh",
+    "-c",
+    '''
+case "$(uname -m)" in
+  x86_64) f=opencode-linux-x64-baseline.tar.gz ;;
+  aarch64) f=opencode-linux-arm64.tar.gz ;;
+  *) echo "opencode: the vendor publishes no $(uname -m) build" >&2; exit 1 ;;
+esac
+v=$(curl -fsSL https://registry.npmjs.org/opencode-ai/latest | jq -r .version)
+case "$v" in
+  1.*) ;;
+  *) echo "opencode: npm names no v1 release of opencode-ai as the newest: ${v:-no answer}" >&2; exit 1 ;;
+esac
+echo "https://github.com/anomalyco/opencode/releases/download/v$v/$f"
+''',
+]

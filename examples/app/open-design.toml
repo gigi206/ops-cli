@@ -22,7 +22,8 @@
 # `main` was on the first launch.  Refresh it for ONE launch with
 #     sbx app run open-design --env OPEN_DESIGN_SBX_UPDATE=1
 # which fetches `main`, hard-resets the checkout and re-installs the workspace.  (The OpenCode
-# engine below is a `mise:` package and DOES roll with `sbx upgrade mise` — the two are separate.)
+# engine below is a package of its bundle and DOES roll with `sbx upgrade --app open-design` — the
+# two are separate.)
 #
 # The web server listens on the cage's loopback.  `forward` is the deliberate, inbound-only bridge
 # that makes it available as http://127.0.0.1:17573 on the HOST; it does not expose the service to

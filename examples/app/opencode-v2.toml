@@ -17,18 +17,16 @@
 #     sbx net groups import examples/net-groups/npm-audit.toml
 #     sbx net groups import examples/net-groups/npm-jsr.toml
 #
-# This is the v2 line, beside the `opencode` profile (v1). Upstream publishes v2 outside GitHub
-# Releases (v2 tags carry no Release object; the binaries live on `opencode.ai/files/bin`), so no
-# `mise:` token can offer it: the bundle rides `tarball:resolve` against the vendor's own update
-# channel instead. The tool is equipped on the first launch in a project and pinned there, so a
-# later upstream release cannot change what runs under you; `sbx app upgrade opencode-v2`
-# advances that pin.
+# This is the v2 line, beside the `opencode` profile (v1), which upstream still publishes. The
+# bundle rides `tarball:resolve` against the vendor's own update channel, which names the current
+# v2. The tool is equipped on the first launch in a project and pinned there, so a later upstream
+# release cannot change what runs under you; `sbx app upgrade opencode-v2` advances that pin.
 #
 # V2 IS A NEW LINE, not a drop-in v1 bump: new plugin API, new server API contracts, and terminal
 # client config moving to a global `cli.json` (see `https://opencode.ai/v2/docs/migrate-v1`). Both
-# lines install a binary named `opencode` and read the same config locations, but each sbx app
-# equips in its own isolated home, so v1 and v2 coexist — keep `opencode` until v2 does what you
-# need, and do not point v1 at files converted to native v2 shapes.
+# lines read the same config locations, but each sbx app equips in its own isolated home, so v1 and
+# v2 coexist — keep `opencode` until v2 does what you need, and do not point v1 at files converted
+# to native v2 shapes. In this cage the command is `opencode-v2`.
 #
 # opencode is MULTI-PROVIDER, so its egress depends on the model you use. The
 # commented template below is set up for OpenRouter; for another provider change the
@@ -69,10 +67,10 @@ case "$f" in
     fi
     ;;
 esac
-exec opencode "$@"
+exec opencode-v2 "$@"
 ''',
     # `$0` placeholder: the arguments after `--` arrive as `$1 $2 …`.
-    "opencode",
+    "opencode-v2",
 ]
 
 # Your host opencode config, mounted read-write at its real absolute path. `binds` is a security

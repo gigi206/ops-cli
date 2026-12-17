@@ -1009,6 +1009,55 @@ fn every_shipped_bundle_declares_the_packages_its_row_names() {
 }
 
 #[test]
+fn no_two_shipped_files_resolve_one_package_name_to_different_programs() {
+    // A project keeps one pin per backend and package name (`resolve:<name>`), shared by every app
+    // launched in it. Two files that write the same name over different `resolve` commands share
+    // that pin, so the app launched second runs the program the first one resolved, without a
+    // word. Files that repeat the same command share it rightly.
+    let mut seen: std::collections::BTreeMap<(&str, String), (String, Vec<String>)> =
+        std::collections::BTreeMap::new();
+    let mut wrong = Vec::new();
+    for dir in ["examples/bundle", "examples/app"] {
+        for path in shipped_files(dir) {
+            let source = format!("{dir}/{}", path.file_name().unwrap().to_string_lossy());
+            let [tarball, deb, appimage, binary] = if dir == "examples/bundle" {
+                let b = shipped_bundle(&path);
+                [b.tarball, b.deb, b.appimage, b.binary]
+            } else {
+                let bytes = std::fs::read(&path).expect("read the profile");
+                let a =
+                    schema::parse_app(&bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                [a.tarball, a.deb, a.appimage, a.binary]
+            };
+            for (backend, tables) in [
+                ("tarball", tarball),
+                ("deb", deb),
+                ("appimage", appimage),
+                ("binary", binary),
+            ] {
+                for (name, table) in tables.into_iter().filter(|(_, t)| !t.resolve.is_empty()) {
+                    let (first, command) = seen
+                        .entry((backend, name.clone()))
+                        .or_insert_with(|| (source.clone(), table.resolve.clone()));
+                    if *command != table.resolve {
+                        wrong.push(format!("`{backend}:` package `{name}`: {first}, {source}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        seen.len() > 1,
+        "the catalogue carries fewer than two resolvers, so this guard now asserts nothing"
+    );
+    assert!(
+        wrong.is_empty(),
+        "these files give one package name to two resolve commands, so a project that runs both \
+         apps runs one program for the two of them — rename the package in one: {wrong:#?}"
+    );
+}
+
+#[test]
 fn every_shipped_resolver_table_is_named_in_the_bundles_table() {
     // The third column's last unwatched item. A `[tarball.<name>]`, `[deb.<name>]`,
     // `[appimage.<name>]` or `[binary.<name>]` table is what makes a prebuilt package rollable:

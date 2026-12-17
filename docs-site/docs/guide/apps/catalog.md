@@ -77,7 +77,7 @@ The common case: a CLI or TUI that runs in the terminal you launched it from.
 | `omp` | `mise:github:can1357/oh-my-pi` (a high-capability fork of Pi, this repo's `pi`) | provider-dependent (BYOK) |
 | `openclaude` | `nix:nodejs` (+ `mise:npm:@gitlawb/openclaude`) | provider-dependent (BYOK: OpenAI-compatible / Anthropic / Gemini) |
 | `openclaw` | `nix:nodejs` (+ `mise:npm:openclaw`) | `api.openai.com` (BYOK) |
-| `opencode` | `mise:opencode` | provider-dependent (BYOK) |
+| `opencode` | `tarball:resolve` (the newest v1 release) | provider-dependent (BYOK) |
 | `opencode-v2` | `tarball:resolve` (the vendor's update channel) | provider-dependent (BYOK) |
 | `openfox` | `nix:nodejs` (+ `mise:npm:openfox`) | **none**: a local LLM you point it at |
 | `pi` | `mise:aqua:earendil-works/pi` | provider-dependent (BYOK) |
@@ -124,10 +124,10 @@ every other entry here.
 | `hermes-desktop` | `flake:github:NousResearch/hermes-agent#desktop` (+ `nix:chromium`, `nix:nodejs`, …) | `openrouter.ai` (BYOK) |
 | `kiro` | `nix:kiro-cli.unwrapped` (+ `nix:chromium`) | `*.kiro.dev` (AWS/Kiro account) |
 | `kiro-desktop` | `tarball:resolve` (+ `nix:chromium`) | `app.kiro.dev` (AWS/Kiro account) |
-| `opencode-desktop` | `deb:github:anomalyco/opencode` | provider-dependent (BYOK) |
+| `opencode-desktop` | `deb:resolve` (the newest v1 release) | provider-dependent (BYOK) |
 | `opencode-v2-desktop` | `deb:resolve` (the vendor's update channel) | provider-dependent (BYOK) |
 | `openwork` | `appimage:resolve` (the public build, whose OpenCode engine ships inside the artifact as a sidecar) (+ `nix:chromium`) | provider-dependent (BYOK); an OpenWork Den account (`app.openworklabs.com`) is optional |
-| `orca-desktop` | `deb:github:stablyai/orca` (+ `nix:chromium`; interior pilot agent `opencode` via `mise:opencode`) | provider-dependent (BYOK); Orca hosts (`login.onorca.dev`, `relay.onorca.dev`) denied by default |
+| `orca-desktop` | `deb:github:stablyai/orca` (+ `nix:chromium`; interior pilot agent `opencode` via `tarball:resolve`) | provider-dependent (BYOK); Orca hosts (`login.onorca.dev`, `relay.onorca.dev`) denied by default |
 | `reasonix-desktop` | `deb:resolve` | `api.deepseek.com` (`DEEPSEEK_API_KEY`) |
 | `t3code` | `appimage:github:pingdotgg/t3code` (+ `nix:chromium`) | provider-dependent (BYOK) |
 | `traycer-desktop` | `deb:resolve` (the `desktop-v*` release track) | `authn`/`platform.traycer.ai` (Traycer account, device login); an orchestrator, it drives whichever agent you name in `use` |
@@ -145,7 +145,7 @@ port to your host loopback, and you open it in your own browser.
 | `hermes-webui` | `flake:github:nesquena/hermes-webui#default` (+ `flake:github:NousResearch/hermes-agent#default`, `nix:nodejs`, …) | `openrouter.ai` (BYOK) |
 | `odysseus` | `nix:git` (+ `nix:python312`, `nix:uv`, …) | multi-provider (BYOK), self-hosted workspace |
 | `open-design` | `nix:nodejs_24` (+ `nix:git`, `nix:python3`, …) | none directly: renders through the `opencode` bundle |
-| `opencode-web` | `mise:opencode` | provider-dependent (BYOK) |
+| `opencode-web` | `tarball:resolve` (the newest v1 release) | provider-dependent (BYOK) |
 
 Each profile gets its own persistent, isolated [`$HOME`](home), shared across projects by
 default (`home_scope = "global"`).

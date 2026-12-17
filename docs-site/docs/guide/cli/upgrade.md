@@ -85,7 +85,7 @@ sbx upgrade --dry-run — mise packages
   2 would roll: claude-code, codex.
 sbx upgrade --dry-run — deb packages
   deb:github:aaif-goose/goose: https://github.com/aaif-goose/goose/releases/download/v1.52.0/goose_1.52.0_amd64.deb → https://github.com/aaif-goose/goose/releases/download/v1.53.0/goose_1.53.0_amd64.deb — would roll forward (the new content is hashed when it is downloaded).
-  deb:github:anomalyco/opencode: same URL — whether its content changed is only known by downloading it.
+  deb:github:stablyai/orca: same URL — whether its content changed is only known by downloading it.
 sbx upgrade --dry-run — bundle install steps
   trae: carries an install step, which records no version — not checked.
 ```

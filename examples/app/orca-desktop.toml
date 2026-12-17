@@ -130,7 +130,7 @@ https = ["chromium", "--no-sandbox", "--ozone-platform=wayland", "--password-sto
 orca-desktop = "deb:github:stablyai/orca"
 # In-cage Chromium, the browser the `[open]` table routes sign-in links to.
 chromium = "nix:chromium"
-# The PILOT interior agent — the same `opencode` the CLI profile equips (`mise:opencode`) — comes
+# The PILOT interior agent — the same `opencode` the CLI profile equips — comes
 # from its bundle (`use` above), so `orca worktree create --agent opencode --prompt "…"` has
 # something to launch. Add other agent CLIs (claude-code, codex, …) by naming their bundles in
 # `use`; Orca resolves any installed TUI agent by name.

@@ -394,9 +394,9 @@ The 69 shipped bundles, and what each carries:
 | `omp` | 1 (`mise:`) | 1 egress entry | none |
 | `openclaude` | 2 (`mise:`, `nix:`) | 3 egress entries | `npm-audit`, `npm-jsr`, `npm-registry` |
 | `openclaw` | 2 (`mise:`, `nix:`) | 4 egress entries, 1 env var | `npm-audit`, `npm-jsr`, `npm-registry` |
-| `opencode` | 1 (`mise:`) | 5 egress entries | `models-catalog`, `npm-audit`, `npm-jsr`, `npm-registry` |
+| `opencode` | 1 (`tarball:`) | 5 egress entries, a `tarball:` resolver | `models-catalog`, `npm-audit`, `npm-jsr`, `npm-registry` |
 | `opencode-v2` | 1 (`tarball:`) | 5 egress entries, a `tarball:` resolver | `models-catalog`, `npm-audit`, `npm-jsr`, `npm-registry` |
-| `opencode-desktop` | 1 (`deb:`) | 7 egress entries | `chromium-spellcheck`, `models-catalog`, `npm-audit`, `npm-jsr`, `npm-runtime` |
+| `opencode-desktop` | 1 (`deb:`) | 7 egress entries, a `deb:` resolver | `chromium-spellcheck`, `models-catalog`, `npm-audit`, `npm-jsr`, `npm-runtime` |
 | `opencode-v2-desktop` | 1 (`deb:`) | 7 egress entries, a `deb:` resolver | `chromium-spellcheck`, `models-catalog`, `npm-audit`, `npm-jsr`, `npm-runtime` |
 | `openfox` | 2 (`mise:`, `nix:`) | an install step | none |
 | `openwork` | 1 (`appimage:`) | 14 egress entries, an `appimage:` resolver | `chromium-spellcheck`, `models-catalog`, `npm-audit`, `npm-jsr`, `npm-runtime` |

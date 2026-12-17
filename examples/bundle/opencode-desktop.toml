@@ -21,13 +21,14 @@
 # `gpu = true` to map a window at all, so a consuming profile that names this bundle without them
 # gets a package it cannot display.
 #
-# DISTINCT FROM THE `opencode` BUNDLE, deliberately. That one carries the CLI (`mise:opencode`);
-# this one carries the desktop artifact, a GitHub-release `.deb` whose version-stamped asset
-# `sbx upgrade` rolls forward. Both wrap the same opencode server, which is why their egress
-# is the same shape.
+# DISTINCT FROM THE `opencode` BUNDLE, deliberately. That one carries the CLI; this one carries the
+# desktop artifact, a GitHub-release `.deb` whose version-stamped asset `sbx upgrade` rolls
+# forward. Both wrap the same opencode server, which is why their egress is the same shape.
 #
-# This is the v1 line (`deb:github:`, which only ever sees GitHub Releases). The v2 line lives in
-# the `opencode-v2-desktop` bundle, which rides `deb:resolve` instead.
+# WHY A `deb:resolve` RESOLVER RATHER THAN THE `deb:github:` SHORTHAND, which would otherwise be the
+# obvious choice. That shorthand takes the repository's latest release, and upstream publishes v1
+# and v2 from one release stream, so it installs v2. This is the v1 line; the v2 line lives in the
+# `opencode-v2-desktop` bundle.
 #
 # NO PROVIDER KEY. opencode is multi-provider: the gateway path needs only the hosts below, and a
 # direct-provider (BYOK) posture is the consuming app's choice, so it opens that host and supplies
@@ -56,6 +57,36 @@ mute = [
 ]
 
 [packages]
-# Track the latest GitHub release's `.deb` for this machine's architecture automatically — the pin
-# is the release's version-stamped asset, rolled by `sbx upgrade`.
-opencode-desktop = "deb:github:anomalyco/opencode"
+# The newest v1 release's `.deb` for this machine's architecture: the pin is the release's
+# version-stamped asset, rolled by `sbx upgrade`.
+opencode-desktop = "deb:resolve"
+
+# The `deb:resolve` command for the package above. sbx runs it in a hermetic sandbox (its own base
+# tools; the HOST network, because provisioning is host-side and an allowlist governs runtime
+# egress), captures the URL it prints, validates it is an https `.deb`, and pins it with its content
+# hash. A warm launch reuses the pin offline and never re-runs this.
+#
+# The version comes from npm, where v1 alone is published as `opencode-ai`, at the version its
+# GitHub release carries; the `opencode` bundle reads the same one. A newest release that is not a
+# v1 fails the resolve by saying so rather than moving the app to another line.
+#
+# ARCHITECTURE: the release names the `.deb` by Debian architecture (`amd64`/`arm64`), so the
+# resolver maps `uname -m` onto it and refuses anything else by name.
+[deb.opencode-desktop]
+resolve = [
+    "sh",
+    "-c",
+    '''
+case "$(uname -m)" in
+  x86_64) a=amd64 ;;
+  aarch64) a=arm64 ;;
+  *) echo "opencode-desktop: the vendor publishes no $(uname -m) build" >&2; exit 1 ;;
+esac
+v=$(curl -fsSL https://registry.npmjs.org/opencode-ai/latest | jq -r .version)
+case "$v" in
+  1.*) ;;
+  *) echo "opencode-desktop: npm names no v1 release of opencode-ai as the newest: ${v:-no answer}" >&2; exit 1 ;;
+esac
+echo "https://github.com/anomalyco/opencode/releases/download/v$v/opencode-desktop-linux-$a.deb"
+''',
+]
