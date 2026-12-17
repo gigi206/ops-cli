@@ -388,7 +388,7 @@ pub(crate) struct MiseView {
 pub(crate) struct ToolsView {
     /// `nix:` tools — host-provisioned, gated by the mise file's trust.
     pub(crate) nix: Vec<NixToolView>,
-    /// Tools for another backend — auto-equipped in-cage by mise (so honored regardless of trust).
+    /// Tools for another backend — auto-equipped in-cage by mise, gated by the same trust.
     pub(crate) non_nix: Vec<NonNixToolView>,
     /// Malformed `nix:` tokens that cannot be resolved.
     pub(crate) malformed: Vec<String>,
@@ -409,8 +409,9 @@ pub(crate) struct NixToolView {
     pub(crate) withheld_reason: Option<String>,
 }
 
-/// A non-`nix:` tool a mise file declares. `equipped` is false when the network posture is
-/// `none`, which prevents the in-cage fetch.
+/// A non-`nix:` tool a mise file declares. `equipped` is false when the file is withheld, for the
+/// reason its [`MiseView`] carries, and when the network posture is `none`, which prevents the
+/// in-cage fetch.
 #[derive(Serialize)]
 pub(crate) struct NonNixToolView {
     pub(crate) token: String,
@@ -1441,7 +1442,8 @@ fn flake_pinned_rev(backend: &Backend, flake_pins: &BTreeMap<String, String>) ->
 }
 
 /// Project the tools a mise file declares: `nix:` tools carry the file's trust verdict; a
-/// non-`nix:` tool is equipped in-cage unless `network = "none"` prevents the fetch.
+/// non-`nix:` tool is equipped in-cage when the file is trusted, unless `network = "none"` prevents
+/// the fetch.
 fn tools_view(m: &super::MiseConfig, resolved: &Resolved) -> ToolsView {
     let declared = sandbox::parse_nix_tools(&m.files);
     let trusted = m.state == TrustState::Trusted;
@@ -1465,7 +1467,7 @@ fn tools_view(m: &super::MiseConfig, resolved: &Resolved) -> ToolsView {
             .map(|t| NonNixToolView {
                 token: t.token.clone(),
                 version: t.version.clone(),
-                equipped: !net_none,
+                equipped: trusted && !net_none,
             })
             .collect(),
         malformed: declared.malformed.clone(),
@@ -2690,6 +2692,41 @@ mod tests {
         assert_eq!(app_limits["memory_max"], "8G");
         assert_eq!(app_limits["memory_high"], serde_json::Value::Null);
         assert_eq!(app_limits["tasks_max"], serde_json::Value::Null);
+    }
+
+    /// A tool of the project's mise file is equipped when the file is trusted and the network can
+    /// fetch it, whichever backend it names and whatever else is declared beside it.
+    #[test]
+    fn a_mise_tool_is_equipped_for_a_trusted_file_with_a_network_alone() {
+        use crate::config::MiseConfig;
+        for (state, network, want) in [
+            (TrustState::Trusted, NetworkPolicy::Shared, true),
+            (TrustState::Trusted, NetworkPolicy::Isolated, false),
+            (TrustState::Untrusted, NetworkPolicy::Shared, false),
+            (TrustState::Changed, NetworkPolicy::Shared, false),
+            (TrustState::Untrusted, NetworkPolicy::Isolated, false),
+        ] {
+            let mut resolved = crate::testutil::resolved_channels(None, None);
+            resolved.network = network;
+            let mise = MiseConfig {
+                name: "mise.toml".into(),
+                state,
+                files: vec![(
+                    "mise.toml".to_string(),
+                    b"[tools]\nnode = \"20\"\n\"nix:jq\" = \"1.7\"\n".to_vec(),
+                )],
+            };
+            let view = tools_view(&mise, &resolved);
+            let case = format!("{state:?}, {:?}", resolved.network);
+            let equipped: Vec<(&str, bool)> = view
+                .non_nix
+                .iter()
+                .map(|tool| (tool.token.as_str(), tool.equipped))
+                .collect();
+            assert_eq!(equipped, [("node", want)], "{case}");
+            let trusted: Vec<bool> = view.nix.iter().map(|tool| tool.trusted).collect();
+            assert_eq!(trusted, [state == TrustState::Trusted], "{case}");
+        }
     }
 
     /// A `flake:` package's pinned revision surfaces in its view, looked up by the package locator

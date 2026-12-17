@@ -150,10 +150,14 @@ fn mise_section(mise: Option<&config::view::MiseView>, pal: &style::Palette) -> 
     o
 }
 
-/// The tools that mise file declares — parsed only. `nix:` tools carry the file's trust; a
-/// non-`nix:` tool is equipped in-cage (so honored regardless of trust) unless `network = "none"`
-/// prevents the fetch; a malformed `nix:` token is shown so it is not silently absent.
-fn tools_section(tools: &config::view::ToolsView, pal: &style::Palette) -> Option<String> {
+/// The tools that mise file declares — parsed only. Every tool waits on the file's trust, `mise`'s
+/// verdict; a non-`nix:` tool is then equipped in-cage unless `network = "none"` prevents the
+/// fetch; a malformed `nix:` token is shown so it is not silently absent.
+fn tools_section(
+    tools: &config::view::ToolsView,
+    mise: Option<&config::view::MiseView>,
+    pal: &style::Palette,
+) -> Option<String> {
     use std::fmt::Write as _;
     if tools.is_empty() {
         return None;
@@ -175,8 +179,15 @@ fn tools_section(tools: &config::view::ToolsView, pal: &style::Palette) -> Optio
             }
         }
     }
+    let withheld = mise.and_then(|m| m.withheld_reason.as_deref());
     for t in &tools.non_nix {
-        if t.equipped {
+        if let Some(reason) = withheld {
+            let _ = writeln!(
+                o,
+                "    {n}{}{r} = {}  {warn}(withheld: {reason}){r}",
+                t.token, t.version
+            );
+        } else if t.equipped {
             let _ = writeln!(
                 o,
                 "    {n}{}{r} = {}  {dim}(equipped in-cage via mise){r}",
@@ -1442,7 +1453,7 @@ pub(super) fn render_config(
     }
     o.push_str(&packages_section(&view.packages, pal));
     o.push_str(&mise_section(view.mise.as_ref(), pal));
-    if let Some(s) = tools_section(&view.tools, pal) {
+    if let Some(s) = tools_section(&view.tools, view.mise.as_ref(), pal) {
         o.push_str(&s);
     }
     o.push_str(&channels_section(view, pal));
@@ -2632,6 +2643,42 @@ mod tests {
             out.matches("      limits:").count(),
             1,
             "only the tuning app shows a limits line:\n{out}"
+        );
+    }
+
+    /// A tool of a withheld mise file is said to be withheld, for the file's own reason, and one of
+    /// a trusted file to be equipped or to lack the network. The reason goes before the network: a
+    /// tool that is both is not equipped by opening it.
+    #[test]
+    fn a_tool_of_a_withheld_mise_file_is_not_said_to_be_equipped() {
+        use config::view::{MiseView, NonNixToolView, ToolsView};
+        let p = style::Palette::plain();
+        let row = |withheld: Option<&str>, equipped: bool| {
+            let mise = MiseView {
+                name: "mise.toml".into(),
+                trusted: withheld.is_none(),
+                withheld_reason: withheld.map(str::to_string),
+            };
+            let tools = ToolsView {
+                non_nix: vec![NonNixToolView {
+                    token: "node".into(),
+                    version: "20".into(),
+                    equipped,
+                }],
+                ..ToolsView::default()
+            };
+            tools_section(&tools, Some(&mise), &p).expect("one tool")
+        };
+        let reason = "untrusted — run `sbx trust`";
+        let withheld = format!("  tools:\n    node = 20  (withheld: {reason})\n");
+        assert_eq!(row(Some(reason), false), withheld);
+        assert_eq!(
+            row(None, true),
+            "  tools:\n    node = 20  (equipped in-cage via mise)\n"
+        );
+        assert_eq!(
+            row(None, false),
+            "  tools:\n    node = 20  (needs network — not equipped under `network = \"none\"`)\n"
         );
     }
 
