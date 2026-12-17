@@ -460,17 +460,18 @@ static OPENAT2_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 ///
 /// Returns the errno the cage's own open would have met, so the caller has an answer either way.
 pub(super) fn probe_in_cage_root(pid: u32, absolute: &Path) -> Result<libc::c_int, libc::c_int> {
+    use std::os::unix::ffi::OsStrExt;
     if OPENAT2_UNAVAILABLE.load(Ordering::Relaxed) {
         return Err(libc::ENOSYS);
     }
     // `/proc/<pid>/fd/<n>` is rendered by the kernel against *this* process's root, so a target it
     // cannot name from there comes back marked rather than absolute — and a path that is not
     // absolute is not one this walk can start from.
-    let Some(rest) = absolute.to_str().and_then(|p| p.strip_prefix('/')) else {
+    let Some(rest) = absolute.as_os_str().as_bytes().strip_prefix(b"/") else {
         return Err(libc::ENOENT);
     };
     // An empty remainder names the root itself, which `openat2` spells `.`.
-    let rest = if rest.is_empty() { "." } else { rest };
+    let rest = if rest.is_empty() { b"." } else { rest };
     let (Ok(cstart), Ok(crest)) = (
         std::ffi::CString::new(format!("/proc/{pid}/root")),
         std::ffi::CString::new(rest),

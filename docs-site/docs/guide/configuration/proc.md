@@ -124,7 +124,12 @@ guardrail rather than a full containment boundary:
   ends, so a policy that decided nothing by name says so instead of reading like a run in which
   nothing needed refusing. Where sbx is allowed to read the process but the name sits in memory
   its read does not reach, `memfd_secret` memory for instance, the call is refused with `EFAULT`
-  instead of given the default, because the kernel itself reads that name.
+  instead of given the default, because the kernel itself reads that name. A path that sbx reads
+  and that is not UTF-8 text is refused as well, under `ask` and under `enforce` with at least one
+  rule: no rule can be matched against such a name, and a cage makes one with a single `mkdir`.
+  Under `ask` it is refused without being put to you. `sbx proc logs` shows it with each such byte
+  written `\xNN`. The cost falls on a project kept in a directory whose name is not UTF-8: a
+  program in it is refused by its absolute path and still runs by a relative one.
 
 So the cage's real confidentiality/integrity boundaries stay what they always were: confinement by
 absence (a secret that isn't mounted can't be read) and the [network allowlist](network). The store
@@ -187,11 +192,12 @@ Three more things follow, and all are deliberate:
   kernel without `openat2` (before 5.6) no entry can be told from one the cage covered, so a path
   through `self` or `thread-self`, `/dev/stdin` among them, is refused. A name the cage cannot be
   asked about is refused: one that crosses a link the confined lookup will not follow. The cost: an
-  execute-only file does not run under an exec policy, however it is spelled. Two shapes are not
+  execute-only file does not run under an exec policy, however it is spelled. Three shapes are not
   caught in a cage with a pid namespace of its own: a relative symlink leading to one into
-  `/proc/self`, and a `self` met in a procfs other than the cage's `/proc`, whether one the cage
-  mounted again or one that a link from a covered `/proc` leads to. Both are answered as absent, and
-  the script behind them runs with its `#!` line undecided.
+  `/proc/self`, a symlink into `/proc/self` whose target is not UTF-8 text, and a `self` met in a
+  procfs other than the cage's `/proc`, whether one the cage mounted again or one that a link from a
+  covered `/proc` leads to. All are answered as absent, and the script behind them runs with its
+  `#!` line undecided.
 - **A `binfmt_misc` handler.** A handler registered for `.jar`, `.py`, a wine binary or a
   foreign-architecture executable makes the kernel run an interpreter that nothing in the file
   names. sbx reads the registered handlers instead of the file, once per launch, and decides the

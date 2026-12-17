@@ -241,32 +241,45 @@ pub(super) fn read_path_bytes(
     })
 }
 
-/// The same read, as a name this supervisor can carry — or `None` where it cannot. Bytes with no
-/// NUL among them come back as the errno the kernel fails the call with, as from
-/// [`read_path_bytes`].
+/// What a supervisor could make of the path a notified exec carries ([`read_exec_path`]).
 ///
-/// `from_utf8` and not `from_utf8_lossy`, for the reason [`super::caller_chain`] gives about the program
-/// that issued the call: a Linux path is bytes and every byte the encoding cannot carry becomes the
-/// same replacement character, so what came back was a **different name** from the one the cage
-/// wrote. That name was then matched against the policy, and — under the open lens — resolved,
-/// scanned, served and created: measured, an `open` of a file whose name carries one non-UTF-8 byte
-/// had the supervisor walk to a path that does not exist, and a *creating* one of the same shape
-/// would have made a file under the substituted name and handed the cage its descriptor. A name
-/// that cannot be carried is not a name, and joins the reads that did not work.
+/// The failures are answered differently, which is why they are told apart, as
+/// [`super::open_lens::OpenName`] tells them apart for an open.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ExecName {
+    /// A name this supervisor can carry, and so can match against the policy. Empty where the
+    /// target is named by its descriptor.
+    Named(String),
+    /// The path was read and is no UTF-8 text, so it is a name no rule can be matched against.
+    Unnameable(Vec<u8>),
+    /// Bytes with no NUL in reach, or memory opened and not read at all, and the errno the kernel
+    /// fails such a call with ([`read_path_bytes`]).
+    Unterminated(libc::c_int),
+    /// This supervisor may not read the target's memory, or the target left its call.
+    Unreadable,
+}
+
+/// The same read, as a name this supervisor can carry where there is one.
 ///
-/// Carrying the bytes end to end would be better still — such a path would then be scanned like any
-/// other rather than refused — but it is the whole resolution chain (`open_target_path`,
-/// `cage_spelling`, `splice_first_link`, `serve_creation`) plus the `String` keys
-/// [`crate::proc_policy::ProcPolicy`] matches on, and this is the half that stops a wrong file
-/// being acted on.
-pub(super) fn read_exec_path(
-    pid: u32,
-    addr: u64,
-    notif: Option<(libc::c_int, u64)>,
-) -> Option<Result<String, libc::c_int>> {
-    match read_path_bytes(pid, addr, notif)? {
-        Ok(bytes) => String::from_utf8(bytes).ok().map(Ok),
-        Err(errno) => Some(Err(errno)),
+/// `from_utf8` and not `from_utf8_lossy`, for the reason [`super::caller_chain`] gives about the
+/// program that issued the call: a Linux path is bytes and every byte the encoding cannot carry
+/// becomes the same replacement character, which makes a **different name** of the one the cage
+/// wrote, for the policy to match and the ring to record.
+///
+/// Such a name is told from a read that did not work, because unlike one it is the cage's own
+/// choosing: a directory whose name carries one such byte costs it a `mkdir`, and
+/// `<that directory>/../bin/sh` then names the shell the kernel runs. Carrying the bytes end to end
+/// would have it decided like any other, and takes the whole resolution chain (`open_target_path`,
+/// `cage_spelling`, `splice_first_link`) plus the `String` keys
+/// [`crate::proc_policy::ProcPolicy`] matches on.
+pub(super) fn read_exec_path(pid: u32, addr: u64, notif: Option<(libc::c_int, u64)>) -> ExecName {
+    match read_path_bytes(pid, addr, notif) {
+        Some(Ok(bytes)) => match String::from_utf8(bytes) {
+            Ok(name) => ExecName::Named(name),
+            Err(not_text) => ExecName::Unnameable(not_text.into_bytes()),
+        },
+        Some(Err(errno)) => ExecName::Unterminated(errno),
+        None => ExecName::Unreadable,
     }
 }
 
@@ -379,8 +392,8 @@ pub(super) fn open_args(nr: libc::c_int, args: &[u64; 6]) -> Option<(libc::c_int
 /// The shim notifies on **both** exec forms (`proc-shim`'s filter names `execve` and `execveat`),
 /// and they do not agree on argument order: `execve(path, argv, envp)` leads with the path, while
 /// `execveat(dirfd, path, argv, envp, flags)` leads with a descriptor. Reading the path from the
-/// wrong register does not merely scan an unrelated address here — it makes the target unnameable,
-/// and an unnameable target is decided by [`crate::proc_policy::ProcPolicy::unmatched`], which
+/// wrong register does not merely scan an unrelated address here — it leaves the target unread,
+/// and an unread target is decided by [`crate::proc_policy::ProcPolicy::unmatched`], which
 /// under the shipped `enforce` denylist is `Allow`. Every `execveat` therefore used to walk past a
 /// `deny` rule that named it. The mapping is explicit and unit-tested rather than inferred at the
 /// call site.

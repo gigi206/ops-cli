@@ -186,7 +186,7 @@ use notify::{
 use open_lens::{CageMounts, OpenLens, handle_open, probe_and_vouch, probe_in_cage_root};
 use pending::SWEEP_EVERY;
 use report::{Undecidable, unmatched_word};
-use target::{exec_args, exec_argv_arg, open_args, read_argv, read_exec_path};
+use target::{ExecName, exec_args, exec_argv_arg, open_args, read_argv, read_exec_path};
 
 /// Where the exec shim is bound read-only inside the cage, and where the notification handoff
 /// socket appears. Both under `/opt/sbx`, beside the egress CA — a path the cage cannot reach outside
@@ -538,16 +538,17 @@ fn shebang_chain(path: &str, chain: &[String]) -> String {
 /// to record for it.
 ///
 /// The verdict and the record travel together because one read produces both: a target this
-/// supervisor may not read, one that left its call, or one whose name it cannot carry
-/// ([`read_exec_path`]) is decided by the mode's default and recorded as `<unreadable>`, and
-/// splitting them across two reads would let a supervisor record a decision it did not take.
+/// supervisor may not read, or one that left its call, is decided by the mode's default and
+/// recorded as `<unreadable>`, and splitting them across two reads would let a supervisor record a
+/// decision it did not take.
 ///
 /// The fallback is deliberate and stays: one that refused every target it could not read would
 /// brick a whole cage on a single process reaped mid-decision. It does not reach memory this
 /// supervisor opened and could not read while the target is still parked, which [`read_exec_path`]
 /// answers as a pathname the kernel faults on: taking the default there would let a cage hide the
-/// name it executes in memory only the kernel's copy reads. What the fallback must not be is
-/// unremarked, so the read that did not work is counted here — at the read, where the failure is
+/// name it executes in memory only the kernel's copy reads. Nor does it reach a name that was read
+/// and is no text, which the cage chooses as freely ([`unnameable`]). What the fallback must not be
+/// is unremarked, so the read that did not work is counted here — at the read, where the failure is
 /// known — and the first of them is said out loud.
 fn exec_verdict(
     cx: &Deciding<'_>,
@@ -562,7 +563,7 @@ fn exec_verdict(
         // Not a path, or not one this supervisor could read from a target still parked: refused
         // with the errno the kernel fails it with, rather than decided under bytes that name
         // nothing or taken to the mode's default like a read that did not work.
-        Some(Err(errno)) => {
+        ExecName::Unterminated(errno) => {
             return Decided {
                 verdict: Verdict::Deny,
                 shown: "<unterminated>".to_string(),
@@ -570,7 +571,11 @@ fn exec_verdict(
                 because: Because::Unterminated(errno),
             };
         }
-        read => read.and_then(Result::ok),
+        ExecName::Unnameable(name) => {
+            return unnameable(cx, &name, || unnameable_errno(pid, &name));
+        }
+        ExecName::Named(name) => Some(name),
+        ExecName::Unreadable => None,
     };
     // Whether the target is named by the **descriptor** rather than by a path the syscall carried.
     // It changes how the file is reached below: an object with no name of its own -- a `memfd`, a
@@ -583,25 +588,29 @@ fn exec_verdict(
     // directory, refused as an unreadable script. Such a call takes the mode's default, with the
     // rest of the reads that did not work.
     let by_descriptor = read.as_deref() == Some("") && dirfd != libc::AT_FDCWD;
-    let named = read
-        .filter(|p| !p.is_empty())
+    let named = if by_descriptor {
         // `execveat(fd, "", …, AT_EMPTY_PATH)` names its target by the descriptor and passes an
         // empty pathname — which is exactly what glibc's `fexecve` issues, so this is the ordinary
         // shape rather than an exotic one. The descriptor's own `/proc` link is the program, read in
         // the target's namespace like every other path here, so the policy gets a name to match
         // instead of the mode's unmatched default.
-        .or_else(|| {
-            by_descriptor
-                .then(|| std::fs::read_link(format!("/proc/{pid}/fd/{dirfd}")).ok())
-                .flatten()
-                // `into_string` and not `to_string_lossy`, for the reason [`read_exec_path`] gives
-                // about the path beside it: a link whose bytes no name can carry would arrive here
-                // with each of them replaced, and the policy would decide — and the ring record —
-                // a program that is not the one behind the descriptor.
-                .and_then(|p| p.into_os_string().into_string().ok())
-                .filter(|p| !p.is_empty())
-        });
-    if let Some(written) = named {
+        let link = std::fs::read_link(format!("/proc/{pid}/fd/{dirfd}"));
+        // `into_string` and not `to_string_lossy`, for the reason [`read_exec_path`] gives about
+        // the path beside it: a link whose bytes no name can carry would arrive here with each of
+        // them replaced, and the policy would decide — and the ring record — a program that is not
+        // the one behind the descriptor.
+        match link.map(|link| link.into_os_string().into_string()) {
+            Ok(Ok(link)) => Some(link),
+            // What a descriptor holds is there, whatever its link reads.
+            Ok(Err(link)) => {
+                return unnameable(cx, link.as_encoded_bytes(), || libc::EPERM);
+            }
+            Err(_) => None,
+        }
+    } else {
+        read
+    };
+    if let Some(written) = named.filter(|name| !name.is_empty()) {
         // Folded before either the decision or the record is taken from it: the policy's own gate
         // folds what it matches, and this is what keeps the ring — the run's account of what was
         // decided — showing the same path the rules were read against, rather than the one a cage
@@ -659,7 +668,7 @@ fn exec_verdict(
         // content lens armed builds an `enforce` denylist with nothing on it, and there a refusal
         // formed on an unreadable file would stop a program no rule speaks about. Skipped too when
         // the path's own verdict is already `deny`, where no stricter answer exists.
-        if verdict != Verdict::Deny && (!cx.policy.governs_nothing() || cx.overlay.has_rules()) {
+        if verdict != Verdict::Deny && cx.governs() {
             match exec_head(cx.mounts, pid, dirfd, &written, by_descriptor, notif) {
                 Ok(head) => match crate::proc_policy::shebang_interpreter(&head) {
                     // Not a script -- but a `binfmt_misc` handler may still run an interpreter
@@ -820,6 +829,46 @@ fn exec_verdict(
     }
 }
 
+/// Decide an exec whose name was read and is no text, so is a name no rule can be matched against.
+///
+/// Refused wherever a rule could have spoken about it, under `ask` too: what a person would be
+/// asked about is a name they can answer with no rule. Allowed where no rule exists, as everything
+/// is there ([`Deciding::governs`]). Neither is counted with the targets that could not be read,
+/// whose total says the mode's default decided them for want of a read.
+///
+/// `refused_with` gives the errno, asked only of a refusal.
+fn unnameable(
+    cx: &Deciding<'_>,
+    name: &[u8],
+    refused_with: impl FnOnce() -> libc::c_int,
+) -> Decided {
+    let shown = spelled_out(name);
+    let (verdict, because) = if cx.governs() {
+        (Verdict::Deny, Because::Unnameable(refused_with()))
+    } else {
+        (Verdict::Allow, Because::Policy)
+    };
+    Decided {
+        verdict,
+        probed: shown.clone(),
+        shown,
+        because,
+    }
+}
+
+/// `name` with each byte that is no UTF-8 text written `\xNN`, for a record that has to say which
+/// name it was: one replacement character for all of them would make one name of two.
+fn spelled_out(name: &[u8]) -> String {
+    let mut shown = String::with_capacity(name.len());
+    for chunk in name.utf8_chunks() {
+        shown.push_str(chunk.valid());
+        for byte in chunk.invalid() {
+            shown.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    shown
+}
+
 /// Decide one exec target against the policy folded with the live overlay — and, on a learning run,
 /// record the target.
 ///
@@ -956,6 +1005,9 @@ enum Because {
     /// The target is a script, or is a file this supervisor could reach and not read, so the
     /// interpreter the kernel would run inside the same syscall could not be named.
     UnreadableShebang,
+    /// The name was read and is no text, so no rule could be matched against it ([`unnameable`]),
+    /// and the errno its refusal answers with ([`unnameable_errno`]).
+    Unnameable(libc::c_int),
     /// The `#!` chain goes on past [`SHEBANG_HOPS`] interpreters. The kernel refuses such an
     /// `execve` with `ELOOP`, and the refusal answers with that errno so the cage reads the
     /// kernel's own reason.
@@ -1197,6 +1249,15 @@ struct Deciding<'a> {
     /// probe per decided target, which is the price of not learning a rule about a file that was
     /// never there, and which an ordinary launch has no reason to pay.
     learn: Option<&'a crate::sandbox::proclearn::Learned>,
+}
+
+impl Deciding<'_> {
+    /// Whether any rule, the policy's or the live overlay's, could refuse an exec. Where none
+    /// could, a refusal formed on what could not be established would stop a program no rule
+    /// speaks about ([`ProcPolicy::governs_nothing`]).
+    fn governs(&self) -> bool {
+        !self.policy.governs_nothing() || self.overlay.has_rules()
+    }
 }
 
 /// The supervisor thread: wait (with a stop-checking poll) for the shim's one connection, receive the
@@ -1441,7 +1502,8 @@ fn recv_ends_supervision(e: libc::c_int) -> bool {
 /// Decide one notified `execve` and answer it. The path is read from the parked target's memory; a
 /// path this supervisor may not read (an anomaly under the ancestor invariant) is treated as
 /// unmatched — never a silent deny that could brick the whole cage, and never a silent allow of a
-/// named `deny` — while one in memory it opened and could not read is refused ([`exec_verdict`]).
+/// named `deny` — while one in memory it opened and could not read is refused, and so is one it
+/// read that is no text ([`exec_verdict`]).
 fn handle_notif(notif_fd: libc::c_int, req: &libc::seccomp_notif, cx: &Deciding<'_>) {
     // A live notification, asked before any of the target's `/proc` is read. This one is an
     // early-out — it saves the work when the target is already gone. The *guard* against reading a
@@ -1541,7 +1603,7 @@ fn handle_notif(notif_fd: libc::c_int, req: &libc::seccomp_notif, cx: &Deciding<
 fn deny_errno(because: Because, pid: u32, probed: &str) -> libc::c_int {
     match because {
         Because::ShebangTooDeep => libc::ELOOP,
-        Because::Unterminated(errno) => errno,
+        Because::Unterminated(errno) | Because::Unnameable(errno) => errno,
         Because::Policy | Because::UnreadableLoaderArgv | Because::UnreadableShebang => {
             refusal_errno(pid, probed)
         }
@@ -1562,6 +1624,9 @@ fn refusal_detail(because: Because, by: &str) -> Option<String> {
              interpreter a `#!` line may name could not be decided — and a file this sandbox can \
              reach without reading runs its interpreter all the same, so it was refused rather than \
              run"
+            .to_string(),
+        Because::Unnameable(_) => "the name of this program is not UTF-8 text, so no rule of the \
+             exec policy could be matched against it, and it was refused rather than run"
             .to_string(),
         Because::ShebangTooDeep => format!(
             "this file's `#!` chain names more than {SHEBANG_HOPS} interpreters in turn, which the \
@@ -1695,7 +1760,30 @@ fn refusal_errno(pid: u32, path: &str) -> libc::c_int {
     let Ok(path) = cage_spelling(pid, libc::AT_FDCWD, path) else {
         return libc::EPERM;
     };
-    match probe_in_cage_root(pid, Path::new(path.as_ref())) {
+    errno_in_cage_root(pid, Path::new(path.as_ref()))
+}
+
+/// [`refusal_errno`] for a path that is no text, which the rewriting of `self` cannot carry.
+///
+/// A path naming `self` or `thread-self` therefore takes the stricter answer without being walked:
+/// a walk made from here finds nothing behind either in a cage with a pid namespace of its own, and
+/// would answer an absence for a program that is there. A link that leads to one is not looked for,
+/// and what it hides is refused as an absence.
+fn unnameable_errno(pid: u32, path: &[u8]) -> libc::c_int {
+    use std::os::unix::ffi::OsStrExt;
+    let names_the_caller = path
+        .split(|&byte| byte == b'/')
+        .any(|component| matches!(component, b"self" | b"thread-self"));
+    if !path.starts_with(b"/") || names_the_caller {
+        return libc::EPERM;
+    }
+    errno_in_cage_root(pid, Path::new(std::ffi::OsStr::from_bytes(path)))
+}
+
+/// The errno a refusal of `absolute` answers with, from whether the cage's root holds it
+/// ([`refusal_errno`]).
+fn errno_in_cage_root(pid: u32, absolute: &Path) -> libc::c_int {
+    match probe_in_cage_root(pid, absolute) {
         Ok(fd) => {
             // SAFETY: fd is this call's own descriptor, returned by the probe and closed once.
             // Nothing is read through it -- the question was whether it could be opened at all.

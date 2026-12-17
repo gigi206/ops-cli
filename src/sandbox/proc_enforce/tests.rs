@@ -2306,7 +2306,7 @@ fn a_target_named_in_bytes_no_name_can_carry_is_not_read_as_a_name_with_them_rep
     let good = b"/usr/bin/env\0";
     assert_eq!(
         read_exec_path(me, good.as_ptr() as u64, None),
-        Some(Ok("/usr/bin/env".to_string())),
+        ExecName::Named("/usr/bin/env".to_string()),
         "a path that is a name is still read as one"
     );
 
@@ -2315,14 +2315,9 @@ fn a_target_named_in_bytes_no_name_can_carry_is_not_read_as_a_name_with_them_rep
     let odd = b"/tmp/caf\xe9\0";
     assert_eq!(
         read_exec_path(me, odd.as_ptr() as u64, None),
-        None,
+        ExecName::Unnameable(b"/tmp/caf\xe9".to_vec()),
         "a lossy read answers the same path with a replacement character in it, which names a \
-         different file — and the lens would resolve, scan, serve and create under it"
-    );
-    assert_eq!(
-        read_path_bytes(me, odd.as_ptr() as u64, None),
-        Some(Ok(b"/tmp/caf\xe9".to_vec())),
-        "the bytes are readable, so this is the conversion refusing and not the read failing"
+         different file — and a target left unread takes the mode's default"
     );
 }
 
@@ -2759,7 +2754,7 @@ fn a_path_with_no_nul_in_reach_reads_as_the_errno_the_kernel_fails_it_with() {
     );
     assert_eq!(
         read_exec_path(me, edge.start() as u64, None),
-        Some(Err(libc::EFAULT))
+        ExecName::Unterminated(libc::EFAULT)
     );
 
     let mut long = vec![b'a'; libc::PATH_MAX as usize + 100];
@@ -2832,7 +2827,7 @@ fn an_open_or_an_exec_of_a_path_with_no_nul_in_reach_is_refused_as_the_kernel_wo
 /// like any other path, and a lossy conversion of it would hand the policy, and the ring, a
 /// program that is not the one behind the descriptor.
 #[test]
-fn a_target_named_by_its_descriptor_is_undecidable_rather_than_substituted() {
+fn a_target_named_by_its_descriptor_is_refused_rather_than_substituted() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::AsRawFd;
@@ -2884,15 +2879,144 @@ fn a_target_named_by_its_descriptor_is_undecidable_rather_than_substituted() {
             0,
             None
         )),
-        (Verdict::Deny, "<unreadable>".to_string()),
-        "a link whose bytes no name can carry must take the mode's default, not be decided and \
-         recorded under the same path with those bytes replaced"
+        (
+            Verdict::Deny,
+            plain
+                .with_file_name("odd\\xff.bin")
+                .to_str()
+                .expect("utf-8 fixture root")
+                .to_string()
+        ),
+        "a link whose bytes no name can carry must be refused, not decided and recorded under the \
+         same path with those bytes replaced"
     );
     assert_eq!(
         parts.undecidable.exec.load(Ordering::Relaxed),
-        1,
-        "and it joins the reads that did not work, rather than passing as a target"
+        0,
+        "and it is not a read that did not work"
     );
+}
+
+/// An exec whose name is no text is refused wherever a rule could have spoken about it.
+///
+/// The bytes are read, so this is not a target the supervisor could not reach: a directory whose
+/// name carries one such byte costs a cage a `mkdir`, and `<that directory>/../bin/sh` names the
+/// shell the kernel runs. Taking the mode's default there would run a denied program. Both ways a
+/// name arrives are held: the path the syscall carries, and the link of the descriptor an
+/// `execveat` names its target by, to a file and to a `memfd`, whose name costs no directory.
+#[test]
+fn an_execve_named_in_bytes_that_are_no_text_is_refused_where_the_policy_decides_anything() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
+
+    let dir = TmpDir::new();
+    let odd = std::fs::canonicalize(dir.path())
+        .expect("canonical fixture root")
+        .join(OsStr::from_bytes(b"odd\xff.bin"));
+    std::fs::write(&odd, b"x").expect("write the fixture");
+    let held = std::fs::File::open(&odd).expect("hold the fixture");
+    // SAFETY: a live NUL-terminated name and one flags word; the call returns a descriptor or -1.
+    let memfd = unsafe { libc::memfd_create(c"odd\xff.mem".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(memfd >= 0, "a memfd: {}", std::io::Error::last_os_error());
+    // SAFETY: memfd is a fresh descriptor the OwnedFd takes sole ownership of.
+    let memfd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(memfd) };
+    let mut path = odd.as_os_str().as_bytes().to_vec();
+    path.push(0);
+    let empty = [0u8; 1];
+    let me = std::process::id();
+
+    let rule = ["/bin/nonexistent".to_string()];
+    let enforce = ProcPolicy::new(ProcMode::Enforce, &[], &rule);
+    let allowing = ProcPolicy::new(ProcMode::Enforce, &rule, &[]);
+    let ask = ProcPolicy::new(ProcMode::Ask, &[], &[]);
+    let confine = ProcPolicy::new(ProcMode::Confine, &[], &[]);
+    let nothing = ProcPolicy::new(ProcMode::Enforce, &[], &[]);
+    for (what, policy, live, expected) in [
+        ("a deny rule", &enforce, None, Verdict::Deny),
+        ("an allow rule", &allowing, None, Verdict::Deny),
+        ("ask", &ask, None, Verdict::Deny),
+        ("confine", &confine, None, Verdict::Deny),
+        ("no rule", &nothing, None, Verdict::Allow),
+        ("a live rule", &nothing, Some("curl"), Verdict::Deny),
+    ] {
+        let by_link = empty.as_ptr() as u64;
+        for (form, dirfd, addr, named) in [
+            (
+                "its path",
+                libc::AT_FDCWD,
+                path.as_ptr() as u64,
+                "/odd\\xff.bin",
+            ),
+            ("its descriptor", held.as_raw_fd(), by_link, "/odd\\xff.bin"),
+            (
+                "its memfd",
+                memfd.as_raw_fd(),
+                by_link,
+                "/memfd:odd\\xff.mem (deleted)",
+            ),
+        ] {
+            let parts = DecidingParts::new();
+            if let Some(rule) = live {
+                assert!(parts.overlay.remember(Verdict::Deny, rule));
+            }
+            let Decided {
+                verdict,
+                shown,
+                probed,
+                because,
+            } = exec_verdict(&parts.cx(policy), &[], me, dirfd, addr, 0, None);
+            assert_eq!(verdict, expected, "under {what}, named by {form}");
+            if expected == Verdict::Deny {
+                assert_eq!(because, Because::Unnameable(libc::EPERM));
+                assert_eq!(deny_errno(because, me, &probed), libc::EPERM);
+                let said = refusal_detail(because, "").expect("a refusal is announced");
+                assert!(said.contains("not UTF-8"), "and says what refused: {said}");
+            }
+            assert!(
+                shown.ends_with(named),
+                "under {what}, named by {form}: recorded with the byte spelled out, which is \
+                 neither the name of another file nor a target that could not be read: {shown}"
+            );
+            assert_eq!(
+                parts.undecidable.exec.load(Ordering::Relaxed),
+                0,
+                "under {what}, named by {form}: its name was read, so it is not counted with the \
+                 targets that were not"
+            );
+        }
+    }
+}
+
+/// What a refusal of such a name answers with is asked of the bytes: an absence only for a path
+/// the caller's root does not hold, which is what keeps a name lookup walking.
+///
+/// A path that names `self` is not walked, since a walk made from outside the caller's pid
+/// namespace finds nothing behind it whatever is there.
+#[test]
+fn the_errno_of_a_name_that_is_no_text_is_an_absence_only_where_nothing_is_there() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let dir = TmpDir::new();
+    let there = dir.path().join(OsStr::from_bytes(b"there\xff"));
+    std::fs::write(&there, b"x").expect("write the fixture");
+    let absent = dir.path().join(OsStr::from_bytes(b"absent\xff"));
+    let me = std::process::id();
+    for (name, expected) in [
+        (there.as_os_str().as_bytes(), libc::EPERM),
+        (absent.as_os_str().as_bytes(), libc::ENOENT),
+        (b"absent\xff", libc::EPERM),
+        (b"/proc/self/absent\xff", libc::EPERM),
+        (b"/proc/thread-self/absent\xff", libc::EPERM),
+        (b"/proc/selfish\xff", libc::ENOENT),
+    ] {
+        assert_eq!(
+            unnameable_errno(me, name),
+            expected,
+            "{}",
+            name.escape_ascii()
+        );
+    }
 }
 
 #[test]
@@ -4706,6 +4830,53 @@ fn a_confined_allowlist_still_lets_a_name_lookup_find_its_program() {
     );
 }
 
+/// A `PATH` entry whose name is no text does not stop the lookup that passes through it.
+///
+/// Every candidate such an entry gives is a name no rule can be matched against, and it is refused.
+/// One that is not there is refused as the absence it is, so the lookup goes on to the entry that
+/// has the program; one that is there is a refusal like any other, recorded and announced.
+#[test]
+fn a_name_lookup_goes_on_past_a_path_entry_whose_name_is_no_text() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    need_host_programs!("/bin/sh", "/usr/bin/env", "/usr/bin/true");
+    let dir = TmpDir::new();
+    let odd = dir.path().join(OsStr::from_bytes(b"p\xff"));
+    std::fs::create_dir_all(&odd).expect("a PATH entry whose name is no text");
+    let lookup = format!(
+        "PATH={}:/usr/bin exec /usr/bin/env true",
+        crate::testutil::sh_word(&odd)
+    );
+    let policy = ProcPolicy::new(ProcMode::Enforce, &[], &["/bin/nonexistent".to_string()]);
+    let walked =
+        || run_under_supervisor_n(&["/bin/sh", "-c", &lookup], &policy, &ProcOverlay::new(), 8);
+
+    let (code, ring) = walked();
+    let events = ring.snapshot(None).events;
+    assert_eq!(code, Some(0), "the program is found further on: {events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| e.command.ends_with("/p\\xff/true") && e.verdict == "absent"),
+        "the candidate that was not there is recorded as an absence: {events:?}"
+    );
+
+    std::os::unix::fs::symlink("/usr/bin/true", odd.join("true")).expect("plant a candidate");
+    let (code, ring) = walked();
+    let events = ring.snapshot(None).events;
+    assert_ne!(
+        code,
+        Some(0),
+        "a candidate that is there ends it: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.command.ends_with("/p\\xff/true") && e.verdict == "deny"),
+        "and is recorded as a refusal: {events:?}"
+    );
+}
+
 /// The gate covers the process **tree**, not just the command it was handed. The filter the shim
 /// installs is inherited across `fork` *and* `exec`, so a program the payload runs — and one that
 /// program runs in turn — traps the same supervisor. That is what makes a rule mean "this may run
@@ -4987,6 +5158,31 @@ fn an_execve_whose_target_cannot_be_read_takes_the_modes_default_and_every_one_i
     }
 }
 
+/// A read that did not work keeps the mode's default where the denylist holds a rule too.
+///
+/// An empty one decides nothing, so it would allow such a target whatever the fallback did. With a
+/// rule on it, refusing what could not be read would brick the cage on one process reaped
+/// mid-decision.
+#[test]
+fn an_execve_that_could_not_be_read_is_still_allowed_by_a_denylist_that_holds_a_rule() {
+    let policy = ProcPolicy::new(ProcMode::Enforce, &[], &["curl".to_string()]);
+    let parts = DecidingParts::new();
+    let (pid, addr) = UNREADABLE;
+    assert_eq!(
+        decided(exec_verdict(
+            &parts.cx(&policy),
+            &[],
+            pid,
+            libc::AT_FDCWD,
+            addr,
+            0,
+            None
+        )),
+        (Verdict::Allow, "<unreadable>".to_string())
+    );
+    assert_eq!(parts.undecidable.exec.load(Ordering::Relaxed), 1);
+}
+
 /// A file the lens meant to examine and did not is reported, at every step that can fail.
 ///
 /// Between resolving a path and reading its bytes the supervisor takes four reads, and each one
@@ -5192,6 +5388,60 @@ fn a_head_behind_an_absolute_link_is_asked_of_the_cage_before_it_is_given_up_on(
         events.iter().any(|e| e.verdict == "deny"),
         "and the refusal is recorded: {events:?}"
     );
+}
+
+/// A denied program does not run through a directory whose name is no text.
+///
+/// `<directory>/../payload` and `<directory>/../…/bin/bash` name the script and the interpreter the
+/// kernel runs, and the directory is the cage's to make. The same shapes through a directory whose
+/// name is text are the witness: refused by the rule, so what is measured is the name alone. With
+/// no rule at all the name still runs, as everything does there.
+#[test]
+fn a_denied_program_is_not_run_through_a_directory_whose_name_is_no_text() {
+    need_host_programs!("/bin/sh", "/bin/bash");
+    let up = "../".repeat(24);
+    let program = format!("{up}bin/bash");
+    let denied = ProcPolicy::new(ProcMode::Enforce, &[], &["bash".to_string()]);
+    let nothing = ProcPolicy::new(ProcMode::Enforce, &[], &[]);
+    for pids in [Pids::Own, Pids::Shared] {
+        for (what, dir, target, policy, expected) in [
+            ("script, text", "u", "../payload", &denied, 126),
+            ("script, no text", "\\377", "../payload", &denied, 126),
+            (
+                "script, no text, no rule",
+                "\\377",
+                "../payload",
+                &nothing,
+                7,
+            ),
+            ("program, text", "u", &program, &denied, 126),
+            ("program, no text", "\\377", &program, &denied, 126),
+            ("program, no text, no rule", "\\377", &program, &nothing, 7),
+        ] {
+            let setup = format!(
+                "printf '#!/bin/bash\\nexit 7\\n' > '{{cage}}/payload'\n\
+                 printf 'exit 7\\n' > '{{cage}}/body'\n\
+                 mkdir '{{cage}}/u' \"$(printf '{{cage}}/\\377')\"\n\
+                 printf '%s\\n' '#!/bin/sh' \
+                 'exec \"$(printf \"{{cage}}/{dir}\")/{target}\" \"{{cage}}/body\"' \
+                 > '{{cage}}/outer'\n\
+                 chmod 755 '{{cage}}/payload' '{{cage}}/outer'\n"
+            );
+            let Some((code, ring)) =
+                run_in_cage_deciding(pids, 2, &setup, "{cage}/outer", policy, |_| {})
+            else {
+                skip_incapable!("skipping the cage walk: need `unshare` and a usable userns");
+                return;
+            };
+            let events = ring.snapshot(None).events;
+            assert_eq!(code, Some(expected), "{pids:?}, {what}: {events:?}");
+            assert_eq!(
+                events.iter().any(|e| e.verdict == "deny"),
+                expected == 126,
+                "{pids:?}, {what}, a refusal is recorded: {events:?}"
+            );
+        }
+    }
 }
 
 /// A script run through a `self` reached from the `/proc` root has its head read, and its
@@ -6512,6 +6762,62 @@ fn served(answers: &Answers, dirfd: libc::c_int, name: &str) -> bool {
     })
 }
 
+/// A secret under a directory whose name is not UTF-8 text is refused through a link as it is
+/// anywhere else in the project.
+///
+/// The name a cage opens is text here, and the path the walk lands on is not: a link with an
+/// absolute target leaves the cage's mounts, so what it landed on is looked up again from the
+/// cage's root by that path, and the project bound is applied to the path that second walk gives.
+/// The relative link, which never leaves the cage's mounts, is the control for the bound alone,
+/// and the ordinary file beside the secret for a lens that would refuse whatever sits there.
+#[test]
+fn a_secret_under_a_directory_whose_name_is_no_text_is_refused_through_a_link() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = TmpDir::new();
+    let relative = std::path::Path::new(std::ffi::OsStr::from_bytes(b"odd\xff"));
+    let odd = dir.path().join(relative);
+    std::fs::create_dir(&odd).expect("the directory no text names");
+    std::fs::write(odd.join("secret"), "key = sk-ABCDEFGHIJKLMNOP\n").expect("the secret");
+    std::fs::write(odd.join("plain"), "ordinary content\n").expect("the ordinary file");
+    for (link, target) in [("absolute", odd.as_path()), ("relative", relative)] {
+        std::os::unix::fs::symlink(target, dir.join(link)).expect("the link");
+    }
+    let (cage, pid) = match cage_with_its_own_pids(dir.path(), "") {
+        Ok(cage) => cage,
+        Err(why) => {
+            skip_incapable!("skipping the cage walk: {why}");
+            return;
+        }
+    };
+    let answers: Vec<(String, bool, Option<libc::c_int>)> = [
+        "absolute/secret",
+        "relative/secret",
+        "absolute/plain",
+        "relative/plain",
+    ]
+    .iter()
+    .map(|name| {
+        // A lens of its own for each: a file already decided answers from the cache, whichever
+        // way it is reached.
+        let lens = reaching_lens(dir.path());
+        let path = dir.join(name);
+        let path = path.to_str().expect("the cage names the link in text");
+        let outcome = open_is_refused(&lens, pid, libc::AT_FDCWD, path);
+        (name.to_string(), outcome.refused, outcome.errno)
+    })
+    .collect();
+    drop(cage);
+    assert_eq!(
+        answers,
+        [
+            ("absolute/secret".to_string(), true, None),
+            ("relative/secret".to_string(), true, None),
+            ("absolute/plain".to_string(), false, None),
+            ("relative/plain".to_string(), false, None),
+        ]
+    );
+}
+
 /// A cage's `/proc` names its `self` however the walk arrives there, and the lens finds it too.
 ///
 /// A cage runs in a pid namespace of its own, which this supervisor is not in, so the cage's
@@ -7818,7 +8124,7 @@ fn a_parked_target_this_supervisor_cannot_read_reads_as_no_path_at_all() {
     // What this cannot show is how OFTEN production reaches it. That depends on the host's
     // `ptrace_scope`, a machine-wide setting no test may raise on its way past.
     let (pid, addr) = UNREADABLE;
-    assert!(read_exec_path(pid, addr, None).is_none());
+    assert_eq!(read_exec_path(pid, addr, None), ExecName::Unreadable);
     assert!(read_u64(pid, addr, None).is_none());
 }
 
