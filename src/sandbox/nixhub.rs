@@ -101,13 +101,14 @@ pub(crate) struct DeclaredTools {
 }
 
 /// Parse the `nix:` tools out of a project's mise files. `files` are the authorized
-/// `(filename, bytes)` in precedence order (highest first); the first declaration of a
-/// given tool token wins, so a higher-precedence file overrides a lower one. Pure: the
+/// `(filename, bytes)` in the trust gate's order, read in mise's precedence
+/// ([`crate::trust::by_precedence`]); the first declaration of a given tool token wins, so a
+/// higher-precedence file overrides a lower one, as in the cage's mise. Pure: the
 /// declaration policy is decided here without touching nix or the network.
 pub(crate) fn parse_nix_tools(files: &[(String, Vec<u8>)]) -> DeclaredTools {
     let mut out = DeclaredTools::default();
     let mut seen: HashSet<String> = HashSet::new();
-    for (name, bytes) in files {
+    for (name, bytes) in crate::trust::by_precedence(files) {
         let entries = if name == TOOL_VERSIONS {
             parse_tool_versions(bytes)
         } else {
@@ -120,7 +121,7 @@ pub(crate) fn parse_nix_tools(files: &[(String, Vec<u8>)]) -> DeclaredTools {
         for (token, version) in entries {
             // The merge key is the tool token exactly as written: `nix:nodejs` and a
             // bare `nodejs` are distinct tools to mise, so they are distinct here. The
-            // first occurrence wins, matching the precedence order of `files`.
+            // first occurrence wins, the files being read in mise's precedence.
             if !seen.insert(token.clone()) {
                 continue;
             }
@@ -1631,6 +1632,42 @@ mod tests {
                 version: "22".into()
             }]
         );
+    }
+
+    /// The files a config adds rank as the cage's mise ranks them, whatever their place in the
+    /// list the trust gate reads them in, which puts them after the fixed names: one outside a
+    /// `conf.d` directory above every fixed name, the later in the config's list the higher; one in
+    /// a `conf.d` directory below them, and above `.tool-versions`. A tool declared in several
+    /// takes the version mise runs.
+    #[test]
+    fn a_file_the_config_adds_ranks_as_the_cage_s_mise_ranks_it() {
+        let tool = |name: &str, version: &str| match name {
+            TOOL_VERSIONS => format!("nix:nodejs {version}\n"),
+            _ => format!("[tools]\n\"nix:nodejs\" = \"{version}\"\n"),
+        };
+        let version = |names: &[&str]| {
+            let declared: Vec<(&str, String)> = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| (*name, tool(name, &i.to_string())))
+                .collect();
+            let declared: Vec<(&str, &str)> = declared
+                .iter()
+                .map(|(name, body)| (*name, body.as_str()))
+                .collect();
+            let got = parse_nix_tools(&files(&declared));
+            let names: Vec<&str> = got.nix.iter().map(|t| t.version.as_str()).collect();
+            names.concat()
+        };
+        // In the trust gate's order: the fixed names, then the added ones as the config lists them.
+        assert_eq!(version(&["mise.toml", "mise.dev.toml"]), "1");
+        assert_eq!(version(&["mise.toml", "a.toml", "b.toml"]), "2");
+        assert_eq!(version(&["mise.toml", "mise/conf.d/x.toml"]), "0");
+        assert_eq!(version(&["mise/conf.d/x.toml", "mise/conf.d/y.toml"]), "1");
+        assert_eq!(version(&["mise.toml", "mise/conf.d/x.toml", "a.toml"]), "2");
+        // `.tool-versions` ranks below every configuration file, a `conf.d` one included.
+        assert_eq!(version(&["mise.toml", TOOL_VERSIONS]), "0");
+        assert_eq!(version(&[TOOL_VERSIONS, "mise/conf.d/x.toml"]), "1");
     }
 
     #[test]

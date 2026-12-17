@@ -39,9 +39,10 @@ use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// A project's mise files as validated input: each as `(filename, bytes)`, in
-/// precedence order. The trust hash folds these in, and the launcher maps them — so
-/// the same type carries the bytes from the safety gate to both consumers.
+/// A project's mise files as validated input: each as `(filename, bytes)`, in the trust gate's
+/// order (the fixed names by precedence, then the files the config adds as it lists them; a reader
+/// that needs mise's ranking takes [`by_precedence`]). The trust hash folds these in, and the
+/// launcher maps them — so the same type carries the bytes from the safety gate to both consumers.
 pub(crate) type MiseInputs = Vec<(String, Vec<u8>)>;
 
 /// Every file the trust hash covers beside the `.sbx.toml`, as `(tag, bytes)`: the mise files
@@ -273,6 +274,41 @@ pub(crate) fn declared_in(inputs: &[(String, Vec<u8>)]) -> Vec<String> {
         .collect()
 }
 
+/// Whether a file a config adds sits in a `conf.d` directory, which mise ranks below the
+/// configuration beside it, and so below every fixed name; any other file it adds ranks above them.
+pub(crate) fn in_conf_d(name: &str) -> bool {
+    Path::new(name)
+        .parent()
+        .is_some_and(|dir| dir.ends_with("conf.d"))
+}
+
+/// The project's mise `inputs`, held in the trust gate's order (the fixed names, then the files the
+/// config adds as it lists them), in the order mise ranks them, the one that wins first: the added
+/// files outside a `conf.d` directory, the later in the list the higher, then the fixed
+/// configuration files, then the added files in a `conf.d` directory, the later the higher, then
+/// [`TOOL_VERSIONS_NAME`], which mise ranks below every configuration file. The ranking the cage's
+/// mise is given in `MISE_OVERRIDE_CONFIG_FILENAMES`, for a reader that keeps the first declaration
+/// of a tool.
+pub(crate) fn by_precedence(inputs: &[(String, Vec<u8>)]) -> Vec<&(String, Vec<u8>)> {
+    let fixed = |name: &str| MISE_CONFIG_NAMES.contains(&name);
+    let added = |conf_d: bool| {
+        inputs
+            .iter()
+            .rev()
+            .filter(move |(name, _)| !fixed(name) && in_conf_d(name) == conf_d)
+    };
+    let fixed_named = |tool_versions: bool| {
+        inputs
+            .iter()
+            .filter(move |(name, _)| fixed(name) && (name == TOOL_VERSIONS_NAME) == tool_versions)
+    };
+    added(false)
+        .chain(fixed_named(false))
+        .chain(added(true))
+        .chain(fixed_named(true))
+        .collect()
+}
+
 /// The entries of `declared` that lead out of the project of the config at `config_path` through a
 /// link, which [`mise_files_named`] leaves unread: what a load names, so that such an entry is not
 /// dropped in silence.
@@ -298,8 +334,8 @@ fn stays_in_project(root: &Path, name: &str) -> bool {
 }
 
 /// Read every mise file beside `config_path` through the same safety gate the
-/// `.sbx.toml` uses, returning each as `(filename, bytes)` in precedence order for
-/// folding into the trust hash. Empty when the project has none; `Err` when any is
+/// `.sbx.toml` uses, returning each as `(filename, bytes)` in the order of [`mise_files_named`]
+/// for folding into the trust hash. Empty when the project has none; `Err` when any is
 /// present but unsafe or unreadable. The error is load-bearing: an unverifiable
 /// companion file means the project's trusted content cannot be confirmed, so every
 /// caller must fail closed rather than fall back to the `.sbx.toml` alone.

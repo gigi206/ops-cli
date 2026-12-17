@@ -1877,7 +1877,10 @@ fn the_mise_files_a_project_lists_are_read_once_it_is_approved() {
         "mise_files = [\"mise/conf.d/x.toml\", \"mise.dev.toml\"]\n",
     );
     probe_or_skip!("listed mise files e2e", sbx(&["run", "--", "true"]));
-    let script = "mise env -s bash; touch mise.dev.toml 2>/dev/null || echo read-only";
+    // The launcher maps the files' `[env]` into the cage's environment itself, and the cage's
+    // mise reads them on its own: both are asked.
+    let script = "echo mapped=$SBX_DEV; mise env -s bash; \
+                  touch mise.dev.toml 2>/dev/null || echo read-only";
     let mise_env = || {
         let out = sbx(&["run", "--", "sh", "-c", script]);
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -1887,6 +1890,7 @@ fn the_mise_files_a_project_lists_are_read_once_it_is_approved() {
     };
 
     let (pending, log) = mise_env();
+    assert!(pending.contains("mapped=\n"), "{log}");
     for var in ["SBX_CONF_D", "SBX_DEV", "SBX_RANK"] {
         assert!(
             !pending.contains(var),
@@ -1903,6 +1907,7 @@ fn the_mise_files_a_project_lists_are_read_once_it_is_approved() {
         "SBX_RANK=mise.dev.toml",
         "SBX_LOW=mise.toml",
         "read-only",
+        "mapped=read",
     ] {
         assert!(approved.contains(var), "`{var}` is missing: {log}");
     }

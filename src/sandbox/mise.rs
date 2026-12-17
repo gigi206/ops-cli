@@ -591,11 +591,7 @@ pub(crate) const FILE_ENV_KEYS: [&str; 5] = [
 /// the file `mise use` and `mise set` create, which would otherwise be the first name of the list.
 /// The configuration of the cage's home is found by none of these, `conf.d` included.
 pub(super) fn covered_project_env(declared: &[String]) -> Vec<(String, String)> {
-    let in_conf_d = |name: &&String| {
-        Path::new(name.as_str())
-            .parent()
-            .is_some_and(|dir| dir.ends_with("conf.d"))
-    };
+    let in_conf_d = |name: &&String| crate::trust::in_conf_d(name);
     let fixed = crate::trust::MISE_CONFIG_NAMES
         .iter()
         .rev()
