@@ -128,10 +128,13 @@ repository has its own, and each one the cage writes is held ([other work
 trees](#where-the-cage-writes)). The value
 is read from your host's own `git` at launch, so an include file or your global config counts;
 a directory the cage does not write is left alone, and with no `git` on the host there is
-nothing to ask and no hook to run. The questions a launch asks your `git` share a budget of
-10 seconds: past it, git is stopped and the launch **refuses**, naming the question, since a
-FIFO among the files the configuration includes, which the cage can plant in a repository it
-made, would hold git for good, and a slow file system holds it too. A question your `git`
+nothing to ask and no hook to run. A launch asks your `git` a few questions about each
+repository it protects, the project's and each submodule's. One left without an answer for
+10 seconds stops git and **refuses** the launch, naming the question, since a FIFO among the
+files the configuration includes, which the cage can plant in a repository it made, would hold
+git for good, and a slow file system holds it too. While your `git` answers, the launch goes
+on, waiting 60 seconds at most for all the answers together: past that it **refuses** too,
+saying that git was slow rather than held. A question your `git`
 cannot answer **refuses** the launch as well, naming it: a configuration file it cannot
 parse, a `~user/` path naming no user, or a `git` older than 2.18, which lacks the `--type`
 option the questions use. A hooks directory that does not exist yet is **created

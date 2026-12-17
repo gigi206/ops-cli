@@ -1773,10 +1773,10 @@ fn git_hook_dirs(
 ///
 /// **Within a budget.** git opens every file the configuration includes, and a FIFO there, which
 /// the cage can plant in a repository it made, holds it until a writer comes, which is never; a
-/// slow file system holds it too. So the questions share the budget of the span they are asked in
-/// ([`GitAsking`]), git is killed once it is spent, and the launch refuses, naming the question:
-/// without the answer, what the host's git reads is not known, and a launch that waited for it
-/// would wait without a word.
+/// slow file system holds it too. So git is killed once a question has taken [`GIT_ASK_BUDGET`],
+/// no other is asked in the span it was asked in ([`GitAsking`]), and the launch refuses, naming
+/// the question: without the answer, what the host's git reads is not known, and a launch that
+/// waited for it would wait without a word.
 fn host_git_config(repo: &GitRepo, args: &[&str]) -> Result<Option<Vec<u8>>, String> {
     let Some(git) = crate::store::resolve_git() else {
         return Ok(None);
@@ -1863,7 +1863,7 @@ enum GitReads {
     ConfigUnreadable,
 }
 
-/// How the host's git takes `repo`'s git directory, within the span's budget. `git rev-parse
+/// How the host's git takes `repo`'s git directory, within what the span leaves. `git rev-parse
 /// --git-dir` run on it succeeds only where git reads it as a repository, and fails alike where git
 /// sets it aside and where it cannot read its configuration. Only then is git asked for the
 /// configuration (`git config --list`): it answers a directory it sets aside from the global and
@@ -1884,9 +1884,10 @@ fn git_reads_repository(git: &Path, repo: &GitRepo) -> Result<GitReads, String> 
     })
 }
 
-/// Run one question to the host's git about `repo` within the span's budget, returning its exit
-/// status and standard output; `Err` with the refusal when it cannot be started or waited for, or
-/// does not answer in time.
+/// Run one question to the host's git about `repo` within what the span leaves it
+/// ([`GitWaited::next`]), returning its exit status and standard output; `Err` with the refusal
+/// when it cannot be started or waited for, does not answer in time, or is not asked at all
+/// because the span leaves it nothing.
 fn ask_host_git(
     mut command: std::process::Command,
     repo: &GitRepo,
@@ -1902,6 +1903,25 @@ fn ask_host_git(
             GIT_ASK_BUDGET.as_secs()
         ))
     };
+    let over = |over: GitAskOver| {
+        visible(&match over {
+            GitAskOver::Held => format!(
+                "the host's git was not asked `{question}` about `{}`: it left an earlier \
+                 question without an answer for {} s, so what it reads there is not known. \
+                 {GIT_WRITABLE_HINT}",
+                repo.dir.display(),
+                GIT_ASK_BUDGET.as_secs()
+            ),
+            GitAskOver::Total => format!(
+                "the host's git answers, but sbx waited {} s for all its answers and still needs \
+                 `{question}` about `{}`: the machine is loaded, the file system is slow, or the \
+                 configuration includes very many files. Launch again once that is dealt with. \
+                 {GIT_WRITABLE_HINT}",
+                GIT_ASK_TOTAL.as_secs(),
+                repo.dir.display()
+            ),
+        })
+    };
     let failed = |e: std::io::Error| {
         visible(&format!(
             "the host's git could not be asked `{question}` about `{}`: {e}. Launch again. \
@@ -1909,10 +1929,9 @@ fn ask_host_git(
             repo.dir.display()
         ))
     };
-    let deadline = GitAsking::deadline();
-    if Instant::now() >= deadline {
-        return Err(held());
-    }
+    let waited = GitAsking::waited();
+    let limit = waited.next().map_err(over)?;
+    let asked = Instant::now();
     let mut child = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1926,7 +1945,7 @@ fn ask_host_git(
             out.read_to_end(&mut answer).map(|_| answer)
         })
     });
-    let waited = super::cagewait::wait_capped(&mut child, deadline, GIT_ASK_POLL);
+    let ended = super::cagewait::wait_capped(&mut child, asked + limit, GIT_ASK_POLL);
     // An answer cut short reads as one that says less, so it is never taken for git's answer.
     let answer = match reader.map(std::thread::JoinHandle::join) {
         None => Ok(Vec::new()),
@@ -1935,9 +1954,13 @@ fn ask_host_git(
             "the thread reading its answer panicked",
         )),
     };
-    match waited {
-        Ok((_, true)) => Err(held()),
-        // Killed by anything but the budget, git answered nothing, and its status would read as an
+    let cut_off = matches!(ended, Ok((_, true)));
+    let waited = waited.after(limit, asked.elapsed(), cut_off);
+    GitAsking::record(waited);
+    match ended {
+        Ok((_, true)) if waited.held => Err(held()),
+        Ok((_, true)) => Err(over(GitAskOver::Total)),
+        // Killed by anything but that limit, git answered nothing, and its status would read as an
         // answer: a key that is not set, or a directory that is not a repository.
         Ok((status, false)) if status.code().is_none() => Err(visible(&format!(
             "the host's git was ended by a signal asked `{question}` about `{}` ({status}), so \
@@ -1949,58 +1972,113 @@ fn ask_host_git(
     }
 }
 
-/// How long the questions of one span may take the host's git, all together ([`GitAsking`]). git
-/// answers each in milliseconds from local files.
+/// How long one question may take the host's git. git answers each in milliseconds from local
+/// files, so one that takes this long is taken for held, and no other is asked in its span
+/// ([`GitAsking`]).
 const GIT_ASK_BUDGET: Duration = Duration::from_secs(10);
+
+/// How long the questions of one span may take the host's git, all together ([`GitAsking`]), when
+/// it answers each of them. Every repository the launch protects costs a few, up to [`MASK_MAX`]
+/// submodules, and every configuration file they include costs one, however many the cage had a
+/// repository include: this is what bounds the wait whatever their number. It leaves each question
+/// of a project at that ceiling several times what a loaded machine takes to start git.
+const GIT_ASK_TOTAL: Duration = Duration::from_secs(60);
 
 /// How often a question to the host's git is checked for an answer.
 const GIT_ASK_POLL: Duration = Duration::from_millis(1);
 
+/// Why no question is asked in a span any more ([`GitWaited::next`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitAskOver {
+    /// One was left without an answer for [`GIT_ASK_BUDGET`].
+    Held,
+    /// They were answered, and took [`GIT_ASK_TOTAL`] together.
+    Total,
+}
+
+/// What the questions of a span have waited for the host's git so far. Only that wait counts, not
+/// what sbx does between two of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct GitWaited {
+    total: Duration,
+    /// One of them was left without an answer for [`GIT_ASK_BUDGET`].
+    held: bool,
+}
+
+impl GitWaited {
+    /// How long the next question may take, or why it is not asked.
+    fn next(self) -> Result<Duration, GitAskOver> {
+        if self.held {
+            return Err(GitAskOver::Held);
+        }
+        match GIT_ASK_TOTAL.saturating_sub(self.total) {
+            Duration::ZERO => Err(GitAskOver::Total),
+            left => Ok(left.min(GIT_ASK_BUDGET)),
+        }
+    }
+
+    /// The wait once a question that could take `limit` took `took`, `cut_off` when git was killed
+    /// at that limit. One cut off sooner than [`GIT_ASK_BUDGET`] shows nothing about git: the
+    /// questions before it had used up the rest.
+    fn after(self, limit: Duration, took: Duration, cut_off: bool) -> Self {
+        GitWaited {
+            total: self.total + took,
+            held: cut_off && limit == GIT_ASK_BUDGET,
+        }
+    }
+}
+
 thread_local! {
-    /// When the questions of the span open on this thread must be answered by ([`GitAsking`]).
-    static GIT_ASK_DEADLINE: std::cell::Cell<Option<Instant>> = const {
-        std::cell::Cell::new(None)
-    };
+    /// What the questions of the span open on this thread have waited ([`GitAsking`]).
+    static GIT_WAITED: std::cell::Cell<Option<GitWaited>> = const { std::cell::Cell::new(None) };
     /// The includes each configuration file names, as `git config --file` answered them in the
-    /// outermost span open on this thread ([`git_include_files`]). The answer depends on the file
-    /// alone, so the files every repository includes, the global configuration's among them, are
-    /// asked once per span rather than once per repository. Emptied when that span opens and when
-    /// it ends, so a launch and the end of its session each read the files afresh.
+    /// span open on this thread ([`git_include_files`]). The answer depends on the file alone, so
+    /// the files every repository includes, the global configuration's among them, are asked once
+    /// per span rather than once per repository. Emptied when that span opens and when it ends, so
+    /// a launch and the end of its session each read the files afresh.
     static GIT_FILE_INCLUDES: std::cell::RefCell<Vec<(PathBuf, Option<Vec<u8>>)>> = const {
         std::cell::RefCell::new(Vec::new())
     };
 }
 
-/// The span of one expansion's, or one watch's, questions to the host's git ([`host_git_config`]):
-/// while it lives, they share one [`GIT_ASK_BUDGET`] on this thread, so a git held on each of many
-/// repositories holds the launch once, not once per question; the span it opened within is back
-/// when it ends. A question asked outside any span has the budget to itself.
-struct GitAsking(Option<Instant>);
+/// The span of one expansion's, or one watch's, questions to the host's git ([`host_git_config`]).
+/// While it lives, the questions asked on this thread share one [`GitWaited`]: a git held on each
+/// of many repositories holds the launch once, not once per question, and a git that answers
+/// slowly holds it for [`GIT_ASK_TOTAL`] at most. A span opened within another is part of it. A
+/// question asked outside any span shares nothing.
+struct GitAsking {
+    outermost: bool,
+}
 
 impl GitAsking {
     fn open() -> Self {
-        let ends = Instant::now() + GIT_ASK_BUDGET;
-        let outer = GIT_ASK_DEADLINE.get();
-        if outer.is_none() {
+        let outermost = GIT_WAITED.get().is_none();
+        if outermost {
             GIT_FILE_INCLUDES.with_borrow_mut(Vec::clear);
+            GIT_WAITED.set(Some(GitWaited::default()));
         }
-        GitAsking(GIT_ASK_DEADLINE.replace(Some(outer.map_or(ends, |outer| outer.min(ends)))))
+        GitAsking { outermost }
     }
 
-    /// When the question asked now must be answered by.
-    fn deadline() -> Instant {
-        GIT_ASK_DEADLINE
-            .get()
-            .unwrap_or_else(|| Instant::now() + GIT_ASK_BUDGET)
+    /// What the questions of the span have waited so far, nothing outside any span.
+    fn waited() -> GitWaited {
+        GIT_WAITED.get().unwrap_or_default()
+    }
+
+    /// Keep `waited` for the questions still to come in the span, if one is open.
+    fn record(waited: GitWaited) {
+        if GIT_WAITED.get().is_some() {
+            GIT_WAITED.set(Some(waited));
+        }
     }
 }
 
 impl Drop for GitAsking {
     fn drop(&mut self) {
-        if self.0.is_none() {
+        if self.outermost {
             GIT_FILE_INCLUDES.with_borrow_mut(Vec::clear);
+            GIT_WAITED.set(None);
         }
-        GIT_ASK_DEADLINE.set(self.0);
     }
 }
 
@@ -2163,7 +2241,7 @@ fn git_include_files(reach: &Reach, repo: &GitRepo, refused: &mut Option<String>
                         let answer = file_includes(repo, file, &INCLUDES);
                         // Remembered only inside a span, whose end empties the record.
                         if let Ok(out) = &answer
-                            && GIT_ASK_DEADLINE.get().is_some()
+                            && GIT_WAITED.get().is_some()
                         {
                             GIT_FILE_INCLUDES.with_borrow_mut(|known| {
                                 known.push((file.clone(), out.clone()));
@@ -9628,6 +9706,94 @@ mod tests {
         let (status, answer) = ask("exit 1").unwrap();
         assert_eq!(status.code(), Some(1));
         assert!(answer.is_empty());
+    }
+
+    /// What the questions of a span may still take: each the budget of one, however long the ones
+    /// before it took together, until the total is reached, which ends the span whatever they
+    /// answered. One git was killed over ends it at once, unless it had less than its budget left,
+    /// which is the total reached.
+    #[test]
+    fn the_answers_of_a_span_share_the_total_and_a_held_question_ends_it() {
+        let quick = Duration::from_millis(40);
+        let mut waited = GitWaited::default();
+        let mut asked = 0u32;
+        while let Ok(limit) = waited.next() {
+            assert!(limit <= GIT_ASK_BUDGET);
+            assert!(limit == GIT_ASK_BUDGET || waited.total + limit == GIT_ASK_TOTAL);
+            waited = waited.after(limit, quick, false);
+            asked += 1;
+        }
+        assert_eq!(
+            asked,
+            (GIT_ASK_TOTAL.as_millis() / quick.as_millis()) as u32
+        );
+        assert!(
+            asked as usize > 4 * MASK_MAX,
+            "a project at the ceiling of submodules asks four of each: {asked}"
+        );
+        assert_eq!(waited.next(), Err(GitAskOver::Total));
+
+        let held = GitWaited::default().after(GIT_ASK_BUDGET, GIT_ASK_BUDGET, true);
+        assert_eq!(held.next(), Err(GitAskOver::Held));
+
+        let left = quick * 2;
+        let late = GitWaited {
+            total: GIT_ASK_TOTAL - left,
+            held: false,
+        };
+        assert_eq!(late.next(), Ok(left));
+        assert_eq!(late.after(left, left, true).next(), Err(GitAskOver::Total));
+    }
+
+    /// Questions git answered for longer than one may take leave the next one its answer, and the
+    /// refusal of one the total leaves no time says so rather than naming what could hold git. A
+    /// question after one git was held on is refused without git being started. A span opened
+    /// within another shares its wait and leaves it behind when it ends.
+    #[test]
+    fn a_git_that_answers_slowly_is_not_taken_for_one_that_is_held() {
+        let tmp = TmpDir::new();
+        let repo = GitRepo::at(tmp.path().join(".git"), tmp.path().to_path_buf());
+        let ask = |script: &str| {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", script]);
+            ask_host_git(command, &repo, "git config core.hooksPath")
+        };
+        let set = |total: Duration, held: bool| GIT_WAITED.set(Some(GitWaited { total, held }));
+        ask("exit 0").unwrap();
+        assert_eq!(GIT_WAITED.get(), None, "no span is open to keep a wait for");
+        let _asking = GitAsking::open();
+        assert_eq!(GitAsking::waited(), GitWaited::default());
+
+        set(GIT_ASK_BUDGET * 2, false);
+        {
+            let _within = GitAsking::open();
+            let (status, answer) = ask("printf ok").unwrap();
+            assert!(status.success());
+            assert_eq!(answer, b"ok");
+        }
+        let waited = GitAsking::waited();
+        assert!(
+            waited.total > GIT_ASK_BUDGET * 2 && !waited.held,
+            "{waited:?}"
+        );
+
+        let slow = format!("answers, but sbx waited {} s", GIT_ASK_TOTAL.as_secs());
+        set(GIT_ASK_TOTAL - Duration::from_millis(200), false);
+        let asked = Instant::now();
+        let why = ask("exec sleep 30").expect_err("the total is reached while it is asked");
+        assert!(why.contains(&slow) && !why.contains("FIFO"), "{why}");
+        assert!(asked.elapsed() < GIT_ASK_BUDGET, "{:?}", asked.elapsed());
+        let started = tmp.path().join("started");
+        let why = ask(&format!("touch '{}'", started.display())).expect_err("nothing is left");
+        assert!(why.contains(&slow) && !why.contains("FIFO"), "{why}");
+
+        set(GIT_ASK_BUDGET, true);
+        let why = ask(&format!("touch '{}'", started.display())).expect_err("git is held");
+        assert!(
+            why.contains("was not asked `git config core.hooksPath`"),
+            "{why}"
+        );
+        assert!(!started.exists(), "git was started");
     }
 
     /// An include git lists by a name that is not UTF-8 refuses rather than being held under an
