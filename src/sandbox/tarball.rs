@@ -586,8 +586,8 @@ mod tests {
         let data = TmpDir::new();
         let layout = Layout::under(data.path());
         let id = "projr";
-        // the lock key names the package and its command; the resolved url is the concrete versioned
-        // tarball, so key != url and the pin needs the third column.
+        // the lock key names the package and its command; the resolved url is the concrete
+        // versioned tarball, so key != url and the pin needs the third column.
         let key = prebuilt::resolve_key("demo-app", &["print-url".to_string()]);
         let concrete = "https://cdn.example.com/app/2.1.1-6123990880747520/linux-x64/App.tar.gz";
         let mut lock = BTreeMap::new();

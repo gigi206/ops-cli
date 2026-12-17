@@ -1074,17 +1074,17 @@ pub(crate) fn lock_file(kind: &dyn Kind) -> String {
     format!("{}-packages.lock", kind.name())
 }
 
-/// The per-project lock key of a `<backend>:resolve` package, `resolve:<name>#<digest>`: prefixed by
-/// `resolve:` so its key space is disjoint from a direct package's download URL (which never carries
-/// a bare `resolve:` prefix), and made of what the config declares rather than of a URL, so a warm
-/// launch and `sbx gc`/`sbx upgrade` find the pin without re-running the resolve command.
+/// The per-project lock key of a `<backend>:resolve` package, `resolve:<name>#<digest>`: prefixed
+/// by `resolve:` so its key space is disjoint from a direct package's download URL (which never
+/// carries a bare `resolve:` prefix), and made of what the config declares rather than of a URL, so
+/// a warm launch and `sbx gc`/`sbx upgrade` find the pin without re-running the resolve command.
 ///
 /// The digest is that of the resolve command. A package name is unique in one resolved config, but
 /// the lock is the project's, read by every app launched there: two apps may give one name to two
 /// commands, and under the name alone the app launched second would run the program the first one
 /// resolved. A command that is edited is another command, so its package is resolved again at the
-/// next launch, as a direct package is when its URL is edited. Each argument is framed by its length,
-/// so no two commands share a digest by where one argument ends.
+/// next launch, as a direct package is when its URL is edited. Each argument is framed by its
+/// length, so no two commands share a digest by where one argument ends.
 ///
 /// `#` is outside the package-name grammar, which is what lets [`shown_key`] find the name again.
 pub(crate) fn resolve_key(name: &str, command: &[String]) -> String {
@@ -1301,10 +1301,10 @@ pub(crate) fn provision_resolve(
     })
 }
 
-/// Build a `<backend>:resolve` package from its EXISTING pin only — for the gc keep path, which must
-/// never run the resolve command or touch the network: `command` is part of the pin's key
-/// ([`resolve_key`]), and is not run. Returns `None` when the package is not yet pinned (nothing has
-/// been built to keep), so gc skips it rather than resolving.
+/// Build a `<backend>:resolve` package from its EXISTING pin only — for the gc keep path, which
+/// must never run the resolve command or touch the network: `command` is part of the pin's key
+/// ([`resolve_key`]), and is not run. Returns `None` when the package is not yet pinned (nothing
+/// has been built to keep), so gc skips it rather than resolving.
 pub(crate) fn provision_resolve_pinned(
     kind: &dyn Kind,
     ctx: &Ctx,
@@ -1331,8 +1331,8 @@ pub(crate) fn provision_resolve_pinned(
 }
 
 /// The outcome of re-resolving one declared reference during `sbx upgrade`. `url` is the lock *key*
-/// (the declared locator, or a resolver's [`resolve_key`]) rather than the resolved download URL, so
-/// each outcome names one entry of the lock; [`shown_key`] is how a summary writes it.
+/// (the declared locator, or a resolver's [`resolve_key`]) rather than the resolved download URL,
+/// so each outcome names one entry of the lock; [`shown_key`] is how a summary writes it.
 pub(crate) enum Upgrade {
     Pinned {
         url: String,
@@ -1814,8 +1814,8 @@ mod tests {
             "neither app's pin is pruned by the other's"
         );
 
-        // Only the first command's pin is in the lock. The engine does not exist, so a build that is
-        // asked for fails: a pin that is found is one sbx tries to build.
+        // Only the first command's pin is in the lock. The engine does not exist, so a build that
+        // is asked for fails: a pin that is found is one sbx tries to build.
         let (data, project) = (TmpDir::new(), TmpDir::new());
         let layout = Layout::under(data.path());
         let id = super::super::binds::project_runtime_id(project.path()).unwrap();
