@@ -2305,18 +2305,32 @@ fn a_task_cage_names_the_project_to_its_mise_as_ignored() {
         PathBuf::from(std::ffi::OsStr::from_bytes(b"/home/u/p\xff")),
         PathBuf::from("/tmp"),
     ] {
-        let mut env = vec![(
-            "MISE_OVERRIDE_CONFIG_FILENAMES".to_string(),
-            "mine.toml".to_string(),
-        )];
+        let mut env: Vec<(String, String)> = [
+            ("MISE_OVERRIDE_CONFIG_FILENAMES", "mine.toml"),
+            ("MISE_ENV", "prod"),
+            ("MISE_AUTO_ENV", "true"),
+        ]
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .into();
         push_sbx_owned_env(&mut env, "build", Some(&pool[..]), &project, false);
+        let got = [
+            "MISE_OVERRIDE_CONFIG_FILENAMES",
+            "MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES",
+            "MISE_ENV",
+            "MISE_AUTO_ENV",
+            "MISE_IGNORED_CONFIG_PATHS",
+        ]
+        .map(|key| last(&env, key));
+        let want = [
+            Some("/proc/sbx-no-mise-config.toml"),
+            Some("none"),
+            Some(""),
+            Some("false"),
+            None,
+        ];
         assert_eq!(
-            (
-                last(&env, "MISE_OVERRIDE_CONFIG_FILENAMES").as_deref(),
-                last(&env, "MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES").as_deref(),
-                last(&env, "MISE_IGNORED_CONFIG_PATHS")
-            ),
-            (Some("/proc/sbx-no-mise-config.toml"), Some("none"), None),
+            got.each_ref().map(|value| value.as_deref()),
+            want,
             "{project:?}: {env:?}"
         );
     }

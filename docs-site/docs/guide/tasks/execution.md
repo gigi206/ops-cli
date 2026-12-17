@@ -259,7 +259,8 @@ tool's shim nor a command that runs `mise` reads a `mise.toml`, `.mise.toml` or 
 there, and their `[env]`, hooks and versions never reach the task, whose environment is what its
 declaration fixes in `env`. A project whose path cannot be named that way, because it is not UTF-8
 text, holds a `:` or contains the task's own home, has mise look for file names that are nowhere
-instead (`MISE_OVERRIDE_CONFIG_FILENAMES`), with the same effect.
+instead (`MISE_OVERRIDE_CONFIG_FILENAMES`) and for no environment's files (`MISE_ENV`,
+`MISE_AUTO_ENV`), with the same effect.
 
 `sbx upgrade mise` rolls the pool forward with everything else, under a `task pool` line. A pinned
 `mise:node@22` stays where you pinned it; a bare `mise:node` moves to the current release. An

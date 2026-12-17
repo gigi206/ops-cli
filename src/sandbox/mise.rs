@@ -526,9 +526,12 @@ const NO_MISE_CONFIG: &str = "/proc/sbx-no-mise-config.toml";
 /// Three projects cannot be named that way: one whose path is not UTF-8 text or holds the `:` the
 /// list is separated by, and one that holds `home`, whose own mise configuration would be ignored
 /// with the rest. For those mise is given a file name that is nowhere ([`NO_MISE_CONFIG`]) in place
-/// of the ones it looks for, and none for its `.tool-versions`. The configuration of `home` is not
-/// found by those names, so the tools it activates still resolve. The list is used wherever it can
-/// be written, because the names reach every directory the cage holds and not the project alone.
+/// of the ones it looks for, and none for its `.tool-versions`. Those names do not govern the files
+/// of an environment, `mise.<env>.toml`, and a project chooses its environments in a `.miserc.toml`
+/// that mise reads before anything else, by `env` or by `auto_env`: both are set here too, since
+/// mise takes its environment over that file. The configuration of `home` is not found by those
+/// names, so the tools it activates still resolve. The list is used wherever it can be written,
+/// because the names reach every directory the cage holds and not the project alone.
 pub(super) fn ignored_project_env(project: &Path, home: &Path) -> Vec<(String, String)> {
     let nameable = project
         .to_str()
@@ -538,6 +541,8 @@ pub(super) fn ignored_project_env(project: &Path, home: &Path) -> Vec<(String, S
         None => vec![
             ("MISE_OVERRIDE_CONFIG_FILENAMES", NO_MISE_CONFIG),
             ("MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES", "none"),
+            ("MISE_ENV", ""),
+            ("MISE_AUTO_ENV", "false"),
         ],
     };
     vars.into_iter()
@@ -582,6 +587,8 @@ mod tests {
                 "/proc/sbx-no-mise-config.toml",
             ),
             ("MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES", "none"),
+            ("MISE_ENV", ""),
+            ("MISE_AUTO_ENV", "false"),
         ];
         let no_text = Path::new(std::ffi::OsStr::from_bytes(b"/srv/p\xff"));
         let cases: &[(&Path, &[(&str, &str)])] = &[
