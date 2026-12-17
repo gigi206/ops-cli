@@ -43,7 +43,7 @@ proxy (there is nothing to filter), so they have no rules, no
 [live flow view](observability#sbx-net-live).
 
 Under a filtering posture, one **always-allowed self-equip set** is unioned into
-your rules regardless of trust so a project can still provision its toolchain (the
+your rules regardless of trust so a cage can always equip a toolchain (the
 nix binary cache, the nixpkgs GitHub sources, and the nixhub/mise version
 indexes). It is shown in `sbx config`, so it is never a silent allowance, and a
 `deny` rule can still carve it back out. See [modes](modes#the-built-in-self-equip-set).

@@ -26,8 +26,8 @@
 //! fields out of them one at a time.
 
 use super::equip::{
-    EquipVerb, auto_equip_tokens, equip_announcement, mise_token_display, wrap_flake_equip,
-    wrap_mise_equip,
+    EquipVerb, auto_equip_tokens, equip_announcement, mise_token_display, withheld_mise,
+    wrap_flake_equip, wrap_mise_equip,
 };
 use super::startup::compose_startup_cmd;
 use super::*;
@@ -1018,9 +1018,10 @@ fn record_wiring(
 
 /// Every warning of a launch configured by `cfg` that drops or withholds something for want of
 /// trust, in the order the launch prints them: the trust drops among the resolution's own warnings,
-/// then the line for the packages provisioning withholds, and the one for the `nix:` tools a cage
-/// that `equips` withholds. Each is the line its producer prints, from the same function and the
-/// same inputs, so what the launch announces is what the terminal read.
+/// then the line for the packages provisioning withholds, the one for the `nix:` tools a cage that
+/// `equips` withholds, and the one for the project's mise files. Each is the line its producer
+/// prints, from the same function and the same inputs, so what the launch announces is what the
+/// terminal read.
 ///
 /// What the notifier and a detached session's log both read. The packages and tools the launcher
 /// withholds are not among the resolution's warnings, so a filter on
@@ -1036,6 +1037,7 @@ pub(super) fn trust_drops(cfg: &crate::config::Resolved, equips: bool) -> Vec<St
     if let Some(mise) = cfg.mise.as_ref().filter(|_| equips) {
         drops.extend(crate::sandbox::nixhub::withheld(&mise.files, mise.state));
     }
+    drops.extend(withheld_mise(cfg));
     drops
 }
 
@@ -1226,15 +1228,15 @@ fn proc_lens<'a>(
     })
 }
 
-/// Register the two mise equip lanes, and hand back the environment the open lane needs.
+/// Register the two mise equip lanes, and hand back the environment the project's lane needs.
 ///
 /// Mise-backed tools are equipped **in-cage at launch** rather than provisioned host-side, in two
 /// distinct lanes with different owners. Lane 1 is the app's `[packages] mise:` tools: durable,
 /// trusted-only declarations, equipped globally into the cage's own mise config, with `--pin` so
 /// the installed version is what the shim resolves for the life of the launch. Lane 2 is the
-/// project's own `.mise.toml` non-`nix:` tools: the open self-equip toolchain, equipped locally
-/// with `install`, which reads that file and writes nothing — the pin belongs to the config sbx
-/// owns, never to the user's.
+/// project's own `.mise.toml` non-`nix:` tools, once the project is trusted, equipped locally with
+/// `install`, which reads that file and writes nothing — the pin belongs to the config sbx owns,
+/// never to the user's.
 ///
 /// Both fetch, so both wrap the command inside the egress wrap, and both are skipped under
 /// `network = "none"` with a warning rather than a refusal: an already-equipped tool still resolves
@@ -1312,11 +1314,10 @@ fn mise_equip_lanes<'a>(
                     }),
                 ));
                 // Tell the in-cage mise to trust the project config so the installed tools
-                // resolve. This applies for the whole launch, so an agent's own `sbx mise` in a
-                // project that declares non-`nix:` tools also trusts the project config — a
-                // conscious, slightly wider reach than autoequip alone, and consistent with the
-                // open self-equip posture. A distinct key, so its position in the env layering is
-                // immaterial; a trusted config could still override it (self-harm only).
+                // resolve. The project is approved as it stands, or it would have no tool to
+                // equip. This applies for the whole launch, so an agent's own `sbx mise` there
+                // reads the project config too. A distinct key, so its position in the env layering
+                // is immaterial; a trusted config could still override it (self-harm only).
                 autoequip_env.push((
                     "MISE_TRUSTED_CONFIG_PATHS".to_string(),
                     prep.cwd.to_string_lossy().into_owned(),
@@ -2682,12 +2683,12 @@ pub(super) fn build(
     // Mise-backed tools are equipped in-cage at launch rather than host-provisioned, in two
     // distinct lanes. The app's `[packages] mise:` tools are durable, trusted-only declarations,
     // equipped **globally** (`mise use -g`, written to the home's global mise config). The
-    // project's local `.mise.toml` non-`nix:` tools (an `aqua:`/`npm:`/registry backend) are the
-    // **open** self-equip toolchain, equipped **locally** (`mise install`) with the in-cage mise
-    // told to trust the project config so they resolve through the shims on PATH. Both fetch, so
-    // both wrap the command *before* the egress wrap below — under an allowlist the forwarder is
-    // up before either install — and both are skipped under `network = "none"`.
-    // The two mise equip lanes, and the one environment key the open lane needs. A cage that does
+    // project's local `.mise.toml` non-`nix:` tools (an `aqua:`/`npm:`/registry backend) are
+    // equipped **locally** (`mise install`) for a trusted project, with the in-cage mise told to
+    // trust the project config so they resolve through the shims on PATH. Both fetch, so both wrap
+    // the command *before* the egress wrap below — under an allowlist the forwarder is up before
+    // either install — and both are skipped under `network = "none"`.
+    // The two mise equip lanes, and the one environment key the project's needs. A cage that does
     // not equip keeps that key and drops the lanes, so its mise reads the configuration an equipped
     // cage would.
     let mut equip_wraps = Vec::new();
@@ -3061,9 +3062,6 @@ pub(super) fn build(
     for (key, side, ours) in kept_keys_mise_restates(&layers) {
         crate::diag::note(&mise_restates_note(key, side, ours));
     }
-    for (key, ours) in kept_keys_a_withheld_mise_file_may_restate(&layers, prep.cfg.mise.as_ref()) {
-        crate::diag::note(&withheld_mise_note(key, ours));
-    }
     let extra_env = extra_cage_env(layers);
 
     // The cage's zone, checked against the database that will actually be bound — assembly is pure,
@@ -3086,7 +3084,7 @@ pub(super) fn build(
         bin_paths: &provisioned.bin_paths,
         timezone: &timezone,
         fresh_release_tokens: &fresh_release_tokens,
-        ignore_project_mise: !prep.cfg.mise_ignored.is_empty(),
+        ignore_project_mise: prep.cfg.withholds_project_mise(),
         share_install_pools: prep.cfg.apps_share_install_pools,
         share_project_pool: prep.cfg.apps_read_project_pool
             && super::cage::bwrap_binds_descriptors(&prep.bwrap),
@@ -3723,12 +3721,10 @@ fn store_root_of(logical: &Path) -> Option<PathBuf> {
 /// the project declares no mise file, or it is withheld — an untrusted or changed
 /// mise file only warns (its `[env]` is held back, like its security fields).
 ///
-/// Held back from the cage's environment, which is the whole of what this decides. The file is
-/// not made inert: it is the project's own, it stays where it is, and the cage's mise reads it,
-/// which is what keeps a non-`nix:` `[tools]` entry working on an untrusted project. A `mise`
-/// invocation inside the cage therefore still resolves that file's `[env]`, and the reserved-key
-/// denylist that filters a `.sbx.toml`'s own `[env]` does not reach it. The warning says so
-/// rather than claiming a containment this does not build.
+/// Held back from the cage's own mise as well, which is kept off the project's files
+/// ([`crate::config::Resolved::withholds_project_mise`]): read there, the file's `[env]` would
+/// reach every program mise starts, past the reserved-key denylist that filters a `.sbx.toml`'s
+/// own.
 ///
 /// mise is provisioned via nix and driven from sbx's store against the **engine**
 /// channel — never this launch's possibly-pinned base reference (mise runs in its own
@@ -3740,13 +3736,8 @@ fn mise_env(prep: &Prepared) -> Result<Vec<(String, String)>, ExitCode> {
     let Some(mise_cfg) = &prep.cfg.mise else {
         return Ok(Vec::new());
     };
-    if mise_cfg.state != crate::trust::TrustState::Trusted {
-        crate::diag::warn_config(&format!(
-            "mise file `{}` withheld ({}): its `[env]` is not mapped into the cage — the cage's \
-             own mise still reads the file, so a `mise` there resolves it",
-            mise_cfg.name,
-            crate::config::untrusted_reason(mise_cfg.state)
-        ));
+    if let Some(line) = withheld_mise(&prep.cfg) {
+        crate::diag::warn_config(&line);
         return Ok(Vec::new());
     }
 
@@ -3995,10 +3986,8 @@ enum SbxSide {
 /// The mise `[env]` value is kept with sbx's in the cage's environment only: a process that mise
 /// itself starts, through a shim or `mise exec`, is handed the project's mise `[env]` again by
 /// mise, whose value then stands alone and leaves sbx's entries out, which the launch says in a
-/// note ([`kept_keys_mise_restates`]). A withheld mise file is not mapped at all and is still read
-/// by the cage's mise, which the launch says too ([`kept_keys_a_withheld_mise_file_may_restate`]).
-/// The `.sbx.toml` `[env]` is not one mise reads, so a value set there keeps sbx's entries for
-/// those too.
+/// note ([`kept_keys_mise_restates`]). The `.sbx.toml` `[env]` is not one mise reads, so a value
+/// set there keeps sbx's entries for those too.
 ///
 /// Every other key is the last writer's, lists among them: a GPU driver path a project sets
 /// replaces sbx's, and `XDG_DATA_DIRS` has to, since the portal relies on it carrying sbx's single
@@ -4062,26 +4051,6 @@ fn sbx_last_word<'a>(
         .map(|(_, (_, ours))| ours.as_str())
 }
 
-/// The [`KEPT_LISTS`] keys a layer of sbx's own puts an entry on, each with sbx's last word on it,
-/// when the project's mise file is withheld: none for a trusted file, nor for a project with none.
-///
-/// A withheld file's `[env]` is not mapped, so the cage's environment carries sbx's entry alone,
-/// but the cage's own mise still reads the file and hands what it sets to a program it starts;
-/// which keys those are, sbx cannot tell without running the file (a `_.source` sets what the
-/// script it names exports), so every key sbx has an entry on is named as one the file may set.
-fn kept_keys_a_withheld_mise_file_may_restate<'a>(
-    layers: &'a [(EnvLayer, Vec<(String, String)>)],
-    mise: Option<&crate::config::MiseConfig>,
-) -> Vec<(&'static str, &'a str)> {
-    if !mise.is_some_and(|mise| mise.state != crate::trust::TrustState::Trusted) {
-        return Vec::new();
-    }
-    KEPT_LISTS
-        .iter()
-        .filter_map(|(key, _)| sbx_last_word(layers, key).map(|ours| (*key, ours)))
-        .collect()
-}
-
 /// The note a launch prints for a [`kept_keys_mise_restates`] key: the key, sbx's entry on it and
 /// where the cage's environment keeps it, which a program mise starts goes without, and where to
 /// set the key instead.
@@ -4095,19 +4064,6 @@ fn mise_restates_note(key: &str, side: SbxSide, ours: &str) -> String {
          {place}, but a program mise itself starts, through a shim or `mise exec`, is handed \
          mise's value alone, without it; set `{key}` in `.sbx.toml`'s `[env]` rather than in \
          mise's to keep it there too"
-    )
-}
-
-/// The note a launch prints for a [`kept_keys_a_withheld_mise_file_may_restate`] key: the key and
-/// sbx's entry on it, which a program the cage's mise starts goes without when the withheld file
-/// sets the key, and where to set the key so that program keeps the entry.
-fn withheld_mise_note(key: &str, ours: &str) -> String {
-    format!(
-        "the project's mise file is withheld, but the cage's own mise still reads it: if its \
-         `[env]` sets `{key}`, a program mise itself starts, through a shim or `mise exec`, is \
-         handed that value alone, without sbx's `{ours}` that the cage's environment carries; set \
-         `{key}` in `.sbx.toml`'s `[env]` rather than in mise's, which keeps it there once the \
-         project is trusted (`sbx trust`)"
     )
 }
 

@@ -17960,3 +17960,36 @@ fn what_a_bundle_folds_into_an_app_is_named_by_the_bundle() {
         resolved.apps["usesw"].warnings
     );
 }
+
+/// A launch keeps the cage's mise off the project when its mise files are not honoured: files no
+/// `.sbx.toml` anchors, or those of a project not approved as it stands. A project with none, or
+/// whose files are approved, has nothing to be kept from.
+#[test]
+fn a_project_s_mise_files_are_withheld_unless_they_are_approved() {
+    let file = |state| {
+        Some(MiseConfig {
+            name: "mise.toml".into(),
+            state,
+            files: Vec::new(),
+        })
+    };
+    let unanchored = vec![std::path::PathBuf::from("/home/u/proj/mise.toml")];
+    for (mise, ignored, want) in [
+        (None, Vec::new(), false),
+        (None, unanchored, true),
+        (file(TrustState::Trusted), Vec::new(), false),
+        (file(TrustState::Untrusted), Vec::new(), true),
+        (file(TrustState::Changed), Vec::new(), true),
+    ] {
+        let state = mise.as_ref().map(|mise| mise.state);
+        let mut cfg = crate::testutil::resolved_channels(None, None);
+        cfg.mise = mise;
+        cfg.mise_ignored = ignored;
+        assert_eq!(
+            cfg.withholds_project_mise(),
+            want,
+            "{state:?}, {:?}",
+            cfg.mise_ignored
+        );
+    }
+}

@@ -1398,93 +1398,6 @@ fn a_kept_key_the_mise_env_restates_is_named_with_the_entry_it_leaves_out() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
-/// A withheld project mise file is still read by the cage's own mise, which hands what its `[env]`
-/// sets to a program it starts, so each [`KEPT_LISTS`] key sbx puts an entry on is named with that
-/// entry, the highest of sbx's layers giving it. A trusted file, whose `[env]` the launch maps and
-/// checks key by key, a project with no mise file, and a key sbx puts nothing on name nothing. The
-/// note names the key, sbx's entry, where to set the key instead and `sbx trust`. Each case is
-/// checked on its own, and every one decided another way is named.
-#[test]
-fn a_kept_key_a_withheld_mise_file_may_restate_is_named_with_sbxs_entry() {
-    use crate::trust::TrustState;
-    const SHIM: &str = crate::sandbox::audio::PYSHIM_INCAGE;
-    let mise = |state: TrustState| {
-        Some(crate::config::MiseConfig {
-            name: ".mise.toml".to_string(),
-            state,
-            files: vec![(
-                ".mise.toml".to_string(),
-                b"[env]\n_.source = \"env.sh\"\n".to_vec(),
-            )],
-        })
-    };
-    let set = |key: &str, value: &str| vec![(key.to_string(), value.to_string())];
-    let both = || {
-        vec![
-            (EnvLayer::Gui, set("PYTHONPATH", SHIM)),
-            (EnvLayer::Gui, set("LD_LIBRARY_PATH", "/sbx/lib")),
-        ]
-    };
-    let cases = [
-        (
-            "untrusted",
-            both(),
-            mise(TrustState::Untrusted),
-            vec![("PYTHONPATH", SHIM), ("LD_LIBRARY_PATH", "/sbx/lib")],
-        ),
-        (
-            "changed",
-            vec![(EnvLayer::Gui, set("PYTHONPATH", SHIM))],
-            mise(TrustState::Changed),
-            vec![("PYTHONPATH", SHIM)],
-        ),
-        ("trusted", both(), mise(TrustState::Trusted), vec![]),
-        ("no mise file", both(), None, vec![]),
-        (
-            "the project's value alone",
-            vec![(EnvLayer::Config, set("PYTHONPATH", "src"))],
-            mise(TrustState::Untrusted),
-            vec![],
-        ),
-        (
-            "another key",
-            vec![(EnvLayer::Gui, set("ALSA_CONFIG_DIR", "/sbx"))],
-            mise(TrustState::Untrusted),
-            vec![],
-        ),
-        (
-            "two of sbx's layers",
-            vec![
-                (EnvLayer::Gui, set("PYTHONPATH", SHIM)),
-                (EnvLayer::Cacert, set("PYTHONPATH", "/cacert")),
-            ],
-            mise(TrustState::Untrusted),
-            vec![("PYTHONPATH", SHIM)],
-        ),
-    ];
-    let mut wrong = Vec::new();
-    for (what, layers, mise, want) in cases {
-        let got = kept_keys_a_withheld_mise_file_may_restate(&layers, mise.as_ref());
-        if got != want {
-            wrong.push(format!("{what}: {got:?}, wants {want:?}"));
-        }
-    }
-    let note = withheld_mise_note("PYTHONPATH", SHIM);
-    let shim = format!("`{SHIM}`");
-    for word in [
-        "`PYTHONPATH`",
-        shim.as_str(),
-        "`mise exec`",
-        "`.sbx.toml`'s `[env]`",
-        "`sbx trust`",
-    ] {
-        if !note.contains(word) {
-            wrong.push(format!("the note leaves out {word}: {note:?}"));
-        }
-    }
-    assert!(wrong.is_empty(), "{wrong:?}");
-}
-
 /// A project that sets its own `LD_LIBRARY_PATH`, in its mise `[env]` or its `.sbx.toml` `[env]`,
 /// keeps its directories first, and the ones sbx put there (the audio client libraries, a GPU
 /// bridge) follow instead of being dropped: the project's libraries win a soname both carry, and
@@ -1806,12 +1719,14 @@ fn only_an_ungranted_global_app_is_told_about_the_project_pool() {
     ));
 }
 
-/// The two mise lanes a launch registers equip with different verbs, and only the registration
-/// says which gets which: the project's mise file tools are installed when `mise where` does not
-/// resolve them, which never moves a version and writes nothing, while the app's own `mise:`
-/// packages are pinned in the cage's global config. Swapped, a launch would rewrite the version a
-/// project left floating, or leave an app's tool re-resolving `latest` on every exec. Run with a
-/// stand-in mise that records each call and resolves nothing.
+/// The two mise lanes a launch registers equip with different verbs, and only the registration says
+/// which gets which: the project's mise file tools are installed when `mise where` does not resolve
+/// them, which never moves a version and writes nothing, while the app's own `mise:` packages are
+/// pinned in the cage's global config. Swapped, a launch would rewrite the version a project left
+/// floating, or leave an app's tool re-resolving `latest` on every exec. A project that is not
+/// approved has no lane, and no configuration is named to mise as trusted: the app's own package,
+/// which a trusted layer declared, is equipped all the same. Run with a stand-in mise that records
+/// each call and resolves nothing.
 #[test]
 fn the_project_lane_installs_what_is_missing_and_the_app_lane_pins() {
     let bash = PathBuf::from("/bin/bash");
@@ -1862,7 +1777,7 @@ fn the_project_lane_installs_what_is_missing_and_the_app_lane_pins() {
         locale_archive: PathBuf::from("/nix/store/locales/lib/locale/locale-archive"),
         zoneinfo_src: PathBuf::from("/nix/store/tzdata/share/zoneinfo"),
     };
-    let prep = super::super::Prepared {
+    let mut prep = super::super::Prepared {
         bwrap: PathBuf::from("/usr/bin/bwrap"),
         nix: PathBuf::from("/nix/store/nix/bin/nix"),
         nix_store: PathBuf::from("/nix/store/nix/bin/nix-store"),
@@ -1880,31 +1795,52 @@ fn the_project_lane_installs_what_is_missing_and_the_app_lane_pins() {
         unresolved_secret: crate::sandbox::egress::Unresolved::Abort,
     };
 
-    let mut wraps = Vec::new();
-    mise_equip_lanes(&prep, binds::Runtime::ProjectDefault, &mut wraps);
-    let argv = wrap_cage_command(vec![OsString::from("true")], wraps);
-    let record = dir.path().join("record");
-    let out = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .env("SBX_TEST_RECORD", &record)
-        .output()
-        .expect("run the equip scripts");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let calls = std::fs::read_to_string(&record).expect("the stand-in recorded its calls");
-    let calls: Vec<&str> = calls.lines().collect();
-    assert_eq!(
-        calls,
-        [
-            "mise -C / use -g --pin -- aqua:example/demo-tool",
-            "mise where -- core:demo-runtime@2",
-            "mise install -- core:demo-runtime@2",
-            "mise reshim",
-        ]
-    );
+    let app_lane = "mise -C / use -g --pin -- aqua:example/demo-tool";
+    let trusting = vec![(
+        "MISE_TRUSTED_CONFIG_PATHS".to_string(),
+        dir.path().to_string_lossy().into_owned(),
+    )];
+    for (state, want_env, want_calls) in [
+        (
+            crate::trust::TrustState::Trusted,
+            trusting,
+            vec![
+                app_lane,
+                "mise where -- core:demo-runtime@2",
+                "mise install -- core:demo-runtime@2",
+                "mise reshim",
+            ],
+        ),
+        (
+            crate::trust::TrustState::Untrusted,
+            Vec::new(),
+            vec![app_lane],
+        ),
+        (
+            crate::trust::TrustState::Changed,
+            Vec::new(),
+            vec![app_lane],
+        ),
+    ] {
+        prep.cfg.mise.as_mut().expect("the fixture's file").state = state;
+        let mut wraps = Vec::new();
+        let env = mise_equip_lanes(&prep, binds::Runtime::ProjectDefault, &mut wraps);
+        let argv = wrap_cage_command(vec![OsString::from("true")], wraps);
+        let record = dir.path().join(format!("record-{state:?}"));
+        let out = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .env("SBX_TEST_RECORD", &record)
+            .output()
+            .expect("run the equip scripts");
+        assert!(
+            out.status.success(),
+            "{state:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let calls = std::fs::read_to_string(&record).expect("the stand-in recorded its calls");
+        let calls: Vec<&str> = calls.lines().collect();
+        assert_eq!((env, calls), (want_env, want_calls), "{state:?}");
+    }
 }
 
 /// The note a standing broker earns is written out: the socket is the global config's own text,
@@ -2082,6 +2018,7 @@ fn every_withholding_of_a_launch_is_announced_as_a_trust_drop() {
             gpu.to_string(),
             format!(".sbx.toml: withholding package(s) `hello`, `figlet` {reason}"),
             format!("withholding nix tool(s) `jq`, `ripgrep` {reason}"),
+            withheld_mise(&cfg_for(state)).expect("the mise file is withheld"),
         ];
         let drops = trust_drops(&cfg_for(state), true);
         if drops != want {
@@ -2090,8 +2027,9 @@ fn every_withholding_of_a_launch_is_announced_as_a_trust_drop() {
         if let Some(missed) = drops.iter().find(|w| !crate::config::is_trust_drop(w)) {
             wrong.push(format!("{state:?}: not read as a trust drop: {missed}"));
         }
+        // The mise file is withheld from every cage, the `nix:` tools only where they are built.
         let drops = trust_drops(&cfg_for(state), false);
-        if drops != want[..2] {
+        if drops != [&want[..2], &want[3..]].concat() {
             wrong.push(format!("{state:?}, not equipped: {drops:#?}"));
         }
     }

@@ -284,7 +284,7 @@ practical escape hatch when a filtering posture blocks a legitimate tool.
 ## The built-in self-equip set
 
 Under any filtering posture, one set of read-only (`{GET,HEAD}`) hosts is always
-allowed so a project can provision its toolchain even when untrusted:
+allowed, trusted project or not, so a cage can always equip a toolchain:
 
 - `cache.nixos.org`: the nix binary cache (substitution)
 - `*.nixos.org`: channels, releases, tarballs

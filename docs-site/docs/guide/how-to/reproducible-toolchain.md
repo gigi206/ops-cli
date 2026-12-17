@@ -45,8 +45,8 @@ cost. What lives where: [Directory layout](../concepts/directory-layout); the fi
 
 ## 3. Let the project's mise toolchain come along
 
-A project that already carries a `.mise.toml` keeps working: sbx reads it as the
-project's toolchain and equips it inside the cage. That table is **mise's**, in the mise
+A project that already carries a `.mise.toml` keeps working once you approve it with
+`sbx trust`: sbx reads it as the project's toolchain and equips it inside the cage. That table is **mise's**, in the mise
 file, not a section of `.sbx.toml`:
 
 ```toml
@@ -56,7 +56,7 @@ file, not a section of `.sbx.toml`:
 "aqua:BurntSushi/ripgrep" = "latest"       # equipped in-cage at launch
 ```
 
-A `nix:` entry there is trusted-only and pinned in the project's `tools.lock`; every
+A `nix:` entry there is pinned in the project's `tools.lock`; every
 other backend is fetched upstream at launch, so it is fresher and needs the network the
 first time. Reference: [`[tools]`](../configuration/tools); running mise explicitly:
 [`sbx mise`](../cli/mise).

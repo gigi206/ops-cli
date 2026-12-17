@@ -662,9 +662,9 @@ fn project_show(
             }
         }
         warnings = resolved.warnings;
-        // Declared mise `[tools]`: a `nix:` tool is host-provisioned (trusted-only), recorded in
-        // tools.lock; any other backend is auto-equipped in-cage into the project home. A withheld
-        // `nix:` tool is one the (untrusted) mise config would not have provisioned.
+        // Declared mise `[tools]`: a `nix:` tool is host-provisioned, recorded in tools.lock; any
+        // other backend is auto-equipped in-cage into the project home. Both are trusted-only, and
+        // a withheld tool is one the (untrusted) mise config would not have provisioned.
         if let Some(mise) = resolved.mise.as_ref() {
             let mise_trusted = mise.state == crate::trust::TrustState::Trusted;
             let declared = super::nixhub::parse_nix_tools(&mise.files);
@@ -704,7 +704,7 @@ fn project_show(
                     unbuilt.push(UnbuiltView {
                         kind: "mise tool".to_string(),
                         locator: format!("{} = {}", tool.token, tool.version),
-                        withheld: false,
+                        withheld: !mise_trusted,
                         malformed: false,
                     });
                 }
@@ -1631,9 +1631,9 @@ mod projects_show_tests {
     use super::*;
 
     // A project's mise file names its non-`nix:` tools, and `sbx projects show` lists the ones not
-    // built yet whether or not the project is trusted. A `[tools]` key is a quoted TOML key, any
-    // string, so it reaches the view carrying whatever the project wrote; the listing writes it as
-    // text that drives nothing, as `sbx config show` writes a config's values.
+    // built yet, withheld or not. A `[tools]` key is a quoted TOML key, any string, so it reaches
+    // the view carrying whatever the project wrote; the listing writes it as text that drives
+    // nothing, as `sbx config show` writes a config's values.
     /// A view with nothing in it, for a test to fill the one field it is about.
     fn a_view() -> ProjectShowView {
         ProjectShowView {
@@ -1806,6 +1806,55 @@ mod projects_show_tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A tool of the project's mise file is listed as withheld, whichever backend it names, until
+    /// the project is approved, and as not built yet once it is: a launch equips neither kind
+    /// before.
+    #[test]
+    fn a_mise_tool_is_listed_as_withheld_until_the_project_is_approved() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let root = TmpDir::new();
+        let _lock = env_lock();
+        let _data = EnvVar::set("SBX_DATA_DIR", root.join("data"));
+        let _config = EnvVar::set("XDG_CONFIG_HOME", root.join("config"));
+        let _state = EnvVar::set("XDG_STATE_HOME", root.join("state"));
+        let layout = crate::store::Layout::from_env().expect("a layout under the fixture root");
+        let id = "0123456789abcdef";
+        let (project, tree) = (
+            root.join("project"),
+            layout.data_dir().join("projects").join(id),
+        );
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        let marker = tree.join(crate::sandbox::projectstore::PROJECT_MARKER);
+        std::fs::write(marker, project.to_str().unwrap()).unwrap();
+        let config = project.join(".sbx.toml");
+        std::fs::write(&config, "").unwrap();
+        std::fs::write(
+            project.join("mise.toml"),
+            "[tools]\n\"nix:jq\" = \"1.7\"\nnode = \"20\"\n",
+        )
+        .unwrap();
+        let listed = || {
+            let view = project_show(&layout, id, &tree).expect("the tree is shown");
+            let tools: Vec<(String, bool)> = view
+                .unbuilt
+                .into_iter()
+                .map(|tool| (tool.locator, tool.withheld))
+                .collect();
+            tools
+        };
+        let both = |withheld| {
+            [
+                ("nix:jq = 1.7".to_string(), withheld),
+                ("node = 20".to_string(), withheld),
+            ]
+        };
+        assert_eq!(listed(), both(true));
+        let store = crate::trust::default_store_dir().expect("a trust store under the fixture");
+        crate::trust::trust(&store, &config).expect("the project is approved");
+        assert_eq!(listed(), both(false));
     }
 
     /// What the project declares and no launch will build is said: a `nix:` tool whose name names

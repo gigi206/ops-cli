@@ -473,9 +473,10 @@ pub(crate) fn is_reserved_env_key(key: &str) -> bool {
         // on the machine — with `MISE_GLOBAL_CONFIG_FILE`, `MISE_CONFIG_FILE`, `MISE_ENV` and
         // `MISE_OVERRIDE_CONFIG_FILENAMES` each choosing a file another way, and `MISE_DATA_DIR`
         // naming the directory whose `plugins/*/bin` entries mise runs. A project's own mise file
-        // is read in its cage by design; which *other* files are is not the project's to say. The
-        // few sbx sets for the cage (`MISE_YES`, `MISE_EXPERIMENTAL`, the data dirs) are reserved
-        // with them, since the rule is that the keys sbx sets are the keys it protects.
+        // is read in its cage once the project is trusted; which *other* files are is not the
+        // project's to say. The few sbx sets for the cage (`MISE_YES`, `MISE_EXPERIMENTAL`, the
+        // data dirs, and `MISE_IGNORED_CONFIG_PATHS` for a project whose files are withheld) are
+        // reserved with them, since the rule is that the keys sbx sets are the keys it protects.
         || key.starts_with("MISE_")
         // The variable mise reads as "this is automation, approve without asking", which reaches
         // `MISE_TRUSTED_CONFIG_PATHS`'s destination by a name that looks like nothing at all. It
@@ -913,6 +914,18 @@ pub(crate) struct BundleProvision {
 }
 
 impl Resolved {
+    /// Whether the project has mise files a launch does not honour: files with no `.sbx.toml` to
+    /// anchor them, or the files of a project that is not approved as it stands. The cage's own
+    /// mise is kept off the project then (`crate::sandbox::mise::ignored_project_env`): it runs
+    /// what such a file names, an `_.source`, a hook or a template, as soon as it reads it.
+    pub(crate) fn withholds_project_mise(&self) -> bool {
+        !self.mise_ignored.is_empty()
+            || self
+                .mise
+                .as_ref()
+                .is_some_and(|mise| mise.state != TrustState::Trusted)
+    }
+
     /// Fold an app's overlay onto this baseline with precedence **app > baseline**: the
     /// app's environment upserts over the baseline's, its packages override by name, its
     /// binds and credentials add, its network/GUI posture (when it set one) replaces the

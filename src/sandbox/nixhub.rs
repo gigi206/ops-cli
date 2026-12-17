@@ -251,7 +251,7 @@ pub(crate) fn withheld(
 ///
 /// `nix:` provisioning is trusted-only: an untrusted project's `nix:` tools are withheld
 /// with a hint. A tool declared through any other backend is *not* handled here — the
-/// launcher auto-equips it in-cage via mise (the open self-equip path), so it is neither
+/// launcher auto-equips it in-cage via mise, trusted-only too, so it is neither
 /// provisioned nor warned about here. A declared, admitted `nix:` tool that fails to resolve
 /// or realise is a hard error naming it — a stated requirement, unlike a best-effort bind.
 pub(crate) fn provision(

@@ -9,9 +9,8 @@ description: "Honoring a project's mise configuration as its per-project dev too
 (`.mise.toml` / `mise.toml` / `.tool-versions`, and every other name mise reads from
 the project directory: see [the trust gate](../concepts/trust)) as its per-project
 dev toolchain.
-This is distinct from the trusted-only [`[packages]`](packages) field: `[tools]`
-is the **open, local, self-equip** path, the way an agent equips a project's tools
-from inside the cage.
+Like the [`[packages]`](packages) field it is trusted-only. What sets `[tools]` apart
+is its scope: it is the project's own toolchain, installed for that project alone.
 
 See also: [`packages`](packages) · [Provisioning](../concepts/provisioning) · [`sbx mise`](../cli/mise) · [`sbx upgrade mise`](../housekeeping/upgrade).
 
@@ -49,11 +48,13 @@ registry token, …) are **auto-installed in-cage at launch**, so `sbx run`
 node                       = "20"
 ```
 
-This is **open by design**: it runs whether or not the project is trusted (the agent
-self-equip path). The real gate is that opening the *network* to fetch the tool is a
-trusted/global-only choice: an untrusted project may *declare* `aqua:evil/x` but
-cannot *open* egress to fetch it. Under `network = "none"` the install is skipped with
-a by-name warning; under a filtering posture the fetch rides the allowlist.
+It is **trusted-only**, like the `nix:` tools: the launch of an untrusted project installs none of
+them and names them in a warning. To install a tool mise reads the whole file, and runs the hooks,
+the `_.source` scripts and the templates it holds, before anything is fetched, so the network policy
+is no gate on that. Once the project is trusted, the install is skipped with a by-name warning under
+`network = "none"`, and under a filtering posture the fetch rides the allowlist. A project that
+changed since its approval does not launch at all until it is approved again
+(see [The trust gate](../concepts/trust)).
 
 A launch installs only what is **missing**: a tool an installed version already satisfies is
 left as it is, so `node = "20"` keeps running the 20.x it has when a newer 20.x is published.
@@ -90,13 +91,11 @@ which may be empty, and approve it with `sbx trust` to use them.
 A trusted project's mise `[env]` also maps into the cage, extracted by provenance so
 only variables whose source is an authorized mise file are kept.
 
-An untrusted project's `[env]` is not mapped, and that is the whole of what withholding
-it means. The file is the project's own and stays where it is: the in-cage mise reads it,
-which is what keeps a non-`nix:` `[tools]` entry working on an untrusted project. So a
-variable that file sets is resolved by any `mise` run inside the cage, including through a
-shim, and the reserved-key denylist that filters a `.sbx.toml`'s own `[env]` does not reach
-there. It is not in the cage's ambient environment, so an ordinary command does not see it.
-Keep out of a project's mise file what you would not want a `mise` in its cage to resolve.
+An untrusted project's mise files are withheld whole. The `[env]` is not mapped, no tool is
+installed, and the in-cage mise is kept off the project directory as it is for a project with no
+`.sbx.toml`: neither an interactive shell, nor a shim, nor an `sbx mise` there reads them. The
+launch says so in a warning, and `sbx trust` puts them in effect. A tool named on the command line
+is another matter: [`sbx mise`](../cli/mise) installs it either way.
 
 ## `[tools]` vs `[packages]`
 
@@ -104,7 +103,7 @@ Keep out of a project's mise file what you would not want a `mise` in its cage t
 |---|---|---|
 | Scope | project-local (`mise install`) | global/durable (`mise use -g`, `nix:` store, `flake:` build) |
 | `nix:` tools | trusted-only, host-side, pinned | trusted-only, host-side |
-| non-`nix:` tools | auto-equipped at launch (open) | trusted-only |
+| non-`nix:` tools | trusted-only, auto-equipped at launch | trusted-only, in-cage |
 | Reproducible-in-git | yes (committed mise file) | yes (committed `.sbx.toml`) |
 
 ## Self-equipping from inside the cage
@@ -142,12 +141,10 @@ sbx run -- rg --version
 sbx config show                # what survived the trust gate
 ```
 
-Untrusted, the same file behaves differently, and visibly so: the `nix:` tools are
-withheld by name, while the others are declared but cannot be fetched unless egress is
-open (which an untrusted project cannot open either).
+Untrusted, the same file has no effect, and visibly so: every tool is withheld by name.
 
 ```sh
-sbx trust                      # …then the nix: tools are provisioned
+sbx trust                      # …then the next launch provisions and equips them
 ```
 
 Equipping a tool from inside the cage, which is the path this field exists for:

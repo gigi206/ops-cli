@@ -73,9 +73,8 @@ and the tiers compose (global → project → app, the app winning):
 - **An app profile** (`[packages]` in an imported profile): a per-agent
   toolset, for the harness that needs it.
 - **A project's mise files** (`[tools]` in `.mise.toml`): project-local
-  toolchain, the open self-equip path, auto-installed at launch. There is no
-  trust gate on declaring it: the `nix:` prefix keeps it trusted-only, the
-  non-`nix:` backends are open.
+  toolchain, auto-installed at launch once the project is trusted, whichever
+  backend a tool names.
 
 ```toml
 # .mise.toml: this project only, auto-equipped at launch

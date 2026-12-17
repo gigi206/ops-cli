@@ -914,10 +914,12 @@ fn available_apps(cfg: &crate::config::Resolved) -> String {
 /// launches — through the shims dir on PATH for `sbx run`, and `mise activate` for the
 /// an interactive `sbx run` — and persists in the project's store. A bare `mise install` (not
 /// activated) persists too and `mise exec`/`mise which` resolve it, but it is not on
-/// PATH, matching mise's own install-vs-use split. This path is intentionally open — it
-/// works whether or not the project is trusted, the agent-self-equip posture — unlike
+/// PATH, matching mise's own install-vs-use split. This path is intentionally open — a tool
+/// named on the command line is installed whether or not the project is trusted — unlike
 /// `sbx run`'s host-side `nix:` provisioning, which stays trusted-only and is a parallel
-/// path that does not share state with what mise installs here.
+/// path that does not share state with what mise installs here. The project's own mise files
+/// are another matter: mise is kept off them until the project is trusted, here as in every
+/// cage ([`crate::config::Resolved::withholds_project_mise`]).
 pub(crate) fn run_mise(args: Vec<OsString>) -> ExitCode {
     let mut cmd = vec![OsString::from("mise")];
     cmd.extend(args);
@@ -1534,13 +1536,13 @@ fn collect_roots(
     roots
 }
 
-/// Provision a trusted project's declared `nix:` mise tools into sbx's store and report
-/// the `bin` directories to prepend to PATH, plus warnings. Empty when the project
-/// declares no mise file. An untrusted project's `nix:` tools are withheld (warned); a tool
-/// for another backend is auto-equipped in-cage instead (see [`equip::auto_equip_tokens`]), not
-/// host-provisioned here. A declared, admitted `nix:` tool that fails to resolve or realise
-/// is fatal, like a native `[packages]` tool. Resolution is cached per project, so nixhub is
-/// queried once per `(tool, version)` rather than on every launch.
+/// Provision a trusted project's declared `nix:` mise tools into sbx's store and report the `bin`
+/// directories to prepend to PATH, plus warnings. Empty when the project declares no mise file. An
+/// untrusted project's `nix:` tools are withheld (warned); a trusted project's tool for another
+/// backend is auto-equipped in-cage instead (see [`equip::auto_equip_tokens`]), not
+/// host-provisioned here. A declared, admitted `nix:` tool that fails to resolve or realise is
+/// fatal, like a native `[packages]` tool. Resolution is cached per project, so nixhub is queried
+/// once per `(tool, version)` rather than on every launch.
 ///
 /// The early return below skips the reconciliation of that project's `nix-tools/` gcroots, which
 /// [`super::nixhub::provision`] performs and deliberately places ahead of *its* own

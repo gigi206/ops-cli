@@ -274,7 +274,7 @@ apps in the project are ones you would let each other's tools run.
 
 #### `[apps] read_project_pool`: when an app needs the tools the project's shell installed
 
-The project's own mise file is equipped in every cage launched from the project, `sbx run` and each
+A trusted project's own mise file is equipped in every cage launched from it, `sbx run` and each
 app alike, and each fetches under its own `[network]`. An app's posture replaces the project's
 rather than extending it, so a tool fetched from a host only the project allows installs in
 `sbx run` and fails in every app, at every launch: an app whose egress refuses `nodejs.org` never
@@ -293,7 +293,7 @@ the reason. A global app that does not read the pool, and fails to install one o
 says so after mise's own error:
 
 ```text
-sbx: note: a tool of the project's mise file could not be installed in this app's cage; if `sbx run` installs it, this app runs that copy once the project is trusted and its `[apps] read_project_pool` is not `false`
+sbx: note: a tool of the project's mise file could not be installed in this app's cage; if `sbx run` installs it, this app runs that copy once the project's `[apps] read_project_pool` is not `false`
 ```
 
 A tool the project's mise file asks for then resolves from that pool with no network at all,
@@ -711,8 +711,8 @@ Loosening `packages` (or the inline `[flakes]`) to an untrusted project would le
 a trusted app's tool and run attacker code under that app's posture: the same class of hole as
 overriding a trusted app's command. So all seven `[packages]` backends **and** inline `[flakes]`
 are gated. A trusted app's tool **survives an untrusted project's override attempt** (the flagship
-"agent on untrusted code" property). The open self-equip path stays [`sbx mise`](../cli/mise)
-and a project's [`[tools]`](tools).
+"agent on untrusted code" property). A project's [`[tools]`](tools) are gated the same way. The
+open self-equip path is [`sbx mise`](../cli/mise), for a tool named on its command line.
 
 ### The three trust states you'll see
 
@@ -959,7 +959,7 @@ already gives: a tool provisioned from an unattested source still runs **inside 
 - `[packages]` is a **global, durable declaration** (`mise use -g`, `nix:` into the
   store, `flake:` build); `[flakes]` is its inline-source sibling. Both are trusted-only.
 - [`[tools]`](tools) (a project mise file) is the **local, project-scoped**
-  self-equip path (`mise install`), auto-equipped at launch under an open posture.
+  path (`mise install`), trusted-only too and auto-equipped at launch.
 
 ## Viewing the resolved set
 

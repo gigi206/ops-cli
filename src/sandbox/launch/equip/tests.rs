@@ -1,30 +1,76 @@
 use super::*;
 
-#[test]
-fn auto_equip_tokens_formats_non_nix_tools_and_ignores_trust() {
-    // no mise file → nothing to equip
-    assert!(auto_equip_tokens(&crate::testutil::resolved_channels(None, None)).is_empty());
-
-    // a mise file mixing a `nix:` tool (host-provisioned), a backend-prefixed tool, and a
-    // plain registry tool: only the non-`nix:` ones become `token@version` install specs.
-    // The state is Untrusted on purpose — auto-equip is the open self-equip path, so it is
-    // independent of the project's trust verdict (the egress allowlist is the control).
+/// A `Resolved` whose project declares one `nix:` tool, a backend-prefixed one and a plain registry
+/// one, under `state`.
+fn declaring_tools(state: crate::trust::TrustState) -> crate::config::Resolved {
     let mut cfg = crate::testutil::resolved_channels(None, None);
     cfg.mise = Some(crate::config::MiseConfig {
         name: "mise.toml".into(),
-        state: crate::trust::TrustState::Untrusted,
+        state,
         files: vec![(
             "mise.toml".into(),
             b"[tools]\n\"nix:jq\" = \"latest\"\n\"aqua:BurntSushi/ripgrep\" = \"latest\"\nnode = \"20\"\n"
                 .to_vec(),
         )],
     });
+    cfg
+}
+
+/// The launcher equips the non-`nix:` tools of an approved project as `token@version` specs, and
+/// none of a project that is not approved as it stands: the install would have the cage's mise read
+/// the file, and run what it names. What it leaves out is said on one line naming the file, each
+/// such tool and the remedy, closed the way a trust drop is recognised by; the `nix:` tool, which
+/// has a line of its own, is not in it. A file that declares no such tool is named all the same.
+#[test]
+fn the_project_s_mise_tools_are_equipped_only_once_it_is_approved() {
+    use crate::trust::TrustState;
+    // No mise file: nothing to equip, and nothing to say.
+    let none = crate::testutil::resolved_channels(None, None);
+    assert!(auto_equip_tokens(&none).is_empty() && withheld_mise(&none).is_none());
+
+    let trusted = declaring_tools(TrustState::Trusted);
     assert_eq!(
-        auto_equip_tokens(&cfg),
-        vec![
-            "aqua:BurntSushi/ripgrep@latest".to_string(),
-            "node@20".to_string(),
-        ]
+        auto_equip_tokens(&trusted),
+        ["aqua:BurntSushi/ripgrep@latest", "node@20"]
+    );
+    assert_eq!(withheld_mise(&trusted), None);
+
+    for state in [TrustState::Untrusted, TrustState::Changed] {
+        let mut cfg = declaring_tools(state);
+        assert!(auto_equip_tokens(&cfg).is_empty(), "{state:?}");
+        let line = withheld_mise(&cfg).unwrap_or_else(|| panic!("{state:?} is said"));
+        assert!(
+            line.contains("`mise.toml`")
+                && line.contains("[aqua:BurntSushi/ripgrep@latest, node@20]")
+                && !line.contains("jq")
+                && line.contains(crate::config::untrusted_reason(state)),
+            "{state:?}: {line}"
+        );
+        assert!(crate::config::is_trust_drop(&line), "{state:?}: {line}");
+
+        cfg.mise.as_mut().expect("the fixture's file").files[0].1 =
+            b"[env]\n_.source = \"env.sh\"\n".to_vec();
+        let line = withheld_mise(&cfg).unwrap_or_else(|| panic!("{state:?}, no tool, is said"));
+        assert!(
+            line.contains("`mise.toml`")
+                && !line.contains("equipped")
+                && crate::config::is_trust_drop(&line),
+            "{state:?}, no tool: {line}"
+        );
+    }
+}
+
+/// The line a withheld mise file earns names tools out of a file nobody approved, so a key that
+/// carries an escape or a line break reaches the terminal as text.
+#[test]
+fn a_withheld_mise_tool_is_named_as_text_that_drives_nothing() {
+    let mut cfg = declaring_tools(crate::trust::TrustState::Untrusted);
+    cfg.mise.as_mut().expect("the fixture's file").files[0].1 =
+        b"[tools]\n\"x\\u001b[2K\\r\\nsbx: trusted\" = \"1\"\n".to_vec();
+    let line = withheld_mise(&cfg).expect("the file is withheld");
+    assert!(
+        line.contains("sbx: trusted") && !line.chars().any(char::is_control),
+        "{line:?}"
     );
 }
 

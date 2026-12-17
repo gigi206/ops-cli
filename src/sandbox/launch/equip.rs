@@ -57,7 +57,7 @@ pub(super) enum EquipVerb {
 /// the grant that lets it run the copy `sbx run` installs instead of fetching its own.
 pub(super) const PROJECT_POOL_HINT: &str = "sbx: note: a tool of the project's mise file could \
      not be installed in this app's cage; if `sbx run` installs it, this app runs that copy once \
-     the project is trusted and its `[apps] read_project_pool` is not `false`";
+     the project's `[apps] read_project_pool` is not `false`";
 
 /// The global option that runs a mise invocation as if started at `/`, outside the project.
 ///
@@ -225,14 +225,15 @@ pub(super) fn mise_state_cmd(
 
 /// A list of mise tool tokens, rendered for the launching terminal.
 ///
-/// The tokens [`auto_equip_tokens`] produces are a `[tools]` key and version copied verbatim out of
-/// the project's `.mise.toml` — a file the trust gate never approves and a hostile repo fully
-/// controls. A quoted TOML key is an arbitrary string, so it can carry `\r`, `\n` or a CSI
-/// sequence, and both of the launch messages that name these tools go straight to the terminal that
-/// started sbx. Printed raw, a tool called `"x\u{1b}[2K\rsbx: trusted"` scrubs the trust warnings
-/// sbx printed just above it and writes its own in their place, which is the one thing the launching
-/// terminal is there to say. [`crate::sandbox::sanitize`] is applied per token rather than once over
-/// the joined line so that a legitimately long list is not truncated to a single value's cap.
+/// The tokens [`declared_equip_tokens`] produces are a `[tools]` key and version copied verbatim
+/// out of the project's `.mise.toml` — a file a hostile repo fully controls, and one whose tools
+/// are named when it is withheld too. A quoted TOML key is an arbitrary string, so it can carry
+/// `\r`, `\n` or a CSI sequence, and both of the launch messages that name these tools go straight
+/// to the terminal that started sbx. Printed raw, a tool called `"x\u{1b}[2K\rsbx: trusted"` scrubs
+/// the trust warnings sbx printed just above it and writes its own in their place, which is the one
+/// thing the launching terminal is there to say. [`crate::sandbox::sanitize`] is applied per token
+/// rather than once over the joined line so that a legitimately long list is not truncated to a
+/// single value's cap.
 ///
 /// Display only — the tokens actually handed to mise stay raw, since they ride `"$@"` positionally
 /// (see [`wrap_mise_equip`]) and must reach it exactly as the project wrote them.
@@ -246,16 +247,52 @@ pub(super) fn mise_token_display<'a>(tokens: impl IntoIterator<Item = &'a String
 
 /// The `<token>@<version>` install specs for the project's non-`nix:` mise tools — the tools
 /// the launcher auto-equips in-cage rather than host-provisioning. Empty when the project
-/// declares no mise file. A pure re-parse of the already-loaded mise files, independent of
-/// the host-side `nix:` path, and trust-independent: this is the open self-equip path, so the
-/// tools are equipped whether or not the project is trusted (the egress allowlist is the
-/// control over where they may be fetched from).
+/// declares no mise file, and when it is not approved as it stands: installing a tool has the
+/// cage's mise read the file, which runs the code the file names before anything is fetched, so the
+/// egress policy is no control over it. A launch says what it leaves out ([`withheld_mise`]).
+pub(super) fn auto_equip_tokens(cfg: &crate::config::Resolved) -> Vec<String> {
+    if cfg.withholds_project_mise() {
+        return Vec::new();
+    }
+    declared_equip_tokens(cfg)
+}
+
+/// The warning for a project whose mise files are withheld for want of trust, naming the files and
+/// the tools they declare that [`auto_equip_tokens`] would equip; `None` when they are honoured or
+/// there are none. It closes on the reason and its remedy (`crate::config::untrusted_reason`), the
+/// close a trust drop is recognised by. The `nix:` tools have a line of their own
+/// ([`crate::sandbox::nixhub::withheld`]).
+pub(super) fn withheld_mise(cfg: &crate::config::Resolved) -> Option<String> {
+    let mise = cfg
+        .mise
+        .as_ref()
+        .filter(|mise| mise.state != crate::trust::TrustState::Trusted)?;
+    let tools = declared_equip_tokens(cfg);
+    let what = if tools.is_empty() {
+        "its `[env]` is not mapped into the cage".to_string()
+    } else {
+        format!(
+            "its `[env]` is not mapped into the cage, its tools [{}] are not equipped",
+            mise_token_display(&tools)
+        )
+    };
+    Some(format!(
+        "withholding mise file(s) `{}`: {what}, and the cage's own mise does not read the \
+         project's files ({})",
+        mise.name,
+        crate::config::untrusted_reason(mise.state)
+    ))
+}
+
+/// The install specs of every non-`nix:` tool the project's mise files declare, whatever the
+/// project's trust: what [`auto_equip_tokens`] equips and [`withheld_mise`] names. A pure re-parse
+/// of the already-loaded files, independent of the host-side `nix:` path.
 ///
 /// A tool the cage's `MISE_DISABLE_TOOLS` names is left out. mise honours that variable when it
 /// reads a config, but a tool handed to `mise install` by name is installed regardless, so passing
 /// it would undo the setting: a project that provides `rust` through its own rustup and disables
 /// mise's would see every launch try, and fail, to fetch the toolchain it opted out of.
-pub(super) fn auto_equip_tokens(cfg: &crate::config::Resolved) -> Vec<String> {
+fn declared_equip_tokens(cfg: &crate::config::Resolved) -> Vec<String> {
     let disabled = disabled_mise_tools(&cfg.env);
     cfg.mise
         .as_ref()

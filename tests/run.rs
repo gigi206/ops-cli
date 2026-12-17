@@ -6851,18 +6851,96 @@ fn the_cage_self_equips_via_mise_under_a_network_allowlist() {
     );
 }
 
+/// No launch of a project runs what its mise file names before the project is approved, and the one
+/// that follows the approval does. The file here leaves a mark in the project from a hook, which
+/// mise runs when it is asked to install the tool the file declares, whether or not the network
+/// lets that tool in. It also sets a variable, which the cage's own `mise env` prints when it reads
+/// the file: nothing is installed before the approval, so the mark alone says nothing of that mise.
+///
+/// The control is the approved launch, whose own status is not asked: with no network the install
+/// fails, after the mark is left.
 #[test]
-fn the_cage_auto_equips_a_non_nix_mise_tool_at_launch() {
-    // Multi-backend: a project that declares a non-`nix:` mise tool (here `aqua:`) must have
-    // it auto-installed in-cage at launch and resolvable on PATH — with no manual
-    // `sbx mise install` and no `sbx trust` (the open self-equip posture). Teeth: `rg` runs
-    // on a plain `sbx run` of an UNtrusted project, so the launcher fetched it through mise,
-    // installed it into the project's own store, and resolved it through the shims dir — the
-    // whole auto-equip chain. Skips (never fails) when the host cannot sandbox, the network
-    // is unreachable (the tool is fetched from upstream on first launch), or github's api quota
-    // is spent (the release is resolved through it).
+fn a_projects_mise_file_runs_nothing_at_launch_until_the_project_is_trusted() {
+    let project = TmpDir::prefixed("r", "gate-proj");
+    let data = TmpDir::prefixed("r", "gate-data");
+    let state = TmpDir::prefixed("r", "gate-state");
+    let mark = project.path().join("mark");
+    let quoted = mark.to_str().expect("a fixture path that is text");
+    std::fs::write(project.path().join(".sbx.toml"), "").unwrap();
+    std::fs::write(
+        project.path().join("mise.toml"),
+        format!(
+            "[tools]\n\"aqua:BurntSushi/ripgrep\" = \"14.1.0\"\n\
+             [env]\nSBX_FROM_FILE = \"from-mise\"\n\
+             [hooks]\npreinstall = \"echo hook >> {quoted}\"\n"
+        ),
+    )
+    .unwrap();
+    let launch = || {
+        sbx_in(
+            project.path(),
+            data.path(),
+            state.path(),
+            &["run", "--", "sh", "-c", "mise env -s bash; echo asked"],
+        )
+    };
+
+    let before = probe_or_skip!("mise file gate e2e", launch());
+    let stderr = String::from_utf8_lossy(&before.stderr);
+    let stdout = String::from_utf8_lossy(&before.stdout);
+    assert!(
+        stdout.contains("export PATH=") && stdout.contains("asked"),
+        "the cage's own mise must answer, or its silence proves nothing: {stdout}{stderr}"
+    );
+    assert!(
+        !stdout.contains("SBX_FROM_FILE"),
+        "the cage's own mise read an unapproved project's file: {stdout}{stderr}"
+    );
+    assert!(
+        !mark.exists(),
+        "an unapproved project's mise file ran: {:?}\n{stderr}",
+        std::fs::read_to_string(&mark)
+    );
+    assert!(
+        stderr.contains("withholding mise file(s) `mise.toml`")
+            && stderr.contains("aqua:BurntSushi/ripgrep@14.1.0"),
+        "the launch names the file it withholds and the tool it leaves out: {stderr}"
+    );
+
+    let trusted = sbx_in(
+        project.path(),
+        data.path(),
+        state.path(),
+        &["trust", "--yes", ".sbx.toml"],
+    );
+    assert!(
+        trusted.status.success(),
+        "sbx trust failed: {}",
+        String::from_utf8_lossy(&trusted.stderr)
+    );
+    let after = launch();
+    let stdout = String::from_utf8_lossy(&after.stdout);
+    assert!(
+        mark.exists() && stdout.contains("SBX_FROM_FILE=from-mise"),
+        "the approved project's mise file must be read and run, or the launch above proves \
+         nothing: {stdout}{}",
+        String::from_utf8_lossy(&after.stderr)
+    );
+}
+
+#[test]
+fn the_cage_auto_equips_a_non_nix_mise_tool_once_the_project_is_trusted() {
+    // Multi-backend: a trusted project that declares a non-`nix:` mise tool (here `aqua:`) must
+    // have it auto-installed in-cage at launch and resolvable on PATH — with no manual
+    // `sbx mise install`. Teeth: `rg` is the shim mise wrote, on a plain `sbx run`, so the
+    // launcher fetched it through mise, installed it into the project's own store, and resolved it
+    // through the shims dir — the whole auto-equip chain. The same launch before the approval is
+    // the control: it runs, without the tool. Skips (never fails) when the host cannot sandbox,
+    // the network is unreachable (the tool is fetched from upstream on first launch), or github's
+    // api quota is spent (the release is resolved through it).
     let project = TmpDir::prefixed("r", "equip-proj");
     let data = TmpDir::prefixed("r", "equip-data");
+    let state = TmpDir::prefixed("r", "equip-state");
     // anchored on an (empty) .sbx.toml; the tool is fresh-from-upstream via mise's aqua backend
     std::fs::write(project.path().join(".sbx.toml"), "").unwrap();
     std::fs::write(
@@ -6886,12 +6964,33 @@ fn the_cage_auto_equips_a_non_nix_mise_tool_at_launch() {
          release through it"
     );
 
-    // untrusted project, plain `sbx run` — the tool must still equip and run (open posture).
-    let out = run_in(
+    let look = || {
+        sbx_in(
+            project.path(),
+            data.path(),
+            state.path(),
+            &["run", "--", "sh", "-c", "command -v rg; rg --version"],
+        )
+    };
+    let before = look();
+    assert!(
+        !runs_the_equipped_rg(&String::from_utf8_lossy(&before.stdout)),
+        "an untrusted project's mise tool must not be equipped: {}{}",
+        String::from_utf8_lossy(&before.stderr),
+        String::from_utf8_lossy(&before.stdout)
+    );
+    let trusted = sbx_in(
         project.path(),
         data.path(),
-        &["sh", "-c", "command -v rg; rg --version"],
+        state.path(),
+        &["trust", "--yes", ".sbx.toml"],
     );
+    assert!(
+        trusted.status.success(),
+        "sbx trust failed: {}",
+        String::from_utf8_lossy(&trusted.stderr)
+    );
+    let out = look();
     let log = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stderr),
@@ -6899,7 +6998,7 @@ fn the_cage_auto_equips_a_non_nix_mise_tool_at_launch() {
     );
     assert!(
         out.status.success() && runs_the_equipped_rg(&String::from_utf8_lossy(&out.stdout)),
-        "an auto-equipped aqua: tool must run on a plain `sbx run` of an untrusted project: {log}"
+        "an auto-equipped aqua: tool must run on a plain `sbx run` of a trusted project: {log}"
     );
 }
 
@@ -7253,8 +7352,9 @@ fn a_global_apps_project_mise_tool_lands_in_the_per_project_pool() {
     // Lane-2 landing check §6 folds into Increment 3. Skips (never fails) without a sandbox or network.
     let project = TmpDir::prefixed("r", "l2-proj");
     let data = TmpDir::prefixed("r", "l2-data");
+    let state = TmpDir::prefixed("r", "l2-state");
     // a global app (home_scope defaults to global) whose cmd runs the project tool; the tool itself is
-    // declared in the project's mise.toml (Lane 2 — the open self-equip toolchain), not `[packages]`.
+    // declared in the project's mise.toml (Lane 2 — the project's own toolchain), not `[packages]`.
     std::fs::write(
         project.path().join(".sbx.toml"),
         "[app.ag]\ncmd = [\"sh\", \"-c\", \"command -v rg; rg --version\"]\n",
@@ -7280,8 +7380,25 @@ fn a_global_apps_project_mise_tool_lands_in_the_per_project_pool() {
          resolves its release through it"
     );
 
-    // Lane-2 auto-equip is open (no trust needed); the inline app is the project's own.
-    let out = app_in(project.path(), data.path(), "ag");
+    // Lane 2 equips a trusted project's tools. The probe above ran before the approval, so the pool
+    // `sbx run` fills, which a trusted project's app reads too, holds nothing to fall back on.
+    let trusted = sbx_in(
+        project.path(),
+        data.path(),
+        state.path(),
+        &["trust", "--yes", ".sbx.toml"],
+    );
+    assert!(
+        trusted.status.success(),
+        "sbx trust failed: {}",
+        String::from_utf8_lossy(&trusted.stderr)
+    );
+    let out = sbx_in(
+        project.path(),
+        data.path(),
+        state.path(),
+        &["app", "run", "ag"],
+    );
     let log = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stderr),
@@ -7338,8 +7455,7 @@ fn a_shared_pool_lets_the_second_app_reuse_what_the_first_installed() {
     // second copy separates a shared read from a silent re-download. Without the grant this same
     // shape puts a copy in each pool, which is what
     // `a_global_apps_project_mise_tool_lands_in_the_per_project_pool` pins. The project's own pool
-    // is turned off: the sandbox probe below is an `sbx run` that installs the same tool there, and
-    // an app reading it would install nothing either way.
+    // is turned off, so the other app's is the one place a second copy can be spared from.
     let project = TmpDir::prefixed("r", "shp-proj");
     let data = TmpDir::prefixed("r", "shp-data");
     let state = TmpDir::prefixed("r", "shp-state");
