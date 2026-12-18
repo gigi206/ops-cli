@@ -39,17 +39,17 @@ fn projects_list_cmd(args: &[OsString]) -> ExitCode {
     for a in args {
         match a.to_str() {
             Some("--json") => json = true,
-            Some("--help") | Some("-h") => return help::show(&["projects"]),
+            Some("--help") | Some("-h") => return help::show(&["projects", "list"]),
             Some(other) => {
                 diag::error(&format!(
-                    "sbx: projects: unknown argument `{}`",
+                    "sbx: projects list: unknown argument `{}`",
                     diag::visible(other)
                 ));
-                diag::hint("       run `sbx help projects` for usage.");
+                diag::hint("       run `sbx help projects list` for usage.");
                 return ExitCode::from(2);
             }
             None => {
-                diag::error("sbx: projects: argument is not valid UTF-8");
+                diag::error("sbx: projects list: argument is not valid UTF-8");
                 return ExitCode::from(2);
             }
         }
@@ -82,13 +82,13 @@ fn projects_rm_cmd(args: &[OsString]) -> ExitCode {
             Some("-y") | Some("--yes") => yes = true,
             Some("--gc") => do_gc = true,
             Some("-f") | Some("--force") => force = true,
-            Some("--help") | Some("-h") => return help::show(&["projects"]),
+            Some("--help") | Some("-h") => return help::show(&["projects", "rm"]),
             Some(flag) if flag.starts_with('-') => {
                 diag::error(&format!(
                     "sbx: projects rm: unknown flag `{}`",
                     diag::visible(flag)
                 ));
-                diag::hint("       run `sbx help projects` for usage.");
+                diag::hint("       run `sbx help projects rm` for usage.");
                 return ExitCode::from(2);
             }
             Some(id) => ids.push(id),

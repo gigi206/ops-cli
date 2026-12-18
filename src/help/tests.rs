@@ -480,15 +480,12 @@ fn every_alias_is_advertised_on_the_page_that_owns_it() {
     // An accepted spelling nobody documents is left to be discovered by trial, and — worse —
     // reads as if the surface it belongs to were the one exception. This caught exactly that:
     // `plugins` accepted only `list`, while `secret` and `task` accepted `ls` without ever
-    // mentioning it. The page that owns the canonical name carries the mention; a verb with no
-    // page of its own (`sbx projects rm`) is documented on its parent's page, so that is where
-    // its alias is looked for too.
+    // mentioning it. The page that owns the canonical name carries the mention.
     for &(parent, alias, name) in ALIASES {
         let mut canonical_path = parent.to_vec();
         canonical_path.push(name);
-        let page = find(&canonical_path)
-            .or_else(|| find(parent))
-            .unwrap_or_else(|| panic!("{canonical_path:?} has no page and no parent page"));
+        let page =
+            find(&canonical_path).unwrap_or_else(|| panic!("{canonical_path:?} has no page"));
         let mut prose = format!("{}\n{}\n{}", page.synopsis, page.summary, page.details);
         for (flag, desc) in page.options {
             prose.push_str(&format!("\n{flag}\n{desc}"));
@@ -677,10 +674,10 @@ fn body_lines(text: &str, func: &str) -> std::ops::Range<usize> {
     start..end
 }
 
-/// Every pair of spellings the dispatchers accept for one verb, read out of their sources:
-/// `(parent path, first spelling, second spelling, where it was read)`.
+/// Every verb the dispatchers accept, read out of their sources: `(parent path, its spellings,
+/// where it was read)`, one entry per match arm, the canonical spelling first.
 ///
-/// Two shapes carry a subcommand alias. A namespace dispatcher matches an `Option<&str>`, so
+/// Two shapes carry a subcommand. A namespace dispatcher matches an `Option<&str>`, so
 /// its arms are recognized by the `Some(` before the `=>` — which also keeps the scan off the
 /// arms that map an *option value* (`--source session|manual`). The top-level dispatcher
 /// matches a plain `&str`, so its arms are read without that marker, from its function alone.
@@ -688,10 +685,10 @@ fn body_lines(text: &str, func: &str) -> std::ops::Range<usize> {
 /// A text scan is a net, not a proof: an alias spelled some third way would slip past it. It
 /// holds the shapes the code actually uses, and fails the moment one of them grows a spelling
 /// the table does not know.
-fn dispatched_alias_pairs() -> Vec<(&'static [&'static str], String, String, String)> {
+fn dispatched_arms() -> Vec<(&'static [&'static str], Vec<String>, String)> {
     let cli = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cli");
 
-    let mut pairs = Vec::new();
+    let mut arms = Vec::new();
     for source in crate::testutil::cli_sources() {
         let file = source
             .strip_prefix(&cli)
@@ -727,7 +724,9 @@ fn dispatched_alias_pairs() -> Vec<(&'static [&'static str], String, String, Str
                 continue;
             }
             let names = arm_names(line);
-            let Some(first) = names.first() else { continue };
+            if names.is_empty() {
+                continue;
+            }
             let parent = match within {
                 Some((parent, _)) => *parent,
                 None => {
@@ -740,17 +739,54 @@ fn dispatched_alias_pairs() -> Vec<(&'static [&'static str], String, String, Str
                     continue;
                 }
             };
-            for other in names.iter().skip(1) {
-                pairs.push((
-                    parent,
-                    (*first).to_string(),
-                    (*other).to_string(),
-                    format!("src/cli/{file}:{}", i + 1),
-                ));
-            }
+            arms.push((
+                parent,
+                names.iter().map(|n| (*n).to_string()).collect(),
+                format!("src/cli/{file}:{}", i + 1),
+            ));
+        }
+    }
+    arms
+}
+
+/// Every pair of spellings the dispatchers accept for one verb: `(parent path, first spelling,
+/// second spelling, where it was read)`, from [`dispatched_arms`].
+fn dispatched_alias_pairs() -> Vec<(&'static [&'static str], String, String, String)> {
+    let mut pairs = Vec::new();
+    for (parent, names, at) in dispatched_arms() {
+        for other in &names[1..] {
+            pairs.push((parent, names[0].clone(), other.clone(), at.clone()));
         }
     }
     pairs
+}
+
+#[test]
+fn every_verb_a_namespace_dispatcher_runs_has_a_page() {
+    // A verb with no page of its own answers `sbx help <verb>` with "no help for", its `--help`
+    // shows its parent's page, and its completion offers its parent's options: the help, the
+    // error synopses and the completion all derive from the page table.
+    let arms: Vec<_> = dispatched_arms()
+        .into_iter()
+        .filter(|(parent, _, _)| !parent.is_empty())
+        .collect();
+    assert!(
+        arms.len() >= 60,
+        "the scan found only {} namespace arms — its shapes no longer match the dispatchers",
+        arms.len()
+    );
+    let missing: Vec<String> = arms
+        .iter()
+        .filter(|(parent, names, _)| {
+            !names.iter().any(|name| {
+                let mut path = parent.to_vec();
+                path.push(name.as_str());
+                find(&path).is_some()
+            })
+        })
+        .map(|(parent, names, at)| format!("{at}: sbx {} {names:?}", parent.join(" ")))
+        .collect();
+    assert!(missing.is_empty(), "verbs with no page: {missing:#?}");
 }
 
 #[test]
@@ -993,6 +1029,8 @@ const NOT_SWEPT: &[(&str, &str)] = &[
     ("proc deny", WRITES),
     ("proc unallow", WRITES),
     ("proc undeny", WRITES),
+    ("projects", GROUP),
+    ("projects rm", WRITES),
     ("run", LAUNCHES),
     ("search", NETWORK),
     ("secret", GROUP),

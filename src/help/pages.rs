@@ -2253,29 +2253,47 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["projects"],
-        synopsis: "sbx projects list [--json]\n       \
-                   sbx projects rm <id>... [--dead] [--markerless] [-n] [-y] [--gc] [-f]",
+        synopsis: "sbx projects <subcommand> [args...]",
         summary: "list and remove per-project runtime trees",
+        options: &[],
+        details: "The per-project runtime trees live under `<data>/projects/<id>` and hold each\n\
+            project's writable store, isolated home, and locks. `sbx projects list` lists them\n\
+            (richer than `sbx path`'s projects section — it adds each tree's size); `sbx\n\
+            projects rm` removes them. `sbx project` is an alias for the whole namespace.",
+    },
+    Page {
+        path: &["projects", "list"],
+        synopsis: "sbx projects list [--json]  (alias: sbx projects ls)",
+        summary: "list every runtime tree with its state, size, and last-used date",
+        options: &[("--json", "emit the trees as a JSON document")],
+        details: "**The size column is what a tree holds on its own.** A tree's store is seeded\n\
+            from the shared one, path for path, and on a filesystem that shares blocks (btrfs,\n\
+            xfs with reflinks) the seed shares them rather than copying, so removing a tree does\n\
+            not free its store. The seeded part is therefore left out of the column, and only\n\
+            what was *built into* this tree counts. The header names both figures, the second\n\
+            being what the tree reads with its store included. Even the column is an upper bound:\n\
+            a compressing volume stored those bytes smaller, and on an image freed blocks return\n\
+            to the host only after a discard. `sbx storage status` reports the volume's own\n\
+            numbers, which are the ones to plan against.",
+    },
+    Page {
+        path: &["projects", "rm"],
+        synopsis: "sbx projects rm <id>... [--dead] [--markerless] [-n] [-y] [--gc] [-f]  \
+                   (alias: sbx projects remove)",
+        summary: "remove per-project runtime trees",
         options: &[
             (
-                "list",
-                "list every runtime tree with its state, size, and last-used date (alias: `sbx projects ls`)",
-            ),
-            ("--json", "with list, emit the trees as a JSON document"),
-            (
-                "rm <id>...",
-                "remove one or more named trees (alias: `sbx projects remove`); the id is what\n\
-                 `sbx projects list` shows. Immediate —\n\
-                 naming it is consent. A live-held tree is refused (run `sbx session stop` first); the\n\
-                 current project is refused without --force.",
+                "<id>...",
+                "the tree(s) to remove, by the id `sbx projects list` shows; immediate, since \
+                 naming one is consent",
             ),
             (
                 "--dead",
-                "with rm, sweep every tree whose project directory is gone (dry run unless --yes)",
+                "sweep every tree whose project directory is gone (dry run unless --yes)",
             ),
             (
                 "--markerless",
-                "with rm, also sweep markerless legacy trees, no deadness proof (needs --yes)",
+                "also sweep markerless legacy trees, no deadness proof (needs --yes)",
             ),
             ("-n, --dry-run", "preview a targeted rm instead of removing"),
             (
@@ -2291,30 +2309,14 @@ pub(super) const PAGES: &[Page] = &[
                 "allow removing the current project's own tree",
             ),
         ],
-        details: "The per-project runtime trees live under `<data>/projects/<id>` and hold each\n\
-            project's writable store, isolated home, and locks. `sbx projects list` lists them\n\
-            (richer than `sbx path`'s projects section — it adds each tree's size); `sbx\n\
-            projects rm` removes them.\n\
-            \n\
-            **The size column is what a tree holds on its own.** A tree's store is seeded from the\n\
-            shared one, path for path, and on a filesystem that shares blocks (btrfs, xfs with\n\
-            reflinks) the seed shares them rather than copying, so removing a tree does not free\n\
-            its store. The seeded part is therefore left out of the column, and only what was\n\
-            *built into* this tree counts. The header names both figures, the second being what\n\
-            the tree reads with its store included. Even the column is an upper bound: a\n\
-            compressing volume stored those bytes smaller, and on an image freed blocks return to\n\
-            the host only after a discard. `sbx storage status` reports the volume's own numbers,\n\
-            which are the ones to plan against.\n\
-            \n\
-            A named `rm <id>` removes immediately (you named it, so it is not an accident); pass\n\
-            `--dry-run` to preview first. The bulk selectors `--dead` and `--markerless` preview\n\
-            by default and require `--yes` to apply, since they act on more than one tree. A tree\n\
-            a live session holds is always refused — stop it with `sbx session stop` first — and the\n\
-            current project is refused without `--force`.\n\
+        details: "A named `rm <id>` removes immediately (you named it, so it is not an accident);\n\
+            pass `--dry-run` to preview first. The bulk selectors `--dead` and `--markerless`\n\
+            preview by default and require `--yes` to apply, since they act on more than one\n\
+            tree. A tree a live session holds is always refused — stop it with `sbx session stop`\n\
+            first — and the current project is refused without `--force`.\n\
             \n\
             Removing a tree is host-side only and leaves its store closures for `sbx gc` to\n\
-            reclaim; `--gc` runs that shared-store collection in the same command. `sbx project` is\n\
-            an alias for the whole namespace.",
+            reclaim; `--gc` runs that shared-store collection in the same command.",
     },
     Page {
         path: &["path"],

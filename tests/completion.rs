@@ -166,6 +166,41 @@ fn the_oracle_answers_in_silence() {
     assert!(names.contains(&"completion"));
 }
 
+/// Behind `projects list` and `projects rm` the oracle offers what that verb takes: the trees
+/// behind `rm`, under either spelling, and neither verb's flags behind the other.
+#[test]
+fn each_projects_verb_completes_its_own_words() {
+    let dir = scratch("projects");
+    std::fs::create_dir_all(dir.join("sbx/projects/0123456789abcdef/home")).unwrap();
+    let names = |args: &[&str]| -> Vec<String> {
+        let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+            .args(["__complete", "--"])
+            .args(args)
+            .env("XDG_DATA_HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("LC_ALL", "C.UTF-8")
+            .output()
+            .expect("spawn sbx");
+        stdout_of(&out)
+            .lines()
+            .filter_map(|l| l.split('\t').next().map(str::to_string))
+            .collect()
+    };
+    for verb in ["rm", "remove"] {
+        assert_eq!(
+            names(&["projects", verb, ""]),
+            ["0123456789abcdef"],
+            "behind `projects {verb}`"
+        );
+    }
+    assert_eq!(names(&["projects", "list", "--"]), ["--help", "--json"]);
+    let rm = names(&["projects", "rm", "--"]);
+    assert!(
+        rm.contains(&"--dead".to_string()) && !rm.contains(&"--json".to_string()),
+        "behind `projects rm`: {rm:?}"
+    );
+}
+
 #[test]
 fn the_oracle_narrows_as_the_path_deepens() {
     let names = |args: &[&str]| -> Vec<String> {

@@ -406,6 +406,40 @@ fn bare_projects_prints_the_page_and_does_not_list() {
     );
 }
 
+/// `list` and `rm` each have a page of their own: `sbx help` reaches it under either spelling,
+/// `--help` behind the verb shows it, and a word the verb refuses points at it.
+#[test]
+fn each_projects_verb_has_a_page_of_its_own() {
+    let fx = Project::new("projects");
+    let pages: &[(&[&str], &str)] = &[
+        (&["help", "projects", "list"], "list"),
+        (&["help", "projects", "ls"], "list"),
+        (&["projects", "list", "--help"], "list"),
+        (&["projects", "ls", "--help"], "list"),
+        (&["help", "projects", "rm"], "rm"),
+        (&["help", "projects", "remove"], "rm"),
+        (&["projects", "rm", "--help"], "rm"),
+    ];
+    for (words, verb) in pages {
+        let out = fx.run(words);
+        let said = text(&out);
+        let head = format!("sbx projects {verb} \u{2014} ");
+        assert!(
+            out.status.success() && said.lines().next().is_some_and(|l| l.starts_with(&head)),
+            "{words:?} does not show the `{verb}` page:\n{said}"
+        );
+    }
+    for verb in ["list", "rm"] {
+        let out = fx.run(&["projects", verb, "--bogus"]);
+        let said = text(&out);
+        assert!(
+            out.status.code() == Some(2)
+                && said.contains(&format!("run `sbx help projects {verb}` for usage.")),
+            "a refused word of `{verb}` does not point at its page:\n{said}"
+        );
+    }
+}
+
 /// A word `sbx projects` does not take is named in its refusal, a token that is not UTF-8 as much
 /// as a misspelt one, so neither is answered as the bare verb, which alone prints the page.
 #[test]

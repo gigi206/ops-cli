@@ -231,8 +231,7 @@ fn candidates(words: &[String]) -> Vec<(String, String)> {
             .unwrap_or_default()
     } else if let Some(kind) = cursor_value_kind(&path, &before[tail_at..]) {
         // The page's own verbs share the menu with the value: `sbx bundle <TAB>`
-        // offers export|import alongside the bundle names, `sbx projects <TAB>` its
-        // commands alongside the tree ids. The prefix filters both halves.
+        // offers export|import alongside the bundle names. The prefix filters both halves.
         let mut merged = value_candidates(&kind, cur);
         for (name, summary) in help::subcommands_of(&path) {
             if name.starts_with(cur) && !merged.iter().any(|(n, _)| n == name) {
@@ -774,7 +773,7 @@ fn global_config_file() -> Option<PathBuf> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Operand {
     /// A word the grammar itself names — `bash` on the completion page, a target of
-    /// `upgrade`, the `rm` of `projects`.
+    /// `upgrade`, the `allow` of `proc pending`.
     Literal(String),
     /// A metavariable (`<id>`, `<name>…`, `[name]`) whose value vocabulary the page
     /// decides. A repeated one (`<id>...`, `<name>…`) is also every position after its own.
@@ -783,15 +782,14 @@ enum Operand {
 
 /// The operand forms of a page: each one way its rows let the words after the command path
 /// run. A row led by a word is a form of its own for each `|` alternative it writes, since
-/// what follows depends on that word: `projects` takes nothing after `list` and ids after
-/// `rm`, `proc pending` one id after `allow` or `deny`. The rows of nothing but values are
+/// what follows depends on that word: `proc pending` takes one id after `allow` or `deny`, and
+/// `completion` nothing after `bash`. The rows of nothing but values are
 /// the successive positions of a single form, as `config set` documents `<key>` and
 /// `<value>` on two rows. A flag row, the `--` row, and a row of prose add nothing.
 ///
-/// A bare literal row is a form whether or not another row also names a value: the
-/// `projects` page documents `list` on one row and `rm <id>...` on the next, and both are
-/// words that position takes. Dropping the wordless one would leave a verb the CLI accepts
-/// that nothing can offer.
+/// A bare literal row is a form whether or not another row also names a value: a page that
+/// documents `list` on one row and `rm <id>...` on the next takes both words at that position,
+/// and dropping the wordless one would leave a verb the CLI accepts that nothing can offer.
 fn operand_forms(path: &[&str]) -> Vec<Vec<Operand>> {
     let mut forms: Vec<Vec<Operand>> = Vec::new();
     let mut values: Vec<Operand> = Vec::new();
@@ -1147,7 +1145,7 @@ fn cursor_value_kind(path: &[&str], before: &[String]) -> Option<ValueKind> {
         }
     }
     // The words the forms lead with are the vocabulary of their position: the `allow`/`deny`
-    // of `proc pending`, the `list`/`rm` of `projects`, `bash`/`zsh`. Reading past them would
+    // of `proc pending`, `bash`/`zsh`. Reading past them would
     // answer with the value *behind* them — a parked id where only a verb is accepted.
     if !words.is_empty() {
         return Some(ValueKind::Literal(words));
@@ -1925,26 +1923,13 @@ mod tests {
 
     #[test]
     fn a_verb_written_as_an_option_row_is_offered_at_the_position_it_fills() {
-        // Two pages document a verb as an option row rather than as a page of its own:
-        // `projects` (`list`, `rm <id>...`) and `proc pending` (`allow <id> | deny <id>`).
-        // Those words are the only ones their first position accepts — `sbx proc pending` refuses
-        // every other operand — so reading past them answered a position that takes a verb with
-        // the value behind it, and the verbs themselves could never be completed.
-        let projects = names_at(&["projects"], "");
-        for want in ["list", "rm", "show"] {
-            assert!(
-                projects.contains(&want.to_string()),
-                "sbx projects lost {want:?}: {projects:?}"
-            );
-        }
-        // A prefix narrows to the verb, where before it narrowed to a tree id or to nothing.
-        assert_eq!(names_at(&["projects"], "l"), ["list"]);
+        // `proc pending` documents its verbs as an option row (`allow <id> | deny <id>`) rather
+        // than as pages of their own. Those words are the only ones its first position accepts —
+        // `sbx proc pending` refuses every other operand — so reading past them answered a
+        // position that takes a verb with the value behind it, and the verbs themselves could
+        // never be completed.
         assert_eq!(names_at(&["proc", "pending"], ""), ["allow", "deny"]);
         // Behind the verb, the value it takes is what the next position offers.
-        assert_eq!(
-            cursor_value_kind(&["projects"], &words(&["rm"])),
-            Some(ValueKind::Projects)
-        );
         assert_eq!(
             cursor_value_kind(&["proc", "pending"], &words(&["allow"])),
             Some(ValueKind::PendingExecs)
@@ -1953,11 +1938,9 @@ mod tests {
 
     #[test]
     fn what_follows_a_verb_is_what_that_verb_takes() {
-        // A verb's row says what comes after it, and only after it: `projects list` takes nothing,
-        // `projects rm` takes ids, `proc pending allow` takes one id. Read as a single sequence,
-        // the rows offered the trees behind `list`, which refuses every operand, and a second
-        // parked id behind `allow`, which takes exactly one.
-        assert_eq!(cursor_value_kind(&["projects"], &words(&["list"])), None);
+        // A verb's row says what comes after it, and only after it: `proc pending allow` takes one
+        // id. Read as a single sequence, the rows offered a second parked id behind `allow`,
+        // which takes exactly one.
         assert_eq!(
             cursor_value_kind(&["proc", "pending"], &words(&["allow", "1.2"])),
             None
@@ -1967,7 +1950,10 @@ mod tests {
             None
         );
         // A word no row leads with fits none of them, so nothing stands behind it either.
-        assert_eq!(cursor_value_kind(&["projects"], &words(&["lst"])), None);
+        assert_eq!(
+            cursor_value_kind(&["proc", "pending"], &words(&["allw"])),
+            None
+        );
         // A repeated value fills every position after its own: `session stop <id>...` and
         // `projects rm <id>...` take any number of ids, and the second is completed like the first.
         assert_eq!(
@@ -1975,7 +1961,7 @@ mod tests {
             Some(ValueKind::Sessions)
         );
         assert_eq!(
-            cursor_value_kind(&["projects"], &words(&["rm", "a", "b"])),
+            cursor_value_kind(&["projects", "rm"], &words(&["a", "b"])),
             Some(ValueKind::Projects)
         );
         // The table writes the repeat both ways, `...` and `…`.

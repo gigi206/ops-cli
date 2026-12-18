@@ -105,7 +105,7 @@ const READ_ONLY_VERBS: &[&[&str]] = &[
     &["path"],
     &["session", "ls"],
     &["app", "list"],
-    &["projects", "ls"],
+    &["projects", "list"],
     &["config", "show"],
     &["config", "path"],
     // The key is the one positional, and a required one.
@@ -627,7 +627,7 @@ fn a_token_a_parser_refuses_is_written_out() {
             &["net", "groups", "export", flag],
             "net groups export: unknown flag",
         ),
-        (&["projects", "ls", flag], "projects: unknown argument"),
+        (&["projects", "ls", flag], "projects list: unknown argument"),
         (&["projects", "rm", flag], "projects rm: unknown flag"),
         (&["store", flag], "store: unknown argument"),
         (&["session", "stop", flag], "unknown option"),
