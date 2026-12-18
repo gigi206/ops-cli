@@ -3130,11 +3130,29 @@ mod tests {
         assert!(!said.contains("more)"), "{said}");
     }
 
+    /// A trust store of the test's own, located through an environment no other test changes while
+    /// it is held. A project's load looks its marker up in the store `XDG_STATE_HOME` or `HOME`
+    /// locates, and says when it cannot locate one: a test that reads a project's warnings would
+    /// otherwise see that note whenever a test running beside it has set either variable aside.
+    /// A tuple drops its fields in order, so the variable is restored before the lock is released.
+    fn isolated_trust_store() -> (
+        crate::testutil::EnvVar,
+        crate::testutil::TmpDir,
+        crate::testutil::EnvLock,
+    ) {
+        let lock = crate::testutil::env_lock();
+        let state = crate::testutil::TmpDir::new();
+        let var = crate::testutil::EnvVar::set("XDG_STATE_HOME", state.path());
+        (var, state, lock)
+    }
+
     /// An entry of `mise_files` that cannot be a file the cage's mise reads is named by the load,
     /// with the config's path and why, once: one the shape refuses, and one that leads out of the
-    /// project through a link. A listed file is not named again as one to list.
+    /// project through a link. A listed file is not named again as one to list. The load reads the
+    /// trust store, so the test holds the environment that locates it ([`isolated_trust_store`]).
     #[test]
     fn a_mise_files_entry_the_load_does_not_read_is_named_once() {
+        let _store = isolated_trust_store();
         let (dir, outside) = (
             crate::testutil::TmpDir::new(),
             crate::testutil::TmpDir::new(),
@@ -3180,9 +3198,11 @@ mod tests {
     }
 
     /// A `mise_files` that is not a list of file names is named by the load and adds no file, and
-    /// the rest of the config still reads: the key is no restriction whose loss would widen it.
+    /// the rest of the config still reads: the key is no restriction whose loss would widen it. The
+    /// trust store is held as [`isolated_trust_store`] says.
     #[test]
     fn a_mise_files_of_another_type_is_named_and_adds_nothing() {
+        let _store = isolated_trust_store();
         let dir = crate::testutil::TmpDir::new();
         std::fs::write(dir.path().join("mise.dev.toml"), "").unwrap();
         for value in ["\"mise.dev.toml\"", "[\"mise.dev.toml\", 1]"] {
