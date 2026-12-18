@@ -16,7 +16,7 @@ use std::process::{Command, Output};
 #[macro_use]
 mod common;
 use common::fixture::TmpDir;
-use common::{sbx, sh, sh_word, stdout_of, walk};
+use common::{sbx, sbx_command, sh, sh_word, stdout_of, walk};
 
 /// The directory holding the test binary, so a driven shell finds `sbx` on its `PATH` —
 /// the emitted scripts call the command by name, exactly as an installed one would.
@@ -173,12 +173,8 @@ fn each_projects_verb_completes_its_own_words() {
     let dir = scratch("projects");
     std::fs::create_dir_all(dir.join("sbx/projects/0123456789abcdef/home")).unwrap();
     let names = |args: &[&str]| -> Vec<String> {
-        let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
-            .args(["__complete", "--"])
-            .args(args)
+        let out = sbx_command(&[&["__complete", "--"][..], args].concat())
             .env("XDG_DATA_HOME", dir.path())
-            .env("XDG_CONFIG_HOME", dir.join("config"))
-            .env("LC_ALL", "C.UTF-8")
             .output()
             .expect("spawn sbx");
         stdout_of(&out)

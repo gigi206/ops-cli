@@ -162,13 +162,15 @@ const ALIASES: &[(&[&str], &[&str], &str)] = &[
         &["session", "ls"],
         "sbx session ls —",
     ),
-    // A verb documented on its parent's page rather than one of its own: the alias must land
-    // exactly where the canonical spelling lands, which is that parent page.
-    (&["projects", "ls"], &["projects", "list"], "sbx projects —"),
+    (
+        &["projects", "ls"],
+        &["projects", "list"],
+        "sbx projects list —",
+    ),
     (
         &["projects", "remove"],
         &["projects", "rm"],
-        "sbx projects —",
+        "sbx projects rm —",
     ),
 ];
 
