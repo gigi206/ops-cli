@@ -473,6 +473,10 @@ of, and each declared package annotated with whether it is **actually installed*
 | `nix:` / `flake:` | `built in N tree(s)`, built host-side into the shared store, seeded per project; or `not installed` |
 | inline `[flakes.<name>]` | `built <pname-version>`, read from the out-link the build leaves in the app's home; or `not installed` |
 
+Each package line opens on its name, `<name> -> <backend>:<locator>`, as
+`sbx config show --details` writes it: two `*:resolve` packages share the locator `resolve`, and
+their names tell their lines apart. In `--json`, each entry of `packages` carries it as `name`.
+
 The trees a package is built in are read from the data directory's `projects/` and `gcroots/`.
 When one of those, or a tree in it, cannot be read, `show` names it and exits 1 rather than
 report a built package `not installed`.

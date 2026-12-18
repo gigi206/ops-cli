@@ -444,6 +444,48 @@ fn show_lists_installed_tools_no_declaration_accounts_for() {
     assert_eq!(orphans[0]["name"], "mise:npm:extra-thing", "{v}");
 }
 
+/// Each package line opens on the package's name: two `*:resolve` packages write the same
+/// `backend:locator`, and only the name tells their lines apart, in the text as in `--json`.
+#[test]
+fn show_names_each_package_on_its_line() {
+    let fx = Project::new("app");
+    fx.write_profile(
+        "demo-app",
+        "cmd = \"demo\"\n\n[packages]\nalpha-viewer = \"tarball:resolve\"\n\
+         beta-editor = \"tarball:resolve\"\n\n\
+         [tarball.alpha-viewer]\nresolve = [\"printf\", \"a\"]\n\n\
+         [tarball.beta-editor]\nresolve = [\"printf\", \"b\"]\n",
+    );
+
+    let out = fx.run(&["app", "show", "demo-app"]);
+    let s = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = s
+        .lines()
+        .map(str::trim_start)
+        .filter(|l| l.contains("tarball:resolve"))
+        .collect();
+    let unnamed: Vec<&str> = ["alpha-viewer", "beta-editor"]
+        .into_iter()
+        .filter(|name| {
+            let head = format!("{name} -> tarball:resolve  ");
+            lines.iter().filter(|l| l.starts_with(&head)).count() != 1
+        })
+        .collect();
+    assert!(
+        out.status.success() && lines.len() == 2 && unnamed.is_empty(),
+        "unnamed {unnamed:?}: {}",
+        text(&out)
+    );
+
+    let v = show_json(&fx, "demo-app");
+    let mut names: Vec<&str> = array(&v, "packages")
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["alpha-viewer", "beta-editor"], "{v}");
+}
+
 #[test]
 fn show_marks_a_declared_but_unbuilt_package_not_installed() {
     let fx = Project::new("app");

@@ -1981,6 +1981,9 @@ enum PackageInstalled {
 /// One declared package plus where it is realized, for `sbx app show`.
 #[derive(serde::Serialize)]
 struct PackageShow {
+    /// The `[packages]` key: what tells apart two packages declared with the same
+    /// `backend:locator`, as two `*:resolve` packages are.
+    name: String,
     backend: &'static str,
     locator: String,
     installed: PackageInstalled,
@@ -2122,6 +2125,7 @@ fn build_app_show(
             .iter()
             .map(|pkg| {
                 Ok(PackageShow {
+                    name: pkg.name.clone(),
                     backend: pkg.backend.label(),
                     locator: pkg.backend.locator().to_string(),
                     installed: package_installed(pkg, &installed_tools, homes, data_dir)?,
@@ -2364,7 +2368,8 @@ fn render_app_show(v: &AppShow, pal: &style::Palette) -> String {
             sandbox::SIZE_CAVEAT
         );
     }
-    // Packages, each `backend:locator` (the declaration syntax) with its realized state.
+    // Packages, each `name -> backend:locator` as `sbx config show --details` writes it, with its
+    // realized state.
     if v.packages.is_empty() {
         let none = if v.refused.is_some() {
             "none read"
@@ -2386,9 +2391,14 @@ fn render_app_show(v: &AppShow, pal: &style::Palette) -> String {
                 }
             };
             // Written out: a prebuilt's pin is read from a lock file under the data directory and
-            // only shortened. The locator is held to an ASCII set where the declaration is read.
+            // only shortened. The name and the locator are held to an ASCII set where the
+            // declaration is read.
             let tag = diag::visible(&tag);
-            let _ = writeln!(s, "    {n}{}:{}{r}  {hue}{tag}{r}", p.backend, p.locator);
+            let _ = writeln!(
+                s,
+                "    {n}{}{r} -> {}:{}  {hue}{tag}{r}",
+                p.name, p.backend, p.locator
+            );
         }
     }
     if let Some(why) = &v.refused {
@@ -2396,7 +2406,8 @@ fn render_app_show(v: &AppShow, pal: &style::Palette) -> String {
     }
     // Installed mise tools no declared package accounts for — a leftover profile or a mise-pulled
     // dependency. Each `name` already carries the `mise:` backend prefix (see `build_app_show`), so
-    // the provider reads like the `packages:` section above (`mise:pipx:demo-agent`).
+    // the provider reads like the `backend:locator` of a `packages:` line above
+    // (`mise:pipx:demo-agent`).
     if !v.orphans.is_empty() {
         let which = if v.refused.is_some() {
             ""
