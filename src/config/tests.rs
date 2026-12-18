@@ -16635,6 +16635,72 @@ fn reading_the_project_pool_is_on_by_default_for_a_trusted_project() {
     assert!(!r.apps_read_project_pool, "no project config, no grant");
 }
 
+/// A file an entry of the config directory links to is read as that entry: the global config, a
+/// profile, a bundle or a group, under the entry's name and trusted by location, whatever the file
+/// is called and wherever it sits. A file no entry links to stays a layer, and so does a project's
+/// config an entry links to. A file two entries link to is taken as the first in name order.
+#[test]
+fn a_file_an_entry_links_to_is_read_as_that_entry() {
+    use crate::testutil::{EnvVar, TmpDir, env_lock};
+    let _lock = env_lock();
+    let (cfg_home, dot) = (TmpDir::new(), TmpDir::new());
+    let _cfg = EnvVar::set("XDG_CONFIG_HOME", cfg_home.path());
+    let sbx = cfg_home.path().join("sbx");
+    let link = |target: &Path, entry: &Path| {
+        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, entry).unwrap();
+    };
+    for (entry, shape, target) in [
+        ("sbx.toml", load::ConfigShape::Global, "global.toml"),
+        ("apps/kept.toml", load::ConfigShape::Profile, "app.toml"),
+        (
+            "bundles/kept.toml",
+            load::ConfigShape::Bundle,
+            "bundle.toml",
+        ),
+        (
+            "net-groups/kept.toml",
+            load::ConfigShape::Group,
+            "group.toml",
+        ),
+    ] {
+        let (entry, target) = (sbx.join(entry), dot.join(target));
+        std::fs::write(&target, "").unwrap();
+        link(&target, &entry);
+        assert_eq!(load::config_shape(&target), shape, "{}", entry.display());
+        assert!(trusted_by_location(&target), "{}", entry.display());
+        assert_eq!(load::config_entry(&target), entry);
+        assert_eq!(
+            load::entry_stem(&target),
+            entry.file_stem().unwrap().to_string_lossy()
+        );
+    }
+
+    let alone = dot.join("alone.toml");
+    std::fs::write(&alone, "").unwrap();
+    assert_eq!(load::config_shape(&alone), load::ConfigShape::Layer);
+    assert!(!trusted_by_location(&alone));
+    assert_eq!(load::entry_stem(&alone), "alone");
+
+    let project = dot.join(PROJECT_CONFIG);
+    std::fs::write(&project, "").unwrap();
+    link(&project, &sbx.join("apps/project.toml"));
+    assert_eq!(load::config_shape(&project), load::ConfigShape::Layer);
+    assert!(!trusted_by_location(&project));
+
+    let shared = dot.join("shared.toml");
+    std::fs::write(&shared, "").unwrap();
+    link(&shared, &sbx.join("bundles/second.toml"));
+    link(&shared, &sbx.join("bundles/first.toml"));
+    assert_eq!(load::config_entry(&shared), sbx.join("bundles/first.toml"));
+    assert_eq!(load::config_shape(&shared), load::ConfigShape::Bundle);
+    link(&dot.join("global.toml"), &sbx.join("apps/also.toml"));
+    assert_eq!(
+        load::config_shape(&dot.join("global.toml")),
+        load::ConfigShape::Global
+    );
+}
+
 /// A `.sbx.toml` is a project's config wherever it sits: one in `apps/`, `bundles/` or
 /// `net-groups/` is read as no profile, bundle or group, and with nothing said of it, since nothing
 /// is wrong with it. It is a layer to the verbs that write it, and not trusted by location. A

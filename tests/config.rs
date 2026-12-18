@@ -5551,6 +5551,57 @@ fn a_config_directory_a_key_write_creates_is_owner_only() {
     );
 }
 
+/// A file the global config or a bundle links to is written as that entry when `-c` names it: by
+/// the entry's rules, under the entry's name, and with no trust to wait for, since a launch reads
+/// it through the link. A layer's answers there are wrong ones: a note that the field applies only
+/// once the file is trusted, and a bundle's key judged as a layer's.
+#[test]
+fn a_file_an_entry_links_to_is_written_as_that_entry() {
+    let fx = Project::new("cfg");
+    let dot = fx.scratch().join("dot");
+    let sbx = fx.config_home.path().join("sbx");
+    std::fs::create_dir_all(&dot).unwrap();
+    std::fs::create_dir_all(sbx.join("bundles")).unwrap();
+    let (global, bundle) = (dot.join("global.toml"), dot.join("tools.toml"));
+    std::fs::write(&global, "").unwrap();
+    std::fs::write(&bundle, "allow = [\"a.test\"]\n").unwrap();
+    std::os::unix::fs::symlink(&global, sbx.join("sbx.toml")).unwrap();
+    std::os::unix::fs::symlink(&bundle, sbx.join("bundles/kept.toml")).unwrap();
+
+    let out = fx
+        .cmd(&["config", "set", "-c"])
+        .arg(&global)
+        .args(["network.mode", "ask"])
+        .output()
+        .expect("spawn sbx");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        !stderr.contains("trusted"),
+        "a launch reads the global config through its link, with no trust to wait for:\n{stderr}"
+    );
+    let shown = fx.cmd(&["config", "show"]).output().expect("spawn sbx");
+    let shown = String::from_utf8_lossy(&shown.stdout);
+    assert!(
+        shown
+            .lines()
+            .any(|line| line.contains("network: ask") && line.contains("(global)")),
+        "the write reaches the global config:\n{shown}"
+    );
+
+    let out = fx
+        .cmd(&["config", "set", "-c"])
+        .arg(&bundle)
+        .args(["cmd", "[\"x\"]"])
+        .output()
+        .expect("spawn sbx");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("bundle `kept`: ignoring unknown key `cmd`"),
+        "the file is judged and named as the bundle the loader reads it as:\n{stderr}"
+    );
+}
+
 #[test]
 fn config_edit_global_trust_writes_no_marker_and_says_why() {
     // The global config is trusted **by location**: the loader consults no marker for it. A

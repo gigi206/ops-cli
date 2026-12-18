@@ -1297,8 +1297,13 @@ pub(crate) enum ConfigShape {
 /// What the loader reads `path` as: a file of `apps/`, `bundles/` or `net-groups/` beside the
 /// global config is the one app, bundle or egress group it holds, read whole or dropped whole, and
 /// any other file a config layer, the global one or not. Asked of the directory the path resolves
-/// to, as [`is_profile_file`] asks it.
+/// to, as [`is_profile_file`] asks it, and of the [`config_entry`] the file is read as.
 pub(crate) fn config_shape(path: &Path) -> ConfigShape {
+    shape_in_place(&config_entry(path))
+}
+
+/// [`config_shape`], asked of `path` where it sits, whatever links to it.
+fn shape_in_place(path: &Path) -> ConfigShape {
     if is_global_config(path) {
         ConfigShape::Global
     } else if is_profile_file(path) {
@@ -1320,6 +1325,59 @@ pub(crate) fn is_global_config(path: &Path) -> bool {
         global.file_name() == path.file_name()
             && in_config_dir(global.parent().map(Path::to_path_buf), path)
     })
+}
+
+/// The entry of sbx's config directory that the file at `path` is read as: `path` itself, unless an
+/// entry links to it from that directory, and then that entry.
+///
+/// The global config and each file of `apps/`, `bundles/` and `net-groups/` may be a link, into a
+/// dotfiles checkout say, and the loader reads the file the link reaches as that entry: under the
+/// entry's name, by the global config's rules or a profile's, trusted by location. A `-c` naming
+/// that file is judged, named and reported as the entry, so that what a write says of it is what a
+/// launch does with it.
+///
+/// The links are looked for among the files the loader reads ([`named_toml_files`]), the global
+/// config first, then `apps/`, `bundles/` and `net-groups/`, each in name order. A file two entries
+/// link to is read as both and taken here as the first. A project's config is never an entry,
+/// whatever links to it: a launch from its directory reads it as a layer under its own trust
+/// ([`is_project_config_file`]).
+pub(crate) fn config_entry(path: &Path) -> PathBuf {
+    if is_project_config_file(path) || shape_in_place(path) != ConfigShape::Layer {
+        return path.to_path_buf();
+    }
+    let Ok(target) = std::fs::canonicalize(path) else {
+        return path.to_path_buf();
+    };
+    // An entry that is no link resolves to itself, inside the directory `shape_in_place` read.
+    let links_here =
+        |entry: &Path| std::fs::canonicalize(entry).is_ok_and(|reached| reached == target);
+    let global = global_path()
+        .into_iter()
+        .filter(|global| links_here(global));
+    let files = [
+        (profiles_dir(), &APP_FILES),
+        (bundles_dir(), &BUNDLE_FILES),
+        (net_groups_dir(), &GROUP_FILES),
+    ]
+    .into_iter()
+    .filter_map(|(dir, kind)| dir.map(|dir| (dir, kind)))
+    .flat_map(|(dir, kind)| named_toml_files(&dir, kind, &mut Vec::new()))
+    .map(|(_, file)| file)
+    .filter(|file| links_here(file));
+    global
+        .chain(files)
+        .next()
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// The name the loader keys the file at `path` under, where a file's name is its key: the stem of
+/// its [`config_entry`].
+pub(crate) fn entry_stem(path: &Path) -> String {
+    config_entry(path)
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Whether `path` is a config file the loader reads for where it sits, with no trust marker

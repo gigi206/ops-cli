@@ -2424,7 +2424,7 @@ fn unknown_notes(
     let file = crate::diag::visible_path(path);
     let global = shape == ConfigShape::Global;
     // A bundle and a group are keyed by the file stem, the name the loader's own note gives them.
-    let name = crate::diag::visible(&path.file_stem().unwrap_or_default().to_string_lossy());
+    let name = crate::diag::visible(&super::load::entry_stem(path));
     let (raw, read) = read_layer(before, doc, shape).ok()?;
     Some(match read {
         ReadAs::Layer => super::unknown_key_notes(raw, &file, global),
@@ -2451,8 +2451,7 @@ fn table_notes(path: &Path, before: &str, doc: &DocumentMut, shape: ConfigShape)
         }
         Ok((_, ReadAs::App(app))) => super::ignored_app_table_notes(&app, &file),
         Ok((_, ReadAs::Bundle(bundle))) => {
-            let name =
-                crate::diag::visible(&path.file_stem().unwrap_or_default().to_string_lossy());
+            let name = crate::diag::visible(&super::load::entry_stem(path));
             let label = super::load::bundle_source(&name);
             let tasks = bundle.task.iter();
             let mut notes: Vec<String> = tasks
@@ -2489,8 +2488,7 @@ fn interpreter_notes(
         }
         Ok((_, ReadAs::App(app))) => of(&file, &app.task),
         Ok((_, ReadAs::Bundle(bundle))) => {
-            let name =
-                crate::diag::visible(&path.file_stem().unwrap_or_default().to_string_lossy());
+            let name = crate::diag::visible(&super::load::entry_stem(path));
             of(&super::load::bundle_source(&name), &bundle.task)
         }
         _ => Vec::new(),
@@ -2518,8 +2516,7 @@ fn missing_group_notes(
             super::network_missing_group_notes(&file, app.network.as_ref(), groups)
         }
         Ok((_, ReadAs::Bundle(bundle))) => {
-            let name =
-                crate::diag::visible(&path.file_stem().unwrap_or_default().to_string_lossy());
+            let name = crate::diag::visible(&super::load::entry_stem(path));
             let label = super::load::bundle_source(&name);
             super::list_missing_group_notes(&label, &bundle.allow, &bundle.mute, groups)
         }
@@ -2982,8 +2979,7 @@ pub(crate) fn import_notes(path: &Path, installed: &[u8], stops: &mut Vec<String
             notes.iter().map(|n| crate::diag::visible(n)).collect()
         }
         Err(_) if shape == ConfigShape::Group => {
-            let name =
-                crate::diag::visible(&path.file_stem().unwrap_or_default().to_string_lossy());
+            let name = crate::diag::visible(&super::load::entry_stem(path));
             vec![format!(
                 "some entries will not resolve in `{name}` — inspect with `sbx net groups {name}`"
             )]

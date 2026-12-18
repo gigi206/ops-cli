@@ -1607,8 +1607,9 @@ pub(super) const PAGES: &[Page] = &[
             refused on a file that was never trusted, or was changed since: sbx blesses\n\
             the delta it wrote, never bytes you have not read. Review it and run `sbx trust`, or use\n\
             `sbx config edit --trust`, which shows you what trusting it grants first. The global\n\
-            config and app profiles are trusted by location, so a write to either needs no trust.\n\
-            A free env value needs no trust. Array and table fields (binds, an allowlist, secrets,\n\
+            config and app profiles are trusted by location, so a write to either needs no trust,\n\
+            nor does one to a file either of them links to, which -c writes as that entry. A free\n\
+            env value needs no trust. Array and table fields (binds, an allowlist, secrets,\n\
             apps) are edited with `sbx config edit`.",
     },
     Page {
