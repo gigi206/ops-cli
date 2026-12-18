@@ -1922,6 +1922,13 @@ pub(super) const PAGES: &[Page] = &[
         details: "Rolls managed channels forward by re-resolving and rewriting their locks, so\n\
             versions advance only here, never on an sbx binary update.\n\
             \n\
+            Each source nix resolves for a roll (the channel, a `flake:` reference, a package\n\
+            index, a release) is asked of the network afresh, even one a launch resolved minutes\n\
+            ago. Where the network does not answer, nix hands back the answer it had before and\n\
+            still succeeds. A roll refuses that answer rather than reporting the lock up to\n\
+            date: it says the source could not be checked, quoting nix's warning, keeps the\n\
+            lock, and exits non-zero. A launch, which may run offline, keeps the answer nix had.\n\
+            \n\
             A `mise:` package rolls in its app's cage, and one still not installed after the\n\
             roll (its first install refused, say, by the egress allowlist) fails that app with\n\
             mise's output rather than reading as up to date.\n\
@@ -1997,15 +2004,16 @@ pub(super) const PAGES: &[Page] = &[
             `self` REPLACES THE SBX BINARY and rolls no channel. A published build knows the\n\
             release it came from (`sbx version` names it): a rolling tag such as `latest` is\n\
             fetched again, and a version tag follows the newest stable release, never an older\n\
-            one. The checksum published beside the binary is read first, and when it names the\n\
-            binary running now nothing is downloaded. Otherwise the new binary is downloaded with\n\
-            that digest enforced, run once with `--version`, and renamed over the old one only if\n\
-            it runs within 30 seconds and names the release it was fetched from. The checksum\n\
-            comes from the same release, so it proves the download whole, not the release\n\
-            genuine. A build from source has no release and is refused, as is a binary in a\n\
-            directory you cannot write: replace that one the way it was installed. Sessions\n\
-            already running keep the sbx they started with until they end. `all` never includes\n\
-            `self`, and `self` takes neither `--app` nor `--project`.\n\
+            one. The checksum published beside the binary is read first, afresh like every source\n\
+            a roll asks, and when it names the binary running now nothing is downloaded.\n\
+            Otherwise the new binary is downloaded with that digest enforced, run once with\n\
+            `--version`, and renamed over the old one only if it runs within 30 seconds and names\n\
+            the release it was fetched from. The checksum comes from the same release, so it\n\
+            proves the download whole, not the release genuine. A build from source has no\n\
+            release and is refused, as is a binary in a directory you cannot write: replace that\n\
+            one the way it was installed. Sessions already running keep the sbx they started with\n\
+            until they end. `all` never includes `self`, and `self` takes neither `--app` nor\n\
+            `--project`.\n\
             \n\
             `-n, --dry-run` RESOLVES EVERY CHANNEL THE ROLL WOULD AND WRITES NO LOCK, and nothing\n\
             is installed or downloaded. It takes the same target, `--app` and\n\

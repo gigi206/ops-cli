@@ -276,6 +276,51 @@ pub(crate) fn failing_with(stderr: &[u8]) -> String {
     format!("printf '{octal}' >&2\nexit 1")
 }
 
+/// What nix writes when the network fails a fetch it had made before: retry warnings, then the one
+/// that says its cache answered, as nix 2.34.9 writes them. It exits 0 on the cached answer.
+pub(crate) const CACHED_ANSWER_STDERR: &str = "warning: unable to download \
+     'https://api.github.com/repos/o/r/commits/HEAD': Could not connect to server (7) Failed to \
+     connect to api.github.com port 443 after 0 ms: Could not connect to server; retrying in 256 \
+     ms (attempt 1/5)\nwarning: unable to download \
+     'https://api.github.com/repos/o/r/commits/HEAD': Could not connect to server (7) Failed to \
+     connect to api.github.com port 443 after 0 ms: Could not connect to server; using cached \
+     version\n";
+
+/// The last line of [`CACHED_ANSWER_STDERR`], as [`crate::store::cached_answer`] reads it.
+pub(crate) const CACHED_ANSWER_SHOWN: &str = "warning: unable to download \
+     'https://api.github.com/repos/o/r/commits/HEAD': Could not connect to server (7) Failed to \
+     connect to api.github.com port 443 after 0 ms: Could not connect to server; using cached \
+     version";
+
+/// A retry warning alone: nix tried again, and the fetch went through.
+pub(crate) const RETRIED_STDERR: &str = "warning: unable to download \
+     'https://api.github.com/repos/o/r/commits/HEAD': Could not connect to server (7); retrying in \
+     256 ms (attempt 1/5)\n";
+
+/// The body of a stand-in that records its arguments, one per line, in `argv` beside it, writes
+/// `stdout` and `stderr`, and exits 0.
+pub(crate) fn answering(stdout: &str, stderr: &str) -> String {
+    format!(
+        "printf '%s\\n' \"$@\" > \"$(dirname \"$0\")/argv\"\n\
+         printf '%s' {}\n\
+         printf '%s' {} >&2",
+        crate::sandbox::shell_quote(stdout),
+        crate::sandbox::shell_quote(stderr)
+    )
+}
+
+/// The body of a stand-in that runs the real `nix` with its cache under `cache`. nix keeps its
+/// fetcher cache, and a clone of each git remote it fetched, under `$XDG_CACHE_HOME/nix`, so a test
+/// that drives that cache leaves nothing in the cache of whoever runs the suite. The variable is
+/// set on nix alone: the rest of the test process reads the environment it inherited.
+pub(crate) fn caching_under(nix: &Path, cache: &Path) -> String {
+    format!(
+        "XDG_CACHE_HOME={} exec {} \"$@\"",
+        crate::sandbox::shell_quote(&cache.to_string_lossy()),
+        crate::sandbox::shell_quote(&nix.to_string_lossy())
+    )
+}
+
 /// Spawn `cmd`, waiting out the `ETXTBSY` [`past_etxtbsy`] describes.
 pub(crate) fn spawn_past_etxtbsy(cmd: &mut std::process::Command) -> std::process::Child {
     past_etxtbsy("spawn", || cmd.spawn())

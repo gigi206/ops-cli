@@ -11828,7 +11828,7 @@ error: builder for '/nix/store/aaaa-sbx-gui-data.drv' failed with exit code 1
 /// sentence, from nix's error on: a download that failed there is the network's, tried once more as
 /// a launch is. A retry warning, whatever it carries, is not nix's error, and a resolution that
 /// failed for good is the host's even beside one that failed on a download. One sbx killed at its
-/// deadline is the network's, quoted whole.
+/// deadline is the network's, quoted whole, and so is one nix answered from its cache.
 #[test]
 fn an_upgrade_that_failed_on_a_download_is_read_from_nixs_error_and_not_its_warnings() {
     use common::{Probe, metadata_fetch_fault, probe_with};
@@ -11903,6 +11903,14 @@ metadata github:numtide/flake-utils` failed: error: … while fetching the input
     const STALLED: &str = "sbx: cannot upgrade the nixpkgs channel: `nix flake metadata \
 github:NixOS/nixpkgs/nixos-unstable` did not answer within 2 seconds and was killed
 ";
+    // nix could not reach the source and exited 0 on the revision its cache kept, which an upgrade
+    // refuses: sbx's sentence is quoted, nix's warning with it.
+    const UNCHECKED: &str = "sbx: cannot upgrade the nixpkgs channel: `nix flake metadata \
+github:NixOS/nixpkgs/nixos-unstable` could not be checked: nix could not reach the source and \
+answered from its cache (warning: unable to download \
+'https://api.github.com/repos/NixOS/nixpkgs/commits/nixos-unstable': Could not connect to server \
+(7); using cached version)
+";
     // No resolution ran: the engine itself is missing.
     const NO_NIX: &str = "sbx: nix is not installed — cannot upgrade. See `sbx doctor`.\n";
     // nix's own line from a launch, which carries no sentence of sbx's: not this reader's to read.
@@ -11940,6 +11948,18 @@ github:NixOS/nixpkgs/nixos-unstable` did not answer within 2 seconds and was kil
         (other, calls) => panic!(
             "a resolution killed at its deadline is the network's, after two tries: {other:?} \
              after {calls}"
+        ),
+    }
+    match drive(&[output(1, UNCHECKED)]) {
+        (Probe::Unreachable(why), 2) => assert_eq!(
+            why,
+            UNCHECKED
+                .trim_start_matches("sbx: cannot upgrade the nixpkgs channel: ")
+                .trim_end()
+        ),
+        (other, calls) => panic!(
+            "a resolution nix answered from its cache is the network's, after two tries: \
+             {other:?} after {calls}"
         ),
     }
 

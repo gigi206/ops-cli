@@ -602,7 +602,9 @@ fn pin_first(layout: &Layout, lock_path: &Path, source: &str, rev: &str) -> io::
 
 /// Force a fresh resolution of `source`, ignoring any matching lock, and rewrite
 /// `lock_path` — the explicit roll-forward. Records the previous revision (only when
-/// the lock already pinned this same source) so the caller can report the change. A
+/// the lock already pinned this same source) so the caller can report the change. A branch is
+/// asked of the network, and a resolution nix could only answer from its cache fails, leaving
+/// the lock as it is ([`resolve_channel_rev`]). A
 /// 40-hex source resolves to itself without a channel lookup, so refreshing a fixed pin rewrites
 /// the lock with the revision it already carried. Not a no-op end to end: the pinned form is still
 /// witnessed against the repository, which is a nix-driven HTTPS request that degrades silently
@@ -658,7 +660,7 @@ fn resolve_source_rev(
     if let Some(rev) = valid_revision(source) {
         return Ok(rev);
     }
-    resolve_channel_rev(nix, &format!("{NIXPKGS_FLAKE_PREFIX}{source}"))
+    resolve_channel_rev(nix, &format!("{NIXPKGS_FLAKE_PREFIX}{source}"), fresh)
 }
 
 /// Read a source-aware lock as `(source, revision)`. The format is two lines —
@@ -828,21 +830,34 @@ pub(crate) struct LockWriter {
 
 /// Resolve a channel reference to its current locked revision via
 /// `nix flake metadata`, so provisioning can pin that exact revision.
-fn resolve_channel_rev(nix: &Path, channel: &str) -> io::Result<String> {
+fn resolve_channel_rev(nix: &Path, channel: &str, fresh: bool) -> io::Result<String> {
+    let mut cmd = Command::new(nix);
+    cmd.env("NO_COLOR", "1")
+        .args(["--extra-experimental-features", "nix-command flakes"])
+        .args(["flake", "metadata"]);
+    // nix keeps the branch's revision for an hour and answers from that without asking, so an
+    // upgrade asks it to look again. Where the network then fails it, nix still exits 0 on the
+    // revision it had, and only its warning says so: an upgrade reads that as the failure it is,
+    // where a launch takes the revision it had.
+    if fresh {
+        cmd.arg("--refresh");
+    }
+    cmd.arg(channel);
+    let subject = format!("`nix flake metadata {channel}`");
     // Bounded for the reason the other `flake metadata` call is, and by the same window: it reaches
     // the network, and `output()` waits for as long as the far end keeps the connection open
     // without sending. Wide, because nix fetches the source to hash it (see
     // `crate::sandbox::flake::FLAKE_METADATA_DEADLINE`), not because a resolution should be slow.
     let out = crate::sandbox::resolver::output_within(
-        Command::new(nix)
-            .env("NO_COLOR", "1")
-            .args(["--extra-experimental-features", "nix-command flakes"])
-            .args(["flake", "metadata", channel]),
+        &mut cmd,
         crate::sandbox::flake::FLAKE_METADATA_DEADLINE,
-        &format!("`nix flake metadata {channel}`"),
+        &subject,
     )?;
     if !out.status.success() {
         return Err(crate::sandbox::flake::metadata_failed(channel, &out.stderr));
+    }
+    if fresh && let Some(warnings) = super::cached_answer(&out.stderr) {
+        return Err(super::unchecked(&subject, &warnings));
     }
     revision_from_metadata(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| {
         io::Error::new(
@@ -938,6 +953,8 @@ fn reachability(nix: &Path, layout: &Layout, rev: &str, fresh: bool) -> Reachabi
     // endpoint just now — nix's `tarball-ttl` cache can only ever serve a body that succeeded — so
     // a control answered from a body fetched up to an hour ago would report the endpoint as
     // answering while the live request that matters did not, turning a rate limit into `Absent`.
+    // nix serves that cached body to an uncached request too when the network fails it, exiting 0
+    // on it, so an uncached fetch counts it as the failure it is ([`crate::store::cached_answer`]).
     let control = || {
         crate::sandbox::nixhub::fetch_url_json(
             nix,
@@ -1030,12 +1047,93 @@ mod tests {
         let nix = tmp.path().join("nix");
         write_script(&nix, &failing_with(HOSTILE_STDERR));
         let channel = "github:NixOS/nixpkgs/nixos-unstable";
-        let err =
-            crate::testutil::result_past_etxtbsy("nix", || resolve_channel_rev(&nix, channel))
-                .expect_err("a nix that exits 1 fails the resolution");
+        let err = crate::testutil::result_past_etxtbsy("nix", || {
+            resolve_channel_rev(&nix, channel, true)
+        })
+        .expect_err("a nix that exits 1 fails the resolution");
         assert_eq!(
             err.to_string(),
             format!("`nix flake metadata {channel}` failed: {HOSTILE_STDERR_SHOWN}")
+        );
+    }
+
+    /// An upgrade asks nix for the branch's current revision, and a revision nix could only give
+    /// from its cache fails it, the lock left as it was. A launch takes the cached revision, and a
+    /// retry that went through is no failure.
+    #[test]
+    fn an_upgrade_refuses_a_channel_revision_nix_answered_from_its_cache() {
+        use crate::testutil::{
+            CACHED_ANSWER_SHOWN, CACHED_ANSWER_STDERR, RETRIED_STDERR, answering,
+            result_past_etxtbsy, write_script,
+        };
+        let tmp = TmpDir::new();
+        let nix = tmp.path().join("nix");
+        let channel = "github:NixOS/nixpkgs/nixos-unstable";
+        let answer = format!("Revision:     {OTHER_REV}\n");
+        let asked = || std::fs::read_to_string(tmp.path().join("argv")).unwrap();
+        let resolved =
+            |fresh| result_past_etxtbsy("nix", || resolve_channel_rev(&nix, channel, fresh));
+
+        write_script(&nix, &answering(&answer, CACHED_ANSWER_STDERR));
+        assert_eq!(
+            resolved(true)
+                .expect_err("a cached revision fails an upgrade")
+                .to_string(),
+            format!(
+                "`nix flake metadata {channel}` could not be checked: nix could not reach the \
+                 source and answered from its cache ({CACHED_ANSWER_SHOWN})"
+            )
+        );
+        assert!(
+            asked().ends_with(&format!("--refresh\n{channel}\n")),
+            "{}",
+            asked()
+        );
+        assert_eq!(resolved(false).expect("a launch takes it"), OTHER_REV);
+        assert!(!asked().contains("--refresh"), "{}", asked());
+
+        write_script(&nix, &answering(&answer, RETRIED_STDERR));
+        assert_eq!(
+            resolved(true).expect("a retry that went through"),
+            OTHER_REV
+        );
+
+        write_script(&nix, &answering(&answer, CACHED_ANSWER_STDERR));
+        let layout = Layout::under(&tmp.join("sbx"));
+        std::fs::create_dir_all(layout.data_dir()).unwrap();
+        let lock = global_lock_path(&layout);
+        std::fs::write(&lock, format!("nixos-unstable\n{REV}\n")).unwrap();
+        result_past_etxtbsy("nix", || {
+            LockTarget::global(&layout, None).refresh(&nix, &layout)
+        })
+        .expect_err("the upgrade fails");
+        assert_eq!(
+            std::fs::read_to_string(&lock).unwrap(),
+            format!("nixos-unstable\n{REV}\n")
+        );
+    }
+
+    /// Offline, nix answers the witness's control from its cache. That is not the endpoint
+    /// answering, so a comparison that failed beside it accuses nothing.
+    #[test]
+    fn a_control_nix_answered_from_its_cache_accuses_nothing() {
+        let tmp = TmpDir::new();
+        let nix = tmp.path().join("nix");
+        crate::testutil::write_script(
+            &nix,
+            &format!(
+                "case \"$*\" in *compare/{NIXPKGS_WITNESS_BRANCH}...{NIXPKGS_WITNESS_BRANCH}*)\n\
+                 printf '{{\"ahead_by\":0}}'\nprintf '%s' {} >&2\nexit 0;;\nesac\nexit 1",
+                crate::sandbox::shell_quote(crate::testutil::CACHED_ANSWER_STDERR)
+            ),
+        );
+        // Run once past the `ETXTBSY` a freshly written stand-in can meet, which the witness would
+        // read as a request that failed.
+        crate::testutil::result_past_etxtbsy("nix", || Command::new(&nix).output()).unwrap();
+        let layout = Layout::under(&tmp.join("sbx"));
+        assert_eq!(
+            reachability(&nix, &layout, REV, false),
+            Reachability::Unknown
         );
     }
 

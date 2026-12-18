@@ -283,6 +283,11 @@ const METADATA_FAILED: &str = "` failed: ";
 /// `` `nix flake metadata <ref>` did not answer within <n> seconds and was killed ``.
 const METADATA_STALLED: &str = "` did not answer within ";
 
+/// What `sbx upgrade` writes when nix could not reach the source and answered from its cache:
+/// `` `nix flake metadata <ref>` could not be checked: nix could not reach the source and answered
+/// from its cache (<nix's warnings>) ``.
+const METADATA_UNCHECKED: &str = "` could not be checked: ";
+
 /// nix's error in a failed `sbx upgrade`, when every `nix flake metadata` it ran that failed did so
 /// on a download, or `None` when one failed for another reason, or none ran.
 ///
@@ -301,7 +306,9 @@ const METADATA_STALLED: &str = "` did not answer within ";
 ///
 /// A resolution sbx killed at its deadline is the network's as well, and it is quoted whole, since
 /// nix gave no error. nix gives up on its own, well within the deadline, a fetch it cannot start,
-/// so one still running then is a download too slow to finish.
+/// so one still running then is a download too slow to finish. A resolution nix answered from its
+/// cache, which `sbx upgrade` refuses, is quoted whole too: nix could not reach the source, and
+/// only its warnings say so.
 ///
 /// Every failed resolution has to read as a download. `sbx upgrade` rolls several at once, and a
 /// `flake:` reference answered with a 404 is a regression even when the channel's fetch failed
@@ -324,7 +331,7 @@ pub fn metadata_fetch_fault(log: &[u8]) -> Option<String> {
             continue;
         };
         let Some(failed) = line[run..].find(METADATA_FAILED) else {
-            if line[run..].contains(METADATA_STALLED) {
+            if line[run..].contains(METADATA_STALLED) || line[run..].contains(METADATA_UNCHECKED) {
                 faults.push(line[run..].trim_end());
             }
             continue;

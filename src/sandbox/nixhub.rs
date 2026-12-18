@@ -817,7 +817,9 @@ fn fetch_url_bytes(nix: &Path, layout: &Layout, url: &str, fresh: bool) -> io::R
     cmd.args(["--extra-experimental-features", "nix-command flakes"]);
     // `builtins.fetchurl` caches by `tarball-ttl` (an hour by default), so a repeat within the
     // window returns the OLD body. `sbx upgrade` explicitly wants the newest metadata, so it forces
-    // a re-fetch with `tarball-ttl 0`; the launch/search paths keep the cache for speed.
+    // a re-fetch with `tarball-ttl 0`; the launch/search paths keep the cache for speed. A re-fetch
+    // the network fails still exits 0 on the cached body, and only nix's warning says so: a fresh
+    // fetch reads that as the failure it is, below.
     if fresh {
         cmd.args(["--option", "tarball-ttl", "0"]);
     }
@@ -851,6 +853,9 @@ fn fetch_url_bytes(nix: &Path, layout: &Layout, url: &str, fresh: bool) -> io::R
     };
     if !status.success() {
         return Err(fetch_failed(url, &stderr));
+    }
+    if fresh && let Some(warnings) = store::cached_answer(&stderr) {
+        return Err(store::unchecked(&crate::diag::visible(url), &warnings));
     }
     if body.len() > MAX_METADATA_BYTES {
         return Err(fetch_refused(
@@ -1115,6 +1120,76 @@ fn is_commit(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fetch asked for the current body fails when nix could give only the one in its cache,
+    /// and one that may use the cache takes it. A retry that went through is no failure.
+    #[test]
+    fn a_fresh_fetch_refuses_a_body_nix_answered_from_its_cache() {
+        use crate::testutil::{
+            CACHED_ANSWER_SHOWN, CACHED_ANSWER_STDERR, RETRIED_STDERR, TmpDir, answering,
+            result_past_etxtbsy, write_script,
+        };
+        let tmp = TmpDir::new();
+        let nix = tmp.path().join("nix");
+        let layout = Layout::under(&tmp.join("sbx"));
+        let url = "https://e.test/index";
+        let fetched =
+            |fresh| result_past_etxtbsy("nix", || fetch_url_text(&nix, &layout, url, fresh));
+        write_script(&nix, &answering("the body", CACHED_ANSWER_STDERR));
+        assert_eq!(
+            fetched(true).expect_err("a cached body fails").to_string(),
+            format!(
+                "{url} could not be checked: nix could not reach the source and answered from \
+                 its cache ({CACHED_ANSWER_SHOWN})"
+            )
+        );
+        assert_eq!(fetched(false).expect("a launch takes it"), "the body");
+        write_script(&nix, &answering("the body", RETRIED_STDERR));
+        assert_eq!(
+            fetched(true).expect("a retry that went through"),
+            "the body"
+        );
+    }
+
+    /// The stand-in above writes what the real nix is taken to. This drives the real one, on a
+    /// file it fetched and that is then gone: it exits 0 on the body its cache kept, the warning is
+    /// one [`store::cached_answer`] reads, and a fresh fetch fails on it. nix runs with a cache of
+    /// the test's own ([`caching_under`](crate::testutil::caching_under)).
+    #[test]
+    fn the_real_nix_answers_a_file_that_is_gone_from_its_cache_and_a_fresh_fetch_refuses_it() {
+        use crate::testutil::{TmpDir, caching_under, result_past_etxtbsy, write_script};
+        let Some(real) = store::resolve_nix(None) else {
+            skip_incapable!("skipping the cached fetch: no nix on this host");
+            return;
+        };
+        let tmp = TmpDir::new();
+        let nix = tmp.join("nix");
+        write_script(&nix, &caching_under(&real, &tmp.join("cache")));
+        let layout = Layout::under(&tmp.join("data"));
+        let served = tmp.join("index");
+        std::fs::write(&served, "the body").unwrap();
+        let url = crate::testutil::file_url(&served);
+        let fetched =
+            |fresh| result_past_etxtbsy("nix", || fetch_url_text(&nix, &layout, &url, fresh));
+        assert_eq!(fetched(true).expect("the file is fetched"), "the body");
+        std::fs::remove_file(&served).unwrap();
+        assert_eq!(
+            fetched(false).expect("a launch takes the cached body"),
+            "the body"
+        );
+        let err = fetched(true)
+            .expect_err("a fresh fetch refuses the cached body")
+            .to_string();
+        assert!(
+            err.starts_with(&format!("{url} could not be checked: "))
+                && err.contains("; using cached version"),
+            "{err}"
+        );
+        assert!(
+            tmp.join("cache/nix").is_dir(),
+            "nix cached the file outside the test's cache"
+        );
+    }
 
     /// The URL a failed fetch names is written out: a caller builds it from a configured locator
     /// or from what an earlier answer named, and a line break in it would start a line of its own.

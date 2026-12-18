@@ -49,6 +49,42 @@ pub(crate) fn flake_ref_command(nix: &Path, layout: &Layout) -> Command {
     cmd
 }
 
+/// How nix ends a warning when it could not fetch something and handed back what an earlier fetch
+/// left in its cache instead, exiting 0 as if it had fetched it. A file and a forge's API
+/// (`builtins.fetchurl`, `github:`, `sourcehut:`) end on the first clause; a git repository on the
+/// other two, for the branch it could not look up and for the clone it could not update. Measured
+/// with nix 2.34.9.
+const CACHED_ANSWER: [&str; 3] = [
+    "; using cached version",
+    "; using expired cached ref",
+    "; continuing with the most recent version",
+];
+
+/// nix's warnings for a fetch it answered from its cache, on one line ([`crate::diag::one_line`]),
+/// or `None` when it reports none.
+///
+/// nix serves a cached answer whenever the network fails it, and says so only on stderr, so a
+/// caller that asked for the current answer reads this to know it did not get one. Only the
+/// clause that says the cache answered counts: a `retrying in` warning comes before a fetch that
+/// may still succeed.
+pub(crate) fn cached_answer(stderr: &[u8]) -> Option<String> {
+    let stderr = String::from_utf8_lossy(stderr);
+    let warnings: Vec<&str> = stderr
+        .lines()
+        .filter(|line| CACHED_ANSWER.iter().any(|clause| line.contains(clause)))
+        .collect();
+    (!warnings.is_empty()).then(|| crate::diag::one_line(&warnings.join("\n")))
+}
+
+/// The error for `subject`, a current answer asked of the network that nix gave from its cache:
+/// `warnings` is what [`cached_answer`] read.
+pub(crate) fn unchecked(subject: &str, warnings: &str) -> io::Error {
+    io::Error::other(format!(
+        "{subject} could not be checked: nix could not reach the source and answered from its \
+         cache ({warnings})"
+    ))
+}
+
 /// The nix setting a btrfs-backed store needs, appended to whatever `NIX_CONFIG`
 /// the environment already carries (never replacing it — the caller's own
 /// settings stay in force, ours only extends the list).
@@ -674,6 +710,31 @@ mod tests {
     use super::*;
     use crate::testutil::TmpDir;
     use std::ffi::OsStr;
+
+    /// nix's cached answer is read from the clause that says its cache answered, in each of the
+    /// three forms it takes, and a warning that only announces a retry is none.
+    #[test]
+    fn a_cached_answer_is_read_from_the_clause_that_says_so() {
+        use crate::testutil::{CACHED_ANSWER_SHOWN, CACHED_ANSWER_STDERR, RETRIED_STDERR};
+        let head = "warning: could not get HEAD ref for repository 'https://h/r'; using expired \
+                    cached ref 'refs/heads/main'";
+        let clone = "warning: could not update local clone of Git repository 'https://h/r'; \
+                     continuing with the most recent version";
+        let read = |stderr: &str| cached_answer(stderr.as_bytes());
+        assert_eq!(
+            read(CACHED_ANSWER_STDERR).as_deref(),
+            Some(CACHED_ANSWER_SHOWN)
+        );
+        assert_eq!(read(head).as_deref(), Some(head));
+        assert_eq!(read(clone).as_deref(), Some(clone));
+        let git = format!(
+            "fatal: unable to access 'https://h/r/': Could not connect to server\n{head}\n\
+             error: Failed to fetch git repository 'https://h/r'\n{clone}\n"
+        );
+        assert_eq!(read(&git), Some(format!("{head} {clone}")));
+        assert_eq!(read(RETRIED_STDERR), None);
+        assert_eq!(read(""), None);
+    }
 
     /// The target a flake package builds follows a `--`, so a target that reads as an option is
     /// never obeyed as a flag. The stand-in records its arguments and fails, which is all the

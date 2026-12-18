@@ -52,6 +52,6 @@ pub(crate) use layout::{
     BROKER_NAME_MAX, Layout, data_dir_overridden, data_dir_refused, ensure, physical_path,
 };
 pub(crate) use provisioning::{
-    flake_ref_command, nix_command, provision, provision_expr, provision_flake, provision_unfree,
-    root_channel_source,
+    cached_answer, flake_ref_command, nix_command, provision, provision_expr, provision_flake,
+    provision_unfree, root_channel_source, unchecked,
 };

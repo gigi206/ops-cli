@@ -50,6 +50,16 @@ itself. Lock writes are atomic (a reader sees old-or-new, never torn). A write t
 project's own locks waits for an [`sbx gc`](gc), an [`sbx projects rm`](projects) or an app
 purge working on the project's tree, and says which file it waits for.
 
+Each source nix resolves for a roll is asked of the network afresh: the channel, a
+`flake:` reference, a package index or a release, even one a launch resolved minutes ago.
+Where the network does not answer, nix hands back the answer it had before and still
+succeeds. A roll refuses that answer rather than reporting the lock up to date: it says
+the source `could not be checked`, quoting nix's warning, keeps the lock as it was, and
+exits non-zero. A launch, which may run offline, keeps the answer nix had. Asking afresh
+costs one request to the GitHub API for each branch nix resolves there, counted against
+the anonymous ceiling of 60 an hour per IP unless nix's own configuration gives it a token
+(`access-tokens`).
+
 - `sbx upgrade nix` rolls the base channel, leaving the mise engine lock untouched.
 - `sbx upgrade mise` rolls the mise engine + the project's `nix:` tools + `mise:`
   packages (an in-cage `mise upgrade` per home) + the declared operations' tool pool
@@ -286,7 +296,9 @@ and commit, as in `sbx 0.1.0 (latest, 0a9ad1c)`.
   `v2.1.0-rc1` stays put while the newest stable release is `v2.0.0`.
 
 The checksum published beside the binary is read first, afresh each time. When it names
-the binary running now, nothing is downloaded and the command says it is up to date.
+the binary running now, nothing is downloaded and the command says it is up to date. When
+the network does not serve it, the command fails rather than reading nix's cached copy as
+current.
 Otherwise the new binary is downloaded through sbx's own nix with that digest enforced,
 so a download that does not match never lands. It is written beside the old one, run
 once with `--version`, and renamed over it only if that run succeeds within 30 seconds: a

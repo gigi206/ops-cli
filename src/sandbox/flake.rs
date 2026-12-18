@@ -236,16 +236,24 @@ fn resolve(nix: &Path, layout: &Layout, reference: &str) -> io::Result<FlakePin>
     // The flake follows a `--`. The reference is the config's, and its flake part is what is left
     // before the `#`: `--impure#x:y` leaves `--impure`, which nix would take as an option with no
     // reference after it, and resolve the flake of the directory sbx runs in instead.
+    //
+    // `--refresh`, because an upgrade is what calls this: nix keeps a branch's revision for an hour
+    // and answers from that without asking. Where the network then fails it, nix still exits 0 on
+    // the revision it had, and only its warning says so.
+    let subject = format!("`nix flake metadata {base}`");
     let out = crate::sandbox::resolver::output_within(
         store::flake_ref_command(nix, layout)
             .args(["--extra-experimental-features", "nix-command flakes"])
-            .args(["flake", "metadata", "--json", "--"])
+            .args(["flake", "metadata", "--json", "--refresh", "--"])
             .arg(base),
         FLAKE_METADATA_DEADLINE,
-        &format!("`nix flake metadata {base}`"),
+        &subject,
     )?;
     if !out.status.success() {
         return Err(metadata_failed(base, &out.stderr));
+    }
+    if let Some(warnings) = store::cached_answer(&out.stderr) {
+        return Err(store::unchecked(&subject, &warnings));
     }
     let value: serde_json::Value = serde_json::from_slice(&out.stdout)
         .map_err(|e| io::Error::other(format!("parsing flake metadata for {base}: {e}")))?;
@@ -527,6 +535,165 @@ mod tests {
             "the flake is last, behind a `--`: {argv:?}"
         );
         assert_eq!(pin.locked_ref, format!("github:o/r/{REV}#x:y"));
+    }
+
+    /// An upgrade asks nix for each flake's current revision, `--refresh` ahead of the `--`, and a
+    /// revision nix could give only from its cache pins nothing. A retry that went through is no
+    /// failure.
+    #[test]
+    fn a_flake_revision_nix_answered_from_its_cache_pins_nothing() {
+        use crate::testutil::{
+            CACHED_ANSWER_SHOWN, CACHED_ANSWER_STDERR, RETRIED_STDERR, answering,
+            result_past_etxtbsy, write_script,
+        };
+        let data = TmpDir::new();
+        let nix = data.path().join("nix");
+        let layout = Layout::under(data.path());
+        let answer = format!("{{\"revision\":\"{REV}\",\"url\":\"github:o/r/{REV}\"}}");
+        let resolved = || result_past_etxtbsy("nix", || resolve(&nix, &layout, "github:o/r#x"));
+        write_script(&nix, &answering(&answer, CACHED_ANSWER_STDERR));
+        let err = match resolved() {
+            Ok(pin) => panic!("a cached revision was pinned: {}", pin.locked_ref),
+            Err(e) => e.to_string(),
+        };
+        assert_eq!(
+            err,
+            format!(
+                "`nix flake metadata github:o/r` could not be checked: nix could not reach the \
+                 source and answered from its cache ({CACHED_ANSWER_SHOWN})"
+            )
+        );
+        let argv = std::fs::read_to_string(data.path().join("argv")).unwrap();
+        assert!(argv.ends_with("--refresh\n--\ngithub:o/r\n"), "{argv}");
+        write_script(&nix, &answering(&answer, RETRIED_STDERR));
+        let pin = match resolved() {
+            Ok(pin) => pin,
+            Err(e) => panic!("a retry that went through: {e}"),
+        };
+        assert_eq!(pin.locked_ref, format!("github:o/r/{REV}#x"));
+    }
+
+    /// The files under `root`, served over HTTP on a local port until the guard is dropped: a git
+    /// remote, in the dumb protocol, that a test can take away again.
+    struct Served {
+        port: u16,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Served {
+        fn new(root: std::path::PathBuf) -> Self {
+            use std::io::{BufRead as _, Write as _};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stopping = stop.clone();
+            let thread = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { continue };
+                    let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                    let mut request = String::new();
+                    let _ = reader.read_line(&mut request);
+                    let mut header = String::new();
+                    while reader.read_line(&mut header).is_ok_and(|n| n > 2) {
+                        header.clear();
+                    }
+                    let path = request.split_whitespace().nth(1).unwrap_or("/");
+                    let path = path.split('?').next().unwrap_or("/");
+                    let _ = match std::fs::read(root.join(path.trim_start_matches('/'))) {
+                        Ok(body) => stream
+                            .write_all(
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: \
+                                     close\r\n\r\n",
+                                    body.len()
+                                )
+                                .as_bytes(),
+                            )
+                            .and_then(|()| stream.write_all(&body)),
+                        Err(_) => stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\
+                              Connection: close\r\n\r\n",
+                        ),
+                    };
+                }
+            });
+            Self {
+                port,
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for Served {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// The stand-ins above write what the real nix is taken to. This drives the real one against a
+    /// git remote it fetched and that is then gone: it exits 0 on the revision its cache kept, the
+    /// warnings are ones [`store::cached_answer`] reads, and the revision is not pinned. nix runs
+    /// with a cache of the test's own ([`caching_under`](crate::testutil::caching_under)).
+    #[test]
+    fn the_real_nix_answers_a_git_remote_that_is_gone_from_its_cache_and_nothing_is_pinned() {
+        use crate::testutil::{caching_under, result_past_etxtbsy, write_script};
+        let Some(real) = store::resolve_nix(None) else {
+            skip_incapable!("skipping the cached git fetch: no nix on this host");
+            return;
+        };
+        let tmp = TmpDir::new();
+        let nix = tmp.join("nix");
+        write_script(&nix, &caching_under(&real, &tmp.join("cache")));
+        let git = |args: &[&str]| {
+            crate::testutil::git()
+                .args(["-c", "user.name=t", "-c", "user.email=t@t.test"])
+                .args(args)
+                .current_dir(tmp.path())
+                .output()
+                .is_ok_and(|out| out.status.success())
+        };
+        if !git(&["init", "-q", "-b", "main", "src"]) {
+            skip_incapable!("skipping the cached git fetch: no git on this host");
+            return;
+        }
+        std::fs::write(tmp.join("src/flake.nix"), "{ outputs = _: { }; }\n").unwrap();
+        assert!(git(&["-C", "src", "add", "flake.nix"]));
+        assert!(git(&["-C", "src", "commit", "-q", "-m", "init"]));
+        assert!(git(&["clone", "-q", "--bare", "src", "served/r.git"]));
+        assert!(git(&["-C", "served/r.git", "update-server-info"]));
+
+        let layout = Layout::under(&tmp.join("data"));
+        let served = Served::new(tmp.join("served"));
+        let reference = format!("git+http://127.0.0.1:{}/r.git", served.port);
+        let resolved = || result_past_etxtbsy("nix", || resolve(&nix, &layout, &reference));
+        if let Err(e) = resolved() {
+            panic!("the remote is resolved: {e}");
+        }
+        drop(served);
+        let err = match resolved() {
+            Ok(pin) => panic!("a cached revision was pinned: {}", pin.locked_ref),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.starts_with(&format!(
+                "`nix flake metadata {reference}` could not be checked: "
+            )) && err.contains("; using expired cached ref")
+                && err.contains("; continuing with the most recent version"),
+            "{err}"
+        );
+        assert!(
+            tmp.join("cache/nix/gitv3").is_dir(),
+            "nix cloned the remote outside the test's cache"
+        );
     }
 
     /// The pin is resolved in `/`, for the reason a flake package is built there

@@ -265,14 +265,19 @@ fn upgrade_flake_pins_and_locks_a_declared_flake_package() {
         "sbx config show must display the pinned flake revision {short}:\n{out}"
     );
 
-    // A second upgrade moments later resolves the same HEAD — an idempotent no-op.
-    let again = run();
-    assert!(
-        again.status.success(),
-        "a repeat flake upgrade failed:\n{}{}",
-        String::from_utf8_lossy(&again.stderr),
-        String::from_utf8_lossy(&again.stdout)
-    );
+    // A second upgrade moments later resolves the same HEAD — an idempotent no-op. It asks the
+    // network again, so a download that fails it skips the test as the first one's does.
+    let again = match common::probe_with(logged, common::metadata_fetch_fault) {
+        common::Probe::Ran(again) => again,
+        common::Probe::Unreachable(why) => {
+            skip_unreachable!(
+                "skipping the repeat flake upgrade: a resolution failed on a download, twice ({})",
+                why
+            );
+            return;
+        }
+        common::Probe::Incapable(log) => panic!("a repeat flake upgrade failed:\n{log}"),
+    };
     assert!(
         String::from_utf8_lossy(&again.stdout).contains("unchanged"),
         "a repeat flake upgrade should be unchanged:\n{}",
@@ -327,18 +332,50 @@ fn upgrade_resolves_and_locks_the_default_channel() {
         "upgrade must write the global lock"
     );
 
-    // a second upgrade moments later finds the same channel HEAD — an explicit no-op
-    let again = run();
-    assert!(
-        again.status.success(),
-        "a repeat upgrade failed:\n{}{}",
-        String::from_utf8_lossy(&again.stderr),
-        String::from_utf8_lossy(&again.stdout)
-    );
+    // A second upgrade moments later finds the same channel HEAD — an explicit no-op. It asks the
+    // network again, so a download that fails it skips the test as the first one's does.
+    let again = match common::probe_with(&run, common::metadata_fetch_fault) {
+        common::Probe::Ran(again) => again,
+        common::Probe::Unreachable(why) => {
+            skip_unreachable!(
+                "skipping the repeat upgrade: the channel's resolution failed on a download, \
+                 twice ({})",
+                why
+            );
+            return;
+        }
+        common::Probe::Incapable(log) => panic!("a repeat upgrade failed:\n{log}"),
+    };
     assert!(
         String::from_utf8_lossy(&again.stdout).contains("already at the latest"),
         "a repeat upgrade should be a no-op:\n{}",
         String::from_utf8_lossy(&again.stdout)
+    );
+
+    // Offline, nix answers the channel from the cache the two upgrades above filled, and exits 0
+    // on it. The upgrade says the channel could not be checked, not that it is current, and fails.
+    let dead = "http://127.0.0.1:9";
+    let offline = sbx()
+        .args(["upgrade", "nix"])
+        .current_dir(proj.path())
+        .env("XDG_DATA_HOME", data.path())
+        .env("https_proxy", dead)
+        .env("http_proxy", dead)
+        .env("all_proxy", dead)
+        .output()
+        .expect("spawn sbx upgrade");
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&offline.stderr),
+        String::from_utf8_lossy(&offline.stdout)
+    );
+    assert!(
+        !offline.status.success()
+            && log.contains(
+                "could not be checked: nix could not reach the source and answered from its cache"
+            )
+            && !log.contains("already at the latest"),
+        "an offline upgrade must fail as unchecked:\n{log}"
     );
 }
 
