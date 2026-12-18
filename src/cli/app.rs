@@ -66,7 +66,11 @@ fn app_run(args: &[OsString]) -> ExitCode {
                 Ok(ov) => ov,
                 Err(code) => return code,
             };
-            if let Some(Err(code)) = launch.learn.as_ref().map(precheck_learning) {
+            if let Some(Err(code)) = launch
+                .learn
+                .as_ref()
+                .map(|learn| precheck_learning(learn, &launch.name))
+            {
                 return code;
             }
             let outcome = sandbox::app(
@@ -89,15 +93,28 @@ fn app_run(args: &[OsString]) -> ExitCode {
     }
 }
 
-/// Refuse a learning run that would end on a project config its rules cannot be written to
-/// ([`precheck_local_save`]), before the app is launched: the session would have to be run again to
-/// learn the same thing. A preview writes nothing and a profile is trusted by location, so neither
-/// is held to it.
-fn precheck_learning(learn: &Learning) -> Result<(), ExitCode> {
-    if learn.dry_run || !matches!(learn.scope, config::manage::Scope::Local) {
+/// Refuse a learning run of the app `name` that would end on a config its rules cannot be written
+/// to, before the app is launched: the session would have to be run again to learn the same thing.
+/// A preview writes nothing, so it is held to neither check. The file the rules land in may not be
+/// a link, whatever the scope ([`crate::precheck_rule_file`]); a project config must also pass the
+/// trust gate ([`precheck_local_save`]), which a profile, trusted by location, is not held to.
+fn precheck_learning(learn: &Learning, name: &str) -> Result<(), ExitCode> {
+    if learn.dry_run {
         return Ok(());
     }
-    precheck_local_save(&config_cwd()?).map_err(|(code, msg)| {
+    let cwd = config_cwd()?;
+    if let Err((code, msg)) = crate::precheck_rule_file(&learn.scope, Some(name), &cwd) {
+        diag::error(&format!("sbx: {msg}"));
+        diag::hint(
+            "       the app was not launched, since what it taught could not be written: \
+             `--dry-run` only prints it",
+        );
+        return Err(ExitCode::from(code));
+    }
+    if !matches!(learn.scope, config::manage::Scope::Local) {
+        return Ok(());
+    }
+    precheck_local_save(&cwd).map_err(|(code, msg)| {
         diag::error(&format!("sbx: {msg}"));
         diag::hint(
             "       the app was not launched, since what it taught could not be written: `-g` \
@@ -903,6 +920,14 @@ fn dep_writes(plan: &DepPlan) -> Result<Vec<DepWrite<'_>>, ExitCode> {
         .collect();
     for (dir, noun, name, _) in &planned {
         let dest = dir.join(format!("{name}.toml"));
+        // A link that leads nowhere is no file to the check below, and the import would refuse it
+        // once the profile is written.
+        if let Some(refused) = crate::cli::link_in_the_way(&dest, noun, name) {
+            diag::error(&format!(
+                "sbx: app import --with-deps: {refused}; nothing was written"
+            ));
+            return Err(ExitCode::from(1));
+        }
         if dest.exists() {
             diag::error(&format!(
                 "sbx: app import --with-deps: the {noun} '{name}' already exists at {} — nothing was \
@@ -3295,6 +3320,39 @@ fn describe_home_locations(app: &sandbox::InstalledApp) -> String {
 mod tests {
     use super::*;
 
+    /// A learning run whose rules would land in a config that is a link is refused before the app
+    /// is launched, at `-g` as at the project: the write that ends the run would be refused, and
+    /// the run would have to be made again. A preview writes nothing, and is not held to it.
+    #[test]
+    fn a_learning_run_onto_a_linked_profile_is_refused_before_it_launches() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let (cfg, dot) = (TmpDir::new(), TmpDir::new());
+        let _cfg = EnvVar::set("XDG_CONFIG_HOME", cfg.path());
+        let apps = cfg.path().join("sbx/apps");
+        std::fs::create_dir_all(&apps).unwrap();
+        let learn = |dry_run| Learning {
+            net: None,
+            proc: None,
+            scope: config::manage::Scope::Global,
+            dry_run,
+        };
+        assert!(
+            precheck_learning(&learn(false), "x").is_ok(),
+            "no link, nothing to refuse"
+        );
+        std::fs::write(dot.join("x.toml"), "cmd = \"true\"\n").unwrap();
+        std::os::unix::fs::symlink(dot.join("x.toml"), apps.join("x.toml")).unwrap();
+        assert!(
+            precheck_learning(&learn(false), "x").is_err(),
+            "the profile is a link"
+        );
+        assert!(
+            precheck_learning(&learn(true), "x").is_ok(),
+            "a preview writes nothing"
+        );
+    }
+
     /// A successful `sbx app rm` parse as a comparable tuple; any error arm panics, so a regression
     /// reads as the arm that was actually taken rather than as a silent non-match.
     fn parse_rm_ok(args: &[OsString]) -> (bool, bool, Vec<String>) {
@@ -3802,6 +3860,35 @@ mod tests {
             ),
             "{said}"
         );
+    }
+
+    /// A learned rule refused because the profile it lands in is a link names the editor that opens
+    /// the file the link leads to, and no rule verb as left to write: a rule verb would be refused
+    /// the same way. So for the egress rules and for the exec rules.
+    #[test]
+    fn a_rule_refused_for_a_linked_profile_names_no_verb_that_would_be_refused_too() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        use config::manage::Scope;
+        let _env = env_lock();
+        let (home, dot) = (TmpDir::new(), TmpDir::new());
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let apps = home.join("sbx/apps");
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::write(dot.join("demo-app.toml"), "cmd = [\"true\"]\n").unwrap();
+        std::os::unix::fs::symlink(dot.join("demo-app.toml"), apps.join("demo-app.toml")).unwrap();
+        let hosts = ["a.test".to_string()];
+        let egress = write_learned_egress(&hosts, &Scope::Global, "demo-app", home.path());
+        let programs = ["git".to_string()];
+        let execs = write_learned_execs(&programs, &Scope::Global, "demo-app", home.path());
+        for written in [egress, execs] {
+            let said = written.failure.expect("the profile is a link");
+            assert!(
+                said.contains("sbx writes no config over a link")
+                    && said.ends_with("` opens it")
+                    && !said.contains("left to write"),
+                "{said}"
+            );
+        }
     }
 
     /// A learned rule written into a project config whose trust could not be recorded is in the

@@ -4881,6 +4881,313 @@ fn a_config_write_names_the_launch_refusal_it_introduces() {
     assert_eq!(err.matches(STOP).count(), 1, "{err}");
 }
 
+/// Whether `path` is itself a link.
+fn is_link(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// The command `said` quotes first among those opening with `open`, as it is quoted there.
+fn named_command(said: &str, open: &str) -> String {
+    said.split('`')
+        .skip(1)
+        .step_by(2)
+        .find(|span| span.starts_with(open))
+        .unwrap_or_else(|| panic!("nothing opening with `{open}` named: {said}"))
+        .to_string()
+}
+
+/// The table at `keys` in the TOML file at `path`.
+fn table_at(path: &std::path::Path, keys: &[&str]) -> toml::Table {
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut table: toml::Table = toml::from_str(&text).unwrap();
+    for key in keys {
+        table = match table.remove(*key) {
+            Some(toml::Value::Table(inner)) => inner,
+            other => panic!("{key} is {other:?} in {}:\n{text}", path.display()),
+        };
+    }
+    table
+}
+
+/// A key verb never replaces a config that is a link, which would leave the file a launch reads
+/// through it as it was: it is refused, the link and that file left alone, naming the command that
+/// writes that file by name, and that command, run as a shell reads it from another directory,
+/// writes the key there. So for `set`, `add`, `rm` and `unset`, at `-g` and for an app inline in a
+/// project's config, whose key the command names as the file holds it, the file in a directory a
+/// shell would split and a value with a space in it; after the write, the project reads as changed
+/// since it was trusted. So too for a global config whose file is not there yet, one reached
+/// through a relative link to a link, and an app's profile, whose key is written at its top level.
+/// The refusal names a global config, a profile, a bundle and an egress group as what the loader
+/// reads them as. `config edit` writes through a link, whether its file is there yet or not.
+#[test]
+fn a_key_verb_refuses_a_link_and_names_the_command_that_writes_the_file_it_leads_to() {
+    // What each verb is given after the scope, and what the file then holds at the table the
+    // scope reaches.
+    type Holds = fn(&toml::Table) -> bool;
+    let verbs: [(&[&str], Holds); 4] = [
+        (&["set", "network.mode", "ask"], |t| {
+            t["network"]["mode"].as_str() == Some("ask")
+        }),
+        (&["add", "fs.deny", "c d"], |t| {
+            t["fs"]["deny"]
+                .as_array()
+                .is_some_and(|deny| deny.len() == 2)
+        }),
+        (&["rm", "fs.deny", "a b"], |t| {
+            t["fs"]["deny"].as_array().is_some_and(Vec::is_empty)
+        }),
+        (&["unset", "network.mode"], |t| {
+            t["network"].get("mode").is_none()
+        }),
+    ];
+    let held = "[network]\nmode = \"deny\"\n\n[fs]\ndeny = [\"a b\"]\n";
+    // Refused, with the link and its file left alone: the command it names.
+    let refused = |fx: &Project, args: &[&str], link: &std::path::Path, file: &std::path::Path| {
+        let before = std::fs::read_to_string(file).ok();
+        let out = fx.run(args);
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {said}");
+        assert!(is_link(link), "{args:?}: the link was replaced");
+        assert_eq!(std::fs::read_to_string(file).ok(), before, "{args:?}");
+        (
+            named_command(&said, &format!("sbx config {} -c ", args[1])),
+            said,
+        )
+    };
+    for (words, holds) in verbs {
+        for inline in [false, true] {
+            let at = format!("{words:?}, inline {inline}");
+            let fx = Project::new("net");
+            let (link, file, scope, base): (_, _, &[&str], &[&str]) = if inline {
+                let file = fx.proj.path().join("sh ared/x.toml");
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                let indented = held.replace("[network]", "[app.my.network]");
+                let text = indented.replace("[fs]", "[app.my.fs]");
+                std::fs::write(&file, format!("[app.my]\ncmd = \"true\"\n\n{text}")).unwrap();
+                let link = fx.proj.path().join(".sbx.toml");
+                std::os::unix::fs::symlink("sh ared/x.toml", &link).unwrap();
+                assert!(fx.run(&["trust", "--yes"]).status.success(), "{at}");
+                (link, file, &["-a", "my"], &["app", "my"])
+            } else {
+                let file = fx.config_home.path().join("dot files/global.toml");
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, held).unwrap();
+                let link = fx.config_home.path().join("sbx/sbx.toml");
+                std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(&file, &link).unwrap();
+                (link, file, &["-g"], &[])
+            };
+            let args = [&["config", words[0]][..], scope, &words[1..]].concat();
+            let (named, _) = refused(&fx, &args, &link, &file);
+            let ran = in_a_shell(&fx, fx.scratch(), &named, "");
+            let said = String::from_utf8_lossy(&ran.stderr);
+            assert!(ran.status.success(), "{at}: {named}: {said}");
+            assert!(is_link(&link), "{at}: the link was replaced");
+            assert!(holds(&table_at(&file, base)), "{at}: {named}");
+            if inline {
+                let shown = fx.run(&["trust", "--show"]);
+                let shown =
+                    String::from_utf8_lossy(&[shown.stdout, shown.stderr].concat()).into_owned();
+                assert!(
+                    shown.contains(".sbx.toml is changed since it was trusted"),
+                    "{at}: {shown}"
+                );
+            } else {
+                assert!(!said.contains("trust"), "{at}: the global config: {said}");
+            }
+        }
+    }
+
+    // A global config whose file is not there yet, and one reached through a relative link to a
+    // link: the command names the file from the root, and the editor writes through the link.
+    for relative in [false, true] {
+        let at = format!("relative {relative}");
+        let fx = Project::new("net");
+        let sbx = fx.config_home.path().join("sbx");
+        std::fs::create_dir_all(&sbx).unwrap();
+        let file = fx.config_home.path().join("dot files/global.toml");
+        let link = sbx.join("sbx.toml");
+        if relative {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, held).unwrap();
+            std::os::unix::fs::symlink("../dot files/global.toml", sbx.join("hop.toml")).unwrap();
+            std::os::unix::fs::symlink("hop.toml", &link).unwrap();
+        } else {
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+        }
+        let args = ["config", "set", "-g", "network.mode", "ask"];
+        let (named, said) = refused(&fx, &args, &link, &file);
+        assert!(
+            said.contains(", the global config: sbx writes no config over a link"),
+            "{at}: {said}"
+        );
+        let ran = in_a_shell(&fx, fx.scratch(), &named, "");
+        assert!(
+            ran.status.success(),
+            "{at}: {named}: {}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        assert!(is_link(&link), "{at}: the link was replaced");
+        assert!(holds_mode(&file, "ask"), "{at}");
+        let edited = in_a_shell(&fx, fx.scratch(), "sbx config edit -g", "gpu = false\n");
+        assert!(
+            edited.status.success(),
+            "{at}: {}",
+            String::from_utf8_lossy(&edited.stderr)
+        );
+        assert!(is_link(&link), "{at}: the editor replaced the link");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "gpu = false\n",
+            "{at}"
+        );
+    }
+    // The editor writes through a link whose file is not there yet, in a directory that is.
+    let fx = Project::new("net");
+    let file = fx.config_home.path().join("dot files/global.toml");
+    let link = fx.config_home.path().join("sbx/sbx.toml");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let edited = in_a_shell(&fx, fx.scratch(), "sbx config edit -g", "gpu = false\n");
+    assert!(
+        edited.status.success(),
+        "{}",
+        String::from_utf8_lossy(&edited.stderr)
+    );
+    assert!(is_link(&link), "the editor replaced the link");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "gpu = false\n");
+
+    // An app's profile: the command names the key as the profile holds it, at its top level, with
+    // no `--app` that would put it under an `[app.<name>]` of the profile.
+    let fx = Project::new("net");
+    let file = fx.scratch().join("x.toml");
+    std::fs::write(&file, "cmd = [\"true\"]\n").unwrap();
+    let link = fx.profile_path("x");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let args = ["config", "set", "-a", "x", "-g", "network", "ask"];
+    let (named, said) = refused(&fx, &args, &link, &file);
+    assert!(said.contains(", the profile of app `x`: "), "{said}");
+    let ran = in_a_shell(&fx, fx.scratch(), &named, "");
+    assert!(
+        ran.status.success(),
+        "{named}: {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "cmd = [\"true\"]\nnetwork = \"ask\"\n"
+    );
+
+    // A bundle, an egress group, and a project's config that leads to the global config are named
+    // as what the loader reads them as.
+    let fx = Project::new("net");
+    fx.write_global("gpu = false\n");
+    let global = fx.config_home.path().join("sbx/sbx.toml");
+    std::os::unix::fs::symlink(&global, fx.proj.path().join(".sbx.toml")).unwrap();
+    let out = fx.run(&["config", "set", "gpu", "true"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(said.contains(", the global config: "), "{said}");
+    for (dir, named) in [
+        ("bundles", ", bundle `b`: "),
+        ("net-groups", ", egress group `b`: "),
+    ] {
+        let entry = fx.config_home.path().join("sbx").join(dir);
+        std::fs::create_dir_all(&entry).unwrap();
+        let file = fx.scratch().join(format!("{dir}.toml"));
+        std::fs::write(&file, "").unwrap();
+        let link = entry.join("b.toml");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let link = link.to_str().expect("a UTF-8 fixture path");
+        let out = fx.run(&["config", "set", "-c", link, "env.A", "1"]);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{dir}: {said}");
+        assert!(said.contains(named), "{dir}: {said}");
+    }
+}
+
+/// Whether the TOML file at `path` sets `network.mode` to `mode`.
+fn holds_mode(path: &std::path::Path, mode: &str) -> bool {
+    table_at(path, &["network"])["mode"].as_str() == Some(mode)
+}
+
+/// A rule verb never replaces a config that is a link, which would leave the file a launch reads
+/// through it as it was: it is refused, the link and that file left alone, naming the editor
+/// command that opens that file, where the rule is added by hand, since a rule verb takes no `-c`.
+/// So for an egress, an exec and a path rule at `-g`, for an app's profile, and for a link whose
+/// file is not there yet, which the editor creates. A bulk drain that would save its answers to a
+/// link is refused before it drains anything. A project's config that is a link and was never
+/// approved is refused for the link, before the trust the write would need, which approving would
+/// not make writable.
+#[test]
+fn a_rule_verb_refuses_a_link_and_names_the_editor_for_the_file_it_leads_to() {
+    // The command, the entry that is a link, and what the file it leads to holds, if it is there.
+    let global = Some("[env]\nA = \"1\"\n");
+    for (args, entry, held) in [
+        (vec!["net", "allow", "a.example", "-g"], "sbx.toml", global),
+        (vec!["proc", "deny", "curl", "-g"], "sbx.toml", global),
+        (vec!["fs", "deny", "x", "-g"], "sbx.toml", global),
+        (
+            vec!["net", "allow", "a.example", "-a", "x", "-g"],
+            "apps/x.toml",
+            Some("cmd = \"true\"\n"),
+        ),
+        (vec!["net", "allow", "a.example", "-g"], "sbx.toml", None),
+        (
+            vec!["net", "pending", "allow", "--all", "--save", "-g"],
+            "sbx.toml",
+            global,
+        ),
+    ] {
+        let at = format!("{args:?}, held {}", held.is_some());
+        let fx = Project::new("net");
+        let file = fx.config_home.path().join("dot files/f.toml");
+        let link = fx.config_home.path().join("sbx").join(entry);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        if let Some(held) = held {
+            std::fs::write(&file, held).unwrap();
+        }
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let refused = fx.run(&args);
+        let said = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(2), "{at}: {said}");
+        assert!(
+            said.contains("sbx writes no config over a link"),
+            "{at}: {said}"
+        );
+        assert!(is_link(&link), "{at}: the link was replaced");
+        assert_eq!(std::fs::read_to_string(&file).ok().as_deref(), held, "{at}");
+        if args[1] == "pending" {
+            continue;
+        }
+        let edit = named_command(&said, "sbx config edit -c ");
+        let body = "[network]\nmode = \"deny\"\nallow = [\"a.example\"]\n";
+        let edited = in_a_shell(&fx, fx.scratch(), &edit, body);
+        assert!(
+            edited.status.success(),
+            "{at}: {edit}: {}",
+            String::from_utf8_lossy(&edited.stderr)
+        );
+        assert!(is_link(&link), "{at}: the editor replaced the link");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), body, "{at}");
+    }
+
+    let fx = Project::new("net");
+    let shared = fx.proj.path().join("shared.toml");
+    std::fs::write(&shared, "[env]\nA = \"1\"\n").unwrap();
+    std::os::unix::fs::symlink("shared.toml", fx.proj.path().join(".sbx.toml")).unwrap();
+    let refused = fx.run(&["net", "allow", "a.example"]);
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(2), "project: {said}");
+    assert!(
+        said.contains("sbx writes no config over a link"),
+        "project: {said}"
+    );
+}
+
 /// Each command a refused write recommends reaches the file the write named. Run as a shell reads
 /// it, the `unset` the refusal names takes the key at fault out of that file, and the `config edit`
 /// it names opens that file, so the write refused before passes after, and the project's own

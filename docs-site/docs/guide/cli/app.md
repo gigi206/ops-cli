@@ -93,8 +93,10 @@ app that is already an imported profile. It is foreground-only (not with `--deta
 A project config takes a rule only once you have [trusted it](../concepts/trust), so a learning
 run that would write to one you have not is refused before the app is launched, whichever flag
 asked for it: a session is not spent on rules that could not be kept. Trust the config first, or
-pass `-g` or `--dry-run`, which do not write there. If a write is refused once the app has run all
-the same, the refusal names the commands that write what is left.
+pass `-g` or `--dry-run`, which do not write there. A config that is a link, which sbx writes
+no rule over, is refused before the launch in the same way, at `-g` as for the project. If a
+write is refused once the app has run all the same, the refusal names the commands that write
+what is left.
 
 ### Learning what an app runs (`--proc-learn`)
 
@@ -361,6 +363,10 @@ So it names the settings the incoming file no longer sets, and keeps the bytes i
 beside the profile as `<name>.toml.replaced`, to read a per-machine setting back from. That
 copy is not itself a profile (only `*.toml` files are read as profiles) and goes away with
 `sbx app rm <name>`. A re-import of an identical file keeps no copy and reports no loss.
+
+A profile that is a link, into a dotfiles checkout say, is not replaced, `--force` or not:
+the file it leads to would stay as it was. The import is refused, naming the link to remove
+to import there, and so are `sbx bundle import` and `sbx net groups import` onto a link.
 
 ### Listing apps
 

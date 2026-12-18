@@ -303,7 +303,12 @@ changes nothing writes nothing, and so re-arms nothing: setting a key to the val
 already holds, adding an entry a list already carries, removing one it does not, or
 unsetting a key that was never set all report `no change` and leave the file (and its
 trust) exactly as it was. The global config and app profiles are trusted by location, so
-a write there needs no trust; a free `env` or `timezone` value needs none either. When the
+a write there needs no trust; a free `env` or `timezone` value needs none either.
+
+sbx writes no config over a link: a file of its own in the link's place would leave the file
+the link leads to, the one a launch reads, as it was. So these verbs refuse a config that is
+a link, with exit code 1 and nothing written, naming the command that writes the file it
+leads to by name, with `-c` and the key as that file holds it. When the
 global config, a profile, a bundle or an egress group is a link, into a dotfiles checkout
 say, `-c` naming the file it reaches writes that entry, whether that file exists yet or
 not: by the entry's rules, under its name, and trusted by location, since a launch reads
@@ -365,7 +370,8 @@ sbx config edit [-l|-g|-c <file>] [--trust [--yes]]
 Opens the target file in `$VISUAL` / `$EDITOR` (falling back to `vi`): the way to edit
 fields `set` does not handle as a single value: [`binds`](../configuration/binds),
 an [allowlist](../configuration/network), [secrets](../configuration/secret), or
-[app](../configuration/apps) tables.
+[app](../configuration/apps) tables. An editor writes through a link, so a config that is
+one is edited where it is kept.
 
 A `binds` entry is an absolute host path, bound read-only by default; write it as a
 table `{ path = "/abs/path", mode = "rw" }` to bind it read-write (the cage writes

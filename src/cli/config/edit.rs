@@ -215,6 +215,12 @@ struct Attested<'a> {
 /// through the returned guard: the edit reads the file again, and a file put in place between the
 /// two reads is refused rather than written into and blessed.
 ///
+/// A config that is a link is refused first, whatever its gate
+/// ([`config::manage::ManageError::Link`]): the write would replace the link, and the file a launch
+/// reads through it would stay as it was. The refusal names the command that writes that file by
+/// name: `words` are the key as the file holds it ([`resolve_key_target`]) and the values given, so
+/// no `--app` is needed to reach it.
+///
 /// Scope decides the gate, not the verb ([`scope_trust`]): a `-c` file named `.sbx.toml` carries a
 /// trust marker like the project's own config, so it is admitted the same way. A file trusted by
 /// *location* is exempt — the global config, an app profile, a bundle, an egress group — and so is
@@ -222,11 +228,28 @@ struct Attested<'a> {
 fn admit_config_write(
     verb: &str,
     path: &Path,
+    words: &[&str],
     reach: &config::manage::Reach,
     gated: bool,
     trust_flag: bool,
     store_dir: Option<&Path>,
 ) -> Result<(bool, trust::TrustInputs, Option<config::manage::Admission>), ExitCode> {
+    if let Some(target) = config::manage::link_at(path) {
+        let words: Vec<String> = words
+            .iter()
+            .map(|word| config::view::shell_word(&diag::visible(word)))
+            .collect();
+        let way = format!(
+            "`sbx config {verb} -c {} {}` writes it",
+            config::manage::path_word(&target),
+            words.join(" ")
+        );
+        diag::error(&format!(
+            "sbx: config {verb}: {}",
+            config::manage::link_refusal(path, &target, &way)
+        ));
+        return Err(ExitCode::FAILURE);
+    }
     if !gated {
         return Ok((false, trust::TrustInputs::new(), None));
     }
@@ -446,6 +469,7 @@ pub(super) fn config_set(args: &[OsString]) -> ExitCode {
     let (was_trusted, admitted_mise, _admission) = match admit_config_write(
         "set",
         &path,
+        &[&key, val],
         &reach,
         by == config::TrustBy::Marker,
         trust,
@@ -678,6 +702,7 @@ pub(super) fn config_list_edit(args: &[OsString], op: ListEdit) -> ExitCode {
     let (was_trusted, admitted_mise, _admission) = match admit_config_write(
         verb,
         &path,
+        &[&key, entry],
         &reach,
         by == config::TrustBy::Marker,
         trust,
@@ -772,6 +797,7 @@ pub(super) fn config_unset(args: &[OsString]) -> ExitCode {
     let (was_trusted, admitted_mise, _admission) = match admit_config_write(
         "unset",
         &path,
+        &[&key],
         &reach,
         by == config::TrustBy::Marker,
         trust,

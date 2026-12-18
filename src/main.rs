@@ -1262,6 +1262,34 @@ fn refuse_an_untrustable_local_config(path: &Path) -> Result<(), (u8, String)> {
     ))
 }
 
+/// Refuse a rule write to a config file that is a link ([`config::manage::ManageError::Link`]),
+/// code `2` as a write refused for its file is: the write would replace the link, and the file a
+/// launch reads through it would stay as it was.
+fn refuse_a_linked_config(path: &Path) -> Result<(), (u8, String)> {
+    match config::manage::link_at(path) {
+        Some(target) => Err((
+            2,
+            config::manage::ManageError::Link(path.to_path_buf(), target).to_string(),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// [`refuse_a_linked_config`] for the file a rule write to `scope` (and `app`) from `base` lands in
+/// ([`egress_write_target`]), whatever the scope, for a writer that does something irreversible
+/// first: a learning run, or a bulk drain, would otherwise end on a write refused after it. A file
+/// that cannot be resolved is not refused here: the write that resolves it reports why.
+pub(crate) fn precheck_rule_file(
+    scope: &config::manage::Scope,
+    app: Option<&str>,
+    base: &Path,
+) -> Result<(), (u8, String)> {
+    match egress_write_target(scope, app, base) {
+        Ok((path, _, _)) => refuse_a_linked_config(&path),
+        Err(_) => Ok(()),
+    }
+}
+
 /// Pre-flight the trust gate for a `--local` save at `cwd`, *before* any irreversible action (a
 /// bulk drain unblocks agents and cannot be undone, and what a learning run taught is gone with the
 /// run). Mirrors [`persist_egress_rule`]'s gate exactly — same `scope_path`, same trust-store, same
@@ -1468,6 +1496,7 @@ fn open_rule_write<'a>(
     // with the drain path — so the write and the message it prints can never disagree about where
     // the rule landed.
     let (path, app_key, target) = egress_write_target(scope, app, base)?;
+    refuse_a_linked_config(&path)?;
 
     // A write to the project `.sbx.toml` is trust-gated; the global config and the app profiles
     // under `apps/` are trusted by location.
@@ -1715,7 +1744,8 @@ fn learned_execs_left(
 /// `base` is the directory the write resolved against ([`open_rule_write`]), `None` when the
 /// project is not known. A rule verb names no project but the one it is run in, so a `--local` rule
 /// of another is written from there. Where no trust can be recorded for the project, the refusal
-/// names `--global` instead, and so does the command.
+/// names `--global` instead, and so does the command. Where the file is a link, no command is
+/// named: a rule verb refuses it as the write did ([`refuse_a_linked_config`]).
 fn left_to_write(
     why: &str,
     scope: &config::manage::Scope,
@@ -1734,6 +1764,13 @@ fn left_to_write(
     let Some(flags) = reach.rule_flags() else {
         return why.to_string();
     };
+    // A rule verb refuses a config that is a link, as the write did: the refusal names the editor
+    // that opens the file the link leads to, and a command named here would be refused the same
+    // way.
+    let lands = base.and_then(|base| egress_write_target(scope, app, base).ok());
+    if lands.is_some_and(|(path, _, _)| config::manage::link_at(&path).is_some()) {
+        return why.to_string();
+    }
     let (there, where_run) = match (scope, base) {
         (Scope::Local, None) => (String::new(), " (run in that project)"),
         (Scope::Local, Some(base)) if !is_current_dir(base) => {

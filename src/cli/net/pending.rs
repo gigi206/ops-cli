@@ -1117,6 +1117,12 @@ fn net_pending_drain_and_save(
         Ok(c) => c,
         Err(code) => return code,
     };
+    // The file the rules land in, whatever the scope, may not be a link: the drain cannot be taken
+    // back, and the write after it would be refused.
+    if let Err((code, msg)) = crate::precheck_rule_file(scope, app, &cwd) {
+        diag::error(&format!("sbx: {msg}"));
+        return ExitCode::from(code);
+    }
     let project_canonical = if local {
         if let Err((code, msg)) = precheck_local_save(&cwd) {
             diag::error(&format!("sbx: {msg}"));

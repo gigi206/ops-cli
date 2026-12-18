@@ -4492,3 +4492,106 @@ fn an_app_name_a_verb_refuses_is_written_out() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
+
+/// An import does not replace a file that is a link where the file goes, `--force` or not, and
+/// whether the link leads to a file or nowhere yet: the file it leads to would stay as it was. So
+/// for a profile, a bundle and an egress group. The refusal names the link to remove; once it is
+/// removed, the import lands as a file of its own. A dependency `--with-deps` would write onto a
+/// link is refused before the profile is written, so that nothing is.
+#[test]
+fn an_import_refuses_a_link_where_the_file_goes() {
+    let is_link = |path: &Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+    };
+    // The verb, the directory it writes in, and the file it imports.
+    let kinds = [
+        (["app", "import"], "apps", "cmd = [\"true\"]\n"),
+        (["bundle", "import"], "bundles", "env = { A = \"2\" }\n"),
+        (
+            ["net", "groups"],
+            "net-groups",
+            "entries = [\"a.example\"]\n",
+        ),
+    ];
+    for (verb, dir, body) in kinds {
+        for (exists, force) in [(false, false), (true, false), (true, true)] {
+            let at = format!("{verb:?}, exists {exists}, force {force}");
+            let fx = Project::new("app");
+            let into = fx.config_home.path().join("sbx").join(dir);
+            let dot = fx.config_home.path().join("dot");
+            std::fs::create_dir_all(&into).unwrap();
+            std::fs::create_dir_all(&dot).unwrap();
+            let (file, link) = (dot.join("x.toml"), into.join("x.toml"));
+            const KEPT: &str = "# kept\n";
+            if exists {
+                std::fs::write(&file, KEPT).unwrap();
+            }
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            let incoming = fx.scratch().join("x.toml");
+            std::fs::write(&incoming, body).unwrap();
+            let incoming = incoming.to_str().expect("a UTF-8 fixture path");
+            let mut import: Vec<&str> = verb.to_vec();
+            if verb[0] == "net" {
+                import.push("import");
+            }
+            import.push(incoming);
+            import.extend(force.then_some("--force"));
+            let refused = fx.run(&import);
+            let said = String::from_utf8_lossy(&refused.stderr);
+            assert_eq!(refused.status.code(), Some(1), "{at}: {said}");
+            assert!(
+                said.contains("an import does not replace a link"),
+                "{at}: {said}"
+            );
+            assert!(is_link(&link), "{at}: the link was replaced");
+            assert_eq!(
+                std::fs::read_to_string(&file).ok().as_deref(),
+                exists.then_some(KEPT),
+                "{at}: the file the link leads to was changed"
+            );
+            let rm = said
+                .split_once("(`rm ")
+                .and_then(|(_, rest)| rest.split_once("`)"))
+                .unwrap_or_else(|| panic!("{at}: no link named to remove: {said}"))
+                .0;
+            std::fs::remove_file(rm).unwrap();
+            let landed = fx.run(&import);
+            assert!(
+                landed.status.success(),
+                "{at}: {}",
+                String::from_utf8_lossy(&landed.stderr)
+            );
+            assert!(!is_link(&link), "{at}");
+            assert_eq!(std::fs::read_to_string(&link).unwrap(), body, "{at}");
+        }
+    }
+
+    // `--with-deps`: the bundle the profile uses would land on a link that leads nowhere.
+    let fx = Project::new("app");
+    let catalogue = fx.scratch().join("cat");
+    std::fs::create_dir_all(catalogue.join("app")).unwrap();
+    std::fs::create_dir_all(catalogue.join("bundle")).unwrap();
+    std::fs::write(
+        catalogue.join("app/y.toml"),
+        "cmd = [\"true\"]\nuse = [\"bz\"]\n",
+    )
+    .unwrap();
+    std::fs::write(catalogue.join("bundle/bz.toml"), "env = { A = \"2\" }\n").unwrap();
+    let sbx = fx.config_home.path().join("sbx");
+    std::fs::create_dir_all(sbx.join("bundles")).unwrap();
+    let link = sbx.join("bundles/bz.toml");
+    std::os::unix::fs::symlink(fx.config_home.path().join("nowhere/bz.toml"), &link).unwrap();
+    let profile = catalogue.join("app/y.toml");
+    let refused = fx.run(&["app", "import", profile.to_str().unwrap(), "--with-deps"]);
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "--with-deps: {said}");
+    assert!(
+        said.contains("an import does not replace a link"),
+        "--with-deps: {said}"
+    );
+    assert!(is_link(&link), "--with-deps: the link was replaced");
+    assert!(
+        !sbx.join("apps/y.toml").exists(),
+        "--with-deps: the profile was written"
+    );
+}

@@ -293,6 +293,10 @@ pub(crate) enum ManageError {
     /// The file is no longer what the admission of this trust-gated write read ([`admit_write`]),
     /// so the write was refused before anything was written or trusted.
     ChangedSinceChecked(PathBuf),
+    /// The config file is a link, to the file it carries ([`link_at`]): sbx writes no config over
+    /// a link, which would put a file of its own in the link's place and leave the file the link
+    /// leads to, the one a launch read through it, as it was.
+    Link(PathBuf, PathBuf),
     /// A `deny` rule was added but there is no filtering posture to carry it (and a `deny` must
     /// not silently create an open denylist) — the user must set a posture first.
     DenyNeedsPosture(PostureAt),
@@ -649,6 +653,11 @@ impl std::fmt::Display for ManageError {
                 p = crate::diag::visible_path(p),
                 word = path_word(p)
             ),
+            ManageError::Link(link, target) => f.write_str(&link_refusal(
+                link,
+                target,
+                &format!("`sbx config edit -c {}` opens it", path_word(target)),
+            )),
             ManageError::Write(p, e) => {
                 write!(f, "cannot write {}: {e}", crate::diag::visible_path(p))
             }
@@ -5365,6 +5374,44 @@ fn write_doc(path: &Path, doc: &DocumentMut) -> Result<String, ManageError> {
     Ok(text)
 }
 
+/// The file `path` leads to when `path` is itself a link, followed to its end
+/// ([`super::load::reached`]): the file sbx writes no config over the link to
+/// ([`ManageError::Link`]). `None` for any other entry, and where there is none.
+pub(crate) fn link_at(path: &Path) -> Option<PathBuf> {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+        .then(|| super::load::reached(path))
+}
+
+/// Why a config write to `link` is refused ([`ManageError::Link`]), and `way`: the command that
+/// reaches `target`, the file it leads to, by name. A verb that takes `-c` names that flag; the
+/// others, which take none, name the editor.
+pub(crate) fn link_refusal(link: &Path, target: &Path, way: &str) -> String {
+    format!(
+        "{} is a link to {}{}: sbx writes no config over a link, which would put a file of its \
+         own in the link's place and leave the file it leads to as it was — name that file \
+         instead: {way}",
+        crate::diag::visible_path(link),
+        crate::diag::visible_path(target),
+        entry_named(target),
+    )
+}
+
+/// What the file at `path` is to the loader when it is an entry of the config directory, as a
+/// refusal names it after the path: the global config, an app's profile, a bundle or an egress
+/// group. Nothing for any other file.
+fn entry_named(path: &Path) -> String {
+    use super::load::ConfigShape;
+    let name = || crate::diag::visible(&super::load::entry_stem(path));
+    match super::load::config_shape(path) {
+        ConfigShape::Global => ", the global config".to_string(),
+        ConfigShape::Profile => format!(", the profile of app `{}`", name()),
+        ConfigShape::Bundle => format!(", bundle `{}`", name()),
+        ConfigShape::Group => format!(", egress group `{}`", name()),
+        ConfigShape::Layer => String::new(),
+    }
+}
+
 /// Write `text` to `path` on the terms [`write_doc`] describes — the body of it, shared with every
 /// other place sbx writes a config file it composed: `sbx bundle export --out`, `sbx net groups
 /// export --out` and `sbx app export --out`. A fragment written straight through leaves a truncated
@@ -5372,9 +5419,11 @@ fn write_doc(path: &Path, doc: &DocumentMut) -> Result<String, ManageError> {
 /// function exists to prevent for the config itself.
 ///
 /// `fresh_mode` is what a new file is given; a regular file already at `path` keeps its own mode
-/// either way. A link, or any other entry that is not a directory, is replaced as if nothing were
-/// there: the link's target is not the file replaced, so its mode is not the one kept. A directory
-/// there fails the rename. With a `fresh_mode`, sbx is writing its own config, and a parent
+/// either way. With a `fresh_mode`, sbx is writing its own config, and a link at `path` is refused
+/// ([`ManageError::Link`]) with nothing written: replaced, it would leave the file a launch read
+/// through it as it was. Without one, a link, or any other entry that is not a directory, is
+/// replaced as if nothing were there: the link's target is not the file replaced, so its mode is
+/// not the one kept. A directory there fails the rename. With a `fresh_mode`, a parent
 /// directory that does not exist yet is created owner-only, like every other directory sbx creates
 /// for itself (`Layout::ensure`, `config edit`, the profile, bundle and group imports): one left at
 /// the umask lists the names of an operator's apps and bundles to every other uid. An existing
@@ -5389,6 +5438,11 @@ pub(crate) fn write_text(
     fresh_mode: Option<u32>,
 ) -> Result<(), ManageError> {
     use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    if fresh_mode.is_some()
+        && let Some(target) = link_at(path)
+    {
+        return Err(ManageError::Link(path.to_path_buf(), target));
+    }
     let err = |e: std::io::Error| ManageError::Write(path.to_path_buf(), e.to_string());
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     match fresh_mode {
@@ -5764,11 +5818,11 @@ mod tests {
     /// is a new one: it takes the mode its caller gives a fresh file, never the mode of the link's
     /// target, which is not the file being replaced. Read through the link, the target's mode would
     /// carry over: an export `--out` onto a link to an owner-only file would come out owner-only
-    /// where a fresh one takes the umask, and sbx's own config written over a link to a `0644` file
-    /// would come out `0644`. The target is left as it was. An entry that is not a regular file,
-    /// a FIFO here, lends no mode either. The link's target carries an execute bit no umask leaves,
-    /// so the export row tells the two apart under any umask. Every case is checked before the
-    /// test fails.
+    /// where a fresh one takes the umask. The target is left as it was. An entry that is not a
+    /// regular file, a FIFO here, lends no mode either. The link's target carries an execute bit no
+    /// umask leaves, so the export row tells the two apart under any umask. sbx's own config is not
+    /// written over a link at all ([`ManageError::Link`]): the link and the file it leads to are
+    /// both left as they were. Every case is checked before the test fails.
     #[test]
     fn a_link_at_the_destination_lends_the_new_file_none_of_its_targets_mode() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -5780,7 +5834,6 @@ mod tests {
         let mut wrong = Vec::new();
         for (name, entry, entry_mode, fresh, want) in [
             ("export", "link", 0o700, None, umask_mode),
-            ("config", "link", 0o644, Some(0o600), 0o600),
             ("fifo", "fifo", 0o640, Some(0o600), 0o600),
         ] {
             let dest = dir.path().join(format!("{name}.toml"));
@@ -5810,6 +5863,26 @@ mod tests {
             {
                 wrong.push(format!("{name}: the target was changed"));
             }
+        }
+        let (config, target) = (
+            dir.path().join("config.toml"),
+            dir.path().join("config.target"),
+        );
+        std::fs::write(&target, "kept").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&target, &config).unwrap();
+        match write_text(&config, "x", Some(0o600)) {
+            Err(ManageError::Link(link, to)) if link == config && to == target => {}
+            other => wrong.push(format!("config: {other:?}")),
+        }
+        if !std::fs::symlink_metadata(&config)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+            || std::fs::read_to_string(&target).unwrap() != "kept"
+            || mode_of(&target) != 0o644
+        {
+            wrong.push("config: the link or the file it leads to was changed".to_string());
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
@@ -15231,6 +15304,7 @@ mod tests {
         let path = || PathBuf::from(odd());
         let said = [
             ManageError::ChangedSinceChecked(path()),
+            ManageError::Link(path(), path()),
             ManageError::Write(path(), "denied".into()),
             ManageError::Parse(path(), "bad".into()),
             ManageError::NotScalar(odd()),

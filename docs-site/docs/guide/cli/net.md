@@ -80,8 +80,14 @@ file counts, and the rule joins it: for a profile (`-g`) that is the global conf
 whatever the project of the current directory gives the app. Writing the project config
 re-trusts it; the global config and `-a <name>` app profile are trusted by location. A
 project whose path is not UTF-8 text can record no trust, so a write to its config is
-refused before anything is written, with exit code 1 and `--global` named instead. See the
-[rule grammar](../networking/rules).
+refused before anything is written, with exit code 1 and `--global` named instead. A config
+that is a link is refused too, with exit code 2, since a file of sbx's own in its place
+would leave the file it leads to as it was: the refusal names the
+`sbx config edit -c <file>` that opens that file. The same holds for `sbx proc` and
+`sbx fs` rules. `sbx net pending allow|deny --all --save` is refused before it drains
+anything; a request answered by id keeps its answer, and its `--save` is refused after it
+with a warning, as any write it cannot make is.
+See the [rule grammar](../networking/rules).
 
 The validation is the same one the config resolver applies, and it knows which verb you
 typed: a bare `*` is [rejected in every list](../networking/rules#no-catch-all), and the

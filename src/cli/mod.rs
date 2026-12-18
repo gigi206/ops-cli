@@ -636,12 +636,28 @@ impl LaunchesBefore {
     }
 }
 
+/// Why an import of the `noun` `name` may not land at `dest`, when `dest` is a link: an import
+/// replaces no link, `--force` or not, since the file the link leads to, the one the loader read,
+/// would stay as it was. The refusal names the link to remove. `None` when `dest` is no link.
+pub(crate) fn link_in_the_way(dest: &Path, noun: &str, name: &str) -> Option<String> {
+    let target = crate::config::manage::link_at(dest)?;
+    Some(format!(
+        "the {noun} '{name}' at {} is a link to {}: an import does not replace a link, which \
+         would leave the file it leads to as it was — remove the link to import here (`rm {}`), \
+         or change that file where it is kept",
+        diag::visible_path(dest),
+        diag::visible_path(&target),
+        crate::config::manage::path_word(dest)
+    ))
+}
+
 /// Install `bytes` as `<dir>/<name>.toml` — the write behind `sbx app import`, `sbx bundle import`
 /// and `sbx net groups import`. The three differ only in the directory they write to and in what a
 /// message calls the file, so the write itself has one definition; `noun` is that word.
 ///
-/// An existing file is refused unless `force`. With `force`, the previous bytes are kept beside it
-/// as `<name>.toml.replaced` BEFORE the write, so a per-machine setting the incoming file no longer
+/// A link at `<dir>/<name>.toml` is refused, `force` or not ([`link_in_the_way`]). An existing file
+/// is refused unless `force`. With `force`, the previous bytes are kept beside it as
+/// `<name>.toml.replaced` BEFORE the write, so a per-machine setting the incoming file no longer
 /// carries survives the overwrite; identical bytes keep nothing, since a re-import that changes
 /// nothing has nothing to keep. Every failure refuses before writing — including a previous file
 /// that cannot be READ, because dropping what sbx could not look at is the one outcome the copy
@@ -665,6 +681,11 @@ pub(crate) fn install_named_file(
         return Err(ExitCode::from(2));
     }
     let dest = dir.join(file);
+    // Before the check below, which reads through a link and calls one that leads nowhere no file.
+    if let Some(refused) = link_in_the_way(&dest, noun, name) {
+        diag::error(&format!("sbx: {refused}"));
+        return Err(ExitCode::FAILURE);
+    }
     if dest.exists() && !force {
         diag::error(&format!(
             "sbx: the {noun} '{name}' already exists at {} (use --force to overwrite)",

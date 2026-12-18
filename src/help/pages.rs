@@ -1593,7 +1593,10 @@ pub(super) const PAGES: &[Page] = &[
             ),
         ],
         details: "Writes a value at a dotted key, preserving the file's other keys, comments, and\n\
-            formatting. Creates the file and intermediate tables as needed.\n\
+            formatting. Creates the file and intermediate tables as needed. A config that is a\n\
+            link is not written over, which would leave the file it leads to as it was: the\n\
+            write is refused, naming the command that writes that file by name, with -c; so\n\
+            are `sbx config add`, `rm` and `unset`. `sbx config edit` edits through the link.\n\
             \n\
             The value is written in the type the schema expects: `true`/`false` become booleans and\n\
             a bare number becomes an integer, so `set network.stats false` writes a real boolean\n\
@@ -2500,7 +2503,9 @@ pub(super) const PAGES: &[Page] = &[
             replaced. With it, the settings the incoming file no longer carries are named, and\n\
             the bytes it replaced are kept beside it as `<name>.toml.replaced` — a per-machine\n\
             rule or credential added by hand can be read back from there. That copy is not a\n\
-            profile (only `*.toml` is read) and is removed with `sbx app rm <name>`.\n\
+            profile (only `*.toml` is read) and is removed with `sbx app rm <name>`. A profile\n\
+            that is a link is refused, --force or not, since the file it leads to would stay as\n\
+            it was: remove the link to import there.\n\
             \n\
             A profile is not self-contained: it names bundles in `use` and egress groups as\n\
             `@<name>`, both of which live in the global config. By default the import names\n\
@@ -3058,7 +3063,9 @@ pub(super) const PAGES: &[Page] = &[
         ],
         details: "Validates the rule, then adds it. With no filtering posture yet, `allow` bootstraps a\n\
             deny-by-default allowlist. Writing the project config re-trusts it (it must be absent or\n\
-            already trusted first); the global config is trusted by location.\n\
+            already trusted first); the global config is trusted by location. A config that is a\n\
+            link is refused, which a write would replace: the refusal names the\n\
+            `sbx config edit -c <file>` that opens the file it leads to.\n\
             \n\
             `--session` instead loads the rule into the **live overlay** of the running session(s), which\n\
             the proxy folds into its effective policy — so it takes effect immediately, on an allowlist\n\
