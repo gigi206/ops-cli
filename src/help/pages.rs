@@ -2079,62 +2079,15 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["storage"],
-        synopsis: "sbx storage <init|migrate|use|status|up|down|unuse> [--image <path>] [--size <n>]",
+        synopsis: "sbx storage <subcommand> [args...]",
         summary: "manage a compressed, self-growing volume for sbx's data directory",
-        options: &[
-            (
-                "init",
-                "create the volume (refuses to touch an existing one)",
-            ),
-            (
-                "migrate",
-                "copy the existing data directory into the volume, then use it",
-            ),
-            (
-                "use",
-                "make sbx keep its data there, mounting it automatically from now on",
-            ),
-            (
-                "status",
-                "where the volume stands, and what it costs the host",
-            ),
-            (
-                "up",
-                "mount it now (rarely needed: sbx mounts it when it needs it)",
-            ),
-            ("down", "unmount and detach it"),
-            (
-                "unuse",
-                "go back to the ordinary data directory, leaving the volume untouched",
-            ),
-            (
-                "--force",
-                "with `use`/`migrate`, proceed although a directory holds data (never while a \
-                 sandbox runs)",
-            ),
-            (
-                "--image <path>",
-                "the image file (default: beside the data directory)",
-            ),
-            (
-                "--size <n>",
-                "logical size at init, e.g. 200G (default 200G)",
-            ),
-            (
-                "--label <fs-label>",
-                "filesystem label, which names the mount point",
-            ),
-            (
-                "--metadata-dup",
-                "at init, write every metadata block twice (default: once)",
-            ),
-            ("--json", "emit `status` as a JSON document"),
-        ],
-        details: "sbx's data directory is the one tree that grows without bound — the shared nix store,\n\
-            a runtime tree per project, a home per app — and it is inode-heavy by nature. On a\n\
-            filesystem whose inode table is fixed when it is created, it can crowd the host long\n\
-            before the disk is full. A volume puts that tree inside a single host file: one inode\n\
-            instead of hundreds of thousands, compressed, and occupying only what is written.\n\
+        options: &[],
+        details: "sbx's data directory is the one tree that grows without bound — the shared nix\n\
+            store, a runtime tree per project, a home per app — and it is inode-heavy by nature.\n\
+            On a filesystem whose inode table is fixed when it is created, it can crowd the host\n\
+            long before the disk is full. A volume puts that tree inside a single host file: one\n\
+            inode instead of hundreds of thousands, compressed, and occupying only what is\n\
+            written.\n\
             \n\
             It also turns a copy into a share. sbx seeds each per-project store from the shared\n\
             one, which on an ordinary filesystem is a physical copy; on the volume's filesystem\n\
@@ -2145,61 +2098,164 @@ pub(super) const PAGES: &[Page] = &[
             which its shipped policy grants to a locally active session without authentication.\n\
             That bounds where this works — a remote, headless or inactive session falls under a\n\
             rule requiring administrator authentication and cannot mount unattended. A volume is\n\
-            therefore never a prerequisite: the first interactive launch of a fresh install adopts\n\
-            one without asking where it can be mounted, keeps the plain directory when it cannot\n\
-            be set up, and points a data directory that already holds data at `migrate`, once.\n\
-            An agent, a pipe or CI never has its storage decided for it.\n\
+            therefore never a prerequisite: the first interactive launch of a fresh install\n\
+            adopts one without asking where it can be mounted, keeps the plain directory when it\n\
+            cannot be set up, and points a data directory that already holds data at `migrate`,\n\
+            once. An agent, a pipe or CI never has its storage decided for it.\n\
             \n\
             Adopting a volume by hand is one act — `sbx storage use` — and everything follows\n\
             from it: sbx records the volume and mounts it whenever it needs it, including after a\n\
-            reboot, with no variable to carry and nothing to run by hand. `up` exists for the rare\n\
-            time you want the mount without waiting for the next command. `unuse` reverses the\n\
-            adoption and leaves the volume untouched. The record is one quoted line naming the\n\
-            image, so `--image` takes any absolute path that carries no quote, backslash or\n\
-            control character; one that does is refused when you give it, rather than written and\n\
-            read back as a different path later.\n\
-            \n\
-            `use` refuses when the data directory already holds a store, projects or app homes:\n\
-            adopting a volume does not move them, it hides them. It refuses for the same reason\n\
-            when sbx already follows another volume — there the data directory holds only the\n\
-            pointer, so nothing looks at risk, yet the adopted volume's store would be hidden just\n\
-            as silently and `unuse` would return to the plain directory rather than to it. Run\n\
-            `unuse` first to switch deliberately. `migrate` is the command that\n\
-            does move them — it copies everything into the volume, checks the copy against the\n\
-            original, and only then switches over, setting the old directory aside under a dated\n\
-            name rather than deleting it. The original stays authoritative for the whole copy, so\n\
-            an interruption before the switch leaves the installation exactly as it was; it asks\n\
-            again for a running sandbox right before the switch, and refuses a volume whose free\n\
-            space it cannot read. `use`, `migrate` and `down` refuse while a sandbox is still\n\
-            running from the data directory they would switch away from or unmount, and when the\n\
-            session registry cannot be read to tell; `--force` does not waive that.\n\
+            reboot, with no variable to carry and nothing to run by hand. The record is one\n\
+            quoted line naming the image, so `--image` takes any absolute path that carries no\n\
+            quote, backslash or control character; one that does is refused when you give it,\n\
+            rather than written and read back as a different path later.\n\
             \n\
             If a volume sbx is set to use cannot be mounted, sbx stops rather than carrying on\n\
             with an empty directory — the mount point exists only while mounted and lives on a\n\
             tmpfs, so continuing would provision into RAM and report an empty store as the truth.\n\
             The refusal names the way out: `sbx doctor` run from your desktop session mounts it,\n\
-            and `unuse` goes back to the plain directory. `SBX_DATA_DIR` overrides all of this for\n\
-            a one-off.\n\
+            and `unuse` goes back to the plain directory. `SBX_DATA_DIR` overrides all of this\n\
+            for a one-off.\n\
             \n\
             The one thing sbx cannot ship is `udisks`: it is a system daemon, and the privilege\n\
             lives with it rather than with any binary. Everything else it provides — if the host\n\
             has no `mkfs.btrfs`, sbx provisions `btrfs-progs` into a store set apart from its\n\
             own, runs it in a sandbox and removes that store once the volume is formatted, so\n\
             creating a volume depends on no distribution package and the volume can still be\n\
-            adopted. Using one needs no `btrfs` binary at all.\n\
+            adopted. Using one needs no `btrfs` binary at all.",
+    },
+    Page {
+        path: &["storage", "init"],
+        synopsis: "sbx storage init [--image <path>] [--size <n>] [--label <fs-label>] \
+                   [--metadata-dup]",
+        summary: "create the volume (refuses to touch an existing one)",
+        options: &[
+            (
+                "--image <path>",
+                "the image file (default: beside the data directory)",
+            ),
+            ("--size <n>", "logical size, e.g. 200G (default 200G)"),
+            (
+                "--label <fs-label>",
+                "filesystem label, which names the mount point",
+            ),
+            (
+                "--metadata-dup",
+                "write every metadata block twice (default: once)",
+            ),
+        ],
+        details: "Creates the volume and stops there: `sbx storage use` is what makes sbx keep\n\
+            its data in it.\n\
             \n\
-            `init` writes the filesystem's metadata once (the `single` profile), where `mkfs.btrfs`\n\
-            on its own writes it twice (`dup`). The second copy would sit in the same image file on\n\
-            the same disk, which an SSD may merge into one anyway, and it costs a metadata-sized\n\
-            share of the volume. `--metadata-dup` keeps the two copies, so a metadata block that\n\
-            goes bad is repaired from its twin rather than taking part of the volume with it. The\n\
-            profile is fixed when the volume is created; changing it later is a privileged\n\
-            `btrfs balance`.\n\
+            `init` writes the filesystem's metadata once (the `single` profile), where\n\
+            `mkfs.btrfs` on its own writes it twice (`dup`). The second copy would sit in the\n\
+            same image file on the same disk, which an SSD may merge into one anyway, and it\n\
+            costs a metadata-sized share of the volume. `--metadata-dup` keeps the two copies, so\n\
+            a metadata block that goes bad is repaired from its twin rather than taking part of\n\
+            the volume with it. The profile is fixed when the volume is created; changing it\n\
+            later is a privileged `btrfs balance`.",
+    },
+    Page {
+        path: &["storage", "migrate"],
+        synopsis: "sbx storage migrate [--image <path>] [--force]",
+        summary: "copy the existing data directory into the volume, then use it",
+        options: &[
+            (
+                "--image <path>",
+                "the image file (default: beside the data directory)",
+            ),
+            (
+                "--force",
+                "proceed although the volume already holds data (never while a sandbox runs)",
+            ),
+        ],
+        details: "`migrate` is the command that moves a data directory's store, projects and app\n\
+            homes: it copies everything into the volume, checks the copy against the original,\n\
+            and only then switches over, setting the old directory aside under a dated name\n\
+            rather than deleting it. The original stays authoritative for the whole copy, so an\n\
+            interruption before the switch leaves the installation exactly as it was; it asks\n\
+            again for a running sandbox right before the switch, and refuses a volume whose free\n\
+            space it cannot read.\n\
             \n\
-            Freed space returns to the host in the background rather than the instant a file is\n\
-            deleted, so the host figure `status` reports can lag a deletion by a moment. `status`\n\
-            reports that queue as `reclaiming` while it lasts; it drains on its own, and there is\n\
-            nothing to run.",
+            It refuses while a sandbox is still running from the data directory or from the\n\
+            volume, and when the session registry cannot be read to tell; `--force` does not\n\
+            waive that.",
+    },
+    Page {
+        path: &["storage", "use"],
+        synopsis: "sbx storage use [--image <path>] [--force]",
+        summary: "make sbx keep its data there, mounting it automatically from now on",
+        options: &[
+            (
+                "--image <path>",
+                "the image file (default: beside the data directory)",
+            ),
+            (
+                "--force",
+                "proceed although the data directory holds data or sbx follows another volume \
+                 (never while a sandbox runs)",
+            ),
+        ],
+        details: "`use` refuses when the data directory already holds a store, projects or app\n\
+            homes: adopting a volume does not move them, it hides them. It refuses for the same\n\
+            reason when sbx already follows another volume — there the data directory holds only\n\
+            the pointer, so nothing looks at risk, yet the adopted volume's store would be hidden\n\
+            just as silently and `unuse` would return to the plain directory rather than to it.\n\
+            Run `unuse` first to switch deliberately, or `migrate` to move the data into the\n\
+            volume.\n\
+            \n\
+            It refuses while a sandbox is still running from the data directory it would switch\n\
+            away from, and when the session registry cannot be read to tell; `--force` does not\n\
+            waive that.",
+    },
+    Page {
+        path: &["storage", "status"],
+        synopsis: "sbx storage status [--image <path>] [--json]",
+        summary: "where the volume stands, and what it costs the host",
+        options: &[
+            (
+                "--image <path>",
+                "the image file (default: beside the data directory)",
+            ),
+            ("--json", "emit the status as a JSON document"),
+        ],
+        details: "Freed space returns to the host in the background rather than the instant a\n\
+            file is deleted, so the host figure `status` reports can lag a deletion by a moment.\n\
+            `status` reports that queue as `reclaiming` while it lasts; it drains on its own, and\n\
+            there is nothing to run.",
+    },
+    Page {
+        path: &["storage", "up"],
+        synopsis: "sbx storage up [--image <path>]",
+        summary: "mount it now (rarely needed: sbx mounts it when it needs it)",
+        options: &[(
+            "--image <path>",
+            "the image file (default: beside the data directory)",
+        )],
+        details: "sbx mounts the volume it uses whenever it needs it; `up` exists for the rare\n\
+            time you want the mount without waiting for the next command. Mounting is not\n\
+            adopting: `sbx storage use` is.",
+    },
+    Page {
+        path: &["storage", "down"],
+        synopsis: "sbx storage down [--image <path>]",
+        summary: "unmount and detach it",
+        options: &[(
+            "--image <path>",
+            "the image file (default: beside the data directory)",
+        )],
+        details: "Refuses while a sandbox is still running from the volume, and when the session\n\
+            registry cannot be read to tell. A volume sbx is set to use is mounted again by the\n\
+            next command that needs it; `sbx storage unuse` stops that.",
+    },
+    Page {
+        path: &["storage", "unuse"],
+        synopsis: "sbx storage unuse",
+        summary: "go back to the ordinary data directory, leaving the volume untouched",
+        options: &[],
+        details: "Reverses `sbx storage use`: sbx keeps its data in the plain directory again,\n\
+            and the volume and everything in it are left as they are, so `use` goes back to it.\n\
+            It is also the way out when a volume sbx is set to use cannot be mounted.",
     },
     Page {
         path: &["store"],

@@ -201,6 +201,46 @@ fn each_projects_verb_completes_its_own_words() {
     );
 }
 
+/// Behind each `storage` verb the oracle offers the flags that verb reads, and no other. The seven
+/// verbs share one option parser, which refuses a flag the verb does not read, so offering the
+/// flags of the whole namespace completed commands that are refused.
+#[test]
+fn each_storage_verb_completes_its_own_flags() {
+    let flags = |verb: &str| -> Vec<String> {
+        let mut offered: Vec<String> =
+            stdout_of(&sbx(&["__complete", "--", "storage", verb, "--"]))
+                .lines()
+                .filter_map(|l| l.split('\t').next().map(str::to_string))
+                .collect();
+        offered.sort();
+        offered
+    };
+    let mut wrong = Vec::new();
+    for (verb, reads) in [
+        (
+            "init",
+            &["--image", "--label", "--metadata-dup", "--size"][..],
+        ),
+        ("migrate", &["--force", "--image"][..]),
+        ("use", &["--force", "--image"][..]),
+        ("status", &["--image", "--json"][..]),
+        ("up", &["--image"][..]),
+        ("down", &["--image"][..]),
+        ("unuse", &[][..]),
+    ] {
+        let mut want: Vec<String> = reads.iter().map(|f| (*f).to_string()).collect();
+        want.push("--help".to_string());
+        want.sort();
+        let offered = flags(verb);
+        if offered != want {
+            wrong.push(format!(
+                "behind `storage {verb}`: {offered:?}, not {want:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn the_oracle_narrows_as_the_path_deepens() {
     let names = |args: &[&str]| -> Vec<String> {

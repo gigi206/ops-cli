@@ -649,6 +649,7 @@ const DISPATCHERS: &[(&str, &str, &[&str])] = &[
     ("secret.rs", "secret_cmd", &["secret"]),
     ("session.rs", "session_cmd", &["session"]),
     ("sshagent.rs", "ssh_agent_cmd", &["ssh-agent"]),
+    ("storage.rs", "storage_cmd", &["storage"]),
     ("task.rs", "task_cmd", &["task"]),
 ];
 
@@ -975,6 +976,7 @@ const LAUNCHES: &str = "launches a cage, or runs a command in one";
 const NETWORK: &str = "asks the network";
 const ANSWERS: &str = "acts on a running session: answers a parked request, or stops what runs";
 const GROUP: &str = "dispatches to its subcommand pages";
+const MOUNTS: &str = "mounts or unmounts a volume";
 
 /// The pages the sweeps of `tests/argv.rs` leave out, each with the reason. A sweep runs its verb
 /// with a token it cannot mean and counts on the verb refusing it, so a verb that writes, launches
@@ -1038,6 +1040,13 @@ const NOT_SWEPT: &[(&str, &str)] = &[
     ("session attach", LAUNCHES),
     ("session stop", ANSWERS),
     ("ssh-agent", GROUP),
+    ("storage", GROUP),
+    ("storage down", MOUNTS),
+    ("storage init", WRITES),
+    ("storage migrate", WRITES),
+    ("storage unuse", WRITES),
+    ("storage up", MOUNTS),
+    ("storage use", WRITES),
     ("task", GROUP),
     ("task run", LAUNCHES),
     ("task stop", ANSWERS),

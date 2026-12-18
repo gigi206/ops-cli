@@ -294,6 +294,39 @@ fn subcommands_are_listed_alphabetically() {
     );
 }
 
+/// Each `storage` verb has a page of its own, and `--help` reaches it from anywhere on the verb's
+/// line, behind a flag and its value as much as right after the verb.
+#[test]
+fn each_storage_verb_has_a_page_of_its_own() {
+    let mut wrong = Vec::new();
+    for (verb, flag) in [
+        ("init", &["--size", "2G"][..]),
+        ("migrate", &["--force"][..]),
+        ("use", &["--image", "/nonexistent/sbx.img"][..]),
+        ("status", &["--json"][..]),
+        ("up", &["--image", "/nonexistent/sbx.img"][..]),
+        ("down", &["--image", "/nonexistent/sbx.img"][..]),
+        ("unuse", &[][..]),
+    ] {
+        let head = format!("sbx storage {verb} \u{2014} ");
+        let behind: Vec<&str> = [&["storage", verb][..], flag, &["--help"]].concat();
+        for words in [
+            &["help", "storage", verb][..],
+            &["storage", verb, "--help"],
+            &behind,
+        ] {
+            let out = sbx(words);
+            let said = String::from_utf8_lossy(&out.stdout);
+            if !out.status.success() || !said.lines().next().is_some_and(|l| l.starts_with(&head)) {
+                wrong.push(format!(
+                    "{words:?} does not show the `{verb}` page:\n{said}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn a_help_flag_after_a_subcommand_path_does_not_run_the_command() {
     // `sbx session stop --all --help` is help for stop, not an attempt to stop a session
