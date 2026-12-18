@@ -6543,6 +6543,45 @@ fn the_network_policy_is_listed_but_its_machinery_stays_behind_details() {
     );
 }
 
+/// An editor that closes without saving a file that did not exist leaves nothing to trust. `config
+/// edit --trust` fails, as a `--trust` that records nothing does, but says the file was not saved,
+/// rather than that it was and that `sbx trust` should be run on a file that is not there.
+#[test]
+fn config_edit_trust_says_a_file_the_editor_never_saved_was_not_saved() {
+    let fx = Project::new("cfg");
+    let editor = fx.stage_editor("#!/bin/sh\nexit 0\n");
+    let out = fx
+        .cmd(&["config", "edit", "--trust", "--yes"])
+        .env_remove("VISUAL")
+        .env("EDITOR", editor)
+        .output()
+        .expect("spawn sbx");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.code() == Some(1)
+            && err.contains("was not saved")
+            && !err.contains("was saved")
+            && !err.contains("sbx trust"),
+        "exit {:?}\n{err}",
+        out.status.code()
+    );
+    assert!(!fx.proj.path().join(".sbx.toml").exists());
+
+    // Without `--trust` there was nothing to trust, and an edit that saves nothing is no failure.
+    let out = fx
+        .cmd(&["config", "edit"])
+        .env_remove("VISUAL")
+        .env("EDITOR", editor)
+        .output()
+        .expect("spawn sbx");
+    assert!(
+        out.status.success(),
+        "exit {:?}\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// `sbx config edit --trust` skips `admit_config_write` on the stated grounds that "`--trust` here
 /// blesses a file the editor just showed". The editor's exit status was discarded, and `Ok(_)` says
 /// only that **`sh`** ran: `$EDITOR` naming a program the host does not have (`code --wait` over

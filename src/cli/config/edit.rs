@@ -1274,6 +1274,7 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
     // approval stops a launch on.
     let reviewed = gated && trust_flag && store_dir.is_some();
     let mut stops = Vec::new();
+    let mut saved_none = false;
     match config::safety::read_safe_bytes(&path) {
         Ok(saved) => {
             let introduced = std::str::from_utf8(&saved)
@@ -1295,7 +1296,7 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
                 launch.note_below(text, None);
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => saved_none = true,
         Err(e) => diag::note(&format!(
             "cannot read {e}; `sbx config set`, `add`, `rm` and `unset` refuse it the same way"
         )),
@@ -1310,6 +1311,13 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
                 "{shown} is trusted by location; `--trust` is not needed"
             ));
         }
+    } else if trust_flag && saved_none {
+        // Nothing to trust, and a failure as a `--trust` that records nothing is; but no file was
+        // saved, so the tail below would say one was and send the user to trust a file not there.
+        diag::error(&format!(
+            "sbx: config: {shown} was not saved, so nothing was trusted"
+        ));
+        return ExitCode::FAILURE;
     } else if trust_flag {
         // The same tail the key-writing verbs use, and a failure for the same reason: the editor
         // saved the file, so its security fields are on disk and inert until the marker exists.
