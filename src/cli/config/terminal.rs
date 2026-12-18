@@ -390,13 +390,14 @@ fn mise_file(mise: &MiseView) -> MiseView {
     }
 }
 
-/// The `[tools]` table: each `nix:` tool, each tool mise equips in the cage, and each token
-/// neither of them reads.
+/// The `[tools]` table: each `nix:` tool, each tool mise equips in the cage, each token neither of
+/// them reads, and each mise file that cannot be read.
 fn tools_view(tools: &ToolsView) -> ToolsView {
     let ToolsView {
         nix,
         non_nix,
         malformed,
+        unparsed,
     } = tools;
     ToolsView {
         nix: nix
@@ -432,6 +433,7 @@ fn tools_view(tools: &ToolsView) -> ToolsView {
             })
             .collect(),
         malformed: texts(malformed),
+        unparsed: texts(unparsed),
     }
 }
 

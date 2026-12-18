@@ -393,11 +393,17 @@ pub(crate) struct ToolsView {
     pub(crate) non_nix: Vec<NonNixToolView>,
     /// Malformed `nix:` tokens that cannot be resolved.
     pub(crate) malformed: Vec<String>,
+    /// The mise files that cannot be read as one, not UTF-8 or not TOML. What they declare is
+    /// unknown, which is not the same as nothing.
+    pub(crate) unparsed: Vec<String>,
 }
 
 impl ToolsView {
     pub(crate) fn is_empty(&self) -> bool {
-        self.nix.is_empty() && self.non_nix.is_empty() && self.malformed.is_empty()
+        self.nix.is_empty()
+            && self.non_nix.is_empty()
+            && self.malformed.is_empty()
+            && self.unparsed.is_empty()
     }
 }
 
@@ -1473,6 +1479,7 @@ fn tools_view(m: &super::MiseConfig, resolved: &Resolved) -> ToolsView {
             })
             .collect(),
         malformed: declared.malformed.clone(),
+        unparsed: declared.unparsed,
     }
 }
 

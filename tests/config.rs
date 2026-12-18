@@ -566,6 +566,43 @@ fn a_mise_file_is_withheld_until_the_project_is_trusted() {
     );
 }
 
+/// A trusted mise file that cannot be read as one, not TOML or not UTF-8, is named under `tools`
+/// rather than shown as declaring nothing: what it declares is unknown.
+#[test]
+fn a_mise_file_that_cannot_be_read_is_named_under_tools() {
+    let mut unnamed = Vec::new();
+    for (form, body) in [
+        ("not TOML", &b"[tools\nnode = \"20\"\n"[..]),
+        ("not UTF-8", &b"[tools]\nnode = \"\xff\xfe\"\n"[..]),
+    ] {
+        let fx = Project::new("cfg");
+        fx.write_project("[env]\nA = \"1\"\n");
+        std::fs::write(fx.proj.path().join(".mise.toml"), body).unwrap();
+        assert!(fx.run(&["trust", "--yes", ".sbx.toml"]).status.success());
+
+        let out = fx.run_ok(&["config", "show"]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let tools: Vec<&str> = stdout
+            .lines()
+            .skip_while(|l| l.trim() != "tools:")
+            .skip(1)
+            .take_while(|l| l.starts_with("    "))
+            .collect();
+        if !(tools.len() == 1
+            && tools[0].trim()
+                == ".mise.toml  (cannot be read as a mise file: what it declares is unknown)")
+        {
+            unnamed.push(format!("{form}, under `tools`:\n{stdout}"));
+        }
+
+        let json = common::json_of(&fx.run_ok(&["config", "show", "--json"]));
+        if json["tools"]["unparsed"] != serde_json::json!([".mise.toml"]) {
+            unnamed.push(format!("{form}, in --json: {}", json["tools"]));
+        }
+    }
+    assert!(unnamed.is_empty(), "the file is not named: {unnamed:#?}");
+}
+
 #[test]
 fn editing_the_mise_file_re_arms_the_project_trust() {
     let fx = Project::new("cfg");
