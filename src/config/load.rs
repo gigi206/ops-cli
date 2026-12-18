@@ -1340,17 +1340,15 @@ pub(crate) fn is_global_config(path: &Path) -> bool {
 /// config first, then `apps/`, `bundles/` and `net-groups/`, each in name order. A file two entries
 /// link to is read as both and taken here as the first. A project's config is never an entry,
 /// whatever links to it: a launch from its directory reads it as a layer under its own trust
-/// ([`is_project_config_file`]).
+/// ([`is_project_config_file`]). A link that leads nowhere yet is matched by the file it names
+/// ([`reached`]), so the file a write creates there is the entry the loader then reads it as.
 pub(crate) fn config_entry(path: &Path) -> PathBuf {
     if is_project_config_file(path) || shape_in_place(path) != ConfigShape::Layer {
         return path.to_path_buf();
     }
-    let Ok(target) = std::fs::canonicalize(path) else {
-        return path.to_path_buf();
-    };
+    let target = reached(path);
     // An entry that is no link resolves to itself, inside the directory `shape_in_place` read.
-    let links_here =
-        |entry: &Path| std::fs::canonicalize(entry).is_ok_and(|reached| reached == target);
+    let links_here = |entry: &Path| reached(entry) == target;
     let global = global_path()
         .into_iter()
         .filter(|global| links_here(global));
@@ -1368,6 +1366,29 @@ pub(crate) fn config_entry(path: &Path) -> PathBuf {
         .chain(files)
         .next()
         .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// The file `path` reaches once every link along it is followed: its canonical form when it exists,
+/// and otherwise the file the last link names, from the existing part of its path on
+/// ([`crate::trust::canonicalize_existing_prefix`]). A link that leads nowhere, to a file a
+/// dotfiles checkout has not written yet, still names the file a write through it would make.
+pub(crate) fn reached(path: &Path) -> PathBuf {
+    if let Ok(found) = std::fs::canonicalize(path) {
+        return found;
+    }
+    let mut at = path.to_path_buf();
+    // As many hops as the kernel follows: past that, a chain is a loop and reaches no file.
+    for _ in 0..40 {
+        let Ok(next) = std::fs::read_link(&at) else {
+            break;
+        };
+        // A link's relative target is read from the directory the link sits in.
+        at = match at.parent() {
+            Some(dir) => dir.join(next),
+            None => next,
+        };
+    }
+    crate::trust::canonicalize_existing_prefix(&at)
 }
 
 /// The name the loader keys the file at `path` under, where a file's name is its key: the stem of

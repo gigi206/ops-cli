@@ -305,8 +305,9 @@ unsetting a key that was never set all report `no change` and leave the file (an
 trust) exactly as it was. The global config and app profiles are trusted by location, so
 a write there needs no trust; a free `env` or `timezone` value needs none either. When the
 global config, a profile, a bundle or an egress group is a link, into a dotfiles checkout
-say, `-c` naming the file it reaches writes that entry: by the entry's rules, under its
-name, and trusted by location, since a launch reads the file through the link. No trust is
+say, `-c` naming the file it reaches writes that entry, whether that file exists yet or
+not: by the entry's rules, under its name, and trusted by location, since a launch reads
+the file through the link. No trust is
 recorded for any other file `-c` names, unless it is called `.sbx.toml`: a launch reads a
 [trust marker](../concepts/trust#trusted-by-location-vs-trusted-by-content) only for a
 project's `.sbx.toml`, and one that names the file, as `sbx run --config @<file>` does,

@@ -16701,6 +16701,67 @@ fn a_file_an_entry_links_to_is_read_as_that_entry() {
     );
 }
 
+/// A file an entry links to is that entry before it exists: the file a write through the link would
+/// make is read as the entry, whether the link names it from another directory, by a relative
+/// path, or through a second link. A loop of links reaches no file, and names none.
+#[test]
+fn a_file_an_entry_link_leads_to_is_that_entry_before_it_exists() {
+    use crate::testutil::{EnvVar, TmpDir, env_lock};
+    let _lock = env_lock();
+    let (cfg_home, dot) = (TmpDir::new(), TmpDir::new());
+    let _cfg = EnvVar::set("XDG_CONFIG_HOME", cfg_home.path());
+    let sbx = cfg_home.path().join("sbx");
+    std::fs::create_dir_all(sbx.join("apps")).unwrap();
+    std::fs::create_dir_all(sbx.join("bundles")).unwrap();
+    let global = dot.join("global.toml");
+    std::os::unix::fs::symlink(&global, sbx.join("sbx.toml")).unwrap();
+    // `apps/kept.toml` -> `hop.toml` beside it -> `../../<dot>/app.toml`, all relative.
+    let app = dot.join("app.toml");
+    let up = format!(
+        "../../{}/app.toml",
+        dot.path().file_name().unwrap().to_string_lossy()
+    );
+    std::fs::create_dir_all(cfg_home.path().join(dot.path().file_name().unwrap())).unwrap();
+    std::os::unix::fs::symlink(&up, sbx.join("apps/hop.toml")).unwrap();
+    std::os::unix::fs::symlink("hop.toml", sbx.join("apps/kept.toml")).unwrap();
+    let relative = sbx.join("apps").join(&up);
+    for (target, entry, shape) in [
+        (
+            global.clone(),
+            sbx.join("sbx.toml"),
+            load::ConfigShape::Global,
+        ),
+        (
+            relative.clone(),
+            sbx.join("apps/hop.toml"),
+            load::ConfigShape::Profile,
+        ),
+    ] {
+        assert!(!target.exists(), "{}", target.display());
+        assert_eq!(load::config_shape(&target), shape, "{}", target.display());
+        assert_eq!(load::config_entry(&target), entry, "{}", target.display());
+        assert!(load::trusted_by_location(&target), "{}", target.display());
+    }
+    assert_eq!(
+        load::reached(&sbx.join("apps/kept.toml")),
+        load::reached(&relative)
+    );
+    assert_eq!(
+        load::config_shape(&app),
+        load::ConfigShape::Layer,
+        "another file of that name"
+    );
+
+    std::os::unix::fs::symlink("b.toml", sbx.join("bundles/a.toml")).unwrap();
+    std::os::unix::fs::symlink("a.toml", sbx.join("bundles/b.toml")).unwrap();
+    let looped = load::reached(&sbx.join("bundles/a.toml"));
+    assert!(
+        !looped.exists() && looped.starts_with(sbx.join("bundles")),
+        "{}",
+        looped.display()
+    );
+}
+
 /// A `.sbx.toml` is a project's config wherever it sits: one in `apps/`, `bundles/` or
 /// `net-groups/` is read as no profile, bundle or group, and with nothing said of it, since nothing
 /// is wrong with it. It is a layer to the verbs that write it, and not trusted by location. A
