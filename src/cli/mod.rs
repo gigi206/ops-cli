@@ -1979,25 +1979,20 @@ mod tests {
         }
     }
 
-    /// Whether `path`'s page names `verb`, as a subcommand of its own or in an option row.
+    /// Whether `verb` has a page of its own under `path`, by any spelling the dispatcher accepts.
     ///
-    /// Both count, because both are how this CLI documents a subcommand: most get a page, and a
-    /// family whose verbs are one line each may be described on its parent instead. An option
-    /// row's key is human grammar, so it is matched word by word — `allow <id> | deny <id>`
-    /// would name two verbs on one row.
+    /// A row of the parent's options does not count. A verb written there answers `sbx help` with
+    /// "no help for", shows its parent's page behind `--help`, and is completed with its parent's
+    /// flags, since all three are read off the page table.
     fn page_names_verb(path: &[String], verb: &str) -> bool {
         let refs: Vec<&str> = path.iter().map(String::as_str).collect();
         let verb = crate::help::canonical(&refs, verb);
         crate::help::subcommands_of(&refs)
             .iter()
             .any(|(name, _)| *name == verb)
-            || crate::help::options_of(&refs).iter().any(|(key, _)| {
-                key.split([' ', '|'])
-                    .any(|word| word == verb && !word.starts_with('-'))
-            })
     }
 
-    /// Every subcommand a dispatcher routes is named by the page of the command it sits under.
+    /// Every subcommand a dispatcher routes has a page of its own, which its parent's page lists.
     ///
     /// This is the direction `tests/help.rs` cannot see. That sweep walks the help table, so a verb
     /// wired into a `match` and absent from the table is absent from the sweep too: it runs, it is
@@ -2049,17 +2044,17 @@ mod tests {
                 head.file
             );
             for verb in &head.verbs {
-                let under = head.path.join(" ");
-                let (spelled, named) = if under.is_empty() {
-                    (format!("sbx {verb}"), "top-level".to_string())
-                } else {
-                    (format!("sbx {under} {verb}"), format!("`{under}`"))
-                };
+                let spelled: Vec<&str> = head
+                    .path
+                    .iter()
+                    .map(String::as_str)
+                    .chain([verb.as_str()])
+                    .collect();
                 assert!(
                     page_names_verb(&head.path, verb),
-                    "{}: `{spelled}` is routed, but the {named} page names it neither as a \
-                     subcommand nor in an option row — add its page, or its row",
+                    "{}: `sbx {}` is routed, but has no page of its own — add one",
                     head.file,
+                    spelled.join(" "),
                 );
             }
         }
