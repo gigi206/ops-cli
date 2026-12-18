@@ -539,6 +539,7 @@ fn provision_tools(prep: &Prepared, runtime: binds::Runtime) -> Result<Provision
         &prep.nix,
         &prep.layout,
         &prep.cwd,
+        runtime.app(),
         &prep.nixpkgs,
         &prep.cfg.packages,
     ) {
@@ -580,7 +581,7 @@ fn provision_tools(prep: &Prepared, runtime: binds::Runtime) -> Result<Provision
     // unpack at *build* time — an AppImage's squashfs is never self-mounted at runtime, which the
     // seccomp cage forbids anyway. A declared package is a requirement: a provisioning failure aborts
     // the launch naming it, never runs without it.
-    let ctx = prebuilt_ctx(prep);
+    let ctx = prebuilt_ctx(prep, runtime.app());
     for kind in crate::sandbox::prebuilt::DIRECT_ORDER {
         for (name, url) in kind.packages(&prep.cfg.packages) {
             let decor = crate::sandbox::prebuilt::decor_of(&prep.cfg.packages, &name);

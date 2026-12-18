@@ -8567,6 +8567,99 @@ fn project_package_out_link_target(data: &Path, name: &str) -> Option<PathBuf> {
         .find_map(|e| std::fs::read_link(e.path().join(name)).ok())
 }
 
+/// Two apps of one project that give one name to two programs each root their own build, in a
+/// directory of their own, and `sbx gc --prune` keeps both. In a directory they shared, the app
+/// launched second replaced the first one's out-link, and the gc held only its build. Skips (never
+/// fails) without sandbox or network.
+#[test]
+fn two_apps_rooting_one_name_each_keep_their_own_build() {
+    let project = TmpDir::prefixed("r", "two-apps-proj");
+    let data = TmpDir::prefixed("r", "two-apps-data");
+    let state = TmpDir::prefixed("r", "two-apps-state");
+    std::fs::write(
+        project.path().join(".sbx.toml"),
+        "[network]\nmode = \"deny\"\nallow = [\"cache.nixos.org\"]\n\
+         [app.alpha]\ncmd = [\"hello\"]\n[app.alpha.packages]\ncore = \"nix:hello\"\n\
+         [app.beta]\ncmd = [\"cowsay\", \"moo\"]\n[app.beta.packages]\ncore = \"nix:cowsay\"\n",
+    )
+    .unwrap();
+    probe_or_skip!(
+        "two-apps e2e",
+        run_in(project.path(), data.path(), &["true"])
+    );
+    need_reachable!(
+        cache_reachable(),
+        "skipping two-apps e2e: the binary cache is unreachable"
+    );
+    let trusted = sbx_in(
+        project.path(),
+        data.path(),
+        state.path(),
+        &["trust", "--yes", ".sbx.toml"],
+    );
+    assert!(
+        trusted.status.success(),
+        "sbx trust failed: {}",
+        String::from_utf8_lossy(&trusted.stderr)
+    );
+    for app in ["alpha", "beta"] {
+        let Some(out) = trusted_launch("two-apps e2e", || {
+            sbx_in(
+                project.path(),
+                data.path(),
+                state.path(),
+                &["app", "run", app],
+            )
+        }) else {
+            return;
+        };
+        assert!(
+            out.status.success(),
+            "`{app}` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let trees: Vec<PathBuf> = std::fs::read_dir(data.path().join("sbx/gcroots/projects"))
+        .expect("the project's roots")
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(trees.len(), 1, "one project tree: {trees:?}");
+    let target = |app: &str| {
+        let link = trees[0].join("apps").join(app).join("core");
+        std::fs::read_link(&link)
+            .unwrap_or_else(|e| panic!("{}: {e}", link.display()))
+            .to_string_lossy()
+            .into_owned()
+    };
+    let (alpha, beta) = (target("alpha"), target("beta"));
+    assert!(
+        alpha.contains("-hello-"),
+        "alpha roots its own program: {alpha}"
+    );
+    assert!(
+        beta.contains("-cowsay-"),
+        "beta roots its own program: {beta}"
+    );
+    assert!(
+        trees[0].join("core").symlink_metadata().is_err(),
+        "no app roots in the project's own directory"
+    );
+
+    let gc = sbx_in(
+        project.path(),
+        data.path(),
+        state.path(),
+        &["gc", "--prune"],
+    );
+    assert!(
+        gc.status.success(),
+        "sbx gc --prune failed: {}",
+        String::from_utf8_lossy(&gc.stderr)
+    );
+    assert_eq!((target("alpha"), target("beta")), (alpha, beta));
+}
+
 #[test]
 fn a_locked_flake_package_builds_the_pinned_ref_host_side() {
     // The host-side locked-launch proof — the pin path, distinct from the floating one the

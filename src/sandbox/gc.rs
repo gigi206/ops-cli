@@ -147,16 +147,31 @@ fn prune_gcroots(
     pruned
 }
 
-/// Remove — or, in a dry run, list — the **data-dir** `<data>/gcroots/projects/<id>/<name>`
-/// out-links of host-provisioned packages that are no longer declared. `packages::provision` (and
-/// the `deb:`/`appimage:`/`tarball:` build paths) write one out-link per declared package there —
-/// bare `<name>` for `nix:`, `deb-`/`appimage-`/`tarball-<name>` for a prebuilt — and never remove
-/// one for a package the config drops, so a *removed* package leaks: [`project_keep_roots`] then
-/// still reads its (possibly dangling) out-link into the keep-set, and [`prune_superseded_roots`]
-/// keeps the per-project store copy it holds forever. This is the analogue of [`prune_flake_roots`]
-/// for that directory. `current` is the gcroot names of every currently-declared such package across
-/// the project's runtimes (see [`super::packages::project_gcroot_names`]); an out-link matching none
-/// is stale, and dropping it lets the same gc pass reclaim its per-project copy.
+/// The out-link names each launch of a project declares
+/// ([`super::packages::project_gcroot_names`]): the one with no app, and each app's, keyed by its
+/// name. What [`prune_project_package_roots`] reconciles each launch's directory against
+/// ([`super::packages::launch_roots_dir`]).
+#[derive(Debug, Default)]
+pub(crate) struct DeclaredRoots {
+    /// The out-link names of the launch with no app.
+    pub(crate) project: BTreeSet<String>,
+    /// The out-link names of each app the project can launch, by the app's name.
+    pub(crate) apps: std::collections::BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Remove — or, in a dry run, list — the **data-dir** out-links of host-provisioned packages that
+/// are no longer declared, in each launch's directory of the project `id`
+/// ([`super::packages::launch_roots_dir`]). `packages::provision` (and the
+/// `deb:`/`appimage:`/`tarball:` build paths) write one out-link per declared package there — bare
+/// `<name>` for `nix:`, `deb-`/`appimage-`/`tarball-<name>` for a prebuilt — and never remove one
+/// for a package the config drops, so a *removed* package leaks: [`project_keep_roots`] then still
+/// reads its (possibly dangling) out-link into the keep-set, and [`prune_superseded_roots`] keeps
+/// the per-project store copy it holds forever. This is the analogue of [`prune_flake_roots`] for
+/// those directories. `declared` holds the out-link names each launch declares; an out-link
+/// matching none of its own launch's is stale, and dropping it lets the same gc pass reclaim its
+/// per-project copy. Each launch is judged by its own names: an app's out-link of a name the
+/// project's launch also declares may root another build, and the directory of an app the project
+/// no longer has is emptied, then removed.
 ///
 /// **Multi-output.** `nix build --out-link <name>` links *every* output of a derivation, so one
 /// `nix:` package roots `<name>` **and** siblings like `<name>-man`/`<name>-dev`. A sibling shares
@@ -170,11 +185,42 @@ fn prune_gcroots(
 pub(crate) fn prune_project_package_roots(
     data_gcroots: &Path,
     id: &str,
-    current: &BTreeSet<String>,
+    declared: &DeclaredRoots,
     prune: bool,
 ) -> Vec<PathBuf> {
-    let dir = super::packages::project_roots_dir(data_gcroots, id);
-    let entries = match std::fs::read_dir(&dir) {
+    let project = super::packages::project_roots_dir(data_gcroots, id);
+    let mut removed = prune_launch_roots(&project, &declared.project, prune);
+    // A link at that name is an old package's out-link, which the walk above judged.
+    let apps = project.join(super::packages::APP_ROOTS);
+    if !std::fs::symlink_metadata(&apps).is_ok_and(|meta| meta.is_dir()) {
+        return removed;
+    }
+    let Ok(entries) = std::fs::read_dir(&apps) else {
+        return removed;
+    };
+    let none = BTreeSet::new();
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let current = entry
+            .file_name()
+            .to_str()
+            .and_then(|app| declared.apps.get(app))
+            .unwrap_or(&none);
+        removed.extend(prune_launch_roots(&entry.path(), current, prune));
+        if prune {
+            // Only a directory left empty goes; one that keeps a root fails, and stays.
+            let _ = std::fs::remove_dir(entry.path());
+        }
+    }
+    removed
+}
+
+/// [`prune_project_package_roots`] for one launch's directory `dir`, against the out-link names
+/// `current` that launch declares.
+fn prune_launch_roots(dir: &Path, current: &BTreeSet<String>, prune: bool) -> Vec<PathBuf> {
+    let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return Vec::new(),
     };
@@ -225,9 +271,10 @@ pub(crate) fn prune_project_package_roots(
 /// The store-path basenames every *current* out-link of a project still points at — the keep-set a
 /// per-project store gc reconciles its accumulated seed roots against. `data_gcroots` is
 /// `<data>/gcroots`; every root family that can seed a per-project store is covered so the
-/// keep-set is complete by construction: the project's own `projects/<id>/*` (its provisioned
-/// `deb:` tools and the GUI app builds an `sbx app` run from here left) **and** the `nix:` tools
-/// one level down in `projects/<id>/nix-tools/*`, the base userland and the gui/gpu/audio holes for
+/// keep-set is complete by construction: the project's own `projects/<id>/*` (the packages its
+/// launch with no app provisioned), each app's `projects/<id>/apps/<app>/*` (the packages an `sbx
+/// app` run from here provisioned), **and** the `nix:` tools one level down in
+/// `projects/<id>/nix-tools/*`, the base userland and the gui/gpu/audio holes for
 /// the project's channel revision `base_rev` (`{base,gui,gpu,audio}/<base_rev>/*`), and the in-cage
 /// mise engine for each live engine revision (`mise/<mise_rev>/*` — mise is rooted on its *own*
 /// revision, not the base one, so omitting it would drop the current mise). Each out-link points
@@ -309,6 +356,34 @@ pub(crate) fn project_keep_roots(
     let project = super::packages::project_roots_dir(data_gcroots, id);
     add_targets(project.clone())?;
     add_targets(project.join(super::nixhub::TOOL_ROOTS))?;
+    // Each app's launch roots its builds one level further down, under a name another launch may
+    // give another build ([`super::packages::launch_roots_dir`]). Every app's directory is read,
+    // whether the app is still declared or not: until the prune drops its roots, they hold.
+    let apps = project.join(super::packages::APP_ROOTS);
+    let named = |path: &Path, e: io::Error| {
+        io::Error::new(
+            e.kind(),
+            format!("cannot read {}: {e}", crate::diag::visible_path(path)),
+        )
+    };
+    match std::fs::symlink_metadata(&apps) {
+        // A link there is an old package's out-link, read above as a root like any other.
+        Ok(meta) if meta.is_dir() => {
+            for entry in std::fs::read_dir(&apps).map_err(|e| named(&apps, e))? {
+                let entry = entry.map_err(|e| named(&apps, e))?;
+                if entry
+                    .file_type()
+                    .map_err(|e| named(&entry.path(), e))?
+                    .is_dir()
+                {
+                    add_targets(entry.path())?;
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(named(&apps, e)),
+    }
     for family in ["base", "gui", "gpu", "audio"] {
         for rev in base_revs {
             add_targets(data_gcroots.join(family).join(rev))?;
@@ -4764,7 +4839,10 @@ mod tests {
         std::fs::write(proj.join("README"), b"note").unwrap();
 
         // gzip (and its -man sibling) and deb-cursor stay declared; tarball-gone is removed.
-        let current = BTreeSet::from(["gzip".to_string(), "deb-cursor".to_string()]);
+        let current = DeclaredRoots {
+            project: BTreeSet::from(["gzip".to_string(), "deb-cursor".to_string()]),
+            ..DeclaredRoots::default()
+        };
 
         // A dry run lists exactly the removed root, removing nothing (not even its stamp).
         let listed = prune_project_package_roots(&gcroots, id, &current, false);
@@ -4807,13 +4885,73 @@ mod tests {
         let output = data.path().join("h-jq.expr");
         std::fs::write(&output, b"#!/bin/sh\n").unwrap();
         std::os::unix::fs::symlink(&output, proj.join("jq.expr")).unwrap();
-        let current = BTreeSet::from(["jq.expr".to_string()]);
+        let current = DeclaredRoots {
+            project: BTreeSet::from(["jq.expr".to_string()]),
+            ..DeclaredRoots::default()
+        };
         let removed = prune_project_package_roots(&gcroots, id, &current, true);
         assert_eq!(removed, [proj.join("jq")]);
         assert!(
             proj.join("jq.expr").symlink_metadata().is_ok(),
             "the declared package `jq.expr` keeps its out-link"
         );
+    }
+
+    /// Each launch's directory is judged by the names that launch declares: the project's own by
+    /// the baseline's, an app's by that app's merged set. An out-link a launch left under a name
+    /// another launch declares is no longer kept for it, and an app the project no longer has
+    /// keeps nothing, nor its directory once emptied.
+    #[test]
+    fn prune_project_package_roots_judges_each_launch_by_its_own_names() {
+        let data = TmpDir::new();
+        let gcroots = data.path().join("gcroots");
+        let id = "proj1";
+        let proj = gcroots.join("projects").join(id);
+        let link = |dir: &Path, name: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::os::unix::fs::symlink(format!("/nix/store/h-{name}"), dir.join(name)).unwrap();
+        };
+        // The project's own launch declares `node`; `core` there is an app's, rooted before each
+        // app had a directory of its own.
+        link(&proj, "node");
+        link(&proj, "core");
+        link(&proj.join("apps/alpha"), "core");
+        link(&proj.join("apps/alpha"), "node");
+        link(&proj.join("apps/alpha"), "gone");
+        link(&proj.join("apps/removed"), "core");
+        link(&proj.join("apps/removed"), "node");
+        let declared = DeclaredRoots {
+            project: BTreeSet::from(["node".to_string()]),
+            apps: [(
+                "alpha".to_string(),
+                BTreeSet::from(["node".to_string(), "core".to_string()]),
+            )]
+            .into(),
+        };
+
+        let mut listed = prune_project_package_roots(&gcroots, id, &declared, false);
+        listed.sort();
+        let mut stale = vec![
+            proj.join("core"),
+            proj.join("apps/alpha/gone"),
+            proj.join("apps/removed/core"),
+            proj.join("apps/removed/node"),
+        ];
+        stale.sort();
+        assert_eq!(listed, stale, "a dry run lists each launch's stale roots");
+        assert!(proj.join("apps/removed/core").symlink_metadata().is_ok());
+
+        let mut removed = prune_project_package_roots(&gcroots, id, &declared, true);
+        removed.sort();
+        assert_eq!(removed, stale);
+        for kept in ["node", "apps/alpha/core", "apps/alpha/node"] {
+            assert!(proj.join(kept).symlink_metadata().is_ok(), "{kept} is kept");
+        }
+        assert!(
+            !proj.join("apps/removed").exists(),
+            "the emptied directory of an app the project no longer has goes"
+        );
+        assert!(proj.join("apps/alpha").is_dir());
     }
 
     #[test]
@@ -4894,8 +5032,8 @@ mod tests {
         }
     }
 
-    /// A fixture with one out-link in every family [`project_keep_roots`] reads, the families
-    /// listed nested-first, and the seed root of the base build in a project store.
+    /// A fixture with one out-link in every family [`project_keep_roots`] reads, and the seed root
+    /// of the base build (`h2-build`, the third family's) in a project store.
     fn keep_roots_fixture(data: &Path) -> (PathBuf, Vec<PathBuf>, PathBuf) {
         let gcroots = data.join("gcroots");
         let families = vec![
@@ -4906,6 +5044,7 @@ mod tests {
             gcroots.join("gpu/rev1"),
             gcroots.join("audio/rev1"),
             gcroots.join("mise/mrev1"),
+            gcroots.join("projects/p/apps/alpha"),
         ];
         for (n, dir) in families.iter().enumerate() {
             std::fs::create_dir_all(dir).unwrap();
@@ -4915,6 +5054,56 @@ mod tests {
         std::fs::create_dir_all(&roots).unwrap();
         std::os::unix::fs::symlink("/nix/store/h2-build", roots.join("h2-build")).unwrap();
         (gcroots, families, roots.join("h2-build"))
+    }
+
+    /// One name rooted by the project's launch and by two apps' holds three builds, and each is
+    /// kept: an app's directory is read as a family of its own.
+    #[test]
+    fn project_keep_roots_keeps_every_launchs_build_of_one_name() {
+        let data = TmpDir::new();
+        let gcroots = data.path().join("gcroots");
+        let proj = gcroots.join("projects/p");
+        for (dir, target) in [
+            (proj.clone(), "h1-hello"),
+            (proj.join("apps/alpha"), "h2-cowsay"),
+            (proj.join("apps/beta"), "h3-figlet"),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::os::unix::fs::symlink(format!("/nix/store/{target}"), dir.join("core")).unwrap();
+        }
+        let none = BTreeSet::new();
+        let keep = project_keep_roots(&gcroots, "p", &none, &none).unwrap();
+        assert_eq!(
+            keep,
+            BTreeSet::from(["h1-hello".into(), "h2-cowsay".into(), "h3-figlet".into()])
+        );
+    }
+
+    /// The apps' directory that cannot be listed leaves the keep-set unknown rather than without
+    /// every app's builds, as any family of roots does.
+    #[test]
+    fn project_keep_roots_fails_on_an_apps_directory_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let data = TmpDir::new();
+        let gcroots = data.path().join("gcroots");
+        let apps = gcroots.join("projects/p/apps");
+        std::fs::create_dir_all(apps.join("alpha")).unwrap();
+        std::os::unix::fs::symlink("/nix/store/h1-hello", apps.join("alpha/core")).unwrap();
+        let set = |m| std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(m));
+        set(0o000).unwrap();
+        if std::fs::read_dir(&apps).is_ok() {
+            set(0o700).unwrap();
+            skip_incapable!("running as root, which reads a directory its mode refuses");
+            return;
+        }
+        let none = BTreeSet::new();
+        let keep = project_keep_roots(&gcroots, "p", &none, &none);
+        set(0o700).unwrap();
+        let named = format!("cannot read {}: ", apps.display());
+        assert!(
+            keep.as_ref().is_err_and(|e| e.to_string().contains(&named)),
+            "{keep:?}"
+        );
     }
 
     /// A family of roots that cannot be read leaves the keep-set unknown rather than smaller: a

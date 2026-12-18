@@ -671,31 +671,74 @@ pub(crate) fn store_built_here_against(
         .sum()
 }
 
-/// The nix store roots a project tree has realized — the out-link names under
-/// `<data>/gcroots/projects/<id>/`. This is the project's **shared** store content: the roots accrue
-/// from the project baseline *and* every app launched in it (they share one per-project store). A
-/// `deb-<name>` / `appimage-<name>` name is a prebuilt build output; every other name is a `nix:`
-/// package (or a hole provision). Sorted.
+/// The out-link names a project tree's launches have rooted ([`gcroot_names`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct TreeRoots {
+    /// The launch with no app's: what `sbx run` in the project has built. Sorted.
+    pub(crate) project: Vec<String>,
+    /// Every launch's, the project's and each app's, sorted and without repeats.
+    pub(crate) all: Vec<String>,
+}
+
+/// The nix store roots a project tree has realized — the out-link names in each launch's directory
+/// ([`crate::sandbox::packages::launch_roots_dir`]): `<data>/gcroots/projects/<id>/` for a launch
+/// with no app, `apps/<app>/` in it for each app's. Together they are the project's **shared**
+/// store content: the roots accrue from the project baseline *and* every app launched in it (they
+/// share one per-project store). A `deb-<name>` / `appimage-<name>` name is a prebuilt build
+/// output; every other name is a `nix:` package (or a hole provision).
 ///
 /// A root is a **leaf** out-link, so a sub-*directory* is not one:
 /// [`nixhub::provision`](crate::sandbox::nixhub::provision) roots the tree's `nix:` mise tools one
-/// level down, in the `nix-tools/` directory it keeps apart from the native `[packages]` roots so the
-/// two tool sources cannot collide on a shared name — and that directory entry was read as a root of
-/// its own, so `sbx projects show` listed a `nix:` package literally named `nix-tools` that no project
-/// declares. The `.expr` derivation-source stamp beside a prebuilt root is a plain file and is skipped
-/// by name, as before.
+/// level down, in the `nix-tools/` directory it keeps apart from the native `[packages]` roots so
+/// the two tool sources cannot collide on a shared name — and that directory entry was read as a
+/// root of its own, so `sbx projects show` listed a `nix:` package literally named `nix-tools` that
+/// no project declares. The apps' directory is a directory of launches, read one level down. The
+/// `.expr` derivation-source stamp beside a prebuilt root is a plain file and is skipped by name,
+/// as before.
 ///
 /// Read-only; an absent gcroot dir is simply no roots. One that cannot be read whole is an error
 /// naming it: a short list would report built packages as not built.
-pub(crate) fn gcroot_names(data_dir: &Path, tree_id: &str) -> io::Result<Vec<String>> {
-    let dir = super::packages::project_roots_dir(&data_dir.join("gcroots"), tree_id);
+pub(crate) fn gcroot_names(data_dir: &Path, tree_id: &str) -> io::Result<TreeRoots> {
+    let gcroots = data_dir.join("gcroots");
+    let project = launch_root_names(&super::packages::launch_roots_dir(&gcroots, tree_id, None))?;
+    let mut all: std::collections::BTreeSet<String> = project.iter().cloned().collect();
+    let apps =
+        super::packages::project_roots_dir(&gcroots, tree_id).join(super::packages::APP_ROOTS);
+    let unread = |dir: &Path, e: io::Error| {
+        io::Error::new(
+            e.kind(),
+            format!("cannot read {}: {e}", crate::diag::visible_path(dir)),
+        )
+    };
+    match std::fs::symlink_metadata(&apps) {
+        // A link there is an old package's out-link, listed above as a root like any other.
+        Ok(meta) if meta.is_dir() => {
+            for entry in std::fs::read_dir(&apps).map_err(|e| unread(&apps, e))? {
+                let entry = entry.map_err(|e| unread(&apps, e))?;
+                if entry.file_type().map_err(|e| unread(&apps, e))?.is_dir() {
+                    all.extend(launch_root_names(&entry.path())?);
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(unread(&apps, e)),
+    }
+    Ok(TreeRoots {
+        project,
+        all: all.into_iter().collect(),
+    })
+}
+
+/// The out-link names in one launch's directory `dir`, sorted, by the rule [`gcroot_names`] states.
+fn launch_root_names(dir: &Path) -> io::Result<Vec<String>> {
     let unread = |e: io::Error| {
         io::Error::new(
             e.kind(),
-            format!("cannot read {}: {e}", crate::diag::visible_path(&dir)),
+            format!("cannot read {}: {e}", crate::diag::visible_path(dir)),
         )
     };
-    let entries = match std::fs::read_dir(&dir) {
+    let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(unread(e)),
@@ -715,24 +758,26 @@ pub(crate) fn gcroot_names(data_dir: &Path, tree_id: &str) -> io::Result<Vec<Str
     Ok(names)
 }
 
-/// Which project trees have realized the `nix:` package named `name` — its per-tree "installed"
-/// signal, the analogue of [`prebuilt_pin_trees`] for the prebuilt backends. A `nix:` package builds
-/// host-side into the shared store and is seeded into each project's own store, gcrooted per tree at
-/// `<data>/gcroots/projects/<id>/<name>` (the launch keys the gcroot on the package's declared name).
-/// Each tree is asked for that one entry, a root by the rule [`gcroot_names`] lists them by, rather
-/// than listed and sorted whole. Returns the matching tree ids, sorted.
+/// Which project trees have realized the `nix:` package named `name` for the app `app` — its
+/// per-tree "installed" signal, the analogue of [`prebuilt_pin_trees`] for the prebuilt backends. A
+/// `nix:` package builds host-side into the shared store and is seeded into each project's own
+/// store, gcrooted per tree in the app's directory,
+/// `<data>/gcroots/projects/<id>/apps/<app>/<name>`
+/// ([`crate::sandbox::packages::launch_roots_dir`]; the launch keys the gcroot on the package's
+/// declared name). The app's directory alone is asked: another app, or the project's own launch,
+/// may give that name to another program. Each tree is asked for that one entry, a root by the rule
+/// [`gcroot_names`] lists them by, rather than listed and sorted whole. Returns the matching tree
+/// ids, sorted.
 ///
 /// Read-only; an absent gcroots dir is simply no trees. A gcroots dir, or a tree in it, that cannot
 /// be read is an error naming it, as in [`gcroot_names`]: a tree missing from the answer would
 /// report a built package as not built.
-pub(crate) fn nix_built_trees(data_dir: &Path, name: &str) -> io::Result<Vec<String>> {
-    // A name no root can carry matches none, and is never joined to a path.
-    if name.is_empty()
-        || name.contains('/')
-        || name == "."
-        || name == ".."
-        || name.ends_with(".expr")
-    {
+pub(crate) fn nix_built_trees(data_dir: &Path, app: &str, name: &str) -> io::Result<Vec<String>> {
+    // A name no root can carry matches none, and is never joined to a path; nor is an app's name
+    // that is not one path component.
+    let component =
+        |part: &str| !part.is_empty() && !part.contains('/') && part != "." && part != "..";
+    if !component(app) || !component(name) || name.ends_with(".expr") {
         return Ok(Vec::new());
     }
     let projects = super::packages::all_project_roots(&data_dir.join("gcroots"));
@@ -753,10 +798,21 @@ pub(crate) fn nix_built_trees(data_dir: &Path, name: &str) -> io::Result<Vec<Str
         if !tree.file_type().map_err(|e| unread(&projects, e))?.is_dir() {
             continue;
         }
-        match std::fs::symlink_metadata(tree.path().join(name)) {
+        let root = tree
+            .path()
+            .join(super::packages::APP_ROOTS)
+            .join(app)
+            .join(name);
+        match std::fs::symlink_metadata(root) {
             Ok(meta) if !meta.is_dir() => ids.push(tree.file_name().to_string_lossy().into_owned()),
             Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            // No directory of the app's: nothing it launched there. `NotADirectory` is an old
+            // package's out-link where the apps' directory goes, a root of no app.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
             Err(e) => return Err(unread(&tree.path(), e)),
         }
     }
@@ -870,7 +926,7 @@ mod tests {
             err(project_trees(&trees).map(|_| ())),
             err(project_apps(&apps, "p1", "x").map(|_| ())),
             err(gcroot_names(&roots, "t1").map(|_| ())),
-            err(nix_built_trees(&built, "pkg").map(|_| ())),
+            err(nix_built_trees(&built, "x", "pkg").map(|_| ())),
             err(read_cage_file(&cage.join("link"), 64).map(|_| ())),
             err(read_cage_file(&cage.join("file/x"), 64).map(|_| ())),
         ];
@@ -1634,14 +1690,63 @@ mod tests {
 
         let names = gcroot_names(data, "abc123").unwrap();
         assert_eq!(
-            names,
+            names.project,
             vec!["chromium", "deb-demo-app", "node"],
             "the out-links, and only those: no `.expr` stamp and no `nix-tools` directory"
         );
+        assert_eq!(names.all, names.project, "no app has rooted anything");
         // The `nix:` tool rooted inside `nix-tools/` is not a project package root either — it must
         // not be pulled up a level and reported as one.
-        assert!(!names.iter().any(|n| n == "jq"));
-        assert!(gcroot_names(data, "absent").unwrap().is_empty());
+        assert!(!names.all.iter().any(|n| n == "jq"));
+        assert_eq!(gcroot_names(data, "absent").unwrap(), TreeRoots::default());
+    }
+
+    /// Each app's roots are read from its own directory: listed with the project's, and never
+    /// taken for what the project's own launch built.
+    #[test]
+    fn gcroot_names_reads_each_apps_roots_apart_from_the_projects() {
+        let scratch = crate::testutil::TmpDir::new();
+        let data = scratch.path();
+        let dir = data.join("gcroots/projects/abc123");
+        let link = |dir: &Path, name: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::os::unix::fs::symlink(format!("/nix/store/hash-{name}"), dir.join(name)).unwrap();
+        };
+        link(&dir, "node");
+        link(&dir.join("apps/alpha"), "core");
+        link(&dir.join("apps/alpha"), "node");
+        link(&dir.join("apps/beta"), "core");
+        link(&dir.join("apps/beta"), "deb-viewer");
+        std::fs::write(dir.join("apps/beta/deb-viewer.expr"), b"x").unwrap();
+
+        let names = gcroot_names(data, "abc123").unwrap();
+        assert_eq!(
+            names.project,
+            vec!["node"],
+            "the apps' roots are not the project's"
+        );
+        assert_eq!(names.all, vec!["core", "deb-viewer", "node"]);
+
+        // The apps' directory that cannot be listed is an error naming it, not a tree whose apps
+        // built nothing.
+        use std::os::unix::fs::PermissionsExt as _;
+        let apps = dir.join("apps");
+        let set = |m| std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(m));
+        set(0o000).unwrap();
+        if std::fs::read_dir(&apps).is_ok() {
+            set(0o700).unwrap();
+            skip_incapable!("running as root, which reads a directory its mode refuses");
+            return;
+        }
+        let unread = gcroot_names(data, "abc123");
+        set(0o700).unwrap();
+        let named = format!("cannot read {}: ", apps.display());
+        assert!(
+            unread
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains(&named)),
+            "{unread:?}"
+        );
     }
 
     #[test]
@@ -1792,44 +1897,91 @@ mod tests {
     fn nix_built_trees_finds_the_package_gcroot_across_trees() {
         let scratch = crate::testutil::TmpDir::new();
         let data = scratch.path();
-        // Two trees gcrooted `chromium`; a third gcrooted only something else.
+        let app_dir = |id: &str, app: &str| {
+            data.join("gcroots/projects")
+                .join(id)
+                .join("apps")
+                .join(app)
+        };
+        // Two trees where `demo` gcrooted `chromium`; a third where it gcrooted only something
+        // else.
         for id in ["t1", "t3"] {
-            let g = data.join("gcroots/projects").join(id);
+            let g = app_dir(id, "demo");
             std::fs::create_dir_all(&g).unwrap();
             std::os::unix::fs::symlink("/nix/store/hash-chromium", g.join("chromium")).unwrap();
             // A derivation-source sibling is a plain file, not an out-link, and must not count as a
             // build.
             std::fs::write(g.join("chromium.expr"), "").unwrap();
         }
-        let t2 = data.join("gcroots/projects/t2");
+        let t2 = app_dir("t2", "demo");
         std::fs::create_dir_all(&t2).unwrap();
         std::os::unix::fs::symlink("/nix/store/hash-jq", t2.join("jq")).unwrap();
 
-        std::fs::create_dir_all(data.join("gcroots/projects/t1/nix-tools")).unwrap();
+        std::fs::create_dir_all(app_dir("t1", "demo").join("nix-tools")).unwrap();
         assert_eq!(
-            nix_built_trees(data, "chromium").unwrap(),
+            nix_built_trees(data, "demo", "chromium").unwrap(),
             vec!["t1".to_string(), "t3".to_string()],
             "the trees that gcrooted the package, sorted"
         );
-        assert_eq!(nix_built_trees(data, "jq").unwrap(), vec!["t2".to_string()]);
-        // What `gcroot_names` does not count as a root is not one here either: the `nix-tools`
-        // directory, and a `.expr` stamp.
-        assert!(nix_built_trees(data, "nix-tools").unwrap().is_empty());
-        assert!(nix_built_trees(data, "chromium.expr").unwrap().is_empty());
+        assert_eq!(
+            nix_built_trees(data, "demo", "jq").unwrap(),
+            vec!["t2".to_string()]
+        );
+        // What `gcroot_names` does not count as a root is not one here either: a directory, and a
+        // `.expr` stamp.
+        assert!(
+            nix_built_trees(data, "demo", "nix-tools")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            nix_built_trees(data, "demo", "chromium.expr")
+                .unwrap()
+                .is_empty()
+        );
         // Nor is a name no root can carry, which is never joined below a tree: joined, this one
-        // would look below the `.expr` stamp, a plain file.
+        // would look below the `.expr` stamp, a plain file. Nor an app's name that is not one
+        // path component.
         assert!(
-            nix_built_trees(data, "chromium.expr/bin")
+            nix_built_trees(data, "demo", "chromium.expr/bin")
                 .unwrap()
                 .is_empty()
         );
+        for app in ["", ".", "..", "demo/chromium"] {
+            assert!(
+                nix_built_trees(data, app, "chromium").unwrap().is_empty(),
+                "{app:?}"
+            );
+        }
         // A package no tree built, and an absent gcroots dir, are both empty.
-        assert!(nix_built_trees(data, "ripgrep").unwrap().is_empty());
+        assert!(nix_built_trees(data, "demo", "ripgrep").unwrap().is_empty());
         assert!(
-            nix_built_trees(&data.join("nope"), "chromium")
+            nix_built_trees(&data.join("nope"), "demo", "chromium")
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// A package is built for the app that rooted it, not for another app, nor for the project's
+    /// own launch, that rooted another program under the same name; and an old package's out-link
+    /// where the apps' directory goes roots nothing for any app.
+    #[test]
+    fn nix_built_trees_asks_the_apps_own_directory() {
+        let scratch = crate::testutil::TmpDir::new();
+        let data = scratch.path();
+        let tree = data.join("gcroots/projects/t1");
+        std::fs::create_dir_all(tree.join("apps/alpha")).unwrap();
+        std::os::unix::fs::symlink("/nix/store/hash-hello", tree.join("apps/alpha/core")).unwrap();
+        std::os::unix::fs::symlink("/nix/store/hash-cowsay", tree.join("core")).unwrap();
+        assert_eq!(nix_built_trees(data, "alpha", "core").unwrap(), ["t1"]);
+        assert!(nix_built_trees(data, "beta", "core").unwrap().is_empty());
+
+        let old = data.join("gcroots/projects/t2");
+        std::fs::create_dir_all(&old).unwrap();
+        let output = scratch.join("single-file-output");
+        std::fs::write(&output, b"").unwrap();
+        std::os::unix::fs::symlink(&output, old.join("apps")).unwrap();
+        assert_eq!(nix_built_trees(data, "alpha", "core").unwrap(), ["t1"]);
     }
 
     #[test]

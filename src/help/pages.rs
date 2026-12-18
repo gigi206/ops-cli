@@ -2595,13 +2595,15 @@ pub(super) const PAGES: &[Page] = &[
             appears under `nix`) — the mise tools in its own home, and, when the project directory still exists, the project's\n\
             declared packages/tools that are **not** built yet (an untrusted one flagged `withheld`,\n\
             distinct from a trusted one simply not equipped yet). The store is shared by the project\n\
-            and every app launched in it, so the roots include app packages. A dead tree (its project\n\
-            directory gone) shows realized state only. The `disk` line leads with what the tree holds\n\
-            **on its own** (its app mise pools, its home, and whatever was built into its store) and\n\
-            reports the store separately, since a store seeded from the shared one is not freed by\n\
-            removing the tree. Store roots that cannot be read are an error naming the directory,\n\
-            not a tree with none. Read-only: no sandbox, no nix, no network. For an app rather than\n\
-            a tree, see `sbx app show <name>`.",
+            and every app launched in it, so the roots include app packages; an app's launch\n\
+            roots its builds apart, and they do not count as built for the project's own\n\
+            declarations. A dead tree (its project directory gone) shows realized state only. The\n\
+            `disk` line leads with what the tree holds **on its own** (its app mise pools, its\n\
+            home, and whatever was built into its store) and reports the store separately, since\n\
+            a store seeded from the shared one is not freed by removing the tree. Store roots\n\
+            that cannot be read are an error naming the directory, not a tree with none.\n\
+            Read-only: no sandbox, no nix, no network. For an app rather than a tree, see\n\
+            `sbx app show <name>`.",
     },
     Page {
         path: &["app", "prune"],
@@ -2700,17 +2702,17 @@ pub(super) const PAGES: &[Page] = &[
             with whether it is actually installed. A `mise:` tool is read from the app's home; a\n\
             `deb:`/`appimage:`/`tarball:`/`binary:` build lives in the per-project nix store, so it\n\
             is reported as pinned in N project tree(s) (see `sbx projects show`); a `nix:` or remote\n\
-            `flake:` package as built in N tree(s); an inline `[flakes.<name>]` one by the out-link\n\
-            its build leaves in the home. A place those trees are read from that cannot be read is\n\
-            an error naming it, not a package reported `not installed`. A package a launch would\n\
-            not provision because an untrusted layer declared it reads `withheld`, distinct from\n\
-            `not installed`. Every size in the disk breakdown is\n\
-            the size of the **data** held, not the space removing it returns: a compressing volume\n\
-            stored those bytes smaller, and a block shared with another tree survives until its\n\
-            last reference goes; `sbx storage status` reports what the volume holds. Read-only: no\n\
-            trust gate, no launch, no network. For the app's *declared* configuration with\n\
-            provenance, see `sbx config show --app <name>`; for the full realized state of a\n\
-            project tree, `sbx projects show <id>`.",
+            `flake:` package as built in the N tree(s) where this app's own launch built it; an\n\
+            inline `[flakes.<name>]` one by the out-link its build leaves in the home. A place\n\
+            those trees are read from that cannot be read is an error naming it, not a package\n\
+            reported `not installed`. A package a launch would not provision because an untrusted\n\
+            layer declared it reads `withheld`, distinct from `not installed`. Every size in the\n\
+            disk breakdown is the size of the **data** held, not the space removing it returns: a\n\
+            compressing volume stored those bytes smaller, and a block shared with another tree\n\
+            survives until its last reference goes; `sbx storage status` reports what the volume\n\
+            holds. Read-only: no trust gate, no launch, no network. For the app's *declared*\n\
+            configuration with provenance, see `sbx config show --app <name>`; for the full\n\
+            realized state of a project tree, `sbx projects show <id>`.",
     },
     // ---- test subcommands ---------------------------------------------------------
     Page {

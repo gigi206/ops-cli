@@ -2128,7 +2128,7 @@ fn build_app_show(
                     name: pkg.name.clone(),
                     backend: pkg.backend.label(),
                     locator: pkg.backend.locator().to_string(),
-                    installed: package_installed(pkg, &installed_tools, homes, data_dir)?,
+                    installed: package_installed(pkg, &installed_tools, homes, data_dir, name)?,
                 })
             })
             .collect::<std::io::Result<Vec<_>>>()?,
@@ -2215,12 +2215,14 @@ fn plural_trees(n: usize) -> String {
 ///
 /// `installed_tools` is passed in rather than derived here on purpose: the caller builds it once by
 /// flat-mapping `mise_installed` over every app home, and computing it inside would re-walk the
-/// filesystem once per declared package.
+/// filesystem once per declared package. `app` is the app's name, whose own roots say what was
+/// built for it.
 fn package_installed(
     pkg: &config::Package,
     installed_tools: &[sandbox::inspect::InstalledTool],
     homes: &[sandbox::inspect::AppHome],
     data_dir: &Path,
+    app: &str,
 ) -> std::io::Result<PackageInstalled> {
     use crate::config::Backend;
     Ok(if pkg.state != trust::TrustState::Trusted {
@@ -2267,9 +2269,10 @@ fn package_installed(
     } else if matches!(pkg.backend, Backend::Nix(_) | Backend::Flake(_)) {
         // A `nix:` package — and now a remote `flake:` package — builds host-side into
         // the shared store and is seeded into each project's per-project store, gcrooted
-        // per tree (bare `<name>`), so its realized signal is which trees built it,
-        // mirroring the deb:/appimage: per-tree report above.
-        let trees = sandbox::inspect::nix_built_trees(data_dir, &pkg.name)?;
+        // per tree in the app's own directory (bare `<name>`), so its realized signal is
+        // which trees built it for this app, mirroring the deb:/appimage: per-tree report
+        // above.
+        let trees = sandbox::inspect::nix_built_trees(data_dir, app, &pkg.name)?;
         match trees.len() {
             0 => PackageInstalled::NotInstalled,
             n => PackageInstalled::Installed {

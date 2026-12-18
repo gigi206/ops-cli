@@ -937,6 +937,9 @@ pub(crate) struct Ctx<'a> {
     pub(crate) nix: &'a Path,
     pub(crate) layout: &'a Layout,
     pub(crate) project: &'a Path,
+    /// The app the launch is for, which roots its builds in a directory of its own
+    /// ([`super::packages::launch_roots_dir`]); `None` for a launch with no app.
+    pub(crate) app: Option<&'a str>,
     pub(crate) nixpkgs: &'a str,
     /// The launch's resolved `allow_insecure_http`, carried so the URL a resolve command prints is
     /// judged by the same rule the declared locator was.
@@ -1122,9 +1125,12 @@ fn build_pinned(
 ) -> io::Result<(PathBuf, PathBuf)> {
     let system = super::current_system();
     let expr = kind.derivation_expr(ctx.nixpkgs, &system, name, url, hash, decor);
-    let gcroot =
-        super::packages::project_roots_dir(&ctx.layout.data_dir().join("gcroots"), project_id)
-            .join(format!("{}-{name}", kind.name()));
+    let gcroot = super::packages::writable_launch_roots_dir(
+        &ctx.layout.data_dir().join("gcroots"),
+        project_id,
+        ctx.app,
+    )?
+    .join(format!("{}-{name}", kind.name()));
     let logical = store::provision_expr(ctx.nix, ctx.layout, &gcroot, &expr, name, "bin")?;
     Ok((logical.join("bin"), logical))
 }
@@ -1825,6 +1831,7 @@ mod tests {
             nix: missing,
             layout: &layout,
             project: project.path(),
+            app: None,
             nixpkgs: "github:NixOS/nixpkgs/0000000000000000000000000000000000000000",
             allow_insecure_http: false,
         };
@@ -3310,6 +3317,52 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
         assert!(
             unexec.contains("is not executable"),
             "the refusal must name the cause: {unexec}"
+        );
+    }
+
+    /// An app's launch roots a prebuilt build in the app's own directory, and a launch with no app
+    /// in the project's: the directory is made before the engine is asked for the build, so a
+    /// build that cannot run still shows where it would have been rooted.
+    #[test]
+    fn an_apps_prebuilt_build_is_rooted_in_the_apps_directory() {
+        let (data, project) = (TmpDir::new(), TmpDir::new());
+        let layout = Layout::under(data.path());
+        let id = super::super::binds::project_runtime_id(project.path()).unwrap();
+        let url = "https://e/1.tar.gz";
+        let pin = Pin {
+            hash: RECORDED_HASH.to_string(),
+            url: url.to_string(),
+        };
+        write_pins(
+            &layout,
+            &id,
+            &lock_file(&Tarball),
+            &[(url.to_string(), pin)].into(),
+        )
+        .unwrap();
+        let roots = layout.data_dir().join("gcroots/projects").join(&id);
+        let built = |app: Option<&str>| {
+            let ctx = Ctx {
+                nix: Path::new("/nonexistent/engine"),
+                layout: &layout,
+                project: project.path(),
+                app,
+                nixpkgs: "github:NixOS/nixpkgs/0000000000000000000000000000000000000000",
+                allow_insecure_http: false,
+            };
+            provision(&Tarball, &ctx, "tool", url, &decor_of(&[], "tool"))
+                .expect_err("nothing can be built without an engine");
+        };
+        built(None);
+        assert!(roots.is_dir());
+        assert!(
+            !roots.join("apps").exists(),
+            "a launch with no app roots in the project's"
+        );
+        built(Some("alpha"));
+        assert!(
+            roots.join("apps/alpha").is_dir(),
+            "an app's launch roots in its own"
         );
     }
 

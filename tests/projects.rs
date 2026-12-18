@@ -236,6 +236,44 @@ fn show_reports_store_roots_and_declared_but_not_built() {
     );
 }
 
+/// An app's launch roots its builds in a directory of its own: they are listed among the tree's
+/// store roots, and say nothing of what the project's own launch built, which may be another
+/// program under the same name.
+#[test]
+fn show_lists_an_apps_roots_without_reading_them_as_the_projects() {
+    let fx = Project::new("projects");
+    let proj = fx.proj.path().canonicalize().unwrap();
+    let tree = "1111111111111111";
+    fx.make_tree(tree, Some(&proj));
+    let app = fx
+        .data_home
+        .path()
+        .join("sbx/gcroots/projects")
+        .join(tree)
+        .join("apps/alpha");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("core"), b"x").unwrap();
+    std::fs::write(app.join("deb-viewer"), b"x").unwrap();
+    std::fs::write(proj.join(".sbx.toml"), "[packages]\ncore = \"nix:hello\"\n").unwrap();
+    let out = fx.run(&["trust", "--yes"]);
+    assert!(out.status.success(), "trust failed: {}", text(&out));
+
+    let v = common::json_of(&fx.run_ok(&["projects", "show", tree, "--json"]));
+    assert_eq!(v["store_roots"]["nix"], serde_json::json!(["core"]), "{v}");
+    assert_eq!(
+        v["store_roots"]["deb"],
+        serde_json::json!(["viewer"]),
+        "{v}"
+    );
+    let unbuilt = v["unbuilt"].as_array().expect("unbuilt array");
+    assert!(
+        unbuilt
+            .iter()
+            .any(|u| u["locator"].as_str().is_some_and(|l| l.contains("core"))),
+        "the project's own launch built no `core`: {v}"
+    );
+}
+
 /// A tree's store roots that cannot be listed are not a tree with none: the verb names the
 /// directory and fails, rather than report `store roots: none` and every declared package unbuilt.
 #[test]

@@ -159,7 +159,8 @@ fn a_profile_that_cannot_be_loaded_drops_no_package_root() {
     let profile = apps.join("p1.toml");
     std::fs::write(&profile, "cmd = [\"true\"]\nuse = [\"b1\"]\n").unwrap();
     let gcroots = data.path().join("gcroots");
-    let out_link = gcroots.join("projects/p/hello");
+    // The out-link the app's launch left, in the app's own directory of the project's.
+    let out_link = gcroots.join("projects/p/apps/p1/hello");
     std::fs::create_dir_all(out_link.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink("/nix/store/h-hello", &out_link).unwrap();
     let store = TmpDir::new();
@@ -221,10 +222,12 @@ fn a_profile_that_cannot_be_loaded_drops_no_package_root() {
         );
     }
 
-    // The profile removed: the app is gone, its packages are removed, and their roots go.
+    // The profile removed: the app is gone, its packages are removed, and their roots go, with
+    // the directory that held them.
     std::fs::remove_file(&profile).unwrap();
     assert_eq!(sweep(), Ok(1));
     assert!(out_link.symlink_metadata().is_err());
+    assert!(!gcroots.join("projects/p/apps/p1").exists());
 }
 
 /// The lock files `sbx gc` waits for lie under sbx's data directory, which the environment

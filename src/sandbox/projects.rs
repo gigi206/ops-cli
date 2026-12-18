@@ -572,7 +572,10 @@ fn project_show(
             return Err(ExitCode::FAILURE);
         }
     };
-    let gcroot_set: std::collections::BTreeSet<&str> = gcroots.iter().map(String::as_str).collect();
+    // What the project's own launch built answers for what the project declares; an app's launch
+    // roots apart, under names it may give other programs, and is only listed.
+    let gcroot_set: std::collections::BTreeSet<&str> =
+        gcroots.project.iter().map(String::as_str).collect();
     let tools_locked = super::inspect::nix_tools_locked(dir);
     let home_tools = super::inspect::mise_installed(&dir.join("home"));
     let nixpkgs =
@@ -589,7 +592,7 @@ fn project_show(
     // so a `tarball:` or `binary:` package's gcroot fell through to the `nix` bucket and `sbx
     // projects show` reported it as a `nix:` package the project does not declare.
     let mut store_roots = StoreRootsView::default();
-    for name in &gcroots {
+    for name in &gcroots.all {
         let prefixed = [
             ("deb-", &mut store_roots.deb),
             ("appimage-", &mut store_roots.appimage),

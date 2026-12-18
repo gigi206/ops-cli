@@ -85,7 +85,8 @@ rather than seeded:
 - the **store roots** built in its store, grouped by backend (`nix`, `deb`, `appimage`,
   `tarball`, `binary`); a host-side `flake:` build is provisioned like a `nix:` one, so it
   appears under `nix`. The store is **shared** by the project and every app launched in it, so
-  the roots include app packages;
+  the roots include app packages. An app's launch roots its builds apart, so they do not count
+  as built for the project's own declarations below;
 - the **mise tools** in the project's own home;
 - when the project directory still exists, the project's declared packages/tools that are
   **not built yet**. An untrusted declaration is flagged `withheld` (a launch would not

@@ -1176,6 +1176,7 @@ mod tests {
                 Path::new("/nonexistent/nix"),
                 &layout,
                 project.path(),
+                None,
                 &format!("github:NixOS/nixpkgs/{REV}"),
                 &[flake_pkg("tool", reference, true)],
             )
@@ -1231,6 +1232,7 @@ mod tests {
                 Path::new("/nonexistent/nix"),
                 &layout,
                 project.path(),
+                None,
                 &format!("github:NixOS/nixpkgs/{REV}"),
                 &[package],
             )

@@ -927,13 +927,14 @@ pub(crate) fn run_mise(args: Vec<OsString>) -> ExitCode {
     run(cmd, false, false, crate::config::Override::none())
 }
 
-/// The context this project's prebuilt (`deb:`/`appimage:`/`tarball:`) packages are provisioned in.
-/// See [`super::prebuilt::Ctx`].
-fn prebuilt_ctx(prep: &Prepared) -> super::prebuilt::Ctx<'_> {
+/// The context this project's prebuilt (`deb:`/`appimage:`/`tarball:`) packages are provisioned in,
+/// for `app`'s launch or, with `None`, one with no app. See [`super::prebuilt::Ctx`].
+fn prebuilt_ctx<'a>(prep: &'a Prepared, app: Option<&'a str>) -> super::prebuilt::Ctx<'a> {
     super::prebuilt::Ctx {
         nix: &prep.nix,
         layout: &prep.layout,
         project: &prep.cwd,
+        app,
         nixpkgs: &prep.nixpkgs,
         allow_insecure_http: prep.cfg.allow_insecure_http,
     }

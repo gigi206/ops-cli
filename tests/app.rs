@@ -110,15 +110,18 @@ impl Project {
         path
     }
 
-    /// Fabricate a `nix:` package gcroot in a project tree — `gcroots/projects/<tree_id>/<name>`, the
-    /// per-tree realized signal for a host-provisioned `nix:` package. The gcroot is keyed on the
-    /// package's **declared name** (the `[packages]` key), not its nixpkgs attribute.
-    fn build_nix(&self, tree_id: &str, name: &str) {
+    /// Fabricate a `nix:` package gcroot an app's launch left in a project tree —
+    /// `gcroots/projects/<tree_id>/apps/<app>/<name>`, the per-tree realized signal for a
+    /// host-provisioned `nix:` package. The gcroot is keyed on the package's **declared name** (the
+    /// `[packages]` key), not its nixpkgs attribute, in the directory of the app that built it.
+    fn build_nix(&self, tree_id: &str, app: &str, name: &str) {
         let dir = self
             .data_home
             .path()
             .join("sbx/gcroots/projects")
-            .join(tree_id);
+            .join(tree_id)
+            .join("apps")
+            .join(app);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(name), "").unwrap();
     }
@@ -229,7 +232,7 @@ fn show_reports_declared_vs_installed_across_backends() {
     fx.install_mise_tool("demo-app", "aqua-demo-tool", "1.2.3");
     fx.pin_deb("aaaaaaaaaaaaaaaa", DEB_URL, "sha256-DEADBEEFcafef00d");
     // The `nix:hello` package is keyed on its declared name `core`; gcroot it in the one tree.
-    fx.build_nix("aaaaaaaaaaaaaaaa", "core");
+    fx.build_nix("aaaaaaaaaaaaaaaa", "demo-app", "core");
 
     let out = fx.run(&["app", "show", "demo-app"]);
     assert!(out.status.success(), "sbx app show failed: {}", text(&out));
@@ -272,7 +275,7 @@ fn show_json_carries_each_packages_installed_state() {
     fx.write_profile("demo-app", &demo_profile());
     fx.install_mise_tool("demo-app", "aqua-demo-tool", "1.2.3");
     fx.pin_deb("bbbbbbbbbbbbbbbb", DEB_URL, "sha256-00112233abcdef");
-    fx.build_nix("bbbbbbbbbbbbbbbb", "core");
+    fx.build_nix("bbbbbbbbbbbbbbbb", "demo-app", "core");
 
     let v = show_json(&fx, "demo-app");
 
@@ -297,7 +300,7 @@ fn show_detects_a_remote_flake_built_into_the_per_project_store() {
         "demo-app",
         "cmd = \"demo\"\n\n[packages]\nagent = \"flake:github:foo/bar#default\"\n",
     );
-    fx.build_nix("aaaaaaaaaaaaaaaa", "agent");
+    fx.build_nix("aaaaaaaaaaaaaaaa", "demo-app", "agent");
 
     let out = fx.run(&["app", "show", "demo-app"]);
     assert!(out.status.success(), "sbx app show failed: {}", text(&out));
@@ -314,6 +317,44 @@ fn show_detects_a_remote_flake_built_into_the_per_project_store() {
     assert_installed(&show_json(&fx, "demo-app"), "flake", "tree");
 }
 
+/// Two apps that give one name to two programs are each told what was built for them: one app's
+/// root, or one the project's own launch left, says nothing of the other's program.
+#[test]
+fn show_reads_a_nix_package_as_built_only_for_the_app_that_rooted_it() {
+    let fx = Project::new("app");
+    fx.write_profile(
+        "alpha",
+        "cmd = \"hello\"\n\n[packages]\ncore = \"nix:hello\"\n",
+    );
+    fx.write_profile(
+        "beta",
+        "cmd = \"cowsay\"\n\n[packages]\ncore = \"nix:cowsay\"\n",
+    );
+    fx.build_nix("aaaaaaaaaaaaaaaa", "alpha", "core");
+    let project_root = fx
+        .data_home
+        .path()
+        .join("sbx/gcroots/projects/aaaaaaaaaaaaaaaa/core");
+    std::fs::write(project_root, "").unwrap();
+
+    let core = |app: &str| {
+        let out = fx.run(&["app", "show", app]);
+        assert!(out.status.success(), "sbx app show {app}: {}", text(&out));
+        let s = String::from_utf8_lossy(&out.stdout).into_owned();
+        s.lines()
+            .find(|l| l.contains("core -> nix:"))
+            .unwrap_or_else(|| panic!("no core line for {app}:\n{s}"))
+            .to_string()
+    };
+    let alpha = core("alpha");
+    assert!(alpha.contains("built in 1 tree"), "{alpha}");
+    let beta = core("beta");
+    assert!(
+        beta.contains("not installed"),
+        "`beta` built nothing under `core`, whatever `alpha` or the project rooted there: {beta}"
+    );
+}
+
 /// The project trees' `nix:` roots that cannot be listed are not trees where nothing is built:
 /// `app show` names the directory and fails, rather than report a built package `not installed`.
 #[test]
@@ -324,7 +365,7 @@ fn show_fails_when_the_nix_roots_cannot_be_read() {
         "demo-app",
         "cmd = \"demo\"\n\n[packages]\ncore = \"nix:hello\"\n",
     );
-    fx.build_nix("aaaaaaaaaaaaaaaa", "core");
+    fx.build_nix("aaaaaaaaaaaaaaaa", "demo-app", "core");
     let roots = fx.data_home.path().join("sbx/gcroots/projects");
     let mode = |m| std::fs::set_permissions(&roots, std::fs::Permissions::from_mode(m));
     mode(0o000).unwrap();
@@ -353,7 +394,7 @@ fn show_fails_when_a_trees_nix_roots_cannot_be_read() {
         "demo-app",
         "cmd = \"demo\"\n\n[packages]\ncore = \"nix:hello\"\n",
     );
-    fx.build_nix("aaaaaaaaaaaaaaaa", "core");
+    fx.build_nix("aaaaaaaaaaaaaaaa", "demo-app", "core");
     let tree = fx
         .data_home
         .path()

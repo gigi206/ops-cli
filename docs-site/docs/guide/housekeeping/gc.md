@@ -39,7 +39,10 @@ immediately. See [Deduplication](../cli/gc#deduplication).
 Delete a `nix:`/`flake:`/`deb:`/`appimage:`/`tarball:`/`binary:` entry from a project's (or an
 app's) `[packages]` and the per-project sweep drops its data-directory out-link and reclaims its
 per-project store copy (a full closure on a filesystem without reflink support), which was
-otherwise held until the whole project tree was removed.
+otherwise held until the whole project tree was removed. Each launch's out-links are judged by
+what that launch declares: the project's own by its `[packages]`, an app's (under
+`projects/<id>/apps/<name>/`) by the project's and the app's together. An app the project no
+longer has keeps none, and its directory goes once empty.
 
 A `mise:` tool instead lives in the app home, reclaimed by
 [`sbx app prune`](../cli/app); an inline `[flakes]` build is reclaimed once its name
@@ -58,7 +61,8 @@ The sweep therefore reconciles those seed roots against what the project's **cur
 out-links reference: it keeps the current version of each and collects the superseded ones.
 A live package's `<name>-man` / `<name>-dev` sibling outputs are kept with it, and a pruned
 prebuilt root takes its `.expr` stamp with it. The keep-set also covers
-`projects/<id>/nix-tools/*` (the `nix:`-via-mise tools). A launch drops the out-link of a
+`projects/<id>/nix-tools/*` (the `nix:`-via-mise tools) and each app's
+`projects/<id>/apps/<name>/*`. A launch drops the out-link of a
 `nix:` tool the project's mise files no longer declare, and [`sbx upgrade`](upgrade) its pin;
 while one of those files cannot be read as a mise file (not TOML, or not UTF-8), neither drops
 anything, since what it declares is unknown: the launch warns, and the upgrade names the file

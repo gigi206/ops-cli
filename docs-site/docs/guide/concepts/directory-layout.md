@@ -44,7 +44,7 @@ The important subtrees:
 |---|---|
 | `store/` | the **shared** user-owned nix store (`store/nix/store`), read-only to a cage |
 | `engine/` | the bundled `nix` / `bwrap` engines a self-contained release materializes |
-| `gcroots/` | gcroots keeping provisioned closures alive (base, mise, gui, per-project) |
+| `gcroots/` | gcroots keeping provisioned closures alive (base, mise, gui, per-project; an app's under `projects/<id>/apps/<name>/`) |
 | `projects/<id>/` | the **per-project** writable store and its locks |
 | `projects/<id>/apps/<name>/mise/` | a global app's **per-project mise pool**: its `nix:`-via-mise self-equips, kept `/nix`-aligned |
 | `apps/<name>/home/` | an app's persistent isolated `$HOME` (`home_scope = "global"`) |

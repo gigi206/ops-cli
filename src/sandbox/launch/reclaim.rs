@@ -322,12 +322,14 @@ fn report_optimise(
 /// registers this root (a remote `flake:` is provisioned host-side and carries a data-dir out-link,
 /// pruned with the packages'); the root is name-keyed and overwritten each launch, so an edit
 /// self-cleans, but a removal leaves it pointing at an unwanted build. The host-provisioned data-dir
-/// out-links: `<data>/gcroots/projects/<id>/<name>` (bare `<name>` for `nix:`,
-/// `deb-`/`appimage-`/`tarball-<name>` for a prebuilt) is add-only, so a package no longer declared
-/// keeps its out-link, which reads into the keep-set and holds its per-project store copy forever.
-/// Both declared sets span every runtime, the baseline and each app's merged packages, declared
-/// rather than trusted: a still-declared package whose trust has merely lapsed keeps its heavy
-/// build (see [`crate::sandbox::packages::project_gcroot_names`]).
+/// out-links, one directory per launch ([`crate::sandbox::packages::launch_roots_dir`]; bare
+/// `<name>` for `nix:`, `deb-`/`appimage-`/`tarball-<name>` for a prebuilt), are add-only, so a
+/// package no longer declared keeps its out-link, which reads into the keep-set and holds its
+/// per-project store copy forever. The inline flakes' set spans every runtime, since they share the
+/// project store's root names; the out-links are judged per launch, the baseline's packages for the
+/// project's directory and each app's merged packages for that app's. Both are declared rather than
+/// trusted: a still-declared package whose trust has merely lapsed keeps its heavy build (see
+/// [`crate::sandbox::packages::project_gcroot_names`]).
 ///
 /// When what an app declares cannot be told ([`crate::config::undeclarable_apps`]) nothing is
 /// dropped, and the reasons are returned: an app whose profile could not be loaded reads as
@@ -347,27 +349,27 @@ fn prune_undeclared_roots(
         inline_flake_gcroot_names(&cfg.packages)
             .into_iter()
             .collect();
-    let mut package_names: std::collections::BTreeSet<String> =
-        crate::sandbox::packages::project_gcroot_names(&cfg.packages)
+    let mut declared = crate::sandbox::gc::DeclaredRoots {
+        project: crate::sandbox::packages::project_gcroot_names(&cfg.packages)
             .into_iter()
-            .collect();
-    for app in cfg.apps.values() {
+            .collect(),
+        apps: Default::default(),
+    };
+    for (name, app) in &cfg.apps {
         let mut merged = cfg.clone();
         merged.merge_app(app.clone());
         flake_names.extend(inline_flake_gcroot_names(&merged.packages));
-        package_names.extend(crate::sandbox::packages::project_gcroot_names(
-            &merged.packages,
-        ));
+        declared.apps.insert(
+            name.clone(),
+            crate::sandbox::packages::project_gcroot_names(&merged.packages)
+                .into_iter()
+                .collect(),
+        );
     }
     Ok(
         crate::sandbox::gc::prune_flake_roots(store_dir, &flake_names, prune).len()
-            + crate::sandbox::gc::prune_project_package_roots(
-                data_gcroots,
-                id,
-                &package_names,
-                prune,
-            )
-            .len(),
+            + crate::sandbox::gc::prune_project_package_roots(data_gcroots, id, &declared, prune)
+                .len(),
     )
 }
 
@@ -798,6 +800,7 @@ fn equip_for_gc(prep: &Prepared) -> Result<crate::sandbox::projectstore::Project
         &prep.nix,
         &prep.layout,
         &prep.cwd,
+        None,
         &prep.nixpkgs,
         &prep.cfg.packages,
     )
@@ -812,7 +815,7 @@ fn equip_for_gc(prep: &Prepared) -> Result<crate::sandbox::projectstore::Project
     // The prebuilt backends are host-side like `nix:`, so their roots must be part of the gc seed
     // too — otherwise the per-project store copy would be collected and re-provisioned every launch.
     // When warm (pinned + built) this is a fast no-op; it mirrors the launch path's provisioning.
-    let ctx = prebuilt_ctx(prep);
+    let ctx = prebuilt_ctx(prep, None);
     for kind in crate::sandbox::prebuilt::DIRECT_ORDER {
         for (name, url) in kind.packages(&prep.cfg.packages) {
             let decor = crate::sandbox::prebuilt::decor_of(&prep.cfg.packages, &name);

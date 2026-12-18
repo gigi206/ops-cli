@@ -470,7 +470,7 @@ of, and each declared package annotated with whether it is **actually installed*
 |---|---|
 | `mise:` | `installed <version>` (read from the app's home) or `not installed` |
 | `deb:` / `appimage:` / `tarball:` / `binary:` | `pinned in N tree(s) (<hash>)`, the build lives in the [per-project store](../concepts/directory-layout); see [`sbx projects show`](projects), or `not installed` |
-| `nix:` / `flake:` | `built in N tree(s)`, built host-side into the shared store, seeded per project; or `not installed` |
+| `nix:` / `flake:` | `built in N tree(s)`, the project trees where this app's launch built it, host-side into the shared store, seeded per project; or `not installed` |
 | inline `[flakes.<name>]` | `built <pname-version>`, read from the out-link the build leaves in the app's home; or `not installed` |
 
 Each package line opens on its name, `<name> -> <backend>:<locator>`, as

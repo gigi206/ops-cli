@@ -113,7 +113,8 @@ impl UpgradeCage {
         // This is the baseline layer only; `cfg.apps` is not walked and the mise/prebuilt layers are
         // not provisioned, so the set is narrower than a launch's.
         if mode.applies()
-            && let Ok(p) = super::packages::provision(nix, layout, project, &nixpkgs, &cfg.packages)
+            && let Ok(p) =
+                super::packages::provision(nix, layout, project, None, &nixpkgs, &cfg.packages)
         {
             bins.extend(p.bins);
         }

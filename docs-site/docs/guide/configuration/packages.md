@@ -21,10 +21,12 @@ honored only from a trusted source (all three backends).
 The name is also where its build is rooted, in the project's directory under the data
 directory's `gcroots/`: a `nix:` or `flake:` entry under the name itself, a prebuilt one under
 `<backend>-<name>` (`deb-foo` for `foo = "deb:…"`), each beside a `<root>.expr` file that
-records its build. A launch refuses two entries that would share one of those names, such as
+records its build. An app's launch roots every package it provisions, the project's included,
+in `apps/<app>/` of that directory, so two apps may give one name to two programs, and each
+keeps its own build. A launch refuses two entries that would share one of those names, such as
 a `nix:` entry named `deb-foo` beside a `deb:` one named `foo`, or `jq.expr` beside `jq`, and
-an entry named `nix-tools`, where the project's `nix:` mise tools are rooted. It names them
-before anything is built: rename one.
+an entry named `nix-tools` or `apps`, where the project's `nix:` mise tools and the apps' roots
+go. It names them before anything is built: rename one.
 
 The load drops, with a warning, an entry whose name holds anything but letters, digits, `_`,
 `-` and `.`, or whose value no backend reads. `sbx config set` refuses to write either.

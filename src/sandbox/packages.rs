@@ -99,16 +99,65 @@ pub(crate) fn all_project_roots(data_gcroots: &Path) -> PathBuf {
 }
 
 /// The directory of the project tree `id` under sbx's `<data>/gcroots` (`data_gcroots`): the
-/// out-links its host-provisioned packages root their builds at ([`gcroot_name`]), and the
-/// directory of its `nix:` mise tools ([`super::nixhub::TOOL_ROOTS`]). Named in one place because
-/// the provisioners that write it and the gc and inspection passes that read it must agree.
+/// out-links a launch with no app roots its host-provisioned packages at ([`gcroot_name`]), the
+/// directory of its `nix:` mise tools ([`super::nixhub::TOOL_ROOTS`]), and the directory of each
+/// app's roots ([`APP_ROOTS`]). Named in one place because the provisioners that write it and the
+/// gc and inspection passes that read it must agree.
 pub(crate) fn project_roots_dir(data_gcroots: &Path, id: &str) -> PathBuf {
     all_project_roots(data_gcroots).join(id)
 }
 
+/// The directory in a project's ([`project_roots_dir`]) that holds one directory of package roots
+/// per app launched in the project ([`launch_roots_dir`]). No `[packages]` entry may root at that
+/// name ([`refuse_shared_roots`]).
+pub(crate) const APP_ROOTS: &str = "apps";
+
+/// The directory a launch roots its host-provisioned packages in: the project's own
+/// ([`project_roots_dir`]) for a launch with no app, and `apps/<app>/` in it for an app's.
+///
+/// An app's launch provisions the baseline's packages and its own, against the app's own nixpkgs
+/// lock and under the names its profile chose. Two apps may give one name to two programs, or build
+/// one package from two revisions; in a directory they shared, each launch replaced the other's
+/// out-link, and `sbx gc` held only the build launched last. An app's name is one path component
+/// ([`crate::config::is_valid_app_name`]), so the join stays in the project's directory.
+pub(crate) fn launch_roots_dir(data_gcroots: &Path, id: &str, app: Option<&str>) -> PathBuf {
+    let project = project_roots_dir(data_gcroots, id);
+    match app {
+        None => project,
+        Some(app) => project.join(APP_ROOTS).join(app),
+    }
+}
+
+/// [`launch_roots_dir`] for a provisioner about to write in it. A link at [`APP_ROOTS`] is the
+/// out-link of a package once rooted under that name, before the name was refused: creating an
+/// app's directory would follow it into the store, so it is removed rather than followed. What it
+/// held is left to the next `sbx gc`, as for any root no launch keeps.
+pub(crate) fn writable_launch_roots_dir(
+    data_gcroots: &Path,
+    id: &str,
+    app: Option<&str>,
+) -> io::Result<PathBuf> {
+    if app.is_some() {
+        let apps = project_roots_dir(data_gcroots, id).join(APP_ROOTS);
+        if std::fs::symlink_metadata(&apps).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            std::fs::remove_file(&apps).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "cannot remove the out-link {} where app roots go: {e}",
+                        crate::diag::visible_path(&apps)
+                    ),
+                )
+            })?;
+        }
+    }
+    Ok(launch_roots_dir(data_gcroots, id, app))
+}
+
 /// Provision every admitted package into sbx's store against `nixpkgs`, rooting
 /// each under the project's identity so housekeeping can later reclaim a project's
-/// tools with the rest of its runtime. Returns the `bin` directories to prepend to
+/// tools with the rest of its runtime, in the directory of the launch: the project's
+/// own, or `app`'s ([`launch_roots_dir`]). Returns the `bin` directories to prepend to
 /// the sandbox `PATH` (in declaration order), the logical store roots whose closures
 /// back them, and the warnings for any withheld tool. An empty admitted set does no
 /// work and touches nix not at all.
@@ -116,6 +165,7 @@ pub(crate) fn provision(
     nix: &Path,
     layout: &Layout,
     project: &Path,
+    app: Option<&str>,
     nixpkgs: &str,
     packages: &[Package],
 ) -> io::Result<Provisioned> {
@@ -130,7 +180,7 @@ pub(crate) fn provision(
 
     refuse_shared_roots(&admitted)?;
     let id = super::binds::project_runtime_id(project)?;
-    let gcroots = project_roots_dir(&layout.data_dir().join("gcroots"), &id);
+    let gcroots = writable_launch_roots_dir(&layout.data_dir().join("gcroots"), &id, app)?;
     // A `flake:` package builds host-side into the shared store like a `nix:` one (built once,
     // content-addressed → a second project is a cache hit; seeded per project). The pin selects the
     // immutable build target — the locked ref when `flake-packages.lock` pins it, else the declared
@@ -340,12 +390,13 @@ pub(crate) fn flake_packages(packages: &[Package]) -> Vec<(String, String)> {
 }
 
 /// The data-dir gcroot names of every **declared** host-provisioned `[packages]` backend — the
-/// backends that write a `<data>/gcroots/projects/<id>/<name>` out-link: `nix:` and a remote `flake:`
-/// (both bare `<name>`) and the prebuilt trio `deb:`/`appimage:`/`tarball:` (each direct **and**
-/// `:resolve` form, keyed `deb-`/`appimage-`/`tarball-<name>`). `mise:` (equipped in-cage) and an
-/// inline `[flakes.<name>]` (rooted inside the project store as `sbx-flake-<name>`) write nothing here
-/// and are excluded. This is the keep-set `sbx gc` reconciles those out-links against so a *removed*
-/// package's leaked out-link — and, with it, its per-project store copy — is reclaimed.
+/// backends that write an out-link in a launch's directory ([`launch_roots_dir`]): `nix:` and a
+/// remote `flake:` (both bare `<name>`) and the prebuilt trio `deb:`/`appimage:`/`tarball:` (each
+/// direct **and** `:resolve` form, keyed `deb-`/`appimage-`/`tarball-<name>`). `mise:` (equipped
+/// in-cage) and an inline `[flakes.<name>]` (rooted inside the project store as `sbx-flake-<name>`)
+/// write nothing here and are excluded. This is the keep-set `sbx gc` reconciles those out-links
+/// against so a *removed* package's leaked out-link — and, with it, its per-project store copy — is
+/// reclaimed.
 ///
 /// Deliberately **declared-not-trusted**, unlike the trusted-only provisioning filters
 /// ([`super::prebuilt::Kind::packages`] and friends): a package the user still declares but whose
@@ -359,8 +410,8 @@ pub(crate) fn project_gcroot_names(packages: &[Package]) -> Vec<String> {
     packages.iter().filter_map(gcroot_name).collect()
 }
 
-/// The name of the out-link a host-provisioned package roots its build at, in the project's
-/// `<data>/gcroots/projects/<id>/`, or `None` for a backend that roots nothing there
+/// The name of the out-link a host-provisioned package roots its build at, in its launch's
+/// directory ([`launch_roots_dir`]), or `None` for a backend that roots nothing there
 /// ([`project_gcroot_names`]).
 fn gcroot_name(p: &Package) -> Option<String> {
     use super::prebuilt::Kind;
@@ -387,14 +438,16 @@ fn gcroot_name(p: &Package) -> Option<String> {
 
 /// Refuse admitted packages two of which would root their builds at one place, naming both.
 ///
-/// One directory holds every host-provisioned package's out-link ([`gcroot_name`]), the `.expr`
-/// stamp the provisioners write beside it, and the directory that roots the project's `nix:` mise
-/// tools ([`super::nixhub::TOOL_ROOTS`]). A `nix:` package named `deb-foo` and a `deb:` one named
-/// `foo` would both root at `deb-foo`, so one build is held by nothing once the other replaces its
-/// link. One named `jq.expr` roots where `jq` keeps its stamp, which `jq`'s build writes over
-/// that out-link whenever it comes second. One named `nix-tools` puts a link where the tools'
-/// directory goes, which then cannot be created. Refused before anything is built, so no build of
-/// either is spent on a root that cannot hold.
+/// One directory holds every host-provisioned package's out-link of a launch ([`gcroot_name`],
+/// [`launch_roots_dir`]) and the `.expr` stamp the provisioners write beside it; the project's also
+/// holds the directories that root its `nix:` mise tools ([`super::nixhub::TOOL_ROOTS`]) and each
+/// app's packages ([`APP_ROOTS`]). A `nix:` package named `deb-foo` and a `deb:` one named `foo`
+/// would both root at `deb-foo`, so one build is held by nothing once the other replaces its link.
+/// One named `jq.expr` roots where `jq` keeps its stamp, which `jq`'s build writes over that
+/// out-link whenever it comes second. One named `nix-tools` or `apps` puts a link where one of
+/// those directories goes, which then cannot be created; it is refused in an app's launch as well,
+/// so a name that roots in one launch roots in every other. Refused before anything is built, so no
+/// build of either is spent on a root that cannot hold.
 fn refuse_shared_roots(admitted: &[&Package]) -> io::Result<()> {
     let rooted: Vec<(&str, String)> = admitted
         .iter()
@@ -402,10 +455,15 @@ fn refuse_shared_roots(admitted: &[&Package]) -> io::Result<()> {
         .collect();
     let refused = |why: String| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
     for (i, (name, root)) in rooted.iter().enumerate() {
-        if root == super::nixhub::TOOL_ROOTS {
+        let directory = match root.as_str() {
+            super::nixhub::TOOL_ROOTS => Some("the project's `nix:` mise tools"),
+            APP_ROOTS => Some("the packages of each app launched in the project"),
+            _ => None,
+        };
+        if let Some(what) = directory {
             return refused(format!(
-                "package `{name}` would be rooted at `{root}`, the directory that roots the \
-                 project's `nix:` mise tools: rename it"
+                "package `{name}` would be rooted at `{root}`, the directory that roots {what}: \
+                 rename it"
             ));
         }
         for (other, other_root) in &rooted[i + 1..] {
@@ -558,7 +616,8 @@ mod tests {
 
     /// Two packages whose builds would be rooted at one place are refused before anything is built,
     /// naming both: one out-link name reached from two backends, an out-link where another
-    /// package's build stamp goes, and the directory that roots the `nix:` mise tools.
+    /// package's build stamp goes, and the directories that root the `nix:` mise tools and each
+    /// app's packages. Each is refused in a launch with no app and in an app's alike.
     #[test]
     fn packages_rooted_at_one_place_are_refused_before_any_build() {
         let trusted = TrustState::Trusted;
@@ -598,12 +657,18 @@ mod tests {
                 vec![package("nix-tools", "hello", trusted)],
                 "`nix-tools` would be rooted at `nix-tools`, the directory",
             ),
+            (
+                vec![package("apps", "hello", trusted)],
+                "`apps` would be rooted at `apps`, the directory that roots the packages of each",
+            ),
         ] {
-            let refused = provision(&nix, &layout, tmp.path(), rev, &packages)
-                .err()
-                .map(|e| e.to_string())
-                .unwrap_or_default();
-            assert!(refused.contains(says), "{refused}");
+            for app in [None, Some("alpha")] {
+                let refused = provision(&nix, &layout, tmp.path(), app, rev, &packages)
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default();
+                assert!(refused.contains(says), "{app:?}: {refused}");
+            }
         }
         // Rooted apart: a bare name beside its `deb-` namesake, a name a multi-output sibling could
         // carry, and a stamp-like name that no declared package stamps.
@@ -614,6 +679,62 @@ mod tests {
             package("yq.expr", "yq", trusted),
         ];
         assert!(refuse_shared_roots(&apart.iter().collect::<Vec<_>>()).is_ok());
+    }
+
+    /// A launch with no app roots in the project's own directory, and an app's in `apps/<app>/`
+    /// below it. The layout is on-disk state: `sbx gc` keeps what it finds there, and a project
+    /// tree's roots are read back from it by `sbx app show` and `sbx projects show`.
+    #[test]
+    fn each_app_roots_its_packages_in_a_directory_of_its_own() {
+        let gcroots = Path::new("/data/gcroots");
+        assert_eq!(
+            launch_roots_dir(gcroots, "id1", None),
+            Path::new("/data/gcroots/projects/id1")
+        );
+        assert_eq!(
+            launch_roots_dir(gcroots, "id1", Some("alpha")),
+            Path::new("/data/gcroots/projects/id1/apps/alpha")
+        );
+        assert_ne!(
+            launch_roots_dir(gcroots, "id1", Some("alpha")),
+            launch_roots_dir(gcroots, "id1", Some("beta"))
+        );
+    }
+
+    /// A link where the apps' directory goes is an old package's out-link: an app's provisioner
+    /// removes it rather than create its directory through it. A real directory there is kept,
+    /// and a launch with no app leaves the link to the gc.
+    #[test]
+    fn an_out_link_where_app_roots_go_is_removed_not_followed() {
+        let tmp = crate::testutil::TmpDir::new();
+        let gcroots = tmp.join("gcroots");
+        let project = project_roots_dir(&gcroots, "id1");
+        std::fs::create_dir_all(&project).unwrap();
+        let store_dir = tmp.join("store-path");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::os::unix::fs::symlink(&store_dir, project.join(APP_ROOTS)).unwrap();
+
+        writable_launch_roots_dir(&gcroots, "id1", None).unwrap();
+        assert!(
+            project
+                .join(APP_ROOTS)
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "a launch with no app writes nothing under `apps`"
+        );
+        let dir = writable_launch_roots_dir(&gcroots, "id1", Some("alpha")).unwrap();
+        assert_eq!(dir, project.join("apps/alpha"));
+        assert!(project.join(APP_ROOTS).symlink_metadata().is_err());
+        assert!(store_dir.is_dir(), "the link's target is left as it was");
+
+        std::fs::create_dir_all(project.join("apps/beta")).unwrap();
+        writable_launch_roots_dir(&gcroots, "id1", Some("alpha")).unwrap();
+        assert!(
+            project.join("apps/beta").is_dir(),
+            "a real directory is kept"
+        );
     }
 
     fn mise_package(name: &str, token: &str, state: TrustState) -> Package {

@@ -903,13 +903,10 @@ fn keep_passthrough_drops_bare_c_locale_but_keeps_real_ones() {
     assert!(out.iter().any(|(k, v)| k == "LANG" && v == "C.UTF-8"));
 }
 
-// The in-cage task client is a script, so the programs its shebang and its body name must be the
-// ones the CAGE resolves. Naming the host's would produce a client that cannot run where it is
-// bound — and the tests that exercise the client run it with the host's, so this is what pins
-// the shipped pairing.
-#[test]
-fn the_task_client_is_written_against_the_cages_own_programs() {
-    let userland = Userland {
+/// A userland whose programs are named and never run, but for the two a test supplies: the shell
+/// the equip scripts run under and the `mise` they call.
+fn stand_in_userland(shell_bin: PathBuf, mise_bin: PathBuf) -> Userland {
+    Userland {
         base_roots: vec![],
         interp_src: PathBuf::from("/store/nix-ld"),
         interp_dest: PathBuf::from("/lib64/ld-linux-x86-64.so.2"),
@@ -918,15 +915,114 @@ fn the_task_client_is_written_against_the_cages_own_programs() {
         foreign_lib_paths: vec![],
         bin_paths: vec![],
         distro: None,
-        shell_bin: PathBuf::from("/nix/store/bash/bin/bash"),
+        shell_bin,
         env_bin: PathBuf::from("/nix/store/coreutils/bin/env"),
         ldd_bin: PathBuf::from("/nix/store/glibc-bin/bin/ldd"),
         socat_bin: PathBuf::from("/nix/store/socat/bin/socat"),
-        mise_bin: PathBuf::from("/nix/store/mise/bin/mise"),
+        mise_bin,
         nix_bin: PathBuf::from("/nix/store/nix/bin/nix"),
         locale_archive: PathBuf::from("/nix/store/locales/lib/locale/locale-archive"),
         zoneinfo_src: PathBuf::from("/nix/store/tzdata/share/zoneinfo"),
+    }
+}
+
+/// A preparation for the project at `dir`, with the data directory under it, whose engines do not
+/// exist: a step that asks nix for a build fails where it would start it.
+fn stand_in_prepared(
+    dir: &Path,
+    cfg: crate::config::Resolved,
+    userland: Userland,
+) -> super::super::Prepared {
+    super::super::Prepared {
+        bwrap: PathBuf::from("/usr/bin/bwrap"),
+        nix: PathBuf::from("/nix/store/nix/bin/nix"),
+        nix_store: PathBuf::from("/nix/store/nix/bin/nix-store"),
+        layout: crate::store::Layout::under(dir),
+        cwd: dir.to_path_buf(),
+        cfg,
+        nixpkgs: String::new(),
+        engine_ref: String::new(),
+        userland,
+        learn_exec: false,
+        contract_text: None,
+        in_batch: true,
+        equips: true,
+        project_lane: true,
+        unresolved_secret: crate::sandbox::egress::Unresolved::Abort,
+    }
+}
+
+/// A launch roots its builds in its runtime's directory: an app's in the app's own, the project's
+/// default shell in the project's. The `nix:` and the prebuilt provisioners are both handed the
+/// runtime's app, and each makes the directory before it asks the engine for the build, which
+/// fails here since the engine does not exist.
+#[test]
+fn a_launch_roots_its_builds_in_its_runtimes_directory() {
+    use crate::config::{Backend, Package};
+    use crate::sandbox::prebuilt::{Pin, lock_file, write_pins};
+    let dir = TmpDir::new();
+    let cfg = crate::testutil::resolved_channels(None, None);
+    let userland = stand_in_userland(PathBuf::from("/bin/sh"), PathBuf::from("/nonexistent/mise"));
+    let mut prep = stand_in_prepared(dir.path(), cfg, userland);
+    prep.equips = false;
+    prep.nixpkgs = "github:NixOS/nixpkgs/0000000000000000000000000000000000000000".to_string();
+    let id = binds::project_runtime_id(dir.path()).unwrap();
+    let url = "https://e/1.tar.gz";
+    let pin = Pin {
+        hash: "sha256-jBGtMS5lpJWVXe+KzQgRSho8BcaEzGvONzIbAWled0w=".to_string(),
+        url: url.to_string(),
     };
+    let lock = lock_file(&crate::sandbox::tarball::Tarball);
+    write_pins(&prep.layout, &id, &lock, &[(url.to_string(), pin)].into()).unwrap();
+    let roots = prep.layout.data_dir().join("gcroots/projects").join(&id);
+    let launches = [
+        (
+            Backend::Nix("hello".into()),
+            binds::Runtime::GlobalApp("alpha"),
+        ),
+        (
+            Backend::Tarball(url.into()),
+            binds::Runtime::ProjectApp("beta"),
+        ),
+        (Backend::Nix("hello".into()), binds::Runtime::ProjectDefault),
+    ];
+    for (backend, runtime) in launches {
+        prep.cfg.packages = vec![Package {
+            name: "tool".into(),
+            backend,
+            state: crate::trust::TrustState::Trusted,
+            libs: Vec::new(),
+            main: String::new(),
+        }];
+        assert!(
+            provision_tools(&prep, runtime).is_err(),
+            "nothing can be built without an engine"
+        );
+    }
+    assert!(roots.is_dir());
+    let apps: Vec<_> = std::fs::read_dir(roots.join("apps"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        apps,
+        ["alpha", "beta"],
+        "each app's launch roots in its own directory"
+    );
+}
+
+// The in-cage task client is a script, so the programs its shebang and its body name must be the
+// ones the CAGE resolves. Naming the host's would produce a client that cannot run where it is
+// bound — and the tests that exercise the client run it with the host's, so this is what pins
+// the shipped pairing.
+#[test]
+fn the_task_client_is_written_against_the_cages_own_programs() {
+    let userland = stand_in_userland(
+        PathBuf::from("/nix/store/bash/bin/bash"),
+        PathBuf::from("/nix/store/mise/bin/mise"),
+    );
     let (bash, socat, head) = task_client_programs(&userland);
     assert_eq!(bash, PathBuf::from("/nix/store/bash/bin/bash"));
     assert_eq!(socat, PathBuf::from("/nix/store/socat/bin/socat"));
@@ -1759,41 +1855,7 @@ fn the_project_lane_installs_what_is_missing_and_the_app_lane_pins() {
         libs: Vec::new(),
         main: String::new(),
     });
-    let userland = Userland {
-        base_roots: vec![],
-        interp_src: PathBuf::from("/store/nix-ld"),
-        interp_dest: PathBuf::from("/lib64/ld-linux-x86-64.so.2"),
-        ca_bundle_src: PathBuf::from("/store/cacert/etc/ssl/certs/ca-bundle.crt"),
-        base_loader: PathBuf::from("/nix/store/glibc/lib/ld"),
-        foreign_lib_paths: vec![],
-        bin_paths: vec![],
-        distro: None,
-        shell_bin: bash,
-        env_bin: PathBuf::from("/nix/store/coreutils/bin/env"),
-        ldd_bin: PathBuf::from("/nix/store/glibc-bin/bin/ldd"),
-        socat_bin: PathBuf::from("/nix/store/socat/bin/socat"),
-        mise_bin: mise,
-        nix_bin: PathBuf::from("/nix/store/nix/bin/nix"),
-        locale_archive: PathBuf::from("/nix/store/locales/lib/locale/locale-archive"),
-        zoneinfo_src: PathBuf::from("/nix/store/tzdata/share/zoneinfo"),
-    };
-    let mut prep = super::super::Prepared {
-        bwrap: PathBuf::from("/usr/bin/bwrap"),
-        nix: PathBuf::from("/nix/store/nix/bin/nix"),
-        nix_store: PathBuf::from("/nix/store/nix/bin/nix-store"),
-        layout: crate::store::Layout::under(dir.path()),
-        cwd: dir.path().to_path_buf(),
-        cfg,
-        nixpkgs: String::new(),
-        engine_ref: String::new(),
-        userland,
-        learn_exec: false,
-        contract_text: None,
-        in_batch: true,
-        equips: true,
-        project_lane: true,
-        unresolved_secret: crate::sandbox::egress::Unresolved::Abort,
-    };
+    let mut prep = stand_in_prepared(dir.path(), cfg, stand_in_userland(bash, mise));
 
     let app_lane = "mise -C / use -g --pin -- aqua:example/demo-tool";
     let trusting = vec![(
