@@ -8,7 +8,9 @@ description: "Observe, and under `[proc]` enforcement block, what a running sand
 sbx proc ls [<id>] [--json]
 sbx proc live [<id>] [-i|--interval <secs>] [--json]
 sbx proc logs [<id>] [-f|--follow] [--json]
-sbx proc pending [allow|deny <id>] [--json]
+sbx proc pending [--json]
+sbx proc pending allow <id>
+sbx proc pending deny <id>
 sbx proc allow <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]
 sbx proc deny <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]
 sbx proc unallow <rule> [-l|--local|-g|--global] [-a|--app <name>]
