@@ -29,7 +29,9 @@ After `untrust`, the project's [security fields](../concepts/trust#free-fields-v
 `timezone` fields still apply, and so does `[fs]`, which can only close a path.
 Re-approve with [`sbx trust`](trust).
 
-Two answers change nothing and exit 0. A file [trusted by location](../concepts/trust#trusted-by-location-vs-trusted-by-content)
+Three answers change nothing and exit 0. A file [trusted by location](../concepts/trust#trusted-by-location-vs-trusted-by-content)
 has no marker to revoke, and the note says so:
-`sbx: note: <path> is trusted by location; there is no marker to revoke`. A project config with
+`sbx: note: <path> is trusted by location; there is no marker to revoke`. Nor has any other
+file that is no project's `.sbx.toml`, since no trust is recorded for one, and the note says
+why before it ends the same way. A project config with
 no marker answers `sbx: <path> was not trusted; nothing to revoke`.

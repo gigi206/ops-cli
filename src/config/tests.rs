@@ -16668,7 +16668,7 @@ fn a_file_an_entry_links_to_is_read_as_that_entry() {
         std::fs::write(&target, "").unwrap();
         link(&target, &entry);
         assert_eq!(load::config_shape(&target), shape, "{}", entry.display());
-        assert!(trusted_by_location(&target), "{}", entry.display());
+        assert!(load::trusted_by_location(&target), "{}", entry.display());
         assert_eq!(load::config_entry(&target), entry);
         assert_eq!(
             load::entry_stem(&target),
@@ -16679,14 +16679,14 @@ fn a_file_an_entry_links_to_is_read_as_that_entry() {
     let alone = dot.join("alone.toml");
     std::fs::write(&alone, "").unwrap();
     assert_eq!(load::config_shape(&alone), load::ConfigShape::Layer);
-    assert!(!trusted_by_location(&alone));
+    assert!(!load::trusted_by_location(&alone));
     assert_eq!(load::entry_stem(&alone), "alone");
 
     let project = dot.join(PROJECT_CONFIG);
     std::fs::write(&project, "").unwrap();
     link(&project, &sbx.join("apps/project.toml"));
     assert_eq!(load::config_shape(&project), load::ConfigShape::Layer);
-    assert!(!trusted_by_location(&project));
+    assert!(!load::trusted_by_location(&project));
 
     let shared = dot.join("shared.toml");
     std::fs::write(&shared, "").unwrap();
@@ -16733,11 +16733,15 @@ fn a_project_config_beside_the_profiles_is_no_profile_bundle_or_group() {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("kept.toml"), text).unwrap();
         assert_eq!(load::config_shape(&dir.join("kept.toml")), shape);
-        assert!(trusted_by_location(&dir.join("kept.toml")));
+        assert!(load::trusted_by_location(&dir.join("kept.toml")));
         let project = dir.join(PROJECT_CONFIG);
         std::fs::write(&project, text).unwrap();
         assert_eq!(load::config_shape(&project), load::ConfigShape::Layer);
-        assert!(!trusted_by_location(&project), "{}", project.display());
+        assert!(
+            !load::trusted_by_location(&project),
+            "{}",
+            project.display()
+        );
     }
     let names = |r: &Resolved| r.apps.keys().cloned().collect::<Vec<_>>();
     let r = load(proj.path());

@@ -34,6 +34,19 @@ fn trust_store_dir() -> Result<std::path::PathBuf, ExitCode> {
     })
 }
 
+/// What sbx says of a file [`config::TrustBy::Unrecorded`] covers, wherever a verb would otherwise
+/// speak of its trust: that none is recorded for it, and why. Only what holds of any such file is
+/// said: whether a project's `.sbx.toml` links to it is not known here. Each verb adds what that
+/// means for it.
+pub(crate) fn no_trust_recorded(path: &Path) -> String {
+    format!(
+        "no trust is recorded for {}: a launch reads a marker only for a project's `.sbx.toml`, \
+         and one that names the file (`sbx run --config @{}`) applies it as written",
+        visible_path(path),
+        config::manage::path_word(path)
+    )
+}
+
 /// `sbx trust [--yes] [path]` vouches for a project config's current contents, after showing them;
 /// `sbx trust --show [path]` reports its trust state without changing it. `--show` is honored in
 /// any position, and an unknown flag or a second path is a usage error — recording trust is the
@@ -55,12 +68,22 @@ pub(crate) fn trust_cmd(args: Vec<OsString>) -> ExitCode {
     // file nothing consults and says a gate was closed that does not exist. `--show` then reported
     // a verdict — "trusted", and "changed since it was trusted" after the next edit — about a gate
     // the loader never opens. The editing verbs answer from the same predicate.
-    if config::trusted_by_location(&path) {
-        diag::note(&format!(
-            "{} is trusted by location; `sbx trust` is not needed",
-            visible_path(&path)
-        ));
-        return ExitCode::SUCCESS;
+    match config::trust_by(&path) {
+        config::TrustBy::Location => {
+            diag::note(&format!(
+                "{} is trusted by location; `sbx trust` is not needed",
+                visible_path(&path)
+            ));
+            return ExitCode::SUCCESS;
+        }
+        config::TrustBy::Unrecorded => {
+            diag::note(&format!(
+                "{}; `sbx trust` records nothing",
+                no_trust_recorded(&path)
+            ));
+            return ExitCode::SUCCESS;
+        }
+        config::TrustBy::Marker => {}
     }
     if show {
         show_trust(&path)
@@ -552,14 +575,25 @@ pub(crate) fn untrust_cmd(args: Vec<OsString>) -> ExitCode {
         return code;
     }
     let path = config_path_arg(args.into_iter().next());
-    // The same answer as `trust`: a file trusted by location has no marker to revoke, and answering
-    // "was not trusted" about it would describe a gate that does not exist.
-    if config::trusted_by_location(&path) {
-        diag::note(&format!(
-            "{} is trusted by location; there is no marker to revoke",
-            visible_path(&path)
-        ));
-        return ExitCode::SUCCESS;
+    // The same answers as `trust`: a file trusted by location, or one no trust is recorded for,
+    // has no marker to revoke, and answering "was not trusted" about it would describe a gate that
+    // does not exist.
+    match config::trust_by(&path) {
+        config::TrustBy::Location => {
+            diag::note(&format!(
+                "{} is trusted by location; there is no marker to revoke",
+                visible_path(&path)
+            ));
+            return ExitCode::SUCCESS;
+        }
+        config::TrustBy::Unrecorded => {
+            diag::note(&format!(
+                "{}; there is no marker to revoke",
+                no_trust_recorded(&path)
+            ));
+            return ExitCode::SUCCESS;
+        }
+        config::TrustBy::Marker => {}
     }
     let store_dir = match trust_store_dir() {
         Ok(d) => d,

@@ -78,6 +78,13 @@ There are two ways a config is trusted:
 - **Trusted by content.** A project `.sbx.toml` is trusted only when you run
   [`sbx trust`](../cli/trust), which records a hash of the file's current bytes.
 
+Any other file has no trust of its own. A launch reads a marker only for a project's
+`.sbx.toml`, keyed by that path and not by the file a link there reaches, so `sbx trust`
+and `sbx untrust` record and revoke none for another file, and say so. A launch that names
+the file, `--config @<file>`, applies it as written, **trusted by invocation** as a
+[one-shot override](../configuration/overrides) is; a project whose `.sbx.toml` links to it
+reads it under the trust of that `.sbx.toml`.
+
 ## How content trust works
 
 `sbx trust` records a **SHA-256 of the whole file** (not a parsed subset) under the
@@ -267,9 +274,10 @@ sbx config set network ask --trust     # write, then re-trust
 sbx config edit --trust                # edit, then review what it grants and re-trust
 ```
 
-A file trusted by location needs no re-trust when written, by `-g` or by a `-c` that names it;
-any other file `-c` names waits for trust as the project's does. See
-[`sbx config`](../cli/config).
+A file trusted by location needs no re-trust when written, by `-g` or by a `-c` that names it.
+A project's `.sbx.toml` waits for trust, this project's or one a `-c` names, and so does a
+project whose `.sbx.toml` links to the file written; no other file has a trust of its own
+to wait for. See [`sbx config`](../cli/config).
 
 ## The safety gate
 

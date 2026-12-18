@@ -1389,6 +1389,34 @@ pub(crate) fn trusted_by_location(path: &Path) -> bool {
     config_shape(path) != ConfigShape::Layer
 }
 
+/// How a launch comes to apply the config file at `path`, which is what trusting it can mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrustBy {
+    /// The loader reads it for where it sits, with no marker consulted ([`trusted_by_location`]).
+    Location,
+    /// A project's config: a launch from its directory reads it under its own marker
+    /// ([`is_project_config_file`]).
+    Marker,
+    /// Any other file: no trust is recorded under its path, since a launch reads a marker only for
+    /// a project's `.sbx.toml`, keyed by that path and never by the file a link there reaches
+    /// ([`crate::trust::canonical_path`]). A launch that names the file (`--config @<file>`)
+    /// applies it as written, trusted by that invocation; a project whose `.sbx.toml` links to it
+    /// reads it under that link's marker.
+    Unrecorded,
+}
+
+/// [`TrustBy`] for the config file at `path`: the one answer every verb that writes, records or
+/// reports trust gives of a file.
+pub(crate) fn trust_by(path: &Path) -> TrustBy {
+    if trusted_by_location(path) {
+        TrustBy::Location
+    } else if is_project_config_file(path) {
+        TrustBy::Marker
+    } else {
+        TrustBy::Unrecorded
+    }
+}
+
 /// Whether `path` carries the name of a project's config, [`PROJECT_CONFIG`]. Such a file is the
 /// project's wherever it sits, `apps/`, `bundles/` and `net-groups/` included: a launch from its
 /// directory reads it as a config layer, under its own trust marker, so nothing else is read from

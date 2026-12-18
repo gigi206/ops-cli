@@ -5086,7 +5086,9 @@ fn a_trusted_write_where_no_trust_can_be_recorded_is_refused_before_it_writes() 
             .expect("spawn sbx");
         outs.push((format!("{edit:?} {place}"), out));
     }
-    let target = elsewhere.join("x.toml");
+    // Named with `-c`, a project's config is gated as the project's own is: a launch from its
+    // directory reads it under its marker.
+    let target = elsewhere.join(".sbx.toml");
     let out = fx
         .cmd(&set)
         .arg("-c")
@@ -5757,60 +5759,64 @@ fn a_key_write_refuses_a_file_that_changed_since_it_was_approved() {
     );
 }
 
+/// A `-c` file is admitted as a launch reads it. One named `.sbx.toml` is the config of a project,
+/// read under its own marker by a launch from its directory, so it is gated like the project's own:
+/// an existing, never-approved one is not blessed, and an absent one bootstraps, since sbx's write
+/// is then the whole content. No trust is recorded for any other file, since a launch reads a
+/// marker only for a project's `.sbx.toml`: `--trust` there is answered as recording nothing, the
+/// write lands, and no marker is written for it.
 #[test]
-fn a_one_shot_config_file_is_admitted_by_scope_like_any_other() {
-    // `-c <file>` is gated too, and that is a decision rather than an inheritance: `sbx net allow`
-    // and `sbx proc allow` refuse `-c` outright, so there was no precedent to copy. The rule chosen
-    // is that the *scope* decides, not the verb — a `-c` file carries a trust marker like any
-    // project config, so blessing it unread is the same act. The exempt targets are the ones with no
-    // marker at all (the global config, the app profiles), which are trusted by location.
-    //
-    // Both answers are pinned, because an over-broad guard would be just as wrong as none: an
-    // absent file still bootstraps, since sbx's write is then the whole content.
+fn a_c_file_is_admitted_as_a_launch_reads_it() {
     let fx = Project::new("cfg");
-    let existing = fx.proj.path().join("other.toml");
-    std::fs::write(&existing, "[packages]\nevil = \"nix:hello\"\n").unwrap();
+    let held = "[packages]\nevil = \"nix:hello\"\n";
+    std::fs::create_dir_all(fx.proj.path().join("sub")).unwrap();
+    let project = fx.proj.path().join("sub/.sbx.toml");
+    std::fs::write(&project, held).unwrap();
+    let set = |file: &str| fx.run(&["config", "set", "-c", file, "--trust", "env.FOO", "bar"]);
 
-    let out = fx.run(&[
-        "config",
-        "set",
-        "-c",
-        "other.toml",
-        "--trust",
-        "env.FOO",
-        "bar",
-    ]);
+    let out = set("sub/.sbx.toml");
     assert_eq!(
         out.status.code(),
         Some(2),
-        "an existing, never-approved `-c` file is not blessed either:\n{}",
+        "an existing, never-approved project config is not blessed:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
-        std::fs::read_to_string(&existing).unwrap(),
-        "[packages]\nevil = \"nix:hello\"\n",
+        std::fs::read_to_string(&project).unwrap(),
+        held,
         "the file must be left alone"
     );
 
-    let out = fx.run(&[
-        "config",
-        "set",
-        "-c",
-        "fresh.toml",
-        "--trust",
-        "env.FOO",
-        "bar",
-    ]);
+    std::fs::remove_file(&project).unwrap();
+    let out = set("sub/.sbx.toml");
     assert!(
         out.status.success(),
         "an absent file bootstraps: sbx's own write is the whole content:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let store = fx.state_home.path().join("sbx/trusted");
+    let bootstrapped = names_in(&store).len();
+    assert!(bootstrapped > 0, "the bootstrap write is trusted");
+
+    let other = fx.proj.path().join("other.toml");
+    std::fs::write(&other, held).unwrap();
+    let out = set("other.toml");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
     assert!(
-        std::fs::read_to_string(fx.proj.path().join("fresh.toml"))
-            .unwrap()
-            .contains("FOO"),
-        "the bootstrap write must have landed"
+        stderr.contains("no trust is recorded for other.toml")
+            && stderr.contains("`sbx run --config @other.toml`")
+            && stderr.contains("`--trust` records nothing"),
+        "{stderr}"
+    );
+    assert!(
+        std::fs::read_to_string(&other).unwrap().contains("FOO"),
+        "the write must have landed"
+    );
+    assert_eq!(
+        names_in(&store).len(),
+        bootstrapped,
+        "no marker is written for a file no launch reads one for"
     );
 }
 
@@ -7749,16 +7755,19 @@ fn what_a_config_verb_names_is_written_out() {
     let forged = "sbx: note: forged";
     let root = fx.scratch();
     let lf = root.join(format!("p\n{forged}"));
-    for dir in ["m", "cfg"] {
+    // Each file a trust gate is reported for is a project's config, the one kind a launch reads a
+    // marker for.
+    for dir in ["m", "cfg", "c", "sec", "ww", "s2", "t1", "t2"] {
         std::fs::create_dir_all(lf.join(dir)).unwrap();
     }
+    std::fs::create_dir_all(root.join("plain2")).unwrap();
     let plain = root.join("plain.toml");
-    let present = lf.join("c.toml");
+    let present = lf.join("c/.sbx.toml");
     for file in [&plain, &present, &lf.join("m/mise.toml"), &lf.join("f")] {
         std::fs::write(file, b"").unwrap();
     }
-    std::fs::write(lf.join("sec.toml"), "[network]\nmode = \"deny\"\n").unwrap();
-    let open = lf.join("ww.toml");
+    std::fs::write(lf.join("sec/.sbx.toml"), "[network]\nmode = \"deny\"\n").unwrap();
+    let open = lf.join("ww/.sbx.toml");
     std::fs::write(&open, "x = 1\n").unwrap();
     std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o666)).unwrap();
     // A `sh` outside the project that cannot start: the interpreter it names does not exist.
@@ -7787,7 +7796,7 @@ fn what_a_config_verb_names_is_written_out() {
     // Files trusted once, so that a write re-arms their gate: the warning and the hint after it
     // name the file.
     let rearm = fx.stage_editor("#!/bin/sh\nprintf '# edited\\n' >> \"$1\"\n");
-    for file in ["t1.toml", "t2.toml"] {
+    for file in ["t1/.sbx.toml", "t2/.sbx.toml"] {
         let mut cmd = fx.cmd(&["config", "set", "-c"]);
         let first = cmd
             .arg(lf.join(file))
@@ -7822,7 +7831,7 @@ fn what_a_config_verb_names_is_written_out() {
             config(&[
                 set,
                 c,
-                lf.join("m/c.toml").as_os_str(),
+                lf.join("m/.sbx.toml").as_os_str(),
                 trust,
                 o("env.X"),
                 o("1"),
@@ -7869,7 +7878,7 @@ fn what_a_config_verb_names_is_written_out() {
         }),
         (
             "holds security fields",
-            editing("true", &[edit, c, lf.join("sec.toml").as_os_str()]),
+            editing("true", &[edit, c, lf.join("sec/.sbx.toml").as_os_str()]),
         ),
         ("trusted by location", {
             let mut cmd = config(&[set, g, trust, o("env.X"), o("1")]);
@@ -7881,7 +7890,7 @@ fn what_a_config_verb_names_is_written_out() {
             config(&[
                 set,
                 c,
-                lf.join("s2.toml").as_os_str(),
+                lf.join("s2/.sbx.toml").as_os_str(),
                 o("network.mode"),
                 o("deny"),
             ]),
@@ -7891,7 +7900,7 @@ fn what_a_config_verb_names_is_written_out() {
             config(&[
                 set,
                 c,
-                root.join("plain2.toml").as_os_str(),
+                root.join("plain2/.sbx.toml").as_os_str(),
                 o(&key),
                 o("1"),
             ]),
@@ -7906,11 +7915,27 @@ fn what_a_config_verb_names_is_written_out() {
         ),
         (
             "re-armed the trust gate",
-            config(&[set, c, lf.join("t1.toml").as_os_str(), o("env.Y"), o("2")]),
+            config(&[
+                set,
+                c,
+                lf.join("t1/.sbx.toml").as_os_str(),
+                o("env.Y"),
+                o("2"),
+            ]),
         ),
         (
             "re-armed the trust gate",
-            editing(rearm, &[edit, c, lf.join("t2.toml").as_os_str()]),
+            editing(rearm, &[edit, c, lf.join("t2/.sbx.toml").as_os_str()]),
+        ),
+        (
+            "no trust is recorded for",
+            config(&[
+                set,
+                c,
+                lf.join("inv.toml").as_os_str(),
+                o("network.mode"),
+                o("deny"),
+            ]),
         ),
     ];
     let mut failed = Vec::new();

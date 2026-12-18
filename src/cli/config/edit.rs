@@ -99,7 +99,7 @@ pub(super) fn config_get(args: &[OsString]) -> ExitCode {
         Ok(d) => d,
         Err(code) => return code,
     };
-    let (path, key, _gated) =
+    let (path, key, _by) =
         match resolve_key_target("get", &scope, app.as_deref(), &positionals[0], &cwd) {
             Ok(t) => t,
             Err(code) => return code,
@@ -160,21 +160,23 @@ fn reject_trust(verb: &str, trust: bool) -> Option<ExitCode> {
     }
 }
 
-/// Whether a write to this scope passes a trust gate at all.
+/// What trusting the file this scope names can mean ([`config::TrustBy`]), and so whether a write
+/// to it passes a trust gate at all: only a [`config::TrustBy::Marker`] does.
 ///
-/// A file trusted **by location** ([`config::trusted_by_location`]) has no marker for the loader to
-/// consult, so one written there is never read back: the global config, and a `-c` file that is the
-/// global config or a file of `apps/`, `bundles/` or `net-groups/` beside it, however it is
-/// spelled. `-g` is never gated: it names the global config, or with `--app <name>` that app's
-/// profile. The project `.sbx.toml` and any other `-c` file are hashed and gated.
+/// A file trusted **by location** has no marker for the loader to consult: the global config, and
+/// a `-c` file that is the global config or a file of `apps/`, `bundles/` or `net-groups/` beside
+/// it, however it is spelled, or the file one of them links to. `-g` names the global config, or
+/// with `--app <name>` that app's profile. The project `.sbx.toml`, and a `-c` file of that name,
+/// are hashed and gated. No trust is recorded for any other `-c` file, since a launch reads a
+/// marker only for a project's `.sbx.toml`, so none is written or asked for.
 ///
 /// One definition, shared by the key-writing verbs and by `edit`, because a second one is exactly how
 /// `edit` came to write a marker nothing reads and report a gate that does not exist.
-fn scope_is_gated(scope: &config::manage::Scope) -> bool {
+fn scope_trust(scope: &config::manage::Scope) -> config::TrustBy {
     match scope {
-        config::manage::Scope::Global => false,
-        config::manage::Scope::Local => true,
-        config::manage::Scope::File(path) => !config::trusted_by_location(path),
+        config::manage::Scope::Global => config::TrustBy::Location,
+        config::manage::Scope::Local => config::TrustBy::Marker,
+        config::manage::Scope::File(path) => config::trust_by(path),
     }
 }
 
@@ -213,10 +215,10 @@ struct Attested<'a> {
 /// through the returned guard: the edit reads the file again, and a file put in place between the
 /// two reads is refused rather than written into and blessed.
 ///
-/// Scope decides the gate, not the verb ([`scope_is_gated`]): a `-c <file>` target carries a trust
-/// marker like any project config, so it is admitted the same way. Only a file trusted by
-/// *location* is exempt — the global config, an app profile, a bundle, an egress group — because
-/// there is no marker to bless.
+/// Scope decides the gate, not the verb ([`scope_trust`]): a `-c` file named `.sbx.toml` carries a
+/// trust marker like the project's own config, so it is admitted the same way. A file trusted by
+/// *location* is exempt — the global config, an app profile, a bundle, an egress group — and so is
+/// any other `-c` file, which no trust is recorded for, because there is no marker to bless.
 fn admit_config_write(
     verb: &str,
     path: &Path,
@@ -361,19 +363,18 @@ pub(crate) fn key_file(
 /// addressable in both scopes — at `-g` it keys the profile *filename*, inline it keys one table
 /// segment — so the two agree on which apps exist.
 ///
-/// The returned `gated` flag drives the trust note ([`scope_is_gated`]): a file trusted **by
-/// location** is never gated (and never re-arms a trust marker); a project file, or a `-c` file
-/// anywhere else, is. Any resolution error is already reported to stderr, so the caller just
-/// returns the carried exit code.
+/// The returned [`config::TrustBy`] drives the trust note ([`scope_trust`]): only a project's
+/// config is gated, and re-arms a trust marker. Any resolution error is already reported to
+/// stderr, so the caller just returns the carried exit code.
 fn resolve_key_target(
     verb: &str,
     scope: &config::manage::Scope,
     app: Option<&str>,
     raw_key: &str,
     cwd: &Path,
-) -> Result<(PathBuf, String, bool), ExitCode> {
+) -> Result<(PathBuf, String, config::TrustBy), ExitCode> {
     use config::manage::{self, Scope};
-    let gated = scope_is_gated(scope);
+    let by = scope_trust(scope);
     let scope_path = |scope: &Scope| {
         manage::scope_path(scope, cwd).map_err(|e| {
             diag::error(&format!("sbx: config: {e}"));
@@ -381,7 +382,7 @@ fn resolve_key_target(
         })
     };
     match (app, scope) {
-        (None, _) => Ok((scope_path(scope)?, raw_key.to_string(), gated)),
+        (None, _) => Ok((scope_path(scope)?, raw_key.to_string(), by)),
         (Some(name), Scope::Global) => {
             // A global app is its own profile file with top-level keys. The name keys that
             // filename, so validate it (anti-traversal) the way `sbx net … -a <name> -g` does.
@@ -396,7 +397,7 @@ fn resolve_key_target(
                 diag::error(&format!("sbx: config: {e}"));
                 ExitCode::FAILURE
             })?;
-            Ok((path, raw_key.to_string(), false))
+            Ok((path, raw_key.to_string(), config::TrustBy::Location))
         }
         (Some(name), _) => {
             // An inline app (project `.sbx.toml` or a `-c` file) is addressed under `app.<name>.`.
@@ -404,7 +405,7 @@ fn resolve_key_target(
                 diag::error(&format!("sbx: config {verb}: {e}"));
                 config_usage(verb)
             })?;
-            Ok((scope_path(scope)?, key, gated))
+            Ok((scope_path(scope)?, key, by))
         }
     }
 }
@@ -435,18 +436,24 @@ pub(super) fn config_set(args: &[OsString]) -> ExitCode {
         Ok(d) => d,
         Err(code) => return code,
     };
-    let (path, key, gated) =
+    let (path, key, by) =
         match resolve_key_target("set", &scope, app.as_deref(), &positionals[0], &cwd) {
             Ok(t) => t,
             Err(code) => return code,
         };
     let reach = config::manage::Reach::of(&scope, app.as_deref(), &path);
     let store_dir = trust::default_store_dir();
-    let (was_trusted, admitted_mise, _admission) =
-        match admit_config_write("set", &path, &reach, gated, trust, store_dir.as_deref()) {
-            Ok(t) => t,
-            Err(code) => return code,
-        };
+    let (was_trusted, admitted_mise, _admission) = match admit_config_write(
+        "set",
+        &path,
+        &reach,
+        by == config::TrustBy::Marker,
+        trust,
+        store_dir.as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(code) => return code,
+    };
     let launch = LaunchRefusals::before(&cwd, &path);
 
     match config::manage::set(&path, &key, val) {
@@ -476,7 +483,7 @@ pub(super) fn config_set(args: &[OsString]) -> ExitCode {
                 was_trusted,
                 trust,
                 store_dir.as_deref(),
-                gated,
+                by,
                 &Attested {
                     text: &written.text,
                     mise: &admitted_mise,
@@ -661,18 +668,24 @@ pub(super) fn config_list_edit(args: &[OsString], op: ListEdit) -> ExitCode {
         Ok(d) => d,
         Err(code) => return code,
     };
-    let (path, key, gated) =
+    let (path, key, by) =
         match resolve_key_target(verb, &scope, app.as_deref(), &positionals[0], &cwd) {
             Ok(t) => t,
             Err(code) => return code,
         };
     let reach = config::manage::Reach::of(&scope, app.as_deref(), &path);
     let store_dir = trust::default_store_dir();
-    let (was_trusted, admitted_mise, _admission) =
-        match admit_config_write(verb, &path, &reach, gated, trust, store_dir.as_deref()) {
-            Ok(t) => t,
-            Err(code) => return code,
-        };
+    let (was_trusted, admitted_mise, _admission) = match admit_config_write(
+        verb,
+        &path,
+        &reach,
+        by == config::TrustBy::Marker,
+        trust,
+        store_dir.as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(code) => return code,
+    };
     let launch = LaunchRefusals::before(&cwd, &path);
 
     let outcome = match op {
@@ -702,7 +715,7 @@ pub(super) fn config_list_edit(args: &[OsString], op: ListEdit) -> ExitCode {
                 was_trusted,
                 trust,
                 store_dir.as_deref(),
-                gated,
+                by,
                 &Attested {
                     text: &written.text,
                     mise: &admitted_mise,
@@ -749,18 +762,24 @@ pub(super) fn config_unset(args: &[OsString]) -> ExitCode {
         Ok(d) => d,
         Err(code) => return code,
     };
-    let (path, key, gated) =
+    let (path, key, by) =
         match resolve_key_target("unset", &scope, app.as_deref(), &positionals[0], &cwd) {
             Ok(t) => t,
             Err(code) => return code,
         };
     let reach = config::manage::Reach::of(&scope, app.as_deref(), &path);
     let store_dir = trust::default_store_dir();
-    let (was_trusted, admitted_mise, _admission) =
-        match admit_config_write("unset", &path, &reach, gated, trust, store_dir.as_deref()) {
-            Ok(t) => t,
-            Err(code) => return code,
-        };
+    let (was_trusted, admitted_mise, _admission) = match admit_config_write(
+        "unset",
+        &path,
+        &reach,
+        by == config::TrustBy::Marker,
+        trust,
+        store_dir.as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(code) => return code,
+    };
     let launch = LaunchRefusals::before(&cwd, &path);
 
     match config::manage::unset(&path, &key) {
@@ -778,7 +797,7 @@ pub(super) fn config_unset(args: &[OsString]) -> ExitCode {
                 was_trusted,
                 trust,
                 store_dir.as_deref(),
-                gated,
+                by,
                 &Attested {
                     text: &written.text,
                     mise: &admitted_mise,
@@ -1042,8 +1061,8 @@ fn editor_script(editor: &std::ffi::OsStr) -> OsString {
 ///
 /// All of that is about a **gated** target. A file trusted by location (the global config, an app
 /// profile, a bundle, an egress group) has no marker to re-arm and none to write: `--trust` there
-/// is answered with the note the key-writing verbs give, and nothing is stored. See
-/// [`scope_is_gated`].
+/// is answered with the note the key-writing verbs give, and nothing is stored, as it is on any
+/// other `-c` file, which no trust is recorded for. See [`scope_trust`].
 ///
 /// A `--trust` on a gated target that ends without a marker — not confirmed, or not recordable —
 /// fails the verb, exactly as it does for the key-writing verbs and through the same tail
@@ -1131,7 +1150,7 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
     // `--trust` where no trust can be recorded is refused before the editor opens, as the
     // key-writing verbs refuse it before they write: what the edit saved could never be blessed.
     if trust_flag
-        && scope_is_gated(&scope)
+        && scope_trust(&scope) == config::TrustBy::Marker
         && let Err(code) = refuse_an_untrustable_path("edit", &path)
     {
         return code;
@@ -1160,16 +1179,17 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    // Whether this target passes a trust gate at all. A non-gated one (a file trusted by
-    // location) carries no marker: writing one would leave a file nothing ever reads, and
-    // reporting one would announce a gate that does not exist. Both are settled before the editor
-    // runs, so the answer cannot depend on what was saved.
+    // Whether this target passes a trust gate at all. A non-gated one (a file trusted by location,
+    // or one no trust is recorded for) carries no marker: writing one would leave a file nothing
+    // ever reads, and reporting one would announce a gate that does not exist. Both are settled
+    // before the editor runs, so the answer cannot depend on what was saved.
     //
     // This verb deliberately skips [`admit_config_write`]: `--trust` here blesses a file sbx shows
     // once the editor has closed — what changed since it was last approved, or all of it — and only
     // once that is confirmed, which is the one case where blessing bytes sbx did not author is what
     // the user asked for. It is the escape hatch the other four verbs point at when they refuse.
-    let gated = scope_is_gated(&scope);
+    let by = scope_trust(&scope);
+    let gated = by == config::TrustBy::Marker;
     let store_dir = trust::default_store_dir();
     let was_trusted = gated
         && store_dir
@@ -1308,7 +1328,7 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
         )),
     }
 
-    if !gated {
+    if by == config::TrustBy::Location {
         // Say so only when `--trust` was asked for: the flag is what carries the mistaken belief,
         // and an unasked-for note on every global edit would be noise. The same sentence the
         // key-writing verbs use, since it is the same fact.
@@ -1316,6 +1336,16 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
             diag::note(&format!(
                 "{shown} is trusted by location; `--trust` is not needed"
             ));
+        }
+    } else if by == config::TrustBy::Unrecorded {
+        // The key-writing verbs' answers, for the file the editor left.
+        if trust_flag {
+            diag::note(&format!(
+                "{}; `--trust` records nothing",
+                crate::cli::trust::no_trust_recorded(&path)
+            ));
+        } else if holds_security_fields(&path) {
+            diag::note(&crate::cli::trust::no_trust_recorded(&path));
         }
     } else if trust_flag && saved_none {
         // Nothing to trust, and a failure as a `--trust` that records nothing is; but no file was
@@ -1398,7 +1428,8 @@ fn holds_security_fields(path: &Path) -> bool {
 /// current file); otherwise a write to a previously-trusted file warns that a launch stops until
 /// `sbx trust`, and a write of a security field to an untrusted file notes it needs trust to take
 /// effect ([`trust_note_applies`]), unless the key is one the load ignores (`ignored`). A write of
-/// a field that applies untrusted ([`config::applies_untrusted`]) needs neither.
+/// a field that applies untrusted ([`config::applies_untrusted`]) needs neither. A file no launch
+/// reads a marker for (`by`, [`scope_trust`]) has no gate to report.
 #[allow(clippy::too_many_arguments)]
 fn report_write_trust(
     path: &Path,
@@ -1407,23 +1438,39 @@ fn report_write_trust(
     was_trusted: bool,
     trust_flag: bool,
     store_dir: Option<&Path>,
-    gated: bool,
+    by: config::TrustBy,
     attested: &Attested<'_>,
 ) -> ExitCode {
     // The file as each note below names it, a line break in it written out, and as a command does.
     let shown = diag::visible_path(path);
     let word = config::manage::path_word(path);
-    // A file trusted **by location** (`scope_is_gated`) carries no per-file trust marker, so a
-    // write never re-arms a gate and needs no `sbx trust`. Reporting one would be a false positive
-    // (the field applies as soon as the file is read), so say nothing — beyond noting that an
-    // explicit `--trust` is unnecessary here.
-    if !gated {
-        if trust_flag {
-            diag::note(&format!(
-                "{shown} is trusted by location; `--trust` is not needed"
-            ));
+    match by {
+        // A file trusted **by location** carries no per-file trust marker, so a write never re-arms
+        // a gate and needs no `sbx trust`. Reporting one would be a false positive (the field
+        // applies as soon as the file is read), so say nothing — beyond noting that an explicit
+        // `--trust` is unnecessary here.
+        config::TrustBy::Location => {
+            if trust_flag {
+                diag::note(&format!(
+                    "{shown} is trusted by location; `--trust` is not needed"
+                ));
+            }
+            return ExitCode::SUCCESS;
         }
-        return ExitCode::SUCCESS;
+        // A file no trust is recorded for carries none either: that, and how a launch that names
+        // it applies it, is what a security field written there is told, rather than a gate.
+        config::TrustBy::Unrecorded => {
+            if trust_flag {
+                diag::note(&format!(
+                    "{}; `--trust` records nothing",
+                    crate::cli::trust::no_trust_recorded(path)
+                ));
+            } else if trust_note_applies(key, ignored) {
+                diag::note(&crate::cli::trust::no_trust_recorded(path));
+            }
+            return ExitCode::SUCCESS;
+        }
+        config::TrustBy::Marker => {}
     }
     if trust_flag {
         // Attested from the text the verb composed, never from a second read of the path, and
@@ -1924,7 +1971,7 @@ mod tests {
             true,
             true,
             Some(&store),
-            true,
+            config::TrustBy::Marker,
             &Attested {
                 text: &written.text,
                 mise: &trust::TrustInputs::new(),
@@ -2134,22 +2181,25 @@ mod tests {
         let proj = cwd.join(config::PROJECT_CONFIG);
 
         // No app: the raw key, the scope's file, and gated for a project write.
-        let (path, key, gated) =
+        let (path, key, by) =
             resolve_key_target("set", &Scope::Local, None, "network", cwd).unwrap();
-        assert_eq!((path, key.as_str(), gated), (proj.clone(), "network", true));
-
-        // An inline app (project scope) addresses `app.<name>.<key>` and stays gated.
-        let (path, key, gated) =
-            resolve_key_target("set", &Scope::Local, Some("demo"), "network", cwd).unwrap();
         assert_eq!(
-            (path, key.as_str(), gated),
-            (proj, "app.demo.network", true)
+            (path, key.as_str(), by),
+            (proj.clone(), "network", config::TrustBy::Marker)
         );
 
-        // A `-c` file with an app: the file itself, the prefixed key, still gated (not trusted by
-        // location).
+        // An inline app (project scope) addresses `app.<name>.<key>` and stays gated.
+        let (path, key, by) =
+            resolve_key_target("set", &Scope::Local, Some("demo"), "network", cwd).unwrap();
+        assert_eq!(
+            (path, key.as_str(), by),
+            (proj, "app.demo.network", config::TrustBy::Marker)
+        );
+
+        // A `-c` file with an app: the file itself and the prefixed key. It is no project's
+        // config and no file of the config directory, so no trust is recorded for it.
         let explicit = std::path::PathBuf::from("/etc/sbx.toml");
-        let (path, key, gated) = resolve_key_target(
+        let (path, key, by) = resolve_key_target(
             "set",
             &Scope::File(explicit.clone()),
             Some("demo"),
@@ -2158,8 +2208,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            (path, key.as_str(), gated),
-            (explicit, "app.demo.cmd", true)
+            (path, key.as_str(), by),
+            (explicit, "app.demo.cmd", config::TrustBy::Unrecorded)
         );
 
         // An app name with a `.` is addressed inline as one quoted segment, so every name the
@@ -2285,9 +2335,10 @@ mod tests {
         // project config whose `[network]`, `[binds]`, `[fs]` and `[secret]` the gate then dropped
         // — the cage running with open egress on the strength of an exit code that said the
         // security setting had been applied. The key-writing verbs have always exited 1 here.
+        // The file is a project's config named with `-c`, the one kind a marker is read for.
         let _lock = crate::testutil::env_lock();
         let tmp = crate::testutil::TmpDir::new();
-        let cfg = tmp.join("edited.toml");
+        let cfg = tmp.join(config::PROJECT_CONFIG);
         std::fs::write(&cfg, "[network]\nmode = \"deny\"\n").unwrap();
 
         // An editor that saves nothing and exits 0, so the run reaches the `--trust` tail; `--yes`,

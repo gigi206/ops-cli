@@ -1513,7 +1513,13 @@ pub(super) const PAGES: &[Page] = &[
             files and of its sops files that changed since they were last approved, or every line\n\
             when nothing was approved before. It then asks a terminal to confirm; without\n\
             one it refuses unless --yes is given. A config that already matches its approval is\n\
-            recorded without a question, since it grants nothing new.",
+            recorded without a question, since it grants nothing new.\n\
+            \n\
+            Only a project's .sbx.toml has a trust to record, under its own path: a project\n\
+            whose .sbx.toml links elsewhere is trusted by trusting that link. The global config,\n\
+            app profiles, bundles and egress groups are trusted by location, and no trust is\n\
+            recorded for any other file; a launch that names one (`sbx run --config @<file>`)\n\
+            applies it as written. For either, sbx trust says so and records nothing.",
     },
     Page {
         path: &["untrust"],
@@ -1521,7 +1527,8 @@ pub(super) const PAGES: &[Page] = &[
         summary: "revoke a project config's trust",
         options: &[("[path]", "the config to act on (default ./.sbx.toml)")],
         details: "Revokes a config's trust, so its security-relevant fields stop applying until it\n\
-            is trusted again.",
+            is trusted again. A file trusted by location, or one no trust is recorded for (see\n\
+            `sbx trust`), has none to revoke, and the answer says so.",
     },
     Page {
         path: &["config"],
@@ -1608,9 +1615,11 @@ pub(super) const PAGES: &[Page] = &[
             the delta it wrote, never bytes you have not read. Review it and run `sbx trust`, or use\n\
             `sbx config edit --trust`, which shows you what trusting it grants first. The global\n\
             config and app profiles are trusted by location, so a write to either needs no trust,\n\
-            nor does one to a file either of them links to, which -c writes as that entry. A free\n\
-            env value needs no trust. Array and table fields (binds, an allowlist, secrets,\n\
-            apps) are edited with `sbx config edit`.",
+            nor does one to a file either of them links to, which -c writes as that entry. No\n\
+            trust is recorded for any other -c file not named .sbx.toml, since a launch reads a\n\
+            marker only for a project's .sbx.toml: a write there says so, and --trust records\n\
+            nothing. A free env value needs no trust. Array and table fields (binds, an\n\
+            allowlist, secrets, apps) are edited with `sbx config edit`.",
     },
     Page {
         path: &["config", "add"],
@@ -1784,7 +1793,8 @@ pub(super) const PAGES: &[Page] = &[
             made after that is not. A file that already matches its approval is re-recorded\n\
             without a question. All of this is about a gated file: the global config is trusted by\n\
             location and has no marker to re-arm, so --trust there says it is not needed and\n\
-            stores nothing.\n\
+            stores nothing; on a -c file no trust is recorded for, it says it records nothing\n\
+            (see `sbx config set`).\n\
             \n\
             This is the one verb whose --trust also blesses a file that was never trusted — `set`,\n\
             `add`, `rm` and `unset` refuse that. The difference is the review: what is blessed is\n\

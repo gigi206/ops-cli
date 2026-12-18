@@ -4991,8 +4991,9 @@ fn a_command_a_refusal_recommends_reaches_the_refused_file() {
             }
         }
     }
+    // A refused `--trust` needs a file a launch reads a marker for: a project's config.
     let fx = Project::new("net");
-    let spaced = fx.scratch().join("a b").join("x.toml");
+    let spaced = fx.scratch().join("a b").join(".sbx.toml");
     std::fs::create_dir_all(spaced.parent().unwrap()).unwrap();
     std::fs::write(&spaced, "gpu = false\n").unwrap();
     let spaced_arg = spaced.to_str().expect("a UTF-8 fixture path");

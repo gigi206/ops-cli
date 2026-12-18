@@ -138,7 +138,8 @@ impl PostureAt {
         }
         PostureAt {
             key: key_path(&key),
-            gated: (!super::load::trusted_by_location(path)).then(|| path_word(path)),
+            gated: (super::load::trust_by(path) == super::load::TrustBy::Marker)
+                .then(|| path_word(path)),
         }
     }
 
@@ -14071,6 +14072,25 @@ mod tests {
             Err(ManageError::DenyNeedsPosture(_))
         ));
         assert!(!p.exists(), "a refused deny must not create the file");
+    }
+
+    /// The posture a refused deny needs is followed by `sbx trust` only where a launch reads a
+    /// marker for the file: a project's config, and not a file no launch reads unless one names it.
+    #[test]
+    fn a_posture_refusal_names_sbx_trust_only_for_a_projects_config() {
+        let tmp = crate::testutil::TmpDir::new();
+        for (name, trusts) in [(crate::config::PROJECT_CONFIG, true), ("other.toml", false)] {
+            let p = tmp.path().join(name);
+            let said = add_egress_rule(&p, None, EgressList::Deny, "evil.com", Inherited::Nothing)
+                .map(drop)
+                .expect_err("a deny with no posture is refused")
+                .to_string();
+            assert_eq!(
+                said.contains(", then `sbx trust "),
+                trusts,
+                "{name}: {said}"
+            );
+        }
     }
 
     #[test]

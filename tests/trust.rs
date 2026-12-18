@@ -1141,13 +1141,13 @@ fn a_review_names_the_network_a_project_opens_over_none() {
 
 /// Each `config` verb that says a file waits for trust prints the command that trusts that very
 /// file: run as a shell reads it, from where the verb ran, it records the one marker the file
-/// needs. After a `-c` the project's own `.sbx.toml` beside it stays untrusted, and a space in the
-/// path does not split it.
+/// needs. After a `-c` naming another project's config, the project's own `.sbx.toml` stays
+/// untrusted, and a space in the path does not split it.
 #[test]
 fn the_trust_command_a_config_write_prints_trusts_the_file_it_wrote() {
     const GPU: &[&str] = &["set", "gpu", "true"];
     const SAVE: &[&str] = &["set", "gpu", "true", "--trust"];
-    const OTHER: &str = "su b/x.toml";
+    const OTHER: &str = "su b/.sbx.toml";
     // The verb's arguments, the file, what it holds before, and whether that was approved.
     for (verb, file, held, approved) in [
         (GPU, OTHER, "", false),
@@ -1236,12 +1236,12 @@ fn the_trust_command_a_config_write_prints_trusts_the_file_it_wrote() {
 #[test]
 fn a_trust_that_could_not_be_recorded_names_the_file_to_trust() {
     let (state, proj) = (TmpDir::new("trust"), TmpDir::new("trust"));
-    let file = proj.path().join("su b/x.toml");
+    let file = proj.path().join("su b/.sbx.toml");
     std::fs::create_dir(file.parent().unwrap()).unwrap();
     let run = |args: &[&str]| {
         let out = sbx()
             .args(args)
-            .arg("su b/x.toml")
+            .arg("su b/.sbx.toml")
             .current_dir(proj.path())
             .env("XDG_STATE_HOME", state.path())
             .output()
@@ -1260,7 +1260,255 @@ fn a_trust_that_could_not_be_recorded_names_the_file_to_trust() {
     std::fs::remove_file(&file).unwrap();
     let (ok, said) = run(&["config", "set", "gpu", "true", "--trust", "-c"]);
     assert!(!ok && file.exists(), "{said}");
-    assert!(said.contains("run `sbx trust 'su b/x.toml'`"), "{said}");
+    assert!(said.contains("run `sbx trust 'su b/.sbx.toml'`"), "{said}");
+}
+
+/// A `-c` file that is no project's config and no file of the config directory is answered by each
+/// verb that writes or records trust as one no trust is recorded for: a launch reads a marker only
+/// for a project's `.sbx.toml`, and one that names the file (`sbx run --config @<file>`) applies it
+/// as written, so no marker is written. A security field written there says so instead of waiting
+/// for a trust, `--trust` and `config edit --trust` say they record nothing, and `trust` and
+/// `untrust` that there is nothing to record or revoke. A field that applies untrusted is written
+/// with nothing said of trust. A marker recorded for such a file before, as `sbx trust` once
+/// recorded one, is read by nothing either: an edit of the file re-arms no gate.
+#[test]
+fn a_file_no_launch_reads_a_marker_for_has_no_trust_recorded() {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt;
+    let (state, config, proj) = (
+        TmpDir::new("trust"),
+        TmpDir::new("trust"),
+        TmpDir::new("trust"),
+    );
+    let run = |args: &[&OsStr]| {
+        let out = sbx()
+            .args(args)
+            .current_dir(proj.path())
+            .env("XDG_CONFIG_HOME", config.path())
+            .env("XDG_STATE_HOME", state.path())
+            .env("EDITOR", "true")
+            .env_remove("VISUAL")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("spawn sbx");
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), said)
+    };
+    let o = |s: &'static str| OsStr::new(s);
+    const SAID: &str = "no trust is recorded for other.toml: a launch reads a marker only for a \
+                        project's `.sbx.toml`, and one that names the file \
+                        (`sbx run --config @other.toml`) applies it as written";
+    // A file each verb below changes, so that every one of them writes.
+    const HELD: &str = "gpu = false\n\n[fs]\ndeny = [\"x\"]\n";
+    let file = proj.path().join("other.toml");
+    std::fs::write(&file, HELD).unwrap();
+    let c = [o("-c"), o("other.toml"), o("--trust")];
+    let set = [
+        o("config"),
+        o("set"),
+        o("gpu"),
+        o("true"),
+        o("-c"),
+        o("other.toml"),
+    ];
+    let (ok, said) = run(&set);
+    assert!(ok, "{said}");
+    assert!(
+        said.contains(SAID) && !said.contains("is a security field"),
+        "a security field: {said}"
+    );
+    for (args, tail) in [
+        (
+            [&set[..], &[o("--trust")]].concat(),
+            "`--trust` records nothing",
+        ),
+        (
+            [&[o("config"), o("add"), o("fs.deny"), o("y")][..], &c].concat(),
+            "`--trust` records nothing",
+        ),
+        (
+            [&[o("config"), o("rm"), o("fs.deny"), o("x")][..], &c].concat(),
+            "`--trust` records nothing",
+        ),
+        (
+            [&[o("config"), o("unset"), o("gpu")][..], &c].concat(),
+            "`--trust` records nothing",
+        ),
+        (
+            vec![
+                o("config"),
+                o("edit"),
+                o("-c"),
+                o("other.toml"),
+                o("--trust"),
+                o("--yes"),
+            ],
+            "`--trust` records nothing",
+        ),
+        (
+            vec![o("trust"), o("--yes"), o("other.toml")],
+            "`sbx trust` records nothing",
+        ),
+        (
+            vec![o("untrust"), o("other.toml")],
+            "there is no marker to revoke",
+        ),
+    ] {
+        std::fs::write(&file, HELD).unwrap();
+        let (ok, said) = run(&args);
+        assert!(ok, "{args:?}: {said}");
+        assert!(
+            said.contains(&format!("{SAID}; {tail}")),
+            "{args:?}: {said}"
+        );
+        if args[0] == "config" && args[1] != "edit" {
+            assert_ne!(
+                std::fs::read_to_string(&file).unwrap(),
+                HELD,
+                "{args:?}: no write"
+            );
+        }
+    }
+    let (ok, said) = run(&[
+        o("config"),
+        o("set"),
+        o("env.A"),
+        o("1"),
+        o("-c"),
+        o("other.toml"),
+    ]);
+    assert!(ok && !said.contains("trust"), "a free field: {said}");
+    std::fs::write(&file, "gpu = true\n").unwrap();
+    let (ok, said) = run(&[o("config"), o("edit"), o("-c"), o("other.toml")]);
+    assert!(
+        ok && said.contains(SAID),
+        "an edit leaving a security field: {said}"
+    );
+    assert_eq!(marker_count(state.path()), 0, "no marker for such a file");
+
+    // The project's own marker, copied to the name a marker for `other.toml` takes: the content
+    // hash it holds does not depend on the path, so it approves the same bytes there.
+    std::fs::write(proj.path().join(".sbx.toml"), "gpu = true\n").unwrap();
+    let (ok, said) = run(&[o("trust"), o("--yes")]);
+    assert!(ok, "{said}");
+    let key = |name: &str| -> String {
+        use sha2::Digest as _;
+        let path = std::fs::canonicalize(proj.path()).unwrap().join(name);
+        sha2::Sha256::digest(path.to_str().unwrap().as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let store = state.path().join("sbx/trusted");
+    for suffix in ["", ".approved"] {
+        let from = store.join(format!("{}{suffix}", key(".sbx.toml")));
+        let to = store.join(format!("{}{suffix}", key("other.toml")));
+        std::fs::copy(&from, &to).unwrap_or_else(|e| panic!("{}: {e}", from.display()));
+    }
+    let editor = config.path().join("append");
+    std::fs::write(&editor, "#!/bin/sh\nprintf '# edited\\n' >> \"$1\"\n").unwrap();
+    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = sbx()
+        .args(["config", "edit", "-c", "other.toml"])
+        .current_dir(proj.path())
+        .env("XDG_CONFIG_HOME", config.path())
+        .env("XDG_STATE_HOME", state.path())
+        .env("EDITOR", &editor)
+        .env_remove("VISUAL")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("spawn sbx");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    assert!(
+        std::fs::read_to_string(&file).unwrap().contains("# edited"),
+        "the editor ran"
+    );
+    assert!(
+        !said.contains("re-armed") && said.contains(SAID),
+        "an edit under an old marker: {said}"
+    );
+}
+
+/// A file a project's `.sbx.toml` links to has no trust of its own: a launch from the project reads
+/// it under the marker of the link. Named by `-c`, it is answered by each verb as any other file no
+/// trust is recorded for, in words that hold there too. `config edit --trust` on it records
+/// nothing, so it names what a launch from the project then stops on rather than leave that to a
+/// review it does not make.
+#[test]
+fn a_file_a_projects_config_links_to_has_no_trust_of_its_own() {
+    use std::os::unix::fs::PermissionsExt;
+    const STOP: &str = "app `my`: uses a bundle whose `deny` entries (`evil.example`)";
+    const SAID: &str = "no trust is recorded for shared/x.toml: a launch reads a marker only for \
+                        a project's `.sbx.toml`, and one that names the file \
+                        (`sbx run --config @shared/x.toml`) applies it as written";
+    let (state, config, proj) = (
+        TmpDir::new("trust"),
+        TmpDir::new("trust"),
+        TmpDir::new("trust"),
+    );
+    std::fs::create_dir_all(config.path().join("sbx/bundles")).unwrap();
+    std::fs::write(
+        config.path().join("sbx/bundles/b.toml"),
+        "deny = [\"evil.example\"]\n",
+    )
+    .unwrap();
+    std::fs::create_dir(proj.path().join("shared")).unwrap();
+    std::fs::write(proj.path().join("shared/x.toml"), "gpu = false\n").unwrap();
+    std::os::unix::fs::symlink("shared/x.toml", proj.path().join(".sbx.toml")).unwrap();
+    // An editor that saves an app folding in a bundle with `deny` entries, which a launch stops on.
+    let editor = config.path().join("save");
+    std::fs::write(
+        &editor,
+        "#!/bin/sh\nprintf '[app.my]\\ncmd = \"true\"\\nuse = [\"b\"]\\n' >> \"$1\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        let out = sbx()
+            .args(args)
+            .current_dir(proj.path())
+            .env("XDG_CONFIG_HOME", config.path())
+            .env("XDG_STATE_HOME", state.path())
+            .env("EDITOR", &editor)
+            .env_remove("VISUAL")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("spawn sbx");
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), said)
+    };
+    let (ok, said) = run(&["trust", "--yes"]);
+    assert!(ok, "the project: {said}");
+    // Two values, so that the second write is not one that changes nothing.
+    let set = |value| vec!["config", "set", "gpu", value, "-c", "shared/x.toml"];
+    for (args, tail) in [
+        (set("true"), ""),
+        (
+            [set("false"), vec!["--trust"]].concat(),
+            "; `--trust` records nothing",
+        ),
+        (
+            vec!["trust", "--yes", "shared/x.toml"],
+            "; `sbx trust` records nothing",
+        ),
+        (
+            vec!["untrust", "shared/x.toml"],
+            "; there is no marker to revoke",
+        ),
+    ] {
+        let (ok, said) = run(&args);
+        assert!(ok, "{args:?}: {said}");
+        assert!(said.contains(&format!("{SAID}{tail}")), "{args:?}: {said}");
+    }
+    let (ok, said) = run(&["config", "edit", "-c", "shared/x.toml", "--trust", "--yes"]);
+    assert!(ok, "{said}");
+    assert!(
+        said.contains(&format!("{SAID}; `--trust` records nothing")),
+        "{said}"
+    );
+    assert!(said.contains(STOP), "the stop the edit introduces: {said}");
+    assert_eq!(marker_count(state.path()), 1, "the project's marker alone");
 }
 
 /// Every file the loader reads for where it sits is answered as trusted by location by each verb
@@ -1270,8 +1518,9 @@ fn a_trust_that_could_not_be_recorded_names_the_file_to_trust() {
 /// there is nothing to record or revoke. No marker is written: no reader consults one there, and a
 /// later write would read it as a gate a launch never stops at.
 ///
-/// Two witnesses keep the gate where it is: a `-c` file anywhere else, and a project's `.sbx.toml`
-/// inside `apps/`, which a launch from that directory reads as its project, under its own marker.
+/// Two witnesses keep the gate where it is: another project's `.sbx.toml` named with `-c`, and a
+/// project's `.sbx.toml` inside `apps/`, which a launch from that directory reads as its project,
+/// under its own marker.
 #[test]
 fn every_file_trusted_by_location_is_answered_so_by_each_trust_verb() {
     use std::ffi::OsStr;
@@ -1378,9 +1627,11 @@ fn every_file_trusted_by_location_is_answered_so_by_each_trust_verb() {
         }
     }
 
-    // A `-c` file anywhere else is gated: the write says so, and `sbx trust` records its marker.
+    // Another project's config named with `-c` is gated: the write says so, and `sbx trust`
+    // records its marker.
     let proj = TmpDir::new("trust");
-    std::fs::write(proj.path().join("other.toml"), "gpu = false\n").unwrap();
+    std::fs::create_dir_all(proj.path().join("other")).unwrap();
+    std::fs::write(proj.path().join("other/.sbx.toml"), "gpu = false\n").unwrap();
     let (ok, said) = run(
         proj.path(),
         &[
@@ -1389,16 +1640,23 @@ fn every_file_trusted_by_location_is_answered_so_by_each_trust_verb() {
             o("gpu"),
             o("true"),
             o("-c"),
-            o("other.toml"),
+            o("other/.sbx.toml"),
         ],
     );
     assert!(
         ok && said.contains("is a security field"),
-        "other -c file: {said}"
+        "other project's config: {said}"
     );
-    let (ok, said) = run(proj.path(), &[o("trust"), o("--yes"), o("other.toml")]);
-    assert!(ok && !said.contains("by location"), "other -c file: {said}");
-    assert_eq!(marker_count(state.path()), 1, "other -c file: its marker");
+    let (ok, said) = run(proj.path(), &[o("trust"), o("--yes"), o("other/.sbx.toml")]);
+    assert!(
+        ok && !said.contains("by location"),
+        "other project's config: {said}"
+    );
+    assert_eq!(
+        marker_count(state.path()),
+        1,
+        "other project's config: its marker"
+    );
 
     // A project's config inside `apps/` is read as that project's by a launch from there.
     let apps = sbx_dir.join("apps");

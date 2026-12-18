@@ -43,12 +43,12 @@ pub(crate) use grants::{
     Grant, Introduced, Risk, grants, mise_grants, refusals_introduced, sort_grants,
 };
 pub(crate) use load::{
-    FILE_NAME_RULE, Source, apps_using_bundle, bundles, bundles_dir, control_plane_pins,
+    FILE_NAME_RULE, Source, TrustBy, apps_using_bundle, bundles, bundles_dir, control_plane_pins,
     control_plane_root_of, export_profile, is_project_config_file, is_valid_bundle_name,
     is_valid_file_name, load, load_as, load_scoped, net_groups, net_groups_dir, nothing_to_export,
     profile_path, profiles_dir, read_bundle_fragment, read_net_groups_fragment,
-    sbx_control_plane_roots, trusted_by_location, undeclarable_app, undeclarable_apps,
-    undeclared_use, validate_bundle, validate_group_file, validate_profile,
+    sbx_control_plane_roots, trust_by, undeclarable_app, undeclarable_apps, undeclared_use,
+    validate_bundle, validate_group_file, validate_profile,
 };
 pub(crate) use overrides::{CliOverrides, Override};
 /// The command form a bundle's install step is written in. Named here only where a test

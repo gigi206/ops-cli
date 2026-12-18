@@ -306,7 +306,12 @@ trust) exactly as it was. The global config and app profiles are trusted by loca
 a write there needs no trust; a free `env` or `timezone` value needs none either. When the
 global config, a profile, a bundle or an egress group is a link, into a dotfiles checkout
 say, `-c` naming the file it reaches writes that entry: by the entry's rules, under its
-name, and trusted by location, since a launch reads the file through the link.
+name, and trusted by location, since a launch reads the file through the link. No trust is
+recorded for any other file `-c` names, unless it is called `.sbx.toml`: a launch reads a
+[trust marker](../concepts/trust#trusted-by-location-vs-trusted-by-content) only for a
+project's `.sbx.toml`, and one that names the file, as `sbx run --config @<file>` does,
+applies it as written. A security field written to such a file says so, and `--trust`
+there records nothing.
 
 `--trust` blesses the **whole current file**, which is why these four verbs refuse it on
 a file that was never trusted, or that changed since you trusted it. Blessing it would
@@ -320,12 +325,12 @@ shows you what trusting it grants first.
 
 A file you trusted and then hand-edited is refused for the same reason, and says so in its
 own words rather than claiming it is untrusted: the edit is exactly what `--trust` would
-bless unread. The scope decides this, not the verb, so a `-c <file>` target is admitted the
-same way; the exempt ones are those with no marker at all, the global config and the app
-profiles. A file that does not exist yet is written and trusted, since sbx's own write is
-then the whole content.
+bless unread. The scope decides this, not the verb, so a `.sbx.toml` that `-c` names,
+another project's config, is admitted the same way; the exempt ones are those with no
+marker at all: the global config, the app profiles, and any other `-c` file. A file that
+does not exist yet is written and trusted, since sbx's own write is then the whole content.
 
-A project config, or a `-c <file>` target, whose path is not UTF-8 text can record no
+A project config, here or named by `-c`, whose path is not UTF-8 text can record no
 trust, and `sbx trust` refuses that path too. There `--trust` is refused before anything
 is written, by these four verbs and by [`sbx config edit`](#sbx-config-edit) before the
 editor opens, with exit code 1. The refusal names the two ways that work: the same command
@@ -383,7 +388,8 @@ that is not; a file that already matches its approval is re-recorded without a q
 All of this is about a gated file. The global config is trusted by location, exactly as
 it is for the writing verbs above: it carries no marker, so there is none to re-arm and
 none to write, and `--trust` there answers that it is not needed rather than storing
-something nothing reads back.
+something nothing reads back. The same holds of a `-c` file no trust is recorded for, and
+an edit that leaves a security field in one says why.
 
 This is also the one verb whose `--trust` blesses a file that was never trusted, where
 `set`, `add`, `rm` and `unset` refuse. The difference is the review: what is blessed is
