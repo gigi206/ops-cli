@@ -5118,9 +5118,10 @@ fn holds_mode(path: &std::path::Path, mode: &str) -> bool {
 /// command that opens that file, where the rule is added by hand, since a rule verb takes no `-c`.
 /// So for an egress, an exec and a path rule at `-g`, for an app's profile, and for a link whose
 /// file is not there yet, which the editor creates. A bulk drain that would save its answers to a
-/// link is refused before it drains anything. A project's config that is a link and was never
-/// approved is refused for the link, before the trust the write would need, which approving would
-/// not make writable.
+/// link is refused before it drains anything, at `-g` as at the project. A project's config that
+/// is a link and was never approved is refused for the link, before the trust the write would
+/// need, which approving would not make writable; once approved, a drain that would save to it is
+/// refused for the link alone.
 #[test]
 fn a_rule_verb_refuses_a_link_and_names_the_editor_for_the_file_it_leads_to() {
     // The command, the entry that is a link, and what the file it leads to holds, if it is there.
@@ -5185,6 +5186,14 @@ fn a_rule_verb_refuses_a_link_and_names_the_editor_for_the_file_it_leads_to() {
     assert!(
         said.contains("sbx writes no config over a link"),
         "project: {said}"
+    );
+    assert!(fx.run(&["trust", "--yes"]).status.success());
+    let refused = fx.run(&["net", "pending", "allow", "--all", "--save"]);
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(2), "project drain: {said}");
+    assert!(
+        said.contains("sbx writes no config over a link"),
+        "project drain: {said}"
     );
 }
 

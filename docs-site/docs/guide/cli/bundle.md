@@ -98,7 +98,9 @@ location: the deliberate command **is** the consent (an agent inside the cage ca
 it), so there is no prompt.
 
 A name that already exists is refused unless `--force`, and nothing is written when it
-is. An app *profile* handed here is refused too: a bundle carries no `cmd`, so the wrong
+is. A bundle file that is a link is refused, `--force` or not, since the file it leads to
+would stay as it was: remove the link to import there. An app *profile* handed here is
+refused too: a bundle carries no `cmd`, so the wrong
 file is named rather than filed as a toolless bundle.
 
 A forced overwrite is the one import that can lose work, since a declared bundle may carry

@@ -371,7 +371,7 @@ Opens the target file in `$VISUAL` / `$EDITOR` (falling back to `vi`): the way t
 fields `set` does not handle as a single value: [`binds`](../configuration/binds),
 an [allowlist](../configuration/network), [secrets](../configuration/secret), or
 [app](../configuration/apps) tables. An editor writes through a link, so a config that is
-one is edited where it is kept.
+one is edited where it is kept, once the directory it is kept in exists.
 
 A `binds` entry is an absolute host path, bound read-only by default; write it as a
 table `{ path = "/abs/path", mode = "rw" }` to bind it read-write (the cage writes

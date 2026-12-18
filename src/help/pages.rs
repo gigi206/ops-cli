@@ -1596,7 +1596,8 @@ pub(super) const PAGES: &[Page] = &[
             formatting. Creates the file and intermediate tables as needed. A config that is a\n\
             link is not written over, which would leave the file it leads to as it was: the\n\
             write is refused, naming the command that writes that file by name, with -c; so\n\
-            are `sbx config add`, `rm` and `unset`. `sbx config edit` edits through the link.\n\
+            are `sbx config add`, `rm` and `unset`. `sbx config edit` edits through the link,\n\
+            once the directory the link leads into exists.\n\
             \n\
             The value is written in the type the schema expects: `true`/`false` become booleans and\n\
             a bare number becomes an integer, so `set network.stats false` writes a real boolean\n\
@@ -2961,10 +2962,12 @@ pub(super) const PAGES: &[Page] = &[
             reads it. The name comes from the file — its own stem, or `--as <name>` — so one name\n\
             lives in one place; the bytes are copied verbatim, so the author's comments survive.\n\
             Bundles are global-only, and that directory is trusted by location — the deliberate\n\
-            command is the consent (an agent in the cage cannot run it), so there is no prompt. A\n\
-            name that already exists is refused unless `--force`. A bundle that would grant egress or\n\
-            a credential is named after the import — inspect it with `sbx bundle <name>` before an app\n\
-            uses it. An imported bundle is INERT until an app names it in `use`. An app *profile* is a\n\
+            command is the consent (an agent in the cage cannot run it), so there is no prompt.\n\
+            A name that already exists is refused unless `--force`, and a bundle file that is a\n\
+            link is refused either way, since the file it leads to would stay as it was: remove\n\
+            the link to import there. A bundle that would grant egress or a credential is named\n\
+            after the import — inspect it with `sbx bundle <name>` before an app uses it. An\n\
+            imported bundle is INERT until an app names it in `use`. An app *profile* is a\n\
             different artifact, and one handed here is refused: import it with `sbx app import`.\n\
             \n\
             A forced overwrite keeps the file it replaced beside it as `<name>.toml.replaced`, and\n\
@@ -3035,10 +3038,12 @@ pub(super) const PAGES: &[Page] = &[
             reads it. The name comes from the file — its own stem, or `--as <name>` — and the bytes\n\
             are copied verbatim, so the author's comments survive. Groups are global-only, and that\n\
             directory is trusted by location — the deliberate command is the consent (an agent in the\n\
-            cage cannot run it), so there is no prompt. A name that already exists is refused unless\n\
-            `--force`. A group carrying an entry that will not resolve (a malformed or nested one) is\n\
-            flagged after the import — inspect it with `sbx net groups <name>`. Imported groups are\n\
-            inert until referenced by a `[network]` allow/deny with `@<name>`.\n\
+            cage cannot run it), so there is no prompt. A name that already exists is refused\n\
+            unless `--force`, and a group file that is a link is refused either way, since the\n\
+            file it leads to would stay as it was: remove the link to import there. A group\n\
+            carrying an entry that will not resolve (a malformed or nested one) is flagged after\n\
+            the import — inspect it with `sbx net groups <name>`. Imported groups are inert\n\
+            until referenced by a `[network]` allow/deny with `@<name>`.\n\
             \n\
             A forced overwrite keeps the file it replaced beside it as `<name>.toml.replaced`, and\n\
             names both what the incoming group no longer declares and what it declares on top.",

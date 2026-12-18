@@ -95,15 +95,20 @@ fn app_run(args: &[OsString]) -> ExitCode {
 
 /// Refuse a learning run of the app `name` that would end on a config its rules cannot be written
 /// to, before the app is launched: the session would have to be run again to learn the same thing.
-/// A preview writes nothing, so it is held to neither check. The file the rules land in may not be
-/// a link, whatever the scope ([`crate::precheck_rule_file`]); a project config must also pass the
-/// trust gate ([`precheck_local_save`]), which a profile, trusted by location, is not held to.
+/// A preview writes nothing, so it is held to neither check ([`learning_writable`]).
 fn precheck_learning(learn: &Learning, name: &str) -> Result<(), ExitCode> {
     if learn.dry_run {
         return Ok(());
     }
-    let cwd = config_cwd()?;
-    if let Err((code, msg)) = crate::precheck_rule_file(&learn.scope, Some(name), &cwd) {
+    learning_writable(learn, name, &config_cwd()?)
+}
+
+/// Whether the rules a learning run of the app `name` from `cwd` teaches can be written. The file
+/// they land in may not be a link, whatever the scope ([`crate::precheck_rule_file`]); a project
+/// config must also pass the trust gate ([`precheck_local_save`]), which a profile, trusted by
+/// location, is not held to.
+fn learning_writable(learn: &Learning, name: &str, cwd: &Path) -> Result<(), ExitCode> {
+    if let Err((code, msg)) = crate::precheck_rule_file(&learn.scope, Some(name), cwd) {
         diag::error(&format!("sbx: {msg}"));
         diag::hint(
             "       the app was not launched, since what it taught could not be written: \
@@ -114,7 +119,7 @@ fn precheck_learning(learn: &Learning, name: &str) -> Result<(), ExitCode> {
     if !matches!(learn.scope, config::manage::Scope::Local) {
         return Ok(());
     }
-    precheck_local_save(&cwd).map_err(|(code, msg)| {
+    precheck_local_save(cwd).map_err(|(code, msg)| {
         diag::error(&format!("sbx: {msg}"));
         diag::hint(
             "       the app was not launched, since what it taught could not be written: `-g` \
@@ -3322,7 +3327,8 @@ mod tests {
 
     /// A learning run whose rules would land in a config that is a link is refused before the app
     /// is launched, at `-g` as at the project: the write that ends the run would be refused, and
-    /// the run would have to be made again. A preview writes nothing, and is not held to it.
+    /// the run would have to be made again. A preview writes nothing, and is not held to it. The
+    /// project's config is approved, so that only its link can refuse it.
     #[test]
     fn a_learning_run_onto_a_linked_profile_is_refused_before_it_launches() {
         use crate::testutil::{EnvVar, TmpDir, env_lock};
@@ -3350,6 +3356,31 @@ mod tests {
         assert!(
             precheck_learning(&learn(true), "x").is_ok(),
             "a preview writes nothing"
+        );
+
+        let (state, project) = (TmpDir::new(), TmpDir::new());
+        let _state = EnvVar::set("XDG_STATE_HOME", state.path());
+        let store = trust::default_store_dir().unwrap();
+        let path = project.join(config::PROJECT_CONFIG);
+        let local = Learning {
+            net: None,
+            proc: None,
+            scope: config::manage::Scope::Local,
+            dry_run: false,
+        };
+        std::fs::write(&path, "gpu = false\n").unwrap();
+        trust::trust(&store, &path).unwrap();
+        assert!(
+            learning_writable(&local, "x", project.path()).is_ok(),
+            "an approved project config"
+        );
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(project.join("shared.toml"), "gpu = false\n").unwrap();
+        std::os::unix::fs::symlink("shared.toml", &path).unwrap();
+        trust::trust(&store, &path).unwrap();
+        assert!(
+            learning_writable(&local, "x", project.path()).is_err(),
+            "the project's config is a link"
         );
     }
 

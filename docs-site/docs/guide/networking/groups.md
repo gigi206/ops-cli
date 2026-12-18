@@ -149,7 +149,8 @@ reads as an option. Nor is it `.sbx`: a `.sbx.toml` is a project's config wherev
 group is read from it. That directory is trusted by location,
 so the deliberate command *is* the consent, an agent inside a cage cannot run it, and
 there is no interactive prompt. A name that already exists is **refused** unless
-`--force`. A group carrying an entry that will not resolve (malformed or nested) is
+`--force`, and a group file that is a link is refused either way, since the file it leads
+to would stay as it was: remove the link to import there. A group carrying an entry that will not resolve (malformed or nested) is
 flagged after the import; inspect it with `sbx net groups <name>`.
 
 A forced overwrite is the one import that can lose work, since a declared group may carry
