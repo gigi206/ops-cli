@@ -306,7 +306,10 @@ fn admit_config_write(
 /// follow it would fail, and the two ways the trust gate's refusal names, `sbx trust` and `sbx
 /// config edit --trust`, refuse such a path too. Checked before anything is written, and before an
 /// editor opens. Code `1`, as the rule verbs' refusal of the same path is
-/// ([`crate::refuse_an_untrustable_local_config`]), and it names the scope that works.
+/// ([`crate::refuse_an_untrustable_local_config`]). It names the two ways that work: the same
+/// command without `--trust`, which a removal or a free field needs, and `--global` for a security
+/// field, which a project file there never applies; `--global` alone would remove nothing from the
+/// project's file.
 fn refuse_an_untrustable_path(verb: &str, path: &Path) -> Result<(), ExitCode> {
     if trust::records_trust_for(path) {
         return Ok(());
@@ -316,7 +319,10 @@ fn refuse_an_untrustable_path(verb: &str, path: &Path) -> Result<(), ExitCode> {
         diag::visible_path(path),
         trust::NO_TRUST_FOR_PATH
     ));
-    diag::hint("       use --global instead, whose files are trusted by location");
+    diag::hint(
+        "       without `--trust` it goes through and applies what an untrusted file does; a \
+         security field applies only from --global",
+    );
     Err(ExitCode::FAILURE)
 }
 

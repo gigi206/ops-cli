@@ -152,8 +152,8 @@ fn mise_section(mise: Option<&config::view::MiseView>, pal: &style::Palette) -> 
 
 /// The tools that mise file declares — parsed only. Every tool waits on the file's trust, `mise`'s
 /// verdict; a non-`nix:` tool is then equipped in-cage unless `network = "none"` prevents the
-/// fetch; a malformed `nix:` token is shown so it is not silently absent, and so is a mise file that
-/// cannot be read, whose tools are unknown rather than none.
+/// fetch; a malformed `nix:` token is shown so it is not silently absent, and so is a mise file
+/// that cannot be read, whose tools are unknown rather than none.
 fn tools_section(
     tools: &config::view::ToolsView,
     mise: Option<&config::view::MiseView>,

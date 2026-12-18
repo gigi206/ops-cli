@@ -5042,10 +5042,12 @@ fn config_set_a_security_field_on_an_untrusted_project_is_noted_and_withheld() {
 
 /// A project config, or a `-c <file>` target, whose path is not valid UTF-8 can hold no trust, so
 /// `--trust` there is refused before anything is written: by the four key-writing verbs, whether a
-/// config is there yet or not, and by `config edit` before the editor opens. Each refusal names
-/// `--global` rather than `sbx trust` or `sbx config edit --trust`, which refuse that path too, and
-/// a write or an edit without `--trust` that leaves a security field says it never applies there
-/// rather than sending the user to `sbx trust`.
+/// config is there yet or not, and by `config edit` before the editor opens. Each refusal names the
+/// two ways that work, the same command without `--trust` and `--global` for a security field,
+/// rather than `sbx trust` or `sbx config edit --trust`, which refuse that path too: `--global`
+/// alone would do nothing for a removal from the project's file. A write or an edit without
+/// `--trust` that leaves a security field says it never applies there rather than sending the user
+/// to `sbx trust`.
 #[test]
 fn a_trusted_write_where_no_trust_can_be_recorded_is_refused_before_it_writes() {
     use std::os::unix::ffi::OsStrExt as _;
@@ -5098,6 +5100,7 @@ fn a_trusted_write_where_no_trust_can_be_recorded_is_refused_before_it_writes() 
             let err = String::from_utf8_lossy(&out.stderr);
             (out.status.code() != Some(1)
                 || !err.contains("not valid UTF-8")
+                || !err.contains("without `--trust`")
                 || !err.contains("--global")
                 || err.contains("sbx trust")
                 || err.contains("config edit --trust"))
