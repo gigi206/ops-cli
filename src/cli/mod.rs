@@ -1982,9 +1982,9 @@ mod tests {
     /// Whether `path`'s page names `verb`, as a subcommand of its own or in an option row.
     ///
     /// Both count, because both are how this CLI documents a subcommand: most get a page, and a
-    /// family whose verbs are one line each is described on its parent instead (`proc pending
-    /// deny`). An option row's key is human grammar, so it is matched word by word —
-    /// `allow <id> | deny <id>` names two verbs on one row.
+    /// family whose verbs are one line each may be described on its parent instead. An option
+    /// row's key is human grammar, so it is matched word by word — `allow <id> | deny <id>`
+    /// would name two verbs on one row.
     fn page_names_verb(path: &[String], verb: &str) -> bool {
         let refs: Vec<&str> = path.iter().map(String::as_str).collect();
         let verb = crate::help::canonical(&refs, verb);
@@ -2025,8 +2025,6 @@ mod tests {
         // table rather than to a floor. Every command the table gives children to is dispatched by
         // something, so a family the scan walked past — a dispatcher written to a new idiom — is a
         // family with subcommand pages and no head, and says so here instead of being skipped.
-        // (One dispatcher is *not* covered by this, `proc pending`, whose verbs live in its
-        // option rows rather than in pages of their own.)
         // A page of length one has the root for a parent, and the root dispatches it: dropping
         // those was how the root stayed outside its own population.
         let mut parents: Vec<Vec<String>> = crate::help::all_paths()

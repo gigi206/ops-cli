@@ -329,6 +329,38 @@ fn each_storage_verb_has_a_page_of_its_own() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// `proc pending allow` and `deny` each have a page of its own: `help` reaches it, so does `--help`
+/// behind the verb and behind its id, and the refusal of a second id quotes the verb's synopsis.
+#[test]
+fn each_proc_pending_verb_has_a_page_of_its_own() {
+    let mut wrong = Vec::new();
+    for verb in ["allow", "deny"] {
+        let head = format!("sbx proc pending {verb} \u{2014} ");
+        for words in [
+            &["help", "proc", "pending", verb][..],
+            &["proc", "pending", verb, "--help"],
+            &["proc", "pending", verb, "999999.1", "--help"],
+        ] {
+            let out = sbx(words);
+            let said = String::from_utf8_lossy(&out.stdout);
+            if !out.status.success() || !said.lines().next().is_some_and(|l| l.starts_with(&head)) {
+                wrong.push(format!(
+                    "{words:?} does not show the `{verb}` page:\n{said}"
+                ));
+            }
+        }
+        let out = sbx(&["proc", "pending", verb, "999999.1", "extra"]);
+        let said = String::from_utf8_lossy(&out.stderr);
+        let usage = format!("usage: sbx proc pending {verb} <id>\n");
+        if out.status.code() != Some(2) || !said.contains(&usage) {
+            wrong.push(format!(
+                "a second id behind `{verb}` does not quote its synopsis:\n{said}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn a_help_flag_after_a_subcommand_path_does_not_run_the_command() {
     // `sbx session stop --all --help` is help for stop, not an attempt to stop a session

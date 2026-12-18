@@ -541,7 +541,7 @@ fn proc_pending_answer(args: &[OsString], allow: bool) -> ExitCode {
         ));
         diag::hint(&format!(
             "       usage: {}",
-            help::synopsis_of(&["proc", "pending"])
+            help::synopsis_of(&["proc", "pending", if allow { "allow" } else { "deny" }])
         ));
         return ExitCode::from(2);
     }

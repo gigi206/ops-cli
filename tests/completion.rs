@@ -237,6 +237,37 @@ fn each_storage_verb_completes_its_own_flags() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// `proc pending` offers its two verbs beside its own flag, and behind either verb the listing's
+/// `--json` is not offered: the verb takes an id and refuses every other word.
+#[test]
+fn each_proc_pending_verb_completes_its_own_words() {
+    let names = |args: &[&str]| -> Vec<String> {
+        let mut argv = vec!["__complete", "--"];
+        argv.extend_from_slice(args);
+        let mut offered: Vec<String> = stdout_of(&sbx(&argv))
+            .lines()
+            .filter_map(|l| l.split('\t').next().map(str::to_string))
+            .collect();
+        offered.sort();
+        offered
+    };
+    let mut wrong = Vec::new();
+    for (line, want) in [
+        (
+            &["proc", "pending", ""][..],
+            &["--help", "--json", "allow", "deny"][..],
+        ),
+        (&["proc", "pending", "allow", "--"], &["--help"]),
+        (&["proc", "pending", "deny", "--"], &["--help"]),
+    ] {
+        let offered = names(line);
+        if offered != want {
+            wrong.push(format!("behind {line:?}: {offered:?}, not {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn the_oracle_narrows_as_the_path_deepens() {
     let names = |args: &[&str]| -> Vec<String> {

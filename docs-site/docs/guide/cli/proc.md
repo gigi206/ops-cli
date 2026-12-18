@@ -174,7 +174,9 @@ that stopped something.
 ## `pending`
 
 ```
-sbx proc pending [allow|deny <id>] [--json]
+sbx proc pending [--json]
+sbx proc pending allow <id>
+sbx proc pending deny <id>
 ```
 
 `--json` on the listing emits each parked `execve` as an object carrying the `id` that

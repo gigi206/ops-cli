@@ -565,31 +565,45 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["proc", "pending"],
-        synopsis: "sbx proc pending [allow|deny <id>] [--json]",
+        synopsis: "sbx proc pending [--json] | sbx proc pending allow|deny <id>",
         summary: "list and decide the execs an ask-mode session has parked",
-        options: &[
-            (
-                "--json",
-                "emit the parked execs as JSON, each with the id `pending allow|deny` takes",
-            ),
-            (
-                "(none)",
-                "list every parked exec — `<session-pid>.<notif-id>`, cage pid, wait time, and path",
-            ),
-            (
-                "allow <id> | deny <id>",
-                "decide one parked exec by its `<session-pid>.<notif-id>` id",
-            ),
-            (
-                "allow <pid>.* | deny <pid>.*",
-                "decide every parked exec in session `<pid>` at once",
-            ),
-        ],
-        details: "Under `[proc] mode = \"ask\"`, an exec matching neither the `allow` nor `deny` list is\n\
-            parked — the process blocks in the syscall — awaiting a decision. `sbx proc pending` lists\n\
-            the parked execs across the live sessions; `allow <id>` lets one run, `deny <id>` refuses\n\
-            it (EPERM, never running). A parked exec not decided within the ask timeout is auto-denied\n\
-            (fail-closed), so a process tree never hangs on a stalled decision.",
+        options: &[(
+            "--json",
+            "emit the parked execs as JSON, each with the id `pending allow|deny` takes",
+        )],
+        details: "Under `[proc] mode = \"ask\"`, an exec matching neither the `allow` nor `deny`\n\
+            list is parked — the process blocks in the syscall — awaiting a decision. With no\n\
+            verb, lists the parked execs across the live sessions, each with its\n\
+            `<session-pid>.<notif-id>` id, the cage pid, how long it has waited, and its path;\n\
+            `allow <id>` lets one run, `deny <id>` refuses it (EPERM, never running). A parked\n\
+            exec not decided within the ask timeout is auto-denied (fail-closed), so a process\n\
+            tree never hangs on a stalled decision.",
+    },
+    Page {
+        path: &["proc", "pending", "allow"],
+        synopsis: "sbx proc pending allow <id>",
+        summary: "let a parked exec run",
+        options: &[(
+            "<id>",
+            "the parked exec, `<session-pid>.<notif-id>` as `sbx proc pending` lists it, or \
+             `<session-pid>.*` for every exec parked in that session",
+        )],
+        details: "The parked exec continues as if no rule had stopped it. The answer is for that\n\
+            exec alone and writes nothing: `sbx proc allow` writes a rule. An id the session no\n\
+            longer holds, decided already or auto-denied at the ask timeout, is refused.",
+    },
+    Page {
+        path: &["proc", "pending", "deny"],
+        synopsis: "sbx proc pending deny <id>",
+        summary: "refuse a parked exec (EPERM, never running)",
+        options: &[(
+            "<id>",
+            "the parked exec, `<session-pid>.<notif-id>` as `sbx proc pending` lists it, or \
+             `<session-pid>.*` for every exec parked in that session",
+        )],
+        details: "The parked exec fails with EPERM and never runs. The answer is for that exec\n\
+            alone and writes nothing: `sbx proc deny` writes a rule. An id the session no longer\n\
+            holds, decided already or auto-denied at the ask timeout, is refused.",
     },
     Page {
         path: &["proc", "allow"],

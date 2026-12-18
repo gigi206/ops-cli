@@ -773,7 +773,7 @@ fn global_config_file() -> Option<PathBuf> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Operand {
     /// A word the grammar itself names — `bash` on the completion page, a target of
-    /// `upgrade`, the `allow` of `proc pending`.
+    /// `upgrade`.
     Literal(String),
     /// A metavariable (`<id>`, `<name>…`, `[name]`) whose value vocabulary the page
     /// decides. A repeated one (`<id>...`, `<name>…`) is also every position after its own.
@@ -782,10 +782,10 @@ enum Operand {
 
 /// The operand forms of a page: each one way its rows let the words after the command path
 /// run. A row led by a word is a form of its own for each `|` alternative it writes, since
-/// what follows depends on that word: `proc pending` takes one id after `allow` or `deny`, and
-/// `completion` nothing after `bash`. The rows of nothing but values are
-/// the successive positions of a single form, as `config set` documents `<key>` and
-/// `<value>` on two rows. A flag row, the `--` row, and a row of prose add nothing.
+/// what follows depends on that word: `completion` takes nothing after `bash`. The rows of
+/// nothing but values are the successive positions of a single form, as `config set`
+/// documents `<key>` and `<value>` on two rows. A flag row, the `--` row, and a row of prose
+/// add nothing.
 ///
 /// A bare literal row is a form whether or not another row also names a value: a page that
 /// documents `list` on one row and `rm <id>...` on the next takes both words at that position,
@@ -985,7 +985,7 @@ fn config_key_verb(path: &[&str]) -> Option<config::manage::KeyVerb> {
 /// The two planes park apart and number apart, so an id read from one names nothing in the other.
 fn pending_kind(path: &[&str]) -> Option<ValueKind> {
     match path {
-        ["proc", "pending"] => Some(ValueKind::PendingExecs),
+        ["proc", "pending", "allow" | "deny"] => Some(ValueKind::PendingExecs),
         ["net", "pending", "allow" | "deny"] => Some(ValueKind::PendingRequests),
         _ => None,
     }
@@ -1144,14 +1144,13 @@ fn cursor_value_kind(path: &[&str], before: &[String]) -> Option<ValueKind> {
             _ => {}
         }
     }
-    // The words the forms lead with are the vocabulary of their position: the `allow`/`deny`
-    // of `proc pending`, `bash`/`zsh`. Reading past them would
-    // answer with the value *behind* them — a parked id where only a verb is accepted.
+    // The words the forms lead with are the vocabulary of their position: `bash`/`zsh`, the
+    // targets of `upgrade`. Reading past them would answer with the value *behind* them, where
+    // only one of those words is accepted.
     if !words.is_empty() {
         return Some(ValueKind::Literal(words));
     }
-    // Where two forms reach a position with a value each — `proc pending` writes `<id>` and
-    // `<pid>.*` after `allow` — they name one vocabulary, which
+    // Where two forms reach a position with a value each, they name one vocabulary, which
     // `the_forms_that_meet_at_a_position_agree_on_what_it_takes` holds across the table.
     let name = value?;
     let kind = kind_of_metavar(name, path);
@@ -1922,34 +1921,35 @@ mod tests {
     }
 
     #[test]
-    fn a_verb_written_as_an_option_row_is_offered_at_the_position_it_fills() {
-        // `proc pending` documents its verbs as an option row (`allow <id> | deny <id>`) rather
-        // than as pages of their own. Those words are the only ones its first position accepts —
-        // `sbx proc pending` refuses every other operand — so reading past them answered a
-        // position that takes a verb with the value behind it, and the verbs themselves could
-        // never be completed.
-        assert_eq!(names_at(&["proc", "pending"], ""), ["allow", "deny"]);
-        // Behind the verb, the value it takes is what the next position offers.
-        assert_eq!(
-            cursor_value_kind(&["proc", "pending"], &words(&["allow"])),
-            Some(ValueKind::PendingExecs)
-        );
+    fn a_word_written_as_an_option_row_is_offered_at_the_position_it_fills() {
+        // `completion` documents the shells it takes as option rows (`bash`, `zsh`) rather than
+        // as values. Those words are the only ones its position accepts, so they are what the
+        // position offers.
+        assert_eq!(names_at(&["completion"], ""), ["bash", "zsh"]);
+        // A word that takes nothing behind it leaves nothing to offer there.
+        assert_eq!(cursor_value_kind(&["completion"], &words(&["bash"])), None);
     }
 
     #[test]
     fn what_follows_a_verb_is_what_that_verb_takes() {
-        // A verb's row says what comes after it, and only after it: `proc pending allow` takes one
-        // id. Read as a single sequence, the rows offered a second parked id behind `allow`,
-        // which takes exactly one.
+        // `proc pending allow` and `deny` take one parked id each, from the exec queue rather
+        // than the session registry their `<id>` would mean elsewhere, and nothing after it.
+        for verb in ["allow", "deny"] {
+            assert_eq!(
+                cursor_value_kind(&["proc", "pending", verb], &words(&[])),
+                Some(ValueKind::PendingExecs),
+                "behind `proc pending {verb}`"
+            );
+        }
         assert_eq!(
-            cursor_value_kind(&["proc", "pending"], &words(&["allow", "1.2"])),
+            cursor_value_kind(&["proc", "pending", "allow"], &words(&["1.2"])),
             None
         );
         assert_eq!(
-            cursor_value_kind(&["proc", "pending"], &words(&["deny", "1.*"])),
+            cursor_value_kind(&["proc", "pending", "deny"], &words(&["1.*"])),
             None
         );
-        // A word no row leads with fits none of them, so nothing stands behind it either.
+        // The listing takes no operand, so a word behind it is offered nothing.
         assert_eq!(
             cursor_value_kind(&["proc", "pending"], &words(&["allw"])),
             None
