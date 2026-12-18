@@ -5040,6 +5040,144 @@ fn config_set_a_security_field_on_an_untrusted_project_is_noted_and_withheld() {
     );
 }
 
+/// A project config, or a `-c <file>` target, whose path is not valid UTF-8 can hold no trust, so
+/// `--trust` there is refused before anything is written: by the four key-writing verbs, whether a
+/// config is there yet or not, and by `config edit` before the editor opens. Each refusal names
+/// `--global` rather than `sbx trust` or `sbx config edit --trust`, which refuse that path too, and
+/// a write or an edit without `--trust` that leaves a security field says it never applies there
+/// rather than sending the user to `sbx trust`.
+#[test]
+fn a_trusted_write_where_no_trust_can_be_recorded_is_refused_before_it_writes() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let fx = Project::new("cfg");
+    let fresh = fx.proj.path().join(std::ffi::OsStr::from_bytes(b"p\xff"));
+    let configured = fx.proj.path().join(std::ffi::OsStr::from_bytes(b"p\xfe"));
+    let elsewhere = fx.proj.path().join(std::ffi::OsStr::from_bytes(b"d\xfc"));
+    for dir in [&fresh, &configured, &elsewhere] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let config = "[env]\nA = \"1\"\n\n[fs]\ndeny = [\"x\"]\n";
+    std::fs::write(configured.join(".sbx.toml"), config).unwrap();
+    // An editor that leaves a mark when it runs: the refusal must come before it opens. It is run
+    // from a directory under the project, so it is named, and leaves its mark, one level up.
+    let editor = format!(".{}", fx.stage_editor("#!/bin/sh\n: > ../editor-opened\n"));
+    let opened = fx.proj.path().join("editor-opened");
+
+    let set = ["config", "set", "network.stats", "false", "--trust"];
+    let add = ["config", "add", "fs.deny", "y", "--trust"];
+    let rm = ["config", "rm", "fs.deny", "x", "--trust"];
+    let unset = ["config", "unset", "env.A", "--trust"];
+    let edit = ["config", "edit", "--trust", "--yes"];
+    let mut outs = Vec::new();
+    for (dir, place) in [
+        (&fresh, "in a fresh project"),
+        (&configured, "beside a config"),
+    ] {
+        for args in [&set[..], &add[..], &rm[..], &unset[..]] {
+            outs.push((format!("{args:?} {place}"), fx.run_in(dir, args)));
+        }
+        let out = fx
+            .cmd_in(dir, &edit)
+            .env_remove("VISUAL")
+            .env("EDITOR", &editor)
+            .output()
+            .expect("spawn sbx");
+        outs.push((format!("{edit:?} {place}"), out));
+    }
+    let target = elsewhere.join("x.toml");
+    let out = fx
+        .cmd(&set)
+        .arg("-c")
+        .arg(&target)
+        .output()
+        .expect("spawn sbx");
+    outs.push((format!("{set:?} -c <file>"), out));
+    let failed: Vec<String> = outs
+        .iter()
+        .filter_map(|(what, out)| {
+            let err = String::from_utf8_lossy(&out.stderr);
+            (out.status.code() != Some(1)
+                || !err.contains("not valid UTF-8")
+                || !err.contains("--global")
+                || err.contains("sbx trust")
+                || err.contains("config edit --trust"))
+            .then(|| format!("{what}: exit {:?}\n{err}", out.status.code()))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert!(
+        !fresh.join(".sbx.toml").exists() && !target.exists(),
+        "a config was written where no trust can be recorded"
+    );
+    assert_eq!(
+        std::fs::read_to_string(configured.join(".sbx.toml")).unwrap(),
+        config,
+        "the config was changed where no trust can be recorded"
+    );
+    assert!(!opened.exists(), "the editor opened before the refusal");
+
+    // Without `--trust` the write goes through, and a security field says it never applies there.
+    let out = fx.run_in(&configured, &["config", "set", "network.stats", "false"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success()
+            && err.contains("never applies")
+            && err.contains("--global")
+            && !err.contains("sbx trust"),
+        "exit {:?}\n{err}",
+        out.status.code()
+    );
+    // And `config edit` without `--trust` opens the editor there as anywhere else, then says the
+    // same of the security field the file now holds.
+    let out = fx
+        .cmd_in(&configured, &["config", "edit"])
+        .env_remove("VISUAL")
+        .env("EDITOR", &editor)
+        .output()
+        .expect("spawn sbx");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success()
+            && opened.exists()
+            && err.contains("never apply")
+            && err.contains("--global")
+            && !err.contains("sbx trust"),
+        "exit {:?}\n{err}",
+        out.status.code()
+    );
+    // Where trust can be recorded, the note still sends the user to `sbx trust`.
+    let out = fx.run(&["config", "set", "network.stats", "false"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && err.contains("sbx trust") && !err.contains("never applies"),
+        "exit {:?}\n{err}",
+        out.status.code()
+    );
+
+    // A global config is trusted by location, so a path of its that is not valid UTF-8 refuses
+    // nothing: `--trust` there is only noted as not needed.
+    let home = fx.proj.path().join(std::ffi::OsStr::from_bytes(b"c\xfd"));
+    std::fs::create_dir(&home).unwrap();
+    for args in [
+        &["config", "set", "timezone", "UTC", "-g", "--trust"][..],
+        &["config", "edit", "-g", "--trust", "--yes"][..],
+    ] {
+        let out = fx
+            .cmd_in(&configured, args)
+            .env("XDG_CONFIG_HOME", &home)
+            .env_remove("VISUAL")
+            .env("EDITOR", "true")
+            .output()
+            .expect("spawn sbx");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && err.contains("trusted by location"),
+            "{args:?}: exit {:?}\n{err}",
+            out.status.code()
+        );
+    }
+}
+
 #[test]
 fn config_path_reports_the_target_file_per_scope() {
     let fx = Project::new("cfg");

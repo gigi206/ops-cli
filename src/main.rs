@@ -1254,9 +1254,10 @@ fn refuse_an_untrustable_local_config(path: &Path) -> Result<(), (u8, String)> {
     Err((
         1,
         format!(
-            "{}: sbx records no trust for a path that is not valid UTF-8, so what a `--local` \
-             write adds there would never take effect — use --global instead",
-            diag::visible_path(path)
+            "{}: {}, so what a `--local` write adds there would never take effect — use \
+             --global instead",
+            diag::visible_path(path),
+            trust::NO_TRUST_FOR_PATH
         ),
     ))
 }

@@ -950,6 +950,10 @@ pub(crate) fn records_trust_for(config_path: &Path) -> bool {
     canonical_string(config_path).is_some()
 }
 
+/// Why [`records_trust_for`] answers no, in the words each verb that refuses or warns on it uses.
+pub(crate) const NO_TRUST_FOR_PATH: &str =
+    "sbx records no trust for a path that is not valid UTF-8";
+
 /// The canonical location of the config file at `config_path`, which [`canonical_string`] keys a
 /// trust marker on. Kept as a path, so a name that is not UTF-8 reaches a caller whole.
 ///

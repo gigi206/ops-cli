@@ -228,6 +228,9 @@ fn admit_config_write(
     if !gated {
         return Ok((false, trust::TrustInputs::new(), None));
     }
+    if trust_flag {
+        refuse_an_untrustable_path(verb, path)?;
+    }
     // No store means no marker can be read and none can be written: `--trust` cannot bless anything,
     // which `report_write_trust` says in its own words. Nothing to admit.
     let Some(dir) = store_dir else {
@@ -296,6 +299,25 @@ fn admit_config_write(
     }
     let admission = trust_flag.then(|| config::manage::admit_write(path, read));
     Ok((state == trust::TrustState::Trusted, mise, admission))
+}
+
+/// Refuse `--trust` on a gated config at `path` when sbx records no trust for that path, one that
+/// is not valid UTF-8 ([`trust::records_trust_for`]): the write would land, the trust that must
+/// follow it would fail, and the two ways the trust gate's refusal names, `sbx trust` and `sbx
+/// config edit --trust`, refuse such a path too. Checked before anything is written, and before an
+/// editor opens. Code `1`, as the rule verbs' refusal of the same path is
+/// ([`crate::refuse_an_untrustable_local_config`]), and it names the scope that works.
+fn refuse_an_untrustable_path(verb: &str, path: &Path) -> Result<(), ExitCode> {
+    if trust::records_trust_for(path) {
+        return Ok(());
+    }
+    diag::error(&format!(
+        "sbx: config {verb}: {}: {}, so `--trust` cannot bless it; nothing was written",
+        diag::visible_path(path),
+        trust::NO_TRUST_FOR_PATH
+    ));
+    diag::hint("       use --global instead, whose files are trusted by location");
+    Err(ExitCode::FAILURE)
 }
 
 /// The file a key-taking verb reads on a line naming `scope` and `app`, and the table its keys are
@@ -1100,6 +1122,14 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // `--trust` where no trust can be recorded is refused before the editor opens, as the
+    // key-writing verbs refuse it before they write: what the edit saved could never be blessed.
+    if trust_flag
+        && scope_is_gated(&scope)
+        && let Err(code) = refuse_an_untrustable_path("edit", &path)
+    {
+        return code;
+    }
     // The file as each diagnostic below names it: a line break in it is written out.
     let shown = diag::visible_path(&path);
     let word = config::manage::path_word(&path);
@@ -1308,10 +1338,20 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
         }
     } else if holds_security_fields(&path) {
         // The note `set` gives a security field it writes to an untrusted file, for the state the
-        // editor leaves: fields that apply only once the file is trusted.
-        diag::note(&format!(
-            "{shown} holds security fields; they apply only once it is trusted (`sbx trust {word}`)"
-        ));
+        // editor leaves: fields that apply only once the file is trusted, or, where no trust can be
+        // recorded, never.
+        if trust::records_trust_for(&path) {
+            diag::note(&format!(
+                "{shown} holds security fields; they apply only once it is trusted \
+                 (`sbx trust {word}`)"
+            ));
+        } else {
+            diag::note(&format!(
+                "{shown} holds security fields, and they never apply from it: {}; use --global \
+                 instead",
+                trust::NO_TRUST_FOR_PATH
+            ));
+        }
     }
     ExitCode::SUCCESS
 }
@@ -1395,11 +1435,21 @@ fn report_write_trust(
             "       a launch stops until you run `sbx trust {word}`, which shows what changed"
         ));
     } else if trust_note_applies(key, ignored) {
-        diag::note(&format!(
-            "`{}` is a security field; it applies only once {shown} is trusted \
-             (`sbx trust {word}`)",
-            diag::visible(key)
-        ));
+        // Where no trust can be recorded, `sbx trust` refuses too: the field never applies there.
+        if trust::records_trust_for(path) {
+            diag::note(&format!(
+                "`{}` is a security field; it applies only once {shown} is trusted \
+                 (`sbx trust {word}`)",
+                diag::visible(key)
+            ));
+        } else {
+            diag::note(&format!(
+                "`{}` is a security field, and it never applies from {shown}: {}; use --global \
+                 instead",
+                diag::visible(key),
+                trust::NO_TRUST_FOR_PATH
+            ));
+        }
     }
     ExitCode::SUCCESS
 }

@@ -322,8 +322,14 @@ same way; the exempt ones are those with no marker at all, the global config and
 profiles. A file that does not exist yet is written and trusted, since sbx's own write is
 then the whole content.
 
+A project config, or a `-c <file>` target, whose path is not UTF-8 text can record no
+trust, and `sbx trust` refuses that path too. There `--trust` is refused before anything is written, by these four verbs and
+by [`sbx config edit`](#sbx-config-edit) before the editor opens, with exit code 1 and
+`--global` named instead.
+
 Without `--trust` nothing changes: the write goes through, and a security key is reported
-as applying only once the file is trusted.
+as applying only once the file is trusted, or, where its path is not UTF-8 text, as never
+applying from it.
 
 A write that would leave the layer unparseable is refused and the file is left
 byte-for-byte alone. This is fail-closed on purpose: a committed invalid layer is dropped
