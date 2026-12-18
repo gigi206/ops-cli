@@ -434,12 +434,7 @@ pub(crate) enum ToolUpgrade {
 /// cannot collide on a shared name. Named in one place because two readers depend on it agreeing —
 /// the reconciliation in [`provision`] and the out-links it writes afterwards.
 fn tool_roots_dir(layout: &Layout, id: &str) -> PathBuf {
-    layout
-        .data_dir()
-        .join("gcroots")
-        .join("projects")
-        .join(id)
-        .join(TOOL_ROOTS)
+    super::packages::project_roots_dir(&layout.data_dir().join("gcroots"), id).join(TOOL_ROOTS)
 }
 
 /// The name of [`tool_roots_dir`] in the project's gcroot directory, which no `[packages]` entry

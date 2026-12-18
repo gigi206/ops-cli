@@ -1122,13 +1122,9 @@ fn build_pinned(
 ) -> io::Result<(PathBuf, PathBuf)> {
     let system = super::current_system();
     let expr = kind.derivation_expr(ctx.nixpkgs, &system, name, url, hash, decor);
-    let gcroot = ctx
-        .layout
-        .data_dir()
-        .join("gcroots")
-        .join("projects")
-        .join(project_id)
-        .join(format!("{}-{name}", kind.name()));
+    let gcroot =
+        super::packages::project_roots_dir(&ctx.layout.data_dir().join("gcroots"), project_id)
+            .join(format!("{}-{name}", kind.name()));
     let logical = store::provision_expr(ctx.nix, ctx.layout, &gcroot, &expr, name, "bin")?;
     Ok((logical.join("bin"), logical))
 }

@@ -92,6 +92,20 @@ pub(crate) fn withheld(packages: &[Package]) -> Vec<String> {
         .collect()
 }
 
+/// The directory under sbx's `<data>/gcroots` (`data_gcroots`) that holds one directory of
+/// package roots per project tree ([`project_roots_dir`]).
+pub(crate) fn all_project_roots(data_gcroots: &Path) -> PathBuf {
+    data_gcroots.join("projects")
+}
+
+/// The directory of the project tree `id` under sbx's `<data>/gcroots` (`data_gcroots`): the
+/// out-links its host-provisioned packages root their builds at ([`gcroot_name`]), and the
+/// directory of its `nix:` mise tools ([`super::nixhub::TOOL_ROOTS`]). Named in one place because
+/// the provisioners that write it and the gc and inspection passes that read it must agree.
+pub(crate) fn project_roots_dir(data_gcroots: &Path, id: &str) -> PathBuf {
+    all_project_roots(data_gcroots).join(id)
+}
+
 /// Provision every admitted package into sbx's store against `nixpkgs`, rooting
 /// each under the project's identity so housekeeping can later reclaim a project's
 /// tools with the rest of its runtime. Returns the `bin` directories to prepend to
@@ -116,7 +130,7 @@ pub(crate) fn provision(
 
     refuse_shared_roots(&admitted)?;
     let id = super::binds::project_runtime_id(project)?;
-    let gcroots = layout.data_dir().join("gcroots").join("projects").join(&id);
+    let gcroots = project_roots_dir(&layout.data_dir().join("gcroots"), &id);
     // A `flake:` package builds host-side into the shared store like a `nix:` one (built once,
     // content-addressed → a second project is a cache hit; seeded per project). The pin selects the
     // immutable build target — the locked ref when `flake-packages.lock` pins it, else the declared

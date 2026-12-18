@@ -173,7 +173,7 @@ pub(crate) fn prune_project_package_roots(
     current: &BTreeSet<String>,
     prune: bool,
 ) -> Vec<PathBuf> {
-    let dir = data_gcroots.join("projects").join(id);
+    let dir = super::packages::project_roots_dir(data_gcroots, id);
     let entries = match std::fs::read_dir(&dir) {
         Ok(e) => e,
         Err(_) => return Vec::new(),
@@ -306,13 +306,9 @@ pub(crate) fn project_keep_roots(
         }
         Ok(())
     };
-    add_targets(data_gcroots.join("projects").join(id))?;
-    add_targets(
-        data_gcroots
-            .join("projects")
-            .join(id)
-            .join(super::nixhub::TOOL_ROOTS),
-    )?;
+    let project = super::packages::project_roots_dir(data_gcroots, id);
+    add_targets(project.clone())?;
+    add_targets(project.join(super::nixhub::TOOL_ROOTS))?;
     for family in ["base", "gui", "gpu", "audio"] {
         for rev in base_revs {
             add_targets(data_gcroots.join(family).join(rev))?;
@@ -2787,7 +2783,7 @@ pub(crate) fn prune_shared_gcroots(
 
     // Per-project roots: stale once the project's runtime tree is gone (the dead-tree reaper removes
     // the tree but not these shared-store roots, so they are reclaimed here).
-    if let Ok(entries) = std::fs::read_dir(gcroots_dir.join("projects")) {
+    if let Ok(entries) = std::fs::read_dir(super::packages::all_project_roots(gcroots_dir)) {
         for entry in entries.flatten() {
             if projects_dir.join(entry.file_name()).exists() {
                 continue; // the project still exists — keep its tools rooted

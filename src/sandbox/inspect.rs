@@ -688,7 +688,7 @@ pub(crate) fn store_built_here_against(
 /// Read-only; an absent gcroot dir is simply no roots. One that cannot be read whole is an error
 /// naming it: a short list would report built packages as not built.
 pub(crate) fn gcroot_names(data_dir: &Path, tree_id: &str) -> io::Result<Vec<String>> {
-    let dir = data_dir.join("gcroots").join("projects").join(tree_id);
+    let dir = super::packages::project_roots_dir(&data_dir.join("gcroots"), tree_id);
     let unread = |e: io::Error| {
         io::Error::new(
             e.kind(),
@@ -735,7 +735,7 @@ pub(crate) fn nix_built_trees(data_dir: &Path, name: &str) -> io::Result<Vec<Str
     {
         return Ok(Vec::new());
     }
-    let projects = data_dir.join("gcroots").join("projects");
+    let projects = super::packages::all_project_roots(&data_dir.join("gcroots"));
     let unread = |dir: &Path, e: io::Error| {
         io::Error::new(
             e.kind(),
