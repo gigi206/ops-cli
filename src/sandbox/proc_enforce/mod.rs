@@ -1150,7 +1150,7 @@ fn exec_head(
             // absence is believed.
             match e {
                 libc::ENOENT | libc::ENOTDIR => {
-                    open_lens::probe_from_the_cage_root(pid, dirfd, path).ok_or(e)
+                    open_lens::probe_from_the_cage_root(pid, dirfd, path, 0).ok_or(e)
                 }
                 e => Err(e),
             }

@@ -6645,6 +6645,7 @@ fn an_open_behind_an_absolute_link_is_asked_of_the_cage_before_it_is_refused() {
          mkdir {cage_word}/behind\n\
          printf 'ordinary content\\n' > {cage_word}/behind/file.txt\n\
          ln -s {cage_word}/behind {cage_word}/x\n\
+         ln -s file.txt {cage_word}/behind/alias\n\
          echo $$ > {}\n\
          exec sleep 30\n",
         sh_word(&pid_file)
@@ -6699,10 +6700,18 @@ fn an_open_behind_an_absolute_link_is_asked_of_the_cage_before_it_is_refused() {
             )
         })
     };
+    // What `O_NOFOLLOW` asks of the same names: whether the last component is itself a link.
+    let links = ["behind/file.txt", "x/file.txt", "x", "x/alias", "x/absent"]
+        .map(|name| ends_on_a_link(pid, libc::AT_FDCWD, &format!("{cage_dir}/{name}")));
     drop(cage);
     assert!(
         gone_within_a_second(pid),
         "the cage's `sleep` outlived its teardown"
+    );
+    assert_eq!(
+        links,
+        [Ok(false), Ok(false), Ok(true), Ok(true), Err(libc::ENOENT)],
+        "a link on the way is followed inside the cage, and the last component is not"
     );
 
     let at = |name: &str| {

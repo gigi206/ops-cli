@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use super::cagepath::{caller_umask, open_target_path};
 use super::notify::{notif_id_valid, notif_of, respond_errno, respond_with_fd};
-use super::open_lens::{OpenLens, errno_describes_the_file, vouched_probe};
+use super::open_lens::{OpenLens, ends_on_a_link, errno_describes_the_file, vouched_probe};
 use super::target::{open_flags, open_mode, open_resolve};
 
 /// Serve one allowed open from the descriptor the supervisor already holds, rather than letting the
@@ -104,7 +104,7 @@ pub(super) fn serve_open(
     // `/proc/self/fd/<n>` is itself a link, so the flag cannot ride into the reopen. It is decided
     // here instead, against the same path, and answered the way the kernel would have.
     //
-    // The final component's **type** is what settles it, asked with `lstat`. Asking instead whether
+    // The final component's **type** is what settles it ([`ends_on_a_link`]). Asking instead whether
     // an `O_PATH | O_NOFOLLOW` open fails answers nothing: `open(2)` is explicit that the pair
     // *succeeds* on a symlink and hands back a descriptor referring to the link itself, so the one
     // case this guard exists to catch took the success path and the cage was served the probe —
@@ -123,22 +123,22 @@ pub(super) fn serve_open(
         if flags & libc::O_PATH != 0 {
             return false;
         }
-        let target = open_target_path(req.pid, dirfd, path);
-        match std::fs::symlink_metadata(&target) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+        match ends_on_a_link(req.pid, dirfd, path) {
+            Ok(true) => {
                 respond_errno(notif_fd, req.id, libc::ELOOP);
                 return true;
             }
-            Ok(_) => {}
+            Ok(false) => {}
             // The path no longer resolves from here — the race above, when the cage moved it since
             // the probe. An errno about the file (`ENOENT`, `EACCES`) is then the one the cage's own
             // walk would meet; anything else is answered `ELOOP`, the stricter of the two. Neither
             // serves an inode this call did not establish.
             Err(e) => {
-                let errno = e
-                    .raw_os_error()
-                    .filter(|&e| errno_describes_the_file(e))
-                    .unwrap_or(libc::ELOOP);
+                let errno = if errno_describes_the_file(e) {
+                    e
+                } else {
+                    libc::ELOOP
+                };
                 respond_errno(notif_fd, req.id, errno);
                 return true;
             }

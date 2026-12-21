@@ -16,7 +16,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::cagepath::{
-    CageTarget, cage_absolute, cage_spelling, cage_target, open_held, proc_self_behind_a_link,
+    CageTarget, cage_absolute, cage_spelling, cage_target, open_held, open_target_path,
+    proc_self_behind_a_link,
 };
 use super::notify::{notif_of, respond_continue, respond_errno};
 use super::open_serve::{Creation, serve_creation, serve_open};
@@ -460,6 +461,16 @@ static OPENAT2_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 ///
 /// Returns the errno the cage's own open would have met, so the caller has an answer either way.
 pub(super) fn probe_in_cage_root(pid: u32, absolute: &Path) -> Result<libc::c_int, libc::c_int> {
+    open_in_cage_root(pid, absolute, 0)
+}
+
+/// [`probe_in_cage_root`] with `more` beside its flags: `O_NOFOLLOW` for the final component itself
+/// rather than what a link there leads to.
+fn open_in_cage_root(
+    pid: u32,
+    absolute: &Path,
+    more: libc::c_int,
+) -> Result<libc::c_int, libc::c_int> {
     use std::os::unix::ffi::OsStrExt;
     if OPENAT2_UNAVAILABLE.load(Ordering::Relaxed) {
         return Err(libc::ENOSYS);
@@ -490,7 +501,7 @@ pub(super) fn probe_in_cage_root(pid: u32, absolute: &Path) -> Result<libc::c_in
     // SAFETY: `open_how` is three `u64`s, so all-zero is a valid value — and the value the kernel
     // reads as "unset" for the fields this call leaves alone.
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+    how.flags = (libc::O_PATH | libc::O_CLOEXEC | more) as u64;
     how.resolve = libc::RESOLVE_IN_ROOT;
     // A `..` in a scoped walk is answered `EAGAIN` while renames or mounts land on the host, and
     // the walk is made again for a while rather than that answer taken for what the cage's own walk
@@ -753,10 +764,13 @@ pub(crate) fn open_probe(target: &Path) -> Result<std::fs::File, libc::c_int> {
 /// ([`cage_absolute`]): a link with an absolute target misleads a walk that starts at the caller's
 /// working directory exactly as one that starts at its root. A base the cage cannot name keeps the
 /// first answer.
+///
+/// `more` is added to the flags of the walk, as in [`open_in_cage_root`].
 pub(super) fn probe_from_the_cage_root(
     pid: u32,
     dirfd: libc::c_int,
     path: &str,
+    more: libc::c_int,
 ) -> Option<std::fs::File> {
     use std::os::unix::io::FromRawFd;
     // A relative path is walked from where the cage stands, named as the cage names it.
@@ -764,9 +778,29 @@ pub(super) fn probe_from_the_cage_root(
     // `self` and `thread-self` are answered with whoever performs the lookup, so they are named
     // outright here as they are everywhere else a cage's spelling is walked from outside it.
     let named = cage_spelling(pid, libc::AT_FDCWD, &absolute).ok()?;
-    let fd = probe_in_cage_root(pid, Path::new(named.as_ref())).ok()?;
+    let fd = open_in_cage_root(pid, Path::new(named.as_ref()), more).ok()?;
     // SAFETY: fd is a fresh owned descriptor; the File takes sole ownership and closes it.
     Some(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Whether the final component of a path the cage wrote is itself a symbolic link, which is what
+/// `O_NOFOLLOW` asks, or the errno of a walk that found nothing there.
+///
+/// Asked from inside the cage's root first, for the reason [`probe_from_the_cage_root`] gives: a walk
+/// from out here leaves the cage's mounts at the first link whose target begins with `/`, and answers
+/// about whatever the host holds under that name. A path that walk cannot take, through a `/proc`
+/// link that jumps elsewhere for one, is asked of the path spelled for this process instead.
+pub(super) fn ends_on_a_link(
+    pid: u32,
+    dirfd: libc::c_int,
+    path: &str,
+) -> Result<bool, libc::c_int> {
+    let meta = match probe_from_the_cage_root(pid, dirfd, path, libc::O_NOFOLLOW) {
+        Some(found) => found.metadata(),
+        None => std::fs::symlink_metadata(open_target_path(pid, dirfd, path)),
+    };
+    meta.map(|m| m.file_type().is_symlink())
+        .map_err(|e| e.raw_os_error().unwrap_or(libc::ELOOP))
 }
 
 /// Decide one notified open: does the file it names carry a configured shape?
@@ -805,7 +839,7 @@ pub(super) fn open_is_refused(
                 .and_then(|reached| probe_and_vouch(&lens.mounts, pid, &reached).ok());
             // And, failing that, the walk the cage's own kernel takes: a name this process could
             // not reach is not yet a name the cage cannot open.
-            match behind_a_link.or_else(|| probe_from_the_cage_root(pid, dirfd, path)) {
+            match behind_a_link.or_else(|| probe_from_the_cage_root(pid, dirfd, path, 0)) {
                 Some(probe) => probe,
                 // The first answer, not a later one: each of those was a guess at what the path
                 // meant, and a guess that led nowhere says nothing about the open.
