@@ -88,17 +88,17 @@ fn parse_upgrade_args(args: &[OsString]) -> ParsedArgs {
             // `--project <path>`: the value is the next argument, kept as a raw `OsString` so a
             // non-UTF-8 path survives.
             Some("--project") => {
-                let Some(val) = args.get(i + 1) else {
-                    return ParsedArgs::Error(
-                        "sbx: upgrade: --project needs a directory path.".into(),
-                    );
-                };
+                let val =
+                    match crate::cli::option_os(args.get(i + 1), "--project", "a directory path") {
+                        Ok(val) => val,
+                        Err(why) => return ParsedArgs::Error(format!("sbx: upgrade: {why}")),
+                    };
                 if project.is_some() {
                     return ParsedArgs::Error(
                         "sbx: upgrade: --project given more than once.".into(),
                     );
                 }
-                project = Some(val.clone());
+                project = Some(val.to_os_string());
                 i += 2;
             }
             // `--project=<path>`: the value is inline (UTF-8 only; use the space form for a

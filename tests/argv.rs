@@ -413,6 +413,8 @@ fn an_option_is_never_taken_as_another_options_value() {
     }
 }
 
+        &["upgrade", "--project", "--dry-run"],
+        &["storage", "status", "--image", "--json"],
 /// A name that names nothing (an app, a plugin, a bundle, a group, a session) is a usage error, and
 /// a usage error exits 2, as `exit-codes.md` says. The verbs disagreed: the same "no app named"
 /// left `config show --app` and `app show` at 1 and `test net --app` and `app upgrade` at 2, so a

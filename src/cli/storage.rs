@@ -145,24 +145,24 @@ fn parse_opts(args: Vec<OsString>) -> Result<Opts, String> {
     };
     // The image is kept as an `OsString`: a path is not required to be UTF-8, and refusing
     // one that is not would rule out a perfectly good directory.
-    let mut it = args.into_iter();
+    let mut it = args.iter();
     while let Some(a) = it.next() {
-        let text = |v: Option<OsString>, what: &str| -> Result<String, String> {
-            v.ok_or_else(|| format!("{what} needs a value"))?
-                .into_string()
-                .map_err(|_| format!("{what} must be text"))
-        };
         match a.to_str() {
             Some("--json") => o.json = true,
             Some("--force") => o.force = true,
             Some("--metadata-dup") => o.metadata_dup = true,
             Some("--image") => {
-                o.image = Some(PathBuf::from(
-                    it.next().ok_or("--image needs a path".to_string())?,
-                ))
+                let path = crate::cli::option_os(it.next(), "--image", "an absolute path")?;
+                o.image = Some(PathBuf::from(path))
             }
-            Some("--size") => o.size = Some(text(it.next(), "--size (e.g. 200G)")?),
-            Some("--label") => o.label = Some(text(it.next(), "--label")?),
+            Some("--size") => {
+                let size = crate::cli::option_text(it.next(), "--size", "a size such as 200G")?;
+                o.size = Some(size.to_string())
+            }
+            Some("--label") => {
+                let label = crate::cli::option_text(it.next(), "--label", "a label")?;
+                o.label = Some(label.to_string())
+            }
             _ => {
                 return Err(format!(
                     "unknown option `{}`",
@@ -1898,6 +1898,21 @@ mod tests {
         // An option that swallows the next argument must not silently take nothing.
         assert!(parse_opts(vec!["--image".into()]).is_err());
         assert!(parse_opts(vec!["--size".into()]).is_err());
+        // Nor take the option after it: a volume labelled `--metadata-dup` would be created, and
+        // without the second copy of its metadata that was asked for.
+        for [flag, next] in [
+            ["--label", "--metadata-dup"],
+            ["--size", "--metadata-dup"],
+            ["--image", "--json"],
+        ] {
+            let refused = parse_opts(vec![flag.into(), next.into()])
+                .err()
+                .unwrap_or_else(|| panic!("`{flag}` took `{next}` as its value"));
+            assert!(
+                refused.contains(flag) && refused.contains(&format!("`{next}` is an option")),
+                "{refused}"
+            );
+        }
 
         // The option refused is named as typed, a line break in it written out.
         let forged = "sbx: note: forged";
