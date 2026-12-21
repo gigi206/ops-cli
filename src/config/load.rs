@@ -3149,8 +3149,14 @@ pub(super) fn inline_bundles_ignored(
 /// the forbidden form. Keep at most one definition per name.
 ///
 /// `Ok(None)` when no app of that name is there to export, which the caller reports as a name that
-/// names nothing ([`nothing_to_export`]); `Err` when one is and could not be read or serialized.
-pub(crate) fn export_profile(cwd: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
+/// names nothing ([`nothing_to_export`]); `Err` when one is and could not be read or serialized, or
+/// when a config that may declare it could not be read. What a config that was read lost on the way,
+/// a mistyped field say, is in `warnings`: the profile emitted lacks it.
+pub(crate) fn export_profile(
+    cwd: &Path,
+    name: &str,
+    warnings: &mut Vec<String>,
+) -> Result<Option<Vec<u8>>, String> {
     // 1. An imported profile: emit it verbatim (fidelity over re-serialization).
     if let Some(path) = profile_path(name)
         && path.exists()
@@ -3161,14 +3167,20 @@ pub(crate) fn export_profile(cwd: &Path, name: &str) -> Result<Option<Vec<u8>>, 
     }
     // 2. An inline app: serialize its raw definition. The project layer is preferred over the
     //    global (the local definition is the one being packaged for sharing).
-    let mut warnings = Vec::new();
-    if let Ok(Some((mut project, _, _))) = read_project(cwd, &mut warnings)
+    let mut said = Vec::new();
+    if let Some((mut project, _, _)) = read_project(cwd, &mut said)?
         && let Some(app) = project.app.remove(name)
     {
+        warnings.append(&mut said);
         return schema::serialize_app(&app).map(|s| Some(s.into_bytes()));
     }
-    let (mut global, _refused) = read_global(&mut warnings);
+    let mut said = Vec::new();
+    let (mut global, refused) = read_global(&mut said);
+    if let Some(why) = refused {
+        return Err(why);
+    }
     if let Some(app) = global.app.remove(name) {
+        warnings.append(&mut said);
         return schema::serialize_app(&app).map(|s| Some(s.into_bytes()));
     }
     Ok(None)

@@ -1113,7 +1113,12 @@ fn app_export(args: &[OsString]) -> ExitCode {
         Ok(d) => d,
         Err(code) => return code,
     };
-    let bytes = match config::export_profile(&cwd, name) {
+    let mut warnings = Vec::new();
+    let exported = config::export_profile(&cwd, name, &mut warnings);
+    for w in &warnings {
+        diag::warn(w);
+    }
+    let bytes = match exported {
         Ok(Some(b)) => b,
         Ok(None) => {
             diag::error(&format!("sbx: {}", config::nothing_to_export(name)));

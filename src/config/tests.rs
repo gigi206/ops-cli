@@ -16764,6 +16764,44 @@ fn a_file_an_entry_link_leads_to_is_that_entry_before_it_exists() {
     );
 }
 
+/// An export looks for an inline app in the project's config, then in the global one. One that
+/// cannot be read may declare the app, so it is named rather than taken for a config without it; one
+/// that is read short of a mistyped field says so, since the profile emitted lacks it.
+#[test]
+fn an_export_names_the_config_it_could_not_read() {
+    use crate::testutil::{EnvVar, TmpDir, env_lock};
+    let _lock = env_lock();
+    let (cfg_home, state, proj) = (TmpDir::new(), TmpDir::new(), TmpDir::new());
+    let _cfg = EnvVar::set("XDG_CONFIG_HOME", cfg_home.path());
+    let _state = EnvVar::set("XDG_STATE_HOME", state.path());
+    let sbx = cfg_home.path().join("sbx");
+    std::fs::create_dir_all(&sbx).unwrap();
+    let app = "[app.demo]\ncmd = \"x\"\n";
+    let project = proj.path().join(PROJECT_CONFIG);
+    let mut said = Vec::new();
+
+    std::fs::write(&project, format!("{app}[env\n")).unwrap();
+    std::fs::write(sbx.join(GLOBAL_CONFIG), app).unwrap();
+    let err = export_profile(proj.path(), "demo", &mut said).unwrap_err();
+    assert!(err.contains(PROJECT_CONFIG), "{err}");
+
+    std::fs::remove_file(&project).unwrap();
+    std::fs::write(sbx.join(GLOBAL_CONFIG), format!("{app}[env\n")).unwrap();
+    let err = export_profile(proj.path(), "demo", &mut said).unwrap_err();
+    assert!(err.contains(GLOBAL_CONFIG), "{err}");
+    assert_eq!(said, Vec::<String>::new());
+
+    std::fs::write(&project, format!("{app}[app.demo.env]\nA = 5\n")).unwrap();
+    let exported = export_profile(proj.path(), "demo", &mut said)
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8(exported).unwrap().contains("\"x\""));
+    assert!(
+        said.iter().any(|w| w.contains("app.demo.env.A")),
+        "{said:?}"
+    );
+}
+
 /// A `.sbx.toml` is a project's config wherever it sits: one in `apps/`, `bundles/` or
 /// `net-groups/` is read as no profile, bundle or group, and with nothing said of it, since nothing
 /// is wrong with it. It is a layer to the verbs that write it, and not trusted by location. A
@@ -16831,7 +16869,9 @@ fn a_project_config_beside_the_profiles_is_no_profile_bundle_or_group() {
         "{:?}",
         r.apps[".sbx"].refusals
     );
-    let exported = export_profile(proj.path(), ".sbx").unwrap().unwrap();
+    let exported = export_profile(proj.path(), ".sbx", &mut Vec::new())
+        .unwrap()
+        .unwrap();
     assert!(String::from_utf8(exported).unwrap().contains("\"y\""));
 
     std::fs::write(
