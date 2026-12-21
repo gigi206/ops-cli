@@ -244,6 +244,21 @@ fn a_build_cage_cannot_see_the_project() {
     };
     std::fs::copy(&busybox, rootfs.join("bin/busybox")).unwrap();
     std::os::unix::fs::symlink("busybox", rootfs.join("bin/sh")).unwrap();
+    // The image holds this binary alone, so a busybox linked against the host's libraries finds no
+    // loader there and no command would run, whatever the build cage shows.
+    let alone = std::process::Command::new(&bwrap)
+        .args(["--unshare-user", "--ro-bind"])
+        .arg(&rootfs)
+        .args(["/", "--", "/bin/sh", "-c", "true"])
+        .output()
+        .expect("spawn bwrap");
+    if !alone.status.success() {
+        skip_incapable!(
+            "skipping the build isolation check: need a statically linked busybox ({})",
+            String::from_utf8_lossy(&alone.stderr).trim()
+        );
+        return;
+    }
 
     let ca = tmp.join("ca.crt");
     std::fs::write(&ca, b"").unwrap();
