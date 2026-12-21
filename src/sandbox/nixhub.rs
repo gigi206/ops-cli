@@ -325,7 +325,7 @@ pub(crate) fn provision(
         .join(TOOLS_LOCK);
     let roots = tool_roots_dir(layout, &id);
 
-    let mut lock = ResolutionLock::read(&lock_path);
+    let mut lock = ResolutionLock::read(&lock_path)?;
     let mut bins = Vec::with_capacity(declared.nix.len());
     let mut tool_roots = Vec::with_capacity(declared.nix.len());
     for tool in &declared.nix {
@@ -351,7 +351,7 @@ pub(crate) fn provision(
                     &lock_path,
                     &crate::store::waiting_for_writer("the tools lock"),
                 )?;
-                let mut disk = ResolutionLock::read(&lock_path);
+                let mut disk = ResolutionLock::read(&lock_path)?;
                 disk.insert(&tool.pkg, &tool.version, system, &pin);
                 disk.write(&lock_path)?;
                 pin
@@ -508,7 +508,7 @@ pub(crate) fn upgrade_tools(
         .join("projects")
         .join(&id)
         .join(TOOLS_LOCK);
-    let mut lock = ResolutionLock::read(&lock_path);
+    let mut lock = ResolutionLock::read(&lock_path)?;
     let mut outcomes = Vec::new();
     // What this roll decided, to apply to the lock as it reads at the end: the resolutions above
     // reach the network, and a launch may pin another tool meanwhile.
@@ -594,7 +594,7 @@ pub(crate) fn upgrade_tools(
             &lock_path,
             &crate::store::waiting_for_writer("the tools lock"),
         )?;
-        let mut disk = ResolutionLock::read(&lock_path);
+        let mut disk = ResolutionLock::read(&lock_path)?;
         let kept = store::prune_unchanged(&mut disk.entries, stale);
         outcomes.retain(|o| {
             !matches!(o, ToolUpgrade::Pruned { pkg, request }
@@ -650,34 +650,47 @@ struct ResolutionLock {
 
 impl ResolutionLock {
     /// Read the lock, skipping any malformed line so a corrupt entry self-heals by being
-    /// re-resolved rather than trusted. An absent file is an empty lock. Each line is
+    /// re-resolved rather than trusted. An absent file is an empty lock; one that is there and
+    /// cannot be read is an error, because reading it as empty would resolve every tool again from
+    /// the network and write the answers over the pins it holds. Each line is
     /// `<pkg>\t<version>\t<system>\t<commit>\t<attr>\t<resolved-version>`, every field
     /// validated before it is trusted to flow back into a flake reference.
-    fn read(path: &Path) -> Self {
+    fn read(path: &Path) -> io::Result<Self> {
         let mut entries = BTreeMap::new();
-        if let Ok(text) = std::fs::read_to_string(path) {
-            for line in text.lines() {
-                if let [pkg, version, system, commit, attr, resolved] =
-                    line.split('\t').collect::<Vec<_>>()[..]
-                    && is_valid_pkg(pkg)
-                    && is_valid_version(version)
-                    && is_valid_system(system)
-                    && is_commit(commit)
-                    && crate::config::is_valid_attr(attr)
-                    && is_valid_version(resolved)
-                {
-                    entries.insert(
-                        (pkg.to_string(), version.to_string(), system.to_string()),
-                        Pin {
-                            commit: commit.to_string(),
-                            attr: attr.to_string(),
-                            version: resolved.to_string(),
-                        },
-                    );
-                }
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self { entries }),
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "cannot read the lock {}: {e}",
+                        crate::diag::visible_path(path)
+                    ),
+                ));
+            }
+        };
+        for line in text.lines() {
+            if let [pkg, version, system, commit, attr, resolved] =
+                line.split('\t').collect::<Vec<_>>()[..]
+                && is_valid_pkg(pkg)
+                && is_valid_version(version)
+                && is_valid_system(system)
+                && is_commit(commit)
+                && crate::config::is_valid_attr(attr)
+                && is_valid_version(resolved)
+            {
+                entries.insert(
+                    (pkg.to_string(), version.to_string(), system.to_string()),
+                    Pin {
+                        commit: commit.to_string(),
+                        attr: attr.to_string(),
+                        version: resolved.to_string(),
+                    },
+                );
             }
         }
-        Self { entries }
+        Ok(Self { entries })
     }
 
     /// The cached pin for a request, if any.
@@ -1372,7 +1385,7 @@ mod tests {
             .join("projects")
             .join(&id)
             .join(TOOLS_LOCK);
-        let mut seed = ResolutionLock::read(Path::new("/nonexistent-seed"));
+        let mut seed = ResolutionLock::read(Path::new("/nonexistent-seed")).unwrap();
         let pin = Pin {
             commit: "a".repeat(40),
             attr: "x".to_string(),
@@ -1392,6 +1405,7 @@ mod tests {
         .expect("the roll runs");
         assert!(
             ResolutionLock::read(&lock_path)
+                .unwrap()
                 .get("hello", "2.12", &system)
                 .is_some(),
             "a pin of a tool the file may declare was pruned"
@@ -1851,9 +1865,20 @@ mod tests {
         let dir = TmpDir::new();
         let path = dir.join("tools.lock");
 
+        // A lock that is there and cannot be read is not an empty one: its pins would be resolved
+        // again, and written over.
+        std::fs::write(&path, b"jq\tlatest\tx86_64-linux\t\xff\n").unwrap();
+        let refused = ResolutionLock::read(&path)
+            .err()
+            .expect("a lock that is no text was read as an empty one")
+            .to_string();
+        assert!(refused.contains("tools.lock"), "{refused}");
+        std::fs::remove_file(&path).unwrap();
+
         // an absent lock is empty
         assert!(
             ResolutionLock::read(&path)
+                .unwrap()
                 .get("jq", "latest", "x86_64-linux")
                 .is_none()
         );
@@ -1864,16 +1889,19 @@ mod tests {
             attr: "jq".into(),
             version: "1.7".into(),
         };
-        let mut lock = ResolutionLock::read(&path);
+        let mut lock = ResolutionLock::read(&path).unwrap();
         lock.insert("jq", "latest", "x86_64-linux", &pin);
         lock.write(&path).unwrap();
         assert_eq!(
-            ResolutionLock::read(&path).get("jq", "latest", "x86_64-linux"),
+            ResolutionLock::read(&path)
+                .unwrap()
+                .get("jq", "latest", "x86_64-linux"),
             Some(pin)
         );
         // the version request is part of the key, so a different one is a miss
         assert!(
             ResolutionLock::read(&path)
+                .unwrap()
                 .get("jq", "1.6", "x86_64-linux")
                 .is_none()
         );
@@ -1882,6 +1910,7 @@ mod tests {
         std::fs::write(&path, "jq\tlatest\tx86_64-linux\tNOTHEX\tjq\t1.7\n").unwrap();
         assert!(
             ResolutionLock::read(&path)
+                .unwrap()
                 .get("jq", "latest", "x86_64-linux")
                 .is_none()
         );
@@ -2072,7 +2101,7 @@ mod resolve_tests {
             attr: "x".to_string(),
             version: v.to_string(),
         };
-        let mut seed = ResolutionLock::read(Path::new("/nonexistent-seed"));
+        let mut seed = ResolutionLock::read(Path::new("/nonexistent-seed")).unwrap();
         seed.insert("jq", "1.7.1", &system, &pin("1.7.1")); // exact-locked → Unchanged, no query
         seed.insert("ripgrep", "latest", &system, &pin("14.1.0")); // floating-locked → Failed, kept
         seed.insert("oldtool", "1.0", &system, &pin("1.0")); // not declared → Pruned
@@ -2162,7 +2191,7 @@ mod resolve_tests {
         );
 
         // The persisted lock reflects the same decisions.
-        let after = ResolutionLock::read(&lock_path);
+        let after = ResolutionLock::read(&lock_path).unwrap();
         assert!(
             after.get("jq", "1.7.1", &system).is_some(),
             "the declared current-system tool stays"
@@ -2209,7 +2238,7 @@ mod resolve_tests {
             attr: "x".to_string(),
             version: v.to_string(),
         };
-        let mut seed = ResolutionLock::read(Path::new("/nonexistent-seed"));
+        let mut seed = ResolutionLock::read(Path::new("/nonexistent-seed")).unwrap();
         seed.insert("ripgrep", "latest", &system, &pin("14.1.0"));
         seed.insert("oldtool", "1.0", &system, &pin("1.0"));
         seed.write(&lock_path).expect("seed the lock");
@@ -2237,13 +2266,13 @@ mod resolve_tests {
         {
             let _writing =
                 store::hold_lock_for_write(&layout, &lock_path, &|_| {}).expect("the guard");
-            let mut theirs = ResolutionLock::read(&lock_path);
+            let mut theirs = ResolutionLock::read(&lock_path).unwrap();
             theirs.insert("jq", "1.7.1", &system, &pin("1.7.1"));
             theirs.write(&lock_path).expect("the launch's write");
         }
         roll.join().unwrap().expect("the roll");
 
-        let after = ResolutionLock::read(&lock_path);
+        let after = ResolutionLock::read(&lock_path).unwrap();
         assert!(
             after.get("jq", "1.7.1", &system).is_some(),
             "the launch's pin survives the roll"
@@ -2278,7 +2307,7 @@ mod resolve_tests {
             attr: "x".to_string(),
             version: "1.0".to_string(),
         };
-        let mut seed = ResolutionLock::read(Path::new("/nonexistent-seed"));
+        let mut seed = ResolutionLock::read(Path::new("/nonexistent-seed")).unwrap();
         seed.insert("ripgrep", "latest", &system, &pin('a'));
         seed.insert("oldtool", "1.0", &system, &pin('a'));
         seed.write(&lock_path).expect("seed the lock");
@@ -2306,14 +2335,16 @@ mod resolve_tests {
         {
             let _writing =
                 store::hold_lock_for_write(&layout, &lock_path, &|_| {}).expect("the guard");
-            let mut theirs = ResolutionLock::read(&lock_path);
+            let mut theirs = ResolutionLock::read(&lock_path).unwrap();
             theirs.insert("oldtool", "1.0", &system, &pin('b'));
             theirs.write(&lock_path).expect("the launch's write");
         }
         let outcomes = roll.join().unwrap().expect("the roll");
 
         assert_eq!(
-            ResolutionLock::read(&lock_path).get("oldtool", "1.0", &system),
+            ResolutionLock::read(&lock_path)
+                .unwrap()
+                .get("oldtool", "1.0", &system),
             Some(pin('b')),
             "the launch's newer pin survives the roll that read the tool as stale"
         );
