@@ -433,6 +433,35 @@ fn mise_package_groups_covers_the_baseline_and_each_app_generically() {
     );
 }
 
+/// A dry run installs nothing, so the cage it asks mise a question in is built from a configuration
+/// with nothing left that building it would run, build or install. A declared operation counts: the
+/// cage's preparation fills the tool pool of every task there is.
+#[test]
+fn a_dry_runs_cage_is_left_nothing_to_install() {
+    let mut cfg = crate::testutil::resolved_channels(None, None);
+    let mut task = crate::testutil::task_spec();
+    task.packages = vec!["jq".to_string()];
+    cfg.tasks = vec![task];
+    cfg.provisions = vec![crate::config::BundleProvision {
+        bundle: "steps".to_string(),
+        argv: vec!["true".to_string()],
+    }];
+    let service = crate::config::ServiceSpec {
+        argv: vec!["dbus-daemon".to_string()],
+        enable: Vec::new(),
+        ready: None,
+    };
+    cfg.service.insert("bus".to_string(), service);
+    cfg.packages = vec![nix_pkg("jq", "jq"), mise_pkg("foo", "aqua:foo", true)];
+
+    let asked = question_only(cfg);
+    assert!(asked.tasks.is_empty(), "{:?}", asked.tasks);
+    assert!(asked.provisions.is_empty(), "{:?}", asked.provisions);
+    assert!(asked.service.is_empty(), "{:?}", asked.service);
+    let kept: Vec<&str> = asked.packages.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(kept, ["foo"], "the exemptions are read off the mise ones");
+}
+
 /// The declared operations' tool pool is the project's: a roll narrowed to one app leaves it alone,
 /// as it leaves the project baseline, and a project whose tasks declare no tool has none to roll.
 #[test]

@@ -272,16 +272,12 @@ pub(crate) fn upgrade_project_tools(
         };
         let mut cfg = cfg;
         cfg.warnings.clear();
-        // A dry run asks one question of mise, so what runs before a launch's command (the
-        // bundles' install steps, the app's services, the equip lanes) has no place in its cage,
-        // nor do the packages the host would build for a command that never runs. A real roll
-        // keeps the cage its launch gets: a tool it installs may need one of those packages (a
-        // `cargo:` tool builds with the toolchain a `[packages]` entry provides).
+        // A dry run asks one question of mise, so its cage goes without what a launch would run or
+        // build for its command, the equip lanes included. A real roll keeps the cage its launch
+        // gets: a tool it installs may need one of those packages (a `cargo:` tool builds with the
+        // toolchain a `[packages]` entry provides).
         if !mode.applies() {
-            cfg.provisions.clear();
-            cfg.service.clear();
-            cfg.packages
-                .retain(|p| matches!(p.backend, crate::config::Backend::Mise(_)));
+            cfg = question_only(cfg);
             prep.equips = false;
         }
         prep.cfg = cfg;

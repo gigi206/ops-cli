@@ -575,15 +575,31 @@ pub(crate) fn upgrade_mise_packages(
     ok
 }
 
+/// `cfg` without what building its cage would run, build or install, for a dry run that asks one
+/// question of mise in that cage.
+///
+/// The bundles' install steps and the app's services run before a launch's command. The declared
+/// operations have their tool pool filled as the cage is built, and their credentials resolved. The
+/// packages other than `mise:` are built by the host, which fetches a prebuilt one its store does not
+/// hold yet, for a question only mise answers. The `mise:` ones stay, because the environment that
+/// says which releases may be taken fresh derives from them.
+fn question_only(mut cfg: crate::config::Resolved) -> crate::config::Resolved {
+    cfg.provisions.clear();
+    cfg.service.clear();
+    cfg.tasks.clear();
+    cfg.packages
+        .retain(|p| matches!(p.backend, crate::config::Backend::Mise(_)));
+    cfg
+}
+
 /// The dry run of [`upgrade_mise_packages`]: for each group, what its home holds and what
 /// `mise upgrade --bump` would move it to, with nothing installed and no config rewritten.
 ///
 /// A home whose global mise config does not exist on the host has never been equipped, so it is
-/// reported as such without a cage. Every other group gets the cage its roll would get, with its
-/// install steps, its services, its equip lanes and its packages other than `mise:` removed, running
-/// [`mise_state_cmd`]. The same
-/// egress and environment apply, so `minimum_release_age` and the exemptions an app declares bound
-/// the answer exactly as they bound the roll.
+/// reported as such without a cage. Every other group gets the cage its roll would get, short of what
+/// [`question_only`] takes out and of its equip lanes, running [`mise_state_cmd`]. The same egress and
+/// environment apply, so `minimum_release_age` and the exemptions an app declares bound the answer
+/// exactly as they bound the roll.
 ///
 /// The declared operations' tool pool is named as not checked: its install cage streams its output
 /// to the terminal and keeps its configuration inside the pool, so it has no seat for this question.
@@ -644,19 +660,10 @@ fn check_mise_packages(
                 continue;
             }
         };
-        let mut cfg = cfg;
+        let mut cfg = question_only(cfg);
         cfg.warnings.clear();
-        // What a launch would run before the command — the bundles' install steps and the app's
-        // services — has no place in a cage asked a question, and the equip lanes would install the
-        // very tools whose absence this reports. Nor do the app's other packages: the host would
-        // build them, and fetch a prebuilt one its store does not hold yet, for a question only mise
-        // answers. The `mise:` ones stay, because the environment the exemptions are written into
-        // derives from them.
-        cfg.provisions.clear();
-        cfg.service.clear();
-        cfg.packages
-            .retain(|p| matches!(p.backend, crate::config::Backend::Mise(_)));
         prep.cfg = cfg;
+        // The equip lanes would install the very tools whose absence this reports.
         prep.equips = false;
         let runtime = home.runtime();
         let cmd = mise_state_cmd(
