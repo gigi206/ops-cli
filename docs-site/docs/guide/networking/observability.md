@@ -385,7 +385,7 @@ sent and `<` for what came back:
 #### What a capture never contains
 
 - **Any configured secret.** Every value is masked to an equal-length run of `*`
-  before the bytes are stored, so the capture ring never holds a credential: not in a
+  before the bytes are stored, so the capture ring never holds it: not in a
   request, and not in a response that reflects one back. A part that a size cap cut short
   partway into a value keeps none of it either: what the cut left of the value is masked
   too. A value a **refresh** has since replaced is masked as well: an exchange is captured
@@ -396,6 +396,14 @@ sent and `<` for what came back:
   cannot reach the capture even in principle. The injected headers are listed by
   **name** only, marked `<injected by sbx>`, so the capture is not mistaken for the
   whole of what the upstream received.
+
+#### What a capture can still show
+
+The masking knows the values sbx was given and those it
+[learned](../secrets/redaction#credentials-the-cage-obtained-for-itself) from the session's own
+traffic. Anything else the cage sent or received is shown as it crossed: a password in a form or
+a JSON body, a session cookie, a key in a URL, a declared value shorter than
+[`[redact] min_len`](../secrets/redaction). Read a capture before pasting it in a bug report.
 
 #### What a capture covers
 

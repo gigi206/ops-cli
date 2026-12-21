@@ -131,7 +131,8 @@ than the inbound case above:
   injection-target responses, because it mutates a stream the cage will read), a capture
   is not a stream anyone consumes: masking it costs nothing and is applied to all of it.
 - **Masked on the way in, at a single door.** The bytes are masked *before* they are
-  stored, so the ring never holds a credential, and no reader can forget to mask.
+  stored, so the ring never holds a value sbx knows for a secret, and no reader can forget to
+  mask. A credential sbx was never told of [is shown](../networking/observability#what-a-capture-can-still-show).
 - **Over whole buffers.** The masking sees a finished part rather than each socket read,
   so a value straddling two reads is one contiguous run by then and is masked exactly.
 
