@@ -5827,26 +5827,26 @@ fn a_save_into_another_project_recommends_commands_that_reach_it() {
 /// the one left of two, which had the file refused whole.
 #[test]
 fn a_config_edit_names_the_values_the_load_drops_for_their_type() {
-    let reserve = "[network]\nmode = \"deny\"\nreserve = [\"bad\"]\n";
+    let stats = "[network]\nmode = \"deny\"\nstats = \"bad\"\n";
     for (before, after, named) in [
-        (Some("gpu = true\n"), reserve, &["network.reserve"][..]),
+        (Some("gpu = true\n"), stats, &["network.stats"][..]),
         (Some("gpu = true\n"), "binds = \"/srv\"\n", &["binds"]),
         (
-            Some("binds = \"/srv\"\n[network]\nmode = \"deny\"\nreserve = [\"bad\"]\n"),
-            reserve,
-            &["network.reserve"],
+            Some("binds = \"/srv\"\n[network]\nmode = \"deny\"\nstats = \"bad\"\n"),
+            stats,
+            &["network.stats"],
         ),
-        (None, reserve, &["network.reserve"]),
-        (Some("[network\n"), reserve, &["network.reserve"]),
+        (None, stats, &["network.stats"]),
+        (Some("[network\n"), stats, &["network.stats"]),
         (
-            Some(reserve),
-            "gpu = true\n\n[network]\nmode = \"deny\"\nreserve = [\"bad\"]\n",
+            Some(stats),
+            "gpu = true\n\n[network]\nmode = \"deny\"\nstats = \"bad\"\n",
             &[],
         ),
         (
-            Some(reserve),
-            "[network]\nmode = \"deny\"\nreserve = 3\n",
-            &["network.reserve"],
+            Some(stats),
+            "[network]\nmode = \"deny\"\nstats = 3\n",
+            &["network.stats"],
         ),
     ] {
         let at = format!("{before:?} to {after:?}");
