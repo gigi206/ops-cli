@@ -425,7 +425,7 @@ pub(crate) fn data_dir_overridden() -> bool {
 
 /// The longest path a Unix-domain socket can carry, minus its terminator: `sun_path` is a
 /// fixed 108-byte field and the kernel needs the trailing NUL.
-const SUN_PATH_MAX: usize = 107;
+pub(crate) const SUN_PATH_MAX: usize = 107;
 
 /// The longest socket name any feature appends to the data directory. Every feature that binds
 /// an `AF_UNIX` socket under the data directory contributes one; the widest is what the cap must

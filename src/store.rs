@@ -49,7 +49,8 @@ pub(crate) use engine::{
     resolve_nix_store, try_resolve_bwrap, try_resolve_nix, try_resolve_nix_store,
 };
 pub(crate) use layout::{
-    BROKER_NAME_MAX, Layout, data_dir_overridden, data_dir_refused, ensure, physical_path,
+    BROKER_NAME_MAX, Layout, SUN_PATH_MAX, data_dir_overridden, data_dir_refused, ensure,
+    physical_path,
 };
 pub(crate) use provisioning::{
     cached_answer, flake_ref_command, nix_command, provision, provision_expr, provision_flake,

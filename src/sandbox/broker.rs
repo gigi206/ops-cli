@@ -1463,7 +1463,7 @@ fn cage_socket(
             path.to_string_lossy().into_owned(),
         );
     }
-    let dir = format!("/tmp/sbx-broker-{name}");
+    let dir = format!("{}{name}", crate::plugins::broker::CAGE_SOCKET_DIR);
     let path = format!("{dir}/{}", spec.socket_name);
     (dir, path)
 }

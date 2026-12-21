@@ -65,6 +65,10 @@ pub(crate) const MAX_HOST_DEADLINE_SECS: i64 = 600;
 /// it in.
 const MAX_SOCKET_NAME: usize = 100;
 
+/// What the directory of a broker's socket in the cage is called, before the broker's name: the
+/// place sbx chooses for a broker that does not ask for its resource's own (`at_host_path`).
+pub(crate) const CAGE_SOCKET_DIR: &str = "/tmp/sbx-broker-";
+
 /// Cage variables sbx sets itself, to point a client at a channel it stands up. A broker
 /// plugin's `cage_env` or `cage_env_dir` may not claim one: it would put its own socket where
 /// sbx's channel belongs, and the client would never know it was talking to something else.
@@ -369,6 +373,18 @@ pub(super) fn validate(
             socket_name.len()
         ));
     }
+    // Where sbx chooses the directory, its length is known. The socket itself is bound under
+    // another name, on the host, so a longer path would only fail in the cage, at each client's
+    // `connect`.
+    let in_the_cage = CAGE_SOCKET_DIR.len() + name.len() + 1 + socket_name.len();
+    if !raw.at_host_path && in_the_cage > crate::store::SUN_PATH_MAX {
+        return Err(format!(
+            "`socket_name` is {} bytes, and `{CAGE_SOCKET_DIR}{name}/` before it makes a socket path \
+             of {in_the_cage}, above the {} a client can connect to",
+            socket_name.len(),
+            crate::store::SUN_PATH_MAX
+        ));
+    }
     // Each variable with the field that declares it, so a refusal sends the manifest's author to
     // the list the name is in.
     let all_env: Vec<(&str, &String)> = raw
@@ -620,6 +636,29 @@ mod tests {
                 named.escape_debug()
             );
         }
+        // The path a client connects to is the directory sbx chooses and then the name, so what is
+        // left for the name depends on the plugin's own; a broker standing at its resource's
+        // address has no such directory.
+        let named = |len: usize, at_host_path: bool| {
+            validate(
+                RawBroker {
+                    socket_name: Some("s".repeat(len)),
+                    at_host_path,
+                    ..raw()
+                },
+                "fake",
+                valid_key,
+                reserved,
+            )
+        };
+        assert_eq!("/tmp/sbx-broker-fake/".len() + 86, 107);
+        assert!(named(86, false).is_ok(), "a path of 107 bytes fits");
+        let long = named(87, false).expect_err("a path of 108 bytes does not");
+        assert!(
+            long.contains("`socket_name`") && long.contains("108"),
+            "{long}"
+        );
+        assert!(named(87, true).is_ok(), "sbx chooses no directory for it");
         let spec = validate(
             RawBroker {
                 socket_name: Some("S.gpg-agent".to_string()),
