@@ -5451,6 +5451,141 @@ fn free_loopback_port() -> u16 {
     l.local_addr().unwrap().port()
 }
 
+/// `ask` end to end through the real binary: a request no rule decides waits in the cage until the
+/// host answers it, and the operator reads what they answer. Three requests go to one URL, two
+/// `DELETE`s and a `GET`; the listing shows two decisions, each with its method, and answering the
+/// `GET` leaves the `DELETE`s waiting for their own answer.
+///
+/// Every answer is a refusal, so nothing leaves the host. Skips (never fails) when the host cannot
+/// sandbox or the binary cache is unreachable.
+#[test]
+fn a_parked_request_waits_for_the_answer_given_to_its_own_method() {
+    let project = TmpDir::prefixed("r", "ask-proj");
+    let data = TmpDir::prefixed("r", "ask-data");
+    let state = TmpDir::prefixed("r", "ask-state");
+    std::fs::write(
+        project.path().join(".sbx.toml"),
+        "[network]\nmode = \"ask\"\n",
+    )
+    .unwrap();
+    probe_or_skip!("ask e2e", run_in(project.path(), data.path(), &["true"]));
+    need_reachable!(
+        cache_reachable(),
+        "skipping ask e2e: the binary cache is unreachable"
+    );
+    let sbx_here = |args: &[&str]| sbx_in(project.path(), data.path(), state.path(), args);
+    let trusted = sbx_here(&["trust", "--yes", ".sbx.toml"]);
+    assert!(
+        trusted.status.success(),
+        "trust: {}",
+        String::from_utf8_lossy(&trusted.stderr)
+    );
+    if trusted_launch("ask e2e", || sbx_here(&["run", "--", "true"])).is_none() {
+        return;
+    }
+
+    let answer = |name: &str| project.path().join(name);
+    let said = std::fs::File::create(answer("stderr")).unwrap();
+    // The agent's side: each code is written once its request was answered.
+    let mut session = KillOnDrop(
+        sbx_session_in(project.path(), data.path(), state.path())
+            .args(["run", "--", "sh", "-c"])
+            .arg(
+                "ask() { curl -s --http1.1 -o /dev/null -w '%{http_code}' -X \"$1\" \
+                 https://asked.test/v1/item > \"$2.part\"; mv \"$2.part\" \"$2\"; }\n\
+                 cd \"$1\" || exit 1\n\
+                 ask GET read & ask DELETE first & ask DELETE second & wait",
+            )
+            .arg("sh")
+            .arg(project.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(said)
+            .spawn()
+            .expect("spawn sbx run"),
+    );
+    let stderr = || std::fs::read_to_string(answer("stderr")).unwrap_or_default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    // The listing once it holds `connections` parked requests, as `(method, count, id)` per line.
+    let mut parked = |connections: u64| -> Vec<(String, u64, String)> {
+        loop {
+            let listed = sbx_here(&["net", "pending", "--json"]);
+            let listed = common::json_of(&listed);
+            let rows: Vec<_> = listed["pending"]
+                .as_array()
+                .expect("a list of requests")
+                .iter()
+                .map(|row| {
+                    assert_eq!(row["host"], "asked.test", "{listed}");
+                    assert_eq!(row["path"], "/v1/item", "{listed}");
+                    (
+                        row["method"].as_str().unwrap_or("none").to_string(),
+                        row["count"].as_u64().unwrap(),
+                        row["id"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect();
+            if rows.iter().map(|(_, count, _)| count).sum::<u64>() == connections {
+                return rows;
+            }
+            assert!(
+                session.0.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline,
+                "{connections} requests never waited together: {listed}\n{}",
+                stderr()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    let id_of = |rows: &[(String, u64, String)], method: &str, count: u64| {
+        rows.iter()
+            .find(|(verb, n, _)| verb == method && *n == count)
+            .unwrap_or_else(|| panic!("no {count} waiting {method} in {rows:?}"))
+            .2
+            .clone()
+    };
+    let deny = |id: &str| {
+        let out = sbx_here(&["net", "pending", "deny", id]);
+        assert!(
+            out.status.success(),
+            "deny {id}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let rows = parked(3);
+    assert_eq!(rows.len(), 2, "one line per method: {rows:?}");
+    deny(&id_of(&rows, "GET", 1));
+    let rows = parked(2);
+    assert_eq!(rows.len(), 1, "the retry shares its line: {rows:?}");
+    assert!(
+        !answer("first").exists() && !answer("second").exists(),
+        "a DELETE went ahead on the answer given to the GET"
+    );
+    deny(&id_of(&rows, "DELETE", 2));
+
+    while session.0.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "an answered request still holds the cage: {}",
+            stderr()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    for name in ["read", "first", "second"] {
+        assert_eq!(
+            std::fs::read_to_string(answer(name)).unwrap_or_default(),
+            "403",
+            "{name}: {}",
+            stderr()
+        );
+    }
+    assert!(
+        stderr().contains("] DELETE asked.test:443/v1/item"),
+        "the notice names the method: {}",
+        stderr()
+    );
+}
+
 /// A message as the ssh-agent protocol frames it: its length, then its body.
 fn agent_frame(body: &[u8]) -> Vec<u8> {
     let mut frame = (body.len() as u32).to_be_bytes().to_vec();
