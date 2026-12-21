@@ -191,7 +191,8 @@ pub(crate) fn resolve_env(
         &format!("{slug}-mise"),
     )?
     .into_command();
-    let (status, stdout, stderr) = output_capped(&mut cmd)?;
+    let (status, stdout, stderr) =
+        output_capped(&mut cmd, super::resolver::HOST_RESOLUTION_DEADLINE)?;
     if !status.success() {
         return Err(env_failed(&stderr));
     }
@@ -219,12 +220,21 @@ const MISE_STDOUT_MAX: usize = 4 << 20;
 /// The most of mise's standard error kept, for the message a failure carries.
 const MISE_STDERR_MAX: usize = 64 << 10;
 
+/// How often the wait on `mise env` is asked: it answers in milliseconds, before every launch of a
+/// project with a mise file.
+const MISE_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+
 /// Run `cmd` to its end with both streams read up to their ceilings ([`super::task::read_capped`],
 /// which drains the rest so mise is never blocked on a full pipe): its status, its standard output
 /// — an error when that ran past [`MISE_STDOUT_MAX`], since a cut JSON document is no answer — and
 /// the head of its standard error.
+///
+/// A run still going at `deadline` is killed and answers [`io::ErrorKind::TimedOut`]. A project's
+/// `[env]` may run a command of its own (a template's `exec`, a `_.source` script), and one that
+/// never ends would hold the launch with nothing said.
 fn output_capped(
     cmd: &mut std::process::Command,
+    deadline: std::time::Duration,
 ) -> io::Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
     use std::process::Stdio;
     let mut child = cmd
@@ -237,7 +247,19 @@ fn output_capped(
     };
     let out = std::thread::spawn(move || super::task::read_capped(&mut out, MISE_STDOUT_MAX, 0));
     let err = std::thread::spawn(move || super::task::read_capped(&mut err, MISE_STDERR_MAX, 0));
-    let status = child.wait()?;
+    let until = std::time::Instant::now() + deadline;
+    let (status, out_of_time) = super::cagewait::wait_capped(&mut child, until, MISE_POLL)?;
+    if out_of_time {
+        // The readers are left where they stand: each ends with the pipe it reads.
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "mise did not answer within {} seconds and was killed — a command the project's \
+                 mise `[env]` runs may be waiting",
+                deadline.as_secs()
+            ),
+        ));
+    }
     let joined = |reader: std::thread::JoinHandle<io::Result<(Vec<u8>, bool)>>| {
         reader
             .join()
@@ -1116,7 +1138,7 @@ mod tests {
         let sh = |script: String| {
             let mut cmd = std::process::Command::new("/bin/sh");
             cmd.args(["-c", &script]);
-            output_capped(&mut cmd)
+            output_capped(&mut cmd, std::time::Duration::from_secs(60))
         };
         let past = sh(format!("head -c {} /dev/zero", MISE_STDOUT_MAX + 1))
             .expect_err("standard output past the ceiling");
@@ -1133,6 +1155,24 @@ mod tests {
             stderr.len(),
             MISE_STDERR_MAX,
             "the head of standard error, no more"
+        );
+    }
+
+    /// A `mise env` that never ends does not hold the launch: it is killed at the deadline, and the
+    /// error says that mise did not answer.
+    #[test]
+    fn a_mise_that_never_answers_is_ended_at_the_deadline() {
+        let started = std::time::Instant::now();
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "exec sleep 30"]);
+        let err = output_capped(&mut cmd, std::time::Duration::from_secs(1))
+            .expect_err("a run past its deadline");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(err.to_string().contains("within 1 seconds"), "{err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(15),
+            "the wait outlived the deadline: {:?}",
+            started.elapsed()
         );
     }
 
