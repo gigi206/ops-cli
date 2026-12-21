@@ -571,11 +571,20 @@ fn writable_anchor(rootfs: &Path, dest: &Path) -> io::Result<PathBuf> {
             crate::sandbox::cagedir::ensure_under(rootfs, rel, 0o755)?;
             return Ok(missing.to_path_buf());
         }
+        let above = crate::diag::visible_path(ancestor);
+        let why = match stat.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => format!(
+                "sbx will not cover `{above}` to make room for it: that directory is the \
+                 distribution's own"
+            ),
+            libc::S_IFLNK => format!(
+                "`{above}` is a link in the image, which sbx does not follow to make room for it"
+            ),
+            _ => format!("`{above}` is not a directory in the image, so it cannot hold it"),
+        };
         return Err(io::Error::other(format!(
-            "the image carries no `{}`, and sbx will not cover `{}` to make room \
-             for it: that directory is the distribution's own",
-            crate::diag::visible_path(dest),
-            crate::diag::visible_path(ancestor)
+            "the image carries no `{}`, and {why}",
+            crate::diag::visible_path(dest)
         )));
     }
     // Nothing above it exists at all. Create the single top-level directory, and cover that.

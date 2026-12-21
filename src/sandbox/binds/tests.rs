@@ -4059,10 +4059,20 @@ fn an_image_link_is_read_inside_the_image_not_followed_onto_the_host() {
         !in_image(&rootfs, Path::new("/link/carried/file")),
         "the image lacks what its link names; the host's file says nothing about it"
     );
+    let refused = |dest: &str| {
+        writable_anchor(&rootfs, Path::new(dest))
+            .expect_err("an empty host directory is not one the image carries to cover")
+            .to_string()
+    };
+    // What is in the way is named for what it is, since no directory is there to look into.
+    let said = refused("/link/empty/x");
     assert!(
-        writable_anchor(&rootfs, Path::new("/link/empty/x")).is_err(),
-        "an empty host directory is not one the image carries to cover"
+        said.contains("`/link` is a link in the image") && !said.contains("directory"),
+        "{said}"
     );
+    std::fs::write(rootfs.join("file"), b"").unwrap();
+    let said = refused("/file/x");
+    assert!(said.contains("`/file` is not a directory"), "{said}");
     // What the image does carry is still read as carried, the link itself included.
     std::fs::create_dir_all(rootfs.join("srv/data")).unwrap();
     assert!(in_image(&rootfs, Path::new("/srv/data")));
