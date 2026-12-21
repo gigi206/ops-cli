@@ -60,6 +60,9 @@ costs one request to the GitHub API for each branch nix resolves there, counted 
 the anonymous ceiling of 60 an hour per IP unless nix's own configuration gives it a token
 (`access-tokens`).
 
+`all` carries on past a channel that fails. Each one reports its own outcome, what the others
+moved stays moved, and the command exits 1, so running it again retries what failed.
+
 - `sbx upgrade nix` rolls the base channel, leaving the mise engine lock untouched.
 - `sbx upgrade mise` rolls the mise engine + the project's `nix:` tools + `mise:`
   packages (an in-cage `mise upgrade` per home) + the declared operations' tool pool

@@ -163,6 +163,10 @@ not installed again, and one installed again from elsewhere under the same name
 is left as it is: the swap checks both as it sets the old tree aside, and says
 which one it met.
 
+A session that is already running keeps the grants and the policy its launch read from the
+old manifest, and runs the new build the next time it starts the plugin. Restart the session
+for a manifest that narrows what the plugin may reach to apply.
+
 Every comparison reads the **cached** catalogue, so it is only as fresh as your
 last `sbx plugins store update`: which is why the output says so rather than
 implying a currency nothing checked.
@@ -243,7 +247,8 @@ Rekeying to the already-pinned key is refused (`already pinned to that key`), no
 no-op success.
 
 Rotating is not the same as `store rm` + `store add`: that path also ends with a new
-key pinned, but silently, which is why `rekey` exists.
+key pinned, but silently, which is why `rekey` exists. It forgets the rollback floor too: the
+store added again has none, so whatever revision it serves is accepted.
 
 **`store install`** uses only the cached, verified catalogue: it re-verifies the
 plugin's pinned hash and places it exactly as a local install would: no network.

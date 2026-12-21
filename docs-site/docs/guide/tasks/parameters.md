@@ -28,6 +28,13 @@ substitution (`psql -c ""` is a different command than the one declared). An und
 A parameter name holds letters, digits, `_` or `-` (empty, braces and NUL refused), and a
 `match` pattern is anchored whole-value (`\A(?:…)\z`).
 
+A value stays inside the `cmd` element that names it: sbx never splits it and runs no shell on it.
+The program still reads that element as it reads any argument, and one that begins with `-` is an
+option to most of them. For an element that is the placeholder alone, a pattern such as `.+`
+therefore lets the caller add an option the declaration never wrote. Have the pattern start with a
+character that is not a `-` (`[A-Za-z0-9].*`), or put `--` before the placeholder where the program
+takes it as the end of its options (`["rg", "--", "{text}"]`).
+
 ## A pattern that matches everything (possible, not recommended)
 
 `match` takes any regex that compiles, and nothing checks that it excludes anything. So a universal
