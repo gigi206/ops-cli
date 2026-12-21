@@ -77,6 +77,7 @@ fn allowed() -> Rules {
         vec![
             allowlist::sockopt(libc::SOL_SOCKET, libc::SO_RCVTIMEO),
             allowlist::sockopt(libc::SOL_SOCKET, libc::SO_SNDTIMEO),
+            allowlist::sockopt(libc::IPPROTO_TCP, libc::TCP_NODELAY),
         ],
     );
     m.insert(
@@ -116,6 +117,9 @@ mod tests {
     /// descriptor making them on one opened before.
     fn probes() -> Probes {
         let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        // A captured connection is TCP, and one option the tap sets on it only a TCP socket has.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let captured = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let mut out = Vec::new();
         out.push(("confine", done(confine())));
         // The bounds the tap sets through the standard library on the sockets it serves, and the
@@ -123,6 +127,7 @@ mod tests {
         let bound = Some(std::time::Duration::from_secs(1));
         out.push(("read timeout", done(socket.set_read_timeout(bound))));
         out.push(("write timeout", done(socket.set_write_timeout(bound))));
+        out.push(("nodelay", done(captured.set_nodelay(true))));
         out.push(("shutdown", done(peer.shutdown(std::net::Shutdown::Both))));
         let s = socket.as_raw_fd() as libc::c_long;
         let path = c"/dev/null".as_ptr() as libc::c_long;
@@ -283,6 +288,7 @@ mod tests {
             "setsockopt SO_SNDTIMEO",
             "read timeout",
             "write timeout",
+            "nodelay",
             "shutdown",
         ] {
             assert!(got(name).is_ok(), "{name} is allowed: {:?}", got(name));

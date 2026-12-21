@@ -917,6 +917,9 @@ pub(crate) fn serve_capture(
         return Capture::Unmapped { addr: dest };
     };
     let port = dest.port();
+    // As on every other leg the traffic crosses: the second of two small writes, a head and then its
+    // body, otherwise waits for the client to acknowledge the first, which it puts off.
+    let _ = client.set_nodelay(true);
 
     let mut proxy = match UnixStream::connect(uds) {
         Ok(s) => s,

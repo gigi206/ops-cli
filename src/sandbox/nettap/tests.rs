@@ -389,6 +389,7 @@ fn capture_through(
         back
     });
     let (server_side, _) = listener.accept().expect("accept");
+    let kept = server_side.try_clone().expect("a second descriptor");
     let outcome = serve_capture(
         server_side,
         SocketAddrV4::new(dest_ip, 443),
@@ -396,6 +397,13 @@ fn capture_through(
         table,
         uds,
     );
+    if matches!(outcome, Capture::Proxied { .. }) {
+        assert!(
+            kept.nodelay().expect("the option is read"),
+            "a pumped connection sends each write at once"
+        );
+    }
+    drop(kept);
     let echoed = client.join().expect("client thread");
     (outcome, echoed)
 }
