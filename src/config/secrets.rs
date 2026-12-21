@@ -809,6 +809,9 @@ pub(super) fn parse_secret_ref(
             })
         }
         None => Err(format!(
+///
+/// The refusal leaves the text out: what is written with no scheme may be the secret itself, pasted
+/// where its reference goes, and the message reaches a terminal and a detached session's log.
             "unknown secret resolver scheme `{scheme}://` (built-in: env, file, sops; \
              or install a resolver plugin that claims it)"
         )),
@@ -818,7 +821,9 @@ pub(super) fn parse_secret_ref(
 /// A ref's scheme and locator, refused when it names no scheme.
 fn split_ref(reff: &str) -> Result<(&str, &str), String> {
     reff.split_once("://").ok_or_else(|| {
-        format!("a secret source needs a scheme, e.g. `env://VAR` or `file:///abs/path` (`{reff}`)")
+        "a secret source needs a scheme, e.g. `env://VAR` or `file:///abs/path`, and what is \
+         written has none (it is not shown here, since it may be the secret itself)"
+            .to_string()
     })
 }
 

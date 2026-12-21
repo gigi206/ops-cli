@@ -12018,6 +12018,8 @@ fn an_empty_from_list_is_rejected() {
 fn a_from_entry_without_a_scheme_is_rejected() {
     let err = validate(raw_secret_from(vec!["GH_TOKEN"])).unwrap_err();
     assert!(err.contains("needs a scheme"), "{err}");
+    // What is written there may be the secret itself, pasted where its reference goes.
+    assert!(!err.contains("GH_TOKEN"), "{err}");
 }
 
 #[test]
