@@ -5451,6 +5451,179 @@ fn free_loopback_port() -> u16 {
     l.local_addr().unwrap().port()
 }
 
+/// A message as the ssh-agent protocol frames it: its length, then its body.
+fn agent_frame(body: &[u8]) -> Vec<u8> {
+    let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+    frame.extend(body);
+    frame
+}
+
+/// A stand-in for the host's ssh-agent, listening at `socket` for the rest of the process. It holds
+/// `keys`, each a blob and its comment, lists them when asked, and answers every signature request
+/// with `signed`. Returns every request it is sent other than a listing, in order: what a broker let
+/// through.
+fn stand_in_agent(
+    socket: &Path,
+    keys: &[(&[u8], &str)],
+    signed: &[u8],
+) -> std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>> {
+    use std::io::{Read as _, Write as _};
+    let mut listing = vec![12];
+    listing.extend((keys.len() as u32).to_be_bytes());
+    for (blob, comment) in keys {
+        listing.extend(agent_frame(blob));
+        listing.extend(agent_frame(comment.as_bytes()));
+    }
+    let (listing, signed) = (agent_frame(&listing), agent_frame(signed));
+    let reached = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = std::sync::Arc::clone(&reached);
+    let listener = std::os::unix::net::UnixListener::bind(socket).expect("bind the agent socket");
+    std::thread::spawn(move || {
+        for mut client in listener.incoming().flatten() {
+            let mut length = [0; 4];
+            while client.read_exact(&mut length).is_ok() {
+                let mut body = vec![0; u32::from_be_bytes(length) as usize];
+                if client.read_exact(&mut body).is_err() {
+                    break;
+                }
+                let answer = match body.first() {
+                    Some(11) => &listing,
+                    _ => {
+                        record.lock().unwrap().push(body);
+                        &signed
+                    }
+                };
+                if client.write_all(answer).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    reached
+}
+
+#[test]
+fn an_ssh_agent_grant_reaches_the_cage_and_holds_there() {
+    // `[ssh_agent] allow` end to end through the real binary: the host's agent holds two keys, the
+    // grant names one, and a client inside the cage speaks the agent protocol to the socket its
+    // `$SSH_AUTH_SOCK` names. It is listed the granted key alone, gets a signature with it, and is
+    // refused one with the other key as well as the removal of every key. The host's agent is a
+    // stand-in that records what reaches it, so a refusal is known to have been the broker's: the
+    // granted signature is the only request that got through. The client is `socat`, carrying frames
+    // this test wrote.
+    //
+    // Teeth: the same project before it is trusted has no agent in its cage at all.
+    let data = TmpDir::prefixed("r", "agent-data");
+    let state = TmpDir::prefixed("r", "agent-state");
+    let host = TmpDir::prefixed("r", "agent-host");
+    let proj = TmpDir::prefixed("r", "agent");
+
+    let (granted, withheld) = (b"blob-of-the-granted-key", b"blob-of-the-other-key");
+    let signature = b"\x0ea-signature";
+    let socket = host.path().join("a.sock");
+    let reached = stand_in_agent(
+        &socket,
+        &[(granted, "granted-key"), (withheld, "other-key")],
+        signature,
+    );
+
+    std::fs::write(
+        proj.path().join(".sbx.toml"),
+        "network = \"none\"\n[ssh_agent]\nallow = [\"granted-key\"]\n\
+         [packages]\nsocat = \"nix:socat\"\n",
+    )
+    .unwrap();
+    let launch = |args: &[&str]| {
+        sbx_session_in(proj.path(), data.path(), state.path())
+            .args(["run", "--"])
+            .args(args)
+            .env("SSH_AUTH_SOCK", &socket)
+            .output()
+            .expect("spawn sbx run")
+    };
+
+    let untrusted = probe_or_skip!(
+        "ssh-agent e2e",
+        launch(&["sh", "-c", "printf %s \"${SSH_AUTH_SOCK-unset}\""])
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&untrusted.stdout),
+        "unset",
+        "a project nothing trusted was given an agent: {}",
+        String::from_utf8_lossy(&untrusted.stderr)
+    );
+    need_reachable!(
+        cache_reachable(),
+        "skipping ssh-agent e2e: the binary cache is unreachable (socat closure unseeded)"
+    );
+    let trusted = sbx_in(
+        proj.path(),
+        data.path(),
+        state.path(),
+        &["trust", "--yes", ".sbx.toml"],
+    );
+    assert!(
+        trusted.status.success(),
+        "trust: {}",
+        String::from_utf8_lossy(&trusted.stderr)
+    );
+
+    let sign = |blob: &[u8]| {
+        let mut body = vec![13];
+        body.extend(agent_frame(blob));
+        body.extend(agent_frame(b"data to sign"));
+        body.extend(0u32.to_be_bytes());
+        body
+    };
+    let mut listed = vec![12];
+    listed.extend(1u32.to_be_bytes());
+    listed.extend(agent_frame(granted));
+    listed.extend(agent_frame(b"granted-key"));
+    let refusal = vec![5];
+    let exchanges = [
+        ("list", vec![11], listed),
+        ("sign-granted", sign(granted), signature.to_vec()),
+        ("sign-withheld", sign(withheld), refusal.clone()),
+        ("remove-all", vec![19], refusal),
+    ];
+    for (name, request, _) in &exchanges {
+        std::fs::write(
+            proj.path().join(format!("{name}.request")),
+            agent_frame(request),
+        )
+        .unwrap();
+    }
+    let client = "cd \"$1\" || exit 1\n\
+                  for request in *.request; do\n\
+                  socat -t 10 - \"UNIX-CONNECT:$SSH_AUTH_SOCK\" \
+                  < \"$request\" > \"${request%.request}.reply\" || exit 1\n\
+                  done\n";
+    let Some(out) = trusted_launch("ssh-agent e2e", || {
+        launch(&["sh", "-c", client, "sh", proj.path().to_str().unwrap()])
+    }) else {
+        return;
+    };
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("the cage may sign with granted-key (1 other key withheld)"),
+        "the launch did not state the grant: {stderr}"
+    );
+    for (name, _, expected) in &exchanges {
+        let reply = std::fs::read(proj.path().join(format!("{name}.reply")))
+            .unwrap_or_else(|e| panic!("no reply to {name} ({e}): {stderr}"));
+        assert_eq!(
+            reply,
+            agent_frame(expected),
+            "the cage's answer to {name}: {stderr}"
+        );
+    }
+    assert_eq!(
+        *reached.lock().unwrap(),
+        [sign(granted)],
+        "the host's agent is asked for the granted signature and nothing else"
+    );
+}
+
 #[test]
 fn a_forward_bridges_a_host_loopback_port_into_the_cage() {
     // The inbound loopback-forward path end to end through the real binary: a trusted
