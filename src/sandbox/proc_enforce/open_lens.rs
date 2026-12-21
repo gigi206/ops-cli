@@ -841,6 +841,14 @@ pub(super) fn open_is_refused(
             // not reach is not yet a name the cage cannot open.
             match behind_a_link.or_else(|| probe_from_the_cage_root(pid, dirfd, path, 0)) {
                 Some(probe) => probe,
+                // A name longer than a filesystem holds is one the cage's own open meets too, while
+                // a path too long only for the prefix this process walks it under is not.
+                None if e == libc::ENAMETOOLONG && holds_an_overlong_name(path) => {
+                    return OpenOutcome {
+                        errno: Some(e),
+                        ..OpenOutcome::ALLOWED
+                    };
+                }
                 // The first answer, not a later one: each of those was a guess at what the path
                 // meant, and a guess that led nowhere says nothing about the open.
                 None => return OpenOutcome::failed(e),
@@ -1087,6 +1095,11 @@ pub(super) enum Uncovered {
     /// the read did. Nothing was examined, which is strictly less than a truncated scan, and it was
     /// the only one of the two that said nothing.
     Unread,
+}
+
+/// Whether a component of `path` is longer than any filesystem lets a name be (`NAME_MAX`).
+fn holds_an_overlong_name(path: &str) -> bool {
+    path.split('/').any(|name| name.len() > 255)
 }
 
 /// Whether an `errno` from an open describes the **file** or this **process**.

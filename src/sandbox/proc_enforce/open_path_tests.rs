@@ -530,6 +530,38 @@ fn a_read_failed_for_a_reason_of_this_process_is_unread_and_no_other_is() {
     }
 }
 
+/// A name longer than a filesystem holds is an error the cage's own open meets, so it is told as the
+/// kernel tells it. A path within `PATH_MAX` that is past it only under the prefix this process walks
+/// it by is not the cage's error, and keeps the supervisor's own refusal.
+#[test]
+fn an_overlong_name_is_answered_as_the_kernel_answers_it() {
+    let dir = crate::testutil::TmpDir::new();
+    let lens = OpenLens::new(
+        crate::open_policy::OpenPolicy::compile(
+            &["AKIA[0-9A-Z]{16}".to_string()],
+            crate::open_policy::MAX_SCAN_DEFAULT,
+        )
+        .expect("the pattern compiles")
+        .expect("a non-empty list yields a policy"),
+        std::fs::canonicalize(dir.path()).expect("canonical fixture root"),
+    );
+    let me = std::process::id();
+    let asked = |path: &str| {
+        let outcome = super::open_lens::open_is_refused(&lens, me, libc::AT_FDCWD, path);
+        (outcome.refused, outcome.errno)
+    };
+    let name = "n".repeat(300);
+    let kernel = std::fs::File::open(&name).expect_err("the kernel refuses the name");
+    assert_eq!(kernel.raw_os_error(), Some(libc::ENAMETOOLONG));
+    assert_eq!(asked(&name), (false, Some(libc::ENAMETOOLONG)));
+
+    let limit = libc::PATH_MAX as usize;
+    let ahead = format!("/proc/{me}/cwd/").len();
+    let long = "x/".repeat((limit - ahead).div_ceil(2));
+    assert!(long.len() < limit && ahead + long.len() >= limit);
+    assert_eq!(asked(&long), (false, Some(libc::EACCES)));
+}
+
 /// A walk this process cannot make leaves `self` undecided, rather than an ordinary name.
 ///
 /// A relative path is walked from the caller's working directory, named through this process's
