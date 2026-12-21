@@ -69,6 +69,7 @@ The important subtrees:
 | `plugins/` | installed [plugins](../plugins/), and their recorded origins under `plugins/.origins/` |
 | `plugin-state/<name>/` | the private writable directory a plugin declaring [`state = true`](../plugins/manifest) is given, one per plugin, owner-only and never bound into an agent's cage |
 | `stores/<name>/` | cached, verified remote [plugin stores](../plugins/) |
+| `storage-tools/` | the `btrfs-progs` sbx provisions to [format a volume](../cli/storage) on a host without `mkfs.btrfs`, removed once the volume is formatted; `storage-tools.lock` beside it has two such formats take turns |
 | `apt-keys/` | signing keys pinned for [`deb:apt:` repositories](../configuration/packages#signed-apt-indexes), one per repository |
 | `nixpkgs.lock` | the global base channel revision (see [Upgrading](../housekeeping/upgrade)) |
 | `mise-engine.lock` | the mise engine revision, independent of the base channel |
