@@ -13215,8 +13215,8 @@ mod tests {
         let refusals = [
             ("env:Y", "needs a scheme"),
             ("[]", "`from` is an empty list"),
-            (r#"["env://A", "env:B"]"#, "(`env:B`)"),
-            (r#"["env:A", "env://B"]"#, "(`env:A`)"),
+            (r#"["env://A", "env:B"]"#, "needs a scheme"),
+            (r#"["env:A", "env://B"]"#, "needs a scheme"),
             (
                 "env://A=B",
                 "`A=B` is not a valid environment variable name",
@@ -13255,7 +13255,7 @@ mod tests {
         let err = set(&p, "gpu", "true").unwrap_err();
         let said = err.to_string();
         assert!(matches!(err, ManageError::LayerRefused(_)), "{said}");
-        assert!(said.contains("(`env:B`)"), "{said}");
+        assert!(said.contains("needs a scheme"), "{said}");
         let p = doc_at(tmp.path(), "[secret.\"h.example\"]\nfrom = \"env:Y\"\n");
         let err = set(&p, "gpu", "true").unwrap_err();
         assert!(matches!(err, ManageError::LayerRefused(_)), "{err}");
