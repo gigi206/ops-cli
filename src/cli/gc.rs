@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 
-use crate::{help, sandbox, style};
+use crate::{sandbox, style};
 
 pub(crate) fn run(args: &[OsString]) -> ExitCode {
     let mut prune = false;
@@ -16,12 +16,11 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
             Some("--prune") => prune = true,
             Some("--all") => all = true,
             Some("--optimise") | Some("--optimize") => optimise = true,
-            Some(_) => {
-                crate::diag::error(&format!("sbx: usage: {}", help::synopsis("gc")));
-                return ExitCode::from(2);
-            }
-            None => {
-                crate::diag::error("sbx: gc: argument is not valid UTF-8");
+            _ => {
+                crate::diag::error(&format!(
+                    "sbx: gc: {}",
+                    crate::cli::unexpected_argument(a, &["gc"])
+                ));
                 return ExitCode::from(2);
             }
         }

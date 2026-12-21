@@ -206,7 +206,14 @@ fn attach_cmd(args: &[OsString]) -> ExitCode {
     if dashdash.is_some() && cmd.is_empty() {
         return usage();
     }
-    let Some(id) = (head.len() == 1).then(|| head[0].to_str()).flatten() else {
+    if let Some(extra) = head.get(1) {
+        diag::error(&format!(
+            "sbx: session attach: {}",
+            crate::cli::unexpected_argument(extra, &["session", "attach"])
+        ));
+        return ExitCode::from(2);
+    }
+    let Some(id) = head.first().and_then(|id| id.to_str()) else {
         return usage();
     };
     sandbox::attach(id, cmd)

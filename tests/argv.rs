@@ -344,6 +344,39 @@ fn a_refusal_names_the_offending_token_and_prints_the_usage() {
     assert!(out.contains("sbx: usage: sbx session ls"), "{out}");
 }
 
+/// The verbs that act, which the sweeps above leave out: each refuses before it does anything, so
+/// they are run here on tokens that no accepted form holds.
+#[test]
+fn a_verb_that_acts_names_the_argument_it_refuses() {
+    let home = TmpDir::new("argv");
+    let cases: &[(&[&str], &str)] = &[
+        (&["gc", "--prrune"], "sbx gc"),
+        (&["gc", "zzz"], "sbx gc"),
+        (&["upgrade", "nix", "mise"], "sbx upgrade"),
+        (&["config", "set", "env.X", "1", "zzz"], "sbx config set"),
+        (&["config", "add", "env.X", "1", "zzz"], "sbx config add"),
+        (&["config", "rm", "env.X", "1", "zzz"], "sbx config rm"),
+        (&["config", "unset", "env.X", "zzz"], "sbx config unset"),
+        (&["session", "attach", "1", "zzz"], "sbx session attach"),
+    ];
+    let mut silent = Vec::new();
+    for (args, usage) in cases {
+        let (code, out) = run(args, home.path());
+        let token = args.last().expect("a row ends on the token refused");
+        if !(refused(code, &out)
+            && names_on_its_refusal(&out, token)
+            && out.contains(&format!("sbx: usage: {usage}")))
+        {
+            silent.push(format!("sbx {} (exit {code})\n{out}", args.join(" ")));
+        }
+    }
+    assert!(
+        silent.is_empty(),
+        "these verbs refused an argument without naming it:\n{}",
+        silent.join("\n")
+    );
+}
+
 /// An option standing where an option's **value** belongs is refused, at the usage exit.
 ///
 /// The value slot is the one place a stray flag is not surplus but *consumed*: `--app --json` bound
@@ -380,6 +413,8 @@ fn an_option_is_never_taken_as_another_options_value() {
         &["test", "proc", "--app", "--json", "/bin/true"],
         &["test", "fs", "--app", "--json", "src"],
         &["upgrade", "--app", "--json"],
+        &["upgrade", "--project", "--dry-run"],
+        &["storage", "status", "--image", "--json"],
         &["task", "run", "build", "--session", "--json"],
         &["task", "result", "x", "--session", "--json"],
         &["app", "import", "p.toml", "--as", "--force"],
@@ -413,8 +448,6 @@ fn an_option_is_never_taken_as_another_options_value() {
     }
 }
 
-        &["upgrade", "--project", "--dry-run"],
-        &["storage", "status", "--image", "--json"],
 /// A name that names nothing (an app, a plugin, a bundle, a group, a session) is a usage error, and
 /// a usage error exits 2, as `exit-codes.md` says. The verbs disagreed: the same "no app named"
 /// left `config show --app` and `app show` at 1 and `test net --app` and `app upgrade` at 2, so a

@@ -153,7 +153,10 @@ fn parse_upgrade_args(args: &[OsString]) -> ParsedArgs {
                 // A second target is rejected, not silently swallowed (so `sbx upgrade nix mise`
                 // does not roll only `nix`).
                 if what.is_some() {
-                    return ParsedArgs::Error(format!("sbx: usage: {}", help::synopsis("upgrade")));
+                    return ParsedArgs::Error(format!(
+                        "sbx: upgrade: {}",
+                        crate::cli::unexpected_argument(arg, &["upgrade"])
+                    ));
                 }
                 what = known_target(s);
                 i += 1;

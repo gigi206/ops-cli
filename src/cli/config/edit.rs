@@ -451,6 +451,13 @@ pub(super) fn config_set(args: &[OsString]) -> ExitCode {
             return config_usage("set");
         }
     };
+    if let Some(extra) = positionals.get(2) {
+        diag::error(&format!(
+            "sbx: config set: {}",
+            crate::cli::unexpected_argument(extra.as_ref(), &["config", "set"])
+        ));
+        return ExitCode::from(2);
+    }
     if positionals.len() != 2 {
         return config_usage("set");
     }
@@ -684,6 +691,13 @@ pub(super) fn config_list_edit(args: &[OsString], op: ListEdit) -> ExitCode {
             return config_usage(verb);
         }
     };
+    if let Some(extra) = positionals.get(2) {
+        diag::error(&format!(
+            "sbx: config {verb}: {}",
+            crate::cli::unexpected_argument(extra.as_ref(), &["config", verb])
+        ));
+        return ExitCode::from(2);
+    }
     if positionals.len() != 2 {
         return config_usage(verb);
     }
@@ -780,6 +794,13 @@ pub(super) fn config_unset(args: &[OsString]) -> ExitCode {
             return config_usage("unset");
         }
     };
+    if let Some(extra) = positionals.get(1) {
+        diag::error(&format!(
+            "sbx: config unset: {}",
+            crate::cli::unexpected_argument(extra.as_ref(), &["config", "unset"])
+        ));
+        return ExitCode::from(2);
+    }
     if positionals.len() != 1 {
         return config_usage("unset");
     }
