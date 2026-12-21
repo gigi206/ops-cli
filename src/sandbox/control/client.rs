@@ -200,18 +200,20 @@ fn query(socket: &Path, timeout: Duration) -> io::Result<(Vec<PendingRow>, Optio
     Ok((rows, incarnation))
 }
 
-/// Parse one `pending seq=… inc=… port=… waiting=… host=… path=…` line into a row and the
+/// Parse one `pending seq=… inc=… port=… waiting=… host=… method=… path=…` line into a row and the
 /// incarnation it names, or `None` if it is not a well-formed pending line. Each token is split on
 /// its first `=`, so a `path` carrying a query string's `=` round-trips (it is the last field).
 ///
-/// `inc` is optional: a session whose server predates it sends none, and its ids are then minted
-/// untagged — the shape this function answered before the field existed.
+/// `inc` and `method` are optional: a session whose server predates one sends none. Its ids are then
+/// minted untagged, and its requests listed without a verb, rather than left out of a listing that
+/// is the only way to answer them.
 fn parse_pending_line(line: &str) -> Option<(PendingRow, Option<u64>)> {
     let mut incarnation = None;
     let mut seq = None;
     let mut port = None;
     let mut waiting = None;
     let mut host = None;
+    let mut method = None;
     let mut path = None;
     let mut tokens = line.split_whitespace();
     if tokens.next()? != "pending" {
@@ -225,6 +227,7 @@ fn parse_pending_line(line: &str) -> Option<(PendingRow, Option<u64>)> {
             "port" => port = value.parse().ok(),
             "waiting" => waiting = value.parse().ok(),
             "host" => host = Some(value.to_string()),
+            "method" => method = Some(value.to_string()),
             "path" => path = Some(value.to_string()),
             _ => {}
         }
@@ -234,6 +237,7 @@ fn parse_pending_line(line: &str) -> Option<(PendingRow, Option<u64>)> {
             seq: seq?,
             host: host?,
             port: port?,
+            method,
             path: path?,
             waiting_secs: waiting?,
         },
@@ -1040,7 +1044,8 @@ mod tests {
     #[test]
     fn parse_pending_line_round_trips_a_query_path() {
         let (row, incarnation) = parse_pending_line(
-            "pending seq=3 inc=9657137 port=443 waiting=12 host=api.example.com path=/v1?a=b&c=d",
+            "pending seq=3 inc=9657137 port=443 waiting=12 host=api.example.com method=POST \
+             path=/v1?a=b&c=d",
         )
         .unwrap();
         assert_eq!(incarnation, Some(9_657_137));
@@ -1048,8 +1053,19 @@ mod tests {
         assert_eq!(row.port, 443);
         assert_eq!(row.waiting_secs, 12);
         assert_eq!(row.host, "api.example.com");
+        assert_eq!(row.method.as_deref(), Some("POST"));
         // the query string's `=` is preserved (path is the last field, split on the first `=`)
         assert_eq!(row.path, "/v1?a=b&c=d");
+    }
+
+    /// A row that states no verb is still a request someone has to answer.
+    #[test]
+    fn parse_pending_line_keeps_a_row_that_names_no_method() {
+        let (row, _) =
+            parse_pending_line("pending seq=3 port=443 waiting=12 host=api.example.com path=/v1")
+                .expect("the row is listed");
+        assert_eq!(row.method, None);
+        assert_eq!(row.path, "/v1");
     }
 
     #[test]

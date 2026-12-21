@@ -226,11 +226,12 @@ sbx net pending watch [-i|--interval <secs>] [-a|--app <name>]
 ```
 
 Under `[network] mode = "ask"`, a request no rule decides parks until answered. With no
-verb, lists what is parked (id `<pid>.<seq>@<ticks>`, the tag naming the session incarnation the id
+verb, lists what is parked (method, target, and id `<pid>.<seq>@<ticks>`, the tag naming the session incarnation the id
 belongs to, so a later session given the same pid cannot apply the answer; an older session's
 untagged `<pid>.<seq>` is still accepted; identical retries collapse to `×N`).
-`allow <id>`/`deny <id>` answer a whole destination; `--all` drains; `--session`
-remembers for the live session; `--save` persists a rule; `watch` redraws live. See
+`allow <id>`/`deny <id>` answer a request and its identical retries; `--all` drains; `--session`
+remembers its host and port for the live session, whatever the method; `--save` persists a rule;
+`watch` redraws live. See
 [Ask mode](../networking/ask). `watch` needs a terminal: in a pipe, use the one-shot
 listing, with `--json` to script it. The listing names a session that does not answer in full and exits 1
 ([exit codes](../reference/exit-codes#a-listing-that-could-not-read-a-session-exits-1)); `watch` names it in its frame, for as long as it does not answer.

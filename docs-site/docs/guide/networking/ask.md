@@ -28,7 +28,7 @@ blocks inside the cage while it waits for your live decision.
 ## The workflow
 
 1. **A request parks.** The in-cage tool's connection blocks. By default a stderr
-   **park notice** is printed announcing the parked destination and its id (silence
+   **park notice** is printed announcing the parked request and its id (silence
    it with `ask_notice = false`).
 
 2. **List what is parked**: from any other terminal:
@@ -37,29 +37,33 @@ blocks inside the cage while it waits for your live decision.
    sbx net pending
    ```
 
-   This lists every request parked across every live `ask`-mode session, each with a
-   `<pid>.<seq>@<ticks>` id (the PID is the one
+   This lists every request parked across every live `ask`-mode session, each with its
+   method and target and a `<pid>.<seq>@<ticks>` id (the PID is the one
    [`sbx session ls`](../housekeeping/sessions) shows). The trailing tag names which
    incarnation of that PID parked the request, so a verdict cannot be applied by a
    later session the kernel happened to give the same number: copy the id as the
    listing prints it. A session that cannot read its own start time prints ids without
-   the tag, and refuses a tagged one, which can only come from another session. Identical retries of one URL collapse to a single `×N` line, so
-   a tool that retries does not flood the list. Add `--json` for scripts, `-a <app>`
-   to scope to one app's session(s).
+   the tag, and refuses a tagged one, which can only come from another session.
+
+   Identical retries, the same method on the same URL, collapse to a single `×N` line, so
+   a tool that retries does not flood the list. A WebSocket upgrade is listed under the
+   method `WS`, the name a [rule](rules#method-scoping) admits it by. Add `--json` for
+   scripts, `-a <app>` to scope to one app's session(s).
 
 3. **Answer it:**
 
    ```bash
-   sbx net pending allow 12345.7@9657137   # let this destination proceed
+   sbx net pending allow 12345.7@9657137   # let this request proceed
    sbx net pending deny 12345.7@9657137    # refuse it (the cage gets a 403)
    ```
 
-   The id addresses one live session's destination. Answering unblocks the parked
-   request **and every identical retry of the same URL** at once. A denial reaches the
-   cage as a `403` whose reason category is `asked-denied`, and that is the token
-   [`sbx net logs`](observability) records for it: the same one stands for an explicit
-   deny, an `ask_timeout` that ran out, and a park refused because the pending queue was
-   full, since all three are the same answer to the caller.
+   The id addresses one request of one live session. Answering unblocks it **and every
+   identical retry** at once; the same URL asked for with another method is a line of its
+   own, which stays parked. A denial reaches the cage as a `403` whose reason category is
+   `asked-denied`, and that is the token [`sbx net logs`](observability) records for it:
+   the same one stands for an explicit deny, an `ask_timeout` that ran out, and a park
+   refused because the pending queue was full, since all three are the same answer to the
+   caller.
 
 4. **Optionally remember or persist the answer** (see below).
 
@@ -88,12 +92,12 @@ terminal, for a pipe or a script, use the one-shot listing with `--json`.
 
 ## Remembering vs persisting an answer
 
-By default an answer decides just that one parked destination (and its identical
+By default an answer decides just that one parked request (and its identical
 retries). Two flags make an answer stick further:
 
 | Flag | Effect | Scope |
 |---|---|---|
-| *(none)* | decides this destination now | the parked request only |
+| *(none)* | decides this request now | the parked request only |
 | `--session` | also remembers the `host:port` for the **live session**, so it is not re-asked | until this session exits |
 | `--save` | also **persists a rule** (an allow or deny) to config, so the host is pre-decided next launch | permanent |
 
@@ -103,6 +107,18 @@ sbx net pending allow 12345.7@9657137 --save     # write an allow rule (project 
 sbx net pending allow 12345.7@9657137 --save -g  # write it to the global config
 sbx net pending deny 12345.7@9657137 --session   # remember as denied for the session
 ```
+
+A remembered or saved answer names the **host**, not the method you read on the line: allowing
+a parked `GET` that way admits the next `POST` as well. To keep the method, answer the request
+without a flag and write the [rule](rules#method-scoping) yourself, for the session or for good:
+
+```bash
+sbx net allow "{GET} api.example.com" --session
+```
+
+A WebSocket upgrade works the other way round: only a rule naming `WS` admits one, so an
+allow given with `--session` or `--save` frees the parked upgrade and the next one is asked
+about again. `sbx net allow "{WS} api.example.com" --session` is what covers it.
 
 `--session` and `--save` combine. With `--session`, the destination is remembered
 **before** the request is freed, so a client that retries at once is decided by the
@@ -115,7 +131,7 @@ write). A `--save` to the project config **re-trusts** it (a save must find the 
 absent or already trusted first); the global config is trusted by location. A project
 whose path is not UTF-8 text can record no trust, so its `--save --local` is refused with
 exit code 1, and `--all --save --local` refuses before it answers anything. A saved
-rule is scoped to a host; the id addresses one live session's destination.
+rule is scoped to a host; the id addresses one request of one live session.
 
 The project config is the one of the session you answer, as the session registry records it, and
 not that of the directory you run the command in. When the two differ, the line that reports the

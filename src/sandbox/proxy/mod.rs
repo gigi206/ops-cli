@@ -925,7 +925,7 @@ fn decide_https(
             // refused. Masked here because the needles live here: the supervisor that queues and
             // announces the request never sees the ones the proxy learned.
             let path = &ctx.redact_query(host, path);
-            match ctx.link.park(host, port, path) {
+            match ctx.link.park(host, port, method, path) {
                 super::control::Verdict::Allow => Ok(Some(allowlist::host_port_rule(host, port))),
                 super::control::Verdict::Deny => refuse(PolicyRefusal::AskedDenied),
             }

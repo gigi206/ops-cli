@@ -590,7 +590,7 @@ fn registry_values(kind: &ValueKind) -> Vec<(String, String)> {
                                     .map(|row| {
                                         (
                                             control::format_id(s.pid, row.seq, s.incarnation),
-                                            format!("{}:{}{}", row.host, row.port, row.path),
+                                            row.target(),
                                         )
                                     })
                                     .collect()
@@ -2211,7 +2211,7 @@ mod tests {
                     return;
                 }
                 let _ = (&stream).write_all(
-                    b"pending seq=3 inc=77 port=443 waiting=2 host=api.test path=/v1/x\nok\n",
+                    b"pending seq=3 inc=77 port=443 waiting=2 host=api.test method=GET path=/v1/x\nok\n",
                 );
             }
         });

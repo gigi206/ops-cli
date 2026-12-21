@@ -55,12 +55,13 @@ pub(crate) enum Verdict {
 /// One request parked awaiting a decision: what it is, when it started waiting, and the channel the
 /// control side sends the verdict on to wake the thread waiting for it.
 ///
-/// `host` and `path` are held in their sanitised form — see [`PendingState::enqueue`], which is
+/// `host`, `method` and `path` are held in their sanitised form — see [`PendingState::enqueue`], which is
 /// where they are filtered. Everything that reads this queue reports it to an operator, so the
 /// stored form is the reportable one and no reader has to remember to filter.
 struct Entry {
     host: String,
     port: u16,
+    method: String,
     path: String,
     since: Instant,
     answer: mpsc::Sender<Verdict>,
@@ -72,8 +73,28 @@ pub(crate) struct PendingRow {
     pub(crate) seq: u64,
     pub(crate) host: String,
     pub(crate) port: u16,
+    /// The verb the request is judged under, `WS` for a WebSocket upgrade. `None` when the session
+    /// that listed it does not say.
+    pub(crate) method: Option<String>,
     pub(crate) path: String,
     pub(crate) waiting_secs: u64,
+}
+
+impl PendingRow {
+    /// The request as every listing names it: `POST api.example.com:443/v1`.
+    pub(crate) fn target(&self) -> String {
+        let verb = match &self.method {
+            Some(method) => format!("{method} "),
+            None => String::new(),
+        };
+        format!("{verb}{}:{}{}", self.host, self.port, self.path)
+    }
+
+    /// Whether `other` is this request parked again, which one answer decides with it.
+    pub(crate) fn is_retried_by(&self, other: &PendingRow) -> bool {
+        (&self.host, self.port, &self.method, &self.path)
+            == (&other.host, other.port, &other.method, &other.path)
+    }
 }
 
 /// A request the queue let in: its id and the forms it is listed under, which are what a notice
@@ -82,6 +103,7 @@ pub(crate) struct Parked {
     pub(crate) seq: u64,
     pub(crate) host: String,
     pub(crate) port: u16,
+    pub(crate) method: String,
     pub(crate) path: String,
     answer: mpsc::Receiver<Verdict>,
 }
@@ -120,7 +142,7 @@ impl PendingState {
     /// then denies it without waiting on anything. The returned [`Parked`] is how the caller waits
     /// for its answer ([`Self::wait`]), and names the request in the forms the queue lists it under.
     ///
-    /// `host` and `path` are chosen by the cage and stored filtered ([`super::sanitize`]), the one
+    /// `host`, `method` and `path` are chosen by the cage and stored filtered ([`super::sanitize`]), the one
     /// door into a queue every reader of which reports it to an operator. The verdict is unaffected:
     /// it is reached on the values the proxy holds.
     ///
@@ -133,18 +155,25 @@ impl PendingState {
     /// entry then sits in the queue (listed, and counting against `cap`) until answered or the
     /// `ask_timeout` elapses. Reaping a departed client denies nothing live, so it is compatible with
     /// the indefinite default; a future increment can poll the socket for a half-close while parked.
-    pub(crate) fn enqueue(&self, host: &str, port: u16, path: &str, cap: usize) -> Option<Parked> {
-        // The two free-form values are sanitised **here**, on the way in, for the reason
+    pub(crate) fn enqueue(
+        &self,
+        host: &str,
+        port: u16,
+        method: &str,
+        path: &str,
+        cap: usize,
+    ) -> Option<Parked> {
+        // The three free-form values are sanitised **here**, on the way in, for the reason
         // [`LogRing::push`] states at length for the log ring: this is the one door every ask
-        // enters by, and the alternative is a duty spread over every reader of the queue. Both
+        // enters by, and the alternative is a duty spread over every reader of the queue. All
         // are chosen by the cage — a `Host` header, an SNI or a CONNECT authority, and the
-        // target of the request being asked about — so they may carry any byte, including an
-        // ESC, which paints over the operator's terminal when `sbx net pending` prints the row
+        // verb and target of the request being asked about — so they may carry any byte,
+        // including an ESC, which paints over the operator's terminal when `sbx net pending` prints the row
         // while they are deciding whether to open egress. The supervisor lets a host in only as a
-        // name or an address (`serve_park`), so of the two it is the path that can still carry
+        // name or an address (`serve_park`), so it is the verb and the path that can still carry
         // one; the host is filtered here all the same, so that this door holds whoever calls it.
         //
-        // This is not the verdict's view of either: the decision is reached on the raw values
+        // This is not the verdict's view of any of them: the decision is reached on the raw values
         // the proxy still holds, and only what is *reported* passes through here. What the
         // answer reply names, and what `--session` then remembers, is the stored form — so the
         // rule the operator approves is the one they read. A host that needed filtering
@@ -152,7 +181,7 @@ impl PendingState {
         // asked again rather than granted against a name the operator never saw.
         //
         // The stored form is also what [`PendingState::answer_like`] groups a destination by,
-        // and that is a real widening to state: two requests whose raw host or path differ only
+        // and that is a real widening to state: two requests whose raw values differ only
         // in control or reordering characters, or past this filter's 512-character cap, collapse
         // into one `×2` row that a single answer frees. They are one row precisely because they
         // are one row *to the operator*: nothing on screen could tell them apart, so grouping on
@@ -162,7 +191,11 @@ impl PendingState {
         //
         // And before the lock, as [`LogRing::push`] does: the cut scans the whole value, and the
         // other asks, the answers and `sbx net pending` wait behind this lock.
-        let (host, path) = (super::sanitize(host), super::sanitize(path));
+        let (host, method, path) = (
+            super::sanitize(host),
+            super::sanitize(method),
+            super::sanitize(path),
+        );
         let mut inner = locked(&self.inner);
         if inner.entries.len() >= cap {
             return None;
@@ -175,6 +208,7 @@ impl PendingState {
             Entry {
                 host: host.clone(),
                 port,
+                method: method.clone(),
                 path: path.clone(),
                 since: Instant::now(),
                 answer: tx,
@@ -184,6 +218,7 @@ impl PendingState {
             seq,
             host,
             port,
+            method,
             path,
             answer: rx,
         })
@@ -218,7 +253,7 @@ impl PendingState {
         parked.answer.recv().unwrap_or(Verdict::Deny)
     }
 
-    /// [`Self::enqueue`] then [`Self::wait`], denying at once past `cap`: a request parked as the
+    /// [`Self::enqueue`] then [`Self::wait`], denying at once past `cap`: a `GET` parked as the
     /// queue's own tests park one. `on_enqueue` runs with the id before the wait.
     #[cfg(test)]
     pub(crate) fn park(
@@ -230,7 +265,7 @@ impl PendingState {
         cap: usize,
         on_enqueue: impl FnOnce(u64),
     ) -> Verdict {
-        let Some(parked) = self.enqueue(host, port, path, cap) else {
+        let Some(parked) = self.enqueue(host, port, "GET", path, cap) else {
             return Verdict::Deny;
         };
         on_enqueue(parked.seq);
@@ -247,34 +282,37 @@ impl PendingState {
                 seq,
                 host: e.host.clone(),
                 port: e.port,
+                method: Some(e.method.clone()),
                 path: e.path.clone(),
                 waiting_secs: e.since.elapsed().as_secs(),
             })
             .collect()
     }
 
-    /// Answer every parked request sharing the named request's destination — its `(host, port, path)`
+    /// Answer every parked request that is the named one again — the same `(host, port, method, path)`
     /// — with `verdict`, waking each thread waiting for one, and return `(host, port, count)` where
     /// `count` is how many were answered (the host for a `--save`, the port for a `--session` remember
     /// of the exact request). `None` if `seq` is not parked (already answered, or timed out). A send
     /// failure (a thread that just timed out on its own) is ignored — that entry is gone either way.
     ///
-    /// This is the destination-grained answer the grouped listing addresses: a tool that retries one
-    /// URL re-parks it many times, and they are a single decision, so `allow <id>`/`deny <id>` on the
-    /// representative id decides the whole group at once. A *different* destination stays parked — this
-    /// is not the blanket [`answer_all_after`](PendingState::answer_all_after) drain.
+    /// This is the answer the grouped listing addresses: a tool that retries one request re-parks it
+    /// many times, and they are a single decision, so `allow <id>`/`deny <id>` on the representative
+    /// id decides the whole group at once. Another destination stays parked, and so does another verb
+    /// on the same one: a `POST` is not what an operator reading `GET` allowed. This is not the blanket [`answer_all_after`](PendingState::answer_all_after) drain.
     pub(crate) fn answer_like(&self, seq: u64, verdict: Verdict) -> Option<(String, u16, usize)> {
         let mut inner = locked(&self.inner);
-        let (host, port, path) = {
+        let (host, port, method, path) = {
             let e = inner.entries.get(&seq)?;
-            (e.host.clone(), e.port, e.path.clone())
+            (e.host.clone(), e.port, e.method.clone(), e.path.clone())
         };
-        // The seqs of every parked request to the same destination (collected first — the map cannot
+        // The seqs of every parked retry of the same request (collected first — the map cannot
         // be mutated while it is borrowed for the scan).
         let matching: Vec<u64> = inner
             .entries
             .iter()
-            .filter(|(_, e)| e.host == host && e.port == port && e.path == path)
+            .filter(|(_, e)| {
+                e.host == host && e.port == port && e.method == method && e.path == path
+            })
             .map(|(&s, _)| s)
             .collect();
         let count = matching.len();
@@ -1940,7 +1978,7 @@ fn dispatch(
         Some("LIST") => {
             let mut out = String::new();
             for row in state.list() {
-                // The two cage-chosen fields get the same treatment as the event line's, and for
+                // The three cage-chosen fields get the same treatment as the event line's, and for
                 // the same two reasons: [`PendingState::park`] has already stripped the control
                 // characters that would end the line, and [`head_field`]/[`trailing_field`] stop
                 // whitespace from splitting off a token that either restates a field of this row or
@@ -1948,12 +1986,13 @@ fn dispatch(
                 // parked with no id to answer it by. `path` is last, so its value is everything past
                 // the first `=` and a query string's own `=` round-trips.
                 out.push_str(&format!(
-                    "pending seq={} inc={} port={} waiting={} host={} path={}\n",
+                    "pending seq={} inc={} port={} waiting={} host={} method={} path={}\n",
                     row.seq,
                     incarnation_field(),
                     row.port,
                     row.waiting_secs,
                     head_field(&row.host),
+                    head_field(row.method.as_deref().unwrap_or_default()),
                     trailing_field(&row.path)
                 ));
             }
@@ -2566,13 +2605,13 @@ mod tests {
     #[test]
     fn a_withdrawn_request_keeps_the_answer_it_was_given() {
         let state = PendingState::new();
-        let parked = state.enqueue("api.test", 443, "/", 4).unwrap();
+        let parked = state.enqueue("api.test", 443, "GET", "/", 4).unwrap();
         state.answer_like(parked.seq, Verdict::Allow);
         assert_eq!(state.withdraw(parked), Verdict::Allow);
-        let parked = state.enqueue("api.test", 443, "/", 4).unwrap();
+        let parked = state.enqueue("api.test", 443, "GET", "/", 4).unwrap();
         state.answer_all(Verdict::Allow);
         assert_eq!(state.withdraw(parked), Verdict::Allow);
-        let parked = state.enqueue("api.test", 443, "/", 4).unwrap();
+        let parked = state.enqueue("api.test", 443, "GET", "/", 4).unwrap();
         assert_eq!(state.withdraw(parked), Verdict::Deny);
         assert!(state.list().is_empty());
     }
@@ -2632,6 +2671,38 @@ mod tests {
 
         state.answer_like(still[0].seq, Verdict::Deny);
         assert_eq!(other.join().unwrap(), Verdict::Deny);
+    }
+
+    /// Two verbs on one URL are two decisions: each is listed with its own, and answering one leaves
+    /// the other parked.
+    #[test]
+    fn answering_one_verb_leaves_another_on_the_same_url_parked() {
+        let state = PendingState::new();
+        let park = |method| {
+            state
+                .enqueue("api.test", 443, method, "/v1", 256)
+                .expect("room in the queue")
+        };
+        let (read, write, read_again) = (park("GET"), park("POST"), park("GET"));
+        assert_eq!(
+            state
+                .list()
+                .into_iter()
+                .map(|row| row.method)
+                .collect::<Vec<_>>(),
+            [Some("GET".into()), Some("POST".into()), Some("GET".into())]
+        );
+        assert_eq!(
+            state.answer_like(read.seq, Verdict::Allow),
+            Some(("api.test".to_string(), 443, 2))
+        );
+        assert_eq!(state.withdraw(read), Verdict::Allow);
+        assert_eq!(state.withdraw(read_again), Verdict::Allow);
+        assert_eq!(
+            state.withdraw(write),
+            Verdict::Deny,
+            "the verb nobody was asked about is not allowed"
+        );
     }
 
     #[test]
@@ -2821,7 +2892,7 @@ mod tests {
         let flows = Arc::new(FlowRegistry::new());
         let park = |host: &'static str| {
             let link = link.clone();
-            thread::spawn(move || link.park(host, 443, "/"))
+            thread::spawn(move || link.park(host, 443, "GET", "/"))
         };
         let first = park("api.test");
         let seq = wait_for_one(&state);
@@ -4082,22 +4153,20 @@ mod tests {
     /// door, and the same treatment, as `LogRing::push`.
     #[test]
     fn a_parked_request_carries_no_byte_the_cage_could_paint_with() {
-        let state = Arc::new(PendingState::new());
-        let s = state.clone();
-        let parked = thread::spawn(move || {
-            s.park(
+        let state = PendingState::new();
+        let parked = state
+            .enqueue(
                 "api.example.com\x1b[2Kgithub.com",
                 443,
+                "GET\x1b[1A",
                 "/v1/x\x1b[31mRED\x1b[0m",
-                None,
                 256,
-                |_| {},
             )
-        });
-        wait_for_one(&state);
+            .expect("room in the queue");
         let rows = state.list();
         let row = rows.first().expect("the parked row");
-        for (field, value) in [("host", &row.host), ("path", &row.path)] {
+        let method = row.method.as_ref().expect("the verb is listed");
+        for (field, value) in [("host", &row.host), ("method", method), ("path", &row.path)] {
             assert!(
                 !value.chars().any(char::is_control),
                 "{field} kept a control byte: {value:?}"
@@ -4105,13 +4174,14 @@ mod tests {
         }
         // Replaced rather than dropped, so what the cage asked for stays legible in the listing.
         assert_eq!(row.host, "api.example.com [2Kgithub.com");
+        assert_eq!(method, "GET [1A");
         assert_eq!(row.path, "/v1/x [31mRED [0m");
         // The answer reply names the stored host, so what the operator approves is what they read.
         let (host, _, _) = state
             .answer_like(row.seq, Verdict::Allow)
             .expect("answered");
         assert_eq!(host, "api.example.com [2Kgithub.com");
-        assert_eq!(parked.join().unwrap(), Verdict::Allow);
+        assert_eq!(state.wait(parked, None), Verdict::Allow);
     }
 
     /// Sanitising the queue closes the *line*; this closes the line's own **tokens**.
@@ -4124,24 +4194,21 @@ mod tests {
     /// both needed here for the reason `format_event_line` states for the log plane.
     #[test]
     fn a_cage_chosen_field_cannot_split_or_rewrite_a_token_of_its_own_pending_line() {
-        let state = Arc::new(PendingState::new());
+        let state = PendingState::new();
         let manual = Arc::new(ManualRules::new());
         let log = LogRing::new(LOG_RING_CAP);
         let flows = FlowRegistry::new();
-        let s = state.clone();
-        let parked = thread::spawn(move || {
-            s.park(
+        let _parked = state
+            .enqueue(
                 // U+00A0: whitespace to the reader, not a control character, so `sanitize` keeps it.
                 "h.test\u{a0}port=1",
                 443,
+                "GET\u{a0}seq=7",
                 // A query string's `=` must survive; the whitespace around it must not.
                 "/x?a=1\u{a0}waiting=9",
-                None,
                 256,
-                |_| {},
             )
-        });
-        wait_for_one(&state);
+            .expect("room in the queue");
         let response = dispatch("LIST", &state, &manual, &log, &flows, None);
         let line = response.lines().next().expect("the pending line");
 
@@ -4169,12 +4236,11 @@ mod tests {
             "a cage-chosen value must not restate a field of the row carrying it: {line}"
         );
         assert_eq!(fields.get("host"), Some(&"h.test_port_1"), "{line}");
+        assert_eq!(fields.get("seq"), Some(&"1"), "{line}");
+        assert_eq!(fields.get("method"), Some(&"GET_seq_7"), "{line}");
         // The path is the line's last token, so its value is everything past the first `=` — the one
         // place a query string's `=` survives, and it has to, or the row would misreport the target.
         assert_eq!(fields.get("path"), Some(&"/x?a=1_waiting=9"), "{line}");
-
-        let _ = state.answer_all(Verdict::Deny);
-        let _ = parked.join();
     }
 
     #[test]
@@ -4314,7 +4380,11 @@ mod tests {
         let host = "\u{1d11e}".repeat(crate::sandbox::SANITIZED_CHARS);
         let fill = |state: &PendingState| -> Vec<Parked> {
             (0..ASK_PENDING_CAP)
-                .map(|_| state.enqueue(&host, 443, "/", ASK_PENDING_CAP).unwrap())
+                .map(|_| {
+                    state
+                        .enqueue(&host, 443, "GET", "/", ASK_PENDING_CAP)
+                        .unwrap()
+                })
                 .collect()
         };
         let pending = Arc::new(PendingState::new());

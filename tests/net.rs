@@ -3400,17 +3400,19 @@ fn net_pending_by_id_accepts_an_app_scope_and_rejects_a_mismatch() {
 
 #[test]
 fn net_pending_list_collapses_identical_retries_in_text_and_json() {
-    // A tool that retries one URL re-parks it many times; the listing must show one line per
-    // destination (with a count), not one per connection — proven through the real binary against a
+    // A tool that retries one request re-parks it many times; the listing must show one line per
+    // request (with a count), not one per connection — proven through the real binary against a
     // fake control socket that replies with duplicate LIST rows. The same grouping holds in `--json`
     // (so a consumer is not handed individually-addressable seqs that `allow` no longer answers one
     // at a time).
     let fx = Project::new("net");
-    // Two LISTs are served (one per `sbx net pending` invocation below): three parked rows each — two
-    // identical retries of one URL (seqs 1 and 4) plus a different destination (seq 2). The session
-    // is not registered → the `(unregistered)` header path; irrelevant to grouping.
-    let rows = "pending seq=1 port=443 waiting=80 host=dl.test path=/latest\n\
-                pending seq=4 port=443 waiting=20 host=dl.test path=/latest\n\
+    // Two LISTs are served (one per `sbx net pending` invocation below): four parked rows each — two
+    // identical retries of one request (seqs 1 and 4), another verb on that URL (seq 3), and a
+    // different destination that names no verb (seq 2). The session is not registered → the
+    // `(unregistered)` header path; irrelevant to grouping.
+    let rows = "pending seq=1 port=443 waiting=80 host=dl.test method=GET path=/latest\n\
+                pending seq=4 port=443 waiting=20 host=dl.test method=GET path=/latest\n\
+                pending seq=3 port=443 waiting=30 host=dl.test method=DELETE path=/latest\n\
                 pending seq=2 port=443 waiting=50 host=logs.test path=/api\n\
                 ok\n";
     let session = StandIn::serve(&fx, 44444, &[rows, rows]);
@@ -3420,14 +3422,18 @@ fn net_pending_list_collapses_identical_retries_in_text_and_json() {
     let text = fx.run_ok(&["net", "pending"]);
     let t = String::from_utf8_lossy(&text.stdout);
     assert!(
-        t.contains("44444.1") && t.contains("dl.test:443/latest") && t.contains("×2, waiting 80s"),
+        t.contains("44444.1  GET dl.test:443/latest  (×2, waiting 80s)"),
         "identical retries must collapse to one ×2 line:\n{t}"
     );
     assert!(
         !t.contains("44444.4"),
         "the retry must not be a line of its own:\n{t}"
     );
-    assert!(t.contains("logs.test:443/api"), "{t}");
+    assert!(
+        t.contains("44444.3  DELETE dl.test:443/latest  (waiting 30s)"),
+        "another verb on that URL is a decision of its own:\n{t}"
+    );
+    assert!(t.contains("44444.2  logs.test:443/api"), "{t}");
 
     // JSON: grouped the same way — one object per destination, dl.test carrying count=2.
     let json = fx.run_ok(&["net", "pending", "--json"]);
@@ -3438,10 +3444,14 @@ fn net_pending_list_collapses_identical_retries_in_text_and_json() {
     );
     let v = common::json_of(&json);
     let arr = v["pending"].as_array().unwrap();
-    assert_eq!(arr.len(), 2, "two destinations, not three connections: {v}");
-    let dl = arr.iter().find(|r| r["host"] == "dl.test").unwrap();
+    assert_eq!(arr.len(), 3, "three requests, not four connections: {v}");
+    let of = |id: &str| arr.iter().find(|r| r["id"] == id).unwrap();
+    let dl = of("44444.1");
+    assert_eq!(dl["host"], "dl.test", "{v}");
+    assert_eq!(dl["method"], "GET", "{v}");
+    assert_eq!(of("44444.3")["method"], "DELETE", "{v}");
+    assert!(of("44444.2")["method"].is_null(), "{v}");
     assert_eq!(dl["count"], 2, "{v}");
-    assert_eq!(dl["id"], "44444.1", "{v}");
     assert_eq!(dl["waiting_secs"], 80, "{v}");
 }
 

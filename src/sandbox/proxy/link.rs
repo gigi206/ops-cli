@@ -272,6 +272,7 @@ enum ToSupervisor {
         id: u64,
         host: String,
         port: u16,
+        method: String,
         path: String,
     },
     /// An injection target refused the credential it was given: re-resolve, if the supervisor's
@@ -394,14 +395,15 @@ impl Link {
     /// supervisor lets it wait. A deny when the answer cannot come: an end no supervisor reaches, or
     /// a link that closed while the request waited.
     ///
-    /// `path` arrives masked of the credentials the proxy knows, and both it and `host` are sent cut
-    /// to what the supervisor's queue shows of them ([`shown`]), so the cut never leaves part of a
+    /// `path` arrives masked of the credentials the proxy knows, and it, `host` and `method` are sent
+    /// cut to what the supervisor's queue shows of them ([`shown`]), so the cut never leaves part of a
     /// credential behind unmasked.
-    pub(crate) fn park(&self, host: &str, port: u16, path: &str) -> Verdict {
+    pub(crate) fn park(&self, host: &str, port: u16, method: &str, path: &str) -> Verdict {
         match self.ask(|id| ToSupervisor::Park {
             id,
             host: shown(host).to_string(),
             port,
+            method: shown(method).to_string(),
             path: shown(path).to_string(),
         }) {
             Some(Reply::Verdict(verdict)) => verdict,
@@ -1000,8 +1002,9 @@ fn read_proxy(side: &Arc<SupervisorSide>, socket: &wire::Socket) -> io::Result<(
                 id,
                 host,
                 port,
+                method,
                 path,
-            } => serve_park(side, id, &host, port, &path),
+            } => serve_park(side, id, &host, port, &method, &path),
             ToSupervisor::Refresh { id } => serve_refresh(side, id),
             ToSupervisor::Flushed { id } => {
                 let mut heard = locked(&side.heard);
@@ -1105,14 +1108,21 @@ const NAMING_MAX: usize = 16;
 /// whatever the answer ([`crate::allowlist::is_request_host`]), which an operator is then never
 /// asked about. When no thread can be started, the request leaves the queue with whatever answer it
 /// was given in between.
-fn serve_park(side: &Arc<SupervisorSide>, id: u64, host: &str, port: u16, path: &str) {
+fn serve_park(
+    side: &Arc<SupervisorSide>,
+    id: u64,
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+) {
     let Some(parks) = &side.parks else {
         return answer(side, id, Verdict::Deny);
     };
     if !crate::allowlist::is_request_host(host) {
         return answer(side, id, Verdict::Deny);
     }
-    let Some(parked) = parks.pending.enqueue(host, port, path, parks.cap) else {
+    let Some(parked) = parks.pending.enqueue(host, port, method, path, parks.cap) else {
         return answer(side, id, Verdict::Deny);
     };
     let (pending, timeout, notices) = (Arc::clone(&parks.pending), parks.timeout, parks.notices);
@@ -1319,8 +1329,8 @@ fn send(side: &SupervisorSide, message: ToProxy) -> io::Result<()> {
 fn park_notice(id: &str, parked: &crate::sandbox::control::Parked) -> (String, String, String) {
     (
         format!(
-            "egress decision needed [{id}] {}:{}{}",
-            parked.host, parked.port, parked.path
+            "egress decision needed [{id}] {} {}:{}{}",
+            parked.method, parked.host, parked.port, parked.path
         ),
         format!("sbx net pending allow {id}"),
         format!("sbx net pending deny {id}"),
@@ -1421,7 +1431,7 @@ mod tests {
         let (tx, rx) = channel();
         let (link, host) = (Arc::clone(link), host.to_string());
         std::thread::spawn(move || {
-            let _ = tx.send(link.park(&host, 443, "/v1"));
+            let _ = tx.send(link.park(&host, 443, "GET", "/v1"));
         });
         rx
     }
@@ -1449,9 +1459,14 @@ mod tests {
             let rows = listed(&pending, 1);
             assert_eq!(
                 rows.iter()
-                    .map(|r| (r.host.as_str(), r.port, r.path.as_str()))
+                    .map(|r| (
+                        r.host.as_str(),
+                        r.port,
+                        r.method.as_deref(),
+                        r.path.as_str()
+                    ))
                     .collect::<Vec<_>>(),
-                [("api.test", 443, "/v1")]
+                [("api.test", 443, Some("GET"), "/v1")]
             );
             assert_eq!(
                 pending.answer_like(rows[0].seq, verdict),
@@ -1554,6 +1569,7 @@ mod tests {
                     id: 1,
                     host: "api.test".to_string(),
                     port: 443,
+                    method: "GET".to_string(),
                     path: "/".to_string(),
                 },
                 None,
@@ -1868,18 +1884,24 @@ mod tests {
         }
     }
 
-    /// The notice is composed from what the queue stores, never from what the proxy sent: a host
-    /// and a path carrying terminal escapes reach the operator's terminal filtered.
+    /// The notice is composed from what the queue stores, never from what the proxy sent: a
+    /// host, a verb and a path carrying terminal escapes reach the operator's terminal filtered.
     #[test]
     fn a_park_notice_prints_what_the_queue_stores() {
         let pending = PendingState::new();
         let parked = pending
-            .enqueue("evil\u{1b}[2J.test", 443, "/x\u{1b}]0;title\u{7}", 4)
+            .enqueue(
+                "evil\u{1b}[2J.test",
+                443,
+                "GET\u{1b}[1A",
+                "/x\u{1b}]0;title\u{7}",
+                4,
+            )
             .unwrap();
         assert_eq!(
             park_notice("7.1@9", &parked),
             (
-                "egress decision needed [7.1@9] evil [2J.test:443/x ]0;title ".to_string(),
+                "egress decision needed [7.1@9] GET [1A evil [2J.test:443/x ]0;title ".to_string(),
                 "sbx net pending allow 7.1@9".to_string(),
                 "sbx net pending deny 7.1@9".to_string(),
             )
@@ -2191,7 +2213,7 @@ mod tests {
         // The reader takes messages in order, so once the park sent after the answer is denied, the
         // answer has been taken in, before any flush was asked.
         proxy
-            .send_up(br#"{"Park":{"id":1,"host":"api.test","port":443,"path":"/"}}"#)
+            .send_up(br#"{"Park":{"id":1,"host":"api.test","port":443,"method":"GET","path":"/"}}"#)
             .unwrap();
         assert!(matches!(
             next_down(&proxy).0,
@@ -2219,7 +2241,7 @@ mod tests {
     #[test]
     fn a_proxy_that_stops_reading_does_not_hold_the_supervisors_reader() {
         let (_supervisor, reader, proxy) = supervised();
-        let park = br#"{"Park":{"id":1,"host":"api.test","port":443,"path":"/"}}"#;
+        let park = br#"{"Park":{"id":1,"host":"api.test","port":443,"method":"GET","path":"/"}}"#;
         // Each park is denied on the spot, and the proxy never reads the denials.
         let flooding = std::thread::spawn(move || {
             for _ in 0..100_000 {
@@ -2263,7 +2285,7 @@ mod tests {
             {
                 let (link, host, path) = (Arc::clone(&link), host.clone(), path.clone());
                 std::thread::spawn(move || {
-                    let _ = tx.send(link.park(&host, 443, &path));
+                    let _ = tx.send(link.park(&host, 443, "GET", &path));
                 });
             }
             let rows = listed(&pending, 1);
@@ -2523,7 +2545,7 @@ mod tests {
                 let link = Arc::clone(&link);
                 let (tx, rx) = channel();
                 std::thread::spawn(move || {
-                    let _ = tx.send(link.park("api.test", port, "/v1"));
+                    let _ = tx.send(link.park("api.test", port, "GET", "/v1"));
                 });
                 rx
             };
@@ -2656,15 +2678,18 @@ mod tests {
                 (Asks::Nothing, 0, doc(&ToSupervisor::Installed { version }))
             }),
             any::<u64>().prop_map(move |id| (Asks::Nothing, 0, doc(&ToSupervisor::Flushed { id }))),
-            (id(), host(), any::<u16>(), text()).prop_map(move |(id, host, port, path)| {
-                let park = ToSupervisor::Park {
-                    id,
-                    host,
-                    port,
-                    path,
-                };
-                (Asks::Park, id, doc(&park))
-            }),
+            (id(), host(), any::<u16>(), text(), text()).prop_map(
+                move |(id, host, port, method, path)| {
+                    let park = ToSupervisor::Park {
+                        id,
+                        host,
+                        port,
+                        method,
+                        path,
+                    };
+                    (Asks::Park, id, doc(&park))
+                }
+            ),
             id().prop_map(move |id| (Asks::Refresh, id, doc(&ToSupervisor::Refresh { id }))),
             (id(), asked()).prop_map(move |(id, asked)| (
                 Asks::Check,
@@ -2688,6 +2713,7 @@ mod tests {
                     id,
                     host: "api.test".into(),
                     port: 443,
+                    method: "GET".into(),
                     path,
                 });
                 cut.pop();

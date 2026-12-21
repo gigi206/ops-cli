@@ -2969,9 +2969,8 @@ fn a_parked_request_masks_a_secret_riding_in_its_query() {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             loop {
                 if let Some(row) = state.list().first() {
-                    let path = row.path.clone();
                     let _ = state.answer_like(row.seq, Verdict::Deny);
-                    return path;
+                    return row.clone();
                 }
                 assert!(
                     std::time::Instant::now() < deadline,
@@ -2982,11 +2981,17 @@ fn a_parked_request_masks_a_secret_riding_in_its_query() {
         })
     };
     let request = format!(
-        "GET https://undecided.test/v1/x?token={TOKEN}&page=2 HTTP/1.1\r\n\
-         Host: undecided.test\r\nConnection: close\r\n\r\n"
+        "POST https://undecided.test/v1/x?token={TOKEN}&page=2 HTTP/1.1\r\n\
+         Host: undecided.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
     let resp = through_cleartext(ctx, request.as_bytes()).unwrap();
-    let parked = answerer.join().unwrap();
+    let row = answerer.join().unwrap();
+    assert_eq!(
+        row.method.as_deref(),
+        Some("POST"),
+        "the operator is told the verb they are deciding on"
+    );
+    let parked = row.path;
     assert!(
         !parked.contains(TOKEN),
         "a parked path must not carry the secret in the clear: {parked:?}"

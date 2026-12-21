@@ -137,8 +137,8 @@ pub(super) fn net_pending_list(args: &[OsString]) -> ExitCode {
     let ctx_of = |pid: u32| context.iter().find(|(p, _, _)| *p == pid);
 
     if json {
-        // Grouped like the human listing — one object per destination, not per connection — because
-        // `allow <id>` now answers the whole destination: exposing every individually-addressable seq
+        // Grouped like the human listing — one object per request, not per connection — because
+        // `allow <id>` answers every retry of it: exposing every individually-addressable seq
         // would mislead a consumer into per-seq answering (the first answers the group, the rest are
         // NotFound). `count` carries how many connections collapsed; `id` is the representative.
         let rows: Vec<_> = sessions
@@ -155,9 +155,10 @@ pub(super) fn net_pending_list(args: &[OsString]) -> ExitCode {
                             "pid": s.pid,
                             "project": project,
                             "label": label,
-                            "host": g.host,
-                            "port": g.port,
-                            "path": g.path,
+                            "host": g.request.host,
+                            "port": g.request.port,
+                            "method": g.request.method,
+                            "path": g.request.path,
                             "count": g.count,
                             "waiting_secs": g.waiting_secs,
                         })
@@ -291,28 +292,23 @@ pub(super) fn net_pending_watch(args: &[OsString]) -> ExitCode {
     }
 }
 
-/// One collapsed group of identical pending requests (same `host:port/path`): the representative id
+/// One collapsed group of identical pending requests (same verb, same URL): the representative id
 /// (the lowest seq — the id to answer, which wakes the whole group), how many were collapsed, and the
 /// longest wait (the oldest still parked).
 struct PendingGroup<'a> {
     seq: u64,
-    host: &'a str,
-    port: u16,
-    path: &'a str,
+    request: &'a sandbox::control::PendingRow,
     count: usize,
     waiting_secs: u64,
 }
 
-/// Collapse a session's parked requests by destination, preserving first-seen (lowest-seq) order. A
-/// tool that retries one URL re-parks it many times; those are a single decision, so the listing
-/// shows one line per destination rather than one per connection.
+/// Collapse a session's parked requests by verb and URL, preserving first-seen (lowest-seq) order. A
+/// tool that retries one request re-parks it many times; those are a single decision, so the listing
+/// shows one line per request rather than one per connection.
 fn group_pending(rows: &[sandbox::control::PendingRow]) -> Vec<PendingGroup<'_>> {
     let mut groups: Vec<PendingGroup> = Vec::new();
     for row in rows {
-        match groups
-            .iter_mut()
-            .find(|g| g.host == row.host && g.port == row.port && g.path == row.path)
-        {
+        match groups.iter_mut().find(|g| g.request.is_retried_by(row)) {
             Some(g) => {
                 g.count += 1;
                 g.seq = g.seq.min(row.seq);
@@ -320,9 +316,7 @@ fn group_pending(rows: &[sandbox::control::PendingRow]) -> Vec<PendingGroup<'_>>
             }
             None => groups.push(PendingGroup {
                 seq: row.seq,
-                host: &row.host,
-                port: row.port,
-                path: &row.path,
+                request: row,
                 count: 1,
                 waiting_secs: row.waiting_secs,
             }),
@@ -334,8 +328,8 @@ fn group_pending(rows: &[sandbox::control::PendingRow]) -> Vec<PendingGroup<'_>>
 /// Render the pending-request listing — a pure presenter (its colored layout is asserted in a
 /// test): the parked requests grouped under a per-session header (the registry label + project, so
 /// several sessions are told apart; a session with nothing parked contributes no header), each
-/// destination a `<pid>.<seq>` id, target, and wait time. Identical retries of one URL collapse to
-/// a single `×N` line. An empty listing says so and points at how requests arrive (an `ask`-posture
+/// request a `<pid>.<seq>` id, verb and target, and wait time. Identical retries collapse to a
+/// single `×N` line. An empty listing says so and points at how requests arrive (an `ask`-posture
 /// launch); under an `--app` filter it names the app, so an empty result is not mistaken for
 /// "nothing parked anywhere" when other apps do have requests.
 ///
@@ -393,8 +387,8 @@ fn render_pending(
         // A per-session header from the registry, so with several agents the user can tell which one
         // each request belongs to (the literal reason the control plane is multi-session).
         write_session_header(&mut o, session.pid, context, pal);
-        // Collapse identical destinations: a tool that retries one URL re-parks it many times, and
-        // they are a single decision. `×N` is itself a signal — an agent hammering one endpoint.
+        // Collapse identical requests: a tool that retries one re-parks it many times, and they are
+        // a single decision. `×N` is itself a signal — an agent hammering one endpoint.
         for group in group_pending(&session.rows) {
             let id = sandbox::control::format_id(session.pid, group.seq, session.incarnation);
             let times = if group.count > 1 {
@@ -404,8 +398,9 @@ fn render_pending(
             };
             let _ = writeln!(
                 o,
-                "    {n}{id}{r}  {}:{}{}  {dim}({times}waiting {}s){r}",
-                group.host, group.port, group.path, group.waiting_secs
+                "    {n}{id}{r}  {}  {dim}({times}waiting {}s){r}",
+                group.request.target(),
+                group.waiting_secs
             );
         }
     }
@@ -1474,6 +1469,7 @@ mod tests {
                 seq: 1,
                 host: "api.example.com".into(),
                 port: 443,
+                method: None,
                 path: "/v1".into(),
                 waiting_secs: 3,
             }],
@@ -1505,6 +1501,7 @@ mod tests {
             seq,
             host: host.into(),
             port: 443,
+            method: Some("GET".into()),
             path: path.into(),
             waiting_secs: waiting,
         };
@@ -1514,9 +1511,14 @@ mod tests {
                 incarnation: Some(9_657_137),
                 rows: vec![
                     row(1, "api.example.com", "/v1/x", 12),
-                    // A retry of the SAME destination: it must collapse onto the lowest-seq line as
+                    // A retry of the SAME request: it must collapse onto the lowest-seq line as
                     // `×2` with the *largest* wait, not show as its own row.
                     row(4, "api.example.com", "/v1/x", 5),
+                    // Another verb on that URL is another decision, on a line of its own.
+                    PendingRow {
+                        method: Some("DELETE".into()),
+                        ..row(5, "api.example.com", "/v1/x", 2)
+                    },
                 ],
             },
             SessionPending {
@@ -1538,8 +1540,11 @@ mod tests {
         // and the form the answer path refuses to apply to a later session holding that pid.
         assert!(
             out.contains("12345.1@9657137")
-                && out.contains("api.example.com:443/v1/x")
-                && out.contains("×2, waiting 12s"),
+                && out.contains("GET api.example.com:443/v1/x  (×2, waiting 12s)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("12345.5@9657137  DELETE api.example.com:443/v1/x  (waiting 2s)"),
             "{out}"
         );
         // The other session reports no incarnation (an `sbx` predating the field), and its id is
@@ -1593,6 +1598,7 @@ mod tests {
                     seq: 1,
                     host: "api.example.com".into(),
                     port: 443,
+                    method: None,
                     path: "/v1/x".into(),
                     waiting_secs: 12,
                 }],

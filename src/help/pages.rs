@@ -3251,11 +3251,12 @@ pub(super) const PAGES: &[Page] = &[
             ("--json", "list the pending requests as JSON"),
         ],
         details: "Under `[network] mode = \"ask\"` a request no rule decides parks until answered. With no\n\
-            verb, lists what is parked across every live ask-mode session, each with a\n\
-            `<pid>.<seq>@<ticks>` id — the trailing tag names the session incarnation the id belongs\n\
-            to, so a verdict cannot be applied by a later session that was given the same pid;\n\
-            identical retries of one URL collapse to a single `×N` line. `allow <id>`/`deny <id>`\n\
-            answer that whole destination (every identical retry at once); `allow|deny --all` drain\n\
+            verb, lists what is parked across every live ask-mode session, each with its method,\n\
+            its target and a `<pid>.<seq>@<ticks>` id — the trailing tag names the session\n\
+            incarnation the id belongs to, so a verdict cannot be applied by a later session that\n\
+            was given the same pid;\n\
+            identical retries (same method, same URL) collapse to a single `×N` line. `allow <id>`/\n\
+            `deny <id>` answer that request and every retry of it at once; `allow|deny --all` drain\n\
             every parked request; `watch` redraws the listing live. `--app <name>` scopes the\n\
             listing or the `--all` drain to one app's session(s). No launch, no nix, no network.",
     },
@@ -3311,12 +3312,13 @@ pub(super) const PAGES: &[Page] = &[
                 "scope to an app: with `<id>` assert the id is that app's session; with `--all` limit the drain to it; with `--save` write under its `[app.<name>.network]`",
             ),
         ],
-        details: "Unblocks the parked request — and every identical retry of the same URL — letting it\n\
-            proceed. `--session` remembers the exact host:port for the running session (it is not\n\
-            re-asked); `--save` persists an allow rule so the host is pre-decided next launch. The\n\
+        details: "Unblocks the parked request — and every identical retry, same method and URL —\n\
+            letting it proceed. `--session` remembers the exact host:port for the running session,\n\
+            whatever the method (it is not re-asked, except about a WebSocket upgrade, which only a\n\
+            rule naming `{WS}` admits); `--save` persists an allow rule so the host is pre-decided next launch. The\n\
             unblock sticks even if a save fails. A saved rule meets the same grammar `sbx net allow`\n\
             applies, so a destination no rule can be written for is refused (exit 2) and nothing is\n\
-            written. The two combine; the id addresses one live session's destination. A session that\n\
+            written. The two combine; the id addresses one request of one live session. A session that\n\
             did not give its answer in full is named, and the command exits 2: whether the request was\n\
             answered is not known.\n\
             \n\
@@ -3358,7 +3360,7 @@ pub(super) const PAGES: &[Page] = &[
                 "scope to an app: with `<id>` assert the id is that app's session; with `--all` limit the drain to it; with `--save` write under its `[app.<name>.network]`",
             ),
         ],
-        details: "Refuses the parked request — and every identical retry of the same URL — (the proxy\n\
+        details: "Refuses the parked request — and every identical retry, same method and URL — (the proxy\n\
             returns a 403 to the cage). `--session` remembers the host:port as denied for the running\n\
             session (it is not re-asked); `--save` persists a deny rule so the host is auto-denied\n\
             next launch. The answer sticks even if a save fails. A saved rule meets the same grammar\n\

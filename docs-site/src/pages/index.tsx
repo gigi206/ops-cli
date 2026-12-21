@@ -223,15 +223,15 @@ const MIDDLE: Record<Posture, Beat[]> = {
       store: 100,
       legs: { bind: '', egress: 'flow', upstream: 'wait', answer: '' },
       verdict: 'wait',
-      proxy: '12345.7  api.example.com:443/v1/models  (×3, waiting 18s)',
+      proxy: '12345.7  GET api.example.com:443/v1/models  (×3, waiting 18s)',
       upstream: 'waiting',
       you: [
         { kind: 'cmd', text: 'sbx net pending' },
-        { kind: 'out', text: '12345.7  api.example.com:443/v1/models  (×3, waiting 18s)' },
+        { kind: 'out', text: '12345.7  GET api.example.com:443/v1/models  (×3, waiting 18s)' },
       ],
       alert: {
         kind: 'wait',
-        text: 'egress decision needed [12345.7] api.example.com:443/v1/models',
+        text: 'egress decision needed [12345.7] GET api.example.com:443/v1/models',
       },
       note:
         'nothing is written while it waits: the park shows in sbx net pending, and the log records the decision',
