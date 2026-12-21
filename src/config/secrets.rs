@@ -103,13 +103,6 @@ pub(super) fn upsert_secret(
     source: &str,
     secret: HeaderSecret,
 ) {
-    let writes = secret.headers();
-    let shared = |s: &HeaderSecret| -> Option<String> {
-        s.headers()
-            .iter()
-            .find(|h| writes.iter().any(|w| w.eq_ignore_ascii_case(h)))
-            .map(|h| (*h).to_string())
-    };
     // Every declaration this one collides with, in declaration order, each with the header that
     // made it collide. Taking only the first would leave a second writer of a shared header in
     // place, which is the duplicate on the wire this whole function is here to stop.
@@ -117,7 +110,7 @@ pub(super) fn upsert_secret(
         .iter()
         .enumerate()
         .filter(|(_, s)| s.to == secret.to)
-        .filter_map(|(i, s)| shared(s).map(|h| (i, h)))
+        .filter_map(|(i, s)| s.header_shared_with(&secret).map(|h| (i, h.to_string())))
         .collect();
     match clashes.first() {
         Some(&(slot, _)) => {
@@ -809,9 +802,6 @@ pub(super) fn parse_secret_ref(
             })
         }
         None => Err(format!(
-///
-/// The refusal leaves the text out: what is written with no scheme may be the secret itself, pasted
-/// where its reference goes, and the message reaches a terminal and a detached session's log.
             "unknown secret resolver scheme `{scheme}://` (built-in: env, file, sops; \
              or install a resolver plugin that claims it)"
         )),
@@ -819,6 +809,9 @@ pub(super) fn parse_secret_ref(
 }
 
 /// A ref's scheme and locator, refused when it names no scheme.
+///
+/// The refusal leaves the text out: what is written with no scheme may be the secret itself, pasted
+/// where its reference goes, and the message reaches a terminal and a detached session's log.
 fn split_ref(reff: &str) -> Result<(&str, &str), String> {
     reff.split_once("://").ok_or_else(|| {
         "a secret source needs a scheme, e.g. `env://VAR` or `file:///abs/path`, and what is \

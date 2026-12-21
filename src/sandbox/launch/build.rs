@@ -1161,13 +1161,8 @@ fn proc_lens<'a>(
     let content_lens = if prep.cfg.fs.scan.is_empty() {
         None
     } else {
-        let ceiling = prep
-            .cfg
-            .fs
-            .scan_max_kb
-            .and_then(|kb| usize::try_from(kb.saturating_mul(1024)).ok())
-            .unwrap_or(crate::open_policy::MAX_SCAN_DEFAULT);
-        match crate::open_policy::OpenPolicy::compile(&prep.cfg.fs.scan, ceiling) {
+        let window = prep.cfg.fs.scan_window();
+        match crate::open_policy::OpenPolicy::compile(&prep.cfg.fs.scan, window) {
             Ok(policy) => policy.map(|policy| {
                 // Canonical, because the bound is applied to paths the kernel has resolved.
                 let root = std::fs::canonicalize(&prep.cwd).unwrap_or_else(|_| prep.cwd.clone());

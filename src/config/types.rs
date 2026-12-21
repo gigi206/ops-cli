@@ -384,6 +384,16 @@ impl HeaderSecret {
         }
     }
 
+    /// The first header both declarations write, by a name's own rule: letter case aside. Two for one
+    /// target that share a header are one credential declared twice, and two that share none stand
+    /// side by side.
+    pub(crate) fn header_shared_with(&self, other: &HeaderSecret) -> Option<&str> {
+        let writes = other.headers();
+        self.headers()
+            .into_iter()
+            .find(|h| writes.iter().any(|w| w.eq_ignore_ascii_case(h)))
+    }
+
     /// How the value is formed, for the inventory and for `sbx config`. A signed declaration names
     /// the plugin rather than a shape: there is no shape to name, and the plugin is what a reader
     /// has to look up.

@@ -87,7 +87,8 @@ new destination or able to do more where it already goes, a writable host path, 
 unfiltered host network, a syscall back, an ssh key. One marked `!` opens a named hole
 whose cost is written beside it: a filtered network where there was none, a wildcard, a
 raw `tcp://` splice, cleartext `http://`, a private address, a port a database or cache
-listens on, a lifted `deny`, a display, a device, or an `env` name
+listens on, a lifted `deny`, a content scan that reads less of each file, a changed or removed
+limit, a display, a device, or an `env` name
 [reserved](../configuration/env#the-reserved-key-denylist-untrusted-only) from an untrusted
 project, whose value is left to the diff. An unmarked line is a grant with no shape that
 calls for more. A grant that only one app receives is named under that app. The marks are

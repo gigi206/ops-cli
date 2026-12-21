@@ -43,6 +43,14 @@ pub(crate) struct FsPolicy {
 }
 
 impl FsPolicy {
+    /// How many bytes of one file the content scan reads, the built-in ceiling where the policy
+    /// names none.
+    pub(crate) fn scan_window(&self) -> usize {
+        self.scan_max_kb
+            .and_then(|kb| usize::try_from(kb.saturating_mul(1024)).ok())
+            .unwrap_or(crate::open_policy::MAX_SCAN_DEFAULT)
+    }
+
     /// Whether this policy lays down no mount, in which case a launch skips the whole masking
     /// mechanism. Deliberately blind to the content scan, which closes files without mounting
     /// anything — so this is **not** the predicate for "did a layer declare `[fs]` at all". That one

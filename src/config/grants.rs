@@ -513,15 +513,22 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
         ("memory_max", &limits.memory_max, &before.limits.memory_max),
         ("tasks_max", &limits.tasks_max, &before.limits.tasks_max),
     ] {
-        if now != was
-            && let Some(value) = now
-        {
-            push(
+        if now == was {
+            continue;
+        }
+        match now {
+            Some(value) => push(
                 "limits",
                 format!("{name} = {value}"),
                 Risk::Notable,
                 "resource limit changed",
-            );
+            ),
+            None => push(
+                "limits",
+                format!("{name} no longer set"),
+                Risk::Notable,
+                "back to the built-in limit",
+            ),
         }
     }
     let lifted = before.seccomp.tokens();
@@ -546,6 +553,10 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
         (&before.fs.scan, &fs.scan, "scan"),
     ] {
         for entry in was.iter().filter(|e| !now.contains(e)) {
+            // A read-only path that is now denied is closed further.
+            if list == "readonly" && fs.deny.contains(entry) {
+                continue;
+            }
             push(
                 "fs",
                 format!("{list} {entry}"),
@@ -553,6 +564,15 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
                 "a closed path reopens",
             );
         }
+    }
+    // Read only where something was scanned already: a first `scan` closes files whatever its reach.
+    if !before.fs.scan.is_empty() && fs.scan_window() < before.fs.scan_window() {
+        push(
+            "fs",
+            format!("scan reads {} KiB of a file", fs.scan_window() / 1024),
+            Risk::Notable,
+            "a secret further in is no longer looked for",
+        );
     }
     if fs.git_writable == Some(true) && before.fs.git_writable != Some(true) {
         push(
@@ -606,15 +626,21 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
             "session record",
         );
     }
-    for secret in secrets {
-        match before.secrets.iter().find(|s| s.to == secret.to) {
+    for secret in secrets.iter().filter(|s| !before.secrets.contains(s)) {
+        // One target may carry several credentials, each in headers of its own, so what this one
+        // changes is the one it shares a header with.
+        let was = before
+            .secrets
+            .iter()
+            .find(|s| s.to == secret.to && s.header_shared_with(secret).is_some());
+        match was {
             None => push(
                 "secret",
                 format!("{} ({})", secret.to, secret.header),
                 Risk::High,
                 "a credential is injected here",
             ),
-            Some(was) if was != secret => match by_change(was, secret) {
+            Some(was) => match by_change(was, secret) {
                 Some(ByChange::Narrowed) => {}
                 Some(ByChange::Widened(what, risk, why)) => push(
                     "secret",
@@ -629,7 +655,6 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
                     "credential source or shape changed",
                 ),
             },
-            Some(_) => {}
         }
     }
     for task in tasks {
@@ -1395,6 +1420,79 @@ mod tests {
                 "network",
                 "deny https://telemetry.example.com",
                 Risk::Notable
+            )]
+        );
+    }
+
+    /// A limit the project no longer sets is a change of the cage's limits like any other, and is
+    /// named with what applies in its place.
+    #[test]
+    fn a_limit_no_longer_set_is_a_grant() {
+        let set = "[limits]\nmemory_max = \"2G\"\ntasks_max = 64\n";
+        assert_eq!(
+            seen(&over(set, "[limits]\ntasks_max = 64\n")),
+            vec![("limits", "memory_max no longer set", Risk::Notable)]
+        );
+        assert_eq!(over(set, set), vec![]);
+    }
+
+    /// Of the `[fs]` closures, only a path less closed than it was is a grant: a read-only path that
+    /// is now denied is not one, a denied path that is now only read-only is. And a scan that reads
+    /// less of each file is one, the built-in reach counting as the one a file without the key has.
+    #[test]
+    fn only_a_looser_fs_closure_is_a_grant() {
+        let readonly = "[fs]\nreadonly = [\".env\"]\n";
+        let deny = "[fs]\ndeny = [\".env\"]\n";
+        assert_eq!(over(readonly, deny), vec![]);
+        assert_eq!(
+            seen(&over(deny, readonly)),
+            vec![("fs", "deny .env", Risk::Notable)]
+        );
+        let scan = |max: &str| format!("[fs]\nscan = [\"AKIA[0-9A-Z]{{16}}\"]\n{max}");
+        assert_eq!(
+            seen(&over(&scan(""), &scan("scan_max_kb = 1\n"))),
+            vec![("fs", "scan reads 1 KiB of a file", Risk::Notable)]
+        );
+        for (before, after) in [
+            (scan("scan_max_kb = 1\n"), scan("")),
+            (scan(""), scan("scan_max_kb = 4096\n")),
+            (String::new(), scan("scan_max_kb = 1\n")),
+        ] {
+            assert_eq!(over(&before, &after), vec![], "{before:?} to {after:?}");
+        }
+    }
+
+    /// One target may carry several credentials, each in a header of its own. Each is compared with
+    /// the one it replaces: two that did not change grant nothing, and one added beside another is a
+    /// new credential rather than a change to the first.
+    #[test]
+    fn a_second_credential_for_a_target_is_compared_with_its_own() {
+        let secret = |header: &str, var: &str| {
+            format!(
+                "[[secret.\"api.example.com\"]]\nfrom = \"env://{var}\"\nheader = \"{header}\"\n\
+                 type = \"raw\"\n"
+            )
+        };
+        let one = secret("Authorization", "A");
+        let two = format!("{one}{}", secret("X-Api-Key", "K"));
+        assert_eq!(over(&two, &two), vec![]);
+        let said = |after: &str, before: &str| -> Vec<(String, String)> {
+            over(before, after)
+                .into_iter()
+                .map(|g| (g.what, g.why))
+                .collect()
+        };
+        let named = "https://api.example.com (X-Api-Key)".to_string();
+        assert_eq!(
+            said(&two, &one),
+            [(named.clone(), "a credential is injected here".to_string())]
+        );
+        let moved = format!("{one}{}", secret("x-api-key", "OTHER"));
+        assert_eq!(
+            said(&moved, &two),
+            [(
+                "https://api.example.com (x-api-key)".to_string(),
+                "credential source or shape changed".to_string()
             )]
         );
     }
