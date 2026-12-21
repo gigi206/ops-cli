@@ -27,7 +27,7 @@ See also: [Secrets](../secrets/) · [The trust gate](../concepts/trust) ·
 
 ## Naming a key
 
-An entry names **one** key, by either spelling `ssh-add -l` prints:
+An entry names a key by either spelling `ssh-add -l` prints:
 
 ```
 $ ssh-add -l
@@ -36,7 +36,9 @@ $ ssh-add -l
 ```
 
 - the **`SHA256:…` fingerprint**: exact, and unchanged if you re-comment the key;
-- the **comment**: what a human recognises; free-form, spaces and all.
+- the **comment**: what a human recognises; free-form, spaces and all. It grants **every** key that
+  carries it, and `ssh-keygen` writes the same `user@host` on each key it makes: where two of
+  your keys share a comment, name the one you mean by its fingerprint.
 
 Both are matched by exact equality. There is **no wildcard**: a `"*"` entry is dropped with
 a warning, as is a `SHA256:` fingerprint that lost its tail to a copy-paste (a real one is
@@ -45,15 +47,17 @@ audit. For the same reason a comment carrying a control character, or a characte
 a line, is dropped: the grant is printed back as it is written, and such a character would
 rewrite what the terminal shows. Name that key by its fingerprint instead.
 
-The keys the grant resolves to are settled **at launch**, against what your agent is
-actually holding then:
+What the grant resolves to is said **at launch**, against what your agent is actually holding
+then:
 
 ```
 sbx: ssh-agent: the cage may sign with deploy@example (5 other keys withheld)
 ```
 
 If no agent is running, or no key it holds matches, sbx **warns and gives the cage no
-agent**: it never falls back to a wider grant.
+agent**: it never falls back to a wider grant. After that, each request is matched against what
+the agent holds at that moment: a key you remove stops working at once, and one you add under a
+granted comment works from then on.
 
 ## What the broker allows
 

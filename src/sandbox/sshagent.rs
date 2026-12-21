@@ -144,7 +144,8 @@ fn fingerprint(blob: &[u8]) -> String {
 /// An entry admits a key when it equals either the key's `SHA256:…` fingerprint or its comment
 /// exactly. Both spellings are accepted because both are what `ssh-add -l` puts in front of the
 /// user: the fingerprint is exact and survives a re-comment, the comment is what a human
-/// recognises. There is no wildcard and no prefix match — an entry names one key.
+/// recognises. There is no wildcard and no prefix match. A fingerprint names one key, and a comment
+/// every key that carries it, one added to the agent later included.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Filter {
     allow: Vec<String>,
@@ -1106,7 +1107,12 @@ mod tests {
         assert!(Filter::new(&["work-key".into()]).admits(&key));
         assert!(!Filter::new(&["work-key".into()]).admits(&other));
 
-        // No wildcard, no prefix, no substring: an entry names one key.
+        // A comment names every key that carries it, where a fingerprint names one.
+        let twin = id(b"blob-three", "work-key");
+        assert!(Filter::new(&["work-key".into()]).admits(&twin));
+        assert!(!Filter::new(&[key.fingerprint()]).admits(&twin));
+
+        // No wildcard, no prefix, no substring: an entry is the whole of one spelling.
         assert!(!Filter::new(&["*".into()]).admits(&key));
         assert!(!Filter::new(&["work".into()]).admits(&key));
         assert!(!Filter::new(&["work-key-2".into()]).admits(&key));
