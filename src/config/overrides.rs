@@ -344,8 +344,9 @@ fn collect_from(cli: &CliOverrides, ambient: &AmbientOverrides) -> Result<Overri
     // unknown-key bag with them. Reported rather than refused, for the reason a file's are —
     // that is what lets a blob written for a newer sbx run on an older one.
     let mut unknown = Vec::new();
-    // Whether any blob declared egress groups, recorded per blob for the same reason: `network` is
-    // a scalar field, so the blob that loses the merge takes its `groups` table out of sight with it.
+    // Whether any blob declared egress groups, taken out of each blob as it is read: `network` is a
+    // scalar field, so the blob that loses the merge takes its `groups` table out of sight with it,
+    // and the one that wins would replace an earlier posture with a table that declares none.
     let mut blob_groups = false;
     // Which fields the fold drops outright any blob declared, recorded per blob for the sharper
     // version of that reason: `overlay_into` does not carry them at all, so a later fold would
@@ -355,9 +356,9 @@ fn collect_from(cli: &CliOverrides, ambient: &AmbientOverrides) -> Result<Overri
     // Tier 0 — the environment blob.
     let t0 = match &ambient.config {
         Some(s) => {
-            let parsed = parse_blob(s).map_err(|e| format!("{SBX_CONFIG}: {e}"))?;
+            let mut parsed = parse_blob(s).map_err(|e| format!("{SBX_CONFIG}: {e}"))?;
             super::warn_unknown_keys(&mut unknown, SBX_CONFIG, &parsed);
-            blob_groups |= declares_net_groups(&parsed);
+            blob_groups |= drop_net_groups(&mut parsed);
             declares_dropped(&parsed, &mut dropped);
             parsed
         }
@@ -397,9 +398,9 @@ fn collect_from(cli: &CliOverrides, ambient: &AmbientOverrides) -> Result<Overri
     // Tier 2 — the CLI blobs, merged in order (a later one winning per the uniform rule).
     let mut t2 = RawConfig::default();
     for (i, c) in cli.config.iter().enumerate() {
-        let parsed = parse_blob(c).map_err(|e| format!("--config (#{}): {e}", i + 1))?;
+        let mut parsed = parse_blob(c).map_err(|e| format!("--config (#{}): {e}", i + 1))?;
         super::warn_unknown_keys(&mut unknown, &format!("--config (#{})", i + 1), &parsed);
-        blob_groups |= declares_net_groups(&parsed);
+        blob_groups |= drop_net_groups(&mut parsed);
         declares_dropped(&parsed, &mut dropped);
         t2 = overlay_into(t2, parsed);
     }
@@ -436,20 +437,8 @@ fn collect_from(cli: &CliOverrides, ambient: &AmbientOverrides) -> Result<Overri
     push_ignored_field_notices(&env_side, &cli_side, blob_groups, &dropped, &mut notices);
     push_env_source_notices(&env_side, &cli_side, &mut notices);
 
-    let mut merged = overlay_into(env_side, cli_side);
-    // Drop the groups the notice above just accounted for, so the posture that reaches
-    // `apply_override` carries only one-shot launch fields. Left in place they would be reported a
-    // second time downstream, where every layer that may not define a group is reported.
-    super::take_net_groups(&mut merged.network);
-    // A `[network]` table whose only content was those groups declares no posture, so it must not
-    // reach `apply_override`: the application layers a table by *replacing* the policy below it,
-    // and a table with no mode and no rules would rebuild it from nothing — silently trading an
-    // `none`/`shared` baseline for a filtering allowlist, or dropping a baseline's carve-outs.
-    if matches!(&merged.network, Some(NetworkField::Table(t)) if *t == NetworkTable::default()) {
-        merged.network = None;
-    }
     Ok(Override {
-        raw: merged,
+        raw: overlay_into(env_side, cli_side),
         notices,
     })
 }
@@ -595,6 +584,23 @@ fn declares_dropped(parsed: &RawConfig, seen: &mut [bool; DROPPED_TABLES.len()])
     for (i, (_, declared, _)) in DROPPED_TABLES.iter().enumerate() {
         seen[i] |= declared(parsed);
     }
+}
+
+/// Take the egress groups out of an override blob, and say whether it declared any: a group is the
+/// global config's to define, so the caller names them in a notice, and a blob that kept them would
+/// have them reported a second time downstream.
+///
+/// A `[network]` table with nothing else in it declares no posture, so it is taken out too. A blob's
+/// `network` replaces the one below it, an earlier blob's as much as the config's, and a table with
+/// no mode and no rules would trade a `none` or `shared` for a filtering allowlist, or drop the
+/// carve-outs already there.
+fn drop_net_groups(raw: &mut RawConfig) -> bool {
+    let declared = declares_net_groups(raw);
+    super::take_net_groups(&mut raw.network);
+    if matches!(&raw.network, Some(NetworkField::Table(t)) if *t == NetworkTable::default()) {
+        raw.network = None;
+    }
+    declared
 }
 
 /// Whether an override blob declares egress groups — only the table form of `network` can carry
@@ -2351,6 +2357,42 @@ mod tests {
             !declares_net_groups(&ov.raw),
             "the groups must not ride along"
         );
+    }
+
+    /// A blob that names nothing but egress groups declares no posture, so it leaves the one an
+    /// earlier blob or the environment set, and an ambient one is not said to have set any.
+    #[test]
+    fn a_groups_only_blob_leaves_the_posture_already_set() {
+        const GROUPS: &str = "[network.groups]\nx = [\"a.example.com\"]";
+        let cli = |config: &[&str], net: Option<&str>| {
+            let ambient = AmbientOverrides {
+                net: net.map(str::to_string),
+                ..Default::default()
+            };
+            let cli = CliOverrides {
+                config: config.iter().map(|c| c.to_string()).collect(),
+                ..Default::default()
+            };
+            collect_from(&cli, &ambient).unwrap().raw.network
+        };
+        for (config, net) in [
+            (&["network = \"none\"", GROUPS][..], None),
+            (&[GROUPS][..], Some("none")),
+        ] {
+            let got = cli(config, net);
+            assert!(
+                matches!(&got, Some(NetworkField::Posture(p)) if p == "none"),
+                "{config:?} under {net:?}: {got:?}"
+            );
+        }
+        let ambient = AmbientOverrides {
+            config: Some(GROUPS.to_string()),
+            ..Default::default()
+        };
+        let ov = collect_from(&CliOverrides::default(), &ambient).unwrap();
+        let said = ov.notices().join("\n");
+        assert!(said.contains("`groups` under `[network]`"), "{said}");
+        assert!(!said.contains("security field `network`"), "{said}");
     }
 
     #[test]
