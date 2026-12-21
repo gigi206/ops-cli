@@ -1220,6 +1220,10 @@ mod tests {
                     Conduct::HangsUp => {
                         (&plugin).write_all(answer(0).as_bytes()).unwrap();
                         first_read_rx.recv().unwrap();
+                        // Shut down rather than dropped alone: a program another test is starting
+                        // holds a copy of every descriptor until its own `exec`, which would keep
+                        // the conversation open past the drop.
+                        plugin.shutdown(std::net::Shutdown::Both).unwrap();
                         drop(questions);
                         drop(plugin);
                         settled.send(()).unwrap();

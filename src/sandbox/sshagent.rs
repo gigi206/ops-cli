@@ -1725,19 +1725,19 @@ mod tests {
     /// A script standing in for an askpass helper: it records that it ran, and exits with the code
     /// the test chose. `arg` lands in the recording, so the prompt's text can be asserted on.
     fn fake_askpass(dir: &Path, name: &str, exit: i32) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
         let log = dir.join(format!("{name}.seen"));
-        std::fs::write(
+        crate::testutil::write_script(
             &path,
-            format!(
-                "#!/bin/sh\nprintf '%s' \"$1\" >> {0}\nprintf '|%s|' \"$SSH_ASKPASS_PROMPT\" >> {0}\nexit {exit}\n",
+            &format!(
+                "printf '%s' \"$1\" >> {0}\nprintf '|%s|' \"$SSH_ASKPASS_PROMPT\" >> {0}\nexit {exit}",
                 crate::testutil::sh_word(&log)
             ),
-        )
-        .expect("the helper is writable");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("the helper is executable");
+        );
+        // Run once past the `ETXTBSY` a just-written executable meets in a multi-threaded test: the
+        // broker reads a helper that does not start as a refusal, which is what it is to do.
+        crate::testutil::output_past_etxtbsy(std::process::Command::new(&path).arg("warm"));
+        std::fs::remove_file(&log).expect("the helper records each run");
         path
     }
 
