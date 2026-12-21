@@ -146,12 +146,32 @@ fn run(argv: &[String]) -> Result<Said, String> {
 
 /// The same, with environment the cage would have set for this call.
 fn run_with(argv: &[String], env: &[(&str, &str)]) -> Result<Said, String> {
+    run_fed(argv, env, "")
+}
+
+/// The same, with `input` on the command's standard input: where a secret goes, since any user of
+/// the machine can read another's command line under `/proc`.
+fn run_fed(argv: &[String], env: &[(&str, &str)], input: &str) -> Result<Said, String> {
+    use std::io::Write as _;
+    use std::process::Stdio;
     let mut cmd = Command::new("timeout");
     cmd.arg("120").args(argv);
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let out = cmd.output().map_err(|e| format!("cannot spawn: {e}"))?;
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot spawn: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A command that ended without reading it says so by its status, read below.
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("cannot wait: {e}"))?;
     let err = String::from_utf8_lossy(&out.stderr)
         .trim()
         .chars()
@@ -234,6 +254,14 @@ fn resolver_failure(profile: &str, argv: &[String]) -> Option<String> {
 /// release object itself — handing it a list this module had already filtered would put this
 /// module's idea of the rule back in the middle of the check.
 fn latest_release(repo: &str) -> Result<serde_json::Value, String> {
+    let (argv, headers) = release_request(repo, std::env::var("GITHUB_TOKEN").ok().as_deref());
+    let body = run_fed(&argv, &[], &headers)?.out;
+    serde_json::from_str(&body).map_err(|e| format!("release JSON does not parse: {e}"))
+}
+
+/// The `curl` that asks for the latest release of `repo`, and the headers it reads from its
+/// standard input.
+fn release_request(repo: &str, token: Option<&str>) -> (Vec<String>, String) {
     let api = format!("https://api.github.com/repos/{repo}/releases/latest");
     // `-f` so an HTTP error is an error here rather than a body to misparse. The token, when the
     // scheduled run provides one, lifts the 60/hour anonymous cap for these GitHub-backed entries.
@@ -245,13 +273,27 @@ fn latest_release(repo: &str) -> Result<serde_json::Value, String> {
         "--max-time".to_string(),
         "60".to_string(),
     ];
-    if let Ok(token) = std::env::var("GITHUB_TOKEN") {
+    let mut headers = String::new();
+    if let Some(token) = token {
         argv.push("-H".into());
-        argv.push(format!("Authorization: Bearer {token}"));
+        argv.push("@-".into());
+        headers = format!("Authorization: Bearer {token}\n");
     }
     argv.push(api);
-    let body = run(&argv)?.out;
-    serde_json::from_str(&body).map_err(|e| format!("release JSON does not parse: {e}"))
+    (argv, headers)
+}
+
+/// The token reaches `curl` on its standard input and never on its command line, which every user
+/// of the machine can read. Without a token no header is asked for, so `curl` reads nothing.
+#[test]
+fn the_release_token_stays_off_the_command_line() {
+    let (argv, headers) = release_request("owner/repo", Some("s3cret"));
+    assert!(!argv.iter().any(|arg| arg.contains("s3cret")), "{argv:?}");
+    assert!(argv.windows(2).any(|w| w == ["-H", "@-"]), "{argv:?}");
+    assert_eq!(headers, "Authorization: Bearer s3cret\n");
+    let (argv, headers) = release_request("owner/repo", None);
+    assert!(!argv.iter().any(|arg| arg == "@-"), "{argv:?}");
+    assert_eq!(headers, "");
 }
 
 /// Whether the launcher would select an asset from this release, asked of the launcher itself.
