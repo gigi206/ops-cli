@@ -2905,9 +2905,10 @@ const MAX_RECOVERED_FIELDS: usize = 4;
 /// Recovery drops the mistyped value and keeps the rest, which is right for what a field *grants*
 /// (`network.allow` gone is fewer hosts) and wrong for what it *restricts*. Two kinds are listed.
 /// A list or a switch whose absence is its permissive end: a `deny`, `readonly` or `scan` list
-/// falls to empty, `ssh_agent.confirm` to signing unasked, `network.websocket_secret` to relaying a
-/// secret seen leaving through a WebSocket, a task's `spawn` to no exec supervision at all, the
-/// task defaults' `nonce` to placeholders a command can forge; a single mistake in
+/// falls to empty, `network.reserve` and each entry of it to a destination open to every program,
+/// `ssh_agent.confirm` to signing unasked, `network.websocket_secret` to relaying a secret seen
+/// leaving through a WebSocket, a task's `spawn` to no exec supervision at all, the task defaults'
+/// `nonce` to placeholders a command can forge; a single mistake in
 /// `proc.deny = ["sh", 5]` launched `enforce` with nothing denied. And a posture, whose absence
 /// leaves the layer below in force whatever it is: `network` and `proc` with their `mode`, `gui`,
 /// `gpu`, `audio`, `dbus`, `allow_insecure_http` and `fs.git_writable`; a project's `gpu = "no"`
@@ -2918,9 +2919,10 @@ const MAX_RECOVERED_FIELDS: usize = 4;
 /// file instead, as two mistakes do, and a file that cannot be read stops a launch, the global
 /// config's and a project's alike.
 ///
-/// A value that bounds or tunes a posture rather than decides it is not listed (a limit falls to
-/// the layer below's). One left off this list is recovered as before, so an omission costs what it
-/// always did.
+/// The `by` of a reservation is not listed: an entry left without one names no program, and a launch
+/// stops on it. A value that bounds or tunes a posture rather than decides it is not listed either
+/// (a limit falls to the layer below's). One left off this list is recovered as before, so an
+/// omission costs what it always did.
 ///
 /// Each shape is a path of keys, `*` standing for any one key, and applies alike under an app's
 /// own table (`app.<name>.proc.deny`).
@@ -2936,6 +2938,8 @@ const WIDENING_DROPS: &[&[&str]] = &[
     &["network"],
     &["network", "mode"],
     &["network", "deny"],
+    &["network", "reserve"],
+    &["network", "reserve", "*"],
     &["network", "websocket_secret"],
     &["gui"],
     &["gpu"],
@@ -3524,6 +3528,18 @@ header = \"X-B\"
                 "[network]\nmode = \"allow\"\ndeny = [\"evil.test\", 5]\n",
                 "network.deny",
             ),
+            (
+                "[network]\nmode = \"deny\"\nallow = [\"a.test\"]\nreserve = 5\n",
+                "network.reserve",
+            ),
+            (
+                "[network]\nmode = \"deny\"\nallow = [\"a.test\"]\nreserve = { \"a.test\" = 5 }\n",
+                "network.reserve.\"a.test\"",
+            ),
+            (
+                "[app.a]\ncmd = [\"x\"]\n\n[app.a.network]\nreserve = [\"a.test\"]\n",
+                "app.a.network.reserve",
+            ),
             ("[ssh_agent]\nconfirm = \"yes\"\n", "ssh_agent.confirm"),
             ("[fs]\ngit_writable = \"no\"\n", "fs.git_writable"),
             ("[task.defaults]\nnonce = \"yes\"\n", "task.defaults.nonce"),
@@ -3681,6 +3697,12 @@ mod layer_properties {
             "websocket_secret",
             &["\"warn\"", "\"block\""],
             &["true", "5"],
+            true,
+        ),
+        (
+            "reserve",
+            &["{ \"a.test\" = { by = [\"git\"] } }", "{}"],
+            &["5", "[\"a.test\"]"],
             true,
         ),
     ];
@@ -3889,7 +3911,8 @@ mod layer_properties {
                 | ["fs"]
                 | ["fs", "deny" | "readonly" | "scan" | "git_writable"]
                 | ["network"]
-                | ["network", "mode" | "deny" | "websocket_secret"]
+                | ["network", "mode" | "deny" | "reserve" | "websocket_secret"]
+                | ["network", "reserve", _]
                 | ["gui" | "gpu" | "audio" | "dbus" | "allow_insecure_http"]
                 | ["ssh_agent", "confirm"]
                 | ["task", _, "spawn"]
