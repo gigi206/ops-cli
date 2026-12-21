@@ -81,12 +81,14 @@ fn classify_v4(v4: Ipv4Addr) -> IpClass {
     //
     // The IETF protocol assignments 192.0.0.0/24 (RFC 6890) are set aside the same way, save the two
     // anycast addresses IANA marks globally reachable inside them, Port Control Protocol's
-    // 192.0.0.9 (RFC 7723) and TURN's 192.0.0.10 (RFC 8155), which stay public.
+    // 192.0.0.9 (RFC 7723) and TURN's 192.0.0.10 (RFC 8155), which stay public. So is the 6to4 relay
+    // anycast prefix 192.88.99.0/24, withdrawn by RFC 7526.
     if v4.is_documentation()
         || o[0] == 0
         || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
         || o[0] >= 240
         || (o[0] == 192 && o[1] == 0 && o[2] == 0 && !matches!(o[3], 9 | 10))
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99)
     {
         return IpClass::Private;
     }
@@ -819,6 +821,7 @@ mod tests {
             "2001:2:0:ffff::1",   // ...and its top
             "192.0.0.1",          // the IETF protocol assignments
             "192.0.0.255",        // ...and their top
+            "192.88.99.1",        // the withdrawn 6to4 relay anycast prefix
             "fec0::1",            // the deprecated v6 site-local prefix
             "feff:ffff::1",       // ...and its top
             "::ffff:203.0.113.9", // and a set-aside v4 wearing a v6 spelling
@@ -847,6 +850,8 @@ mod tests {
             "2001:3::1",
             "192.0.1.1",
             "191.255.255.255",
+            "192.88.98.255",
+            "192.88.100.0",
             // The two anycast addresses IANA marks globally reachable inside 192.0.0.0/24.
             "192.0.0.9",
             "192.0.0.10",

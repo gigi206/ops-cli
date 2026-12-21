@@ -605,7 +605,8 @@ RFC 1918 ranges, loopback, the CGNAT shared range `100.64.0.0/10`, the TEST-NET
 documentation ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`), the
 benchmarking range `198.18.0.0/15`, the reserved `240.0.0.0/4`, "this network"
 `0.0.0.0/8`, the IETF protocol assignments `192.0.0.0/24` (save the two anycast
-addresses `192.0.0.9` and `192.0.0.10`, which are public), ULA `fc00::/7`, the
+addresses `192.0.0.9` and `192.0.0.10`, which are public), the withdrawn 6to4 relay prefix
+`192.88.99.0/24`, ULA `fc00::/7`, the
 deprecated site-local `fec0::/10`, documentation `2001:db8::/32` and `3fff::/20`,
 the IETF protocol assignments `2001::/23` (benchmarking `2001:2::/48` among them, save the
 blocks IANA marks globally reachable inside them: the anycast addresses `2001:1::1` to
