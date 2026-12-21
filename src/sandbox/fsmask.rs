@@ -334,7 +334,7 @@ impl Expanded {
     /// What this expansion does to `path`, which is expected to be canonical and inside the
     /// project. `None` is "no mask names it": open to the cage as far as `[fs]` is concerned.
     ///
-    /// Two rules, both of them properties of the mounts rather than choices made here:
+    /// Three rules, all of them properties of the mounts rather than choices made here:
     ///
     /// - **A directory carries its subtree.** A bind at a directory covers every path below it, so
     ///   a path under a denied directory is denied even when nothing on disk bears its name yet —

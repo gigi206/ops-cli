@@ -16,7 +16,7 @@ use std::cmp::Ordering;
 
 /// Order two version strings when — and only when — both are plainly ordered: dot-separated
 /// numbers with an optional pre-release suffix after a `-`. A manifest's `version` is free-form,
-/// and a store's is whatever it published, so anything else (a date, a git describe, a letter, an
+/// and a store's is whatever it published, so anything else (a git describe, a letter, an
 /// overflowing component) yields `None` and the caller says "differs" instead of inventing a
 /// direction. Guessing here would be the one failure mode that matters: telling a user they are
 /// up to date when they are not.
