@@ -656,9 +656,10 @@ pub(crate) fn parse_binfmt_rule(text: &str) -> Option<BinfmtRule> {
 
 /// The interpreter a registered handler would run for this file, if any recognises it.
 ///
-/// Asked of a file that is **not** a script, ELF binaries included: the kernel registers
-/// `binfmt_misc` at the head of its format list (`insert_binfmt`), so a handler claiming an ELF
-/// magic runs its interpreter for a native binary too.
+/// Asked of every file, scripts and ELF binaries included: the kernel registers `binfmt_misc` at the
+/// head of its format list (`insert_binfmt`), so a handler claiming an ELF magic runs its
+/// interpreter for a native binary too, and one claiming an extension runs it for a script of that
+/// name, whatever its `#!` line says.
 ///
 /// Every handler that matches is returned rather than the first, because the order the kernel tries
 /// them in is not the order they are read in here, and deciding the union is the answer that cannot

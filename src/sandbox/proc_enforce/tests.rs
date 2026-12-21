@@ -4483,6 +4483,99 @@ fn an_interpreter_binfmt_misc_would_run_is_decided() {
     assert_eq!(code, Some(0), "a handler is not itself a refusal");
 }
 
+/// A handler is asked of every file the kernel reaches, not of the one the syscall names alone.
+///
+/// The kernel re-enters its handler loop for each interpreter it loads, and tries `binfmt_misc`
+/// before its own formats. So a handler decides what runs for a script whose name it claims, for the
+/// interpreter a `#!` line names, and what is behind a handler's own interpreter when that is a
+/// script. Each of the three would otherwise start a program a rule denies from a script that names
+/// another.
+#[test]
+fn a_handler_is_asked_of_every_file_the_kernel_reaches() {
+    need_host_programs!("/bin/sh");
+    let dir = TmpDir::new();
+    if dir
+        .path()
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .any(u8::is_ascii_whitespace)
+    {
+        skip_incapable!(
+            "skipping: a `#!` line cannot name a path under {:?}",
+            dir.path()
+        );
+        return;
+    }
+    let script = |name: &str, line: &str| -> String {
+        let path = dir.join(name);
+        write_for_a_cage(&path, &format!("#!{line}\nexit 7\n"));
+        path.to_str().expect("utf-8 script path").to_string()
+    };
+    let handler = |interpreter: &str, extension: &str| {
+        crate::proc_policy::parse_binfmt_rule(&format!(
+            "enabled\ninterpreter {interpreter}\nflags: \nextension .{extension}\n"
+        ))
+        .expect("a usable handler")
+    };
+    let claimed = script("tool.app", "/bin/sh");
+    let through = script("start", &claimed);
+    let relay = script("relay", "/bin/sh");
+    let quiet = crate::sandbox::notify_sink::Notifier::disabled();
+    let run = |payload: &str, denied: &str, rules: &[crate::proc_policy::BinfmtRule]| {
+        let policy = ProcPolicy::new(ProcMode::Enforce, &[], &[denied.to_string()]);
+        let overlay = ProcOverlay::new();
+        let (code, ring) =
+            run_under_supervisor_binfmt(&[payload], &policy, &overlay, 1, None, &quiet, rules);
+        (code, ring.snapshot(None).events)
+    };
+
+    let vm = [handler("/opt/vm/run", "app")];
+    let relayed = [handler(&relay, "blob")];
+    let blob = dir.join("data.blob");
+    write_for_a_cage(&blob, "exit 7\n");
+    let blob = blob.to_str().expect("utf-8 path");
+    for (what, payload, denied, rules, named) in [
+        (
+            "a script a handler claims",
+            claimed.as_str(),
+            "run",
+            &vm,
+            "/opt/vm/run",
+        ),
+        (
+            "an interpreter a handler claims",
+            through.as_str(),
+            "run",
+            &vm,
+            "/opt/vm/run",
+        ),
+        (
+            "a handler's interpreter that is a script",
+            blob,
+            "sh",
+            &relayed,
+            "/bin/sh",
+        ),
+    ] {
+        let (code, events) = run(payload, denied, rules);
+        assert_eq!(code, Some(126), "{what} runs a denied program: {events:?}");
+        assert!(
+            events
+                .iter()
+                .any(|e| e.verdict == "deny" && e.command.contains(named)),
+            "{what}: the record names {named}: {events:?}"
+        );
+    }
+
+    // The witnesses: the same scripts run where no rule speaks of what is behind them, whether a
+    // handler claims them or none does.
+    for (payload, rules) in [(&claimed, &vm[..]), (&through, &vm[..]), (&through, &[])] {
+        let (code, events) = run(payload, "/bin/nonexistent", rules);
+        assert_eq!(code, Some(7), "{payload} must run: {events:?}");
+    }
+}
+
 /// A `#!` line runs from memory too, and both spellings that reach it are decided.
 ///
 /// An exec can name its target by **descriptor** rather than by a path, and the object behind it

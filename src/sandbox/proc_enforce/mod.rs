@@ -112,7 +112,9 @@
 //! the file.** A registered handler for a `.jar`, a `.py` or a wine binary runs an interpreter that
 //! nothing in the file names, so no reading of its contents can find one; the handlers themselves
 //! are read instead ([`read_binfmt_rules`]), once per launch, and every one whose magic or
-//! extension claims the file has its interpreter decided too. Every match is taken rather than the
+//! extension claims the file has its interpreter decided too. They are asked of a script and of
+//! every interpreter a chain reaches as well as of the file named, since the kernel asks them there
+//! ([`decide_behind`]). Every match is taken rather than the
 //! first, because the order the kernel tries them in is not the order they are read in here, and
 //! the union cannot be less strict than the kernel's own answer. Handlers are registered globally,
 //! so what this process reads is what the cage's `execve` meets; one enrolled *during* a launch is
@@ -517,21 +519,133 @@ pub(crate) fn wrap_command(cmd: Vec<OsString>, open_lens: bool) -> Vec<OsString>
     out
 }
 
-/// How many `#!` rewrites one `execve` can carry, which is the kernel's own ceiling.
+/// How many interpreters one `execve` can load, which is the kernel's own ceiling.
 ///
 /// `exec_binprm` re-enters its handler loop for each interpreter it loads and answers `ELOOP` past
 /// the fifth, so a chain walked further than this would decide programs no `execve` ever reaches --
 /// and one walked less far would leave the program that does run undecided.
 const SHEBANG_HOPS: usize = 5;
 
-/// How a `#!` chain is named in the record: the path the syscall carried, then every interpreter the
-/// kernel loads behind it, in the order it loads them, each folded as a rule reads it.
-fn shebang_chain(path: &str, chain: &[String]) -> String {
-    let named: Vec<_> = chain
+/// One program an `execve` hands itself on to: what names it, a `#!` line or a `binfmt_misc`
+/// handler, and its path.
+struct Link {
+    by: &'static str,
+    program: String,
+}
+
+/// How the programs behind a file are named in the record: the path the syscall carried, then every
+/// interpreter reached from it, in the order they were decided, each folded as a rule reads it. What
+/// names one is written where it changes: `a.sh (#! /b.sh -> /bin/sh -> binfmt /opt/vm/run)`.
+fn handed_on(path: &str, links: &[Link]) -> String {
+    let mut by = "";
+    let named: Vec<String> = links
         .iter()
-        .map(|link| crate::proc_policy::lexical_path(link))
+        .map(|link| {
+            let program = crate::proc_policy::lexical_path(&link.program);
+            if std::mem::replace(&mut by, link.by) == link.by {
+                program.into_owned()
+            } else {
+                format!("{} {program}", link.by)
+            }
+        })
         .collect();
-    format!("{path} (#! {})", named.join(" -> "))
+    format!("{path} ({})", named.join(" -> "))
+}
+
+/// Decide the programs one `execve` runs behind the file it names, whose first bytes are `head` and
+/// whose own verdict is `verdict`. `Some` where one of them changes the answer or could not be
+/// established, `None` where the verdict stands.
+///
+/// The kernel runs another program inside the same syscall for two reasons: a `#!` line, and a
+/// `binfmt_misc` handler that claims the file, which nothing in the file names. It then re-enters
+/// its handler loop for the interpreter it has just loaded, so both are asked of every file reached
+/// and not of the first alone: an interpreter that is itself a script hands the exec on again, and so
+/// does one a handler claims, or a handler's own that is a script. Measured: a script naming a
+/// script naming `/bin/sh` starts the shell from one `execve`.
+///
+/// The handlers are asked of a script too, ELF binaries included: the kernel tries `binfmt_misc`
+/// before its built-in formats. Which of the two it takes is not settled here, so both are decided.
+///
+/// `named` is the path a rule reads and the spelling the syscall carried.
+fn decide_behind(
+    cx: &Deciding<'_>,
+    caller: &[String],
+    pid: u32,
+    notif: Option<(libc::c_int, u64)>,
+    named: (&str, &str),
+    head: Vec<u8>,
+    verdict: Verdict,
+) -> Option<Decided> {
+    let (path, written) = named;
+    let decided = |verdict, links: &[Link], because| {
+        let shown = if links.is_empty() {
+            path.to_string()
+        } else {
+            handed_on(path, links)
+        };
+        Some(Decided {
+            verdict,
+            shown,
+            probed: written.to_string(),
+            because,
+        })
+    };
+    let mut stricter = verdict;
+    let mut links: Vec<Link> = Vec::new();
+    // Each file still to be looked behind, with how many interpreters the kernel has loaded by then.
+    let mut files = vec![(path.to_string(), head, 0)];
+    while let Some((file, head, hops)) = files.pop() {
+        // A handler whose interpreter was decided already is not followed again: one that claims
+        // every file claims its own interpreter too, and what is behind that is known by then.
+        let mut next: Vec<Link> = crate::proc_policy::binfmt_interpreters(cx.binfmt, &head, &file)
+            .into_iter()
+            .filter(|name| !links.iter().any(|l| l.by == "binfmt" && l.program == *name))
+            .map(|name| Link {
+                by: "binfmt",
+                program: name.to_string(),
+            })
+            .collect();
+        match crate::proc_policy::shebang_interpreter(&head) {
+            // Nothing in the file names another program.
+            crate::proc_policy::ScriptHead::NotScript => {}
+            crate::proc_policy::ScriptHead::Interpreter(program) => {
+                next.push(Link { by: "#!", program });
+            }
+            crate::proc_policy::ScriptHead::Unsettled => {
+                return decided(Verdict::Deny, &links, Because::UnreadableShebang);
+            }
+        }
+        if hops >= SHEBANG_HOPS && next.iter().any(|link| link.by == "#!") {
+            // A chain still rewriting here is one the kernel answers `ELOOP` to, so nothing runs
+            // either way -- and what it would have reached was never named.
+            return decided(Verdict::Deny, &links, Because::ShebangTooDeep);
+        }
+        for link in next {
+            stricter = stricter.stricter(decide_target(cx, caller, pid, &link.program));
+            // Read the way the notified path's own head was read, by the spelling written rather
+            // than the folded one a rule reads. An interpreter a `#!` line names is absolute by
+            // construction ([`crate::proc_policy::shebang_interpreter`]), so it names a file rather
+            // than the caller's directory or a descriptor.
+            let head = exec_head(cx.mounts, pid, libc::AT_FDCWD, &link.program, false, notif);
+            let program = link.program.clone();
+            links.push(link);
+            match head {
+                Ok(head) => files.push((program, head, hops + 1)),
+                // The same split the notified path's own read takes: nothing there is nothing to
+                // refuse, while a link this supervisor reached and could not read hides what runs
+                // behind it.
+                Err(libc::ENOENT) | Err(libc::ENOTDIR) | Err(libc::ESRCH) | Err(libc::ENOSYS) => {}
+                Err(_) => return decided(Verdict::Deny, &links, Because::UnreadableShebang),
+            }
+        }
+    }
+    // Named in the record only where it changed the answer, which is the difference from a loader:
+    // there the notified path (`ld.so`) says nothing about what runs, while here it is the program
+    // the user launched and the interpreter is worth naming exactly when it is what decided.
+    if stricter == verdict {
+        return None;
+    }
+    decided(stricter, &links, Because::Policy)
 }
 
 /// Decide one notified `execve` by the name written at `addr` in the target's memory, and say what
@@ -670,111 +784,13 @@ fn exec_verdict(
         // the path's own verdict is already `deny`, where no stricter answer exists.
         if verdict != Verdict::Deny && cx.governs() {
             match exec_head(cx.mounts, pid, dirfd, &written, by_descriptor, notif) {
-                Ok(head) => match crate::proc_policy::shebang_interpreter(&head) {
-                    // Not a script -- but a `binfmt_misc` handler may still run an interpreter
-                    // inside this same `execve`, and nothing in the file names it. ELF binaries are
-                    // asked too: the kernel tries `binfmt_misc` before its built-in formats.
-                    crate::proc_policy::ScriptHead::NotScript => {
-                        let named =
-                            crate::proc_policy::binfmt_interpreters(cx.binfmt, &head, &path);
-                        let mut with = verdict;
-                        for interpreter in &named {
-                            with = with.stricter(decide_target(cx, caller, pid, interpreter));
-                        }
-                        if with != verdict {
-                            return Decided {
-                                verdict: with,
-                                shown: format!("{path} (binfmt {})", named.join(" ")),
-                                probed: written.clone(),
-                                because: Because::Policy,
-                            };
-                        }
+                Ok(head) => {
+                    if let Some(behind) =
+                        decide_behind(cx, caller, pid, notif, (&path, &written), head, verdict)
+                    {
+                        return behind;
                     }
-                    crate::proc_policy::ScriptHead::Interpreter(interp) => {
-                        // One `#!` line is not the end of the substitution. The kernel re-enters
-                        // its handler loop for the interpreter it has just loaded, so an
-                        // interpreter that is itself a script hands the exec on again -- inside
-                        // this same syscall, with no notification of its own. Measured: a script
-                        // naming a script naming `/bin/sh` starts the shell from one `execve`. The
-                        // chain is therefore walked rather than its first link alone, every link
-                        // decided, as far as the kernel itself goes.
-                        let mut chain = vec![interp];
-                        let mut stricter = verdict;
-                        while let Some(cur) = chain.last().cloned() {
-                            stricter = stricter.stricter(decide_target(cx, caller, pid, &cur));
-                            // Read the way the notified path's own head was read, by the spelling
-                            // written rather than the folded one a rule reads. An interpreter is
-                            // absolute by construction ([`crate::proc_policy::shebang_interpreter`]),
-                            // so it names a file rather than the caller's directory or a descriptor.
-                            let head =
-                                match exec_head(cx.mounts, pid, libc::AT_FDCWD, &cur, false, notif)
-                                {
-                                    Ok(head) => head,
-                                    // The same split the notified path's own read takes below:
-                                    // nothing there is nothing to refuse, while a link this
-                                    // supervisor reached and could not read hides what runs behind
-                                    // it.
-                                    Err(libc::ENOENT) | Err(libc::ENOTDIR) | Err(libc::ESRCH)
-                                    | Err(libc::ENOSYS) => break,
-                                    Err(_) => {
-                                        return Decided {
-                                            verdict: Verdict::Deny,
-                                            shown: shebang_chain(&path, &chain),
-                                            probed: written.clone(),
-                                            because: Because::UnreadableShebang,
-                                        };
-                                    }
-                                };
-                            match crate::proc_policy::shebang_interpreter(&head) {
-                                // The last link: what the kernel finally runs is a program no
-                                // further line names.
-                                crate::proc_policy::ScriptHead::NotScript => break,
-                                crate::proc_policy::ScriptHead::Unsettled => {
-                                    return Decided {
-                                        verdict: Verdict::Deny,
-                                        shown: shebang_chain(&path, &chain),
-                                        probed: written.clone(),
-                                        because: Because::UnreadableShebang,
-                                    };
-                                }
-                                crate::proc_policy::ScriptHead::Interpreter(next) => {
-                                    if chain.len() >= SHEBANG_HOPS {
-                                        // A chain still rewriting here is one the kernel answers
-                                        // `ELOOP` to, so nothing runs either way -- and what it
-                                        // would have reached was never named.
-                                        return Decided {
-                                            verdict: Verdict::Deny,
-                                            shown: shebang_chain(&path, &chain),
-                                            probed: written.clone(),
-                                            because: Because::ShebangTooDeep,
-                                        };
-                                    }
-                                    chain.push(next);
-                                }
-                            }
-                        }
-                        // Named in the record only where it changed the answer, which is the
-                        // difference from a loader: there the notified path (`ld.so`) says nothing
-                        // about what runs, while here it is the program the user launched and the
-                        // interpreter is worth naming exactly when it is what decided.
-                        if stricter != verdict {
-                            return Decided {
-                                verdict: stricter,
-                                shown: shebang_chain(&path, &chain),
-                                probed: written.clone(),
-                                because: Because::Policy,
-                            };
-                        }
-                    }
-                    crate::proc_policy::ScriptHead::Unsettled => {
-                        return Decided {
-                            verdict: Verdict::Deny,
-                            shown: path.clone(),
-                            probed: written.clone(),
-                            because: Because::UnreadableShebang,
-                        };
-                    }
-                },
+                }
                 // The target is already gone, or this kernel has no scoped resolution to reach it
                 // with -- and `probe_in_cage_root` has already said that last one out loud.
                 Err(libc::ESRCH) | Err(libc::ENOSYS) => {}

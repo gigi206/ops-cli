@@ -201,7 +201,8 @@ Three more things follow, and all are deliberate:
 - **A `binfmt_misc` handler.** A handler registered for `.jar`, `.py`, a wine binary or a
   foreign-architecture executable makes the kernel run an interpreter that nothing in the file
   names. sbx reads the registered handlers instead of the file, once per launch, and decides the
-  interpreter of every handler whose magic or extension claims the target. A handler whose match
+  interpreter of every handler whose magic or extension claims the target, a script included, or
+  claims an interpreter a `#!` line hands it on to. A handler whose match
   sbx cannot read is taken to claim every target, so its interpreter is decided for all of them. A
   handler enrolled while a cage is already running is not seen by it, which takes a privilege the
   cage does not have.
