@@ -109,7 +109,9 @@ pub(crate) const POINTER: &str = "storage.toml";
 /// empty store in the default directory while the adopted volume still holds everything. A parse
 /// that finds no `image` line is `Ok(None)` and not an error — the file may be a leftover comment
 /// block, which is what `sbx storage unuse` is entitled to leave. An `image` line this reader
-/// cannot take back is an `Err` for the same reason as an unreadable file: see [`pointer_value`].
+/// cannot take back is an `Err` for the same reason as an unreadable file: see [`pointer_value`]. So
+/// is a second `image` line: TOML refuses a key given twice, and which of the two is meant is not
+/// for this reader to pick.
 pub(crate) fn read_pointer(default_data_dir: &Path) -> io::Result<Option<PathBuf>> {
     let file = default_data_dir.join(POINTER);
     let text = match std::fs::read_to_string(&file) {
@@ -117,19 +119,30 @@ pub(crate) fn read_pointer(default_data_dir: &Path) -> io::Result<Option<PathBuf
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    for line in text.lines() {
-        let line = line.trim();
-        let Some(rest) = line.strip_prefix("image") else {
-            continue;
-        };
-        let Some(value) = rest.trim_start().strip_prefix('=') else {
-            continue;
-        };
-        if let Some(image) = pointer_value(&file, value.trim())? {
-            return Ok(Some(image));
-        }
+    let mut values = text.lines().filter_map(|line| {
+        let rest = line.trim().strip_prefix("image")?;
+        rest.trim_start().strip_prefix('=').map(str::trim)
+    });
+    let image = match values.next() {
+        Some(value) => pointer_value(&file, value)?,
+        None => None,
+    };
+    if values.next().is_some() {
+        return Err(malformed_pointer(&file, "is given twice"));
     }
-    Ok(None)
+    Ok(image)
+}
+
+/// The refusal of a pointer whose `image` line cannot be taken as it is written.
+fn malformed_pointer(file: &Path, why: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "{}: the `image` line {why} — write it as `image = \"/path/to/image\"`, or run \
+             `sbx storage unuse` to stop following a volume",
+            crate::diag::visible_path(file)
+        ),
+    )
 }
 
 /// The path an `image =` value names, read as the TOML basic string [`write_pointer`] writes — one
@@ -143,16 +156,7 @@ pub(crate) fn read_pointer(default_data_dir: &Path) -> io::Result<Option<PathBuf
 /// on where the data lives, and a line this reader cannot take back the way they would is one it
 /// refuses. An escape is refused for the same reason: TOML decodes it and this reader does not.
 fn pointer_value(file: &Path, value: &str) -> io::Result<Option<PathBuf>> {
-    let malformed = |why: &str| {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "{}: the `image` line {why} — write it as `image = \"/path/to/image\"`, or run \
-                 `sbx storage unuse` to stop following a volume",
-                crate::diag::visible_path(file)
-            ),
-        ))
-    };
+    let malformed = |why: &str| Err(malformed_pointer(file, why));
     if value.is_empty() {
         return Ok(None);
     }
@@ -3297,6 +3301,14 @@ this line has no separator at all
             ("image = '/vol/a.btrfs'\n", None),
             // An escape, which TOML decodes (`\t` is a tab) and this reader does not.
             ("image = \"/vol/a\\tb.btrfs\"\n", None),
+            // One line and a comment that looks like another, then two lines: TOML refuses a key
+            // given twice, whatever either names.
+            (
+                "# image = \"/vol/old.btrfs\"\nimage = \"/vol/a.btrfs\"\n",
+                Some("/vol/a.btrfs"),
+            ),
+            ("image = \"/vol/a.btrfs\"\nimage = \"/vol/b.btrfs\"\n", None),
+            ("image = \"\"\nimage = \"/vol/b.btrfs\"\n", None),
         ] {
             std::fs::write(dir.join(POINTER), line).unwrap();
             let read = read_pointer(&dir);
