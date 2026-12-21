@@ -44,7 +44,7 @@ sbx run --detach -- claude              # a background agent with a granted key
 sbx ssh-agent logs 12345 -f             # …watch what it signs, from here
 # ssh-agent feed — session 12345 [run] /home/me/web
 #   14:02:11  list     offered deploy@example (5 withheld)
-#   14:02:11  sign     deploy@example toward the server holding SHA256:nThbg6kXUp…
+#   14:02:11  sign     deploy@example toward a server said to hold SHA256:nThbg6kXUp…
 #   14:07:45  refuse   an attempt to remove every key from your agent
 #   14:09:02  refuse   a signature with a key the grant does not name
 
@@ -93,7 +93,7 @@ spot: it can bound *which key* and *which operation*, not *where the signature i
 
 The record narrows it anyway. An ssh client binds its agent connection to the **server's host key**
 before asking for a signature (that is the mechanism an `ssh-add -h` constraint is enforced
-through), so a signature is recorded `toward the server holding SHA256:…`: the same spelling
+through), so a signature is recorded `toward a server said to hold SHA256:…`: the same spelling
 [`known_hosts`](../configuration/ssh-agent) and `ssh-keyscan` use, so you can match it to a host.
 
 It is what the **client said**, not something sbx verified, and a client that never binds simply

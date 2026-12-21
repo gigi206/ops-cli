@@ -145,11 +145,12 @@ confirm = true
 sbx: note: ssh-agent: the cage may sign with deploy@example — each signature asks you first
 ```
 
-The prompt names the key, and the server when the client bound one:
+The prompt names the key, and the server when the client bound one. That server is the cage's
+word, not something sbx verified: the key is what you decide on.
 
 ```
-sbx: the sandbox is asking to sign with deploy@example toward the server
-     holding SHA256:nThbg6kXUp….
+sbx: the sandbox is asking to sign with deploy@example toward a server
+     said to hold SHA256:nThbg6kXUp….
 
 Allow it?
 ```
@@ -342,7 +343,7 @@ offered, every signature produced, and everything the broker turned away:
 $ sbx ssh-agent logs
 ssh-agent feed — session 48213 [demo-agent] /home/you/project
   14:02:11  list     offered deploy@example (5 withheld)
-  14:02:11  sign     deploy@example toward the server holding SHA256:nThbg6kXUp…
+  14:02:11  sign     deploy@example toward a server said to hold SHA256:nThbg6kXUp…
   14:07:45  refuse   an attempt to remove every key from your agent
   14:09:02  refuse   a signature with a key the grant does not name
 ```

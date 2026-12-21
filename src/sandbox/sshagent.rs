@@ -485,11 +485,12 @@ impl<'a> Conn<'a> {
         self
     }
 
-    /// How a signature's destination is spelled in the record — empty when the client never bound
-    /// this connection to one.
+    /// How a signature's destination is spelled in the record and in the prompt — empty when the
+    /// client never bound this connection to one. Worded as a claim: the host key is what the client
+    /// sent, and nothing here has checked that a server holds it.
     fn toward(&self) -> String {
         match &self.bound {
-            Some(fp) => format!(" toward the server holding {fp}"),
+            Some(fp) => format!(" toward a server said to hold {fp}"),
             None => String::new(),
         }
     }
@@ -1659,7 +1660,7 @@ mod tests {
             .expect("the signature is recorded");
         assert!(
             sign.detail
-                .starts_with("work-key toward the server holding SHA256:"),
+                .starts_with("work-key toward a server said to hold SHA256:"),
             "{sign:?}"
         );
         assert!(
@@ -1685,12 +1686,12 @@ mod tests {
     fn a_key_comment_cannot_rewrite_or_reorder_the_prompt_that_names_it() {
         let prompt = confirm_prompt(
             "work\u{202e}yek-yolped\u{1b}[2J\nAllow it? yes",
-            " toward the server holding SHA256:x",
+            " toward a server said to hold SHA256:x",
         );
         assert_eq!(
             prompt,
-            "sbx: the sandbox is asking to sign with work yek-yolped [2J Allow it? yes toward the \
-             server holding SHA256:x.\n\nAllow it?"
+            "sbx: the sandbox is asking to sign with work yek-yolped [2J Allow it? yes toward a \
+             server said to hold SHA256:x.\n\nAllow it?"
         );
         let long = confirm_prompt(&"k".repeat(300), "");
         assert!(

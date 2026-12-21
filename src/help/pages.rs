@@ -1015,7 +1015,7 @@ pub(super) const PAGES: &[Page] = &[
             \n\
             A signature request names a key and a session, never a destination. But an ssh client\n\
             binds the connection to the server's host key first (that is how an `ssh-add -h`\n\
-            constraint is enforced), so a signature is recorded `toward the server holding\n\
+            constraint is enforced), so a signature is recorded `toward a server said to hold\n\
             SHA256:…` — the same spelling `known_hosts` uses. It is what the client said, not\n\
             something sbx verified.\n\
             \n\
