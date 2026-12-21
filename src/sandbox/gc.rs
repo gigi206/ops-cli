@@ -3000,7 +3000,9 @@ fn runtime_entry_pid(name: &str, prefixes: &[&str]) -> Option<u32> {
 /// cannot be read is the exception that frees less, not more: no published tree is freed then
 /// ([`locked_distro_digests`]), and the warning says why. A tree whose markers cannot be read, or
 /// listed whole, is the other: it is not freed, since a live session's may be among them
-/// ([`sweep_distro_roots`]), and the warning names the directory. A removal that failed is
+/// ([`sweep_distro_roots`]), and the warning names the directory. Every removal is
+/// [`force_remove_dir_all`]'s: an image may leave a directory its owner cannot write, and a
+/// `[distro] run` writes the tree from a cage, as deep as it likes. A removal that failed is
 /// left out of the returned vector instead, on the rule [`prune_rev_dirs`] states — these bytes are
 /// the freed total `sbx gc` prints, and a tree still on the disk must not be counted into it.
 pub(crate) fn sweep_distro_trees(
@@ -3033,11 +3035,8 @@ pub(crate) fn sweep_distro_trees(
             // that process is gone, so the only thing to check is that the pid has not come back.
             if !crate::session::pid_is_live(pid) {
                 let usage = crate::sandbox::tree_usage(&path);
-                if prune {
-                    let _ = make_writable(&path);
-                    if std::fs::remove_dir_all(&path).is_err() {
-                        continue;
-                    }
+                if prune && force_remove_dir_all(&path).is_err() {
+                    continue;
                 }
                 freed.push((name, usage.bytes));
             }
@@ -3057,11 +3056,8 @@ pub(crate) fn sweep_distro_trees(
                 continue;
             }
             let usage = crate::sandbox::tree_usage(&path);
-            if prune {
-                let _ = make_writable(&path);
-                if std::fs::remove_dir_all(&path).is_err() {
-                    continue;
-                }
+            if prune && force_remove_dir_all(&path).is_err() {
+                continue;
             }
             freed.push((name, usage.bytes));
             continue;
@@ -3091,17 +3087,10 @@ pub(crate) fn sweep_distro_trees(
             continue;
         }
         let usage = crate::sandbox::tree_usage(&path);
-        if prune {
-            // The tree is unpacked read-only where the image said so, and a directory with no write
-            // bit cannot have its entries removed. The owner bits added at unpack are what make this
-            // a plain removal rather than a recursive `chmod` first, but a tree from an older sbx
-            // may not carry them, so the walk is done here rather than assumed away.
-            let _ = make_writable(&path);
-            // Only what actually went is reported: a tree the removal left on the disk would
-            // otherwise be announced as freed on this run and on every run after it.
-            if std::fs::remove_dir_all(&path).is_err() {
-                continue;
-            }
+        // Only what actually went is reported: a tree the removal left on the disk would otherwise
+        // be announced as freed on this run and on every run after it.
+        if prune && force_remove_dir_all(&path).is_err() {
+            continue;
         }
         freed.push((name, usage.bytes));
     }
@@ -3346,24 +3335,6 @@ fn staging_is_abandoned(path: &Path) -> bool {
     mtime_of(path)
         .and_then(|t| t.elapsed().ok())
         .is_some_and(|age| age >= UNREADABLE_STAGING_MAX_AGE)
-}
-
-/// Add the owner's write and search bits to every directory under `path`, so a tree unpacked from
-/// an image that made one read-only can be removed without a separate `chmod` pass by the user.
-fn make_writable(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let meta = path.symlink_metadata()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Ok(());
-    }
-    let mode = meta.permissions().mode();
-    if mode & 0o700 != 0o700 {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o700))?;
-    }
-    for entry in std::fs::read_dir(path)?.flatten() {
-        let _ = make_writable(&entry.path());
-    }
-    Ok(())
 }
 
 /// Sweep — or, in a dry run, list — the entries of the per-launch runtime directories
@@ -7777,6 +7748,49 @@ done"#,
         );
     }
 
+    /// Every tree this sweep removes may be one a `[distro] run` wrote from a cage, so it goes
+    /// through the removal that takes no stack frame per level, whichever rule reclaims it. The
+    /// depth and the small stack are those of [`a_tree_deeper_than_its_stack_is_removed`].
+    #[test]
+    fn a_distribution_tree_deeper_than_its_stack_is_swept() {
+        let data = TmpDir::new();
+        let dir = data.path().join("distro");
+        let published = |c: char| format!("sha256-{}", c.to_string().repeat(64));
+        let interrupted = dir.join(distro_store::partial_staging_name(
+            &published('b'),
+            999_999_999,
+            3,
+        ));
+        let unreadable = dir.join(format!(
+            "{}{}later-form",
+            published('e'),
+            distro_store::PARTIAL_INFIX
+        ));
+        let trees = [dir.join(published('a')), interrupted, unreadable.clone()];
+        for tree in &trees {
+            let mut deep = tree.join("rootfs");
+            for _ in 0..1_800 {
+                deep.push("a");
+            }
+            std::fs::create_dir_all(&deep).unwrap();
+        }
+        let stale = std::time::SystemTime::now() - (UNREADABLE_STAGING_MAX_AGE + ONE_DAY);
+        std::fs::File::open(&unreadable)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(stale))
+            .unwrap();
+
+        let root = data.path().to_path_buf();
+        let freed = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || sweep_distro_trees(&root, &BTreeSet::new(), true))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(freed.len(), 3, "{freed:?}");
+        assert!(trees.iter().all(|tree| !tree.exists()), "{freed:?}");
+    }
+
     #[test]
     fn a_read_only_tree_is_removed_without_a_chmod_pass_by_the_user() {
         // The unpacker adds the owner's write bit for exactly this reason. A tree from an image that
@@ -7808,7 +7822,7 @@ done"#,
         let data = TmpDir::new();
         let parent = data.path().join("distro");
         std::fs::create_dir_all(&parent).unwrap();
-        // An entry the sweep matches by name that no removal can ever take: `remove_dir_all`
+        // An entry the sweep matches by name that no removal can ever take: the open of its root
         // answers `ENOTDIR` for it whatever the caller's privileges.
         let stray = parent.join(format!("sha256-{}", "e".repeat(64)));
         std::fs::write(&stray, b"not a tree").unwrap();
@@ -7819,7 +7833,7 @@ done"#,
 
         // And the shape an operator meets: a tree whose removal is refused part-way — here by a
         // parent that may not be unlinked from, as a full volume refuses the unlink itself.
-        // `make_writable` walks the tree and below, never its parent. Root ignores the permission
+        // The removal widens the tree and below, never its parent. Root ignores the permission
         // bits, so this half only runs where they are enforced.
         if unsafe { libc::geteuid() } == 0 {
             skip_incapable!("running as root, which unlinks from a directory with no write bit");

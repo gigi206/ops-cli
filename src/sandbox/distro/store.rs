@@ -463,6 +463,9 @@ pub(crate) fn partial_staging_name(final_name: &str, pid: u32, seq: u64) -> Stri
 /// those sharing a name meant the second emptied the tree the first was still writing into, since
 /// the staging directory is cleared on the way in. The sequence number is what makes the name this
 /// *call's* rather than this process's.
+///
+/// The staging is removed by [`crate::sandbox::gc::force_remove_dir_all`], since the commands of a
+/// `[distro] run` write it from a cage, as deep as they like.
 fn unpack_into(
     bwrap: &Path,
     image: &ImageRef,
@@ -480,7 +483,7 @@ fn unpack_into(
         std::process::id(),
         crate::sandbox::atomicfile::unique(),
     ));
-    let _ = std::fs::remove_dir_all(&partial);
+    let _ = crate::sandbox::gc::force_remove_dir_all(&partial);
 
     let outcome = (|| -> io::Result<()> {
         let blobs = partial.join("blobs");
@@ -524,7 +527,7 @@ fn unpack_into(
     })();
 
     if outcome.is_err() {
-        let _ = std::fs::remove_dir_all(&partial);
+        let _ = crate::sandbox::gc::force_remove_dir_all(&partial);
         return outcome;
     }
     // The tree reaches the device before its name does. Thousands of files are written above and
@@ -533,7 +536,7 @@ fn unpack_into(
     // would take it as unpacked: its name and a handful of paths are all that is checked. One
     // `syncfs` on the tree's filesystem flushes them all, where a walk would `fsync` each file.
     if let Err(e) = sync_filesystem_of(&partial) {
-        let _ = std::fs::remove_dir_all(&partial);
+        let _ = crate::sandbox::gc::force_remove_dir_all(&partial);
         return Err(io::Error::other(format!(
             "cannot flush the unpacked root filesystem for {digest}: {e}"
         )));
@@ -547,11 +550,11 @@ fn unpack_into(
         // digest says so — so the loser drops what it built rather than overwriting a directory a
         // running cage may already be reading.
         Err(_) if dir.join("rootfs").is_dir() => {
-            let _ = std::fs::remove_dir_all(&partial);
+            let _ = crate::sandbox::gc::force_remove_dir_all(&partial);
             Ok(())
         }
         Err(e) => {
-            let _ = std::fs::remove_dir_all(&partial);
+            let _ = crate::sandbox::gc::force_remove_dir_all(&partial);
             Err(io::Error::other(format!(
                 "cannot place the unpacked root filesystem for {digest}: {e}"
             )))
