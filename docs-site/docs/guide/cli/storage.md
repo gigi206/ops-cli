@@ -445,8 +445,9 @@ switched and the volume is cleared as after a failed copy. A volume whose free s
 read is refused before the copy starts, rather than risking a copy that fails half-way. The
 dated name is always a new directory: should it be taken, a `-1`, `-2`… suffix follows. Migrating into a volume that already holds a data
 directory (`store`, `projects`, `apps`) is refused, unless `--force` overrides it. Even then, the
-copy merges into what is there but never through a symbolic link: a sandbox writes its home, so
-the volume's old tree may hold links to anywhere, and one in the copy's way stops it.
+copy merges into what is there, a file replacing the one of its name, but never through a symbolic
+link: a sandbox writes its home, so the volume's old tree may hold links to anywhere, and one that
+does not match the original's stops the copy.
 
 Living with it:
 

@@ -1079,6 +1079,11 @@ pub(crate) fn copy_tree(src: &Path, dst: &Path, skip: &[&str]) -> io::Result<Cen
 
             if meta.is_symlink() {
                 let target = std::fs::read_link(&s)?;
+                // The same link already there is what this would write, so it is in nobody's way.
+                if std::fs::read_link(&d).is_ok_and(|there| there == target) {
+                    std::fs::remove_file(&d)?;
+                }
+                make_way(&d)?;
                 std::os::unix::fs::symlink(target, &d)?;
                 // On the link itself: `set_mtime` passes `AT_SYMLINK_NOFOLLOW`, so this dates the
                 // link rather than whatever it points at — which may be outside the tree entirely.
@@ -1100,13 +1105,14 @@ pub(crate) fn copy_tree(src: &Path, dst: &Path, skip: &[&str]) -> io::Result<Cen
                 let key = (meta.dev(), meta.ino());
                 if meta.nlink() > 1 {
                     if let Some(first) = linked.get(&key) {
+                        make_way(&d)?;
                         std::fs::hard_link(first, &d)?;
                         c.files += 1;
                         continue;
                     }
                     linked.insert(key, d.clone());
                 }
-                refuse_link_at(&d)?;
+                make_way(&d)?;
                 std::fs::copy(&s, &d)?;
                 set_mtime(&d, Times::of(&meta))?;
                 c.files += 1;
@@ -1148,6 +1154,20 @@ fn refuse_link_at(path: &Path) -> io::Result<()> {
                 crate::diag::visible_path(path)
             ),
         )),
+        _ => Ok(()),
+    }
+}
+
+/// Clear the name a file, a hard link or a symbolic link is about to be written at: a link there is
+/// refused ([`refuse_link_at`]), and any other entry but a directory is removed.
+///
+/// Removed rather than written over, because a store's files are read-only (`0444`) and several of
+/// its names share one inode: opening one to write is refused, and writing into one would change
+/// the file behind every other name.
+fn make_way(path: &Path) -> io::Result<()> {
+    refuse_link_at(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_dir() => std::fs::remove_file(path),
         _ => Ok(()),
     }
 }
@@ -3478,6 +3498,51 @@ this line has no separator at all
         assert_eq!(std::fs::read(dst.join("x/new")).unwrap(), b"new");
         assert_eq!(std::fs::read(dst.join("x/old")).unwrap(), b"old");
         assert_eq!(std::fs::read(dst.join("y")).unwrap(), b"new");
+    }
+
+    /// The copy that `--force` makes over a store already in the volume, a migration cut short being
+    /// what leaves one: read-only files, names sharing one inode, and links. Each name ends as the
+    /// source has it, and a file whose other name the source does not have keeps its bytes.
+    #[test]
+    fn a_copy_replaces_the_read_only_files_and_the_links_of_a_store_already_there() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = crate::testutil::TmpDir::new();
+        let (src, dst) = (base.path().join("src"), base.path().join("dst"));
+        let read_only = std::fs::Permissions::from_mode(0o444);
+        for (root, bytes) in [(&src, &b"new"[..]), (&dst, &b"old"[..])] {
+            std::fs::create_dir_all(root).unwrap();
+            for name in ["file", "first"] {
+                std::fs::write(root.join(name), bytes).unwrap();
+                std::fs::set_permissions(root.join(name), read_only.clone()).unwrap();
+            }
+            std::fs::hard_link(root.join("first"), root.join("second")).unwrap();
+            std::os::unix::fs::symlink("file", root.join("same-link")).unwrap();
+        }
+        std::os::unix::fs::symlink("file", src.join("was-a-file")).unwrap();
+        std::fs::write(dst.join("was-a-file"), b"old").unwrap();
+        std::fs::hard_link(dst.join("file"), dst.join("only-there")).unwrap();
+
+        let copied = copy_tree(&src, &dst, &[]).expect("merged over a store");
+        assert_eq!(copied, census(&src, &[]).unwrap(), "both sides tally");
+        for name in ["file", "first", "second"] {
+            assert_eq!(std::fs::read(dst.join(name)).unwrap(), b"new", "{name}");
+        }
+        let ino = |name: &str| std::fs::metadata(dst.join(name)).unwrap().ino();
+        assert_eq!(ino("first"), ino("second"), "still one file with two names");
+        for link in ["same-link", "was-a-file"] {
+            assert_eq!(
+                std::fs::read_link(dst.join(link)).unwrap(),
+                Path::new("file"),
+                "{link}"
+            );
+        }
+        assert_eq!(std::fs::read(dst.join("only-there")).unwrap(), b"old");
+
+        // A link that leads elsewhere is in the way, and stops the copy as it does a file's.
+        std::fs::remove_file(dst.join("same-link")).unwrap();
+        std::os::unix::fs::symlink("elsewhere", dst.join("same-link")).unwrap();
+        let err = copy_tree(&src, &dst, &[]).expect_err("another link in the way");
+        assert!(err.to_string().contains("same-link"), "{err}");
     }
 
     #[test]
