@@ -924,7 +924,10 @@ pub(super) fn config_path_cmd(args: &[OsString]) -> ExitCode {
 /// Render the config-file resolution overview: each layer in order (global base, project overlay)
 /// with its path and whether the file is present. A file whose presence cannot be read (a
 /// directory on the way without search permission) says so with the error, rather than reading as
-/// absent: an absent layer is one a reader would go and create. Returned as a string so a test can assert it
+/// absent: an absent layer is one a reader would go and create. A path is written as
+/// [`diag::visible_path`] writes it: this view is read by a person, and a directory's name may carry
+/// a line break or an escape sequence. A scoped `config path` prints the path as it is, for a script
+/// to open. Returned as a string so a test can assert it
 /// without a terminal. The label column is padded as plain text before color is applied, so the
 /// path column stays aligned regardless of styling.
 fn render_resolution_layers(layers: &[config::manage::Layer], pal: &style::Palette) -> String {
@@ -945,7 +948,8 @@ fn render_resolution_layers(layers: &[config::manage::Layer], pal: &style::Palet
                     Ok(false) => ("absent".to_string(), dim),
                     Err(e) => (format!("cannot be read: {e}"), warn),
                 };
-                let _ = writeln!(o, "  {nm}{label}{r}{}  {hue}({state}){r}", p.display());
+                let shown = diag::visible_path(p);
+                let _ = writeln!(o, "  {nm}{label}{r}{shown}  {hue}({state}){r}");
             }
             None => {
                 let _ = writeln!(o, "  {nm}{label}{r}{dim}(no config directory){r}");
@@ -2162,6 +2166,25 @@ mod tests {
             plain.contains("(cannot be read: ") && !plain.contains("(absent)"),
             "{plain}"
         );
+    }
+
+    /// A layer takes one line, whatever its directory is named: a line break in the name cannot
+    /// start a line of its own, nor an escape sequence or a reordering character reach the terminal.
+    #[test]
+    fn resolution_layers_render_a_path_escaped() {
+        let path = PathBuf::from("/p\n  global  /forged  (present)\u{1b}[31m\u{202e}/.sbx.toml");
+        let layers = vec![config::manage::Layer {
+            label: "project",
+            path: Some(path),
+        }];
+        let plain = render_resolution_layers(&layers, &style::Palette::plain());
+        assert!(
+            plain.contains(
+                "\n  project /p\\x0a  global  /forged  (present)\\x1b[31m\\u{202e}/.sbx.toml  (absent)\n"
+            ),
+            "{plain}"
+        );
+        assert!(!plain.contains(['\x1b', '\u{202e}']), "{plain:?}");
     }
 
     #[test]

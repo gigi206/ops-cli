@@ -358,8 +358,9 @@ sbx config path [-l|-g|-c <file>]
 ```
 
 With no scope flag, lists every config layer in resolution order (global then project)
-and whether each exists. With a scope flag, prints just that file's path (for scripting
-and for locating the global config).
+and whether each exists, a control character or a character that reorders a line in a path
+written out as an escape. With a scope flag, prints just that file's path, as it is (for
+scripting and for locating the global config).
 
 ## `sbx config edit`
 
