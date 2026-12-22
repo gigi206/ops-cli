@@ -81,7 +81,9 @@ Before `sbx` can launch anything it needs:
   everything rests on. Without them there is no boundary, so `sbx doctor`
   **hard-fails** rather than falling back to a weaker mechanism.
 - **The bubblewrap engine** (`bwrap`): the sandbox itself. A release can embed its
-  own static `bwrap`; otherwise the host's is used.
+  own static `bwrap`; otherwise the host's is used. A `bwrap` that is a mise shim is
+  passed over for the next one on `PATH`: mise would run on the host before each cage
+  and pick the engine from the mise files of the current directory.
 - **The `nix` binary**: drives the user-owned store. A release can embed its own
   static `nix`; otherwise the host's is used.
 

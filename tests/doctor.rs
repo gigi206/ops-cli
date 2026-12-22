@@ -163,6 +163,45 @@ fn doctor_prints_the_preflight_structure() {
     verdict(&out);
 }
 
+/// A mise shim named `bwrap` ahead on `PATH` is not the engine: the next one is, and where the shim
+/// is all there is, the engine is missing and the shim is named with the reason.
+#[test]
+fn a_mise_shim_is_never_the_sandbox_engine() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let data = TmpDir::new("dr");
+    let tools = TmpDir::new("dr-mise");
+    let mise = tools.path().join("mise");
+    std::fs::write(&mise, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&mise, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let shims = tools.path().join("shims");
+    std::fs::create_dir(&shims).unwrap();
+    let shim = shims.join("bwrap");
+    std::os::unix::fs::symlink(&mise, &shim).unwrap();
+    let shim = shim.display().to_string();
+    let mut ahead = shims.clone().into_os_string();
+    ahead.push(":");
+    ahead.push(std::env::var_os("PATH").unwrap_or_default());
+    for (path, alone) in [(ahead, false), (shims.into_os_string(), true)] {
+        let out = sbx()
+            .arg("doctor")
+            .env("XDG_DATA_HOME", data.path())
+            .env("PATH", path)
+            .output()
+            .expect("spawn sbx doctor");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let engine = the_check(&stdout, "bubblewrap");
+        assert!(!engine.text.contains(&shim), "{stdout}");
+        if alone && !cfg!(feature = "bundled-bwrap") {
+            assert_eq!(engine.tag, "FAIL", "{stdout}");
+            assert!(
+                stderr.contains(&format!("{shim} is a mise shim")),
+                "{stderr}"
+            );
+        }
+    }
+}
+
 #[test]
 fn doctor_proves_the_boundary_by_a_real_launch_where_supported() {
     // Where the host can actually sandbox, doctor decides the security boundary

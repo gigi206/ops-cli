@@ -688,7 +688,8 @@ pub(crate) struct BwrapChoice {
 /// back to the host `PATH`. Where the restriction **is** in force, only the path-profiled
 /// `/usr/bin/bwrap` can create a namespace, so the host engine leads and the bundled one is
 /// the fallback; sbx is **non-regressive by construction** there — it uses exactly the host
-/// bwrap it always has. `layout` is `None` whenever [`Layout::from_env`] declined — no `$HOME`/XDG
+/// bwrap it always has. A mise shim on `PATH` is passed over in either order ([`is_mise_shim`]).
+/// `layout` is `None` whenever [`Layout::from_env`] declined — no `$HOME`/XDG
 /// base, or a base that resolved and was then refused — in which case the owned tier is skipped.
 ///
 /// Under the `bundled-bwrap` feature this materializes the embedded engine into the owned
@@ -707,18 +708,48 @@ pub(crate) fn try_resolve_bwrap(layout: Option<&Layout>) -> Result<BwrapChoice, 
         let _ = ensure_owned_bwrap(dir, bundled_bwrap::BWRAP_BIN, bundled_bwrap::BWRAP_SHA256);
     }
     let apparmor_restricted = apparmor_userns_restricted();
+    let shims = std::cell::RefCell::new(Vec::new());
     let (path, source) = pick_bwrap(
         apparmor_restricted,
         override_bin.as_deref(),
         owned_dir.as_deref(),
         &|p| engine_probe(p),
-        &|n| crate::pathfind::find_all_on_path(n),
-    )?;
+        &|n| {
+            let found = crate::pathfind::find_all_on_path(n).into_iter();
+            let (shim, programs) = found.partition(|p| is_mise_shim(p));
+            shims.replace(shim);
+            programs
+        },
+    )
+    .inspect_err(|miss| {
+        // Said only where the shim is all there was: with another engine found, nothing is missing.
+        if *miss == EngineMiss::NotFound {
+            for shim in shims.borrow().iter() {
+                errln!(
+                    "sbx: {} is a mise shim, which is not used as the sandbox engine: mise would \
+                     run on the host before each cage, and pick the engine from the mise files of \
+                     the current directory",
+                    crate::diag::visible_path(shim)
+                );
+            }
+        }
+    })?;
     Ok(BwrapChoice {
         path,
         source,
         apparmor_restricted,
     })
+}
+
+/// Whether `candidate` is a mise shim: a link to the `mise` program under another program's name.
+///
+/// Run as the engine, it would start mise on the host ahead of every cage, in the directory the
+/// launch runs from: mise reads that directory's files to choose which `bwrap` it runs, a project's
+/// `.tool-versions` without asking, and refuses to run one at all over a `mise.toml` it does not
+/// trust.
+fn is_mise_shim(candidate: &Path) -> bool {
+    let is_mise = |path: &Path| path.file_name().is_some_and(|name| name == "mise");
+    !is_mise(candidate) && std::fs::canonicalize(candidate).is_ok_and(|real| is_mise(&real))
 }
 
 /// Whether the host enforces the AppArmor unprivileged-userns restriction: the sysctl
