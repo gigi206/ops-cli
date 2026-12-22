@@ -1066,6 +1066,74 @@ fn proc_deny_bootstraps_enforce_writes_the_config_and_retrusts() {
     );
 }
 
+/// A first `sbx proc deny` is refused where the `[proc]` it would write replaces a posture that
+/// stops something, for each file it writes and each layer the posture may come from: the global
+/// config under a project or an app's profile, the profile under a project's overlay, the project
+/// under an app. Nothing is written, and the same rule goes in where the posture is declared.
+#[test]
+fn proc_deny_is_refused_where_it_would_lift_the_posture_below() {
+    let ask = "[proc]\nmode = \"ask\"\ndeny = [\"ssh\"]\n";
+    for (global, profile, project, args, lost) in [
+        (ask, "", None, &["--local"][..], true),
+        (ask, "", None, &["-a", "demo"], true),
+        (ask, "", None, &["-g", "-a", "demo"], true),
+        ("", ask, None, &["-a", "demo"], true),
+        ("", "", Some(ask), &["-a", "demo"], true),
+        // What stands elsewhere is not below the file: a project over the global config or over a
+        // profile, a profile beside a baseline.
+        ("", "", Some(ask), &["-g"], false),
+        ("", "", Some(ask), &["-g", "-a", "demo"], false),
+        ("", ask, None, &["--local"], false),
+        // Where the posture is declared, the rule joins it.
+        (ask, "", None, &["-g"], false),
+        ("", ask, None, &["-g", "-a", "demo"], false),
+        ("", "", Some(ask), &["--local"], false),
+    ] {
+        let at = format!("global {global:?}, profile {profile:?}, project {project:?}, {args:?}");
+        let (proj, state, config, data) = (
+            TmpDir::new("p"),
+            TmpDir::new("p"),
+            TmpDir::new("p"),
+            TmpDir::new("p"),
+        );
+        let sbx = |args: &[&str]| {
+            sbx_config_write(args, proj.path(), state.path(), config.path(), data.path())
+        };
+        let own = config.path().join("sbx");
+        std::fs::create_dir_all(own.join("apps")).unwrap();
+        std::fs::write(own.join("sbx.toml"), global).unwrap();
+        let app = own.join("apps/demo.toml");
+        std::fs::write(&app, format!("cmd = [\"true\"]\n{profile}")).unwrap();
+        if let Some(text) = project {
+            std::fs::write(proj.path().join(".sbx.toml"), text).unwrap();
+            let trusted = sbx(&["trust", "--yes"]);
+            assert!(trusted.status.success(), "{at}: {trusted:?}");
+        }
+        let held = || {
+            [
+                own.join("sbx.toml"),
+                app.clone(),
+                proj.path().join(".sbx.toml"),
+            ]
+            .map(|file| std::fs::read_to_string(file).unwrap_or_default())
+        };
+        let before = held();
+        let out = sbx(&[&["proc", "deny", "curl"], args].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        if lost {
+            assert_eq!(out.status.code(), Some(2), "{at}: {err}");
+            assert!(
+                err.contains("its mode `ask` and its `deny` (`ssh`) would no longer apply"),
+                "{at}: {err}"
+            );
+            assert_eq!(held(), before, "{at}: a refused write touches no file");
+        } else {
+            assert_eq!(out.status.code(), Some(0), "{at}: {err}");
+            assert!(held().concat().contains("\"curl\""), "{at}: {:?}", held());
+        }
+    }
+}
+
 /// The `--local` trust gate covers the proc plane exactly as it covers egress: a pre-existing,
 /// never-trusted project config must not be blessed by an appended rule -- the user reviews and
 /// trusts it first. Nothing exercised this on the proc side, and the gate is one shared admission

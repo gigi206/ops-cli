@@ -242,6 +242,12 @@ The posture guard matches `[proc]`'s denylist-by-default. On a fresh project a `
 `enforce` everything not denied already runs, so an allow there is inert and is refused. A rule added
 to an `off`/`observe` mode is likewise refused (it would do nothing).
 
+A `[proc]` table replaces the one below it, lists included. So a first `deny` is refused, exit
+code 2, where the file holds no `[proc]` and the layer below parks an exec or denies one: writing
+`mode = "enforce"` there would lift that `ask`, or those `deny` rules, while adding yours. The
+refusal names them. Add the rule in the layer that declares the posture (`sbx proc deny <rule>
+--global`, say), or write the whole table with [`sbx config edit`](config).
+
 ```sh
 sbx proc deny curl                 # fresh project → sets [proc] mode="enforce", deny=["curl"]
 sbx proc deny ssh -a claude-code   # under that app's [app.claude-code.proc]

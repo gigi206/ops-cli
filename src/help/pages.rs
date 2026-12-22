@@ -700,9 +700,11 @@ pub(super) const PAGES: &[Page] = &[
         details: "Adds a rule to the `[proc]` deny list — the target is blocked before its `execve` runs\n\
             (EPERM, the syscall never runs), and `deny` always wins over `allow`. On a fresh project\n\
             with no `[proc]` yet, `deny` bootstraps `mode = \"enforce\"` (a denylist), so it takes\n\
-            effect at once; an existing `off`/`observe` mode is refused (a rule would be inert). Writing\n\
-            the project config re-trusts it (it must be absent or already trusted first); the global\n\
-            config and app profiles are trusted by location.\n\
+            effect at once; an existing `off`/`observe` mode is refused (a rule would be inert). It is\n\
+            refused as well where the layer below parks an exec or denies one: a `[proc]` replaces the\n\
+            one below it, so the write would lift what is in force there, which the refusal names.\n\
+            Writing the project config re-trusts it (it must be absent or already trusted first); the\n\
+            global config and app profiles are trusted by location.\n\
             \n\
             `--session` instead loads the rule into the **live overlay** of the running enforcing\n\
             session(s) — so a `--session deny` cuts a target immediately (deny wins over any allow). It\n\

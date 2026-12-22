@@ -25,6 +25,8 @@ use super::load::ConfigShape;
 
 use toml_edit::{Array, DocumentMut, InlineTable, Item, RawString, Table, TableLike, Value, value};
 
+use crate::proc_policy::{ProcMode, ProcPolicy};
+
 /// Which config file an operation targets.
 pub(crate) enum Scope {
     /// The project's `.sbx.toml` in the working directory — the default.
@@ -322,6 +324,10 @@ pub(crate) enum ManageError {
     /// effective mode is ambiguous to a file writer (it may inherit a baseline), so refuse and let
     /// the user set one explicitly.
     ProcNeedsMode,
+    /// A `deny` proc rule was added to a file that holds no `[proc]`, over a layer whose posture the
+    /// new table would replace, not add to. Carries what would no longer apply
+    /// ([`proc_replaced`]).
+    ProcReplacesPosture(String),
     /// The `proc` field is neither a mode string nor a table (a malformed config) — refuse rather
     /// than guess.
     MalformedProc(String),
@@ -932,6 +938,12 @@ impl std::fmt::Display for ManageError {
                 f,
                 "the `[proc]` table has no `mode` — set `mode = \"enforce\"` (or `\"ask\"`) first with \
                  `sbx config edit` so the rule takes effect"
+            ),
+            ManageError::ProcReplacesPosture(lost) => write!(
+                f,
+                "no `[proc]` is written here, and one would replace the posture of the layer below \
+                 rather than add to it: {lost} would no longer apply — add the rule where that \
+                 posture is declared, or write the whole table here with `sbx config edit`"
             ),
             ManageError::MalformedProc(s) => {
                 write!(
@@ -4331,7 +4343,10 @@ pub(crate) fn add_egress_rule(
 ///
 /// The posture guard mirrors `[network]`'s, adapted to `[proc]`'s denylist-by-default. With no
 /// `[proc]` field, a `deny` bootstraps `mode = "enforce"` (a denylist — the rule takes effect at
-/// once) while an `allow` is refused (an allow is inert without `mode = "ask"`). A bare-string
+/// once) while an `allow` is refused (an allow is inert without `mode = "ask"`). It bootstraps
+/// nothing over a `below`, the policy in force under the file, that refuses or parks an exec: a
+/// `[proc]` replaces the one under it, lists included, so the write would lift what the user meant
+/// to tighten. A bare-string
 /// `proc = "<mode>"` is promoted to the table form keeping its mode, subject to the same per-list
 /// guard. An existing `[proc]` table (regular or inline) has the rule appended after the guard,
 /// idempotent on the exact string. Preserves comments/formatting and writes atomically. The outcome
@@ -4341,6 +4356,7 @@ pub(crate) fn add_proc_rule(
     app: Option<&str>,
     list: ProcList,
     rule: &str,
+    below: &ProcPolicy,
 ) -> Result<Written<AddOutcome>, ManageError> {
     enum ProcCase {
         Absent,
@@ -4369,6 +4385,9 @@ pub(crate) fn add_proc_rule(
             // A `deny` bootstraps the denylist posture (`enforce`) so the rule takes effect at once;
             // an `allow` is inert without `mode = "ask"`, so refuse rather than write a no-op.
             ProcList::Deny => {
+                if let Some(lost) = proc_replaced(below) {
+                    return Err(ManageError::ProcReplacesPosture(lost));
+                }
                 parent.insert("proc", Item::Table(new_proc_table("enforce", list, rule)));
                 AddOutcome::Added {
                     created_mode: Some("enforce".into()),
@@ -4590,6 +4609,29 @@ pub(crate) fn add_learned_proc_rules(
         notes: Vec::new(),
         ignored: false,
     })
+}
+
+/// What a denylist of its own laid over `below` would lift, as a refusal names it: the parking of
+/// an exec no rule names, and the `deny` rules. `None` where `below` refuses and parks nothing, its
+/// lists included under a mode that reads none.
+fn proc_replaced(below: &ProcPolicy) -> Option<String> {
+    let denied: Vec<String> = below
+        .deny
+        .iter()
+        .map(|rule| format!("`{}`", crate::diag::visible(rule.as_str())))
+        .collect();
+    let denied = (!denied.is_empty()).then(|| format!("its `deny` ({})", denied.join(", ")));
+    match below.mode {
+        ProcMode::Off | ProcMode::Observe => None,
+        ProcMode::Enforce => denied,
+        ProcMode::Ask | ProcMode::Confine => {
+            let mode = format!("its mode `{}`", below.mode.as_str());
+            Some(match denied {
+                Some(denied) => format!("{mode} and {denied}"),
+                None => mode,
+            })
+        }
+    }
 }
 
 /// Guard the `mode` of a `[proc]` table/bare-string before appending an allow/deny rule to it. A
@@ -5554,6 +5596,16 @@ fn create_restricted(path: &Path, mode: Option<u32>) -> std::io::Result<std::fs:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`super::add_proc_rule`] with no posture below the file.
+    fn add_proc_rule(
+        path: &Path,
+        app: Option<&str>,
+        list: ProcList,
+        rule: &str,
+    ) -> Result<Written<AddOutcome>, ManageError> {
+        super::add_proc_rule(path, app, list, rule, &ProcPolicy::off())
+    }
 
     #[test]
     fn a_learning_write_sets_the_posture_its_rules_are_live_under() {
@@ -14668,6 +14720,54 @@ mod tests {
         assert!(body.contains("[proc]"), "{body}");
         assert!(body.contains("mode = \"enforce\""), "{body}");
         assert!(body.contains("deny = [\"curl\"]"), "{body}");
+    }
+
+    /// A `[proc]` replaces the one below it, lists included, so a first `deny` that wrote one over a
+    /// posture that refuses or parks would lift it. It is refused, naming what would be lifted, and
+    /// nothing is written. Over a posture that stops nothing there is nothing to lift, and a file
+    /// that has a `[proc]` already replaced the one below.
+    #[test]
+    fn a_first_deny_is_refused_where_it_would_lift_the_posture_below() {
+        let rules = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let below = |mode, deny: &[&str]| ProcPolicy::new(mode, &rules(&["git"]), &rules(deny));
+        for (below, app, lost) in [
+            (below(ProcMode::Ask, &[]), None, "its mode `ask` would"),
+            (
+                below(ProcMode::Ask, &["ssh"]),
+                Some("demo"),
+                "its mode `ask` and its `deny` (`ssh`) would",
+            ),
+            (
+                below(ProcMode::Enforce, &["ssh", "s\u{202e}udo"]),
+                None,
+                "its `deny` (`ssh`, `s\\u{202e}udo`) would",
+            ),
+        ] {
+            let tmp = crate::testutil::TmpDir::new();
+            let p = doc_at(tmp.path(), "gpu = false\n");
+            let refused = super::add_proc_rule(&p, app, ProcList::Deny, "curl", &below);
+            let said = refused.expect_err(lost).to_string();
+            assert!(said.contains(lost), "{lost}: {said}");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), "gpu = false\n");
+        }
+
+        for (below, text) in [
+            (below(ProcMode::Off, &["ssh"]), ""),
+            (below(ProcMode::Observe, &["ssh"]), ""),
+            (below(ProcMode::Enforce, &[]), ""),
+            (below(ProcMode::Ask, &["ssh"]), "proc = \"enforce\"\n"),
+            (
+                below(ProcMode::Ask, &["ssh"]),
+                "[proc]\nmode = \"enforce\"\n",
+            ),
+        ] {
+            let tmp = crate::testutil::TmpDir::new();
+            let p = doc_at(tmp.path(), text);
+            let written = super::add_proc_rule(&p, None, ProcList::Deny, "curl", &below);
+            written.unwrap_or_else(|e| panic!("{below:?} over {text:?}: {e}"));
+            let body = std::fs::read_to_string(&p).unwrap();
+            assert!(body.contains("deny = [\"curl\"]"), "{below:?}: {body}");
+        }
     }
 
     #[test]

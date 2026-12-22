@@ -1937,6 +1937,27 @@ fn write_egress_rule(
     Ok((line, written.text, written.notes))
 }
 
+/// The `[proc]` policy in force below the file `scope` names, which a `[proc]` written there
+/// replaces: for an app its own, where a layer sets one, else the baseline it runs under; for a
+/// project's baseline the global config's. Nothing is below the global baseline. An app is read
+/// from the layers [`inherited_posture`] reads.
+fn proc_below(
+    scope: &config::manage::Scope,
+    app: Option<&str>,
+    base: &Path,
+) -> proc_policy::ProcPolicy {
+    use config::manage::Scope;
+    let below = match (scope, app) {
+        (Scope::Global, None) => return proc_policy::ProcPolicy::off(),
+        (Scope::Global, Some(_)) | (_, None) => config::Source::Global,
+        (_, Some(_)) => config::Source::All,
+    };
+    let mut resolved = config::load_scoped(base, below);
+    app.and_then(|name| resolved.apps.remove(name))
+        .and_then(|app| app.proc)
+        .unwrap_or(resolved.proc)
+}
+
 /// Persist a process/exec `rule` to the scoped config file's `[proc]` list, trust-gating a project
 /// write and re-trusting it after — the proc sibling of [`persist_egress_rule`]. Returns the success
 /// line to print, or `(exit-code, message)`: a refusal (a `-c` file scope, an untrusted project
@@ -1964,8 +1985,8 @@ fn persist_proc_rule(
     } = open_rule_write("proc", verb, NO_TRUST_STORE_ON_ADD, true, scope, app, base)?;
     let gated = store.is_some();
 
-    let written =
-        manage::add_proc_rule(&path, app_key, list, rule).map_err(|e| (2, reach.refusal(e)))?;
+    let written = manage::add_proc_rule(&path, app_key, list, rule, &proc_below(scope, app, base))
+        .map_err(|e| (2, reach.refusal(e)))?;
 
     // Re-trust after the write; the ordering is fail-safe (a crash between leaves a correct-but-
     // untrusted file the next launch drops — the rule does not take effect, never a security hole).
