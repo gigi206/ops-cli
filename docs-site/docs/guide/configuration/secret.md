@@ -113,7 +113,7 @@ do `sbx config edit`, `sbx app import` and `sbx bundle import`.
 A key sbx does not know is one of those faults, where elsewhere in a config it is named and
 ignored so that a file written for a newer sbx still loads. The rest of the file loads here too,
 and no launch stops, but this entry is dropped and the warning names the key: a misspelled `byy`
-was a [`by`](#by-the-programs-that-get-it) meant to narrow the credential to some programs, and
+was a [`by`](#held-for-named-programs-by) meant to narrow the credential to some programs, and
 an entry read without it would hand the credential to all of them. In a task's `inject`, the task
 is dropped.
 
