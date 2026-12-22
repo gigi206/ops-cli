@@ -1290,23 +1290,16 @@ fn admit_manifest(dir: &Path, raw: RawManifest, exp: &Expansion) -> Result<Plugi
 
     // The name and the version are printed as they are wherever the plugin is listed (`plugins
     // list`, a store's markers, an upgrade), and a manifest is not held to a charset for either
-    // until an install checks the name. A character that would drive the terminal or reorder the
-    // line is refused here, once, rather than filtered at each place that prints them. The
+    // until an install checks the name. A character that would drive the terminal, reorder the
+    // line or end it is refused here, once, rather than filtered at each place that prints them. The
     // message names the character rather than quoting the value.
     for (field, value) in [
         ("name", name.as_str()),
         ("version", raw.version.as_deref().unwrap_or("")),
     ] {
-        if let Some(bad) = value
-            .chars()
-            .find(|&c| c.is_control() || crate::diag::reorders(c))
-        {
-            return Err(format!(
-                "`{field}` contains a control character or a character that reorders a line \
-                 (U+{:04X}): it is printed as written wherever the plugin is listed",
-                u32::from(bad)
-            ));
-        }
+        crate::diag::kept_to_its_line(value).map_err(|why| {
+            format!("`{field}` {why}: it is printed as written wherever the plugin is listed")
+        })?;
     }
 
     // The discriminator is what makes a second type possible without widening the first: each
@@ -4140,8 +4133,8 @@ mod tests {
     }
 
     /// A manifest's `name` and `version` are printed as they are wherever the plugin is listed, so
-    /// a character that would drive the terminal or reorder the line refuses the plugin, the
-    /// directory name standing in for a missing `name` included. A version written in a
+    /// a character that would drive the terminal, reorder the line or end it refuses the plugin,
+    /// the directory name standing in for a missing `name` included. A version written in a
     /// right-to-left script is text, and loads.
     #[test]
     fn a_manifest_name_or_version_that_would_drive_the_terminal_is_refused() {
@@ -4153,6 +4146,8 @@ mod tests {
             ("esc-name", "scheme=\"d\"\nname=\"x\\u001b]0;t\"\n"),
             ("lri-name", "scheme=\"e\"\nname=\"x\\u2066y\"\n"),
             ("dir\u{202e}name", "scheme=\"f\"\n"),
+            ("lsep-version", "scheme=\"g\"\nversion=\"1\\u20280\"\n"),
+            ("psep-name", "scheme=\"i\"\nname=\"x\\u2029y\"\n"),
         ] {
             let root = crate::testutil::TmpDir::new();
             write_plugin(root.path(), dir, &format!("{base}{extra}"));

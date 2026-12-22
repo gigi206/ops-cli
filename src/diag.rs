@@ -31,11 +31,9 @@ pub(crate) fn visible(text: &str) -> String {
     for c in text.chars() {
         match c {
             '\t' => out.push(c),
+            c if !alters_its_line(c) => out.push(c),
             c if c.is_control() => out.push_str(&format!("\\x{:02x}", u32::from(c))),
-            c if reorders(c) || separates_lines(c) => {
-                out.push_str(&format!("\\u{{{:04x}}}", u32::from(c)));
-            }
-            c => out.push(c),
+            c => out.push_str(&format!("\\u{{{:04x}}}", u32::from(c))),
         }
     }
     out
@@ -93,6 +91,29 @@ pub(crate) fn reorders(c: char) -> bool {
 /// configuration may hold, which [`reorders`] also serves.
 pub(crate) fn separates_lines(c: char) -> bool {
     matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// Whether `c` would make a line read as something else where it is printed raw: a control
+/// character, a tab included, one that [`reorders`] the line or one that [`separates_lines`].
+/// [`visible`] writes each of them out but the tab, and [`kept_to_its_line`] refuses each.
+pub(crate) fn alters_its_line(c: char) -> bool {
+    c.is_control() || reorders(c) || separates_lines(c)
+}
+
+/// `Ok` for a value that may be printed as it is written, else what is wrong with it, for a message
+/// that names the value's field first. The character is named by its code point, so the message
+/// carries nothing it refuses.
+///
+/// For a value refused once where it is read rather than escaped at each place that prints it.
+pub(crate) fn kept_to_its_line(value: &str) -> Result<(), String> {
+    match value.chars().find(|&c| alters_its_line(c)) {
+        Some(bad) => Err(format!(
+            "contains a control character, a character that reorders a line or a line separator \
+             (U+{:04X})",
+            u32::from(bad)
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Text sbx did not choose, folded to one line that reads as written: each control character (a
@@ -419,6 +440,24 @@ mod tests {
         for c in ['\u{05d0}', '\u{0627}', '\u{200d}', 'a'] {
             assert!(!reorders(c), "{c:?}");
             assert_eq!(visible(&c.to_string()), c.to_string());
+        }
+    }
+
+    /// A value refused so that it may be printed as written is refused for exactly the characters
+    /// [`visible`] would write out, and for a tab, which it keeps. The refusal names the character.
+    #[test]
+    fn what_a_gate_refuses_is_what_the_display_escapes() {
+        for c in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+            let escaped = visible(&c.to_string()) != c.to_string();
+            assert_eq!(alters_its_line(c), escaped || c == '\t', "{c:?}");
+        }
+        assert_eq!(kept_to_its_line("קורא 1"), Ok(()));
+        for (value, named) in [("a\u{1b}[7m", "U+001B"), ("a\u{2028}b\u{202e}", "U+2028")] {
+            let why = kept_to_its_line(value).expect_err(named);
+            assert!(
+                why.contains(named) && !why.chars().any(alters_its_line),
+                "{why}"
+            );
         }
     }
 

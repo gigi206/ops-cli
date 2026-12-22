@@ -1527,21 +1527,15 @@ fn read_file(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 /// A store URL: non-empty and free of control characters and of the characters that reorder a
-/// line. A control character would break the single well-formed line the URL is in `store.toml`
-/// (a newline produces a file that fails to parse on the next read), and either kind rewrites
+/// line or separate two. A control character would break the single well-formed line the URL is in `store.toml`
+/// (a newline produces a file that fails to parse on the next read), and each kind rewrites
 /// what names the store: `plugins store info`, and the message that asks for its trust anchor,
 /// where an override lays the URL out as another one.
 fn validate_url(url: &str) -> Result<(), String> {
     if url.is_empty() {
         return Err("the store URL is empty".to_string());
     }
-    if url.chars().any(|c| c.is_control()) {
-        return Err("the store URL contains a control character".to_string());
-    }
-    if url.chars().any(crate::diag::reorders) {
-        return Err("the store URL contains a character that reorders a line".to_string());
-    }
-    Ok(())
+    crate::diag::kept_to_its_line(url).map_err(|why| format!("the store URL {why}"))
 }
 
 /// The `store.toml` recording a configured store's origin and trust anchor: the git URL it is
@@ -2256,7 +2250,7 @@ mod tests {
         let why = validate_url("https://github.com/evil/\u{202e}tig.erots/gro\u{202c}")
             .expect_err("an override is not part of a URL");
         assert!(why.contains("reorders a line"), "{why}");
-        for c in ['\u{200f}', '\u{2066}', '\u{202a}'] {
+        for c in ['\u{200f}', '\u{2066}', '\u{202a}', '\u{2028}', '\u{2029}'] {
             assert!(validate_url(&format!("https://example.com/{c}s.git")).is_err());
         }
         assert!(validate_url("https://example.com/\u{5d0}.git").is_ok());

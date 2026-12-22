@@ -88,7 +88,7 @@ impl Catalogue {
     /// [`verify_catalogue`], and the two are composed by [`verified_catalogue`] so
     /// verification always runs on the exact bytes parsed.
     ///
-    /// Every field is first refused for a control character or a character that reorders a line,
+    /// Every field is first refused for a character that alters the line it is printed on,
     /// uniformly and before the shape checks, because a shape refusal quotes the value it refuses:
     /// see [`validate_entry_text`].
     pub(crate) fn parse(bytes: &[u8]) -> Result<Catalogue, String> {
@@ -497,23 +497,13 @@ fn validate_entry_text(
     Ok(())
 }
 
-/// Refuse a control character, or a character that reorders a line, in a catalogue field, which
-/// is displayed verbatim: on success for `version` and `description`, in a refusal for every
+/// Refuse a control character, a character that reorders a line or a line separator in a catalogue
+/// field, which is displayed verbatim: on success for `version` and `description`, in a refusal for every
 /// field. The serializer refuses them too, so this is symmetric: no store published by this
 /// version carries one, and a malicious TOFU-pinned store cannot smuggle a terminal escape or
 /// rearrange the line it is shown on. Text in a right-to-left script is not refused.
 fn validate_free_text(field: &str, s: &str) -> Result<(), String> {
-    match s
-        .chars()
-        .find(|&c| c.is_control() || crate::diag::reorders(c))
-    {
-        Some(bad) => Err(format!(
-            "`{field}` contains a control character or a character that reorders a line \
-             (U+{:04X})",
-            bad as u32
-        )),
-        None => Ok(()),
-    }
+    crate::diag::kept_to_its_line(s).map_err(|why| format!("`{field}` {why}"))
 }
 
 /// Decode a lowercase-hex string back to bytes, trimming surrounding ASCII whitespace
@@ -1312,12 +1302,12 @@ mod tests {
         assert!(!err.contains(ESC), "the refusal echoes the name: {err:?}");
     }
 
-    /// A character that reorders a line is refused where a control character is, in every field
+    /// A character that reorders a line or separates two is refused where a control character is, in every field
     /// and in the entry name, and the refusal names it rather than carrying it. Text written in a
     /// right-to-left script is not such a character, and a store may list it.
     #[test]
     fn a_character_that_reorders_a_line_is_refused_in_every_catalogue_field() {
-        for mark in ["\\u202e", "\\u2066", "\\u200f"] {
+        for mark in ["\\u202e", "\\u2066", "\\u200f", "\\u2028", "\\u2029"] {
             for field in ["type", "scheme", "version", "description", "path", "sha256"] {
                 let entry = one_entry(field, &format!("a{mark}b"));
                 let err = match Catalogue::parse(entry.as_bytes()) {
@@ -1326,7 +1316,7 @@ mod tests {
                 };
                 assert!(err.contains("reorders a line"), "{err}");
                 assert!(
-                    !err.chars().any(crate::diag::reorders),
+                    !err.chars().any(crate::diag::alters_its_line),
                     "the refusal for `{field}` carries what it refuses: {err:?}"
                 );
             }
@@ -1339,7 +1329,7 @@ mod tests {
                 Err(e) => e,
                 Ok(_) => panic!("{mark} in the entry name must be refused"),
             };
-            assert!(!err.chars().any(crate::diag::reorders), "{err:?}");
+            assert!(!err.chars().any(crate::diag::alters_its_line), "{err:?}");
         }
         let cat = Catalogue::parse(one_entry("description", "קורא סיסמאות من المخزن").as_bytes())
             .expect("a right-to-left script is text");

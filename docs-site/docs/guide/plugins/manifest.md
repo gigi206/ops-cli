@@ -39,8 +39,8 @@ brokers     = []                   # broker plugins whose fenced socket replaces
   `.`, `_` or `-`, never starting with a dot, nor with a `-`, which every
   `sbx plugins` verb would read as an option.
 - `name` and `version` are printed as written wherever the plugin is listed, so a
-  control character or a character that reorders a line (a directional mark, an
-  embedding, an override or an isolate) in either refuses the plugin with a
+  control character, a character that reorders a line (a directional mark, an
+  embedding, an override or an isolate) or a line separator in either refuses the plugin with a
   warning, and refuses its install; the directory name standing in for a missing
   `name` is held to the same rule. Text in a right-to-left script is not refused.
 - An unknown key anywhere in `plugin.toml` or `[sandbox]` refuses the plugin with a

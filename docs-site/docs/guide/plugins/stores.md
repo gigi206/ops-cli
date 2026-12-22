@@ -41,9 +41,9 @@ revision is recorded, and a re-fetch **refuses a rollback**: a store cannot be
 downgraded to an older, superseded catalogue (anti-rollback). The two bookkeeping
 files degrade oppositely: an unreadable `store.toml` (the pinned key) is a hard
 failure, while an unreadable `catalogue.lock` (the rollback floor) degrades to `0`.
-A control character, or a character that reorders a line (a directional mark, an
-embedding, an override or an isolate), in any field of any entry refuses the whole
-catalogue, the cached copy included, since every read parses it again: no store can
+A control character, a character that reorders a line (a directional mark, an
+embedding, an override or an isolate) or a line separator in any field of any entry
+refuses the whole catalogue, the cached copy included, since every read parses it again: no store can
 smuggle a terminal escape into a display or rearrange the line it is shown on. Text
 in a right-to-left script is not refused. The clone itself is bounded at five
 minutes: it runs quietly, so a server that accepts the connection and then never
