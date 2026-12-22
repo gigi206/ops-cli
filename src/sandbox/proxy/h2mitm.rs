@@ -1880,10 +1880,10 @@ mod tests {
     use crate::sandbox::egress_stats::Counts;
 
     /// A header this plane drops from a client is one the HTTP/2 crate refuses on a request it is
-    /// asked to send, or the authority it writes itself (`host`), so a declaration that injected
-    /// one would fail the request or retarget it: each is a header no declaration may set
-    /// ([`crate::plugins::signer::is_never_set`]). `proxy-authorization` is left out, the hop's
-    /// own credential, which a signer is refused by its `Proxy-` prefix and a `[secret]` is not.
+    /// asked to send, the authority it writes itself (`host`), or the hop's own credential
+    /// (`proxy-authorization`), so a declaration that injected one would fail the request, retarget
+    /// it or address the wrong hop: each is a header no declaration may set
+    /// ([`crate::plugins::signer::is_never_set`]).
     #[test]
     fn a_header_this_plane_drops_from_a_client_is_one_no_declaration_sets() {
         for name in [
@@ -1891,6 +1891,7 @@ mod tests {
             "connection",
             "keep-alive",
             "proxy-connection",
+            "proxy-authorization",
             "transfer-encoding",
             "upgrade",
             "te",

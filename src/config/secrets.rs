@@ -1017,7 +1017,9 @@ pub(super) fn validate_secret_target(to: &str) -> Result<Rule, String> {
 /// Nor one of the headers sbx writes itself ([`crate::plugins::signer::is_never_set`]), the rule a
 /// signer's manifest is held to: the injection path strips the client's copy of a header it sets,
 /// so a `[secret]` naming `Content-Length` or `content_length` replaces the request's framing with
-/// the credential, and one naming `Host` or `Connection` its target or its connection.
+/// the credential, and one naming `Host` or `Connection` its target or its connection. One naming
+/// `Proxy-Authorization` hands the origin a header addressed to the proxy in front of it, which
+/// sbx is.
 fn validate_header_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("the `header` name is empty".to_string());
@@ -1031,9 +1033,9 @@ fn validate_header_name(name: &str) -> Result<(), String> {
     }
     if crate::plugins::signer::is_never_set(name) {
         return Err(format!(
-            "invalid `header` name `{}`: `Host`, the framing headers and the hop-by-hop ones are \
-             sbx's to write, as where a request goes, where it ends and what its connection \
-             becomes, never a credential's",
+            "invalid `header` name `{}`: `Host`, the framing headers, the hop-by-hop ones and \
+             those of the proxy hop (`Proxy-`) are sbx's to write, as where a request goes, where \
+             it ends and what its connection becomes, never a credential's",
             name.escape_debug()
         ));
     }

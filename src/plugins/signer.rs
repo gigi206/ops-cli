@@ -62,8 +62,8 @@ pub(crate) const MAX_HEADERS: usize = 32;
 /// - **Where the request ends.** `Content-Length`, `Transfer-Encoding` and `Trailer` are what sbx
 ///   re-serializes the head with and streams the body by. A plugin rewriting one desynchronizes
 ///   sbx's framing from the upstream's — request smuggling, with sbx as the confused party.
-/// - **What the connection becomes.** `Connection`, `Proxy-Connection`, `Keep-Alive`, `Upgrade`,
-///   `TE` and `Expect` are hop-by-hop.
+/// - **What the connection becomes.** `Connection`, `Keep-Alive`, `Upgrade`, `TE` and `Expect` are
+///   hop-by-hop, as is `Proxy-Connection`, which [`NEVER_SET_PREFIX`] covers.
 ///   `Upgrade` in particular would turn an inspected request into an opaque tunnel, which is the
 ///   exact combination the proxy already refuses for a credential-bearing WebSocket: past the
 ///   handshake nothing can be redacted.
@@ -76,7 +76,6 @@ const NEVER_SET: &[&str] = &[
     "transfer-encoding",
     "trailer",
     "connection",
-    "proxy-connection",
     "keep-alive",
     "upgrade",
     "te",
@@ -85,7 +84,7 @@ const NEVER_SET: &[&str] = &[
 
 /// The prefix of the headers that belong to a proxy hop rather than to the request. sbx *is* the
 /// hop: `proxy-authorization` and `proxy-connection` address the layer doing the injecting, so a
-/// plugin setting one is speaking to sbx's own transport instead of authenticating to the
+/// declaration setting one is speaking to sbx's own transport instead of authenticating to the
 /// destination.
 const NEVER_SET_PREFIX: &str = "proxy-";
 
@@ -224,7 +223,6 @@ pub(super) fn validate(raw: RawSigner, name: &str) -> Result<SignerSpec, String>
     }
     let sets_headers = check_header_list(raw.sets_headers, "sets_headers")?;
     for header in &sets_headers {
-        let lowered = header.to_ascii_lowercase();
         // Matched by the same rule the *injection* path strips by, not by exact text.
         // `header_name_eq` folds `_` onto `-` precisely so a client cannot dodge a strip with an
         // alternate spelling — but this guard compared exactly, so a manifest could: declaring
@@ -233,7 +231,7 @@ pub(super) fn validate(raw: RawSigner, name: &str) -> Result<SignerSpec, String>
         // On the streaming path sbx adds no length of its own, so the upstream got a head with
         // neither `Content-Length` nor `Transfer-Encoding` followed by a body — the CL/TE desync
         // this list exists to prevent, on a connection then returned to the pool.
-        if is_never_set(header) || lowered.replace('_', "-").starts_with(NEVER_SET_PREFIX) {
+        if is_never_set(header) {
             return Err(format!(
                 "`sets_headers` names `{header}`, which moves or reframes the request rather than \
                  authenticating it — where a request goes, where it ends and what the connection \
@@ -309,17 +307,22 @@ pub(crate) fn is_header_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
-/// Whether `name` is one of the headers no declaration may set ([`NEVER_SET`]), compared the way
-/// the injection path strips a client's copy of a header it sets
+/// Whether `name` is one of the headers no declaration may set ([`NEVER_SET`], or any that starts
+/// with [`NEVER_SET_PREFIX`]), compared the way the injection path strips a client's copy of a
+/// header it sets
 /// ([`crate::sandbox::header_name_eq`]): case aside and `_` read as `-`, so a declared
 /// `content_length` would reach the serializer as `Content-Length` and take the client's place.
 ///
 /// The other rule for a header name sbx puts on a request, beside [`is_header_name`], and for the
 /// same declarations: a signer's manifest here, a `[secret]` entry in [`crate::config`].
 pub(crate) fn is_never_set(name: &str) -> bool {
-    NEVER_SET
-        .iter()
-        .any(|never| crate::sandbox::header_name_eq(never, name))
+    let of_the_hop = name
+        .get(..NEVER_SET_PREFIX.len())
+        .is_some_and(|start| crate::sandbox::header_name_eq(NEVER_SET_PREFIX, start));
+    of_the_hop
+        || NEVER_SET
+            .iter()
+            .any(|never| crate::sandbox::header_name_eq(never, name))
 }
 
 /// The grants this type refuses whatever a manifest declares, checked against the already-parsed
