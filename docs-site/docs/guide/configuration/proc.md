@@ -191,13 +191,13 @@ Three more things follow, and all are deliberate:
   the cage mounted, so the exec is refused whatever the policy, and the open is not served. On a
   kernel without `openat2` (before 5.6) no entry can be told from one the cage covered, so a path
   through `self` or `thread-self`, `/dev/stdin` among them, is refused. A name the cage cannot be
-  asked about is refused: one that crosses a link the confined lookup will not follow. The cost: an
-  execute-only file does not run under an exec policy, however it is spelled. Three shapes are not
+  asked about is refused: one that crosses a link the confined lookup will not follow, or one that
+  crosses a symlink whose target is not UTF-8 text and behind which sbx finds nothing. The cost: an
+  execute-only file does not run under an exec policy, however it is spelled. Two shapes are not
   caught in a cage with a pid namespace of its own: a relative symlink leading to one into
-  `/proc/self`, a symlink into `/proc/self` whose target is not UTF-8 text, and a `self` met in a
-  procfs other than the cage's `/proc`, whether one the cage mounted again or one that a link from a
-  covered `/proc` leads to. All are answered as absent, and the script behind them runs with its
-  `#!` line undecided.
+  `/proc/self`, and a `self` met in a procfs other than the cage's `/proc`, whether one the cage
+  mounted again or one that a link from a covered `/proc` leads to. Both are answered as absent, and
+  the script behind them runs with its `#!` line undecided.
 - **A `binfmt_misc` handler.** A handler registered for `.jar`, `.py`, a wine binary or a
   foreign-architecture executable makes the kernel run an interpreter that nothing in the file
   names. sbx reads the registered handlers instead of the file, once per launch, and decides the

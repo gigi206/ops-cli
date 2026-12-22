@@ -24,7 +24,30 @@ use std::path::{Path, PathBuf};
 /// link jumps to the object it holds, which its text only describes, so the search steps over it to
 /// the components after it, read where the jump lands: `/proc/self/root` is stepped over, and
 /// `/dev/fd` after it is a link of its own.
+///
+/// `None` where nothing is spliced, a link that could not be read as text among the reasons
+/// ([`stopped_at_a_link_of_no_text`]).
 pub(super) fn splice_first_link(pid: u32, dirfd: libc::c_int, path: &str) -> Option<String> {
+    match spliced(pid, dirfd, path) {
+        Spliced::Path(path) => Some(path),
+        Spliced::Nothing | Spliced::NoText => None,
+    }
+}
+
+/// What [`splice_first_link`] makes of a path.
+enum Spliced {
+    /// The path, with its first link replaced by what it points at.
+    Path(String),
+    /// No link the ordinary walk does not follow as the cage does.
+    Nothing,
+    /// A link whose target is not UTF-8, or one that could not be read a second time: what it
+    /// leads to is not known.
+    NoText,
+}
+
+/// [`splice_first_link`], telling a path with nothing to splice from one with a link it could not
+/// read.
+fn spliced(pid: u32, dirfd: libc::c_int, path: &str) -> Spliced {
     let cuts = path
         .match_indices('/')
         .map(|(at, _)| at)
@@ -35,28 +58,48 @@ pub(super) fn splice_first_link(pid: u32, dirfd: libc::c_int, path: &str) -> Opt
         let Ok(target) = std::fs::read_link(&spelled) else {
             continue;
         };
-        let mut target = target.into_os_string().into_string().ok()?;
+        let Ok(mut target) = target.into_os_string().into_string() else {
+            return Spliced::NoText;
+        };
         if target.starts_with('/') {
             // A link that read a moment ago and not now is one the search cannot vouch for, so it
             // gives up rather than step over a link it knows nothing about.
-            match link_text_off_procfs(&spelled)? {
-                LinkText::Procfs => continue,
-                LinkText::Text(text) => target = text,
+            match link_text_off_procfs(&spelled) {
+                None => return Spliced::NoText,
+                Some(LinkText::Procfs) => continue,
+                Some(LinkText::Text(text)) => target = text,
             }
         }
         if target.starts_with('/') {
-            return Some(format!("{target}{}", &path[cut..]));
+            return Spliced::Path(format!("{target}{}", &path[cut..]));
         }
         if !target
             .split('/')
             .any(|component| matches!(component, "self" | "thread-self"))
         {
-            return None;
+            return Spliced::Nothing;
         }
         let holder = &path[..path[..cut].rfind('/').map_or(0, |at| at + 1)];
-        return Some(format!("{holder}{target}{}", &path[cut..]));
+        return Spliced::Path(format!("{holder}{target}{}", &path[cut..]));
     }
-    None
+    Spliced::Nothing
+}
+
+/// Whether the search for the caller's `/proc` entry behind a link ([`proc_self_behind_a_link`])
+/// ends at a link it could not read as text.
+///
+/// Such a link may lead into that entry, or to another that does, and an absence measured from here
+/// then says nothing about what the cage finds there: asked where one would be believed.
+pub(super) fn stopped_at_a_link_of_no_text(pid: u32, dirfd: libc::c_int, path: &str) -> bool {
+    let mut here = Cow::Borrowed(path);
+    for _ in 0..40 {
+        match spliced(pid, dirfd, &here) {
+            Spliced::Path(path) => here = Cow::Owned(path),
+            Spliced::Nothing => return false,
+            Spliced::NoText => return true,
+        }
+    }
+    false
 }
 
 /// The superblock magic of a procfs.

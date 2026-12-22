@@ -180,7 +180,10 @@ pub(crate) use pending::{ASK_PENDING_CAP, PendingExec};
 // each request: whether anything is there to read, and whether the other end has hung up.
 pub(crate) use notify::poll_events;
 
-use cagepath::{cage_absolute, cage_spelling, cage_target, open_held, proc_self_behind_a_link};
+use cagepath::{
+    cage_absolute, cage_spelling, cage_target, open_held, proc_self_behind_a_link,
+    stopped_at_a_link_of_no_text,
+};
 use notify::{
     notif_id_valid, notif_of, notif_recv_code, poll_readable, recv_fd, respond_continue,
     respond_errno,
@@ -1174,13 +1177,18 @@ fn exec_head(
         Ok(probe) => probe,
         // An absence is answered as one only where the cage's own walk finds nothing either. One it
         // reaches, or one it cannot be asked about, is a file there whose first bytes this
-        // supervisor cannot see.
+        // supervisor cannot see. So is one behind a link that is no text, which may lead into the
+        // caller's own `/proc` entry, where neither walk follows it.
         Err(e @ (libc::ENOENT | libc::ENOTDIR)) => {
-            return Err(if reached_in_cage(pid, dirfd, path) {
-                libc::EACCES
-            } else {
-                e
-            });
+            return Err(
+                if reached_in_cage(pid, dirfd, path)
+                    || stopped_at_a_link_of_no_text(pid, dirfd, path)
+                {
+                    libc::EACCES
+                } else {
+                    e
+                },
+            );
         }
         Err(e) => return Err(e),
     };
@@ -1786,6 +1794,11 @@ fn refusal_errno(pid: u32, path: &str) -> libc::c_int {
                 _ => libc::EPERM,
             };
         }
+    }
+    // What stands behind a link that is no text is not known either: the exec was refused for it
+    // ([`exec_head`]), and a walk that finds nothing there would call it a miss.
+    if stopped_at_a_link_of_no_text(pid, libc::AT_FDCWD, path) {
+        return libc::EPERM;
     }
     // A caller with no number to name it with, or one whose number cannot be told, leaves nothing
     // to ask about, which takes the stricter answer.

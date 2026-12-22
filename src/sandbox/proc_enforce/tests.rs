@@ -5819,6 +5819,71 @@ fn a_denied_interpreter_does_not_run_behind_a_link_this_supervisor_follows_to_it
     }
 }
 
+/// A script behind a link whose text is not UTF-8 is not taken for a file that is not there.
+///
+/// The search for the caller's own `/proc` entry behind a link reads each link as text, and stops
+/// at one that is none. In a pid namespace of the cage's own, a link to `/proc/self/root/<path>`
+/// is then an absence for this process and for the walk confined to the cage's root alike, while
+/// the cage's `execve` runs the script it leads to: its `#!` line ran undecided. What the link
+/// leads to cannot be told, so the exec is refused whatever the rule, as a name that is not UTF-8
+/// is. The byte may be in the link that leads into `/proc/self`, first on the path or not, or in one on
+/// the way to it.
+///
+/// The witnesses are the same execs with no rule to hold them to, which run, and a link of such a
+/// text to a file a walk does reach: that one is decided by its `#!` line like any other.
+#[test]
+fn a_script_behind_a_link_that_is_no_text_is_refused_and_not_read_as_absent() {
+    need_host_programs!("/bin/sh");
+    let script = "n=$(printf 'n\\377'); mkdir '{cage}/'\"$n\"\n\
+                  printf '#!/bin/sh\\nexit 7\\n' > '{cage}/'\"$n\"/payload\n\
+                  chmod 755 '{cage}/'\"$n\"/payload\n";
+    let to_root = format!("{script}ln -s '/proc/self/root{{cage}}/'\"$n\"/payload '{{cage}}/l'\n");
+    let on_the_way = format!(
+        "{script}ln -s '{{cage}}/'\"$n\"/m '{{cage}}/l'\n\
+         cp '{{cage}}/'\"$n\"/payload '{{cage}}/payload'\n\
+         ln -s '/proc/self/root{{cage}}/payload' '{{cage}}/'\"$n\"/m\n"
+    );
+    let after_one = format!(
+        "{script}ln -s '{{cage}}/m' '{{cage}}/l'\n\
+         ln -s '/proc/self/root{{cage}}/'\"$n\"/payload '{{cage}}/m'\n"
+    );
+    let reached = format!("{script}ln -s '{{cage}}/'\"$n\"/payload '{{cage}}/l'\n");
+    let elsewhere = ProcPolicy::new(ProcMode::Enforce, &[], &["/bin/nonexistent".to_string()]);
+    let denied = ProcPolicy::new(ProcMode::Enforce, &[], &["sh".to_string()]);
+    let ran = |pids, setup: &str, policy: &ProcPolicy| {
+        run_in_cage_as(pids, setup, "{cage}/l", policy, |_| {}).map(|(code, ring)| {
+            let verdicts = ring.snapshot(None).events.into_iter().map(|e| e.verdict);
+            (code, verdicts.collect::<Vec<_>>())
+        })
+    };
+    let no_rule = ProcPolicy::new(ProcMode::Enforce, &[], &[]);
+    for (setup, refused_under) in [
+        (&to_root, &[&elsewhere, &denied][..]),
+        (&on_the_way, &[&elsewhere, &denied]),
+        (&after_one, &[&elsewhere, &denied]),
+        (&reached, &[&denied]),
+    ] {
+        let Some((code, _)) = ran(Pids::Own, setup, &no_rule) else {
+            skip_incapable!("skipping the link walks: need `unshare` and a usable userns");
+            return;
+        };
+        assert_eq!(code, Some(7), "the cage runs the script: {setup}");
+        for policy in refused_under {
+            let (code, decided) =
+                ran(Pids::Own, setup, policy).expect("the cage stood up a moment ago");
+            assert_eq!(code, Some(126), "refused, not missing: {decided:?} {setup}");
+            assert!(decided.iter().any(|v| v == "deny"), "{decided:?} {setup}");
+        }
+    }
+    let (code, decided) =
+        ran(Pids::Own, &reached, &elsewhere).expect("the cage stood up a moment ago");
+    assert_eq!(
+        code,
+        Some(7),
+        "a script a walk reaches is decided: {decided:?}"
+    );
+}
+
 /// A denied interpreter does not run behind a descriptor whose name is gone, whatever that name
 /// now leads to.
 ///
