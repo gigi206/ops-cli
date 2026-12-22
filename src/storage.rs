@@ -1789,10 +1789,7 @@ pub(crate) fn up(image: &Path) -> Result<PathBuf, String> {
     // it goes on to make fails or has to be undone.
     let (loop_dev, attached_here) = match state(image).map_err(|e| e.to_string())? {
         State::Absent => {
-            return Err(format!(
-                "{} does not exist — create it with `sbx storage init`",
-                image.display()
-            ));
+            return Err(format!("{} does not exist", image.display()));
         }
         State::Mounted {
             mount_point,

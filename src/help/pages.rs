@@ -2335,7 +2335,7 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "--image <path>",
-                "the image file (default: beside the data directory)",
+                "the image file (default: the volume sbx uses, else beside the data directory)",
             ),
             ("--json", "emit the status as a JSON document"),
         ],
@@ -2350,7 +2350,7 @@ pub(super) const PAGES: &[Page] = &[
         summary: "mount it now (rarely needed: sbx mounts it when it needs it)",
         options: &[(
             "--image <path>",
-            "the image file (default: beside the data directory)",
+            "the image file (default: the volume sbx uses, else beside the data directory)",
         )],
         details: "sbx mounts the volume it uses whenever it needs it; `up` exists for the rare\n\
             time you want the mount without waiting for the next command. Mounting is not\n\
@@ -2362,7 +2362,7 @@ pub(super) const PAGES: &[Page] = &[
         summary: "unmount and detach it",
         options: &[(
             "--image <path>",
-            "the image file (default: beside the data directory)",
+            "the image file (default: the volume sbx uses, else beside the data directory)",
         )],
         details: "Refuses while a sandbox is still running from the volume, and when the session\n\
             registry cannot be read to tell. A volume sbx is set to use is mounted again by the\n\

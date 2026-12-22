@@ -523,6 +523,195 @@ fn up_narrows_an_image_other_accounts_can_read() {
     );
 }
 
+/// `sbx storage` under the data home `data_home`, with `bin` as the whole `PATH`: its exit code, and
+/// what it printed on each stream.
+fn storage(data_home: &Path, bin: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let out = common::isolated_sbx("st-")
+        .arg("storage")
+        .args(args)
+        .env("PATH", bin)
+        .env("XDG_DATA_HOME", data_home)
+        .env_remove("SBX_DATA_DIR")
+        .output()
+        .expect("spawn sbx storage");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Without `--image`, `status`, `up` and `down` act on the volume sbx follows, which `--image` may
+/// have put anywhere, and on the default image only where none is followed. `init` creates, so it
+/// keeps the default. A followed image that is gone is said to be missing, never sent to `init`,
+/// which would make an empty volume in its place; and where the pointer cannot be read, which volume
+/// is followed is unknown, so `up` and `down` act on none.
+///
+/// The image at the default place is there throughout, so a verb that takes it is caught acting on
+/// it rather than failing for want of it.
+#[test]
+fn a_storage_verb_without_an_image_takes_the_volume_sbx_follows() {
+    let root = TmpDir::prefixed("st", "follows");
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let calls = root.join("calls.log");
+    udisks_stand_in(&bin, &calls, "exit 1");
+    stand_in(&bin, "mkfs.btrfs", &calls, 0, "");
+    let data_home = root.join("data");
+    std::fs::create_dir_all(data_home.join("sbx")).unwrap();
+    let default = data_home.join("sbx-storage.btrfs");
+    let followed = root.join("elsewhere.btrfs");
+    for image in [&default, &followed] {
+        std::fs::write(image, b"").unwrap();
+    }
+    let pointer = data_home.join("sbx/storage.toml");
+    let (default, shown) = (
+        default.display().to_string(),
+        followed.display().to_string(),
+    );
+    let run = |args: &[&str]| storage(&data_home, &bin, args);
+    let status_image = || {
+        let (code, out, err) = run(&["status", "--json"]);
+        assert_eq!(code, Some(0), "{err}");
+        let v: serde_json::Value = serde_json::from_str(&out).expect("status --json");
+        (
+            v["image"].as_str().unwrap_or_default().to_string(),
+            v["adopted"].as_bool(),
+        )
+    };
+    let attached = |named: &[&str]| {
+        let _ = std::fs::remove_file(&calls);
+        let (_, _, err) = run(&[&["up"], named].concat());
+        let said = std::fs::read_to_string(&calls).unwrap_or_default();
+        let image = said
+            .lines()
+            .find_map(|c| c.strip_prefix("loop-setup -f "))
+            .map(str::to_string);
+        (image, err)
+    };
+
+    assert_eq!(
+        status_image(),
+        (default.clone(), Some(false)),
+        "none followed"
+    );
+    let (image, err) = attached(&[]);
+    if err.contains("this host cannot mount") {
+        skip_incapable!("skipping: this host cannot mount a volume ({err})");
+        return;
+    }
+    assert_eq!(
+        image.as_deref(),
+        Some(default.as_str()),
+        "none followed: {err}"
+    );
+
+    std::fs::write(&pointer, format!("image = \"{shown}\"\n")).unwrap();
+    assert_eq!(status_image(), (shown.clone(), Some(true)), "`status`");
+    let (image, err) = attached(&[]);
+    assert_eq!(image.as_deref(), Some(shown.as_str()), "`up`: {err}");
+    let (image, err) = attached(&["--image", &default]);
+    assert_eq!(
+        image.as_deref(),
+        Some(default.as_str()),
+        "`up --image`: {err}"
+    );
+    let (code, out, err) = run(&["down"]);
+    assert_eq!(code, Some(0), "`down`: {err}");
+    assert!(
+        out.contains(&format!("unmounted and detached {shown}\n")),
+        "`down` names the volume it released: {out}"
+    );
+    let (code, _, err) = run(&["init"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains(&default), "`init` keeps the default: {err}");
+    let (_, out, _) = run(&["status", "--image", &default]);
+    assert!(
+        out.contains(&default),
+        "a named image is the one read: {out}"
+    );
+
+    std::fs::remove_file(&followed).unwrap();
+    let (code, out, err) = run(&["status"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains(&shown)
+            && out.contains("`sbx storage unuse`")
+            && !out.contains("storage init"),
+        "a followed image that is gone: {out}"
+    );
+    let (code, _, err) = run(&["up"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        err.contains(&shown)
+            && err.contains("`sbx storage unuse`")
+            && !err.contains("storage init"),
+        "`up` of a followed image that is gone: {err}"
+    );
+
+    std::fs::write(&pointer, "image = 'x'\n").unwrap();
+    for verb in ["up", "down"] {
+        let _ = std::fs::remove_file(&calls);
+        let (code, out, err) = run(&[verb]);
+        assert_eq!(code, Some(1), "`{verb}`: {out}");
+        assert!(
+            err.contains("cannot read the volume pointer") && err.contains("--image"),
+            "`{verb}`: {err}"
+        );
+        assert!(!calls.exists(), "`{verb}` acted on a volume: {out}{err}");
+    }
+    let (code, _, err) = run(&["status"]);
+    assert_eq!(code, Some(0), "`status` still answers: {err}");
+    let warned = err.matches("cannot read the volume pointer").count();
+    assert_eq!(warned, 1, "`status` says it once: {err}");
+}
+
+/// A storage verb that recommends the next one names the image it acted on, where the next one
+/// would otherwise take another: copied as shown after `init --image`, a bare `sbx storage use`
+/// adopts the default image. Quoted for the shell it is pasted into.
+#[test]
+fn a_storage_verb_recommends_the_next_one_on_the_same_image() {
+    let root = TmpDir::prefixed("st", "next");
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let calls = root.join("calls.log");
+    udisks_stand_in(&bin, &calls, "exit 1");
+    stand_in(&bin, "mkfs.btrfs", &calls, 0, "");
+    let data_home = root.join("data");
+    let elsewhere = root.join("my volumes/v.btrfs");
+    let elsewhere = elsewhere.to_str().unwrap();
+    let default = data_home.join("sbx-storage.btrfs");
+    let default = default.to_str().unwrap();
+    let on = |verb: &str| format!("`sbx storage {verb} --image '{elsewhere}'`");
+    let run = |args: &[&str]| storage(&data_home, &bin, args);
+
+    let (_, out, _) = run(&["status", "--image", elsewhere]);
+    assert!(out.contains(&on("init")), "`status`, absent: {out}");
+    let (_, _, err) = run(&["up", "--image", elsewhere]);
+    assert!(
+        err.contains(&on("init")) || err.contains("this host cannot mount"),
+        "`up`, absent: {err}"
+    );
+    let (code, out, err) = run(&["init", "--size", "2G", "--image", elsewhere]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains(&on("use")), "`init`: {out}");
+    let (_, out, _) = run(&["status", "--image", elsewhere]);
+    assert!(out.contains(&on("use")), "`status`, detached: {out}");
+    std::fs::write(
+        data_home.join("sbx/storage.toml"),
+        format!("image = \"{elsewhere}\"\n"),
+    )
+    .unwrap();
+    let (_, out, _) = run(&["unuse"]);
+    assert!(out.contains(&on("use")), "`unuse`: {out}");
+
+    // At the default place there is nothing to name, whether or not it was given.
+    let (_, out, err) = run(&["init", "--size", "2G"]);
+    assert!(out.contains("`sbx storage use`"), "`init`: {out}{err}");
+    let (_, out, _) = run(&["status", "--image", default]);
+    assert!(out.contains("`sbx storage use`"), "`status`: {out}");
+}
+
 /// The data directory a `sbx storage` refusal names is `$XDG_DATA_HOME`'s to spell, and a line
 /// break in it is written out rather than starting a line that reads as sbx's: in the warning about
 /// a pointer that cannot be read, and in `migrate`'s refusal of a directory that does not exist.

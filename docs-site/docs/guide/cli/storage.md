@@ -186,6 +186,9 @@ leave its store, projects and app homes behind, not move them.
 The image is created **beside** the data directory (`<xdg-data>/sbx-storage.btrfs`), never
 inside it, the volume is what that directory becomes. `--image <path>` puts it elsewhere, on
 another disk for instance; it must be absolute, and is refused before anything mounts otherwise.
+Give `use` and `migrate` the same `--image`: without it they take the image beside the data
+directory, as `init` does. `status`, `up` and `down` need none once the volume is adopted: they act
+on the volume sbx uses, and on the image beside the data directory while it uses none.
 The image is owner-only, as the directories `init` creates on the way to it are: it is the whole
 data directory, readable byte for byte by anyone who can read it. One that other accounts can
 read is narrowed to owner-only the next time sbx uses it, and sbx says so.
@@ -329,7 +332,8 @@ encapsulated volume, or `local (<fs>)` when it sits directly on a host filesyste
 
 `status`, `up` and `down` warn on stderr when the volume pointer (`storage.toml`) exists but cannot
 be read, rather than reporting the volume as not adopted: every launch refuses on such a pointer,
-so whether sbx follows the volume is then unknown.
+so whether sbx follows the volume is then unknown. Without `--image`, `up` and `down` refuse, since
+the volume to act on is unknown too, and `status` reports on the image beside the data directory.
 
 **on host** is what the volume costs, against the logical ceiling it was created with. **inside**
 is the filesystem's own view: what its data occupies, and how much of the ceiling it has carved
@@ -371,7 +375,7 @@ subtraction measures nothing, and the line is **absent** rather than shown as a 
 
 ```console
 $ sbx storage down
-unmounted and detached
+unmounted and detached /home/you/.local/share/sbx-storage.btrfs
 ```
 
 `down` **refuses while a sandbox is still running** from the volume, since its store lives
@@ -421,9 +425,15 @@ Starting fresh, with nothing yet in the data directory:
 ```sh
 sbx storage init                  # create the image (200 GiB logical, sparse)
 sbx storage init --size 500G      # …or a different ceiling; it costs nothing until filled
-sbx storage init --image /mnt/ssd/sbx.btrfs   # …on another disk
 sbx storage init --metadata-dup   # …keeping two copies of every metadata block
 sbx storage use                   # adopt it; mounted automatically from now on
+```
+
+On another disk, naming the image to both:
+
+```sh
+sbx storage init --image /mnt/ssd/sbx.btrfs
+sbx storage use --image /mnt/ssd/sbx.btrfs
 ```
 
 Starting with an installation that already has a store, projects, or app homes: `use`

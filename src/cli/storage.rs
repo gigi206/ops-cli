@@ -14,7 +14,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use crate::{diag, help, sandbox, session, storage, store, style};
+use crate::{config, diag, help, sandbox, session, storage, store, style};
 
 /// The data directory sbx would use with no volume in play. Everything here is anchored to it
 /// rather than to the live one: once a pointer redirects sbx into a volume, the live directory
@@ -33,6 +33,45 @@ fn decided_by_hand(dir: &Path) {
     storage::mark_offered(dir);
 }
 
+/// The image a volume is created at, and adopted from, when `--image` names none: beside the data
+/// directory.
+fn default_image() -> Result<PathBuf, String> {
+    let dir = default_dir()?;
+    let base = dir
+        .parent()
+        .ok_or_else(|| "cannot locate the data directory's parent".to_string())?;
+    Ok(storage::default_image(base))
+}
+
+/// `sbx storage <verb>` for `image`, as a message recommends it: the image named, as one word to a
+/// shell, unless a verb that is given none takes that very one.
+fn command_on(verb: &str, image: &Path) -> String {
+    if default_image().is_ok_and(|default| default == image) {
+        return format!("sbx storage {verb}");
+    }
+    format!(
+        "sbx storage {verb} --image {}",
+        config::manage::path_word(image)
+    )
+}
+
+/// The image a verb that acts on an existing volume takes: an explicit `--image`, else the volume
+/// sbx follows, else the default one.
+///
+/// Refused where the pointer cannot be read and no `--image` is given: which volume sbx follows is
+/// then unknown, and the default one may be another.
+fn followed_or_named(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+    if explicit.is_none() {
+        let followed = storage::read_pointer(&default_dir()?).map_err(|e| {
+            format!("cannot read the volume pointer ({e}) — name the volume with `--image`")
+        })?;
+        if let Some(image) = followed {
+            return Ok(image);
+        }
+    }
+    image_path(explicit)
+}
+
 /// Resolve the image path: an explicit `--image`, else the default beside the data directory.
 fn image_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     let image = match explicit {
@@ -45,13 +84,7 @@ fn image_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
             }
             p
         }
-        None => {
-            let dir = default_dir()?;
-            let base = dir
-                .parent()
-                .ok_or_else(|| "cannot locate the data directory's parent".to_string())?;
-            storage::default_image(base)
-        }
+        None => default_image()?,
     };
     // Checked here, where every subcommand resolves its image, so a path the pointer file cannot
     // carry is refused before anything is created or mounted — `storage::write_pointer` holds the
@@ -189,17 +222,37 @@ fn fail_usage(msg: impl std::fmt::Display) -> ExitCode {
 
 /// Fail early, with one message naming every missing prerequisite, when this host cannot mount a
 /// btrfs volume — rather than surfacing the first obstacle deep inside the mount sequence, where
-/// the message would be about a socket or a device instead of about the missing capability.
+/// the message would be about a socket or a device instead of about the missing capability. Then
+/// when there is no image to mount, saying what brings one: `init`, unless sbx follows this very
+/// volume, whose data an empty one in its place would not bring back.
 fn ensure_mountable(image: &Path) -> Result<(), String> {
     let base = image.parent().unwrap_or(image);
-    match storage::Preflight::probe(base).mount_blocker() {
-        Some(blocker) => Err(format!(
+    if let Some(blocker) = storage::Preflight::probe(base).mount_blocker() {
+        return Err(format!(
             "this host cannot mount a btrfs volume: {blocker}\n\
              \x20      $SBX_DATA_DIR can still point sbx at an existing btrfs mount"
-        )),
-        None => Ok(()),
+        ));
     }
+    if !matches!(storage::state(image), Ok(storage::State::Absent)) {
+        return Ok(());
+    }
+    let followed = default_dir().is_ok_and(|dir| {
+        storage::read_pointer(&dir).is_ok_and(|followed| followed.as_deref() == Some(image))
+    });
+    Err(format!(
+        "{} does not exist — {}",
+        shown_path(image),
+        if followed {
+            FOLLOWED_IMAGE_GONE.to_string()
+        } else {
+            format!("create it with `{}`", command_on("init", image))
+        }
+    ))
 }
+
+/// What to do about a followed volume whose image is not there, for `status` and the refusals.
+const FOLLOWED_IMAGE_GONE: &str = "sbx is set to use it, and every command that needs its data \
+     stops until the image is back; `sbx storage unuse` goes back to the plain directory";
 
 fn init(args: Vec<OsString>) -> ExitCode {
     let opts = match parse_opts_for(
@@ -256,7 +309,10 @@ fn init(args: Vec<OsString>) -> ExitCode {
         "  {}created{} — {}",
         pal.ok,
         pal.reset,
-        style::prose("start using it with `sbx storage use`", &pal)
+        style::prose(
+            &format!("start using it with `{}`", command_on("use", &image)),
+            &pal
+        )
     );
     ExitCode::SUCCESS
 }
@@ -266,7 +322,7 @@ fn up(args: Vec<OsString>) -> ExitCode {
         Ok(o) => o,
         Err(e) => return fail_usage(e),
     };
-    let image = match image_path(opts.image) {
+    let image = match followed_or_named(opts.image) {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
@@ -288,8 +344,9 @@ fn up(args: Vec<OsString>) -> ExitCode {
         == Some(image.as_path());
     if !adopted {
         outln!(
-            "\nsbx is not using it yet:\n  {}sbx storage use{}",
+            "\nsbx is not using it yet:\n  {}{}{}",
             pal.head,
+            command_on("use", &image),
             pal.reset
         );
     }
@@ -301,7 +358,7 @@ fn down(args: Vec<OsString>) -> ExitCode {
         Ok(o) => o,
         Err(e) => return fail_usage(e),
     };
-    let image = match image_path(opts.image) {
+    let image = match followed_or_named(opts.image) {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
@@ -316,7 +373,7 @@ fn down(args: Vec<OsString>) -> ExitCode {
     if let Err(e) = storage::down(&image) {
         return fail(e);
     }
-    outln!("unmounted and detached");
+    outln!("unmounted and detached {}", shown_path(&image));
 
     // Unmounting a volume sbx is set to follow is temporary by design: the next command
     // mounts it again. Saying so beats leaving the user to wonder why it came back.
@@ -480,9 +537,9 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
     }
     if !dir.is_dir() {
         return fail(format!(
-            "{} does not exist — there is nothing to migrate; `sbx storage use` adopts an \
-             empty volume",
-            shown
+            "{} does not exist — there is nothing to migrate; `{}` adopts an empty volume",
+            shown,
+            command_on("use", &image)
         ));
     }
 
@@ -814,10 +871,14 @@ fn unuse_volume(args: Vec<OsString>) -> ExitCode {
     decided_by_hand(&dir);
     // Only a confirmed absence says "not using a volume": an unreadable pointer is precisely what
     // `unuse` should still be able to clear.
-    if matches!(storage::read_pointer(&dir), Ok(None)) {
-        outln!("sbx is not using a volume.");
-        return ExitCode::SUCCESS;
-    }
+    let back = match storage::read_pointer(&dir) {
+        Ok(None) => {
+            outln!("sbx is not using a volume.");
+            return ExitCode::SUCCESS;
+        }
+        Ok(Some(image)) => command_on("use", &image),
+        Err(_) => "sbx storage use --image <path>".to_string(),
+    };
     if let Err(e) = storage::clear_pointer(&dir) {
         return fail(format!("cannot clear the volume record: {e}"));
     }
@@ -826,7 +887,7 @@ fn unuse_volume(args: Vec<OsString>) -> ExitCode {
     outln!(
         "{}",
         style::prose(
-            "the volume is untouched — `sbx storage use` goes back to it.",
+            &format!("the volume is untouched — `{back}` goes back to it."),
             &pal
         )
     );
@@ -981,7 +1042,14 @@ fn status(args: Vec<OsString>) -> ExitCode {
         Ok(o) => o,
         Err(e) => return fail_usage(e),
     };
-    let image = match image_path(opts.image) {
+    // Read from the pointer rather than from the live layout: `status` must say what sbx
+    // will do next time, which stands even when the volume happens to be unmounted now.
+    let adopted = default_dir().ok().and_then(|d| followed_image(&d));
+    let resolved = match (opts.image, &adopted) {
+        (None, Some(followed)) => Ok(followed.clone()),
+        (named, _) => image_path(named),
+    };
+    let image = match resolved {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
@@ -989,10 +1057,6 @@ fn status(args: Vec<OsString>) -> ExitCode {
         Ok(s) => s,
         Err(e) => return fail(e),
     };
-
-    // Read from the pointer rather than from the live layout: `status` must say what sbx
-    // will do next time, which stands even when the volume happens to be unmounted now.
-    let adopted = default_dir().ok().and_then(|d| followed_image(&d));
     let is_adopted = adopted.as_deref() == Some(image.as_path());
     let mut view = StatusView {
         kind: active_backing_kind(adopted.as_deref()),
@@ -1145,7 +1209,14 @@ fn render(v: &StatusView) {
     if !v.exists {
         outln!(
             "\n{}",
-            style::prose("create one with `sbx storage init`.", &pal)
+            style::prose(
+                &if v.adopted {
+                    format!("{FOLLOWED_IMAGE_GONE}.")
+                } else {
+                    format!("create one with `{}`.", command_on("init", &v.image))
+                },
+                &pal
+            )
         );
         return;
     }
@@ -1204,7 +1275,10 @@ fn render(v: &StatusView) {
             outln!(
                 "\n  {}",
                 style::dim_prose(
-                    "mounted but not in use — start using it with `sbx storage use`",
+                    &format!(
+                        "mounted but not in use — start using it with `{}`",
+                        command_on("use", &v.image)
+                    ),
                     &pal
                 )
             );
@@ -1228,7 +1302,10 @@ fn render(v: &StatusView) {
         StatusHint::StartUse => {
             outln!(
                 "\n{}",
-                style::prose("start using it with `sbx storage use`.", &pal)
+                style::prose(
+                    &format!("start using it with `{}`.", command_on("use", &v.image)),
+                    &pal
+                )
             );
         }
     }
