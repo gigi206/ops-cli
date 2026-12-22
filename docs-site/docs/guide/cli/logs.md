@@ -131,8 +131,9 @@ that did not run: it is named with its path and what failed, on standard error, 
 1. Beside a feed whose events are shown, those are shown and the header names the one that cannot
 be read; with nothing else to show, the view shows nothing. A session is found by a record whose
 `project=` header names this project, so one whose only record cannot be opened, or has a header
-that cannot be read, is not found at all. `sbx fs logs` reads its one record alone, so it names
-such a record only when its header can be read, and otherwise does not find the session.
+that cannot be read, is not found at all. `sbx proc logs`, `sbx fs logs` and `sbx ssh-agent logs`
+show their one record alone, and name one they cannot read the same way when another feed's record
+places the session in this project.
 
 ## Ordering
 

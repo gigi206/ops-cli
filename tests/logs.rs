@@ -1737,6 +1737,92 @@ fn the_merged_view_names_a_record_it_cannot_read_rather_than_calling_it_absent()
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// One lens's view of a finished session whose record there cannot be read names that record and
+/// exits 1, when another lens's record says the session is this project's: a session's records
+/// share one name. Told that there is no such session, a reader would look for a pid they mistyped.
+/// A record nothing places in this project, alone or beside another project's, is not found, and
+/// neither is one the lens never wrote.
+#[test]
+fn a_single_feed_view_names_a_record_it_cannot_read_when_another_places_the_session() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let project = TmpDir::new("p");
+    let canon = std::fs::canonicalize(project.path()).unwrap();
+    let whole = format!(
+        "project={}\nevent seq=1 at=1700000000100 kind=write path=x\n",
+        canon.display()
+    );
+    let of_broker = |project: &str| {
+        format!(
+            "project={project}\nevent seq=1 at=1700000000100 kind=forward detail=gpg-agent: x\n"
+        )
+    };
+    let mine = of_broker(&canon.display().to_string());
+    let theirs = of_broker("/elsewhere");
+    let mut headless = b"project=\xff".to_vec();
+    headless.extend_from_slice(whole.as_bytes());
+    // How the record of the file lens fails, `None` for one it never wrote.
+    let shapes = ["not opened", "a directory", "a header that is no text"];
+    let rows = shapes
+        .iter()
+        .flat_map(|shape| {
+            [
+                (Some(*shape), Some(&mine), 1),
+                (Some(*shape), Some(&theirs), 2),
+                (Some(*shape), None, 2),
+            ]
+        })
+        .chain([(None, Some(&mine), 2)]);
+    let mut wrong = Vec::new();
+    for (shape, broker, code) in rows {
+        let data = TmpDir::new("l");
+        let path_in = |lens: &str| {
+            let dir = data.path().join("sbx").join(lens);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir.join("record-7-100.log")
+        };
+        if let Some(broker) = broker {
+            std::fs::write(path_in("broker"), broker).unwrap();
+        }
+        let fs = path_in("fs");
+        match shape {
+            Some("not opened") => {
+                std::fs::write(&fs, &whole).unwrap();
+                std::fs::set_permissions(&fs, std::fs::Permissions::from_mode(0o000)).unwrap();
+                // An account that opens it all the same has nothing to show here.
+                if std::fs::File::open(&fs).is_ok() {
+                    continue;
+                }
+            }
+            Some("a directory") => std::fs::create_dir(&fs).unwrap(),
+            Some(_) => std::fs::write(&fs, &headless).unwrap(),
+            None => {}
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_sbx"))
+            .args(["fs", "logs", "7"])
+            .current_dir(&canon)
+            .env("XDG_DATA_HOME", data.path())
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the recorded view");
+        let err = String::from_utf8_lossy(&out.stderr);
+        let said = match code {
+            1 => "cannot read the session record",
+            _ => "no live session '7' and no record of one",
+        };
+        if out.status.code() != Some(code)
+            || !err.contains(said)
+            || (code == 1) != err.contains("fs/record-7-100.log")
+            || !out.stdout.is_empty()
+        {
+            wrong.push(format!(
+                "{shape:?} beside {broker:?}: exit {:?}\n{err}",
+                out.status.code()
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// What is wrong with one run of the merged view over a record it cannot read, if anything. Always:
 /// exit 1, the record named on standard error with no line of it reading as sbx's own, and its lens
 /// not said to have stayed off. With no rows to show: nothing on standard output, the error saying

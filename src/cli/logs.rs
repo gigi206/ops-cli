@@ -151,6 +151,7 @@ pub(crate) fn run<E: crate::sandbox::lens::Event>(
         &sessions,
         id,
         std::slice::from_ref(&dir),
+        &record_dirs(data_dir),
         &project,
     ) {
         Ok(s) => s,
@@ -187,12 +188,17 @@ pub(crate) fn run<E: crate::sandbox::lens::Event>(
 /// beside it, so that pid is one the user was shown and chose. A record is in no such listing — it
 /// is only ever reached through this project's own — so a pid naming another project's record
 /// stays absent, as [`crate::sandbox::lens::records_for_project`] has it.
+///
+/// `dirs` are those whose records the view shows, and `lenses` every lens's: a record of the view's
+/// own that cannot be read says nothing of whose it is, but one of another lens can place the
+/// session in this project, and the record is then named rather than the session called unknown.
 fn resolve_source(
     verb: &str,
     session_verb: &str,
     sessions: &[crate::session::Session],
     id: Option<&str>,
     dirs: &[PathBuf],
+    lenses: &[PathBuf],
     project: &Path,
 ) -> Result<Source, ExitCode> {
     if let Some(id) = id {
@@ -220,15 +226,23 @@ fn resolve_source(
         // Not live. A pid that named a record of *this* project is answered from it; one that named
         // a record of another project is not there at all, which is the same answer as a pid that
         // named nothing (see `records_for_project`).
-        if let Ok(pid) = id.parse::<u32>()
-            && let Some((path, ticks, reused)) = first_record(dirs, project, pid)
-        {
-            return Ok(Source::Record {
-                pid,
-                path,
-                ticks,
-                reused,
-            });
+        if let Ok(pid) = id.parse::<u32>() {
+            if let Some((path, ticks, reused)) = first_record(dirs, project, pid) {
+                return Ok(Source::Record {
+                    pid,
+                    path,
+                    ticks,
+                    reused,
+                });
+            }
+            if let Some((_, ticks, _)) = first_record(lenses, project, pid)
+                && let Some((path, e)) = dirs
+                    .iter()
+                    .find_map(|dir| crate::sandbox::lens::unreadable_record(dir, pid, ticks))
+            {
+                diag::error(&unread_record(verb, &path, &e));
+                return Err(ExitCode::FAILURE);
+            }
         }
         diag::error(&format!(
             "sbx: {verb}: no live session '{}' and no record of one — run `sbx session ls` for \
@@ -259,6 +273,14 @@ fn resolve_source(
             Err(ExitCode::from(2))
         }
     }
+}
+
+/// What a view of one lens says of a record that is there and cannot be read.
+fn unread_record(verb: &str, path: &Path, e: &std::io::Error) -> String {
+    format!(
+        "sbx: {verb}: cannot read the session record {}: {e}",
+        diag::visible_path(path)
+    )
 }
 
 /// The empty case: nothing is running, so say what *was*. Returns the exit code the caller ends on,
@@ -472,11 +494,7 @@ fn record_view<E: crate::sandbox::lens::Event>(
     let record = match crate::sandbox::lens::read_record::<E>(path) {
         Ok(r) => r,
         Err(e) => {
-            diag::error(&format!(
-                "sbx: {}: cannot read the session record {}: {e}",
-                view.verb,
-                diag::visible_path(path)
-            ));
+            diag::error(&unread_record(view.verb, path, &e));
             return ExitCode::FAILURE;
         }
     };
@@ -922,6 +940,14 @@ fn feeds_for(data_dir: &Path, pid: u32) -> Vec<Feed> {
     ]
 }
 
+/// Where every lens keeps its records, under `data_dir`.
+fn record_dirs(data_dir: &Path) -> Vec<PathBuf> {
+    feeds_for(data_dir, 0)
+        .iter()
+        .filter_map(|feed| feed.record.map(|(dir, _)| dir(data_dir)))
+        .collect()
+}
+
 /// Width of the token column: the widest token any feed emits (`blocked`, `observe`, `exit=-1`),
 /// so the verbatim subjects line up whatever mix of feeds a session has.
 const TOKEN_WIDTH: usize = 8;
@@ -1051,12 +1077,9 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
     // exactly the same ids. Every lens's directory is consulted, not just one: no single lens is the
     // one every session records — a launch with a broker and no `--observe` writes a broker record
     // and no exec record — so resolving on one directory would make such a session unnameable.
-    let dirs: Vec<PathBuf> = feeds_for(data_dir, 0)
-        .iter()
-        .filter_map(|f| f.record.map(|(dir, _)| dir(data_dir)))
-        .collect();
+    let dirs = record_dirs(data_dir);
     let (pid, live, header, reused, ticks) =
-        match resolve_source("logs", "logs", &sessions, id, &dirs, &project) {
+        match resolve_source("logs", "logs", &sessions, id, &dirs, &dirs, &project) {
             Ok(Source::Live { pid, header }) => (pid, true, header, false, None),
             Ok(Source::Record {
                 pid, reused, ticks, ..
@@ -1878,7 +1901,7 @@ mod tests {
         };
         assert!(
             matches!(
-                resolve_source("logs", "logs", &[session], None, &[], &here),
+                resolve_source("logs", "logs", &[session], None, &[], &[], &here),
                 Ok(Source::Live { pid: 4242, .. })
             ),
             "the project's own live session was not found"
@@ -1892,7 +1915,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            resolve_source("logs", "logs", &[], Some("7"), &dirs, &here).is_err(),
+            resolve_source("logs", "logs", &[], Some("7"), &dirs, &dirs, &here).is_err(),
             "a neighbour's record was answered under the path's rendering"
         );
         let listing = project_listing("logs", &dirs, &here);
@@ -1907,7 +1930,15 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            resolve_source("logs", "logs", &[], Some("8"), &dirs, Path::new("/tmp/p")),
+            resolve_source(
+                "logs",
+                "logs",
+                &[],
+                Some("8"),
+                &dirs,
+                &dirs,
+                Path::new("/tmp/p")
+            ),
             Ok(Source::Record { pid: 8, .. })
         ));
     }
@@ -1933,14 +1964,14 @@ mod tests {
         // Standing in this project, its own live session answers.
         let mine = [session(&here)];
         assert!(matches!(
-            resolve_source("logs", "logs", &mine, None, &[], &project),
+            resolve_source("logs", "logs", &mine, None, &[], &[], &project),
             Ok(Source::Live { pid: 4242, .. })
         ));
 
         // A neighbour's does not: with no record here either, the answer is the empty listing.
         let theirs = [session(&elsewhere)];
         assert!(
-            resolve_source("logs", "logs", &theirs, None, &[], &project).is_err(),
+            resolve_source("logs", "logs", &theirs, None, &[], &[], &project).is_err(),
             "another project's session must not stand in for this project's"
         );
 
@@ -1948,7 +1979,7 @@ mod tests {
         // lists every live session on the machine with its project beside it, so that is a pid the
         // user was shown and chose.
         assert!(matches!(
-            resolve_source("logs", "logs", &theirs, Some("4242"), &[], &project),
+            resolve_source("logs", "logs", &theirs, Some("4242"), &[], &[], &project),
             Ok(Source::Live { pid: 4242, .. })
         ));
     }
