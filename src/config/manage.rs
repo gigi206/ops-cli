@@ -13464,7 +13464,8 @@ mod tests {
         // host no credential goes to is taken out.
         let two = format!("{held}header = \"a b\"\ntype = \"digest\"\n");
         let wild = held.replace("a.test", "*.test");
-        let repairs: [(&str, &[(&str, &str)]); 2] = [
+        let unknown = format!("{held}byy = [\"git\"]\n");
+        let repairs: [(&str, &[(&str, &str)]); 3] = [
             (
                 &two,
                 &[
@@ -13473,6 +13474,7 @@ mod tests {
                 ],
             ),
             (&wild, &[(r#"secret."*.test""#, "")]),
+            (&unknown, &[(r#"secret."a.test".byy"#, "")]),
         ];
         for (file, steps) in repairs {
             let p = doc_at(tmp.path(), file);

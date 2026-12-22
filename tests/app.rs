@@ -837,6 +837,41 @@ fn a_learning_run_that_could_not_write_its_rules_is_refused_before_its_launch() 
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// A learning run whose rules have no file to go to, under a name no profile can carry or with no
+/// config directory, is refused before its app is looked up, as one the project config would refuse
+/// is. A preview writes nothing, and goes on to the lookup.
+#[test]
+fn a_learning_run_whose_rules_have_no_file_is_refused_before_its_launch() {
+    let fx = Project::new("app");
+    let mut failed = Vec::new();
+    for (name, homeless, said) in [
+        ("a b", false, "cannot name one"),
+        ("nope", true, "no global config directory"),
+    ] {
+        for flag in ["--net-learn", "--proc-learn"] {
+            for preview in [false, true] {
+                let mut args = vec!["app", "run", name, flag];
+                args.push(if preview { "--dry-run" } else { "-g" });
+                let mut cmd = fx.cmd(&args);
+                if homeless {
+                    cmd.env_remove("HOME").env_remove("XDG_CONFIG_HOME");
+                }
+                let out = cmd.output().expect("spawn sbx");
+                let err = String::from_utf8_lossy(&out.stderr).into_owned();
+                let refused = err.contains(said) && err.contains("the app was not launched");
+                let told = match preview {
+                    false => refused && out.status.code() == Some(1),
+                    true => !refused && !err.contains("the app was not launched"),
+                };
+                if !told || !out.stdout.is_empty() {
+                    failed.push(format!("{args:?}: {}\n{}", out.status, text(&out)));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// Each token `app run` refuses in its head is named, under the verb's own name: a second name,
 /// text or not, an app name that is not text, whole or after an `=`, and a flag whose name is not
 /// text. A refusal that only said what was wrong would leave the user to find which token it read;
