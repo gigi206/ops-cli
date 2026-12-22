@@ -430,7 +430,10 @@ Opens the target file in `$VISUAL` / `$EDITOR` (falling back to `vi`): the way t
 fields `set` does not handle as a single value: [`binds`](../configuration/binds),
 an [allowlist](../configuration/network), [secrets](../configuration/secret), or
 [app](../configuration/apps) tables. An editor writes through a link, so a config that is
-one is edited where it is kept, once the directory it is kept in exists.
+one is edited where it is kept. A file that does not exist yet is created `0600`, whatever
+your umask, and removed again if you save nothing in it. So is the file a global config
+links to, with the directory it is kept in; a project's `.sbx.toml` that links to a file
+not there yet is left to your editor.
 
 A `binds` entry is an absolute host path, bound read-only by default; write it as a
 table `{ path = "/abs/path", mode = "rw" }` to bind it read-write (the cage writes

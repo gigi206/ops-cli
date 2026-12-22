@@ -6654,6 +6654,101 @@ fn config_edit_trust_says_a_file_the_editor_never_saved_was_not_saved() {
     );
 }
 
+/// A config file `sbx config edit` brings into being is owner-only, as the one `config set` writes
+/// is, whatever the umask: a config may carry a token, and the editor left to create the file gives
+/// it the umask's mode. A file already there keeps its own.
+#[test]
+fn config_edit_creates_the_file_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::process::CommandExt as _;
+    let fx = Project::new("cfg");
+    let editor = fx.stage_editor("#!/bin/sh\nprintf '[env]\\nA = \"1\"\\n' >> \"$1\"\n");
+    let global = fx.config_home.path().join("sbx/sbx.toml");
+    let named = fx.proj.path().join("named.toml");
+    let kept = fx.proj.path().join("kept.toml");
+    std::fs::write(&kept, "").unwrap();
+    std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let rows = [
+        (vec!["-g"], &global, 0o600),
+        (vec!["-c", "named.toml"], &named, 0o600),
+        (vec!["-l"], &fx.proj.path().join(".sbx.toml"), 0o600),
+        (vec!["-c", "kept.toml"], &kept, 0o640),
+    ];
+    let mut failed = Vec::new();
+    for (scope, file, want) in rows {
+        let mut cmd = fx.cmd(&[&["config", "edit"], scope.as_slice()].concat());
+        cmd.env_remove("VISUAL").env("EDITOR", editor);
+        // SAFETY: `umask` is async-signal-safe and only sets the child's own mask.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::umask(0o002);
+                Ok(())
+            });
+        }
+        let out = cmd.output().expect("spawn sbx");
+        let mode = std::fs::metadata(file).map_or(0, |m| m.permissions().mode() & 0o777);
+        if !out.status.success() || mode != want {
+            failed.push(format!(
+                "{scope:?}: {mode:o}, wanted {want:o}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A global config that is a link to a file not written yet, in a directory not made yet, is what a
+/// dotfiles checkout leaves on a new machine. The editor is handed a path it can save, as it is for
+/// a direct one: the directory and the file are made owner-only, and the link stays.
+#[test]
+fn config_edit_reaches_a_global_config_linked_to_a_file_not_there_yet() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fx = Project::new("cfg");
+    let editor = fx.stage_editor("#!/bin/sh\nprintf '[env]\\nA = \"1\"\\n' >> \"$1\"\n");
+    let target = fx.scratch().join("dotfiles/sbx/sbx.toml");
+    let link = fx.config_home.path().join("sbx/sbx.toml");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let out = fx
+        .cmd(&["config", "edit", "-g"])
+        .env_remove("VISUAL")
+        .env("EDITOR", editor)
+        .output()
+        .expect("spawn sbx");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "exit {:?}\n{err}", out.status.code());
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "[env]\nA = \"1\"\n"
+    );
+    assert_eq!(mode(&target), 0o600);
+    assert_eq!(mode(target.parent().unwrap()), 0o700);
+    assert_eq!(std::fs::read_link(&link).unwrap(), target, "the link stays");
+}
+
+/// A project's `.sbx.toml` is whatever the project's author made it, a link to a path of theirs
+/// included. Opening it in an editor that saves nothing makes nothing on the host where the link
+/// leads, neither the file nor its directory.
+#[test]
+fn config_edit_makes_nothing_where_a_projects_link_leads() {
+    let fx = Project::new("cfg");
+    let editor = fx.stage_editor("#!/bin/sh\nexit 0\n");
+    let target = fx.scratch().join("elsewhere/planted.toml");
+    std::os::unix::fs::symlink(&target, fx.proj.path().join(".sbx.toml")).unwrap();
+    let out = fx
+        .cmd(&["config", "edit"])
+        .env_remove("VISUAL")
+        .env("EDITOR", editor)
+        .output()
+        .expect("spawn sbx");
+    assert!(
+        !target.parent().unwrap().exists(),
+        "nothing is made there:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// `sbx config edit --trust` skips `admit_config_write` on the stated grounds that "`--trust` here
 /// blesses a file the editor just showed". The editor's exit status was discarded, and `Ok(_)` says
 /// only that **`sh`** ran: `$EDITOR` naming a program the host does not have (`code --wait` over

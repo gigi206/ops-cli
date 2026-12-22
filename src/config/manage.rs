@@ -5532,6 +5532,49 @@ pub(crate) fn write_text(
     Ok(())
 }
 
+/// An empty config file made for an editor to fill ([`blank_for_editor`]). Dropped, it takes the
+/// file away again when it is still the one made and still empty, so an editor that saved nothing
+/// leaves nothing behind.
+pub(crate) struct Blank {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl Drop for Blank {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt as _;
+        let untouched = match (self.file.metadata(), std::fs::symlink_metadata(&self.path)) {
+            (Ok(made), Ok(there)) => {
+                there.len() == 0 && (made.dev(), made.ino()) == (there.dev(), there.ino())
+            }
+            _ => false,
+        };
+        if untouched {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Make the config file at `path` for an editor to fill when nothing is there: owner-only, as a
+/// file [`write_doc`] writes is, where an editor left to create it gives it the umask's mode. The
+/// mode is on the file from its creation, so what the editor saves is never more readable than it.
+///
+/// `None` where an entry is already there, a link included, and where the file cannot be made: the
+/// editor is then handed the path as it is, and says itself what it cannot save.
+pub(crate) fn blank_for_editor(path: &Path) -> Option<Blank> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .ok()?;
+    Some(Blank {
+        path: path.to_path_buf(),
+        file,
+    })
+}
+
 /// Fill `path` with `text`, never leaving the bytes in a file more readable than `mode` allows.
 ///
 /// The order matters: a file is created owner-only and *widened* afterwards, because widening a

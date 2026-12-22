@@ -1209,6 +1209,21 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
     // The file as each diagnostic below names it: a line break in it is written out.
     let shown = diag::visible_path(&path);
     let word = config::manage::path_word(&path);
+    // Whether this target passes a trust gate at all. A non-gated one (a file trusted by location,
+    // or one no trust is recorded for) carries no marker: writing one would leave a file nothing
+    // ever reads, and reporting one would announce a gate that does not exist. Both are settled
+    // before the editor runs, so the answer cannot depend on what was saved.
+    let by = scope_trust(&scope);
+    let gated = by == config::TrustBy::Marker;
+    // The file the editor's save lands in. A config trusted by location may be a link the user
+    // laid, to a file a dotfiles checkout has not written yet, and what is made below is made where
+    // it leads. Any other link is left to the editor: a project's is its author's to aim, and
+    // opening it is no consent to a directory or a file made where it points.
+    let saved_to = match by {
+        config::TrustBy::Location => config::manage::link_at(&path),
+        _ => None,
+    }
+    .unwrap_or_else(|| path.clone());
     // Make sure the parent directory exists so the editor can save a new file (the global config
     // directory may not exist yet).
     //
@@ -1217,7 +1232,7 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
     // a machine that had no global config, and a directory left at the umask publishes the names
     // of an operator's apps and bundles to every other uid on the host. The files inside are
     // already written `0600`; the directory holding them has to say the same thing.
-    if let Some(parent) = path.parent()
+    if let Some(parent) = saved_to.parent()
         && let Err(e) = std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -1230,17 +1245,10 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    // Whether this target passes a trust gate at all. A non-gated one (a file trusted by location,
-    // or one no trust is recorded for) carries no marker: writing one would leave a file nothing
-    // ever reads, and reporting one would announce a gate that does not exist. Both are settled
-    // before the editor runs, so the answer cannot depend on what was saved.
-    //
     // This verb deliberately skips [`admit_config_write`]: `--trust` here blesses a file sbx shows
     // once the editor has closed — what changed since it was last approved, or all of it — and only
     // once that is confirmed, which is the one case where blessing bytes sbx did not author is what
     // the user asked for. It is the escape hatch the other four verbs point at when they refuse.
-    let by = scope_trust(&scope);
-    let gated = by == config::TrustBy::Marker;
     let store_dir = trust::default_store_dir();
     let was_trusted = gated
         && store_dir
@@ -1268,6 +1276,10 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
     // one is spawned directly. It closes nothing a same-uid attacker could not already do (an
     // editor is a program, and running one is running it, as this function's own contract says);
     // what it removes is the shell's grammar from a value that never needed it.
+    //
+    // A file not there yet is made for the editor first, for its mode, and held until the editor
+    // has closed: every way out of here takes it away again when nothing was saved in it.
+    let blank = config::manage::blank_for_editor(&saved_to);
     let status = match runs_without_a_shell(&editor_os) {
         // A name with no `/` is resolved through the one `PATH` search, which reads absolute
         // entries only. `Command::new` would `execvp` it instead, and an empty `PATH` element means
@@ -1314,6 +1326,7 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
                 .status()
         }
     };
+    drop(blank);
     let code = match status {
         Ok(code) => code,
         Err(e) => {

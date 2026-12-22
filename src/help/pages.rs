@@ -1641,8 +1641,7 @@ pub(super) const PAGES: &[Page] = &[
             formatting. Creates the file and intermediate tables as needed. A config that is a\n\
             link is not written over, which would leave the file it leads to as it was: the\n\
             write is refused, naming the command that writes that file by name, with -c; so\n\
-            are `sbx config add`, `rm` and `unset`. `sbx config edit` edits through the link,\n\
-            once the directory the link leads into exists.\n\
+            are `sbx config add`, `rm` and `unset`. `sbx config edit` edits through the link.\n\
             \n\
             The value is written in the type the schema expects: `true`/`false` become booleans and\n\
             a bare number becomes an integer, so `set network.stats false` writes a real boolean\n\
