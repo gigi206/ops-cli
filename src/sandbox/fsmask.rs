@@ -72,8 +72,8 @@ const MASK_WARN: usize = 64;
 /// How many mounts `[fs]` may cost a launch at all. Past this the wait is seconds and an argv
 /// ceiling bubblewrap shares with every other mount comes into view, so the launch refuses rather
 /// than quietly dropping the tail: a truncated mask list reads exactly like a complete one. It
-/// also bounds the submodules with a `.git` a launch looks at ([`submodule_carrier`]) and the
-/// linked worktrees it reads.
+/// also bounds the submodules with a `.git` a launch looks at ([`submodule_carrier`]), the files
+/// git includes that it follows ([`git_include_files`]) and the linked worktrees it reads.
 const MASK_MAX: usize = 256;
 
 /// The largest index, and shared index, read ([`read_git_index`]). git writes about a hundred bytes
@@ -1796,7 +1796,7 @@ fn host_git_config(repo: &GitRepo, args: &[&str]) -> Result<Option<Vec<u8>>, Str
         .args(args);
     let (status, answer) = ask_host_git(command, repo, &question)?;
     if status.success() {
-        return Ok(Some(answer));
+        return whole_answer(answer, repo, &question).map(Some);
     }
     if status.code() == Some(1) || git_reads_repository(&git, repo)? == GitReads::SetAside {
         return Ok(None);
@@ -1891,14 +1891,15 @@ fn git_reads_repository(git: &Path, repo: &GitRepo) -> Result<GitReads, String> 
 }
 
 /// Run one question to the host's git about `repo` within what the span leaves it
-/// ([`GitWaited::next`]), returning its exit status and standard output; `Err` with the refusal
-/// when it cannot be started or waited for, does not answer in time, or is not asked at all
-/// because the span leaves it nothing.
+/// ([`GitWaited::next`]), returning its exit status and standard output, `None` in place of one
+/// longer than [`GIT_ANSWER_MAX`] ([`whole_answer`]); `Err` with the refusal when it cannot be
+/// started or waited for, does not answer in time, or is not asked at all because the span leaves
+/// it nothing.
 fn ask_host_git(
     mut command: std::process::Command,
     repo: &GitRepo,
     question: &str,
-) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
+) -> Result<(std::process::ExitStatus, Option<Vec<u8>>), String> {
     use std::io::Read as _;
     let held = || {
         visible(&format!(
@@ -1920,9 +1921,8 @@ fn ask_host_git(
             ),
             GitAskOver::Total => format!(
                 "the host's git answers, but sbx waited {} s for all its answers and still needs \
-                 `{question}` about `{}`: the machine is loaded, the file system is slow, or the \
-                 configuration includes very many files. Launch again once that is dealt with. \
-                 {GIT_WRITABLE_HINT}",
+                 `{question}` about `{}`: the machine is loaded or the file system is slow. Launch \
+                 again once that is dealt with. {GIT_WRITABLE_HINT}",
                 GIT_ASK_TOTAL.as_secs(),
                 repo.dir.display()
             ),
@@ -1948,13 +1948,17 @@ fn ask_host_git(
     let reader = child.stdout.take().map(|mut out| {
         std::thread::spawn(move || {
             let mut answer = Vec::new();
-            out.read_to_end(&mut answer).map(|_| answer)
+            out.by_ref().take(GIT_ANSWER_MAX).read_to_end(&mut answer)?;
+            // The rest is read and dropped, so git ends on the status of its answer rather than on
+            // a pipe closed before it.
+            let rest = std::io::copy(&mut out, &mut std::io::sink())?;
+            Ok((rest == 0).then_some(answer))
         })
     });
     let ended = super::cagewait::wait_capped(&mut child, asked + limit, GIT_ASK_POLL);
     // An answer cut short reads as one that says less, so it is never taken for git's answer.
     let answer = match reader.map(std::thread::JoinHandle::join) {
-        None => Ok(Vec::new()),
+        None => Ok(Some(Vec::new())),
         Some(Ok(read)) => read,
         Some(Err(_)) => Err(std::io::Error::other(
             "the thread reading its answer panicked",
@@ -1978,6 +1982,28 @@ fn ask_host_git(
     }
 }
 
+/// The answer [`ask_host_git`] read, or the refusal for one longer than sbx reads: what git goes
+/// on to say past there is not known, and a list cut short reads as one that names less.
+fn whole_answer(
+    answer: Option<Vec<u8>>,
+    repo: &GitRepo,
+    question: &str,
+) -> Result<Vec<u8>, String> {
+    answer.ok_or_else(|| {
+        visible(&format!(
+            "the host's git answers `{question}` about `{}` with more than {GIT_ANSWER_MAX} bytes, \
+             more than sbx reads: the configuration it reads, the files it includes counted, sets \
+             that many. Remove what you do not use, then launch again. {GIT_WRITABLE_HINT}",
+            repo.dir.display()
+        ))
+    })
+}
+
+/// The longest answer of the host's git that is read, in bytes. A path answers in a line and an
+/// include in one, so this holds thousands; the configuration of a project handed over can name
+/// any number, and each is a path to resolve.
+const GIT_ANSWER_MAX: u64 = 1024 * 1024;
+
 /// How long one question may take the host's git. git answers each in milliseconds from local
 /// files, so one that takes this long is taken for held, and no other is asked in its span
 /// ([`GitAsking`]).
@@ -1985,9 +2011,9 @@ const GIT_ASK_BUDGET: Duration = Duration::from_secs(10);
 
 /// How long the questions of one span may take the host's git, all together ([`GitAsking`]), when
 /// it answers each of them. Every repository the launch protects costs a few, up to [`MASK_MAX`]
-/// submodules, and every configuration file they include costs one, however many the cage had a
-/// repository include: this is what bounds the wait whatever their number. It leaves each question
-/// of a project at that ceiling several times what a loaded machine takes to start git.
+/// submodules, and every configuration file they include costs one, up to as many
+/// ([`git_include_files`]). It leaves each question of a project at that ceiling several times what
+/// a loaded machine takes to start git.
 const GIT_ASK_TOTAL: Duration = Duration::from_secs(60);
 
 /// How often a question to the host's git is checked for an answer.
@@ -2045,6 +2071,16 @@ thread_local! {
     static GIT_FILE_INCLUDES: std::cell::RefCell<Vec<(PathBuf, Option<Vec<u8>>)>> = const {
         std::cell::RefCell::new(Vec::new())
     };
+    /// Every file the configuration includes, whichever repository or file names it, found in the
+    /// span open on this thread: what [`git_include_files`] counts. Emptied with the one above.
+    static GIT_INCLUDED: std::cell::RefCell<HashSet<PathBuf>> =
+        std::cell::RefCell::new(HashSet::new());
+}
+
+/// Forget what a span kept of the files git includes.
+fn forget_git_includes() {
+    GIT_FILE_INCLUDES.with_borrow_mut(Vec::clear);
+    GIT_INCLUDED.with_borrow_mut(HashSet::clear);
 }
 
 /// The span of one expansion's, or one watch's, questions to the host's git ([`host_git_config`]).
@@ -2060,7 +2096,7 @@ impl GitAsking {
     fn open() -> Self {
         let outermost = GIT_WAITED.get().is_none();
         if outermost {
-            GIT_FILE_INCLUDES.with_borrow_mut(Vec::clear);
+            forget_git_includes();
             GIT_WAITED.set(Some(GitWaited::default()));
         }
         GitAsking { outermost }
@@ -2082,7 +2118,7 @@ impl GitAsking {
 impl Drop for GitAsking {
     fn drop(&mut self) {
         if self.outermost {
-            GIT_FILE_INCLUDES.with_borrow_mut(Vec::clear);
+            forget_git_includes();
             GIT_WAITED.set(None);
         }
     }
@@ -2218,6 +2254,13 @@ fn git_hooks_path(reach: &Reach, repo: &GitRepo) -> Result<Option<PathBuf>, Stri
 /// include in sbx's data directory, present or not, which the cage writes under other names, and
 /// one that climbs with `..` out of a directory it names where the cage writes
 /// ([`git_value_climb`]).
+///
+/// At most [`MASK_MAX`] files are followed, those of every repository of the span counted once
+/// each and the ones the cage does not write among them, and one more refuses the launch before
+/// git is asked for what it includes. Each costs a process to ask, and a configuration that came
+/// with the project can name any number: the mount budget would refuse the ones the cage writes
+/// only once all had been asked, and the others never. No mask is returned then, so that the
+/// budget does not refuse in words of its own what was refused for this.
 fn git_include_files(reach: &Reach, repo: &GitRepo, refused: &mut Option<String>) -> Vec<Masked> {
     const INCLUDES: [&str; 5] = [
         "-z",
@@ -2226,6 +2269,7 @@ fn git_include_files(reach: &Reach, repo: &GitRepo, refused: &mut Option<String>
         "--get-regexp",
         r"^include(if\..*)?\.path$",
     ];
+    let _asking = GitAsking::open();
     let mut masks: Vec<Masked> = Vec::new();
     // The files whose own includes are still to be asked, each with its depth, and every file
     // asked or queued, so a cycle of includes is asked once.
@@ -2245,10 +2289,7 @@ fn git_include_files(reach: &Reach, repo: &GitRepo, refused: &mut Option<String>
                 .map_or_else(
                     || {
                         let answer = file_includes(repo, file, &INCLUDES);
-                        // Remembered only inside a span, whose end empties the record.
-                        if let Ok(out) = &answer
-                            && GIT_WAITED.get().is_some()
-                        {
+                        if let Ok(out) = &answer {
                             GIT_FILE_INCLUDES.with_borrow_mut(|known| {
                                 known.push((file.clone(), out.clone()));
                             });
@@ -2262,6 +2303,25 @@ fn git_include_files(reach: &Reach, repo: &GitRepo, refused: &mut Option<String>
         match answer {
             Ok(Some(out)) => {
                 for file in include_masks(reach, &out, &mut masks, refused) {
+                    let followed = GIT_INCLUDED.with_borrow_mut(|included| {
+                        included.insert(file.clone());
+                        included.len()
+                    });
+                    if followed > MASK_MAX {
+                        refused.get_or_insert_with(|| {
+                            visible(&format!(
+                                "the configuration your git reads for `{}` includes more than \
+                                 {MASK_MAX} files, those of your global configuration and of the \
+                                 project's other repositories counted, more than sbx follows to \
+                                 protect them; the first past it is `{}`. Remove the includes you \
+                                 do not use (`git config --show-origin --get-regexp include` \
+                                 lists them), then launch again. {GIT_WRITABLE_HINT}",
+                                repo.work_tree.display(),
+                                file.display()
+                            ))
+                        });
+                        return Vec::new();
+                    }
                     if depth + 1 < GIT_INCLUDE_DEPTH && !asked.contains(&file) {
                         asked.push(file.clone());
                         pending.push((file, depth + 1));
@@ -2299,7 +2359,7 @@ fn file_includes(repo: &GitRepo, file: &Path, args: &[&str]) -> Result<Option<Ve
         .args(args);
     let (status, answer) = ask_host_git(command, repo, &question)?;
     match status.code() {
-        Some(0) => Ok(Some(answer)),
+        Some(0) => whole_answer(answer, repo, &question).map(Some),
         Some(1) => Ok(None),
         _ => Err(visible(&format!(
             "the host's git could not answer `{question}` ({status}): the file cannot be parsed, \
@@ -2316,7 +2376,8 @@ const GIT_INCLUDE_DEPTH: usize = 10;
 
 /// The masks the include entries `out` of `git config -z --show-origin --get-regexp` name, added to
 /// `masks`, and the refusals they earn ([`git_include_files`]). Returns every included file that
-/// exists, canonical, held or not, for its own includes to be asked.
+/// exists, canonical, held or not, for its own includes to be asked; one more than [`MASK_MAX`] at
+/// most, the entries after it left unread, since that many refuse the launch.
 fn include_masks(
     reach: &Reach,
     out: &[u8],
@@ -2420,6 +2481,9 @@ fn include_masks(
         }
         if !found.contains(&canon) {
             found.push(canon.clone());
+        }
+        if found.len() > MASK_MAX {
+            break;
         }
         if reach.holds(&canon) && !masks.iter().any(|m| m.path == canon) {
             masks.push(Masked {
@@ -6509,6 +6573,141 @@ mod tests {
         assert!(why.contains("f3.cfg"), "{why}");
     }
 
+    /// Configuration that includes more files than sbx follows refuses the launch, and before git
+    /// is asked for what any of them includes: each question starts a process, so a project handed
+    /// over with thousands of includes would hold the launch for as long as git may be waited on.
+    /// Where the files are makes no difference, those the cage does not write costing no mount but
+    /// one question each all the same.
+    #[test]
+    fn more_included_files_than_are_followed_refuse_the_launch_before_they_are_asked() {
+        for inside in [true, false] {
+            let tmp = TmpDir::new();
+            let Some((root, _git)) = git_project(&tmp) else {
+                skip_incapable!("skipping the include ceiling: no git on this host");
+                return;
+            };
+            let kept = match inside {
+                true => root.join("inc"),
+                false => tmp.path().join("elsewhere"),
+            };
+            std::fs::create_dir_all(&kept).unwrap();
+            let mut config = String::from("[include]\n");
+            let mut listed = String::new();
+            for i in 0..=MASK_MAX + 1 {
+                let file = kept.join(format!("{i:04}.cfg"));
+                std::fs::write(&file, "").unwrap();
+                config.push_str(&format!("\tpath = {}\n", file.display()));
+                listed.push_str(&format!("file:/x\0include.path\n{}\0", file.display()));
+            }
+            append_in_place(&root.join(".git/config"), &config);
+            let reach = Reach::of(&root, &[], None);
+            let read = include_masks(&reach, listed.as_bytes(), &mut Vec::new(), &mut None);
+            assert_eq!(
+                read.len(),
+                MASK_MAX + 1,
+                "inside {inside}: an entry past the one that refuses is not read"
+            );
+
+            let _asking = GitAsking::open();
+            let why = expand(&root, &FsPolicy::default(), &[], None)
+                .refused
+                .unwrap_or_else(|| panic!("inside {inside}: refused"));
+            assert!(
+                why.contains(&format!("includes more than {MASK_MAX} files")),
+                "inside {inside}: {why}"
+            );
+            assert_eq!(
+                GIT_FILE_INCLUDES.with_borrow(Vec::len),
+                0,
+                "inside {inside}: git was asked for what an included file includes"
+            );
+        }
+    }
+
+    /// The included files are counted over the whole span, once each: what the repositories before
+    /// one had git include counts against it, the last file the ceiling leaves is followed, and a
+    /// file already counted takes no place of its own.
+    #[test]
+    fn the_include_ceiling_counts_each_file_of_a_span_once() {
+        let tmp = TmpDir::new();
+        let Some((root, git)) = git_project(&tmp) else {
+            skip_incapable!("skipping the include ceiling: no git on this host");
+            return;
+        };
+        let kept = tmp.path().canonicalize().unwrap().join("one.cfg");
+        std::fs::write(&kept, "").unwrap();
+        for _ in 0..2 {
+            assert!(git(&git_args![
+                "config",
+                "--add",
+                "include.path",
+                kept.as_os_str()
+            ]));
+        }
+        let refused_after = |before: Vec<PathBuf>| {
+            let _asking = GitAsking::open();
+            GIT_INCLUDED.with_borrow_mut(|included| included.extend(before));
+            expand(&root, &FsPolicy::default(), &[], None).refused
+        };
+        let others = |n: usize| (0..n).map(|i| PathBuf::from(format!("/other/{i}")));
+        assert_eq!(refused_after(others(MASK_MAX - 1).collect()), None);
+        assert_eq!(
+            refused_after(others(MASK_MAX - 1).chain([kept.clone()]).collect()),
+            None
+        );
+        let why = refused_after(others(MASK_MAX).collect()).expect("one past the ceiling");
+        assert!(
+            why.contains(&format!("includes more than {MASK_MAX} files"))
+                && why.contains(&format!("`{}`", crate::diag::visible_path(&kept))),
+            "{why}"
+        );
+        assert_eq!(
+            refused_after(Vec::new()),
+            None,
+            "a span keeps nothing of the one before"
+        );
+    }
+
+    /// An answer of the host's git longer than sbx reads refuses the launch rather than being read
+    /// as far as it goes, whether git lists the includes of the repository or of one file.
+    #[test]
+    fn an_include_list_longer_than_sbx_reads_refuses() {
+        let tmp = TmpDir::new();
+        let Some((root, git)) = git_project(&tmp) else {
+            skip_incapable!("skipping an over-long include list: no git on this host");
+            return;
+        };
+        let config = root.join(".git/config");
+        let sound = std::fs::read(&config).unwrap();
+        // Absent and out of the cage's reach, so that nothing else refuses.
+        let entry = format!("\tpath = /elsewhere/{}.cfg\n", "n".repeat(200));
+        let many = "[include]\n".to_string()
+            + &entry.repeat(usize::try_from(GIT_ANSWER_MAX).unwrap() / 200);
+        let refused = || {
+            expand(&root, &FsPolicy::default(), &[], None)
+                .refused
+                .expect("more than sbx reads")
+        };
+        let said = format!("with more than {GIT_ANSWER_MAX} bytes");
+
+        append_in_place(&config, &many);
+        let why = refused();
+        assert!(why.contains(&said) && !why.contains("--file"), "{why}");
+
+        std::fs::write(&config, sound).unwrap();
+        std::fs::write(root.join("many.cfg"), &many).unwrap();
+        assert!(git(&git_args![
+            "config",
+            "includeIf.onbranch:elsewhere.path",
+            "../many.cfg"
+        ]));
+        let why = refused();
+        assert!(
+            why.contains(&said) && why.contains("git config --file"),
+            "{why}"
+        );
+    }
+
     /// A `core.hooksPath` that names a file where the cage writes refuses the launch: a file runs
     /// no hook, but the cage can replace it with a directory of hooks the host's git runs, and a
     /// directory cannot be held in place of a file.
@@ -9724,10 +9923,18 @@ mod tests {
         assert!(why.contains("ended by a signal"), "{why}");
         let (status, answer) = ask("printf ok").unwrap();
         assert!(status.success());
-        assert_eq!(answer, b"ok");
+        assert_eq!(answer.as_deref(), Some(&b"ok"[..]));
         let (status, answer) = ask("exit 1").unwrap();
         assert_eq!(status.code(), Some(1));
-        assert!(answer.is_empty());
+        assert_eq!(answer.as_deref(), Some(&b""[..]));
+        // One longer than sbx reads is read to its end all the same: git exits on the status it has.
+        let long = |bytes: u64| ask(&format!("exec head -c {bytes} /dev/zero")).unwrap();
+        let (status, answer) = long(GIT_ANSWER_MAX);
+        assert!(status.success(), "{status}");
+        assert_eq!(answer.map(|a| a.len() as u64), Some(GIT_ANSWER_MAX));
+        let (status, answer) = long(GIT_ANSWER_MAX * 2);
+        assert!(status.success() && answer.is_none(), "{status}");
+        assert!(whole_answer(None, &repo, "git config core.hooksPath").is_err());
     }
 
     /// What the questions of a span may still take: each the budget of one, however long the ones
@@ -9791,7 +9998,7 @@ mod tests {
             let _within = GitAsking::open();
             let (status, answer) = ask("printf ok").unwrap();
             assert!(status.success());
-            assert_eq!(answer, b"ok");
+            assert_eq!(answer.as_deref(), Some(&b"ok"[..]));
         }
         let waited = GitAsking::waited();
         assert!(

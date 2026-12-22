@@ -152,9 +152,15 @@ the cage writes `HEAD`, so it decides an `onbranch:` condition. The list is the 
 `git` reports, paths read as it reads them (`~/`, `~user/`, `%(prefix)/`). An include that names
 such a file that does not exist **refuses the launch**, naming the file: the cage could create
 it and git would read it, and sbx does not write a configuration file into your tree. Create
-it (empty is enough), remove the include, or set `git_writable`. A repository with no
-`config` of its own, where the cage writes, refuses the launch the same way: git reads one
-whenever it is there, and there is nothing to hold until it is.
+it (empty is enough), remove the include, or set `git_writable`. sbx follows no more than 256
+included files, those of your global config and of every repository it protects counted once
+each, whether or not the cage writes them, and **refuses the launch** past that, naming the first
+one: a project handed over could otherwise include thousands, each a question to your `git`. It
+reads no more than 1 MiB of any one answer of your `git`, and refuses a longer one.
+
+A repository with no `config` of its own, where the cage writes, refuses the launch the way an
+include that does not exist does: git reads one whenever it is there, and there is nothing to
+hold until it is.
 
 A git directory the cage writes that your `git` does **not read as a repository** refuses the
 launch too: a `HEAD` it cannot parse, no `objects` or `refs`, or an extension your `git` does
