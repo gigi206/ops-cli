@@ -1760,18 +1760,44 @@ pub(crate) fn resolve_chain(
     bwrap: &Path,
     brokers: &[super::broker::Reachable],
 ) -> io::Result<String> {
+    first_resolved(sources, label, project_root, bwrap, brokers).map(|(_, value)| value)
+}
+
+/// Which of `sources` answers for a credential, by its place in the chain.
+///
+/// The chain is read as [`resolve_chain`] reads it, to the same answer or the same error, and the
+/// value is dropped here: a caller asking whether a credential resolves never holds it.
+pub(crate) fn answering_source(
+    sources: &[crate::config::SecretSource],
+    label: &str,
+    project_root: &Path,
+    bwrap: &Path,
+    brokers: &[super::broker::Reachable],
+) -> io::Result<usize> {
+    first_resolved(sources, label, project_root, bwrap, brokers).map(|(place, _)| place)
+}
+
+/// The first source of a chain that resolves: its place, and its value. The one walk behind
+/// [`resolve_chain`], which documents it, and [`answering_source`].
+fn first_resolved(
+    sources: &[crate::config::SecretSource],
+    label: &str,
+    project_root: &Path,
+    bwrap: &Path,
+    brokers: &[super::broker::Reachable],
+) -> io::Result<(usize, String)> {
     // What an answer quotes, a source's path or locator or what a decrypting program said, is the
     // config's or that program's to spell, line feed included, and each caller prints it on a line
     // of its own: a launch refusal, a warning, a task's error. It leaves here written the way
     // `diag::visible` writes it, the kind kept for the callers that read it.
     let quoted = |e: io::Error| io::Error::new(e.kind(), crate::diag::visible(&e.to_string()));
     let mut tried = Vec::with_capacity(sources.len());
-    for source in sources {
+    for (place, source) in sources.iter().enumerate() {
         tried.push(source.describe());
         if let Some(value) =
             read_source(source, label, project_root, bwrap, brokers).map_err(quoted)?
         {
-            return Ok(value);
+            return Ok((place, value));
         }
     }
     Err(io::Error::other(format!(

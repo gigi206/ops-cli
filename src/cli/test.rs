@@ -50,11 +50,11 @@ struct NetTestArgs<'a> {
     target: &'a str,
 }
 
-/// The configuration a `sbx test` verb reports against: the project's, plus a named app's overlay,
-/// plus the ambient one-shot override.
+/// The configuration a verb that answers for a launch reports against, the three `sbx test` ones and
+/// `sbx secret check`: the project's, plus a named app's overlay, plus the ambient one-shot override.
 ///
-/// One function for the three verbs because they answer one question in three places, and the
-/// override was missing from all three at once. A `test` verb exists to predict what a launch
+/// One function for them all because they answer one question in several places, and the
+/// override was missing from every `test` verb at once. Such a verb exists to predict what a launch
 /// would do, so it has to be resolved the way a launch resolves it: the app overlay first, the
 /// override after, which is the order [`crate::config::Resolved::apply_override`] documents and
 /// the reason an override beats an overlay.
@@ -71,7 +71,7 @@ struct NetTestArgs<'a> {
 /// Fail-closed like a launch: a malformed blob, an unreadable `@file`, or a restriction the launch
 /// would refuse over (the configuration's, or the named app's) is reported and nothing is tested,
 /// rather than a verdict computed from a policy that would never have run.
-fn resolved_for(
+pub(super) fn resolved_for(
     verb: &str,
     cwd: &Path,
     app: Option<&String>,

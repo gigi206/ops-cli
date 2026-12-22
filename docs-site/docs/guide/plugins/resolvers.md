@@ -72,6 +72,18 @@ with control characters removed, and the characters that reorder a line
 (bidirectional marks, overrides and isolates) with them, since a plugin's own text
 must not be able to drive your terminal or turn the words around it.
 
+## Trying one
+
+[`sbx secret check`](../cli/secret#check) runs an installed resolver the way a launch does, in its
+sandbox, with what `[plugin.<name>]` supplies and behind the brokers it was granted, and reports
+which of the three outcomes above came back:
+
+```sh
+sbx secret check pass://work/github-token
+```
+
+The value is read and dropped, so this is not the way to see what the plugin printed.
+
 ## The reference plugins
 
 Ready-made resolvers are published in the signed

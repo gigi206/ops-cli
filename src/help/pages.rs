@@ -1030,11 +1030,12 @@ pub(super) const PAGES: &[Page] = &[
     Page {
         path: &["secret"],
         synopsis: "sbx secret <subcommand> [args...]",
-        summary: "the credential inventory this configuration declares",
+        summary: "the credentials this configuration declares, and whether they resolve",
         options: &[],
-        details: "What credentials this project carries and what they are for — by name. Values are never\n\
-            read and sources are never resolved: an inventory that decrypted a sops file to print a\n\
-            name would be a way to make sbx decrypt on demand.\n\
+        details: "What credentials this project carries and what they are for, by name, and with `check`\n\
+            whether each one resolves. A value is never shown. `list` reads none either and resolves\n\
+            no source: an inventory that decrypted a sops file to print a name would be a way to make\n\
+            sbx decrypt on demand.\n\
             \n\
             Two kinds appear: the wire-injected ones (`[secret.\"host\"]`, brokered into a request by\n\
             the egress proxy, so the value never enters the cage) and the ones a declared operation\n\
@@ -1065,6 +1066,47 @@ pub(super) const PAGES: &[Page] = &[
             a credential with no name is listed under its destination host. A name is also what a\n\
             substituted value is reported as (`${NAME}`) in a task's output, so keep names\n\
             non-sensitive.",
+    },
+    Page {
+        path: &["secret", "check"],
+        synopsis: "sbx secret check [<ref>] [-a|--app <name>] [--json]",
+        summary: "resolve the credentials without launching, and say which do not",
+        options: &[
+            (
+                "--json",
+                "print what came of each credential as a JSON document (never a value)",
+            ),
+            (
+                "-a, --app <name>",
+                "fold that app's overlay, so what is checked is what `sbx app run <name>` resolves",
+            ),
+        ],
+        details: "Reads the source of each credential the way a launch reads it, and prints one line per\n\
+            credential: the source that answered, or why none did, never the value.\n\
+            \n\
+            Beyond what `sbx secret list` names, the credential of each `[broker.<name>]` and of the\n\
+            `[distro]` registry is checked too, since a launch needs them.\n\
+            \n\
+            With <ref>, a `scheme://locator` such as `env://GH_TOKEN` or `sops://secrets.yaml#token`,\n\
+            that reference alone is resolved, declared or not: a way to try one before writing it as\n\
+            the `from` of an entry. A reference with no scheme is refused without being repeated,\n\
+            since it may be the secret itself.\n\
+            \n\
+            [FAIL] is a credential that does not resolve. [warn] is one whose entry says\n\
+            `optional = true`: a launch goes on and denies its destination. The exit code is 1 when\n\
+            there is a [FAIL], 0 otherwise, and 2 when the configuration is one a launch refuses.\n\
+            \n\
+            The sources are really read, host-side: sops decrypts, and a resolver plugin runs in its\n\
+            sandbox, where it may ask to unlock a vault, reach its network or renew a session, as it\n\
+            does at a launch. A project nobody approved declares no credential, so none of its sources\n\
+            is read.\n\
+            \n\
+            An entry the configuration leaves out, one with no `type` or whose scheme no plugin\n\
+            claims, is no credential to resolve: a warning names it and the exit code does not count\n\
+            it. `sbx config check --strict` is what fails on one.\n\
+            \n\
+            That a source answers does not say the value is the right one: nothing is sent to the\n\
+            destination, and a `sign` plugin is not started.",
     },
     Page {
         path: &["task"],

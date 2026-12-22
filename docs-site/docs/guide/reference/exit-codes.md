@@ -196,6 +196,13 @@ or the launch of one of its apps, would stop on the configuration, and with `--s
 would only warn. The launch itself exits 2 there: the check ran and found something, while the
 launch was refused before it ran.
 
+## `sbx secret check` exits 1 on a credential that does not resolve
+
+[`sbx secret check`](../cli/secret#check) exits 1 when a credential the configuration declares does
+not resolve, unless its entry says `optional = true`, and exits 0 when they all do. The launch exits
+1 there too: unlike a configuration it refuses, a source that does not answer is met once the launch
+is under way.
+
 ## `sbx doctor` fails hard on a missing prerequisite
 
 [`sbx doctor`](../cli/doctor) exits non-zero when a load-bearing requirement

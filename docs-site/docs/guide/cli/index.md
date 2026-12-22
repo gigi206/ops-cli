@@ -39,7 +39,7 @@ See also: [Configuration overview](../configuration/) · [Exit codes](../referen
 
 | Command | Purpose |
 |---|---|
-| [`sbx secret`](secret) | the credential inventory this configuration declares |
+| [`sbx secret`](secret) | the credentials this configuration declares, and whether they resolve |
 | [`sbx plugins`](plugins) | manage resolver plugins and signed plugin stores |
 
 ## Sessions and lifecycle

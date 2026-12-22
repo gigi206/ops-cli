@@ -11976,6 +11976,138 @@ fn a_launch_that_stops_after_its_brokers_leaves_nothing_behind() {
     assert!(left.is_empty(), "left behind: {left:?}");
 }
 
+/// `sbx secret check` answers for a credential what the launch does, in the same words, where that
+/// takes a resolver plugin, what `[plugin.<name>]` supplies it and the broker it was granted: it
+/// resolves behind the fence, it fails on what the plugin says, and it fails without the fence, which
+/// an image registry's credential never has. Neither verb leaves the brokers' sockets, nor the
+/// directory they were in, whether the launch ran or stopped on the credential.
+#[test]
+fn secret_check_answers_as_the_launch_does_through_a_plugin_and_its_broker() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = TmpDir::prefixed("r", "sck");
+    let data = TmpDir::prefixed("r", "sckd");
+    let config = TmpDir::prefixed("r", "sckc");
+    probe_or_skip!(
+        "secret check e2e",
+        run_in(project.path(), data.path(), &["true"])
+    );
+
+    const PLAINTEXT: &str = "sbx-fenced-plaintext-6d0e";
+    for (name, exec, manifest, script) in [
+        (
+            "vault",
+            "resolve",
+            "type = \"resolver\"\nscheme = \"vault\"\n[sandbox]\nbrokers = [\"fence\"]\n\
+             allow_env = [\"VAULT_WHO\"]\n",
+            format!(
+                "#!/bin/sh\n[ \"$VAULT_WHO\" = me ] || {{ echo unnamed >&2; exit 1; }}\n\
+                 [ -S \"$FENCE_SOCK\" ] || {{ echo unfenced >&2; exit 1; }}\n\
+                 [ \"$1\" = vault://token ] || {{ echo locked >&2; exit 1; }}\n\
+                 printf '%s' '{PLAINTEXT}'\n"
+            ),
+        ),
+        (
+            "fence",
+            "broker",
+            "type = \"broker\"\n[broker]\ncage_env = [\"FENCE_SOCK\"]\nframing = \"line\"\n\
+             max_frame = 64\n",
+            "#!/bin/sh\nexit 0\n".to_string(),
+        ),
+    ] {
+        let dir = data.path().join("sbx/plugins").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("plugin.toml"),
+            format!("name = \"{name}\"\nexec = \"{exec}\"\n{manifest}"),
+        )
+        .unwrap();
+        std::fs::write(dir.join(exec), script).unwrap();
+        std::fs::set_permissions(dir.join(exec), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let host = config.path().join("host.sock");
+    let _host = std::os::unix::net::UnixListener::bind(&host).expect("bind the host resource");
+    let fence = format!("[broker.fence]\nsocket = {}\n", toml_str(&host));
+    let sbx_cfg = config.path().join("sbx");
+    std::fs::create_dir_all(&sbx_cfg).unwrap();
+
+    let ask = |args: &[&str]| {
+        let out = sbx()
+            .args(args)
+            .current_dir(project.path())
+            .env("XDG_CONFIG_HOME", config.path())
+            .env("XDG_DATA_HOME", data.path())
+            .output()
+            .expect("spawn sbx");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!said.contains(PLAINTEXT), "the value was printed: {said}");
+        (out.status.code(), said)
+    };
+    let wire = |locator: &str| {
+        format!(
+            "[secret.\"cache.nixos.org\"]\nfrom = \"vault://{locator}\"\n\
+             header = \"Authorization\"\ntype = \"bearer\"\n"
+        )
+    };
+    let registry =
+        "[distro]\nimage = \"oci:registry.example.test/base:1\"\nauth = \"vault://token\"\n";
+    // What the config declares, the reference that resolves as it does when there is one, and what
+    // the plugin fails with.
+    for (declared, typed, why) in [
+        (
+            format!("{}{fence}", wire("token")),
+            Some("vault://token"),
+            None,
+        ),
+        (
+            format!("{}{fence}", wire("other")),
+            Some("vault://other"),
+            Some("the `vault` resolver plugin failed: locked"),
+        ),
+        (
+            wire("token"),
+            Some("vault://token"),
+            Some("the `vault` resolver plugin failed: unfenced"),
+        ),
+        // The broker stands for the credential beside it, and not for the registry's.
+        (
+            format!("{}{registry}{fence}", wire("token")),
+            None,
+            Some("the `vault` resolver plugin failed: unfenced"),
+        ),
+    ] {
+        std::fs::write(
+            sbx_cfg.join("sbx.toml"),
+            format!(
+                "[network]\nmode = \"deny\"\nallow = [\"cache.nixos.org\"]\n\
+                 [plugin.vault]\nenv = {{ VAULT_WHO = \"me\" }}\n{declared}"
+            ),
+        )
+        .unwrap();
+        let typed = typed.map(|reference| ["secret", "check", reference]);
+        for args in [&["secret", "check"][..], &["run", "--", "true"]]
+            .into_iter()
+            .chain(typed.iter().map(|args| args.as_slice()))
+        {
+            let (code, said) = ask(args);
+            assert_eq!(code, Some(i32::from(why.is_some())), "{args:?}: {said}");
+            if let Some(why) = why {
+                assert!(said.contains(why), "{args:?}: {said}");
+            }
+            let left: Vec<_> = std::fs::read_dir(data.path().join("sbx/broker"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.file_name())
+                .collect();
+            assert!(left.is_empty(), "{args:?} left {left:?} behind: {said}");
+        }
+    }
+}
+
 /// `unable to download` is nix's wrapper around every fetch failure, so the signature matched a
 /// `404` as readily as a reset connection, and a build that failed because this code fabricated a
 /// URL skipped green. These e2es exist to catch exactly that. A definite client answer vetoes the

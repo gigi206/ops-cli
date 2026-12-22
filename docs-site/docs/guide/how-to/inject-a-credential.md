@@ -65,10 +65,14 @@ with. See [Network modes](../networking/modes).
 ```sh
 sbx trust                 # both tables above are security fields
 sbx secret list           # the declarations, by host — names and sources, never values
+sbx secret check          # whether each one resolves, from this shell
 ```
 
 [`sbx secret list`](../cli/secret) is the inventory: it answers *which credential would
 be injected where*, from the resolved config, without launching anything.
+[`sbx secret check`](../cli/secret#check) reads each source the way a launch would and names the one
+that answered, so a variable that is not exported or a mistyped sops key shows here rather than at
+the launch.
 
 ## 5. Verify with the request itself
 

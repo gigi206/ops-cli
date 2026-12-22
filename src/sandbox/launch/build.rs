@@ -1504,15 +1504,40 @@ fn forward_ports<'a>(
 /// goes, and the directory the brokers' sockets are in, which the record's guard removes only once
 /// empty, is empty by then. No `Drop` of its own: the launch moves `guards` and `feed` out
 /// separately.
-struct BrokersUp {
+pub(super) struct BrokersUp {
     /// One guard per standing broker. Each owns a socket file and a detached accept loop.
     guards: Vec<broker::Broker>,
     /// What the cage is told about each standing broker: the socket to bind and the variables that
     /// point its clients at it.
-    reachable: Vec<broker::Reachable>,
+    pub(super) reachable: Vec<broker::Reachable>,
     /// The reader's end of the shared decision record. `None` when no broker stood up, which takes
     /// the launch back to needing no live parent.
     feed: Option<broker::BrokerFeed>,
+}
+
+/// What standing the brokers up reads of its caller: a launch, or `sbx secret check`, which resolves
+/// a launch's credentials without one ([`super::credentials`]).
+pub(super) struct BrokerHost<'a> {
+    pub(super) layout: &'a Layout,
+    pub(super) cfg: &'a crate::config::Resolved,
+    pub(super) cwd: &'a Path,
+    pub(super) bwrap: &'a Path,
+    /// Whether the note naming each standing broker is left out: [`Prepared::in_batch`] for a
+    /// launch, and always for a check, whose brokers stand in front of no cage.
+    pub(super) quiet: bool,
+}
+
+impl<'a> BrokerHost<'a> {
+    /// What `prep` answers for its own launch.
+    fn of(prep: &'a Prepared) -> Self {
+        Self {
+            layout: &prep.layout,
+            cfg: &prep.cfg,
+            cwd: &prep.cwd,
+            bwrap: &prep.bwrap,
+            quiet: prep.in_batch,
+        }
+    }
 }
 
 /// Stand up one broker per `[broker.<name>]`, pairing an installed plugin with the host resource
@@ -1525,8 +1550,8 @@ struct BrokersUp {
 /// Every failure degrades to *no broker* rather than to an unfenced one, and says which: a cage
 /// without a broker cannot reach that resource, which is the fail-closed direction. Only failing to
 /// stand up a broker the config asked for and could otherwise have is fatal.
-fn broker_plugins(
-    prep: &Prepared,
+pub(super) fn broker_plugins(
+    given: &BrokerHost<'_>,
     record: Option<&crate::sandbox::lens::RecordWiring>,
 ) -> Result<BrokersUp, ExitCode> {
     // Broker plugins: the same shape as the ssh-agent broker below, for a protocol sbx does not
@@ -1548,19 +1573,19 @@ fn broker_plugins(
     // The reader's end of the shared record, held for the launch's lifetime. `None` until a config
     // that declares a broker stands it up, and `None` too when that could not be done.
     let mut broker_feed: Option<broker::BrokerFeed> = None;
-    if !prep.cfg.brokers.is_empty() {
+    if !given.cfg.brokers.is_empty() {
         // The perimeter every plugin's trust rests on, established before the first plugin runs —
         // a resolver is run only because it sits under `<data>/plugins`, a tree a project cannot
         // write, and that rests on `<data>` being owner-only. The egress proxy opens with the same
         // call for the same reason; standing brokers up ahead of it moved the first plugin-backed
         // resolution in this process to here.
-        if let Err(e) = crate::store::ensure(&prep.layout) {
+        if let Err(e) = crate::store::ensure(given.layout) {
             crate::diag::error(&format!("sbx: cannot prepare the data directory: {e}"));
             return Err(ExitCode::FAILURE);
         }
         let mut plugin_warnings = Vec::new();
         let registry =
-            crate::plugins::PluginRegistry::load(&prep.layout.plugins_dir(), &mut plugin_warnings);
+            crate::plugins::PluginRegistry::load(&given.layout.plugins_dir(), &mut plugin_warnings);
         for w in &plugin_warnings {
             crate::diag::warn_config(w);
         }
@@ -1568,9 +1593,9 @@ fn broker_plugins(
         // and one socket, whatever the config declares. The guard lives as long as the brokers do,
         // so a reader's `--follow` ends with the launch rather than with whichever broker was torn
         // down first.
-        let (ring, feed) = broker::stand_up_feed(&prep.layout, record);
+        let (ring, feed) = broker::stand_up_feed(given.layout, record);
         broker_feed = Some(feed);
-        for binding in &prep.cfg.brokers {
+        for binding in &given.cfg.brokers {
             let name = &binding.name;
             let table = crate::config::table_header("broker", name);
             let Some(plugin) = registry.broker(name) else {
@@ -1621,7 +1646,7 @@ fn broker_plugins(
                 // there would be two different answers to what the cage may reach, and the one a
                 // reader checks would not be the one that decides.
                 crate::config::BrokerTarget::Tcp { host, port } => {
-                    let admitted = match &prep.cfg.network {
+                    let admitted = match &given.cfg.network {
                         crate::config::NetworkPolicy::Allowlist(policy) => matches!(
                             policy.l4_decision(host, *port),
                             crate::allowlist::L4Decision::Splice(_)
@@ -1675,22 +1700,22 @@ fn broker_plugins(
                         ));
                     }
                 }
-                match egress::resolve_chain(&binding.secret, name, &prep.cwd, &prep.bwrap, &[]) {
+                match egress::resolve_chain(&binding.secret, name, given.cwd, given.bwrap, &[]) {
                     Ok(value) => {
                         // Said once, at the launch that decided it, rather than per connection: a
                         // credential under the redaction floor is placed on the wire but not
                         // watched on the way back, and that is a fact about this config.
-                        if value.len() < prep.cfg.redact_min_len {
+                        if value.len() < given.cfg.redact_min_len {
                             crate::diag::warn_config(&format!(
                                 "the credential for the `{name}` broker is {} bytes, under the \
                                  {}-byte `[redact] min_len` floor — it is placed on the wire, but \
                                  a reply carrying it back is not blocked (a scan that short \
                                  refuses innocent traffic more often than it catches a leak)",
                                 value.len(),
-                                prep.cfg.redact_min_len
+                                given.cfg.redact_min_len
                             ));
                         }
-                        Some((value, prep.cfg.redact_min_len))
+                        Some((value, given.cfg.redact_min_len))
                     }
                     Err(e) => {
                         crate::diag::error(&format!(
@@ -1706,10 +1731,10 @@ fn broker_plugins(
             let mut plugin = plugin.clone();
             plugin.host = binding.host.clone();
             match broker::start(
-                &prep.layout,
+                given.layout,
                 binding,
                 &plugin,
-                &prep.bwrap,
+                given.bwrap,
                 secret,
                 ring.clone(),
             ) {
@@ -1718,7 +1743,7 @@ fn broker_plugins(
                     // launch is told which host resource is fenced, a fifty-app roll is not told
                     // it fifty times. What the note reports is unchanged either way — the broker
                     // is standing before this line is reached, not because of it.
-                    if !prep.in_batch {
+                    if !given.quiet {
                         crate::diag::note(&standing_broker_note(binding));
                     }
                     // Two brokers claiming one variable would silently last-wins, leaving a client
@@ -2738,7 +2763,7 @@ pub(super) fn build(
     let forward_up = forward_ports(prep, &mut wraps)?;
 
     // The broker plugins, stood up ahead of the egress proxy that may resolve through one.
-    let brokers_up = broker_plugins(prep, record.as_ref())?;
+    let brokers_up = broker_plugins(&BrokerHost::of(prep), record.as_ref())?;
 
     // Where each `tcp://` destination lives inside the cage.
     let tcp_plan = tcp_plan(prep);

@@ -112,6 +112,7 @@ sbx run                          # an interactive shell in the sandbox (no comma
 sbx app run <name>               # launch a named agent profile (its own isolated $HOME)
 sbx config show [--details]      # the resolved configuration for the current project
 sbx config check [--strict]      # whether a launch would refuse it, as an exit code
+sbx secret check [<ref>]         # whether the declared credentials resolve, never their value
 sbx search <query>               # discover Nix tools to declare
 sbx upgrade [target]             # roll a managed channel forward (nix, mise, flake, …)
 sbx trust .sbx.toml              # vouch for a project config's security fields

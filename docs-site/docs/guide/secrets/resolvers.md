@@ -251,6 +251,18 @@ key    = "npm_token@sops"          # ignore `order`, use sops only
 You can pin a shorter chain too: `key@resolver,resolver` restricts the fallback
 to exactly those resolvers, in that order.
 
+## Trying a reference
+
+[`sbx secret check <ref>`](../cli/secret#check) resolves one reference the way a launch would, and
+says which source answered or why none did, never the value:
+
+```sh
+sbx secret check env://GH_TOKEN
+sbx secret check "sops://secrets.enc.yaml#github.token"
+```
+
+Without a reference it does the same for every credential the configuration declares.
+
 ## Everything is host-side
 
 Whichever scheme and form you use, the resolution runs in `sbx`'s host process

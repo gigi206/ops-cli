@@ -2023,6 +2023,33 @@ fn apply_to_tasks(
     }
 }
 
+impl Resolved {
+    /// The source a reference typed on a command line names, as this configuration resolves one it
+    /// declares: among the installed plugins, and with what `[plugin.<name>]` answers the one that
+    /// claims its scheme.
+    ///
+    /// Only what that table is refused for is added to `warnings`. What the plugins directory itself
+    /// has to say was said when this configuration was resolved, which reads the same registry.
+    pub(crate) fn source_of(
+        &self,
+        reference: &str,
+        warnings: &mut Vec<String>,
+    ) -> Result<SecretSource, String> {
+        let plugins = match crate::store::Layout::from_env() {
+            Some(layout) => PluginRegistry::load(&layout.plugins_dir(), &mut Vec::new()),
+            None => PluginRegistry::default(),
+        };
+        let mut source = secrets::parse_secret_ref(reference, &plugins)?;
+        apply_to_sources(
+            std::slice::from_mut(&mut source),
+            &self.plugin,
+            &mut BTreeSet::new(),
+            warnings,
+        );
+        Ok(source)
+    }
+}
+
 /// Attach the table to every plugin instance in one source chain. Split out of
 /// [`apply_plugin_host_config`] so the `matched` set can outlive each call without a closure
 /// capturing it by reference across iterations.

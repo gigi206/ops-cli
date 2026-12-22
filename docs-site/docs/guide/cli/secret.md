@@ -1,18 +1,20 @@
 ---
-description: "The credential inventory this configuration declares, by name and destination, never by value."
+description: "The credentials this configuration declares, by name and destination, and whether each one resolves, never by value."
 ---
 
 # `sbx secret`
 
 ```
-sbx secret list [-a|--app <name>] [--sources] [--json]
+sbx secret list  [-a|--app <name>] [--sources] [--json]
+sbx secret check [<ref>] [-a|--app <name>] [--json]
 ```
 
-The **credential inventory** this configuration declares: by name, and what each is for.
-`sbx secrets` is an alias.
+The **credentials** this configuration declares: `list` names them and what each is for, and
+[`check`](#check) resolves them and says which do not. `sbx secrets` is an alias.
 
-Values are never read and sources are never resolved: an inventory that had to decrypt a sops file to
-print a name would be a way to make sbx decrypt on demand. What it prints is the *declaration*.
+Neither prints a value. `list` reads none either, and resolves no source: an inventory that had to
+decrypt a sops file to print a name would be a way to make sbx decrypt on demand. What it prints is
+the *declaration*.
 
 See also: [`[secret]`](../configuration/secret) · [`[task]`](../configuration/task) ·
 [`sbx task secrets`](task#secrets) (the same inventory as an in-cage caller sees it) ·
@@ -33,7 +35,7 @@ sbx secret list [-a|--app <name>] [--sources] [--json]
 `--json` always carries the resolver chain, where the human listing shows it only under
 `--sources`: that flag exists to keep a terminal line short, and a consumer has no such
 constraint. It is still the chain's **description** (a variable name, a file path, a plugin
-locator), never a resolved value. Nothing here reads a secret.
+locator), never a resolved value. Nothing in a listing reads a secret.
 
 Every value is printed as text, as [`sbx config show`](config) prints it: a control character, a
 character that reorders a line or a line separator, in a header name, a locator or a file path, is
@@ -63,6 +65,105 @@ Two kinds appear:
 Set `name` and `description` on a `[secret."host"]` entry to make this listing legible: a credential
 with no name is listed under its destination host. The name is also what a substituted value is
 reported as (`${NAME}`) in a task's output, so keep names non-sensitive.
+
+## `check`
+
+```
+sbx secret check [<ref>] [-a|--app <name>] [--json]
+```
+
+Resolves the credentials a launch from this directory would resolve, without launching, and exits
+non-zero when one it needs does not. It is the answer to "is my reference right" that does not take
+a run to get.
+
+| Argument or flag | Meaning |
+|---|---|
+| `<ref>` | resolve this one reference instead, declared or not: a `scheme://locator`, as a `from` takes it |
+| `-a`, `--app <name>` | fold that app's overlay, so what is checked is what `sbx app run <name>` resolves |
+| `--json` | print what came of each credential as a document |
+
+```
+$ sbx secret check
+  [warn] api.example.com  wire -> https://api.example.com: no source resolved the secret for `x-api-key` (tried: env EXAMPLE_KEY); it is `optional`, so a run goes on with this destination denied
+  [ ok ] gh_token  wire -> https://api.github.com  from sops secrets.enc.yaml#github.token
+  [FAIL] PGPASSWORD  env of task `db-query`: no source resolved the secret for `PGPASSWORD` (tried: env DEMO_DB_PASSWORD)
+
+1 of 3 credentials resolved
+```
+
+A line that resolved names the source that answered, which for a
+[fallback chain](../secrets/resolvers#fallback-chains) is how to see which one a launch would use.
+
+- **`[FAIL]`**: no source answered, or one failed. A launch stops on it, or, for a task's
+  credential, that task does.
+- **`[warn]`**: the same, on an entry that says
+  [`optional = true`](../configuration/secret#optional-what-an-unresolvable-credential-costs). A
+  launch goes on and denies its destination.
+
+The exit code is 1 when there is a `[FAIL]` and 0 otherwise. A configuration a launch refuses, an
+unknown app and a `<ref>` that is no reference exit 2.
+
+Beyond what `list` names, two more credentials are checked, because a launch reads them the same
+way: the one a [`[broker.<name>]`](../configuration/broker) places, and the one the
+[`[distro]`](../configuration/distro#a-private-registry) registry asks for.
+
+### What it runs, and what it does not
+
+The sources are really read, on the host, by the code a launch reads them with. So `sops` decrypts,
+and a [resolver plugin](../plugins/resolvers) runs in its sandbox, behind the broker it was granted:
+it may ask you to unlock a vault, reach its network or renew a session, as it does at a launch. Only
+the source that answered or the reason none did is kept.
+
+The project's own declarations count once [`sbx trust`](trust) approved them. Until then a launch
+leaves them out, and so does the check: a warning says so and none of their sources is read.
+
+Two things it does not tell:
+
+- **Whether the value is the right one.** Nothing is sent to the destination, and a
+  [`sign`](../plugins/signer) plugin is not started. A revoked token resolves.
+- **An entry the configuration leaves out**, one with no `type` or whose scheme no installed plugin
+  claims. A launch leaves it out too, so there is nothing to resolve: a warning names it, and the
+  exit code does not count it. [`sbx config check --strict`](config#sbx-config-check) is what fails
+  on one, which makes the two a pair in a script.
+
+### One reference
+
+With a `<ref>`, that reference is resolved alone, whether or not the configuration declares it, which
+is how to try one before writing it down:
+
+```
+$ sbx secret check env://GH_TOKEN
+  [ ok ] env://GH_TOKEN  from env GH_TOKEN
+```
+
+It is read as an entry of this configuration would be: a relative `sops://` file from the project,
+and only as the bytes the project's trust covers; a plugin with what its
+[`[plugin.<name>]`](../plugins/configuring) table supplies. A word with no `scheme://` is refused
+without being repeated, since it may be the secret itself, typed where its reference goes.
+
+### `--json`
+
+```json
+{
+  "ok": false,
+  "credentials": [
+    {
+      "name": "PGPASSWORD",
+      "kind": "task-env",
+      "scope": "task db-query",
+      "to": null,
+      "optional": false,
+      "ok": false,
+      "source": null,
+      "error": "no source resolved the secret for `PGPASSWORD` (tried: env DEMO_DB_PASSWORD)"
+    }
+  ]
+}
+```
+
+`ok` at the top is the exit code's answer: true when every credential resolved or is optional. `kind`
+is `wire` or `task-env` as in a listing, `broker`, `registry`, or `reference` for a `<ref>`, which has
+no `scope`.
 
 ## The declaration behind a listing
 
@@ -94,11 +195,14 @@ sbx secret ls                          # the alias
 sbx secret list --sources              # …and where each value would come from
 sbx secret list -a claude-code         # what `sbx app run claude-code` would carry
 sbx secret list -a claude-code --sources
+sbx secret check                       # does each of them resolve, here and now
+sbx secret check -a claude-code        # …and for that app
+sbx secret check sops://secrets.enc.yaml#github.token   # one reference, before declaring it
 ```
 
 `--sources` prints locators, never values: a variable name, a file path plus its
-key. It is the flag for "why is this credential empty" (the variable is unset on the
-host) without ever making sbx decrypt anything.
+key. It says where to look when a credential is missing without ever making sbx decrypt
+anything; `check` is the one that looks.
 
 An app's overlay can add credentials the project alone does not have, so `-a` and the
 bare form legitimately differ. To see the same inventory as an in-cage caller sees it,

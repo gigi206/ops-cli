@@ -1,12 +1,11 @@
-//! `sbx secret <subcommand>`: the credential inventory — what this project's configuration declares,
-//! by name.
+//! `sbx secret <subcommand>`: the credentials this project's configuration declares.
 //!
-//! One subcommand, `list`. It answers "which credentials does this configuration carry, and what are
-//! they for" from the resolved config: the wire-injected ones (`[secret."host"]`, brokered into a
-//! request by the egress proxy) and the ones a declared operation reads from its environment
-//! (`[task.<name>.secret]`).
+//! [`mod@check`] resolves them and says which do. The rest of this file is `list`, the inventory. It
+//! answers "which credentials does this configuration carry, and what are they for" from the
+//! resolved config: the wire-injected ones (`[secret."host"]`, brokered into a request by the egress
+//! proxy) and the ones a declared operation reads from its environment (`[task.<name>.secret]`).
 //!
-//! It never reads a value, and it never resolves a source: an inventory that had to decrypt a sops
+//! The inventory never reads a value, and it never resolves a source: one that had to decrypt a sops
 //! file to list a name would be a way to make sbx decrypt on demand. What it prints is the
 //! declaration — name, destination or task, and description — plus *where the value would come from*
 //! by locator (a variable name, a file path), which is the declaration too.
@@ -17,13 +16,16 @@ use std::process::ExitCode;
 
 use crate::{config, diag, help, style};
 
-/// `sbx secret <subcommand>`: currently `list`.
+mod check;
+
+/// `sbx secret <subcommand>`: `list` what is declared, or `check` that it resolves.
 pub(crate) fn secret_cmd(args: &[OsString]) -> ExitCode {
     if let Some(code) = help::maybe_help("secret", args) {
         return code;
     }
     match args.first().and_then(|a| a.to_str()) {
         Some("list") | Some("ls") => secret_list(&args[1..]),
+        Some("check") => check::secret_check(&args[1..]),
         // The bare verb prints the page, and a word that names no subcommand, UTF-8 or not, is
         // refused by name.
         _ => crate::cli::unknown_subcommand(&["secret"], args),

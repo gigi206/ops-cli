@@ -149,6 +149,8 @@ const READ_ONLY_VERBS: &[&[&str]] = &[
     &["ssh-agent", "logs", "999999"],
     &["session", "logs", "999999"],
     &["secret", "list"],
+    // The reference is the one positional of `secret check`.
+    &["secret", "check", "env://SBX_ARGV_UNSET"],
     // The operation is their one positional (an invocation too, for `show` and `logs`), so the
     // probe follows one: a bare token after the verb names what to narrow to, which no session
     // declaring it answers with a failure of its own.
@@ -395,6 +397,7 @@ fn an_option_is_never_taken_as_another_options_value() {
     let cases: &[&[&str]] = &[
         &["config", "show", "--app", "--json"],
         &["secret", "list", "--app", "--sources"],
+        &["secret", "check", "--app", "--json"],
         &["net", "rules", "--app", "--json"],
         &["net", "rules", "--source", "--json"],
         &["net", "rules", "--filter", "--json"],

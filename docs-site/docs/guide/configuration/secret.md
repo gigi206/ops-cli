@@ -381,4 +381,5 @@ is re-derived from what was declared, not from what the baseline posture cleared
 sbx config show           # "secrets: N injected host-side" (the value is never shown)
 sbx config show --details # each credential by destination host, source, and whether it is optional
 sbx test net <url>        # notes a declared injection for that host (by header/source)
+sbx secret check          # resolves each one, and says which do not (the value is never shown)
 ```

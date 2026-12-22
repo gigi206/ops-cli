@@ -36,11 +36,12 @@
 //! that process begins with and [`mod@equip`] the tool-equip vocabulary that script speaks.
 //! Beside them are the callers that borrow the machinery without being a launch: [`mod@detach`]
 //! (the background daemon and the format of its log), [`mod@session`] (`attach` and `stop`),
-//! [`mod@reclaim`] (`sbx gc`) and [`mod@roll`] (the two `sbx upgrade` rolls that need a cage).
+//! [`mod@reclaim`] (`sbx gc`), [`mod@credentials`] (`sbx secret check`) and [`mod@roll`] (the two
+//! `sbx upgrade` rolls that need a cage).
 //!
 //! The prerequisites stay here rather than moving down with their biggest reader because a child
 //! module sees every private item of its parent with no annotation, so one copy in this file is
-//! reachable from all eight without widening anything.
+//! reachable from all nine without widening anything.
 
 use super::binds::{self, Userland};
 use super::broker;
@@ -71,8 +72,9 @@ mod build;
 mod cage;
 mod equip;
 mod startup;
-// The verbs that borrow the machinery above without being a launch: the detached daemon and its
-// log, the two session verbs, `sbx gc`, and the two `sbx upgrade` rolls.
+// The verbs that borrow the machinery above without being a launch: `sbx secret check`, the detached
+// daemon and its log, the two session verbs, `sbx gc`, and the two `sbx upgrade` rolls.
+mod credentials;
 mod detach;
 mod reclaim;
 mod roll;
@@ -84,6 +86,7 @@ use detach::launch_detached;
 use session::{launch_display_name, render_gui_stop_hint};
 
 pub(crate) use build::{RUNTIME_DIR_ENV, WAYLAND_DISPLAY_ENV};
+pub(crate) use credentials::{Brokered, CredentialProbe};
 pub(crate) use detach::{SessionHeader, detach_log_path, parse_session_header};
 pub(crate) use reclaim::{gc, superseded_reclaimable_hint};
 pub(crate) use roll::{

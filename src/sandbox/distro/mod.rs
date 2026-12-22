@@ -19,6 +19,9 @@ pub(crate) mod registry;
 pub(crate) mod store;
 pub(crate) mod unpack;
 
+/// What an error calls the credential of a `[distro] auth` reference, which has no name of its own.
+pub(crate) const CREDENTIAL: &str = "the distribution registry";
+
 /// Resolve the credential a `[distro] auth` reference names, host-side.
 ///
 /// `None` when no credential was declared, which is every public image and so almost every
@@ -43,7 +46,7 @@ pub(crate) fn credential(
     };
     crate::sandbox::egress::resolve_chain(
         std::slice::from_ref(source),
-        "the distribution registry",
+        CREDENTIAL,
         project_root,
         bwrap,
         &[],
