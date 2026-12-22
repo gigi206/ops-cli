@@ -2218,10 +2218,12 @@ mod tests {
     }
 
     /// A layer takes one line, whatever its directory is named: a line break in the name cannot
-    /// start a line of its own, nor an escape sequence or a reordering character reach the terminal.
+    /// start a line of its own, nor an escape sequence, a reordering character or a line separator
+    /// reach the terminal.
     #[test]
     fn resolution_layers_render_a_path_escaped() {
-        let path = PathBuf::from("/p\n  global  /forged  (present)\u{1b}[31m\u{202e}/.sbx.toml");
+        let path =
+            PathBuf::from("/p\n  global  /forged  (present)\u{1b}[31m\u{202e}\u{2028}/.sbx.toml");
         let layers = vec![config::manage::Layer {
             label: "project",
             path: Some(path),
@@ -2229,11 +2231,14 @@ mod tests {
         let plain = render_resolution_layers(&layers, &style::Palette::plain());
         assert!(
             plain.contains(
-                "\n  project /p\\x0a  global  /forged  (present)\\x1b[31m\\u{202e}/.sbx.toml  (absent)\n"
+                "\n  project /p\\x0a  global  /forged  (present)\\x1b[31m\\u{202e}\\u{2028}/.sbx.toml  (absent)\n"
             ),
             "{plain}"
         );
-        assert!(!plain.contains(['\x1b', '\u{202e}']), "{plain:?}");
+        assert!(
+            !plain.contains(['\x1b', '\u{202e}', '\u{2028}']),
+            "{plain:?}"
+        );
     }
 
     #[test]
@@ -2527,10 +2532,10 @@ mod tests {
     /// or not it is trusted, and a TOML string carries any character through its escapes.
     #[test]
     fn a_value_is_shown_to_a_person_as_text_and_handed_to_a_program_as_written() {
-        let value = "G01\u{1b}[7m\nforged\u{202e}X";
+        let value = "G01\u{1b}[7m\nforged\u{202e}X\u{2028}Y";
         assert_eq!(get_output(value, false), value);
         let shown = get_output(value, true);
-        assert_eq!(shown, "G01\\x1b[7m\\x0aforged\\u{202e}X");
+        assert_eq!(shown, "G01\\x1b[7m\\x0aforged\\u{202e}X\\u{2028}Y");
         assert_eq!(get_output("plain value", true), "plain value");
     }
 }

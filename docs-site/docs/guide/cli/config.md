@@ -40,9 +40,10 @@ came from, `(default)`, `(global)`, or `(project)`, colored by level. Warnings
 explain what was dropped and why. No launch, no nix, no network.
 
 Every value is printed as text, so a file nobody has approved yet cannot drive the terminal it is
-read in. A control character or a character that reorders a line is written out as an escape
-(`\x1b`, `\u{202e}`, a line break as `\x0a`), or replaced by a space in an environment value, a
-`[fs]` entry and an operation's description. `--json` keeps the bytes the file holds.
+read in. A control character, a character that reorders a line or a line separator is written
+out as an escape (`\x1b`, `\u{202e}`, `\u{2028}`, a line break as `\x0a`), or replaced by a
+space in an environment value, a `[fs]` entry and an operation's description. `--json` keeps the
+bytes the file holds.
 
 The declared operations are the **static** view of `[task.<name>]`, and the one place to
 confirm a block survived validation without launching anything:
@@ -210,9 +211,9 @@ formatting. `get` reads the raw declared value in that file (an unset key exits 
 for the effective value
 across layers, use [`show`](#sbx-config-show). Its output goes to a program as the file
 holds it, so `$(sbx config get <key>)` reads the value itself; on a terminal, a control
-character or a character that reorders a line is written out as an escape (`\x1b`,
-`\u{202e}`, a line break as `\x0a`), since the file read by default is the project's
-`.sbx.toml`, trusted or not.
+character, a character that reorders a line or a line separator is written out as an escape
+(`\x1b`, `\u{202e}`, `\u{2028}`, a line break as `\x0a`), since the file read by default is
+the project's `.sbx.toml`, trusted or not.
 
 | Verb | What it edits |
 |---|---|
@@ -250,8 +251,9 @@ ways to say what you meant.
 Most values the loader would drop are refused here instead, so that a write that reports
 success is one the next launch honours. That covers the egress and `proc` rule lists,
 `forward` remaps, the `[fs]` entries and patterns, `[devices] allow`, `[ssh_agent] allow`,
-the `[network]` table's `http2` and `shared_credential` lists, and `[seccomp] allow`: a name that is
-not in sbx's denylist is refused at the write rather than committed and dropped, since a
+the `[network]` table's `http2` and `shared_credential` lists, a `binds` path, an `[open]`
+key, a `[packages]` name, and `[seccomp] allow`: a name that is not in sbx's denylist is
+refused at the write rather than committed and dropped, since a
 config claiming a syscall is reopened and a kernel that still denies it is the worst of
 the two outcomes. It also covers the values read out of a fixed set: a `network`, `proc`,
 `gui` or `notify` posture and an app's `home_scope`, so `set network.mode bogus` is
@@ -259,11 +261,6 @@ refused rather than written for the next launch to stop on. A write to a global 
 profile (`--app <name> -g`) is also held to how the loader reads a profile, one app whole or
 not at all, so a value that would make it drop the profile, such as a malformed
 `contract`, is refused instead of costing you the app.
-
-Three values are not checked yet, and are still committed and then dropped at the next
-load: a relative `binds` path (a write checks only that a bare string does not end in the
-command line's `:ro`/`:rw`), an `[open]` key that is not a URI scheme, and a `[packages]`
-name outside the characters the loader admits.
 
 `add` and `rm` are the safe half: they never restate a list, so nothing is lost by
 omission. Adding an entry already present, or removing one that is not there, changes
@@ -419,8 +416,8 @@ sbx config path [-l|-g|-c <file>]
 ```
 
 With no scope flag, lists every config layer in resolution order (global then project)
-and whether each exists, a control character or a character that reorders a line in a path
-written out as an escape. With a scope flag, prints just that file's path, as it is (for
+and whether each exists, a control character, a character that reorders a line or a line
+separator in a path written out as an escape. With a scope flag, prints just that file's path, as it is (for
 scripting and for locating the global config).
 
 ## `sbx config edit`

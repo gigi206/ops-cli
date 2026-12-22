@@ -1608,8 +1608,8 @@ pub(super) const PAGES: &[Page] = &[
             edited with `sbx config edit`, not read as a single value.\n\
             \n\
             A program reading the output gets the value as the file holds it. On a terminal, a\n\
-            control character or a character that reorders a line is written out as an escape\n\
-            (\\x1b, \\u{202e}, a line break as \\x0a).\n\
+            control character, a character that reorders a line or a line separator is written\n\
+            out as an escape (\\x1b, \\u{202e}, \\u{2028}, a line break as \\x0a).\n\
             \n\
             --app <name> addresses an app's config: inline (a project .sbx.toml) it reads\n\
             app.<name>.<key>; with -g it reads the top-level key from the app's profile file\n\

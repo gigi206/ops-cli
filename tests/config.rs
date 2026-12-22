@@ -139,10 +139,10 @@ fn reorders(c: char) -> bool {
 fn config_show_writes_what_a_config_chose_as_text_that_drives_nothing() {
     // `config show` is how a project's file is read before anyone approves it, so each value below
     // carries its own tag and a right-to-left override, and the ones no gate refuses an escape
-    // sequence and a line break as well. The header name is the exception, a plain one: it is held
-    // to the HTTP token, which refuses both. One app comes from the untrusted project, the other
-    // from its profile and the rest from the global config, where the gates that let a reordering character through are the ones
-    // that decide.
+    // sequence, a line break and a line separator as well. The header name is the exception, a plain
+    // one: it is held to the HTTP token, which refuses them. One app comes from the untrusted
+    // project, the other from its profile and the rest from the global config, where the gates that
+    // let a reordering character through are the ones that decide.
     let fx = Project::new("cfg");
     let bound = fx.bind_target("F11\u{202e}X");
     let r = "\\u202eX";
@@ -150,11 +150,11 @@ fn config_show_writes_what_a_config_chose_as_text_that_drives_nothing() {
         &r#"binds = [BOUND]
 
 [env]
-F08 = "F08RLO"
+F08 = "F08\u2028RLO"
 
 [proc]
 mode  = "ask"
-allow = ["F03\u001b[7m\nRLO"]
+allow = ["F03\u001b[7m\n\u2028RLO"]
 deny  = ["F04RLO"]
 
 [network]
@@ -183,7 +183,7 @@ probe = ["F05RLO"]
     );
     fx.write_project(
         &r#"[app.probe]
-cmd = ["F01\u001b[7m\nforgedRLO"]
+cmd = ["F01\u001b[7m\nforged\u2028RLO"]
 contract = { arg = "--F02RLO" }
 "#
         .replace("RLO", r),
@@ -207,16 +207,16 @@ contract = { arg = "--F02RLO" }
         assert!(
             !stdout
                 .chars()
-                .any(|c| (c.is_control() && c != '\n') || reorders(c)),
+                .any(|c| (c.is_control() && c != '\n') || reorders(c) || c == '\u{2028}'),
             "{args:?} wrote a character that drives the terminal:\n{stdout:?}"
         );
         shown.push_str(&stdout);
     }
     // Escaped, not dropped: every tag is still there to read, its override written out.
     for tag in [
-        "F01\\x1b[7m\\x0aforged",
+        "F01\\x1b[7m\\x0aforged\\u{2028}",
         "F02",
-        "F03\\x1b[7m\\x0a",
+        "F03\\x1b[7m\\x0a\\u{2028}",
         "F04",
         "F05",
         "F06",
@@ -231,7 +231,7 @@ contract = { arg = "--F02RLO" }
     }
     // Folded instead: a task's description where it is read, before any view holds it, and an
     // environment variable where it is printed.
-    for folded in ["F08 X", "F09 X", "F10 X"] {
+    for folded in ["F08  X", "F09 X", "F10 X"] {
         assert!(
             shown.contains(folded),
             "`{folded}` is not shown folded:\n{shown}"
@@ -240,7 +240,7 @@ contract = { arg = "--F02RLO" }
 
     // The machine document is not a terminal: it keeps the bytes the config holds.
     let doc = common::json_of(&fx.run_ok(&["config", "show", "--json"]));
-    assert_eq!(doc["env"][0]["value"], "F08\u{202e}X");
+    assert_eq!(doc["env"][0]["value"], "F08\u{2028}\u{202e}X");
 }
 
 #[test]
