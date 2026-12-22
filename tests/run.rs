@@ -7243,6 +7243,90 @@ fn a_synthetic_xdg_open_surfaces_the_url_and_exits_zero() {
     );
 }
 
+/// What `[open]` declares, in a real cage: `xdg-open` hands a link to the handler of its scheme,
+/// whatever its case and with or without `//`, a `detach` handler's output goes to the log in the
+/// home, and a scheme nothing declares is named on stderr and succeeds.
+///
+/// The route the desktop portal takes is read off the files it resolves a link through: the entry
+/// claims the scheme and its `Exec=` is the router `PATH` leads to. Neither route is the cage's to
+/// change. Each directory between the home and those files is a mount of its own (`.local`,
+/// `.local/share` and `.config`), so none can be renamed out from under them, and stays as writable
+/// as the rest of the home. The second launch finds all of it again over the home the first left.
+#[test]
+fn a_declared_handler_answers_a_link_and_the_cage_cannot_take_its_place() {
+    let project = TmpDir::prefixed("r", "open-proj");
+    let data = TmpDir::prefixed("r", "open-data");
+    let config = TmpDir::prefixed("r", "open-conf");
+    std::fs::create_dir_all(config.path().join("sbx")).unwrap();
+    std::fs::write(
+        config.path().join("sbx/sbx.toml"),
+        r#"[open]
+demo = ["sh", "-c", 'printf "handled <%s>\n" "$1"', "handler"]
+later = { cmd = ["sh", "-c", 'printf "detached <%s>\n" "$1"', "handler"], mode = "detach" }
+"#,
+    )
+    .unwrap();
+    let run = |script: &str| {
+        sbx()
+            .args(["run", "--", "sh", "-c", script])
+            .current_dir(project.path())
+            .env("XDG_CONFIG_HOME", config.path())
+            .env("XDG_DATA_HOME", data.path())
+            .output()
+            .expect("spawn sbx run")
+    };
+    probe_or_skip!("[open] e2e", run("true"));
+    // Each line of the script's output is one fact, so a failure names the ones that are wrong.
+    let script = r#"
+for link in 'demo://callback?code=1&state=a b' 'DEMO:callback' ; do xdg-open "$link"; done
+xdg-open 'other://nobody' 2>&1; echo "other exits $?"
+xdg-open 'later://callback'; echo "detach exits $?"
+for i in 1 2 3 4 5 6 7 8 9 10; do [ -s ~/.sbx-open.log ] && break; sleep 0.5; done
+cat ~/.sbx-open.log; rm -f ~/.sbx-open.log
+router=$(command -v xdg-open)
+entry=~/.local/share/applications
+grep -qx "Exec=$router %u" "$entry"/*.desktop && echo "the entry runs the router"
+grep -q 'x-scheme-handler/demo' "$entry"/*.desktop "$entry/mimeinfo.cache" && echo "the entry claims demo"
+grep -q '^x-scheme-handler/demo=' ~/.config/mimeapps.list && echo "the defaults name demo"
+taken() { if "$@" 2>/dev/null; then echo "TAKEN: $*"; else echo "held: $1 ${2##*/}"; fi; }
+taken mv ~/.local ~/moved
+taken mv ~/.local/share ~/.local/moved
+taken mv ~/.config ~/moved
+taken rm "$entry/sbx-open-uri.desktop"
+taken cp /bin/sh "$entry/mine.desktop"
+taken cp /bin/sh ~/.config/mimeapps.list
+taken cp /bin/sh "$router"
+touch ~/.local/beside ~/.local/share/beside ~/.config/beside && echo "the rest is writable"
+"#;
+    let expected = "handled <demo://callback?code=1&state=a b>\n\
+                    handled <DEMO:callback>\n\
+                    sbx: open on the host: other://nobody\n\
+                    other exits 0\n\
+                    detach exits 0\n\
+                    detached <later://callback>\n\
+                    the entry runs the router\n\
+                    the entry claims demo\n\
+                    the defaults name demo\n\
+                    held: mv .local\n\
+                    held: mv share\n\
+                    held: mv .config\n\
+                    held: rm sbx-open-uri.desktop\n\
+                    held: cp sh\n\
+                    held: cp sh\n\
+                    held: cp sh\n\
+                    the rest is writable\n";
+    for launch in ["the first launch", "a second one over the same home"] {
+        let out = run(script);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            expected,
+            "{launch}: exit {:?}\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 #[test]
 fn a_bin_bash_shebang_resolves_in_the_cage() {
     // A `#!/bin/bash` shebang resolves in a hermetic cage. The cage carries no host `/bin/bash`
