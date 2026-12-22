@@ -1302,7 +1302,6 @@ impl TaskEngine {
 
         let deadline = Instant::now() + task.timeout;
         let waited = self.await_cage(&mut child, deadline, invocation);
-        let waited = end_on_failure(&mut child, waited);
         let streams = join_readers(out_reader, err_reader);
         let (status, timed_out, stopped) = waited?;
         let ((stdout, out_cut), (stderr, err_cut)) = streams?;
@@ -1319,6 +1318,10 @@ impl TaskEngine {
 
     /// Wait for the cage `child` to end, killing it at `deadline` or when invocation `invocation`
     /// is asked to stop. Its status, and whether it ended on the timeout's kill or on the stop's.
+    ///
+    /// An error from the wait itself is handed back as it is, the cage neither killed nor reaped:
+    /// it means the kernel already reaped it, so its pid may be another process's by now
+    /// ([`super::cagewait::wait_capped`] says when that is).
     fn await_cage(
         &self,
         child: &mut std::process::Child,
@@ -2478,21 +2481,6 @@ pub(super) fn spawn_launcher(mut command: Command) -> io::Result<std::process::C
     let child = command.spawn();
     drop(command);
     child
-}
-
-/// `waited`, after ending the cage `child` when waiting on it failed.
-///
-/// An error out of the wait used to return at once: the cage went on running with its credential,
-/// past its timeout and out of reach of a stop, and its two readers were left detached. Killing it
-/// by pid is safe here because nothing else reaps sbx's children — `main` takes back the default
-/// `SIGCHLD` before it starts anything, and no code waits on `-1` — so the pid stays this child's,
-/// a zombie at worst, until it is waited for below.
-fn end_on_failure<T>(child: &mut std::process::Child, waited: io::Result<T>) -> io::Result<T> {
-    if waited.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    waited
 }
 
 /// One stream as a reader kept it: the bytes, and whether the stream was cut.

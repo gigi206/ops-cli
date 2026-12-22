@@ -2150,22 +2150,25 @@ fn no_randomness_refuses_the_nonce_rather_than_inventing_one() {
     assert_eq!(drawn, "0abcff");
 }
 
-/// A cage whose wait failed is killed and reaped before the failure is returned, so it does not
-/// run on past its timeout with nothing left to stop it.
+/// A wait that fails is reported as the kernel answered it, at once rather than at the deadline. It
+/// fails on a child already reaped, whose pid is no longer this one's to signal.
 #[test]
-fn a_failed_wait_ends_the_cage_before_it_is_reported() {
-    use std::os::unix::process::ExitStatusExt as _;
-    let mut child = std::process::Command::new("sleep")
-        .arg("30")
+fn a_failed_wait_is_reported_as_it_is() {
+    let data = crate::testutil::TmpDir::new();
+    let engine = engine_at(data.path(), Vec::new());
+    let mut child = std::process::Command::new("true")
         .spawn()
-        .expect("spawn sleep");
-    let waited: io::Result<()> = Err(io::Error::other("the wait failed"));
-    assert!(end_on_failure(&mut child, waited).is_err());
-    let status = child
-        .try_wait()
-        .expect("the status")
-        .expect("the cage has ended by the time the failure is returned");
-    assert_eq!(status.signal(), Some(libc::SIGKILL));
+        .expect("spawn true");
+    let mut status = 0;
+    // SAFETY: the pid is this test's own unreaped child, and `status` outlives the call.
+    let reaped = unsafe { libc::waitpid(child.id() as libc::pid_t, &mut status, 0) };
+    assert_eq!(reaped, child.id() as libc::pid_t);
+    let begun = Instant::now();
+    let failed = engine
+        .await_cage(&mut child, begun + Duration::from_secs(60), 0)
+        .expect_err("nothing is left to wait for");
+    assert_eq!(failed.raw_os_error(), Some(libc::ECHILD));
+    assert!(begun.elapsed() < Duration::from_secs(30));
 }
 
 /// Both stream readers are joined before either one's error is returned: an error on stdout does
