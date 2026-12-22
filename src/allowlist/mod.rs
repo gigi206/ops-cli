@@ -1904,8 +1904,8 @@ impl EgressPolicy {
     ///
     /// The filtering proxy and the `sbx test net` tester both decide through [`Self::explain`]
     /// (they need the deciding rule and the request's actual method), so this convenience view is
-    /// exercised only by tests.
-    #[allow(dead_code)]
+    /// compiled for the tests alone.
+    #[cfg(test)]
     pub(crate) fn permits(&self, host: &str, port: u16, path: &str) -> bool {
         matches!(
             self.explain(host, port, path, "GET"),

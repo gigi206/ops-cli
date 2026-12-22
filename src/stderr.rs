@@ -22,9 +22,6 @@ macro_rules! err {
 
 /// [`eprintln!`] for sbx's standard error, on the same terms as `err!`.
 macro_rules! errln {
-    () => {
-        err!("\n")
-    };
     ($($arg:tt)*) => {
         err!("{}\n", format_args!($($arg)*))
     };

@@ -5187,8 +5187,8 @@ fn existing_parent_mut<'d>(
 /// `None` when no guard could be named, which is when there is no trust store directory to place
 /// it under. The edit then proceeds unguarded, as every edit did before the guard existed.
 pub(crate) struct WriteGuard(
-    // Held only for its `Drop`: closing the fd is what releases the `flock`. Never read.
-    #[allow(dead_code)] Option<std::rc::Rc<std::fs::File>>,
+    // Held for its `Drop`: closing the fd is what releases the `flock`.
+    Option<std::rc::Rc<std::fs::File>>,
 );
 
 thread_local! {
