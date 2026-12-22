@@ -73,7 +73,8 @@ const DESCRIPTORS_WANTED: libc::rlim_t = 65_536;
 ///
 /// Called once the supervised cage has started, and undone in every cage started after it
 /// ([`inherit_across_exec`]): the limit is part of what a program is given, and one written for
-/// `select` misbehaves on a descriptor numbered past 1023.
+/// `select` misbehaves on a descriptor numbered past 1023. A program of the host this process starts
+/// keeps the raised one.
 pub(super) fn raise_descriptor_limit() {
     STARTED_UNDER.get_or_init(|| {
         let mut limit = libc::rlimit {

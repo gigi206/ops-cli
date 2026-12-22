@@ -188,7 +188,9 @@ use notify::{
 use open_lens::{CageMounts, OpenLens, handle_open, probe_and_vouch, probe_in_cage_root};
 use pending::SWEEP_EVERY;
 use report::{Undecidable, unmatched_word};
-use target::{ExecName, exec_args, exec_argv_arg, open_args, read_argv, read_exec_path};
+use target::{
+    ExecName, exec_args, exec_argv_arg, open_args, out_of_means, read_argv, read_exec_path,
+};
 
 /// Where the exec shim is bound read-only inside the cage, and where the notification handoff
 /// socket appears. Both under `/opt/sbx`, beside the egress CA — a path the cage cannot reach outside
@@ -675,6 +677,16 @@ fn exec_verdict(
     notif: Option<(libc::c_int, u64)>,
 ) -> Decided {
     let read = match read_exec_path(pid, addr, notif) {
+        // This supervisor had nothing left to read the name with, and no rule could have spoken
+        // about it: refusing would stop a program over a shortage that is not the cage's.
+        ExecName::Unterminated(errno) if out_of_means(errno) && !cx.governs() => {
+            return Decided {
+                verdict: cx.policy.unmatched(),
+                shown: "<unreadable>".to_string(),
+                probed: "<unreadable>".to_string(),
+                because: Because::Policy,
+            };
+        }
         // Not a path, or not one this supervisor could read from a target still parked: refused
         // with the errno the kernel fails it with, rather than decided under bytes that name
         // nothing or taken to the mode's default like a read that did not work.

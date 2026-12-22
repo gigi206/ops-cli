@@ -32,9 +32,15 @@ pub(super) fn open_target_mem(
         return Err(Unopened::OutOfReach);
     }
     opened.map_err(|e| match e.raw_os_error() {
-        Some(errno @ (libc::EMFILE | libc::ENFILE | libc::ENOMEM)) => Unopened::Short(errno),
+        Some(errno) if out_of_means(errno) => Unopened::Short(errno),
         _ => Unopened::OutOfReach,
     })
+}
+
+/// Whether `errno` says that this process has no descriptor or no memory left, rather than
+/// anything of what it asked for. No read of a target's memory answers with one of the three.
+pub(super) fn out_of_means(errno: libc::c_int) -> bool {
+    matches!(errno, libc::EMFILE | libc::ENFILE | libc::ENOMEM)
 }
 
 /// Why a target's memory was not opened ([`open_target_mem`]).
@@ -275,7 +281,7 @@ fn say_once_that_reads_are_refused(errno: libc::c_int) {
     if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
         crate::diag::warn(&format!(
             "the supervisor of this session cannot read what the cage opens or runs ({}), so each \
-             such call is refused with that error until it can",
+             such call a rule could speak about is refused with that error until it can",
             std::io::Error::from_raw_os_error(errno)
         ));
     }

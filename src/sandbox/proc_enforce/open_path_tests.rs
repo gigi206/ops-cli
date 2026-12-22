@@ -699,6 +699,36 @@ fn wrong_reads(pid: u32, lens: &OpenLens, file: &str) -> Vec<String> {
         matches!(stands(), Standing::Entry),
     );
 
+    let written = std::ffi::CString::new(file).expect("a path with no NUL");
+    let at = written.as_ptr() as u64;
+    // An exec of `file`, under a policy that has a rule and under one with nothing on it.
+    let (overlay, ring) = (ProcOverlay::new(), ExecRing::new(8));
+    let (pending, undecidable) = (PendingExec::new(), Undecidable::default());
+    let notifier = crate::sandbox::notify_sink::Notifier::disabled();
+    let mounts = CageMounts::default();
+    let run_under = |deny: &[&str]| {
+        let deny: Vec<String> = deny.iter().map(|rule| rule.to_string()).collect();
+        let policy = ProcPolicy::new(crate::proc_policy::ProcMode::Enforce, &[], &deny);
+        let cx = Deciding {
+            policy: &policy,
+            overlay: &overlay,
+            ring: &ring,
+            pending: &pending,
+            notifier: &notifier,
+            open: None,
+            mounts: &mounts,
+            binfmt: &[],
+            undecidable: &undecidable,
+            learn: None,
+        };
+        let me = std::process::id();
+        exec_verdict(&cx, &[], me, libc::AT_FDCWD, at, 0, None).verdict
+    };
+    expect(
+        "free: an exec no rule names is allowed",
+        run_under(&["other"]) == Verdict::Allow && run_under(&[]) == Verdict::Allow,
+    );
+
     let mut held = match fill_the_descriptor_table() {
         Ok(held) => held,
         Err(e) => return vec![format!("the table is not filled: {e}")],
@@ -718,8 +748,14 @@ fn wrong_reads(pid: u32, lens: &OpenLens, file: &str) -> Vec<String> {
         matches!(stands(), Standing::Unwalked),
     );
     expect("full: an exec through self is refused", refused());
-    let written = std::ffi::CString::new(file).expect("a path with no NUL");
-    let at = written.as_ptr() as u64;
+    expect(
+        "full: an exec a rule could speak about is refused",
+        run_under(&["other"]) == Verdict::Deny,
+    );
+    expect(
+        "full: an exec no rule could refuse is allowed",
+        run_under(&[]) == Verdict::Allow,
+    );
     expect(
         "full: the name of an exec is refused with the errno met",
         read_exec_path(std::process::id(), at, None) == ExecName::Unterminated(libc::EMFILE),
