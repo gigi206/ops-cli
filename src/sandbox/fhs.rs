@@ -522,10 +522,9 @@ mod resolve_tests {
             .expect("resolve nixpkgs");
         // engine == base here (the decoupling is exercised by the launcher and its own
         // tests); this check is about the userland being usable from sbx's store.
-        let Ok(u) = resolve_userland(&nix, &layout, &nixpkgs, &nixpkgs) else {
-            skip_unreachable!(
-                "skipping userland resolution: base provisioning failed (cache or channel drift)"
-            );
+        let Some(u) = crate::testutil::provisioned("the base userland", || {
+            resolve_userland(&nix, &layout, &nixpkgs, &nixpkgs)
+        }) else {
             return;
         };
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::sandbox::distro::registry::tests::transient;
 
 /// `bwrap` when this host can actually stand a cage up; otherwise `None` to skip.
 fn bwrap() -> Option<PathBuf> {
@@ -155,21 +156,29 @@ fn the_commands_run_in_order_on_the_tree_and_a_failure_names_the_one_that_failed
     let tmp = crate::testutil::TmpDir::new();
     let rootfs = tmp.join("rootfs");
     let mut fetch_left = crate::sandbox::distro::registry::FETCH_TIME_PER_IMAGE;
-    let Ok(resolved) = crate::sandbox::distro::registry::resolve(&image, None, &mut fetch_left)
-    else {
-        skip_unreachable!("skipping the distribution build: the registry did not answer");
-        return;
+    let resolved = match crate::sandbox::distro::registry::resolve(&image, None, &mut fetch_left) {
+        Ok(resolved) => resolved,
+        Err(e) if transient(&e) => {
+            skip_unreachable!("skipping the distribution build: no verdict came back: {e}");
+            return;
+        }
+        Err(e) => panic!("resolving the image failed, and not on the network: {e}"),
     };
     for layer in &resolved.layers {
-        let Ok(blob) = crate::sandbox::distro::registry::fetch_layer(
+        let fetched = crate::sandbox::distro::registry::fetch_layer(
             &image,
             layer,
             tmp.path(),
             None,
             &mut fetch_left,
-        ) else {
-            skip_unreachable!("skipping the distribution build: a layer did not arrive");
-            return;
+        );
+        let blob = match fetched {
+            Ok(blob) => blob,
+            Err(e) if transient(&e) => {
+                skip_unreachable!("skipping the distribution build: a layer did not arrive: {e}");
+                return;
+            }
+            Err(e) => panic!("fetching a layer failed, and not on the network: {e}"),
         };
         crate::sandbox::distro::layers::apply(
             std::fs::File::open(&blob).unwrap(),

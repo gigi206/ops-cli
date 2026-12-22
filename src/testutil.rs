@@ -433,6 +433,67 @@ pub(crate) fn returns_within<T: Send + 'static>(
         .unwrap_or_else(|_| panic!("{what} did not return within {limit:?}"))
 }
 
+/// Best-effort TCP reach of the binary cache every base package comes from.
+pub(crate) fn cache_reachable() -> bool {
+    use std::net::ToSocketAddrs;
+    let Ok(mut addrs) = ("cache.nixos.org", 443).to_socket_addrs() else {
+        return false;
+    };
+    addrs.any(|addr| {
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(5)).is_ok()
+    })
+}
+
+/// What `provision`, a nix build a test needs, returned, or `None` once the skip is recorded under
+/// `what` because the binary cache is out of reach. Any other failure fails the test.
+///
+/// A failed build does not say which it was: nix puts its reason on the terminal, and the error
+/// handed back is the same for a download that was cut as for an attribute the pinned nixpkgs does
+/// not have. So the cache is asked. While it answers, the build is run once more, since a cut
+/// download leaves behind it whatever it had already brought in, and a second failure is not the
+/// network's.
+#[track_caller]
+pub(crate) fn provisioned<T>(
+    what: &str,
+    provision: impl FnMut() -> std::io::Result<T>,
+) -> Option<T> {
+    match attempted(provision, cache_reachable) {
+        Attempted::Done(built) => Some(built),
+        Attempted::OutOfReach(e) => {
+            skip_unreachable!("skipping {what}: the binary cache is unreachable ({e})");
+            None
+        }
+        Attempted::Failed(e) => panic!("{what}: failed twice, and the binary cache answers: {e}"),
+    }
+}
+
+/// How the build [`provisioned`] runs ended.
+#[derive(Debug)]
+enum Attempted<T> {
+    /// It built.
+    Done(T),
+    /// It failed, and the cache was out of reach when it had.
+    OutOfReach(std::io::Error),
+    /// It failed twice, the cache answering after each.
+    Failed(std::io::Error),
+}
+
+/// [`provisioned`]'s verdict, `reachable` saying whether the cache answers.
+fn attempted<T>(
+    mut provision: impl FnMut() -> std::io::Result<T>,
+    reachable: impl Fn() -> bool,
+) -> Attempted<T> {
+    let mut again = true;
+    loop {
+        match provision() {
+            Ok(built) => return Attempted::Done(built),
+            Err(e) if !reachable() => return Attempted::OutOfReach(e),
+            Err(e) if !again => return Attempted::Failed(e),
+            Err(_) => again = false,
+        }
+    }
+}
+
 /// Whether the server at `sock` takes a connection within `limit`, asked again every few
 /// milliseconds for as long as `alive` holds; the connection is closed at once.
 ///
@@ -2047,6 +2108,46 @@ fn an_off_host_skip_is_never_written_with_the_enforceable_macro() {
          (use the counted macro instead):\n{}",
         offenders.join("\n")
     );
+}
+
+/// A build that fails while the cache answers is run twice and then fails the test, and only one
+/// that fails with the cache out of reach is skipped: an error alone never excuses the test.
+#[test]
+fn a_failed_build_is_the_networks_only_while_the_cache_is_out_of_reach() {
+    // What each attempt answers, whether the cache is reached after each, the verdict, and how many
+    // attempts it took.
+    let cases: [(&[bool], &[bool], &str, usize); 6] = [
+        (&[true], &[], "done", 1),
+        (&[false, true], &[true], "done", 2),
+        (&[false], &[false], "out of reach", 1),
+        (&[false, false], &[true, false], "out of reach", 2),
+        (&[false, false], &[true, true], "failed", 2),
+        (&[false, false, true], &[true, true, true], "failed", 2),
+    ];
+    for (builds, answers, verdict, runs) in cases {
+        let (tried, asked) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let next = |of: &[bool], at: &std::cell::Cell<usize>| {
+            at.set(at.get() + 1);
+            of[at.get() - 1]
+        };
+        let got = attempted(
+            || match next(builds, &tried) {
+                true => Ok(()),
+                false => Err(std::io::Error::other("nix build failed")),
+            },
+            || next(answers, &asked),
+        );
+        let named = match got {
+            Attempted::Done(()) => "done",
+            Attempted::OutOfReach(_) => "out of reach",
+            Attempted::Failed(_) => "failed",
+        };
+        assert_eq!(
+            (named, tried.get()),
+            (verdict, runs),
+            "{builds:?} {answers:?}"
+        );
+    }
 }
 
 /// No test may give up in silence: a skip has to go through the macros, never through a bare

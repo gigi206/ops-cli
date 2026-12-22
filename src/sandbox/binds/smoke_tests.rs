@@ -1,5 +1,5 @@
 use super::*;
-use crate::testutil::{TmpDir, fingerprint};
+use crate::testutil::{TmpDir, cache_reachable, fingerprint, provisioned};
 use std::process::Command;
 
 /// `(bwrap, nix)` when bwrap, a capability-bearing userns, and nix are all
@@ -11,6 +11,14 @@ fn prerequisites() -> Option<(PathBuf, PathBuf)> {
     }
     let nix = crate::store::resolve_nix(None)?;
     Some((bwrap, nix))
+}
+
+/// The base userland a smoke runs on, or `None` once [`provisioned`] has recorded why there is none.
+#[track_caller]
+fn base_userland(nix: &Path, layout: &crate::store::Layout, channel: &str) -> Option<Userland> {
+    provisioned("the base userland", || {
+        super::super::fhs::resolve_userland(nix, layout, channel, channel)
+    })
 }
 
 #[test]
@@ -27,9 +35,7 @@ fn the_generated_argv_launches_a_working_hermetic_shell() {
     let nixpkgs = crate::store::LockTarget::global(&layout, None)
         .resolve(&nix, &layout)
         .expect("resolve nixpkgs");
-    let Ok(userland) = super::super::fhs::resolve_userland(&nix, &layout, &nixpkgs, &nixpkgs)
-    else {
-        skip_unreachable!("skipping: base userland provisioning failed (cache or channel drift)");
+    let Some(userland) = base_userland(&nix, &layout, &nixpkgs) else {
         return;
     };
 
@@ -141,9 +147,7 @@ fn the_nix_ld_shim_serves_foreign_binaries_and_unskews_cross_channel_tools() {
     let base_ref = crate::store::LockTarget::global(&layout, None)
         .resolve(&nix, &layout)
         .expect("resolve base channel");
-    let Ok(userland) = super::super::fhs::resolve_userland(&nix, &layout, &base_ref, &base_ref)
-    else {
-        skip_unreachable!("skipping: base userland provisioning failed (cache or channel drift)");
+    let Some(userland) = base_userland(&nix, &layout, &base_ref) else {
         return;
     };
     // The userland resolving says the cache answered *then*, not that it will answer for what this
@@ -151,7 +155,7 @@ fn the_nix_ld_shim_serves_foreign_binaries_and_unskews_cross_channel_tools() {
     // likeliest to lack while the base closure is warm. Asked with the helper the mise smokes
     // already use, so an unreachable cache is counted the way the line above counts it rather than
     // failing on a `provision` that was never this test's subject.
-    if !network_reachable() {
+    if !cache_reachable() {
         skip_unreachable!("skipping: the binary cache is unreachable, and this test provisions");
         return;
     }
@@ -356,9 +360,7 @@ fn the_cage_runs_from_a_writable_per_project_store_seeded_with_the_base_closure(
     let base_ref = crate::store::LockTarget::global(&layout, None)
         .resolve(&nix, &layout)
         .expect("resolve base channel");
-    let Ok(userland) = super::super::fhs::resolve_userland(&nix, &layout, &base_ref, &base_ref)
-    else {
-        skip_unreachable!("skipping: base userland provisioning failed (cache or channel drift)");
+    let Some(userland) = base_userland(&nix, &layout, &base_ref) else {
         return;
     };
     // The userland resolving says the cache answered *then*, not that it will answer for what this
@@ -366,7 +368,7 @@ fn the_cage_runs_from_a_writable_per_project_store_seeded_with_the_base_closure(
     // likeliest to lack while the base closure is warm. Asked with the helper the mise smokes
     // already use, so an unreachable cache is counted the way the line above counts it rather than
     // failing on a `provision` that was never this test's subject.
-    if !network_reachable() {
+    if !cache_reachable() {
         skip_unreachable!("skipping: the binary cache is unreachable, and this test provisions");
         return;
     }
@@ -546,9 +548,7 @@ fn the_cage_builds_a_fresh_derivation_offline_from_the_seeded_base() {
         .expect("resolve base channel");
     // the base userland now carries nix among its roots, so seeding the base closure
     // brings nix and its closure into the per-project store.
-    let Ok(userland) = super::super::fhs::resolve_userland(&nix, &layout, &base_ref, &base_ref)
-    else {
-        skip_unreachable!("skipping: base userland provisioning failed (cache or channel drift)");
+    let Some(userland) = base_userland(&nix, &layout, &base_ref) else {
         return;
     };
     // The userland resolving says the cache answered *then*, not that it will answer for what this
@@ -556,7 +556,7 @@ fn the_cage_builds_a_fresh_derivation_offline_from_the_seeded_base() {
     // likeliest to lack while the base closure is warm. Asked with the helper the mise smokes
     // already use, so an unreachable cache is counted the way the line above counts it rather than
     // failing on a `provision` that was never this test's subject.
-    if !network_reachable() {
+    if !cache_reachable() {
         skip_unreachable!("skipping: the binary cache is unreachable, and this test provisions");
         return;
     }
@@ -739,18 +739,6 @@ fn the_cage_builds_a_fresh_derivation_offline_from_the_seeded_base() {
     );
 }
 
-/// Best-effort TCP reach of the binary cache, so the network smoke below skips
-/// (does not fail) when offline — its install fetches from nixhub and the cache.
-fn network_reachable() -> bool {
-    use std::net::ToSocketAddrs;
-    let Ok(mut addrs) = ("cache.nixos.org", 443).to_socket_addrs() else {
-        return false;
-    };
-    addrs.any(|addr| {
-        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(5)).is_ok()
-    })
-}
-
 /// The `sbx mise` payoff: an agent self-equips a project's `nix:` tool from inside
 /// the open cage. The cage carries mise (in the base userland) with the embedded
 /// `nix:` backend plugin registered, so `mise install nix:jq` resolves jq through
@@ -774,7 +762,7 @@ fn the_cage_self_equips_a_nix_tool_via_mise() {
         skip_incapable!("skipping mise self-equip smoke: need nix-store");
         return;
     };
-    if !network_reachable() {
+    if !cache_reachable() {
         skip_unreachable!("skipping mise self-equip smoke: the binary cache is unreachable");
         return;
     }
@@ -786,9 +774,7 @@ fn the_cage_self_equips_a_nix_tool_via_mise() {
         .expect("resolve base channel");
     // the base userland carries mise, so seeding the base closure brings mise and
     // its closure into the per-project store — the agent reaches it by name.
-    let Ok(userland) = super::super::fhs::resolve_userland(&nix, &layout, &base_ref, &base_ref)
-    else {
-        skip_unreachable!("skipping: base userland provisioning failed (cache or channel drift)");
+    let Some(userland) = base_userland(&nix, &layout, &base_ref) else {
         return;
     };
 
@@ -926,7 +912,7 @@ fn a_mise_used_tool_is_activated_on_path_in_a_later_launch() {
         skip_incapable!("skipping mise activation smoke: need nix-store");
         return;
     };
-    if !network_reachable() {
+    if !cache_reachable() {
         skip_unreachable!("skipping mise activation smoke: the binary cache is unreachable");
         return;
     }
@@ -936,9 +922,7 @@ fn a_mise_used_tool_is_activated_on_path_in_a_later_launch() {
     let base_ref = crate::store::LockTarget::global(&layout, None)
         .resolve(&nix, &layout)
         .expect("resolve base channel");
-    let Ok(userland) = super::super::fhs::resolve_userland(&nix, &layout, &base_ref, &base_ref)
-    else {
-        skip_unreachable!("skipping: base userland provisioning failed (cache or channel drift)");
+    let Some(userland) = base_userland(&nix, &layout, &base_ref) else {
         return;
     };
 
@@ -1083,9 +1067,7 @@ fn a_global_app_cage_puts_both_mise_shims_dirs_on_path_and_splits_the_pool() {
     let nixpkgs = crate::store::LockTarget::global(&layout, None)
         .resolve(&nix, &layout)
         .expect("resolve nixpkgs");
-    let Ok(userland) = super::super::fhs::resolve_userland(&nix, &layout, &nixpkgs, &nixpkgs)
-    else {
-        skip_unreachable!("skipping: base userland provisioning failed (cache or channel drift)");
+    let Some(userland) = base_userland(&nix, &layout, &nixpkgs) else {
         return;
     };
 
@@ -1265,9 +1247,7 @@ fn a_neighbour_pool_removed_between_the_plan_and_the_spawn_does_not_fail_the_lau
     let nixpkgs = crate::store::LockTarget::global(&layout, None)
         .resolve(&nix, &layout)
         .expect("resolve nixpkgs");
-    let Ok(userland) = super::super::fhs::resolve_userland(&nix, &layout, &nixpkgs, &nixpkgs)
-    else {
-        skip_unreachable!("skipping: base userland provisioning failed (cache or channel drift)");
+    let Some(userland) = base_userland(&nix, &layout, &nixpkgs) else {
         return;
     };
 
@@ -1370,9 +1350,7 @@ fn a_declared_distribution_is_the_cage_root_and_every_mount_still_lands() {
     let nixpkgs = crate::store::LockTarget::global(&layout, None)
         .resolve(&nix, &layout)
         .expect("resolve nixpkgs");
-    let Ok(mut userland) = super::super::fhs::resolve_userland(&nix, &layout, &nixpkgs, &nixpkgs)
-    else {
-        skip_unreachable!("skipping: base userland provisioning failed (cache or channel drift)");
+    let Some(mut userland) = base_userland(&nix, &layout, &nixpkgs) else {
         return;
     };
 
@@ -1382,10 +1360,11 @@ fn a_declared_distribution_is_the_cage_root_and_every_mount_still_lands() {
         &layout, &bwrap, locator, &lock, "smoke000", None, None,
     ) {
         Ok(root) => userland.distro = Some(root),
-        Err(e) => {
+        Err(e) if crate::sandbox::distro::registry::tests::transient(&e) => {
             skip_unreachable!("skipping distribution smoke: {e}");
             return;
         }
+        Err(e) => panic!("the image failed to provision, and not on the network: {e}"),
     }
 
     let project = TmpDir::new();

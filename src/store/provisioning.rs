@@ -1473,8 +1473,9 @@ mod provision_tests {
         };
 
         // First build (real nix): produces the AAA output and writes the expr stamp.
-        let Ok(out_a) = provision_expr(&nix, &layout, &gcroot, &expr("AAA"), "probe", "tag") else {
-            skip_unreachable!("skipping provision_expr: cold build failed (cache unreachable?)");
+        let Some(out_a) = crate::testutil::provisioned("provision_expr", || {
+            provision_expr(&nix, &layout, &gcroot, &expr("AAA"), "probe", "tag")
+        }) else {
             return;
         };
         assert_eq!(read_tag(&out_a), "AAA");

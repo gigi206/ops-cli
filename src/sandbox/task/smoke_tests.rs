@@ -50,9 +50,9 @@ fn engine_for(
 /// `None` once the skip is recorded under `slug`, with the error it stopped on, and each reason
 /// keeps its own class. A host without bwrap, a capability-bearing user namespace or nix, and a
 /// base channel or userland that did not provision, are what `skip_incapable!` covers, so a host
-/// armed to be capable fails on them. A declared image that did not provision is skipped as
-/// unreachable, never enforced: what failed may be the registry. The cage's own assembly is sbx's
-/// code and nothing else, so its failure fails the test.
+/// armed to be capable fails on them. A declared image is skipped as unreachable only when the
+/// registry gave no verdict. Whatever else its provisioning fails on is sbx's to answer for, as the
+/// cage's own assembly is, and fails the test.
 fn engine_on(
     project: &Path,
     slug: &str,
@@ -92,10 +92,11 @@ fn engine_on(
             &layout, &bwrap, locator, &lock, "smoke000", None, None,
         ) {
             Ok(image) => userland.distro = Some(image),
-            Err(e) => {
+            Err(e) if crate::sandbox::distro::registry::tests::transient(&e) => {
                 skip_unreachable!("skipping {slug}: {locator} did not provision: {e}");
                 return None;
             }
+            Err(e) => panic!("{slug}: {locator} failed to provision, and not on the network: {e}"),
         }
     }
     let tasks = tasks(userland.shell_bin.to_str().expect("a store path is ASCII"));
