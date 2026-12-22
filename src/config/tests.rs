@@ -14291,7 +14291,9 @@ fn a_section_dropped_for_want_of_trust_is_told_in_one_line() {
                 [plugin.x]\nzzplug = 1\n[open.a]\ncmd = \"true\"\nzzopen = 1\n\
                 [service.s]\ncmd = \"true\"\nzzsvc = 1\n[secret.defaults]\nzzsd = 1\n\
                 [flakes.f]\nflake = \"x\"\nzzfl = 1\n\
-                [app.a]\nzzapp = 1\n[app.a.open.b]\ncmd = \"true\"\nzzappopen = 1\n";
+                [fs]\nzzfs = 1\n\
+                [app.a]\nzzapp = 1\n[app.a.fs]\nzzappfs = 1\n\
+                [app.a.open.b]\ncmd = \"true\"\nzzappopen = 1\n";
     let dropped = [
         ("zzbind", "bind(s)"),
         ("zzlim", "`[limits]`"),
@@ -14327,7 +14329,7 @@ fn a_section_dropped_for_want_of_trust_is_told_in_one_line() {
             );
             assert!(trusted || named(section), "{state:?}: {section}: {said:#?}");
         }
-        for key in ["`zztop`", "`zzfl`", "`zzapp`"] {
+        for key in ["`zztop`", "`zzfl`", "`zzfs`", "`zzapp`", "`zzappfs`"] {
             assert!(named(key), "{state:?}: {key}: {said:#?}");
         }
     }
@@ -16979,15 +16981,21 @@ fn every_message_spells_an_apps_table_as_toml_reads_it() {
     std::fs::write(sbx.join("apps/in.way.toml"), "cmd = [\"x\"\n").unwrap();
 
     // An inline app of the global config, whatever its name, under each remedy: a name no profile
-    // carries, one a loaded profile provides, one whose profile does not load, one to export.
+    // carries, one a loaded profile provides, one whose profile does not load. The last two have
+    // none, and the table is named once.
     let held = BTreeMap::from([("he.ld".to_string(), RawApp::default())]);
     for name in ["a/b", "[0]", "a\"b", "he.ld", "in.way", "my.app", "demo"] {
         let inline = BTreeMap::from([(name.to_string(), RawApp::default())]);
         let said = load::inline_apps_ignored(&inline, &held);
         assert_eq!(said.len(), 1, "{said:?}");
         let found = declared(&said[0]);
+        let named = if ["my.app", "demo"].contains(&name) {
+            1
+        } else {
+            2
+        };
         assert!(
-            found.len() >= 2 && found.iter().all(|n| n == name),
+            found.len() == named && found.iter().all(|n| n == name),
             "{said:?}"
         );
     }
@@ -17156,6 +17164,13 @@ fn every_table_of_an_entry_names_the_key_it_does_not_know() {
             .map(|at| format!("`[secret.defaults{at}]`"))
             .to_vec()
     };
+    // What is named of a project no one trusted: its packages, each withheld on its own. A table
+    // dropped whole is named so, and not key by key.
+    let in_packages = |p: &str| {
+        let mut under = in_entries(p);
+        under.retain(|at| !at.starts_with("`[open") && !at.starts_with("`[service"));
+        under
+    };
     let in_tasks = |p: &str| {
         ["params.x", "secret.PG"]
             .map(|at| format!("`[task.{p}t.{at}]`"))
@@ -17242,8 +17257,11 @@ fn every_table_of_an_entry_names_the_key_it_does_not_know() {
             .expect("the project parses");
         let trusted = state == TrustState::Trusted;
         expect(&resolved.warnings, GLOBAL_CONFIG, "g", all("g"));
-        let mut own = all("p");
-        own.truncate(if trusted { 4 } else { 3 });
+        let own = if trusted {
+            all("p")
+        } else {
+            vec![in_packages("p")]
+        };
         expect(&resolved.warnings, PROJECT_CONFIG, "p", own);
 
         expect(
@@ -17263,8 +17281,11 @@ fn every_table_of_an_entry_names_the_key_it_does_not_know() {
         expect(uses, "bundle `b`", "b", brought());
 
         let app = &resolved.apps["proj"].warnings;
-        let mut own = vec![in_binds("i"), in_entries("i"), in_tasks("i")];
-        own.truncate(if trusted { 3 } else { 2 });
+        let own = if trusted {
+            vec![in_binds("i"), in_entries("i"), in_tasks("i")]
+        } else {
+            vec![in_packages("i")]
+        };
         expect(app, ".sbx.toml [app.proj]", "i", own);
         expect(
             app,
