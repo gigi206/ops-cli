@@ -514,6 +514,11 @@ mod resolve_tests {
             skip_incapable!("skipping userland resolution: no nix on PATH");
             return;
         };
+        // `LOADER` names the x86-64 loader, which the glibc of another architecture does not hold.
+        if cfg!(not(target_arch = "x86_64")) {
+            skip_incapable!("skipping userland resolution: sbx names the x86-64 loader alone");
+            return;
+        }
 
         let data = TmpDir::new();
         let layout = Layout::under(data.path());
