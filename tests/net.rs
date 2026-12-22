@@ -1260,10 +1260,10 @@ fn net_allow_app_save_global_creates_profile_when_absent() {
 }
 
 #[test]
-fn inline_app_in_global_sbx_toml_is_dropped_with_migration_guidance() {
+fn inline_app_in_global_sbx_toml_is_dropped_with_a_warning() {
     let fx = Project::new("net");
-    // Simulate the pre-fix bad state: a hand-written `[app.foo]` in the global config. It must be
-    // dropped inert (never shadow a profile of the same name) with a per-app migration warning, and
+    // A hand-written `[app.foo]` in the global config. It must be
+    // dropped inert (never shadow a profile of the same name) with a warning naming the app, and
     // `sbx net rules --app foo` must report no such app rather than launch a half-stub.
     fx.write_global(
         "[app.foo]\ncmd = \"true\"\n\
@@ -1272,8 +1272,8 @@ fn inline_app_in_global_sbx_toml_is_dropped_with_migration_guidance() {
     let rules = fx.run_ok(&["net", "rules"]);
     let stderr = String::from_utf8_lossy(&rules.stderr);
     assert!(
-        stderr.contains("app `foo`") && stderr.contains("sbx app export foo"),
-        "the dropped inline must warn with migration guidance:\n{stderr}"
+        stderr.contains("app `foo`") && stderr.contains("The inline declaration is ignored."),
+        "the dropped inline must be named:\n{stderr}"
     );
     let bad = fx.run(&["net", "rules", "--app", "foo"]);
     assert_eq!(
