@@ -12422,6 +12422,51 @@ fn a_signer_named_by_an_app_or_a_task_gets_its_plugin_table() {
     );
 }
 
+/// `[plugin.<name>]` reaches a resolver plugin wherever its reference is written: the credential a
+/// broker places and the one an image's registry asks for are read through the same chain as a
+/// `[secret]` entry. A table only they use is not an unused one.
+#[test]
+fn a_brokers_and_a_registrys_credential_get_their_plugin_table() {
+    let reg = PluginRegistry::with([plugin_reading("vault", &["VAULT_ADDR"], &[])]);
+    let table = || raw_plugin_table("vault", &[("VAULT_ADDR", "https://vault.example")]);
+    let mut placed = raw_broker(Some("/run/host/db.sock"), &[]);
+    placed.secret = Some(SecretFrom::One("vault://db".into()));
+    let mut registry = raw_distro_table(
+        Some("oci:registry.example/base:1"),
+        Some("vault://registry"),
+    );
+    registry.plugin = table().plugin;
+
+    for (what, global) in [
+        ("broker", with_broker(table(), "db", placed)),
+        ("registry", registry),
+    ] {
+        let r = super::resolve(global, None, &reg);
+        let source = match what {
+            "broker" => r.brokers[0].secret.first(),
+            _ => r.distro_auth.as_ref(),
+        };
+        let Some(SecretSource::Plugin { plugin, .. }) = source else {
+            panic!("{what}: {source:?} is not the plugin's: {:?}", r.warnings);
+        };
+        assert_eq!(
+            plugin.host.env,
+            [(
+                "VAULT_ADDR".to_string(),
+                "https://vault.example".to_string()
+            )],
+            "{what}"
+        );
+        assert!(
+            !r.warnings
+                .iter()
+                .any(|w| w.contains("no secret uses a plugin by that name")),
+            "{what}: {:?}",
+            r.warnings
+        );
+    }
+}
+
 /// A baseline credential an app **inherits** must keep the `[plugin.<name>]` answer.
 ///
 /// `merge_app` restores the pre-posture snapshot wholesale — `self.secrets =

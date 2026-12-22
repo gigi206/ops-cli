@@ -1973,7 +1973,9 @@ fn apply_plugin_host_config(
     // source, so nothing here would ever see it. Its manifest lives in the registry, which is
     // read-only by now, so the answer is validated against that manifest and carried on the
     // binding for the launch to apply.
+    // The credential it places is a source like any other, read through its own chain.
     for binding in brokers.iter_mut() {
+        apply_to_sources(&mut binding.secret, cfg, matched, warnings);
         let (Some(raw), Some(plugin)) = (cfg.get(&binding.name), plugins.broker(&binding.name))
         else {
             continue;
@@ -3238,19 +3240,6 @@ fn resolve(
     // naming a broker unapplied *and* reported as matching nothing.
     let mut brokers = resolve_brokers(broker_cfg, &broker_origin, plugins, &mut warnings);
 
-    // Answer each plugin the config configures, now that `[plugin.*]` has been layered and gated.
-    // Done here rather than where a `SecretSource::Plugin` is parsed, because the answer must see
-    // the FINAL table: a project layer that is read after the secrets would otherwise be missed.
-    apply_plugin_host_config(
-        &mut tasks,
-        &mut apps,
-        &mut brokers,
-        plugins,
-        &plugin_cfg,
-        &mut plugin_matched,
-        &mut warnings,
-    );
-
     // Split the declaration now that both layers have had their say: the locator the launch binds,
     // and the credential reference resolved beside it. Parsed here rather than at validation because
     // a resolver plugin's scheme is only known once the registry has been read, which is the same
@@ -3259,7 +3248,7 @@ fn resolve(
         .as_ref()
         .map(|d| d.run.clone())
         .unwrap_or_default();
-    let (distro, distro_auth) = match distro_decl.map(|d| (d.locator, d.auth)) {
+    let (distro, mut distro_auth) = match distro_decl.map(|d| (d.locator, d.auth)) {
         Some((locator, Some(reff))) => match secrets::parse_secret_ref(&reff, plugins) {
             Ok(source) => (Some(locator), Some(source)),
             Err(why) => {
@@ -3274,6 +3263,29 @@ fn resolve(
         Some((locator, None)) => (Some(locator), None),
         None => (None, None),
     };
+
+    // Answer each plugin the config configures, now that `[plugin.*]` has been layered and gated.
+    // Done here rather than where a `SecretSource::Plugin` is parsed, because the answer must see
+    // the FINAL table: a project layer that is read after the secrets would otherwise be missed.
+    // The registry's credential is answered beside the call rather than in it, ahead of the warning
+    // that names a table nothing uses.
+    if let Some(source) = &mut distro_auth {
+        apply_to_sources(
+            std::slice::from_mut(source),
+            &plugin_cfg,
+            &mut plugin_matched,
+            &mut warnings,
+        );
+    }
+    apply_plugin_host_config(
+        &mut tasks,
+        &mut apps,
+        &mut brokers,
+        plugins,
+        &plugin_cfg,
+        &mut plugin_matched,
+        &mut warnings,
+    );
 
     // A declared distribution supplies its own `/etc/localtime`, and sbx stops emitting the link
     // that a `timezone` writes: the setting has no effect in such a cage. Named rather than left to
