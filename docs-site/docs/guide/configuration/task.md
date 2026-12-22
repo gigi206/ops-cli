@@ -178,7 +178,7 @@ inheritance would hand the command the shortcut the form exists to remove.
 description = "Cut a release"
 cmd         = ["make", "release"]
 spawn       = ["git"]         # the command may run git, and nothing else
-env_allow   = ["MAKEFLAGS"]   # the caller may set this one name; its value is unbounded
+env_allow   = ["NO_COLOR"]    # the caller may set this one name; its value is unbounded
 
 [task.release.exec.git]
 spawn = ["ssh"]               # git may run ssh

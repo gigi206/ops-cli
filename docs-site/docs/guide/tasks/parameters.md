@@ -112,7 +112,7 @@ cage, so a command the caller composed has nothing to read, whatever it is allow
 ```toml
 [task.build]
 cmd       = ["make", "release"]
-env_allow = ["MAKEFLAGS"]        # the caller may set MAKEFLAGS, and nothing else
+env_allow = ["NO_COLOR"]         # the caller may set NO_COLOR, and nothing else
 ```
 
 `env_allow` and `params` look symmetric and are not. **`params` bounds values; `env_allow` bounds
@@ -127,7 +127,7 @@ The caller passes a variable with `--env KEY=VALUE` (`-e`), once per variable, a
 parameter with `--param` (`-p`):
 
 ```sh
-sbx task run build --env MAKEFLAGS=-j8
+sbx task run build --env NO_COLOR=1
 ```
 
 One thing is refused on both sides whatever you declared: a value carrying a **NUL byte**. It cannot
@@ -149,11 +149,12 @@ validated, so the declaration never loads rather than failing at invocation:
 | a name also declared in [`secret`](credentials) | one name, one source, so a caller can never supply the credential the task exists to hold on its behalf |
 | a name also fixed in `env` | the fixed value says "this is the declaration's", the allowlist says "this is the caller's"; sbx refuses rather than picks |
 
-**What is left to your judgement** is the application's own variables: `MAKEFLAGS`, `PGOPTIONS`,
-`AWS_PROFILE`. Their names pass, and their values are unconstrained, so what one is worth depends
-entirely on what the program does with it. `MAKEFLAGS` can carry `--eval` or an assignment such as
-`SHELL=`, either of which chooses what `make` runs. `PGOPTIONS` reshapes every query `psql` runs;
-that may be exactly what you meant to expose, or a good deal more.
+**What is left to your judgement** is the application's own variables: `NO_COLOR`, `PGOPTIONS`,
+`MAKEFLAGS`. Their names pass, and their values are unconstrained, so what one is worth depends
+entirely on what the program does with it. `NO_COLOR` turns the output's colours off and does no more.
+`PGOPTIONS` reshapes every query `psql` runs; that may be exactly what you meant to expose, or a
+good deal more. `MAKEFLAGS` is one not to list: it can carry `--eval` or an assignment such as
+`SHELL=`, either of which chooses what `make` runs, beside whatever credential the task holds.
 
 Two habits follow: list a variable only when the command's own handling of it is what you mean to
 expose, and prefer a **parameter** when a value should be constrained: bounding values is what
