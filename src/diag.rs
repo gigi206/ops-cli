@@ -72,13 +72,13 @@ pub(crate) fn visible_lines(text: &str) -> String {
 }
 
 /// Whether `c` changes the order a terminal lays out the characters around it: the directional
-/// marks, embeddings, overrides and isolates. None of them is a control character to
-/// [`char::is_control`], which reads the `Cc` category alone, so a filter that keeps a line to what
-/// it says tests this beside it.
+/// marks, embeddings, overrides and isolates, the set Unicode calls `Bidi_Control`. None of them is
+/// a control character to [`char::is_control`], which reads the `Cc` category alone, so a filter
+/// that keeps a line to what it says tests this beside it.
 pub(crate) fn reorders(c: char) -> bool {
     matches!(
         c,
-        '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
     )
 }
 
@@ -426,7 +426,7 @@ mod tests {
     /// a right-to-left script is not one: it is text, and it stays.
     #[test]
     fn a_character_that_reorders_a_line_is_one_no_control_test_catches() {
-        let formatting = ['\u{200e}', '\u{200f}']
+        let formatting = ['\u{061c}', '\u{200e}', '\u{200f}']
             .into_iter()
             .chain('\u{202a}'..='\u{202e}')
             .chain('\u{2066}'..='\u{2069}');

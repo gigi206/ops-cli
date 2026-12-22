@@ -2604,6 +2604,6 @@ fn plugins_info_writes_what_a_manifest_or_a_config_chose_as_text_that_drives_not
 fn is_reordering(c: char) -> bool {
     matches!(
         c,
-        '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
     )
 }
