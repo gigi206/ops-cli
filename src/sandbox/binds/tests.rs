@@ -30,7 +30,7 @@ fn userland() -> Userland {
             PathBuf::from("/nix/store/nix-ld"),
         ],
         interp_src: PathBuf::from("/store/nix-ld/libexec/nix-ld"),
-        interp_dest: PathBuf::from("/lib64/ld-linux-x86-64.so.2"),
+        interp_dest: PathBuf::from(LOADER_DEST),
         ca_bundle_src: PathBuf::from("/store/cacert/etc/ssl/certs/ca-bundle.crt"),
         base_loader: PathBuf::from("/nix/store/glibc/lib/ld-linux-x86-64.so.2"),
         foreign_lib_paths: vec![
@@ -252,6 +252,47 @@ fn a_declared_distribution_is_the_first_mount_and_is_read_only() {
         }),
         "and the `/opt` pin still leads the config binds"
     );
+}
+
+/// The shim stands where a program built for this architecture looks for its loader. The program
+/// asked is this test binary: the interpreter its ELF header names is the one the kernel runs it
+/// through, and the one a foreign binary of the same architecture hard-codes.
+#[test]
+fn the_shim_stands_where_this_architectures_programs_look_for_their_loader() {
+    use std::os::unix::fs::FileExt;
+    let exe = std::fs::File::open("/proc/self/exe").expect("this test binary");
+    let read = |at: u64, len: usize| {
+        let mut bytes = vec![0; len];
+        exe.read_exact_at(&mut bytes, at).expect("an ELF header");
+        bytes
+    };
+    let number = |bytes: &[u8]| bytes.iter().rev().fold(0u64, |n, b| n << 8 | u64::from(*b));
+    // The 64-bit little-endian layout both architectures use: `e_phoff`, `e_phentsize` and
+    // `e_phnum` in the file header, then `p_type`, `p_offset` and `p_filesz` in each program
+    // header.
+    let head = read(0, 64);
+    let (table, entry, count) = (
+        number(&head[32..40]),
+        number(&head[54..56]),
+        number(&head[56..58]),
+    );
+    const PT_INTERP: u64 = 3;
+    let interpreter = (0..count)
+        .map(|i| read(table + i * entry, 56))
+        .find(|segment| number(&segment[..4]) == PT_INTERP)
+        .map(|segment| {
+            let path = read(number(&segment[8..16]), number(&segment[32..40]) as usize);
+            String::from_utf8(path).expect("a loader's path is text")
+        });
+    match interpreter
+        .as_deref()
+        .map(|path| path.trim_end_matches('\0'))
+    {
+        Some(path) if !path.starts_with("/nix/") => assert_eq!(path, LOADER_DEST),
+        other => {
+            skip_incapable!("skipping: this test binary names no standard loader ({other:?})");
+        }
+    }
 }
 
 #[test]
@@ -855,10 +896,7 @@ fn assemble_emits_the_zones_in_order_with_correct_modes() {
     assert_eq!(text[nix - 1], "/data/sbx/store/nix");
     assert_eq!(text[nix - 2], "--ro-bind");
     // the standard interpreter is the nix-ld shim, read-only
-    let interp = text
-        .iter()
-        .position(|s| s == "/lib64/ld-linux-x86-64.so.2")
-        .unwrap();
+    let interp = text.iter().position(|s| s == LOADER_DEST).unwrap();
     assert_eq!(text[interp - 1], "/store/nix-ld/libexec/nix-ld");
     assert_eq!(text[interp - 2], "--ro-bind");
 

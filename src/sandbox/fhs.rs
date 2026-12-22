@@ -10,17 +10,20 @@
 //! sandbox, so the *logical* `/nix/store/…` paths these provisions report resolve
 //! there; their host-side backing (a bind *source*) is the physical path under the
 //! store root that [`crate::store::physical_path`] derives.
-//!
-//! Architecture note: the loader filename is x86-64-specific; multi-arch support
-//! is a later concern.
 
-use super::binds::Userland;
+use super::binds::{LOADER_DEST, Userland};
 use crate::store::Layout;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// The dynamic loader a foreign x86-64 binary hard-codes as its interpreter.
-const LOADER: &str = "lib/ld-linux-x86-64.so.2";
+/// The base loader, relative to the `glibc` output. nixpkgs keeps it in `lib` on every
+/// architecture, under the file name of the interpreter path a foreign binary hard-codes
+/// ([`LOADER_DEST`]).
+const LOADER: &str = if cfg!(target_arch = "aarch64") {
+    "lib/ld-linux-aarch64.so.1"
+} else {
+    "lib/ld-linux-x86-64.so.2"
+};
 
 /// The nix-ld shim, relative to the `nix-ld` output. Bound at the standard
 /// interpreter path so a foreign binary that hard-codes it is intercepted; it
@@ -377,7 +380,7 @@ pub(crate) fn resolve_userland(
             layout,
             &cacert.join("etc/ssl/certs/ca-bundle.crt"),
         ),
-        interp_dest: PathBuf::from("/lib64/ld-linux-x86-64.so.2"),
+        interp_dest: PathBuf::from(LOADER_DEST),
         // The real base loader the shim re-execs is an in-sandbox path, so logical.
         base_loader: glibc.join(LOADER),
         foreign_lib_paths: vec![glibc.join("lib"), stdcpp.join("lib"), zlib.join("lib")],
@@ -508,17 +511,22 @@ mod resolve_tests {
     use crate::store::{Layout, physical_path};
     use crate::testutil::TmpDir;
 
+    /// `NIX_LD` names the base glibc's loader and the shim stands at the standard path: one loader,
+    /// spelled for each architecture in two constants.
+    #[test]
+    fn the_base_loader_is_the_one_a_foreign_binary_asks_for_by_name() {
+        assert_eq!(
+            Path::new(LOADER).file_name(),
+            Path::new(LOADER_DEST).file_name()
+        );
+    }
+
     #[test]
     fn resolves_a_usable_hermetic_userland_from_sbx_store() {
         let Some(nix) = crate::store::resolve_nix(None) else {
             skip_incapable!("skipping userland resolution: no nix on PATH");
             return;
         };
-        // `LOADER` names the x86-64 loader, which the glibc of another architecture does not hold.
-        if cfg!(not(target_arch = "x86_64")) {
-            skip_incapable!("skipping userland resolution: sbx names the x86-64 loader alone");
-            return;
-        }
 
         let data = TmpDir::new();
         let layout = Layout::under(data.path());
@@ -571,7 +579,7 @@ mod resolve_tests {
                 root.display()
             );
         }
-        // the interpreter bound at /lib64/ld-linux is the nix-ld shim, present in
+        // the interpreter bound at the standard path is the nix-ld shim, present in
         // sbx's store as a physical bind source
         assert!(
             u.interp_src.exists(),

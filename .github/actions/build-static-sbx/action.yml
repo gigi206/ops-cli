@@ -292,3 +292,59 @@ runs:
         done
         grep -Eq '^[[:space:]]*\[ ok \] sandbox[[:space:]]' "$log" \
           || { echo "doctor did not launch a hardened process" >&2; exit 1; }
+
+    # `doctor` runs its process on the runner's own `/usr`. A launch runs on the base userland sbx
+    # provisions, whose loader has a name and a directory of its own on each architecture, and on
+    # ARM nothing else launches one, `cage.yml` being x86_64 only. The second launch runs the
+    # runner's own `dash`, copied into the project: a program built outside nix, which names the
+    # standard loader path in its header and so starts only if the shim stands there.
+    - name: Launch a cage with the built binary
+      if: runner.arch == 'ARM64'
+      shell: bash
+      env:
+        ASSET: ${{ inputs.asset }}
+      run: |
+        set -euo pipefail
+        knob=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+        if [ -e "$knob" ]; then
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        fi
+        sbx="$PWD/$ASSET"
+        SBX_DATA_DIR="$(mktemp -d /tmp/sbx.XXXXXX)"
+        export SBX_DATA_DIR
+        cd "$(mktemp -d)"
+        cp /usr/bin/dash foreign
+        out="$("$sbx" run -- sh -c 'echo "shell on $(uname -m)"' </dev/null)"
+        echo "$out"
+        [ "$out" = "shell on $(uname -m)" ] || { echo "the cage's shell did not run" >&2; exit 1; }
+        out="$("$sbx" run -- ./foreign -c 'echo "foreign program ran"' </dev/null)"
+        echo "$out"
+        [ "$out" = "foreign program ran" ] \
+          || { echo "a program built outside nix did not run" >&2; exit 1; }
+
+    # A declared image is chosen by platform and has to carry the loader of this architecture, and
+    # the test below launches a cage on one. It needs what the unpack's test needs, and `nix`. A
+    # registry that does not answer is no verdict on the cage: the test then returns without
+    # launching, and the log it leaves is turned into a warning so that the run says so.
+    - name: A declared image as the cage's root, on ARM
+      if: runner.arch == 'ARM64'
+      shell: bash
+      env:
+        BWRAP_ENGINE: ${{ steps.bwrap.outputs.path }}
+        SBX_REQUIRE_CAPABLE: "1"
+      run: |
+        set -euo pipefail
+        knob=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+        if [ -e "$knob" ]; then
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        fi
+        t=sandbox::binds::smoke_tests::a_declared_distribution_is_the_cage_root_and_every_mount_still_lands
+        log="$RUNNER_TEMP/declared-image.log"
+        export SBX_SKIP_LOG="$RUNNER_TEMP/declared-image-skips.log"
+        : > "$SBX_SKIP_LOG"
+        PATH="$(dirname "$BWRAP_ENGINE"):$PATH" RUSTFLAGS="-D warnings" \
+          cargo test --bins -- "$t" | tee "$log"
+        grep -q '^test result: ok\. 1 passed' "$log"
+        if [ -s "$SBX_SKIP_LOG" ]; then
+          echo "::warning::no cage was launched on a declared image: $(cat "$SBX_SKIP_LOG")"
+        fi

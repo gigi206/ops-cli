@@ -171,9 +171,10 @@ it.
 
 A tool pinned to a *different* nixpkgs channel than the base is built against a
 different glibc. To keep it running, the base userland provides a **nix-ld shim** at
-the standard loader path: a foreign binary that hard-codes `/lib64/ld-linux…`
-resolves the shim, which re-execs the real base loader named in `NIX_LD`, with the
-base libraries offered via `NIX_LD_LIBRARY_PATH` (never a global `LD_LIBRARY_PATH`).
+the standard loader path, `/lib64/ld-linux-x86-64.so.2` on x86_64 and
+`/lib/ld-linux-aarch64.so.1` on aarch64: a foreign binary that hard-codes it resolves
+the shim, which re-execs the real base loader named in `NIX_LD`, with the base libraries
+offered via `NIX_LD_LIBRARY_PATH` (never a global `LD_LIBRARY_PATH`).
 This is what lets a cross-channel [`nixpkgs`](../configuration/nixpkgs) pin work
 without an ABI skew.
 

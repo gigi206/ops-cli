@@ -1,4 +1,13 @@
 use super::*;
+use crate::sandbox::binds::LOADER_DEST;
+
+/// The directory and the file name of [`LOADER_DEST`], as an image's tree holds them.
+fn loader() -> (&'static str, &'static str) {
+    LOADER_DEST
+        .trim_start_matches('/')
+        .split_once('/')
+        .expect("the loader sits in a directory of the root")
+}
 
 fn layout_under(dir: &Path) -> Layout {
     Layout::under(dir)
@@ -102,7 +111,7 @@ fn a_dangling_symlink_counts_as_supplied() {
     // is a link, and a link whose target only appears under a later mount is not a missing file.
     let tmp = crate::testutil::TmpDir::new();
     let rootfs = tmp.join("rootfs");
-    for dir in ["bin", "usr/bin", "lib64", "etc"] {
+    for dir in ["bin", "usr/bin", loader().0, "etc"] {
         std::fs::create_dir_all(rootfs.join(dir)).unwrap();
     }
     for (link, target) in [
@@ -110,7 +119,7 @@ fn a_dangling_symlink_counts_as_supplied() {
         ("bin/bash", "/nowhere/bash"),
         ("usr/bin/env", "/nowhere/env"),
         ("usr/bin/ldd", "/nowhere/ldd"),
-        ("lib64/ld-linux-x86-64.so.2", "/nowhere/ld"),
+        (LOADER_DEST.trim_start_matches('/'), "/nowhere/ld"),
         ("etc/localtime", "/usr/share/zoneinfo/Etc/UTC"),
     ] {
         std::os::unix::fs::symlink(target, rootfs.join(link)).unwrap();
@@ -460,25 +469,27 @@ fn a_lookup_that_fails_is_not_a_missing_path() {
         rootfs
     };
 
+    let (dir, _) = loader();
     let looping = tree("loop");
-    std::os::unix::fs::symlink("lib64", looping.join("lib64")).unwrap();
+    std::os::unix::fs::symlink(dir, looping.join(dir)).unwrap();
     let err = check_supplied(&looping, "oci:x/y:1").expect_err("a loop is not an answer");
     let message = err.to_string();
     assert!(
-        message.contains("/lib64/ld-linux-x86-64.so.2") && !message.contains("does not carry"),
+        message.contains(LOADER_DEST) && !message.contains("does not carry"),
         "{message}"
     );
 
     let file = tree("file");
-    std::fs::write(file.join("lib64"), "").unwrap();
+    std::fs::write(file.join(dir), "").unwrap();
     let err = check_supplied(&file, "oci:x/y:1").expect_err("no loader under a file");
     assert!(err.to_string().contains("does not carry"), "{err}");
 }
 
 /// What an image supplies is looked up as the cage will see it: a link in the image reads an
 /// absolute target as the image's own path, never the host's. Looked up on the host, an image with
-/// no loader passed through the host's `/usr/lib64` (on a host that carries one, as most do), and a
-/// valid image whose `lib64` names `/opt/l64` was refused on a host without that directory.
+/// no loader passed through the host's own under `/usr` (on a host that carries one, as most do),
+/// and a valid image whose loader directory names `/opt/l64` was refused on a host without that
+/// one.
 #[test]
 fn an_images_links_are_followed_inside_the_image_not_on_the_host() {
     let tmp = crate::testutil::TmpDir::new();
@@ -499,29 +510,31 @@ fn an_images_links_are_followed_inside_the_image_not_on_the_host() {
         rootfs
     };
 
+    let (dir, name) = loader();
     let borrowed = image("borrowed");
-    std::os::unix::fs::symlink("/usr/lib64", borrowed.join("lib64")).unwrap();
+    std::os::unix::fs::symlink(format!("/usr/{dir}"), borrowed.join(dir)).unwrap();
     let err =
         check_supplied(&borrowed, "oci:x/y:1").expect_err("the host's loader is not the image's");
     assert!(
         err.to_string()
-            .contains("does not carry /lib64/ld-linux-x86-64.so.2"),
+            .contains(&format!("does not carry {LOADER_DEST}")),
         "{err}"
     );
 
     let elsewhere = image("elsewhere");
     std::fs::create_dir_all(elsewhere.join("opt/l64")).unwrap();
-    std::fs::write(elsewhere.join("opt/l64/ld-linux-x86-64.so.2"), "").unwrap();
-    std::os::unix::fs::symlink("/opt/l64", elsewhere.join("lib64")).unwrap();
+    std::fs::write(elsewhere.join("opt/l64").join(name), "").unwrap();
+    std::os::unix::fs::symlink("/opt/l64", elsewhere.join(dir)).unwrap();
     check_supplied(&elsewhere, "oci:x/y:1").expect("the loader the image's own link names");
 
     let debian = image("debian");
-    std::fs::create_dir_all(debian.join("lib64")).unwrap();
-    std::fs::create_dir_all(debian.join("lib/x86_64-linux-gnu")).unwrap();
-    std::fs::write(debian.join("lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"), "").unwrap();
+    let multiarch = format!("lib/{}-linux-gnu", std::env::consts::ARCH);
+    std::fs::create_dir_all(debian.join(dir)).unwrap();
+    std::fs::create_dir_all(debian.join(&multiarch)).unwrap();
+    std::fs::write(debian.join(&multiarch).join(name), "").unwrap();
     std::os::unix::fs::symlink(
-        "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
-        debian.join("lib64/ld-linux-x86-64.so.2"),
+        format!("/{multiarch}/{name}"),
+        debian.join(LOADER_DEST.trim_start_matches('/')),
     )
     .unwrap();
     check_supplied(&debian, "oci:x/y:1").expect("a loader that is an absolute link in the image");

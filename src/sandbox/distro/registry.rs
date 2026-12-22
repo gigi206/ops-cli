@@ -29,12 +29,16 @@ application/vnd.docker.distribution.manifest.list.v2+json,\
 application/vnd.oci.image.manifest.v1+json,\
 application/vnd.docker.distribution.manifest.v2+json";
 
-/// The platform an image has to carry. The cage's loader path is x86-64-specific
-/// ([`crate::sandbox::fhs`]), so an image for another architecture would resolve, fetch and unpack
-/// into a tree nothing in it can execute. Selecting here means the refusal names the platform
-/// instead of surfacing later as an `Exec format error`.
+/// The platform an image has to carry: the host's own, in the names a registry gives it. An image
+/// for another architecture would resolve, fetch and unpack into a tree nothing in it can execute.
+/// Selecting here means the refusal names the platform instead of surfacing later as an
+/// `Exec format error`.
 const OS: &str = "linux";
-const ARCH: &str = "amd64";
+const ARCH: &str = if cfg!(target_arch = "aarch64") {
+    "arm64"
+} else {
+    "amd64"
+};
 
 /// A blob the manifest points at: what to fetch and how big it claims to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +56,8 @@ pub(super) struct Image {
     /// the same platform manifest, so it is a pin as exact as the per-platform digest and it is the
     /// one a reader can paste into another tool.
     pub(super) digest: String,
-    /// The layers of the `linux/amd64` manifest, in the order they are applied.
+    /// The layers of the manifest for the host's platform ([`ARCH`]), in the order they are
+    /// applied.
     pub(super) layers: Vec<Layer>,
 }
 
@@ -431,7 +436,7 @@ fn get_authenticated_to_writer<W: io::Write>(
 /// the registry's hands, and the loop that reads the levels keeps their number off the stack.
 const MAX_INDEX_DEPTH: usize = 4;
 
-/// Resolve `image` to the digest and layer list of a `linux/amd64` image.
+/// Resolve `image` to the digest and layer list of its image for the host's platform ([`ARCH`]).
 ///
 /// A tag becomes the digest the registry serves for it *now*, which is what a lock records. A
 /// locator that already carries a digest is not re-resolved into something else: the manifest is
@@ -526,13 +531,13 @@ fn checked_manifest(
     Ok((digest, doc))
 }
 
-/// The digest of the `linux/amd64` entry among an index's `manifests`.
+/// The digest of the entry for the host's platform ([`ARCH`]) among an index's `manifests`.
 ///
 /// `platform` is optional on an index entry, and an index of one entry that states none says no
 /// more about the platform than the manifest it names, which is taken as it is when a registry
 /// serves it on its own. That one entry is taken too. An entry that states another platform is
 /// never a fallback, and neither is one that states none beside entries that do: nothing says it
-/// is the `linux/amd64` one.
+/// is the host's.
 fn platform_entry<'a>(manifests: &'a [serde_json::Value], image: &ImageRef) -> io::Result<&'a str> {
     // A `null` is read as the field left out, as a decoder into an optional field reads it.
     fn stated(entry: &serde_json::Value) -> Option<&serde_json::Value> {

@@ -48,11 +48,16 @@ const SANDBOX_HOME: &str = "/home/sandbox";
 pub(super) const SANDBOX_SHELL: &str = "/bin/sh";
 
 /// Where the **nix-ld** shim is bound: the standard interpreter path a *foreign* (non-nix) binary
-/// hard-codes. A nix-built binary finds its loader by absolute RPATH and never comes here; an npm
-/// or pip artefact does, and the shim then re-execs it against the base loader named by `NIX_LD`.
-/// This is the value `resolve_userland` produces as `interp_dest`, named here so a cage assembled
-/// from another cage's mounts can recognise it without carrying the userland along.
-pub(super) const LOADER_DEST: &str = "/lib64/ld-linux-x86-64.so.2";
+/// hard-codes, which each architecture's ABI sets for itself, down to the directory. A nix-built
+/// binary finds its loader by absolute RPATH and never comes here; an npm or pip artefact does,
+/// and the shim then re-execs it against the base loader named by `NIX_LD`. This is the value
+/// `resolve_userland` produces as `interp_dest`, named here so a cage assembled from another
+/// cage's mounts can recognise it without carrying the userland along.
+pub(super) const LOADER_DEST: &str = if cfg!(target_arch = "aarch64") {
+    "/lib/ld-linux-aarch64.so.1"
+} else {
+    "/lib64/ld-linux-x86-64.so.2"
+};
 
 /// The in-sandbox `/bin/bash`, synthesised as a symlink to the same nix shell as
 /// `/bin/sh`. A great many upstream scripts carry a `#!/bin/bash` shebang (a host
@@ -173,7 +178,7 @@ pub(crate) const SSH_CONFIG_INCAGE: &str = "/etc/ssh/ssh_config";
 /// The resolved hermetic userland (provided by the nix resolver). A nix binary
 /// finds its own libraries by absolute RPATH, so a read-only `/nix` suffices for
 /// it and it is never steered by the sandbox's library search. *Foreign* binaries
-/// (npm/pip artefacts) instead hard-code the standard interpreter `/lib64/ld-linux`;
+/// (npm/pip artefacts) instead hard-code the standard interpreter ([`LOADER_DEST`]);
 /// the sandbox binds a small **nix-ld** shim there, which reads `NIX_LD` (the real
 /// base loader) and `NIX_LD_LIBRARY_PATH` (the base libraries) and re-execs the
 /// real loader for them. Crucially the base libraries are exposed *only* this way,
@@ -195,7 +200,7 @@ pub(crate) struct Userland {
     /// the host. A physical bind source (it backs a mount), unlike the logical store paths
     /// elsewhere on this type.
     pub(crate) ca_bundle_src: PathBuf,
-    /// Where the interpreter shim is exposed (`/lib64/ld-linux-x86-64.so.2`).
+    /// Where the interpreter shim is exposed ([`LOADER_DEST`]).
     pub(crate) interp_dest: PathBuf,
     /// The real base loader the shim re-execs for a foreign binary, as the in-sandbox
     /// logical path it carries in `NIX_LD`.

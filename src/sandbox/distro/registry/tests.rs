@@ -194,8 +194,8 @@ pub(in crate::sandbox::distro) const ALPINE_3_22: &str =
 /// followed, the right media types were asked for, and the document was hashed the way a registry
 /// hashes it — against a second implementation that cannot drift.
 ///
-/// That a `linux/amd64` entry was picked out of the index is what the layers say: an index carries
-/// none of its own, so a resolve that returns any fetched the platform manifest behind one.
+/// That the host's entry ([`ARCH`]) was picked out of the index is what the layers say: an index
+/// carries none of its own, so a resolve that returns any fetched the platform manifest behind one.
 #[test]
 fn a_tag_resolves_to_the_digest_the_registry_itself_reports() {
     let image = reference::parse("oci:docker.io/library/alpine:3.22").unwrap();
@@ -655,20 +655,23 @@ fn an_index_of_one_entry_without_a_platform_is_taken_as_its_manifest() {
     resolve_with(&image, serving(&[null, named.clone()]))
         .expect("an entry whose platform is null states none, and is taken alone");
 
+    // A platform no host sbx runs on has.
+    let foreign = Some((OS, "s390x"));
     let refused = |documents: &[Vec<u8>], shape: &str| {
         let err = resolve_with(&image, serving(documents)).expect_err(shape);
         assert!(
-            err.to_string().contains("carries no linux/amd64 image"),
+            err.to_string()
+                .contains(&format!("carries no {OS}/{ARCH} image")),
             "{shape}: {err}"
         );
     };
     refused(
-        &[index_of(&[(&named, Some((OS, "arm64")))]), named.clone()],
+        &[index_of(&[(&named, foreign)]), named.clone()],
         "a lone entry stating another platform is refused",
     );
     refused(
         &[
-            index_of(&[(&elsewhere, Some((OS, "arm64"))), (&named, None)]),
+            index_of(&[(&elsewhere, foreign), (&named, None)]),
             elsewhere.clone(),
             named.clone(),
         ],

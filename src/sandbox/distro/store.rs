@@ -585,8 +585,8 @@ fn sync_filesystem_of(path: &Path) -> io::Result<()> {
 /// image's root ([`crate::sandbox::attach::open_in_root`]), so a link the image carries reads
 /// `..` and an absolute target as the image's, never the host's, and the last component is looked
 /// at without following it, a link there being the image's business. Resolved on the host instead,
-/// an image with no loader would pass through the host's own `/usr/lib64`, and a valid one whose
-/// `lib64` names `/opt/…` would be refused on a host without that directory. A kernel without
+/// an image with no loader would pass through the host's own under `/usr`, and a valid one whose
+/// loader directory names `/opt/…` would be refused on a host without that one. A kernel without
 /// `openat2` cannot resolve this way, and the lookup fails rather than resolving on the host.
 pub(super) fn carries(root: &std::os::fd::OwnedFd, path: &str, image: &str) -> io::Result<bool> {
     const DIR: libc::c_int = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;

@@ -126,7 +126,7 @@ fn the_generated_argv_launches_a_working_hermetic_shell() {
 
 /// The nix-ld substitution that replaces the global `LD_LIBRARY_PATH` with the
 /// shim must hold both ends at once: a *foreign* binary (one that hard-codes the
-/// standard `/lib64/ld-linux` and finds libc only through the loader) still runs,
+/// standard interpreter path and finds libc only through the loader) still runs,
 /// now served by the shim via `NIX_LD`; AND a nix tool from a *different* channel,
 /// and so a different glibc, runs without a skew. The old global `LD_LIBRARY_PATH`
 /// served foreign binaries but forced every tool onto the base glibc — an ABI
@@ -208,11 +208,7 @@ fn the_nix_ld_shim_serves_foreign_binaries_and_unskews_cross_channel_tools() {
     // (a fresh rolling-channel revision), `execve` returns ENOENT. That is an environment
     // limitation of host-side forging, not a sandbox fault: skip, do not fail.
     let pe = match Command::new(&patchelf)
-        .args([
-            "--set-interpreter",
-            "/lib64/ld-linux-x86-64.so.2",
-            "--remove-rpath",
-        ])
+        .args(["--set-interpreter", LOADER_DEST, "--remove-rpath"])
         .arg(&foreign)
         .output()
     {
@@ -1373,17 +1369,17 @@ fn a_declared_distribution_is_the_cage_root_and_every_mount_still_lands() {
     let cmd = vec![
         std::ffi::OsString::from("/bin/sh"),
         OsString::from("-c"),
-        OsString::from(
+        OsString::from(format!(
             "echo ID=$(. /etc/os-release; echo $ID$VERSION_ID); \
              echo ENV=$(readlink -f /usr/bin/env); \
-             echo LD=$(readlink -f /lib64/ld-linux-x86-64.so.2); \
+             echo LD=$(readlink -f {LOADER_DEST}); \
              echo NIX=$(ls /nix | tr '\\n' ','); \
              echo HOME_OK=$(touch $HOME/w && echo yes); \
              echo PROJ=$(ls); \
              echo GREP=$(command -v grep); \
              echo APT=$(command -v apt-get); \
              echo ROOT_RO=$(touch /etc/intruder >/dev/null 2>&1 && echo writable || echo readonly)",
-        ),
+        )),
     ];
     let env = [("TERM".to_string(), "dumb".to_string())];
     let overlay = Overlay {

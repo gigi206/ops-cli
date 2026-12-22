@@ -52,6 +52,10 @@ which host served your userland is not a detail to leave implicit. A reference i
 too: an image named with no tag and no digest floats, and this one names the ground every
 process in the cage stands on.
 
+The image has to be published for your host's architecture. A multi-platform reference resolves
+to its `linux/amd64` entry on an x86_64 host and to its `linux/arm64` one on aarch64, and one
+that lists no entry for your host is refused by name.
+
 The prefix is what keeps a second image source additive. A locator written today keeps
 meaning exactly what it means now when another one is added beside it.
 
@@ -218,7 +222,7 @@ An image is refused, by name, unless it carries all six of these:
 | `/usr/bin/env` | what a `#!/usr/bin/env` shebang resolves through |
 | `/usr/bin/ldd` | read as a literal path by tools that ask which C library they are on |
 | `/etc/localtime` | the cage's timezone |
-| `/lib64/ld-linux-x86-64.so.2` | the ELF interpreter every dynamically linked program starts through |
+| `/lib64/ld-linux-x86-64.so.2`, or `/lib/ld-linux-aarch64.so.1` on an aarch64 host | the ELF interpreter every dynamically linked program starts through |
 
 These are the paths `sbx` stops providing once an image is in force, and it cannot provide
 them anyway: each is a symlink or the loader, and both are created at a destination inside
