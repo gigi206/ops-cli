@@ -222,6 +222,75 @@ fn the_commands_run_in_order_on_the_tree_and_a_failure_names_the_one_that_failed
     );
 }
 
+/// Whether the busybox just copied into `rootfs`, the only program there, runs as that image's
+/// shell, and what bubblewrap said when it does not. One linked against the host's libraries finds
+/// no loader in the image, so no command would run there, whatever a build cage shows.
+///
+/// The copy is run once on the host first, for the reason [`stand_in`] is: bubblewrap makes the
+/// exec asked about here, and the `ETXTBSY` of a file written this instant would come back in its
+/// words, as a busybox that cannot run in the image.
+fn busybox_runs_alone(bwrap: &Path, rootfs: &Path) -> Result<(), String> {
+    let copy = rootfs.join("bin/busybox");
+    crate::testutil::output_past_etxtbsy(std::process::Command::new(&copy).arg("true"));
+    let out = std::process::Command::new(bwrap)
+        .args(["--unshare-user", "--ro-bind"])
+        .arg(rootfs)
+        .args(["/", "--", "/bin/sh", "-c", "true"])
+        .output()
+        .expect("spawn bwrap");
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// The answer decides whether the isolation check below runs at all, so a copy that is only held
+/// open for writing for a moment is not taken for a busybox that cannot run in the image.
+#[test]
+fn a_busybox_held_open_for_writing_is_waited_out_rather_than_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(bwrap) = bwrap() else {
+        skip_incapable!("skipping the busybox wait: need bwrap and a usable userns");
+        return;
+    };
+    let Some(busybox) = crate::pathfind::find_on_path("busybox") else {
+        skip_incapable!("skipping the busybox wait: need busybox for a minimal image");
+        return;
+    };
+    let tmp = crate::testutil::TmpDir::new();
+    let copy = tmp.join("bin/busybox");
+    std::fs::create_dir_all(tmp.join("bin")).unwrap();
+    std::fs::copy(&busybox, &copy).unwrap();
+    std::os::unix::fs::symlink("busybox", tmp.join("bin/sh")).unwrap();
+    // The copy takes the original's mode, which grants no write where a package manager keeps its
+    // programs read-only.
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&copy)
+        .expect("hold the copy open for writing");
+    assert_eq!(
+        std::process::Command::new(&copy)
+            .arg("true")
+            .output()
+            .err()
+            .and_then(|e| e.raw_os_error()),
+        Some(libc::ETXTBSY),
+        "a held-open executable must be refused, or this proves nothing"
+    );
+
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(writer);
+    });
+    let held = busybox_runs_alone(&bwrap, tmp.path());
+    // Asked again once the writer let go: a busybox this host links dynamically is refused both
+    // times, for the loader the image lacks, and a static one runs both times.
+    crate::testutil::output_past_etxtbsy(std::process::Command::new(&copy).arg("true"));
+    assert_eq!(held, busybox_runs_alone(&bwrap, tmp.path()));
+}
+
 #[test]
 fn a_build_cage_cannot_see_the_project() {
     // A build is not a launch. A command that could read the project could carry it into an image
@@ -244,18 +313,9 @@ fn a_build_cage_cannot_see_the_project() {
     };
     std::fs::copy(&busybox, rootfs.join("bin/busybox")).unwrap();
     std::os::unix::fs::symlink("busybox", rootfs.join("bin/sh")).unwrap();
-    // The image holds this binary alone, so a busybox linked against the host's libraries finds no
-    // loader there and no command would run, whatever the build cage shows.
-    let alone = std::process::Command::new(&bwrap)
-        .args(["--unshare-user", "--ro-bind"])
-        .arg(&rootfs)
-        .args(["/", "--", "/bin/sh", "-c", "true"])
-        .output()
-        .expect("spawn bwrap");
-    if !alone.status.success() {
+    if let Err(said) = busybox_runs_alone(&bwrap, &rootfs) {
         skip_incapable!(
-            "skipping the build isolation check: need a statically linked busybox ({})",
-            String::from_utf8_lossy(&alone.stderr).trim()
+            "skipping the build isolation check: need a statically linked busybox ({said})"
         );
         return;
     }
