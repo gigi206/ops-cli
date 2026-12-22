@@ -3446,6 +3446,28 @@ fn sbx_app_rm_purge_removes_the_installed_homes_and_lists_them() {
     );
 }
 
+/// A file where a project's `apps` directory belongs is a place the purge cannot read, though no
+/// home can be in it: the purge fails and names it as unsearched, and does not speak of a home it
+/// failed to find.
+#[test]
+fn sbx_app_rm_purge_names_a_file_in_the_place_of_a_projects_homes() {
+    let fx = Project::new("app");
+    let sbx_dir = fx.data_home.path().join("sbx");
+    touch_under(&sbx_dir.join("projects/testproj/apps"));
+    touch_under(&sbx_dir.join("apps/claude/home/state"));
+    let purged = fx.run(&["app", "rm", "claude", "--purge"]);
+    let err = String::from_utf8_lossy(&purged.stderr);
+    assert_eq!(purged.status.code(), Some(1), "{}", text(&purged));
+    assert!(
+        err.contains("projects/testproj/apps/claude: Not a directory")
+            && err
+                .contains(", so it was not searched for a home of 'claude', and any there is left")
+            && !err.contains("could not be found"),
+        "{err}"
+    );
+    assert!(!sbx_dir.join("apps/claude").exists(), "{err}");
+}
+
 /// Every per-project home of an app is in a project tree under `projects/`: a purge that cannot
 /// read that directory, or the tree a home is in, has not removed the homes there, and says so
 /// rather than announcing the app purged. With no home left where it can look, it does not say
@@ -3489,7 +3511,8 @@ fn sbx_app_rm_purge_over_an_unreadable_projects_directory_is_not_clean() {
         assert_eq!(purged.status.code(), Some(1), "{shape}: {}", text(&purged));
         assert!(
             String::from_utf8_lossy(&purged.stdout).contains("purged with errors")
-                && String::from_utf8_lossy(&purged.stderr).contains("could not be found"),
+                && String::from_utf8_lossy(&purged.stderr)
+                    .contains("so it was not searched for a home of 'claude'"),
             "{shape}: the purge read as clean: {}",
             text(&purged)
         );

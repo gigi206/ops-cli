@@ -1286,18 +1286,21 @@ where
 /// lock shared from before it creates the app's directories until its session is recorded. Every
 /// launch creates the app's tree in the project it runs in, so these locks cover a relaunch in any
 /// project the app has run in, and the global home it writes as well. A first launch of the app in
-/// a project where it has no tree yet takes a lock this does not hold. The projects are those a
-/// purge and a prune act in: a directory under `projects/` in its own right, since taking a lock
-/// creates its file in it, whose tree of the app is a directory ([`directory_at`]). A tree gone by
-/// the time its lock is granted yields none, and the locks are taken in id order, so two purges
-/// cannot each hold a lock the other waits for.
+/// a project where it has no tree yet takes a lock this does not hold, and neither does a relaunch
+/// in a project behind a place that could not be read. The projects are those a purge and a prune
+/// act in: a directory under `projects/` in its own right, since taking a lock creates its file in
+/// it, whose tree of the app is a directory ([`directory_at`]). A tree gone by the time its lock is
+/// granted yields none, and the locks are taken in id order, so two purges cannot each hold a lock
+/// the other waits for.
 ///
 /// A projects directory that cannot be read or listed whole, and a project's tree of the app that
 /// cannot be looked at, are reported in [`AppProjectLocks::unlisted`], with the locks taken
 /// elsewhere kept: a project behind them may have a tree of the app's whose lock is not held, so a
 /// purge removes no tree of a project whose lock it does not hold then ([`purge_app_homes`]), and
-/// a prune refuses the app ([`AppProjectLocks::whole`]). A name under `projects/` that is not
-/// UTF-8 is no launch's, whose ids are hex, and has no lock.
+/// a prune refuses the app ([`AppProjectLocks::whole`]). The global home belongs to no project, so
+/// the purge removes it all the same, under a launch of the app setting up in such a project if
+/// there is one. A name under `projects/` that is not UTF-8 is no launch's, whose ids are hex, and
+/// has no lock.
 pub(crate) fn lock_app_projects(
     layout: &crate::store::Layout,
     name: &str,

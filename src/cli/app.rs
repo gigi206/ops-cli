@@ -1576,7 +1576,9 @@ fn app_rm_purge_one(
     for e in &report.unlisted {
         diag::error_in(
             diag::Hue::Warn,
-            &format!("sbx: {e}, so any home of '{name}' there could not be found and is left"),
+            &format!(
+                "sbx: {e}, so it was not searched for a home of '{name}', and any there is left"
+            ),
         );
     }
 

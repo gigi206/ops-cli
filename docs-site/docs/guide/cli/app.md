@@ -447,7 +447,10 @@ The global home is under the data directory's `apps/`, the per-project ones in e
 tree under its `projects/`. When one of those places, or a project's tree, cannot be read, the
 purge still removes what it found elsewhere, names the place and fails: any home there, and the
 login state in it, is left. So is a home in a project whose store lock was not taken, when a
-place the purge read to take the locks could not be read: it is named, with that place.
+place the purge read to take the locks could not be read: it is named, with that place. The
+global home is removed even then, so a launch of the app that was setting up in such a project
+can lose it, like the first launch above. A file where one of those directories belongs is a
+place that cannot be read too: remove it, then run the purge again.
 `sbx app list`, with or without `--shared`, `sbx app prune` and `sbx app show` fail the same
 way, by name as with `--all`, since the installed homes they read include those.
 
