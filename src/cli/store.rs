@@ -428,16 +428,17 @@ fn render_extents(x: &ExtentView, pal: &style::Palette) -> String {
          compression; the host gets it back once that space is discarded (`sbx storage status`).{r}"
     );
     if x.unreadable > 0 {
-        let _ = writeln!(s, "  {}", unread_line(x.unreadable, pal));
+        let _ = writeln!(s, "  {}", unread_line(x.unreadable, "these figures", pal));
     }
     s
 }
 
-/// The sentence that says how many entries a walk could not read, whose bytes every figure lacks.
-fn unread_line(n: u64, pal: &style::Palette) -> String {
+/// The sentence that says how many entries a walk could not read, whose bytes `figures` lack: every
+/// verb that prints the size of a tree says it so.
+pub(crate) fn unread_line(n: u64, figures: &str, pal: &style::Palette) -> String {
     style::prose(
         &format!(
-            "{} entr{} could not be read; {} bytes are missing from these figures.",
+            "{} entr{} could not be read; {} bytes are missing from {figures}.",
             thousands(n),
             if n == 1 { "y" } else { "ies" },
             if n == 1 { "its" } else { "their" },
@@ -586,7 +587,7 @@ fn render(v: &StoreView, pal: &style::Palette) -> String {
     }
     // With `--shared` the breakdown states its own walk's count, which this one then is.
     if v.extents.is_none() && v.unreadable > 0 {
-        let _ = writeln!(s, "  {}", unread_line(v.unreadable, pal));
+        let _ = writeln!(s, "  {}", unread_line(v.unreadable, "these figures", pal));
     }
 
     if let Some(store) = &v.shared_store {

@@ -2447,10 +2447,14 @@ pub(super) const PAGES: &[Page] = &[
             xfs with reflinks) the seed shares them rather than copying, so removing a tree does\n\
             not free its store. The seeded part is therefore left out of the column, and only\n\
             what was *built into* this tree counts. The header names both figures, the second\n\
-            being what the tree reads with its store included. Even the column is an upper bound:\n\
-            a compressing volume stored those bytes smaller, and on an image freed blocks return\n\
-            to the host only after a discard. `sbx storage status` reports the volume's own\n\
-            numbers, which are the ones to plan against.",
+            being what the tree reads with its store included. The column is not what the disk\n\
+            gets back: a compressing volume stored those bytes smaller, and on an image freed\n\
+            blocks return to the host only after a discard. `sbx storage status` reports the\n\
+            volume's own numbers, which are the ones to plan against.\n\
+            \n\
+            A tree holding a directory sbx cannot read has its size given as a minimum (`at least\n\
+            12.0 KiB`), and so are the totals: a line below the table counts what could not be\n\
+            read, `unreadable` on each tree in --json.",
     },
     Page {
         path: &["projects", "rm"],
@@ -2675,7 +2679,9 @@ pub(super) const PAGES: &[Page] = &[
             Every size here is the size of the **data** a home holds, not the space removing it\n\
             returns: a compressing volume stored those bytes smaller, and a block shared with\n\
             another tree survives until its last reference goes. `sbx storage status` reports what\n\
-            the volume actually holds.\n\
+            the volume actually holds. A home holding a directory sbx cannot read has its size\n\
+            given as a minimum (`at least 8.0 KiB`), and so is the total: a line below the table\n\
+            counts what could not be read, `unreadable` on each app in --json.\n\
             \n\
             `--shared` reads every file's extents in the data directory (FIEMAP, no privilege\n\
             needed), with each app owning the trees `--purge` removes, and adds to each row its\n\

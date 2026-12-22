@@ -277,8 +277,11 @@ struct ProjectTreeView {
     /// from the shared store where they were reflinked from it, `bytes` itself where they were
     /// copied. The figure the listing shows and the one `rm` announces.
     own_bytes: u64,
-    /// The `own_bytes` figure rendered human-readably (the text listing shows this).
+    /// The `own_bytes` figure rendered human-readably (the text listing shows this), as a minimum
+    /// when `unreadable` counts any.
     size: String,
+    /// The entries of the tree that could not be read, whose bytes the sizes lack.
+    unreadable: u64,
     /// `YYYY-MM-DD` of the last launch (the marker's mtime), else the tree directory's mtime.
     last_used: String,
     /// The canonical project path the tree belongs to, when it carries a marker.
@@ -357,7 +360,8 @@ where
                     state: class.state.label(),
                     bytes,
                     own_bytes,
-                    size: super::gc::human_bytes(own_bytes),
+                    size: super::gc::human_bytes_read(own_bytes, total.unreadable),
+                    unreadable: total.unreadable,
                     last_used: crate::paths::civil_date(class.last_used),
                     project: class.project_path.map(|p| p.display().to_string()),
                 }
@@ -431,6 +435,15 @@ struct NixpkgsView {
     per_project: bool,
 }
 
+/// The entries `sbx projects show` could not read, by the part of the tree they are in.
+#[derive(Default)]
+struct UnreadParts {
+    store: u64,
+    home: u64,
+    pools: u64,
+    other: u64,
+}
+
 /// The `sbx projects show` model — serialized directly for `--json`.
 #[derive(serde::Serialize)]
 struct ProjectShowView {
@@ -454,6 +467,11 @@ struct ProjectShowView {
     /// Everything the tree holds except the seeded part of its store: what removing it would
     /// actually have to give back.
     own_bytes: u64,
+    /// The entries of the tree that could not be read, whose bytes the figures lack.
+    unreadable: u64,
+    /// Which figures those entries are missing from, for the text page to give each as a minimum.
+    #[serde(skip)]
+    unread_parts: UnreadParts,
     nixpkgs: Option<NixpkgsView>,
     store_roots: StoreRootsView,
     mise_tools: Vec<ProjToolView>,
@@ -550,6 +568,14 @@ fn project_show(
         .saturating_sub(store_bytes)
         .saturating_sub(home_bytes)
         .saturating_sub(pools_bytes);
+    let unread_parts = UnreadParts {
+        store: parts[0].unreadable,
+        home: parts[1].unreadable,
+        pools: parts[2].unreadable,
+        other: total
+            .unreadable
+            .saturating_sub(parts.iter().map(|part| part.unreadable).sum()),
+    };
     // The store is seeded from the shared one path for path. Where it was reflinked, reporting it
     // as part of what the tree costs counts the seed against the tree, and what the tree adds is
     // what was built into it; where it was copied, every byte is the tree's.
@@ -727,6 +753,8 @@ fn project_show(
         other_bytes,
         store_built_here_bytes,
         own_bytes,
+        unreadable: total.unreadable,
+        unread_parts,
         nixpkgs,
         store_roots,
         mise_tools,
@@ -769,17 +797,21 @@ fn render_project_show(v: &ProjectShowView, pal: &crate::style::Palette) -> Stri
     let _ = writeln!(
         s,
         "  disk:     {} own  {dim}(app mise pools {} · home {} · other {}){r}",
-        super::gc::human_bytes(v.own_bytes),
-        super::gc::human_bytes(v.pools_bytes),
-        super::gc::human_bytes(v.home_bytes),
-        super::gc::human_bytes(v.other_bytes),
+        super::gc::human_bytes_read(v.own_bytes, v.unreadable),
+        super::gc::human_bytes_read(v.pools_bytes, v.unread_parts.pools),
+        super::gc::human_bytes_read(v.home_bytes, v.unread_parts.home),
+        super::gc::human_bytes_read(v.other_bytes, v.unread_parts.other),
     );
     let _ = writeln!(
         s,
         "            {dim}store {}, seeded from the shared store ({} built here){r}",
-        super::gc::human_bytes(v.store_bytes),
-        super::gc::human_bytes(v.store_built_here_bytes),
+        super::gc::human_bytes_read(v.store_bytes, v.unread_parts.store),
+        super::gc::human_bytes_read(v.store_built_here_bytes, v.unread_parts.store),
     );
+    if v.unreadable > 0 {
+        let line = crate::cli::store::unread_line(v.unreadable, "these figures", pal);
+        let _ = writeln!(s, "            {line}");
+    }
     match &v.nixpkgs {
         Some(np) => {
             let scope = if np.per_project {
@@ -929,11 +961,12 @@ pub(crate) fn projects_list(json: bool, pal: &crate::style::Palette) -> ExitCode
     }
     let total: u64 = rows.iter().map(|row| row.own_bytes).sum();
     let apparent: u64 = rows.iter().map(|row| row.bytes).sum();
+    let unreadable: u64 = rows.iter().map(|row| row.unreadable).sum();
     outln!(
         "{h}sbx projects{r} {dim}({} tree(s), {} own, {} counting the seeded stores){r}",
         rows.len(),
-        super::gc::human_bytes(total),
-        super::gc::human_bytes(apparent)
+        super::gc::human_bytes_read(total, unreadable),
+        super::gc::human_bytes_read(apparent, unreadable)
     );
     let state_w = rows.iter().map(|row| row.state.len()).max().unwrap_or(0);
     let size_w = rows.iter().map(|row| row.size.len()).max().unwrap_or(0);
@@ -957,6 +990,10 @@ pub(crate) fn projects_list(json: bool, pal: &crate::style::Palette) -> ExitCode
             id = crate::diag::visible(&row.id),
             last = row.last_used,
         );
+    }
+    if unreadable > 0 {
+        let line = crate::cli::store::unread_line(unreadable, "these figures", pal);
+        outln!("{line}");
     }
     outln!(
         "{}",
@@ -1647,6 +1684,8 @@ mod projects_show_tests {
             total_bytes: 0,
             store_bytes: 0,
             home_bytes: 0,
+            unreadable: 0,
+            unread_parts: UnreadParts::default(),
             pools_bytes: 0,
             other_bytes: 0,
             store_built_here_bytes: 0,

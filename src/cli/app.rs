@@ -1756,6 +1756,7 @@ fn app_list(json: bool, shared: bool) -> ExitCode {
                     "profile": profiles.contains(*name),
                     "home_bytes": home.map(|a| a.total_bytes()),
                     "home_locations": home.map(|a| describe_home_locations(a)),
+                    "unreadable": home.map(|a| a.unreadable),
                     "exclusive_bytes": exclusive.get(name),
                 })
             })
@@ -1785,7 +1786,8 @@ fn app_list(json: bool, shared: bool) -> ExitCode {
     // The disk footprint mirrors `sbx projects`: the count of apps and the total across every
     // installed home (a profile with no home contributes nothing).
     let total_bytes: u64 = installed.iter().map(|a| a.total_bytes()).sum();
-    let disk = sandbox::human_bytes(total_bytes);
+    let left_out: u64 = installed.iter().map(|a| a.unreadable).sum();
+    let disk = sandbox::human_bytes_read(total_bytes, left_out);
     match &profiles_dir {
         Some(dir) => outln!(
             "{h}apps{r} {dim}({} app(s), {disk} on disk; profiles in {}){r}:",
@@ -1825,7 +1827,7 @@ fn app_list(json: bool, shared: bool) -> ExitCode {
             Some(app) => {
                 let mut cell = format!(
                     "{} ({})",
-                    sandbox::human_bytes(app.total_bytes()),
+                    sandbox::human_bytes_read(app.total_bytes(), app.unreadable),
                     describe_home_locations(app),
                 );
                 if let Some(bytes) = exclusive.get(name) {
@@ -1840,6 +1842,10 @@ fn app_list(json: bool, shared: bool) -> ExitCode {
         outln!("  {n}{name_pad}{r}  {dim}{prof_pad}  {home_cell}{r}");
     }
 
+    if left_out > 0 {
+        let line = crate::cli::store::unread_line(left_out, "these figures", &pal);
+        outln!("{line}");
+    }
     outln!(
         "{dim}(remove a profile: sbx app rm <name>; also remove its home + tools: \
          sbx app rm <name> --purge){r}"
@@ -1858,18 +1864,8 @@ fn app_list(json: bool, shared: bool) -> ExitCode {
             )
         );
         if unreadable > 0 {
-            outln!(
-                "{}",
-                style::prose(
-                    &format!(
-                        "{unreadable} entr{} could not be read; {} bytes are missing from the \
-                         `exclusive` figures.",
-                        if unreadable == 1 { "y" } else { "ies" },
-                        if unreadable == 1 { "its" } else { "their" },
-                    ),
-                    &pal
-                )
-            );
+            let line = crate::cli::store::unread_line(unreadable, "the `exclusive` figures", &pal);
+            outln!("{line}");
         }
     } else if !installed.is_empty() {
         outln!(
@@ -2031,6 +2027,8 @@ struct AppHomeShow {
     /// `global`, or `project <id>`.
     location: String,
     bytes: u64,
+    /// The entries of the app's directory that could not be read, whose bytes `bytes` lacks.
+    unreadable: u64,
     /// What the home is made of, largest first — see [`sandbox::inspect::home_composition`]. The
     /// home is not split by a rule about which directory means what, because no such rule holds:
     /// a package manager's downloads and an app's own data sit side by side and are told apart by
@@ -2048,6 +2046,8 @@ struct AppMisePoolShow {
     project_id: String,
     /// Total bytes of the pool dir.
     bytes: u64,
+    /// The entries of it that could not be read, whose bytes `bytes` lacks.
+    unreadable: u64,
     /// The tools self-equipped into the pool, each named as a `[packages]` value would
     /// (`mise:nix:jq`) with its versions — undeclared per-project state, listed for visibility.
     tools: Vec<OrphanTool>,
@@ -2079,6 +2079,8 @@ struct AppShow {
     /// project's `/nix` store. Empty for a per-project app (its mise data lives under its home).
     pools: Vec<AppMisePoolShow>,
     total_bytes: u64,
+    /// The entries of the homes and the pools that could not be read, whose bytes the sizes lack.
+    unreadable: u64,
     packages: Vec<PackageShow>,
     /// Why a launch of the app is refused, by the configuration as a whole
     /// ([`config::Resolved::refusals`]) or for the app itself ([`config::undeclarable_app`]), its
@@ -2115,7 +2117,7 @@ fn build_app_show(
             // Size the app's own directory (the parent of `home`), matching `sbx app list`, and
             // read what the home holds so the figure is answerable rather than a single total.
             let app_dir = h.dir.parent().unwrap_or(&h.dir);
-            let bytes = sandbox::tree_size(app_dir);
+            let usage = sandbox::tree_usage(app_dir);
             let entries = sandbox::inspect::home_composition(&h.dir);
             AppHomeShow {
                 location: if h.global {
@@ -2123,7 +2125,8 @@ fn build_app_show(
                 } else {
                     format!("project {}", h.project_id.as_deref().unwrap_or("?"))
                 },
-                bytes,
+                bytes: usage.bytes,
+                unreadable: usage.unreadable,
                 entries,
             }
         })
@@ -2135,7 +2138,7 @@ fn build_app_show(
     let pools: Vec<AppMisePoolShow> = sandbox::inspect::app_per_project_mise_pools(data_dir, name)?
         .into_iter()
         .map(|pool| {
-            let bytes = sandbox::tree_size(&pool.dir);
+            let usage = sandbox::tree_usage(&pool.dir);
             let tools = sandbox::inspect::mise_installed_in(&pool.dir.join("installs"))
                 .iter()
                 .map(|t| OrphanTool {
@@ -2145,7 +2148,8 @@ fn build_app_show(
                 .collect();
             AppMisePoolShow {
                 project_id: pool.project_id,
-                bytes,
+                bytes: usage.bytes,
+                unreadable: usage.unreadable,
                 tools,
             }
         })
@@ -2153,6 +2157,8 @@ fn build_app_show(
 
     let total_bytes = home_views.iter().map(|h| h.bytes).sum::<u64>()
         + pools.iter().map(|p| p.bytes).sum::<u64>();
+    let unreadable = home_views.iter().map(|h| h.unreadable).sum::<u64>()
+        + pools.iter().map(|p| p.unreadable).sum::<u64>();
 
     let packages = match app {
         Some(a) => a
@@ -2231,6 +2237,7 @@ fn build_app_show(
         homes: home_views,
         pools,
         total_bytes,
+        unreadable,
         packages,
         refused: None,
         orphans,
@@ -2357,7 +2364,8 @@ fn render_app_show(v: &AppShow, pal: &style::Palette) -> String {
     if v.homes.is_empty() && v.pools.is_empty() {
         let _ = writeln!(s, "  disk:     {dim}— (not launched yet){r}");
     } else {
-        let _ = writeln!(s, "  disk:     {}", sandbox::human_bytes(v.total_bytes));
+        let total = sandbox::human_bytes_read(v.total_bytes, v.unreadable);
+        let _ = writeln!(s, "  disk:     {total}");
         // Written out: a project is named by its tree id, a directory's name under the data
         // directory.
         for home in &v.homes {
@@ -2365,7 +2373,7 @@ fn render_app_show(v: &AppShow, pal: &style::Palette) -> String {
                 s,
                 "    {} · {}",
                 diag::visible(&home.location),
-                sandbox::human_bytes(home.bytes),
+                sandbox::human_bytes_read(home.bytes, home.unreadable),
             );
             // Percentages are of the home rather than of the app directory the total covers, so a
             // level's shares add up to what the reader sees listed.
@@ -2374,7 +2382,13 @@ fn render_app_show(v: &AppShow, pal: &style::Palette) -> String {
                 .iter()
                 .filter(|e| e.depth == 0)
                 .fold(0u64, |sum, e| sum.saturating_add(e.bytes));
-            for entry in &home.entries {
+            let sizes: Vec<String> = home
+                .entries
+                .iter()
+                .map(|e| sandbox::human_bytes_read(e.bytes, e.unreadable))
+                .collect();
+            let size_w = sizes.iter().map(String::len).max().unwrap_or(0).max(10);
+            for (entry, size) in home.entries.iter().zip(&sizes) {
                 let share = entry
                     .bytes
                     .saturating_mul(100)
@@ -2383,11 +2397,7 @@ fn render_app_show(v: &AppShow, pal: &style::Palette) -> String {
                 // The indent is part of the name column rather than added before it, so the sizes
                 // stay in one column however deep the view went.
                 let name = format!("{:indent$}{}", "", entry.rel, indent = entry.depth * 2);
-                let _ = writeln!(
-                    s,
-                    "      {name:<34} {:>10}  {dim}{share}%{r}",
-                    sandbox::human_bytes(entry.bytes),
-                );
+                let _ = writeln!(s, "      {name:<34} {size:>size_w$}  {dim}{share}%{r}",);
             }
         }
         for pool in &v.pools {
@@ -2395,8 +2405,12 @@ fn render_app_show(v: &AppShow, pal: &style::Palette) -> String {
                 s,
                 "    project {} {dim}(mise pool){r} · {}",
                 diag::visible(&pool.project_id),
-                sandbox::human_bytes(pool.bytes),
+                sandbox::human_bytes_read(pool.bytes, pool.unreadable),
             );
+        }
+        if v.unreadable > 0 {
+            let line = crate::cli::store::unread_line(v.unreadable, "these figures", pal);
+            let _ = writeln!(s, "    {line}");
         }
         // Attached to the figures rather than to the verb, and only on the branch that printed
         // any: the `not launched yet` case has no size to qualify.
@@ -3744,6 +3758,7 @@ mod tests {
             project_homes: homes,
             project_pools: pools,
             project_bytes: 0,
+            unreadable: 0,
         };
         assert_eq!(describe_home_locations(&app(Some(1), 0, 0)), "global");
         assert_eq!(describe_home_locations(&app(None, 1, 0)), "1 project home");

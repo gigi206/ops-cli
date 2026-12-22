@@ -616,6 +616,17 @@ fn sweep(store: &StoreAt<'_>) -> io::Result<()> {
     Ok(())
 }
 
+/// Render a size whose walk left `unreadable` entries out ([`TreeUsage::unreadable`]): as
+/// [`human_bytes`] does, and as a minimum when there is one, since the bytes of what could not be
+/// read are missing from it.
+pub(crate) fn human_bytes_read(bytes: u64, unreadable: u64) -> String {
+    let size = human_bytes(bytes);
+    match unreadable {
+        0 => size,
+        _ => format!("at least {size}"),
+    }
+}
+
 /// Why a printed total is not what a removal returns, in the words the verbs share. Written once so
 /// four surfaces cannot drift into describing the same gap differently; a verb prefixes it with
 /// whatever is specific to what it just counted.
@@ -1545,6 +1556,9 @@ pub(crate) struct InstalledApp {
     pub(crate) project_pools: usize,
     /// Total size across every per-project tree: homes, tool-bearing pools, and empty pools alike.
     pub(crate) project_bytes: u64,
+    /// The entries of those trees the walk could not read, whose bytes both sizes lack
+    /// ([`TreeUsage::unreadable`]).
+    pub(crate) unreadable: u64,
 }
 
 impl InstalledApp {
@@ -1565,7 +1579,7 @@ fn pool_holds_a_tool(pool: &Path) -> bool {
 
 /// Enumerate the apps with isolated state on disk, grouped and sized by name. Scans the global homes
 /// under `<data>/apps/` and the per-project trees under `<data>/projects/<id>/apps/`, sizing each
-/// with [`tree_size`] and classifying a tree as a home when it carries a `home/` dir (the same test
+/// with [`tree_usage`] and classifying a tree as a home when it carries a `home/` dir (the same test
 /// [`app_home_dirs`] applies), else — under a project — as a mise pool, counted only when the pool
 /// holds an installed tool ([`pool_holds_a_tool`]). Sorted by name. Read-only; a missing tree is
 /// simply no state. Sizing is a recursive stat, so a very large mise data dir makes this
@@ -1599,8 +1613,15 @@ where
     E: ListedEntry,
 {
     use std::collections::BTreeMap;
-    // name -> (global_bytes, project_homes, project_pools, project_bytes)
-    let mut apps: BTreeMap<String, (Option<u64>, usize, usize, u64)> = BTreeMap::new();
+    let mut apps: BTreeMap<String, InstalledApp> = BTreeMap::new();
+    let app_of = |name: &str| InstalledApp {
+        name: name.to_string(),
+        global_bytes: None,
+        project_homes: 0,
+        project_pools: 0,
+        project_bytes: 0,
+        unreadable: 0,
+    };
     // An entry a listing could not read is an error naming the directory, as the directory is, and
     // one whose type cannot be read an error naming it: the homes behind it are installed too
     // ([`listed`], [`entry_is_dir`]).
@@ -1616,8 +1637,10 @@ where
                 continue;
             }
             if let Some(name) = entry.file_name().to_str() {
-                let bytes = tree_size(&entry.path());
-                apps.entry(name.to_string()).or_default().0 = Some(bytes);
+                let usage = tree_usage(&entry.path());
+                let app = apps.entry(name.to_string()).or_insert_with(|| app_of(name));
+                app.global_bytes = Some(usage.bytes);
+                app.unreadable += usage.unreadable;
             }
         }
     }
@@ -1640,31 +1663,21 @@ where
                 }
                 if let Some(name) = entry.file_name().to_str() {
                     let path = entry.path();
-                    let bytes = tree_size(&path);
-                    let e = apps.entry(name.to_string()).or_default();
+                    let usage = tree_usage(&path);
+                    let app = apps.entry(name.to_string()).or_insert_with(|| app_of(name));
                     if directory_at(&path.join("home"))? {
-                        e.1 += 1;
+                        app.project_homes += 1;
                     } else if pool_holds_a_tool(&path.join("mise")) {
-                        e.2 += 1;
+                        app.project_pools += 1;
                     }
-                    e.3 += bytes;
+                    app.project_bytes += usage.bytes;
+                    app.unreadable += usage.unreadable;
                 }
             }
         }
     }
 
-    Ok(apps
-        .into_iter()
-        .map(
-            |(name, (global_bytes, project_homes, project_pools, project_bytes))| InstalledApp {
-                name,
-                global_bytes,
-                project_homes,
-                project_pools,
-                project_bytes,
-            },
-        )
-        .collect())
+    Ok(apps.into_values().collect())
 }
 
 /// `candidate`'s real path, or `None` when it does not exist or resolves outside `root`.

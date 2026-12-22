@@ -173,9 +173,9 @@ pub(crate) use flake::{
 };
 pub(crate) use gc::{
     AppProjectLocks, InstalledApp, PrunedVersion, SIZE_CAVEAT, TreeUsage, app_trees, classify_tree,
-    drop_home_entries, human_bytes, installed_app_homes, lock_app_projects, mise_tool_specs,
-    project_mise_tool_specs, prune_app_tools, prune_stale_versions, purge_app_homes, read_marker,
-    reset_home, tree_size, tree_usage, tree_usage_parts,
+    drop_home_entries, human_bytes, human_bytes_read, installed_app_homes, lock_app_projects,
+    mise_tool_specs, project_mise_tool_specs, prune_app_tools, prune_stale_versions,
+    purge_app_homes, read_marker, reset_home, tree_usage, tree_usage_parts,
 };
 pub(crate) use launch::{
     Brokered, CredentialProbe, Learned, RollMode, SessionHeader, app, app_rolls_project_tools,

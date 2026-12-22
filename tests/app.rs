@@ -3562,6 +3562,99 @@ fn sbx_app_list_and_prune_fail_over_an_unreadable_projects_directory() {
     }
 }
 
+/// The size of an app whose home holds a directory that cannot be read is given as a minimum, on its
+/// row and in the total, whether the directory is in the global home or in a project's tree, with
+/// the number of entries left out. A home read whole keeps its plain figure.
+#[test]
+fn sbx_app_list_and_show_give_a_size_they_could_not_read_whole_as_a_minimum() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fx = Project::new("app");
+    let sbx_dir = fx.data_home.path().join("sbx");
+    touch_under(&sbx_dir.join("apps/claude/home/kept/state"));
+    touch_under(&sbx_dir.join("projects/testproj/apps/claude/home/kept/state"));
+    touch_under(&sbx_dir.join("apps/codex/home/state"));
+    const LEFT_OUT: &str = "1 entry could not be read; its bytes are missing from these figures.";
+    for hidden in [
+        "apps/claude/home/kept",
+        "projects/testproj/apps/claude/home/kept",
+    ] {
+        let dir = sbx_dir.join(hidden);
+        let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        if std::fs::read_dir(&dir).is_ok() {
+            mode(0o700);
+            skip_incapable!("running as root, which reads a directory its mode refuses");
+            return;
+        }
+        let runs = [
+            &["app", "list"][..],
+            &["app", "list", "--shared"],
+            &["app", "list", "--json"],
+            &["app", "show", "claude"],
+            &["app", "show", "claude", "--json"],
+        ]
+        .map(|args| fx.run(args));
+        mode(0o700);
+        for out in &runs[..2] {
+            assert!(out.status.success(), "{hidden}: {}", text(out));
+            let list = String::from_utf8_lossy(&out.stdout);
+            let row = |name: &str| list.lines().find(|l| l.contains(name)).expect("a row");
+            assert!(row("claude").contains("at least "), "{hidden}: {list}");
+            assert!(!row("codex").contains("at least"), "{hidden}: {list}");
+            let head = list.lines().next().expect("the header");
+            assert!(head.contains("at least "), "the total, {hidden}: {list}");
+            assert!(list.contains(LEFT_OUT), "{hidden}: {list}");
+        }
+        let doc: serde_json::Value = serde_json::from_slice(&runs[2].stdout).unwrap();
+        let left_out: Vec<_> = doc["apps"]
+            .as_array()
+            .expect("an array")
+            .iter()
+            .map(|app| (app["name"].as_str(), app["unreadable"].as_u64()))
+            .collect();
+        assert_eq!(
+            left_out,
+            [(Some("claude"), Some(1)), (Some("codex"), Some(0))],
+            "{hidden}: {doc}"
+        );
+
+        // `show` marks the total, the home that holds the directory and the entry it is under, and
+        // no other figure.
+        let show = String::from_utf8_lossy(&runs[3].stdout);
+        let line = |what: &str| show.lines().find(|l| l.contains(what)).expect("a line");
+        assert!(line("disk:").contains("at least "), "{hidden}: {show}");
+        let (short, full) = match hidden.starts_with("apps/") {
+            true => ("    global ·", "    project testproj ·"),
+            false => ("    project testproj ·", "    global ·"),
+        };
+        assert!(line(short).contains("at least "), "{hidden}: {show}");
+        assert!(!line(full).contains("at least "), "{hidden}: {show}");
+        assert_eq!(show.matches("at least ").count(), 3, "{hidden}: {show}");
+        assert!(show.contains(LEFT_OUT), "{hidden}: {show}");
+        let doc: serde_json::Value = serde_json::from_slice(&runs[4].stdout).unwrap();
+        assert_eq!(doc["unreadable"], 1, "{hidden}: {doc}");
+    }
+    for args in [&["app", "list"][..], &["app", "show", "claude"]] {
+        let out = fx.run(args);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !said.contains("at least") && !said.contains("could not be read"),
+            "{args:?}: {said}"
+        );
+    }
+
+    // A project's mise pool, which has a line of its own.
+    let kept = sbx_dir.join("projects/testproj/apps/codex/mise/installs/jq/1.7.1");
+    touch_under(&kept.join("bin"));
+    let mode = |m| std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    let out = fx.run(&["app", "show", "codex"]);
+    mode(0o700);
+    let show = String::from_utf8_lossy(&out.stdout);
+    let pool = show.lines().find(|l| l.contains("(mise pool)"));
+    assert!(pool.expect("a line").contains("at least "), "{show}");
+}
+
 /// The verbs that name one app look for its homes under `apps/` and `projects/` too, and in each
 /// project's tree: a place among them that cannot be read stops `app prune <name>` and `app show
 /// <name>`, rather than sweep or show part of the app as all of it, as `--all` already does.

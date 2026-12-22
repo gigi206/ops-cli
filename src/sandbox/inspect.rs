@@ -2028,6 +2028,8 @@ pub(crate) struct HomeEntry {
     pub(crate) rel: String,
     /// On-disk size of the data the entry holds.
     pub(crate) bytes: u64,
+    /// The entries under it that could not be read, whose bytes `bytes` lacks.
+    pub(crate) unreadable: u64,
     /// How far the view descended to reach it: `0` for a direct child of the home, `1` for a child
     /// of the entry that held its whole level, and so on.
     pub(crate) depth: usize,
@@ -2070,31 +2072,32 @@ pub(crate) fn home_composition(home: &Path) -> Vec<HomeEntry> {
         names.sort();
         let paths: Vec<PathBuf> = names.iter().map(|name| dir.join(name)).collect();
         let (whole, sizes) = super::tree_usage_parts(&dir, &paths);
-        let mut level: Vec<(std::ffi::OsString, u64)> = names
+        let mut level: Vec<(std::ffi::OsString, super::TreeUsage)> = names
             .into_iter()
             .zip(sizes)
-            .map(|(name, usage)| (name, usage.bytes))
-            .filter(|(_, bytes)| *bytes > 0)
+            .filter(|(_, usage)| usage.bytes > 0)
             .collect();
         // Largest first, and by name where two are equal, so two runs over one home read alike.
-        level.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let Some((leader, leader_bytes)) = level.first().cloned() else {
+        level.sort_by(|a, b| b.1.bytes.cmp(&a.1.bytes).then_with(|| a.0.cmp(&b.0)));
+        let Some((leader, leader_usage)) = level.first().cloned() else {
             break;
         };
         levels.push(
             level
                 .into_iter()
-                .map(|(name, bytes)| HomeEntry {
+                .map(|(name, usage)| HomeEntry {
                     rel: format!(
                         "{prefix}{}",
                         crate::sandbox::sanitize(&name.to_string_lossy())
                     ),
-                    bytes,
+                    bytes: usage.bytes,
+                    unreadable: usage.unreadable,
                     depth,
                 })
                 .collect(),
         );
-        if whole.bytes == 0 || leader_bytes.saturating_mul(100) / whole.bytes < PASSTHROUGH_PERCENT
+        if whole.bytes == 0
+            || leader_usage.bytes.saturating_mul(100) / whole.bytes < PASSTHROUGH_PERCENT
         {
             break;
         }

@@ -384,7 +384,12 @@ number, so read it from [`sbx storage status`](storage), which reports what the 
 and, on an image, how much is waiting on a discard to return to the host.
 :::
 
-The same applies to [`sbx app show`](#inspecting-an-app), [`sbx app prune`](#pruning-undeclared-tools)
+A home that holds a directory sbx cannot read, a cage having taken the permission off it, has its
+size given as a minimum (`at least 8.0 KiB`), the total with it. A line below the table counts the
+entries that could not be read, and `unreadable` does on each app in `--json`.
+[`sbx app show`](#inspecting-an-app) marks the home, the pool and the entry that hold it.
+
+The same caveat applies to [`sbx app show`](#inspecting-an-app), [`sbx app prune`](#pruning-undeclared-tools)
 and [`sbx projects`](projects).
 
 `--shared` measures the sharing instead of warning about it. It reads every file's extents in the

@@ -59,6 +59,11 @@ an image, the freed blocks return to the host only after a discard. Plan against
 closures a removal orphans with [`sbx gc`](gc).
 :::
 
+A directory in a tree can refuse to be read, a cage having taken the permission off one in its
+home. Its bytes are missing then, so the size is given as a minimum (`at least 12.0 KiB`), the
+totals of the header with it, and a line below the table counts the entries that could not be
+read. `show` marks the figures of the part that holds them the same way.
+
 Each tree's **state**:
 
 | State | Meaning |
@@ -70,7 +75,8 @@ Each tree's **state**:
 | `unknown` | the session registry could not be read, so no tree's liveness was established |
 | `unreadable` | its marker is there and cannot be read, or names no usable path (empty, relative, holding a NUL byte), so its project is unknown: no sweep removes it |
 
-`--json` emits the trees as a JSON array for scripting.
+`--json` emits the trees as a JSON array for scripting. `unreadable` on each counts the entries
+its sizes leave out.
 
 ## `show`
 

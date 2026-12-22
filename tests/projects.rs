@@ -112,6 +112,81 @@ fn a_pruned_session_record_does_not_land_in_the_json_document() {
     );
 }
 
+/// A size whose walk met a directory it could not read is given as a minimum, on its row, in the
+/// total and in `show`, with the number of entries left out: `home/` is writable in the cage, which
+/// can take the read permission off a directory of it. A tree read whole keeps its plain figure.
+#[test]
+fn a_size_that_leaves_out_what_could_not_be_read_is_given_as_a_minimum() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fx = Project::new("projects");
+    let whole = fx.make_tree("aaaaaaaaaaaaaaaa", Some(fx.proj.path()));
+    let short = fx.make_tree("bbbbbbbbbbbbbbbb", Some(fx.proj.path()));
+    for tree in [&whole, &short] {
+        std::fs::create_dir_all(tree.join("home/kept")).unwrap();
+        std::fs::write(tree.join("home/kept/blob"), vec![b'x'; 300 * 1024]).unwrap();
+    }
+    let shut = short.join("home/kept");
+    let mode = |m| std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    if std::fs::read_dir(&shut).is_ok() {
+        mode(0o700);
+        skip_incapable!("running as root, which reads a directory its mode refuses");
+        return;
+    }
+    let runs = [
+        &["projects", "list"][..],
+        &["projects", "list", "--json"],
+        &["projects", "show", "bbbbbbbbbbbbbbbb"],
+        &["projects", "show", "bbbbbbbbbbbbbbbb", "--json"],
+        &["projects", "show", "aaaaaaaaaaaaaaaa"],
+        &["projects", "show", "aaaaaaaaaaaaaaaa", "--json"],
+    ]
+    .map(|args| fx.run(args));
+    mode(0o700);
+    for out in &runs {
+        assert!(out.status.success(), "{}", text(out));
+    }
+    let said = |i: usize| String::from_utf8_lossy(&runs[i].stdout).into_owned();
+    const LEFT_OUT: &str = "1 entry could not be read; its bytes are missing from these figures.";
+
+    let list = said(0);
+    let row = |id: &str| list.lines().find(|l| l.contains(id)).expect("a row");
+    assert!(row("bbbbbbbbbbbbbbbb").contains("at least "), "{list}");
+    assert!(!row("aaaaaaaaaaaaaaaa").contains("at least"), "{list}");
+    let head = list.lines().next().expect("the header");
+    assert_eq!(head.matches("at least ").count(), 2, "both totals: {list}");
+    assert!(list.contains(LEFT_OUT), "{list}");
+
+    let rows: serde_json::Value = serde_json::from_str(&said(1)).unwrap();
+    let left_out: Vec<_> = rows
+        .as_array()
+        .expect("an array")
+        .iter()
+        .map(|row| row["unreadable"].as_u64())
+        .collect();
+    assert_eq!(left_out, [Some(0), Some(1)], "{rows}");
+
+    // The part that holds the directory, and the sum it is in; the other parts are read whole.
+    let show = said(2);
+    let disk = show.lines().find(|l| l.contains("disk:")).expect("a line");
+    assert!(
+        disk.contains("disk:     at least ") && disk.contains("home at least "),
+        "{show}"
+    );
+    assert_eq!(show.matches("at least ").count(), 2, "{show}");
+    assert!(show.contains(LEFT_OUT), "{show}");
+    let doc: serde_json::Value = serde_json::from_str(&said(3)).unwrap();
+    assert_eq!(doc["unreadable"], 1, "{doc}");
+
+    let show = said(4);
+    assert!(
+        !show.contains("at least") && !show.contains("could not be read"),
+        "{show}"
+    );
+    let doc: serde_json::Value = serde_json::from_str(&said(5)).unwrap();
+    assert_eq!(doc["unreadable"], 0, "{doc}");
+}
+
 #[test]
 fn list_classifies_and_sizes_each_tree() {
     let fx = Project::new("projects");
