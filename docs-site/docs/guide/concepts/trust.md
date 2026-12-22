@@ -81,7 +81,8 @@ Any other file has no trust of its own. A launch reads a marker only for a proje
 and `sbx untrust` record and revoke none for another file, and say so. A launch that names
 the file, `--config @<file>`, applies it as written, **trusted by invocation** as a
 [one-shot override](../configuration/overrides) is; a project whose `.sbx.toml` links to it
-reads it under the trust of that `.sbx.toml`.
+reads it under the trust of that `.sbx.toml`, and `sbx config` run from that project writes it
+under the same trust.
 
 ## How content trust works
 
@@ -272,9 +273,9 @@ sbx config edit --trust                # edit, then review what it grants and re
 ```
 
 A file trusted by location needs no re-trust when written, by `-g` or by a `-c` that names it.
-A project's `.sbx.toml` waits for trust, this project's or one a `-c` names, and so does a
-project whose `.sbx.toml` links to the file written; no other file has a trust of its own
-to wait for. See [`sbx config`](../cli/config).
+A project's `.sbx.toml` waits for trust, this project's or one a `-c` names, and so does this
+project's when its `.sbx.toml` links to the file a `-c` names: the command then says so, and
+its `--trust` re-trusts that `.sbx.toml`. No other file has a trust of its own to wait for. See [`sbx config`](../cli/config).
 
 ## The safety gate
 

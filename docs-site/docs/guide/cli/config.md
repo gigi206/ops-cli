@@ -370,7 +370,10 @@ leads to by name, with `-c` and the key as that file holds it. When the
 global config, a profile, a bundle or an egress group is a link, into a dotfiles checkout
 say, `-c` naming the file it reaches writes that entry, whether that file exists yet or
 not: by the entry's rules, under its name, and trusted by location, since a launch reads
-the file through the link. No trust is
+the file through the link. When the `.sbx.toml` of the directory you stand in is a link,
+`-c` naming the file it reaches is a write to that project's config: the gate the write
+re-arms, the trust a security field waits for and the one `--trust` records are those of
+the `.sbx.toml`, and the messages name it. No trust is
 recorded for any other file `-c` names, unless it is called `.sbx.toml`: a launch reads a
 [trust marker](../concepts/trust#trusted-by-location-vs-trusted-by-content) only for a
 project's `.sbx.toml`, and one that names the file, as `sbx run --config @<file>` does,

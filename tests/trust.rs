@@ -1429,19 +1429,18 @@ fn a_file_no_launch_reads_a_marker_for_has_no_trust_recorded() {
     );
 }
 
-/// A file a project's `.sbx.toml` links to has no trust of its own: a launch from the project reads
-/// it under the marker of the link. Named by `-c`, it is answered by each verb as any other file no
-/// trust is recorded for, in words that hold there too. `config edit --trust` on it records
-/// nothing, so it names what a launch from the project then stops on rather than leave that to a
-/// review it does not make.
+/// A file a project's `.sbx.toml` links to is written under the gate of that link: a launch from the
+/// project reads it by the link, under the link's marker. Named by `-c` from the project, a write to
+/// it says which gate it re-arms or waits on, and `--trust` is admitted and recorded there, by the
+/// editor's review too, also where the link leads to a file the write creates. The file has no trust
+/// of its own all the same: `sbx trust` and `sbx untrust` of it say so, and so does a write to it
+/// from anywhere else.
 #[test]
-fn a_file_a_projects_config_links_to_has_no_trust_of_its_own() {
+fn a_file_the_projects_config_links_to_is_written_under_the_links_gate() {
     use std::os::unix::fs::PermissionsExt;
     const STOP: &str = "app `my`: uses a bundle whose `deny` entries (`evil.example`)";
-    const SAID: &str = "no trust is recorded for shared/x.toml: a launch reads a marker only for \
-                        a project's `.sbx.toml`, and one that names the file \
-                        (`sbx run --config @shared/x.toml`) applies it as written";
-    let (state, config, proj) = (
+    let (state, config, proj, away) = (
+        TmpDir::new("trust"),
         TmpDir::new("trust"),
         TmpDir::new("trust"),
         TmpDir::new("trust"),
@@ -1452,9 +1451,11 @@ fn a_file_a_projects_config_links_to_has_no_trust_of_its_own() {
         "deny = [\"evil.example\"]\n",
     )
     .unwrap();
+    let kept = proj.path().join("shared/x.toml");
     std::fs::create_dir(proj.path().join("shared")).unwrap();
-    std::fs::write(proj.path().join("shared/x.toml"), "gpu = false\n").unwrap();
-    std::os::unix::fs::symlink("shared/x.toml", proj.path().join(".sbx.toml")).unwrap();
+    std::fs::write(&kept, "gpu = false\n").unwrap();
+    let link = proj.path().join(".sbx.toml");
+    std::os::unix::fs::symlink("shared/x.toml", &link).unwrap();
     // An editor that saves an app folding in a bundle with `deny` entries, which a launch stops on.
     let editor = config.path().join("save");
     std::fs::write(
@@ -1463,10 +1464,10 @@ fn a_file_a_projects_config_links_to_has_no_trust_of_its_own() {
     )
     .unwrap();
     std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let run = |args: &[&str]| {
+    let run_in = |dir: &std::path::Path, args: &[&str]| {
         let out = sbx()
             .args(args)
-            .current_dir(proj.path())
+            .current_dir(dir)
             .env("XDG_CONFIG_HOME", config.path())
             .env("XDG_STATE_HOME", state.path())
             .env("EDITOR", &editor)
@@ -1474,40 +1475,118 @@ fn a_file_a_projects_config_links_to_has_no_trust_of_its_own() {
             .stdin(std::process::Stdio::null())
             .output()
             .expect("spawn sbx");
-        let said = String::from_utf8_lossy(&out.stderr).into_owned();
-        (out.status.success(), said)
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.code(), said)
     };
-    let (ok, said) = run(&["trust", "--yes"]);
-    assert!(ok, "the project: {said}");
-    // Two values, so that the second write is not one that changes nothing.
-    let set = |value| vec!["config", "set", "gpu", value, "-c", "shared/x.toml"];
-    for (args, tail) in [
-        (set("true"), ""),
-        (
-            [set("false"), vec!["--trust"]].concat(),
-            "; `--trust` records nothing",
-        ),
-        (
-            vec!["trust", "--yes", "shared/x.toml"],
-            "; `sbx trust` records nothing",
-        ),
-        (
-            vec!["untrust", "shared/x.toml"],
-            "; there is no marker to revoke",
-        ),
-    ] {
-        let (ok, said) = run(&args);
-        assert!(ok, "{args:?}: {said}");
-        assert!(said.contains(&format!("{SAID}{tail}")), "{args:?}: {said}");
-    }
-    let (ok, said) = run(&["config", "edit", "-c", "shared/x.toml", "--trust", "--yes"]);
-    assert!(ok, "{said}");
+    let run = |args: &[&str]| run_in(proj.path(), args);
+    let approved = || {
+        let (_, said) = run(&["trust", "--show"]);
+        said.starts_with("sbx: .sbx.toml is trusted\n")
+    };
+    let gate = link.display().to_string();
+    let waits = format!("it applies only once {gate} is trusted (`sbx trust {gate}`)");
+    let c = ["-c", "shared/x.toml"];
+
+    // Never approved, then approved, then changed since.
+    let (code, said) = run(&[&["config", "set", "gpu", "true"][..], &c].concat());
+    assert!(code == Some(0) && said.contains(&waits), "{said}");
+    let (code, said) = run(&[&["config", "set", "gpu", "false", "--trust"][..], &c].concat());
     assert!(
-        said.contains(&format!("{SAID}; `--trust` records nothing")),
+        code == Some(2) && said.contains(&format!("{gate} is not trusted")),
         "{said}"
     );
+    let (code, said) = run(&["trust", "--yes"]);
+    assert!(code == Some(0) && approved(), "the project: {said}");
+    let (code, said) = run(&[&["config", "set", "gpu", "false"][..], &c].concat());
+    assert!(
+        code == Some(0) && said.contains(&format!("re-armed the trust gate for {gate}")),
+        "{said}"
+    );
+    assert!(!approved(), "the write changed what the project approved");
+    let (code, said) = run(&[&["config", "set", "gpu", "true", "--trust"][..], &c].concat());
+    assert!(
+        code == Some(2) && said.contains(&format!("{gate} changed since you trusted it")),
+        "{said}"
+    );
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "gpu = false\n");
+
+    // Approved again, each verb that writes keeps the project approved with `--trust`.
+    let (code, said) = run(&["trust", "--yes"]);
+    assert_eq!(code, Some(0), "{said}");
+    for write in [
+        &["config", "set", "gpu", "true"][..],
+        &["config", "add", "seccomp.allow", "ptrace"],
+        &["config", "rm", "seccomp.allow", "ptrace"],
+        &["config", "unset", "gpu"],
+    ] {
+        let before = std::fs::read_to_string(&kept).unwrap();
+        let (code, said) = run(&[write, &["--trust"], &c].concat());
+        assert!(
+            code == Some(0) && said.contains(&format!("trusted {gate}")),
+            "{write:?}: {said}"
+        );
+        assert!(approved(), "{write:?} left the project approved");
+        assert_ne!(std::fs::read_to_string(&kept).unwrap(), before, "{write:?}");
+    }
+
+    // The editor's save, reviewed and recorded on the project, with the stop it introduces.
+    let (code, said) = run(&["config", "edit", "-c", "shared/x.toml", "--trust", "--yes"]);
+    assert!(code == Some(0) && approved(), "{said}");
     assert!(said.contains(STOP), "the stop the edit introduces: {said}");
+    let (code, said) = run(&["config", "edit", "-c", "shared/x.toml"]);
+    assert!(
+        code == Some(0) && said.contains(&format!("re-armed the trust gate for {gate}")),
+        "{said}"
+    );
+
+    // The file itself carries none, for the verbs that record trust and from another directory.
+    std::fs::write(&kept, "gpu = false\n").unwrap();
+    let far = kept.display().to_string();
+    let none = |file: &str| {
+        format!("no trust is recorded for {file}: a launch reads a marker only for a project's")
+    };
+    for (dir, args, file) in [
+        (
+            proj.path(),
+            vec!["trust", "--yes", "shared/x.toml"],
+            "shared/x.toml",
+        ),
+        (
+            proj.path(),
+            vec!["untrust", "shared/x.toml"],
+            "shared/x.toml",
+        ),
+        (
+            away.path(),
+            vec!["config", "set", "gpu", "true", "-c", &far],
+            &far,
+        ),
+    ] {
+        let (code, said) = run_in(dir, &args);
+        assert!(
+            code == Some(0) && said.contains(&none(file)),
+            "{args:?}: {said}"
+        );
+    }
     assert_eq!(marker_count(state.path()), 1, "the project's marker alone");
+
+    // A link to a file not there yet, which the write creates.
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("shared/new.toml", &link).unwrap();
+    let (code, said) = run(&[
+        "config",
+        "set",
+        "gpu",
+        "true",
+        "--trust",
+        "-c",
+        "shared/new.toml",
+    ]);
+    assert!(code == Some(0) && approved(), "{said}");
 }
 
 /// Every file the loader reads for where it sits is answered as trusted by location by each verb

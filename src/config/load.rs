@@ -1458,7 +1458,8 @@ pub(crate) enum TrustBy {
     /// a project's `.sbx.toml`, keyed by that path and never by the file a link there reaches
     /// ([`crate::trust::canonical_path`]). A launch that names the file (`--config @<file>`)
     /// applies it as written, trusted by that invocation; a project whose `.sbx.toml` links to it
-    /// reads it under that link's marker.
+    /// ([`is_read_as_the_project_config`]) reads it under that link's marker, and a write made from
+    /// there meets that gate.
     Unrecorded,
 }
 
@@ -1472,6 +1473,14 @@ pub(crate) fn trust_by(path: &Path) -> TrustBy {
     } else {
         TrustBy::Unrecorded
     }
+}
+
+/// Whether `path` is the file a launch from `cwd` reads as its project config: the
+/// [`PROJECT_CONFIG`] there, however it is spelled, or the file a link there leads to
+/// ([`reached`]), not created yet included.
+pub(crate) fn is_read_as_the_project_config(cwd: &Path, path: &Path) -> bool {
+    let own = cwd.join(PROJECT_CONFIG);
+    path == own || reached(path) == reached(&own)
 }
 
 /// Whether `path` carries the name of a project's config, [`PROJECT_CONFIG`]. Such a file is the

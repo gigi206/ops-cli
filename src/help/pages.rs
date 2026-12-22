@@ -1664,7 +1664,8 @@ pub(super) const PAGES: &[Page] = &[
             the delta it wrote, never bytes you have not read. Review it and run `sbx trust`, or use\n\
             `sbx config edit --trust`, which shows you what trusting it grants first. The global\n\
             config and app profiles are trusted by location, so a write to either needs no trust,\n\
-            nor does one to a file either of them links to, which -c writes as that entry. No\n\
+            nor does one to a file either of them links to, which -c writes as that entry. A -c\n\
+            file the .sbx.toml here links to is written under the trust of that .sbx.toml. No\n\
             trust is recorded for any other -c file not named .sbx.toml, since a launch reads a\n\
             marker only for a project's .sbx.toml: a write there says so, and --trust records\n\
             nothing. A timezone and a mask of [fs] need no trust. Array and table fields\n\
