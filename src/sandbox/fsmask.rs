@@ -3887,7 +3887,7 @@ fn unreadable_refusal(verb: &str, path: &Path, e: &std::io::Error) -> String {
         "cannot {verb} `{}` ({e}) — an entry that cannot be resolved is refused rather than \
          reported as matching nothing, because an unreadable path and one hidden to defeat the \
          mask are the same answer from here",
-        path.display()
+        visible_path(path)
     )
 }
 
@@ -5444,6 +5444,59 @@ mod tests {
             "and it must not read as a stale config entry: {:?}",
             hidden.warnings
         );
+    }
+
+    /// The path a refusal could not look at is written out the way `diag::visible` writes it: a
+    /// wildcard meets the names the cage gave its files, and a line break in one would start a line
+    /// that reads as sbx's own. One row per way a name listed in the project goes unread, every row
+    /// judged before failing.
+    #[test]
+    fn the_path_an_unreadable_entry_refuses_on_is_written_out() {
+        // root traverses whatever it likes, so the premise does not hold there.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let forged = "sbx: note: forged";
+        let tmp = TmpDir::new();
+        let root = project(&tmp);
+        let name = format!("a\n{forged}");
+        let mode = |dir: &Path, mode: u32| {
+            std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(mode))
+                .unwrap();
+        };
+        // Listed, and not traversable: the name is read and nothing else about it.
+        let listed = root.join("listed");
+        std::fs::create_dir_all(&listed).unwrap();
+        std::fs::write(listed.join(&name), b"SECRET").unwrap();
+        // A link whose target sits behind a directory that is not traversable.
+        let closed = root.join("closed");
+        std::fs::create_dir_all(&closed).unwrap();
+        std::fs::write(closed.join("t"), b"SECRET").unwrap();
+        let links = root.join("links");
+        std::fs::create_dir_all(&links).unwrap();
+        std::os::unix::fs::symlink(closed.join("t"), links.join(&name)).unwrap();
+
+        mode(&listed, 0o444);
+        mode(&closed, 0o000);
+        let rows = [
+            ("listed/a*", "cannot look at `"),
+            ("links/a*", "cannot resolve `"),
+        ]
+        .map(|(entry, phrase)| {
+            let said = expand(&root, &policy(&[entry], &[]), &[], None).refused;
+            (entry, phrase, said.unwrap_or_default())
+        });
+        // Restored before asserting, so a failure does not leave the fixture undeletable.
+        mode(&listed, 0o755);
+        mode(&closed, 0o755);
+
+        let mut failed = Vec::new();
+        for (entry, phrase, said) in rows {
+            if !said.contains(phrase) || said.lines().any(|l| l.starts_with(forged)) {
+                failed.push(format!("{entry}: {said:?}"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     #[test]
