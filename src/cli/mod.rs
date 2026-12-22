@@ -1070,9 +1070,13 @@ fn names_a_flag(token: &OsStr) -> bool {
 }
 
 /// Refuse the flag `token` leading the arguments of `sbx run`, which knows none by that name.
+/// `--app` is one the config verbs take, so it is sent to the verb that launches an app.
 fn unknown_run_flag(token: &OsStr) -> ExitCode {
     let flag = diag::visible_path(Path::new(token));
     diag::error(&format!("sbx: run: unknown flag `{flag}`"));
+    if crate::flag_name(token) == Some("--app") {
+        diag::error("       `sbx app run <name>` launches an app.");
+    }
     diag::error("       a command whose name begins with a dash goes after `--`.");
     diag::error("       run `sbx help run` for usage.");
     ExitCode::from(2)

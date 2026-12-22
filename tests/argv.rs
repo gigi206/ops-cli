@@ -619,6 +619,28 @@ fn refusals_that_forge(cases: &[(&[&str], &str)], home: &Path) -> Vec<String> {
     wrong
 }
 
+/// `sbx run` takes no `--app`: it is refused rather than run as a program of that name, in either
+/// spelling, and sent to the verb that launches an app. No other unknown flag is.
+#[test]
+fn a_run_given_an_app_is_sent_to_the_verb_that_launches_one() {
+    let home = TmpDir::new("argv");
+    for (args, sent) in [
+        (&["run", "--app", "demo"][..], true),
+        (&["run", "--app=demo"], true),
+        (&["run", "--apps", "demo"], false),
+    ] {
+        let (code, out) = run(args, home.path());
+        assert_eq!(code, 2, "{args:?}: {out}");
+        assert!(out.contains("run: unknown flag `--app"), "{args:?}: {out}");
+        assert!(out.contains("goes after `--`"), "{args:?}: {out}");
+        assert_eq!(
+            out.contains("`sbx app run <name>`"),
+            sent,
+            "{args:?}: {out}"
+        );
+    }
+}
+
 /// A refusal quotes the token it refuses, and the token is whatever was typed: one carrying a line
 /// break, printed as it came, ended the refusal partway and opened a line of its own, in sbx's
 /// voice, that sbx never wrote. A refused token is written out, so the refusal stays one line.

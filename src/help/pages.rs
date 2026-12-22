@@ -175,7 +175,8 @@ pub(super) const PAGES: &[Page] = &[
         ],
         details: "Runs <command> inside the project sandbox and propagates its exit status. A `--`\n\
             separates sbx's flags from the command's, so `sbx run -- --detach` runs the\n\
-            literal `--detach`.\n\n\
+            literal `--detach`. Before it, a flag `sbx run` does not know is refused rather\n\
+            than taken for the command.\n\n\
             With no command, `sbx run` opens the project shell: on a terminal, an interactive\n\
             shell with job control and a synthetic identity (the host home and the rest of the\n\
             host filesystem are absent — confidentiality by absence); on a pipe, a\n\
