@@ -18,7 +18,7 @@ use crate::allowlist::{self, EgressPolicy, Rule};
 use crate::sandbox::control::SecretWay;
 use crate::sandbox::egress_stats::StatKind;
 
-use super::ca::{Ca, CertResolver, ensure_provider, upstream_config, upstream_config_h2};
+use super::ca::{Ca, server_tls, upstream_config, upstream_config_h2};
 use super::inject::Credentials;
 #[cfg(test)]
 use super::inject::{HeaderInjection, SecretNeedle};
@@ -219,17 +219,10 @@ impl ProxyCtx {
         link: Link,
         ram: Option<u64>,
     ) -> io::Result<Self> {
-        ensure_provider();
-        let server_config = Arc::new(
-            ServerConfig::builder()
-                .with_no_client_auth()
-                .with_cert_resolver(Arc::new(CertResolver::new(ca.clone()))),
-        );
+        let server_config = Arc::new(server_tls(ca.clone()));
         // The h2 variant of the cage-facing config: same minted-leaf resolver, but advertising ALPN
         // `h2` so a designated `[network] http2` (gRPC) host negotiates HTTP/2 with the client.
-        let mut server_config_h2 = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(CertResolver::new(ca.clone())));
+        let mut server_config_h2 = server_tls(ca.clone());
         server_config_h2.alpn_protocols = vec![b"h2".to_vec()];
         let server_config_h2 = Arc::new(server_config_h2);
         let policy = union_with_builtin(user_policy);

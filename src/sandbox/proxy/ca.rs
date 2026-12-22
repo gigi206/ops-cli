@@ -12,27 +12,52 @@ use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose,
 };
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::{
+    ClientConfig, ConfigBuilder, ConfigSide, RootCertStore, ServerConfig, WantsVerifier,
+    WantsVersions,
+};
 
-/// Install the `ring` crypto provider as the process default exactly once. With the default
-/// crate features turned off there is no auto-installed provider, so every `ServerConfig`/
-/// `ClientConfig` builder needs this to have run first. Idempotent and racing-safe.
-pub(super) fn ensure_provider() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(install_ring_provider);
+/// The crypto provider behind every TLS configuration of the proxy, and behind the key of each leaf
+/// it mints.
+///
+/// The one place that names it. Each configuration is handed this provider rather than left to look
+/// up a process-wide default, so none of them depends on an install having run first.
+fn provider() -> Arc<CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())))
 }
 
-/// Install `ring` as the process default provider, or leave the one already installed.
-///
-/// The only way installing fails is a provider already being the default, and that is all a config
-/// builder needs: the `Once` above makes this the single installer sbx runs, but a panic here would
-/// also poison it, so every later TLS config in the process would panic in turn. An `Err` is
-/// therefore the outcome sought, reached another way.
-fn install_ring_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+/// The TLS versions rustls enables by default, on a builder that already holds [`provider`].
+fn default_versions<S: ConfigSide>(
+    builder: ConfigBuilder<S, WantsVersions>,
+) -> ConfigBuilder<S, WantsVerifier> {
+    #[expect(
+        clippy::expect_used,
+        reason = "refused only for a provider with no cipher suite or key exchange group for these \
+                  versions, and `provider` is a constant that has both"
+    )]
+    builder
+        .with_safe_default_protocol_versions()
+        .expect("the provider supports the default TLS versions")
+}
+
+/// A client configuration that trusts `roots` and presents no certificate of its own.
+pub(super) fn client_tls(roots: RootCertStore) -> ClientConfig {
+    default_versions(ClientConfig::builder_with_provider(provider()))
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}
+
+/// A server configuration that answers each name with a leaf `ca` mints, and asks the client for no
+/// certificate.
+pub(super) fn server_tls(ca: Arc<Ca>) -> ServerConfig {
+    default_versions(ServerConfig::builder_with_provider(provider()))
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(CertResolver::new(ca)))
 }
 
 /// An ephemeral certificate authority: a self-signed CA minted fresh for one proxy session,
@@ -69,7 +94,6 @@ impl Ca {
     /// Mint a fresh ephemeral CA. The certificate carries the key usages a signing CA needs
     /// (`keyCertSign`); the private key stays in memory for the proxy's lifetime only.
     pub(crate) fn ephemeral() -> io::Result<Self> {
-        ensure_provider();
         let key = KeyPair::generate().map_err(io::Error::other)?;
         let mut params = CertificateParams::new(Vec::new()).map_err(io::Error::other)?;
         // A path length of zero: this CA signs leaves and nothing else, so a certificate it issued
@@ -171,8 +195,10 @@ impl Ca {
 
         let leaf_der = leaf.der().clone();
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
-        let signing_key =
-            rustls::crypto::ring::sign::any_supported_type(&key_der).map_err(io::Error::other)?;
+        let signing_key = provider()
+            .key_provider
+            .load_private_key(key_der)
+            .map_err(io::Error::other)?;
         // Send the leaf with the CA appended; the client anchors on the CA, so either order of
         // trust resolves — including the CA is robust against clients that build the full chain.
         Ok(Arc::new(CertifiedKey::new(
@@ -233,12 +259,9 @@ pub(crate) fn upstream_config() -> Arc<ClientConfig> {
 
 /// A client config anchored on the bundled roots, advertising `alpn`.
 fn upstream_client(alpn: Vec<Vec<u8>>) -> ClientConfig {
-    ensure_provider();
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let mut cfg = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut cfg = client_tls(roots);
     cfg.alpn_protocols = alpn;
     cfg
 }
@@ -276,11 +299,15 @@ mod tests {
         );
     }
 
+    /// Every configuration names its provider: building one reads no process-wide default and
+    /// leaves none behind.
     #[test]
-    fn a_provider_already_installed_is_not_a_panic() {
-        // Twice in a row: the second install finds the first one in place.
-        install_ring_provider();
-        install_ring_provider();
+    fn a_configuration_is_built_without_a_process_wide_provider() {
+        let ca = Arc::new(Ca::ephemeral().unwrap());
+        ca.leaf_for("leaf.example.com").unwrap();
+        let _ = server_tls(ca);
+        let _ = client_tls(RootCertStore::empty());
+        assert!(CryptoProvider::get_default().is_none());
     }
 
     #[test]
@@ -334,7 +361,7 @@ mod tests {
 
     #[test]
     fn upstream_config_builds() {
-        // Constructing it exercises the provider install and the root store load.
+        // Constructing it exercises the provider and the root store load.
         let _ = upstream_config();
         assert!(upstream_server_name("cache.nixos.org").is_ok());
     }

@@ -33,7 +33,7 @@
 //! variants of one path, which is what a variant exists to show, is then as much the contention as
 //! the thing the variant adds.
 
-use super::ca::CertResolver;
+use super::ca::{client_tls, server_tls};
 use super::*;
 use crate::allowlist::{EgressPolicy, classify};
 use crate::testutil::TmpDir;
@@ -45,9 +45,7 @@ use std::thread;
 use std::time::Instant;
 
 use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{
-    ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
-};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConnection, StreamOwned};
 
 /// How many requests a per-request measurement issues. Large enough that a stray scheduling hiccup
 /// does not dominate, small enough that the whole file runs in seconds.
@@ -75,11 +73,7 @@ fn spawn_keepalive_tls_upstream(
 ) -> (SocketAddr, CertificateDer<'static>) {
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
-    let server_config = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(CertResolver::new(ca))),
-    );
+    let server_config = Arc::new(server_tls(ca));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
@@ -155,11 +149,7 @@ fn spawn_tls_upstream(
 ) -> (SocketAddr, CertificateDer<'static>, thread::JoinHandle<()>) {
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
-    let server_config = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(CertResolver::new(ca))),
-    );
+    let server_config = Arc::new(server_tls(ca));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
@@ -279,9 +269,7 @@ fn serve_on_uds(ctx: Arc<ProxyCtx>) -> (TmpDir, std::path::PathBuf) {
 fn client_config(proxy_ca: CertificateDer<'static>) -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.add(proxy_ca).unwrap();
-    let mut cfg = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut cfg = client_tls(roots);
     cfg.resumption = rustls::client::Resumption::disabled();
     Arc::new(cfg)
 }
@@ -665,11 +653,7 @@ fn spawn_ws_bulk_upstream(
 ) -> (SocketAddr, CertificateDer<'static>) {
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
-    let server_config = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(CertResolver::new(ca))),
-    );
+    let server_config = Arc::new(server_tls(ca));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
@@ -738,11 +722,7 @@ fn websocket_throughput() {
         let (addr, up_ca) = spawn_ws_bulk_upstream(FRAMES, PAYLOAD);
         let mut roots = RootCertStore::empty();
         roots.add(up_ca).unwrap();
-        let upstream_cfg = Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
+        let upstream_cfg = Arc::new(client_tls(roots));
         let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
         let proxy_ca_der = proxy_ca.ca_cert_der();
         // A WebSocket needs its own grant: a host allowed for every HTTP method is still
@@ -848,9 +828,7 @@ fn per_request_cost() {
         let (addr, up_ca, _h) = spawn_tls_upstream(REQUESTS, small_head(), body.clone());
         let mut roots = RootCertStore::empty();
         roots.add(up_ca).unwrap();
-        let mut upstream_cfg = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let mut upstream_cfg = client_tls(roots);
         if !resume {
             upstream_cfg.resumption = rustls::client::Resumption::disabled();
         }
@@ -888,9 +866,7 @@ fn per_request_cost() {
         let (addr, up_ca) = spawn_keepalive_tls_upstream(small_head_keepalive(), body.clone());
         let mut roots = RootCertStore::empty();
         roots.add(up_ca).unwrap();
-        let mut upstream_cfg = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let mut upstream_cfg = client_tls(roots);
         upstream_cfg.resumption = rustls::client::Resumption::disabled();
         let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
         let proxy_ca_der = proxy_ca.ca_cert_der();
@@ -1018,11 +994,7 @@ fn bulk_throughput() {
         let (addr, up_ca, _h) = spawn_tls_upstream(1, head.clone(), body.clone());
         let mut roots = RootCertStore::empty();
         roots.add(up_ca).unwrap();
-        let upstream_cfg = Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
+        let upstream_cfg = Arc::new(client_tls(roots));
         let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
         let proxy_ca_der = proxy_ca.ca_cert_der();
         let mut ctx = ProxyCtx::new(proxy_ca, policy(&["upstream.test:*"]))
@@ -1114,9 +1086,7 @@ fn spawn_h2_bench_upstream(
 
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
-    let mut cfg = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(CertResolver::new(ca)));
+    let mut cfg = server_tls(ca);
     cfg.alpn_protocols = vec![b"h2".to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1183,9 +1153,7 @@ fn spawn_h2_bench_upstream(
 fn h2_tls_config(ca: CertificateDer<'static>) -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.add(ca).unwrap();
-    let mut cfg = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut cfg = client_tls(roots);
     cfg.alpn_protocols = vec![b"h2".to_vec()];
     cfg.resumption = rustls::client::Resumption::disabled();
     Arc::new(cfg)

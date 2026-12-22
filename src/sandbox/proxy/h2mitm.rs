@@ -1960,9 +1960,7 @@ mod tests {
             if end == "offers only http/1.1" {
                 roots.add(ca_der).unwrap();
             }
-            let mut config = rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+            let mut config = super::super::ca::client_tls(roots);
             config.alpn_protocols = if end == "offers only http/1.1" {
                 vec![b"http/1.1".to_vec()]
             } else {
@@ -3111,9 +3109,7 @@ mod tests {
     ) -> Arc<rustls::ClientConfig> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(upstream_ca).unwrap();
-        let mut cfg = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let mut cfg = super::super::ca::client_tls(roots);
         cfg.alpn_protocols = vec![b"h2".to_vec()];
         Arc::new(cfg)
     }
@@ -3354,9 +3350,7 @@ mod tests {
 
         let ca = Arc::new(super::super::Ca::ephemeral().unwrap());
         let ca_der = ca.ca_cert_der();
-        let mut cfg = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(super::super::ca::CertResolver::new(ca)));
+        let mut cfg = super::super::ca::server_tls(ca);
         cfg.alpn_protocols = alpn;
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4948,9 +4942,7 @@ mod tests {
             };
             let mut roots = rustls::RootCertStore::empty();
             roots.add(ca.ca_cert_der()).unwrap();
-            let mut tls = rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+            let mut tls = super::super::ca::client_tls(roots);
             tls.alpn_protocols = vec![b"h2".to_vec()];
             let name = rustls::pki_types::ServerName::try_from(sni.to_string()).unwrap();
             let answer = tokio::runtime::Builder::new_current_thread()

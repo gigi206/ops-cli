@@ -322,9 +322,9 @@ fn is_quiet(stream: &mut UpstreamTls) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sandbox::proxy::ca::{Ca, CertResolver};
+    use crate::sandbox::proxy::ca::{Ca, client_tls, server_tls};
     use rustls::pki_types::ServerName;
-    use rustls::{ClientConfig, RootCertStore, ServerConfig, ServerConnection};
+    use rustls::{RootCertStore, ServerConnection};
     use std::io::Write;
     use std::net::TcpListener;
     use std::sync::Arc;
@@ -340,11 +340,7 @@ mod tests {
         let ca = Arc::new(Ca::ephemeral().unwrap());
         let mut roots = RootCertStore::empty();
         roots.add(ca.ca_cert_der()).unwrap();
-        let server_config = Arc::new(
-            ServerConfig::builder()
-                .with_no_client_auth()
-                .with_cert_resolver(Arc::new(CertResolver::new(ca))),
-        );
+        let server_config = Arc::new(server_tls(ca));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (read_tx, read_rx) = mpsc::channel::<()>();
@@ -360,11 +356,7 @@ mod tests {
             // Held open until the client is done with it.
             let _ = read_rx.recv();
         });
-        let client_config = Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
+        let client_config = Arc::new(client_tls(roots));
         let name = ServerName::try_from("upstream.test").unwrap();
         let conn = ClientConnection::new(client_config, name).unwrap();
         let mut client =

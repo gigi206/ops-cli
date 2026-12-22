@@ -1,4 +1,4 @@
-use super::ca::CertResolver;
+use super::ca::{client_tls, server_tls};
 use super::splice::{SpliceGuard, splice_copy, splice_copy_with};
 use super::*;
 use crate::allowlist::{DefaultAction, EgressPolicy, classify};
@@ -10,9 +10,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::thread;
 
 use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{
-    ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
-};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConnection, StreamOwned};
 
 /// A head deadline far enough out that a test which is not about the deadline never meets it.
 fn far_deadline() -> Instant {
@@ -139,11 +137,7 @@ fn spawn_upstream(
 ) -> (SocketAddr, CertificateDer<'static>, thread::JoinHandle<()>) {
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
-    let server_config = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(CertResolver::new(ca))),
-    );
+    let server_config = Arc::new(server_tls(ca));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
@@ -186,11 +180,7 @@ fn spawn_upstream_idle(
 ) -> (SocketAddr, CertificateDer<'static>, thread::JoinHandle<()>) {
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
-    let server_config = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(CertResolver::new(ca))),
-    );
+    let server_config = Arc::new(server_tls(ca));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
@@ -248,11 +238,7 @@ fn spawn_upstream_capturing_request(
 ) {
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
-    let server_config = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(CertResolver::new(ca))),
-    );
+    let server_config = Arc::new(server_tls(ca));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -358,9 +344,7 @@ fn through_listening_proxy(
 
     let mut roots = RootCertStore::empty();
     roots.add(proxy_ca).unwrap();
-    let client_config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client_config = client_tls(roots);
     // the TLS SNI is sent independently of the CONNECT host, so a test can mismatch them
     let name = ServerName::try_from(sni_host.to_string()).unwrap();
     let conn = ClientConnection::new(Arc::new(client_config), name).map_err(io::Error::other)?;
@@ -489,9 +473,7 @@ fn through_proxy_clean_close(
     );
     let mut roots = RootCertStore::empty();
     roots.add(proxy_ca).unwrap();
-    let client_config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client_config = client_tls(roots);
     let name = ServerName::try_from(connect_host.to_string()).unwrap();
     let conn = ClientConnection::new(Arc::new(client_config), name).map_err(io::Error::other)?;
     let mut tls = StreamOwned::new(conn, sock);
@@ -516,11 +498,7 @@ fn spawn_ws_upstream() -> (SocketAddr, CertificateDer<'static>, thread::JoinHand
 fn spawn_ws_upstream_closing() -> (SocketAddr, CertificateDer<'static>, thread::JoinHandle<()>) {
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
-    let server_config = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(CertResolver::new(ca))),
-    );
+    let server_config = Arc::new(server_tls(ca));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
@@ -567,11 +545,7 @@ fn spawn_ws_upstream_answering(
 ) -> (SocketAddr, CertificateDer<'static>, thread::JoinHandle<()>) {
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
-    let server_config = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(CertResolver::new(ca))),
-    );
+    let server_config = Arc::new(server_tls(ca));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
@@ -659,9 +633,7 @@ fn through_proxy_websocket(
     );
     let mut roots = RootCertStore::empty();
     roots.add(proxy_ca).unwrap();
-    let client_config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client_config = client_tls(roots);
     let name = ServerName::try_from(connect_host.to_string()).unwrap();
     let conn = ClientConnection::new(Arc::new(client_config), name).map_err(io::Error::other)?;
     let mut tls = StreamOwned::new(conn, sock);
@@ -805,7 +777,7 @@ fn leaf_for_caches_per_host() {
 }
 
 /// The productized spike: a client that trusts only the ephemeral CA completes a TLS
-/// handshake to a server whose certificate is minted on the fly by the [`CertResolver`]
+/// handshake to a server whose certificate is minted on the fly by the [`super::ca::CertResolver`]
 /// for the SNI host. This is the interception seam — if the resolver or the CA signing
 /// were wrong, the handshake would fail.
 #[test]
@@ -813,9 +785,7 @@ fn a_client_trusting_the_ca_handshakes_through_the_resolver() {
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
 
-    let server_config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(CertResolver::new(ca.clone())));
+    let server_config = server_tls(ca.clone());
     let server_config = Arc::new(server_config);
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -833,9 +803,7 @@ fn a_client_trusting_the_ca_handshakes_through_the_resolver() {
 
     let mut roots = RootCertStore::empty();
     roots.add(ca_der).unwrap();
-    let client_config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client_config = client_tls(roots);
     let name = ServerName::try_from("example.com").unwrap().to_owned();
     let sock = TcpStream::connect(addr).unwrap();
     let conn = ClientConnection::new(Arc::new(client_config), name).unwrap();
@@ -862,11 +830,7 @@ fn an_allowed_request_is_proxied_to_a_validated_upstream() {
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     // allow the host on any port (the upstream's ephemeral port); resolve it to loopback —
     // permitted only because the deciding rule names this exact host (the explicit-internal case)
     let sdir = TmpDir::new();
@@ -1092,11 +1056,7 @@ fn a_streaming_response_that_idles_past_the_timeout_is_not_cut() {
     );
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let ctx = Arc::new(
@@ -1139,11 +1099,7 @@ fn a_completed_response_ends_with_a_clean_tls_close_notify() {
     );
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let ctx = Arc::new(
@@ -1183,11 +1139,7 @@ fn a_101_that_is_not_the_websocket_asked_for_is_answered_502() {
         let (addr, upstream_ca, up) = spawn_ws_upstream_answering(b"", opening);
         let mut roots = RootCertStore::empty();
         roots.add(upstream_ca).unwrap();
-        let upstream_cfg = Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
+        let upstream_cfg = Arc::new(client_tls(roots));
         let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
         let proxy_ca_der = proxy_ca.ca_cert_der();
         let ctx = Arc::new(
@@ -1219,11 +1171,7 @@ fn a_websocket_upgrade_is_relayed_bidirectionally() {
     let (addr, upstream_ca, up) = spawn_ws_upstream();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let ctx = Arc::new(
@@ -1262,11 +1210,7 @@ fn a_websocket_transcript_keeps_bytes_that_are_not_text() {
     );
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let ctx = Arc::new(
@@ -1298,11 +1242,7 @@ fn an_interim_head_before_the_101_does_not_decline_the_upgrade() {
     );
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let ctx = Arc::new(
@@ -1376,11 +1316,7 @@ fn an_upgrade_the_upstream_never_answers_is_refused_rather_than_dropped() {
         };
         let mut roots = RootCertStore::empty();
         roots.add(upstream_ca).unwrap();
-        let upstream_cfg = Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
+        let upstream_cfg = Arc::new(client_tls(roots));
         let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
         let proxy_ca_der = proxy_ca.ca_cert_der();
         let log = Arc::new(crate::sandbox::control::LogRing::new(
@@ -1436,11 +1372,7 @@ fn a_websocket_upgrade_to_a_denied_host_is_refused() {
     let (addr, upstream_ca, _up) = spawn_ws_upstream();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     // The policy allows only `allowed.test`, but the upgrade targets `denied.test`.
@@ -1477,11 +1409,7 @@ fn a_websocket_upgrade_the_upstream_declines_is_relayed_as_a_normal_response() {
     );
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let ctx = Arc::new(
@@ -1523,11 +1451,7 @@ fn a_websocket_handshake_whose_answer_will_be_scanned_is_asked_for_uncompressed(
         );
         let mut roots = RootCertStore::empty();
         roots.add(upstream_ca).unwrap();
-        let upstream_cfg = Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
+        let upstream_cfg = Arc::new(client_tls(roots));
         let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
         let proxy_ca_der = proxy_ca.ca_cert_der();
         let ctx = Arc::new(
@@ -1643,11 +1567,7 @@ fn an_open_websocket_holds_no_body_budget() {
     let (addr, upstream_ca, up) = spawn_ws_upstream();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let ctx = Arc::new(
@@ -1679,9 +1599,7 @@ fn an_open_websocket_holds_no_body_budget() {
     let _ = read_until_blank(&mut sock).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(proxy_ca_der).unwrap();
-    let client_config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client_config = client_tls(roots);
     let name = ServerName::try_from("upstream.test".to_string()).unwrap();
     let conn = ClientConnection::new(Arc::new(client_config), name).unwrap();
     let mut tls = StreamOwned::new(conn, sock);
@@ -1724,11 +1642,7 @@ fn spawn_ws_upstream_bulk(
 ) -> (SocketAddr, CertificateDer<'static>, thread::JoinHandle<()>) {
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
-    let server_config = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(CertResolver::new(ca))),
-    );
+    let server_config = Arc::new(server_tls(ca));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
@@ -1791,9 +1705,7 @@ fn through_proxy_ws_bytes(
     assert!(established.contains("200 Connection established"));
     let mut roots = RootCertStore::empty();
     roots.add(proxy_ca).unwrap();
-    let client_config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client_config = client_tls(roots);
     let name = ServerName::try_from(connect_host.to_string()).unwrap();
     let conn = ClientConnection::new(Arc::new(client_config), name).map_err(io::Error::other)?;
     let mut tls = StreamOwned::new(conn, sock);
@@ -1826,11 +1738,7 @@ fn a_large_websocket_payload_is_relayed_intact() {
     let (addr, upstream_ca, up) = spawn_ws_upstream_bulk(N);
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let ctx = Arc::new(
@@ -1856,11 +1764,7 @@ fn spawn_ws_upstream_burst_then_idle(
 ) -> (SocketAddr, CertificateDer<'static>, thread::JoinHandle<()>) {
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
-    let server_config = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(CertResolver::new(ca))),
-    );
+    let server_config = Arc::new(server_tls(ca));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
@@ -1928,9 +1832,7 @@ fn through_proxy_ws_read_exact(
     assert!(established.contains("200 Connection established"));
     let mut roots = RootCertStore::empty();
     roots.add(proxy_ca).unwrap();
-    let client_config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client_config = client_tls(roots);
     let name = ServerName::try_from(connect_host.to_string()).unwrap();
     let conn = ClientConnection::new(Arc::new(client_config), name).map_err(io::Error::other)?;
     let mut tls = StreamOwned::new(conn, sock);
@@ -1963,11 +1865,7 @@ fn a_burst_larger_than_the_read_buffer_then_idle_is_fully_delivered() {
     let (addr, upstream_ca, up) = spawn_ws_upstream_burst_then_idle(N);
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let ctx = Arc::new(
@@ -2281,11 +2179,7 @@ fn an_absolute_form_https_request_is_forwarded_over_a_validated_tls_upstream() {
     );
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let ctx = Arc::new(
         // Reuse off, so the forwarded head carries the `close` this test is about.
         ProxyCtx::new(
@@ -2332,11 +2226,7 @@ fn a_request_body_reaches_the_upstream_whole_on_both_planes() {
         );
         let mut roots = RootCertStore::empty();
         roots.add(upstream_ca).unwrap();
-        let cfg = Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
+        let cfg = Arc::new(client_tls(roots));
         (addr, cfg, body)
     };
     // With a digest the body is held whatever its framing; without one a `chunked` body is
@@ -2424,11 +2314,7 @@ fn the_absolute_form_plane_holds_a_body_to_digest_it_on_the_same_terms() {
         );
         let mut roots = RootCertStore::empty();
         roots.add(upstream_ca).unwrap();
-        let upstream_cfg = Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
+        let upstream_cfg = Arc::new(client_tls(roots));
         let ctx = Arc::new(
             ProxyCtx::new(
                 Arc::new(Ca::ephemeral().unwrap()),
@@ -2620,11 +2506,7 @@ fn an_absolute_form_https_forward_injects_the_scoped_credential() {
     );
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let ctx = Arc::new(
         ProxyCtx::new(Arc::new(Ca::ephemeral().unwrap()), policy(&["host.test:*"]))
             .unwrap()
@@ -2740,11 +2622,7 @@ fn an_ask_undecided_host_on_the_https_forward_path_parks_and_proceeds_when_allow
     );
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let state = Arc::new(PendingState::new());
     let ctx = Arc::new(
         ProxyCtx::new(
@@ -3019,11 +2897,7 @@ fn an_absolute_form_https_forward_preserves_the_query_string() {
     );
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     // A path-scoped rule, so the verdict runs through `explain`'s canonicalizer too.
     let ctx = Arc::new(
         ProxyCtx::new(
@@ -3059,11 +2933,7 @@ fn a_chunked_absolute_form_https_forward_is_de_chunked_and_re_framed() {
     );
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let ctx = Arc::new(
         ProxyCtx::new(Arc::new(Ca::ephemeral().unwrap()), policy(&["host.test:*"]))
             .unwrap()
@@ -3100,11 +2970,7 @@ fn a_proxy_authorization_header_is_never_forwarded_upstream() {
     );
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let ctx = Arc::new(
         ProxyCtx::new(Arc::new(Ca::ephemeral().unwrap()), policy(&["host.test:*"]))
             .unwrap()
@@ -3138,11 +3004,7 @@ fn an_absolute_form_websocket_handshake_opens_no_websocket() {
     );
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let ctx = Arc::new(
         ProxyCtx::new(
             Arc::new(Ca::ephemeral().unwrap()),
@@ -3590,11 +3452,7 @@ fn an_allowed_request_records_the_upstream_status_code() {
         let proxy_ca_der = proxy_ca.ca_cert_der();
         let mut roots = RootCertStore::empty();
         roots.add(upstream_ca).unwrap();
-        let upstream_cfg = Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
+        let upstream_cfg = Arc::new(client_tls(roots));
         let ctx = Arc::new(
             ProxyCtx::new(proxy_ca, policy(&["upstream.test:*"]))
                 .unwrap()
@@ -3654,11 +3512,7 @@ fn a_large_response_body_relays_intact_past_the_head_read() {
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let log = Arc::new(LogRing::new(LOG_RING_CAP));
     let ctx = Arc::new(
         ProxyCtx::new(proxy_ca, policy(&["upstream.test:*"]))
@@ -3711,11 +3565,7 @@ fn spawn_upstream_that_never_closes(
 ) {
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
-    let server_config = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(CertResolver::new(ca))),
-    );
+    let server_config = Arc::new(server_tls(ca));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3757,11 +3607,7 @@ fn through_non_closing_upstream(response: &'static [u8], request: &'static [u8])
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let ctx = Arc::new(
         ProxyCtx::new(proxy_ca, policy(&["upstream.test:*"]))
             .unwrap()
@@ -3887,11 +3733,7 @@ fn an_ambiguously_framed_response_still_relays_whole() {
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let ctx = Arc::new(
         ProxyCtx::new(proxy_ca, policy(&["upstream.test:*"]))
             .unwrap()
@@ -3947,11 +3789,7 @@ fn spawn_keepalive_upstream_with(
 ) -> (SocketAddr, CertificateDer<'static>, UpstreamWitness) {
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
-    let server_config = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(CertResolver::new(ca))),
-    );
+    let server_config = Arc::new(server_tls(ca));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let accepted = Arc::new(AtomicUsize::new(0));
@@ -4031,11 +3869,7 @@ fn through_proxy_repeatedly(
     });
     let mut roots = RootCertStore::empty();
     roots.add(proxy_ca).unwrap();
-    let client_config = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let client_config = Arc::new(client_tls(roots));
     let mut out = Vec::new();
     for request in requests {
         let mut sock = UnixStream::connect(&path).unwrap();
@@ -4090,11 +3924,7 @@ fn reuse_ctx_allowing(
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let ctx = ProxyCtx::new(proxy_ca, policy(entries).with_pool(pool))
         .unwrap()
         .with_upstream(upstream_cfg)
@@ -4117,11 +3947,7 @@ fn spawn_upstream_that_resets_after_one(
     use std::os::unix::io::AsRawFd;
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
-    let server_config = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(CertResolver::new(ca))),
-    );
+    let server_config = Arc::new(server_tls(ca));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let accepted = Arc::new(AtomicUsize::new(0));
@@ -4463,11 +4289,7 @@ fn a_request_an_operator_allowed_is_reached_at_its_second_address_too() {
     let failing = refusers[0].clone();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let state = Arc::new(PendingState::new());
@@ -4896,9 +4718,7 @@ fn through_one_tunnel_paused(
     );
     let mut roots = RootCertStore::empty();
     roots.add(proxy_ca).unwrap();
-    let client_config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client_config = client_tls(roots);
     let name = ServerName::try_from(connect_host.to_string()).unwrap();
     let conn = ClientConnection::new(Arc::new(client_config), name).map_err(io::Error::other)?;
     // One reader for the whole session: what it pulls past one response is the next one, and a
@@ -5214,11 +5034,7 @@ fn a_configured_idle_bound_is_the_one_the_tunnel_announces() {
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let ctx = Arc::new(
         ProxyCtx::new(
             proxy_ca,
@@ -5265,11 +5081,7 @@ fn the_tunnel_is_held_for_the_configured_idle_bound_not_the_request_timeout() {
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let ctx = Arc::new(
         ProxyCtx::new(
             proxy_ca,
@@ -5323,11 +5135,7 @@ fn a_parked_connection_older_than_the_configured_bound_is_not_reused() {
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let ctx = Arc::new(
         ProxyCtx::new(
             proxy_ca,
@@ -5412,11 +5220,7 @@ fn a_connection_over_the_cap_is_told_why() {
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let log = Arc::new(crate::sandbox::control::LogRing::new(
         crate::sandbox::control::LOG_RING_CAP,
     ));
@@ -5517,11 +5321,7 @@ fn a_real_client_fetches_twice_down_one_tunnel() {
     let ca_pem = proxy_ca.ca_cert_pem().to_string();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let ctx = Arc::new(
         ProxyCtx::new(proxy_ca, policy(&["upstream.test:*"]).with_pool(true))
             .unwrap()
@@ -5580,11 +5380,7 @@ fn a_real_client_fetches_twice_down_one_tunnel() {
 fn spawn_upstream_per_connection(response: &'static [u8]) -> (SocketAddr, CertificateDer<'static>) {
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
-    let server_config = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(CertResolver::new(ca))),
-    );
+    let server_config = Arc::new(server_tls(ca));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
@@ -6840,11 +6636,7 @@ fn a_tunneled_head_that_never_finished_is_logged_against_its_host() {
         );
         let mut roots = RootCertStore::empty();
         roots.add(upstream_ca).unwrap();
-        let upstream_cfg = Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
+        let upstream_cfg = Arc::new(client_tls(roots));
         let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
         let proxy_ca_der = proxy_ca.ca_cert_der();
         let log = Arc::new(crate::sandbox::control::LogRing::new(
@@ -6890,11 +6682,7 @@ fn a_tunneled_head_that_never_finished_is_logged_against_its_host() {
         let mut roots = RootCertStore::empty();
         roots.add(proxy_ca_der).unwrap();
         let conn = ClientConnection::new(
-            Arc::new(
-                ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth(),
-            ),
+            Arc::new(client_tls(roots)),
             ServerName::try_from("upstream.test").unwrap(),
         )
         .unwrap();
@@ -6963,11 +6751,7 @@ fn a_tunneled_head_that_never_finished_is_logged_against_its_host() {
     let ctx2 = Arc::new(
         ProxyCtx::new(proxy_ca2, policy(&["upstream.test:*"]))
             .unwrap()
-            .with_upstream(Arc::new(
-                ClientConfig::builder()
-                    .with_root_certificates(roots2)
-                    .with_no_client_auth(),
-            ))
+            .with_upstream(Arc::new(client_tls(roots2)))
             .with_events(crate::sandbox::proxy::events::for_log(quiet.clone(), None))
             .unwrap()
             .with_timeout(Duration::from_millis(200))
@@ -6999,15 +6783,11 @@ fn a_tunneled_head_that_never_finished_is_logged_against_its_host() {
         "the CONNECT must be accepted before the tunnel can be tested"
     );
     let conn2 = ClientConnection::new(
-        Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates({
-                    let mut r = RootCertStore::empty();
-                    r.add(proxy_ca_der2).unwrap();
-                    r
-                })
-                .with_no_client_auth(),
-        ),
+        Arc::new(client_tls({
+            let mut r = RootCertStore::empty();
+            r.add(proxy_ca_der2).unwrap();
+            r
+        })),
         ServerName::try_from("upstream.test").unwrap(),
     )
     .unwrap();
@@ -7085,11 +6865,7 @@ fn a_client_that_refuses_the_minted_leaf_is_logged_rather_than_read_as_a_finishe
     // An empty trust store is the cage that never had the session CA installed: the leaf the proxy
     // mints for `upstream.test` has no issuer this client knows, so it answers with an alert.
     let conn = ClientConnection::new(
-        Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(RootCertStore::empty())
-                .with_no_client_auth(),
-        ),
+        Arc::new(client_tls(RootCertStore::empty())),
         ServerName::try_from("upstream.test").unwrap(),
     )
     .unwrap();
@@ -7190,11 +6966,7 @@ fn tunnel_ended_as(
         }
     };
     let mut conn = ClientConnection::new(
-        Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        ),
+        Arc::new(client_tls(roots)),
         ServerName::try_from("upstream.test").unwrap(),
     )
     .unwrap();
@@ -7755,11 +7527,7 @@ fn a_body_held_to_be_digested_still_reaches_the_capture() {
         let proxy_ca_der = proxy_ca.ca_cert_der();
         let mut roots = RootCertStore::empty();
         roots.add(upstream_ca).unwrap();
-        let upstream_cfg = Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
+        let upstream_cfg = Arc::new(client_tls(roots));
         let log = Arc::new(LogRing::new(LOG_RING_CAP));
         let (ctx, store) = capturing_ctx(
             proxy_ca,
@@ -7894,11 +7662,7 @@ fn a_chunked_body_that_stops_arriving_is_refused_as_a_timeout_on_every_path() {
         let der = ca.ca_cert_der();
         let ctx = ProxyCtx::new(ca, policy(&["host.test:*"]))
             .unwrap()
-            .with_upstream(Arc::new(
-                ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth(),
-            ))
+            .with_upstream(Arc::new(client_tls(roots)))
             .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])])))
             .with_timeout(Duration::from_millis(300));
         // A signer that digests the body is what makes a plane hold it before anything is opened.
@@ -8278,11 +8042,7 @@ fn a_chunked_request_body_is_dechunked_and_reframed_with_content_length() {
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let ctx = Arc::new(
         ProxyCtx::new(proxy_ca, policy(&["chunked.test:*"]))
             .unwrap()
@@ -8340,11 +8100,7 @@ fn a_chunked_request_carrying_a_content_length_is_reframed_without_ambiguity() {
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let ctx = Arc::new(
         ProxyCtx::new(proxy_ca, policy(&["smug.test:*"]))
             .unwrap()
@@ -8398,11 +8154,7 @@ fn an_asked_request_proceeds_when_allowed() {
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let state = Arc::new(PendingState::new());
     let ctx = Arc::new(
         ProxyCtx::new(
@@ -8507,11 +8259,7 @@ fn a_manual_rule_decides_an_ask_without_parking() {
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let manual = Arc::new(ManualRules::new());
     manual
         .remember(Verdict::Allow, "ask.test", addr.port())
@@ -8662,11 +8410,7 @@ fn a_broad_session_overlay_allow_does_not_unlock_a_private_ip() {
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let manual = Arc::new(ManualRules::new());
     manual
         .remember(Verdict::Allow, "exact.internal.test", addr.port())
@@ -8753,11 +8497,7 @@ fn a_session_injected_allow_makes_a_request_proceed_without_parking() {
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let ctx = Arc::new(
         ProxyCtx::new(
             proxy_ca,
@@ -9400,11 +9140,7 @@ fn proxy_verdict_matches_the_tester() {
     );
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let ctx = Arc::new(
@@ -9499,11 +9235,7 @@ fn the_forwarded_request_forces_connection_close() {
     );
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let ctx = Arc::new(
@@ -9547,11 +9279,7 @@ fn a_url_in_the_query_is_not_absolute_form() {
     );
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let ctx = Arc::new(
@@ -9704,11 +9432,7 @@ fn run_with_injections(
     );
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let ctx = Arc::new(
@@ -10391,11 +10115,7 @@ fn run_with_injections_and_redactions(
     );
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let ctx = Arc::new(
@@ -10435,11 +10155,7 @@ fn run_with_refresh(
     let (addr, upstream_ca, _rx) = spawn_upstream_capturing(response);
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
 
@@ -10580,11 +10296,7 @@ fn the_absolute_form_plane_observes_a_credential_the_cage_sent_itself() {
     );
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let ctx = Arc::new(
         ProxyCtx::new(Arc::new(Ca::ephemeral().unwrap()), policy(&["host.test:*"]))
             .unwrap()
@@ -10799,11 +10511,7 @@ fn an_observed_credential_is_refused_toward_another_host_and_allowed_back_to_its
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
     roots.add(again_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     // Both hosts are allowed, so a refusal below can only come from the tripwire, never from the
@@ -11011,11 +10719,7 @@ fn run_reflecting(
     let (addr, upstream_ca, up) = spawn_upstream("host.test", upstream_response);
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let ctx = Arc::new(
@@ -11159,11 +10863,7 @@ fn a_response_that_will_be_scanned_is_asked_for_uncompressed() {
         );
         let mut roots = RootCertStore::empty();
         roots.add(upstream_ca).unwrap();
-        let upstream_cfg = Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
+        let upstream_cfg = Arc::new(client_tls(roots));
         let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
         let proxy_ca_der = proxy_ca.ca_cert_der();
         let ctx = Arc::new(
@@ -11936,11 +11636,7 @@ fn a_secret_leaving_through_a_websocket_crosses_or_not_by_the_configured_posture
         let (addr, upstream_ca, got) = spawn_listening_ws_upstream();
         let mut roots = RootCertStore::empty();
         roots.add(upstream_ca).unwrap();
-        let upstream_cfg = Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
+        let upstream_cfg = Arc::new(client_tls(roots));
         let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
         let proxy_ca_der = proxy_ca.ca_cert_der();
         let ctx = Arc::new(
@@ -11997,11 +11693,7 @@ fn a_secret_reflected_into_a_websocket_frame_is_reported_on_its_event() {
     let (addr, upstream_ca, up) = spawn_leaking_ws_upstream(LEAK);
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let log = Arc::new(LogRing::new(LOG_RING_CAP));
@@ -12065,11 +11757,7 @@ fn a_capturing_launch_records_both_directions_without_disturbing_the_relay() {
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let log = Arc::new(LogRing::new(LOG_RING_CAP));
     let (ctx, store) = capturing_ctx(
         proxy_ca,
@@ -12131,11 +11819,7 @@ fn the_headers_level_captures_no_payload_at_all() {
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let log = Arc::new(LogRing::new(LOG_RING_CAP));
     let (ctx, store) = capturing_ctx(
         proxy_ca,
@@ -12191,11 +11875,7 @@ fn a_body_over_the_cap_is_marked_truncated_and_still_relayed_whole() {
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let log = Arc::new(LogRing::new(LOG_RING_CAP));
     let (ctx, store) = capturing_ctx(
         proxy_ca,
@@ -12241,11 +11921,7 @@ fn an_injected_credential_is_named_in_the_capture_but_never_valued() {
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let log = Arc::new(LogRing::new(LOG_RING_CAP));
     let (ctx, store) = capturing_ctx(
         proxy_ca,
@@ -12301,11 +11977,7 @@ fn a_reflected_secret_is_masked_out_of_the_capture() {
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let log = Arc::new(LogRing::new(LOG_RING_CAP));
     let (ctx, store) = capturing_ctx(
         proxy_ca,
@@ -12402,11 +12074,7 @@ fn a_request_body_over_the_cap_is_marked_truncated_and_still_forwarded_whole() {
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let log = Arc::new(LogRing::new(LOG_RING_CAP));
     let (ctx, store) = capturing_ctx(
         proxy_ca,
@@ -12454,11 +12122,7 @@ fn a_non_capturing_launch_files_nothing() {
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let log = Arc::new(LogRing::new(LOG_RING_CAP));
     let ctx = Arc::new(
         ProxyCtx::new(proxy_ca, policy(&["upstream.test:*"]))
@@ -12521,11 +12185,7 @@ fn spawn_leaking_ws_upstream(
 ) -> (SocketAddr, CertificateDer<'static>, thread::JoinHandle<()>) {
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
-    let server_config = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(CertResolver::new(ca))),
-    );
+    let server_config = Arc::new(server_tls(ca));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
@@ -12575,11 +12235,7 @@ fn spawn_listening_ws_upstream() -> (
 ) {
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
-    let server_config = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(CertResolver::new(ca))),
-    );
+    let server_config = Arc::new(server_tls(ca));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -12626,11 +12282,7 @@ fn spawn_reporting_ws_upstream() -> (
 ) {
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
-    let server_config = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(CertResolver::new(ca))),
-    );
+    let server_config = Arc::new(server_tls(ca));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -12700,11 +12352,7 @@ fn a_credential_learned_after_a_tunnel_opens_is_scanned(declared_at_open: bool) 
     let (addr, upstream_ca, got) = spawn_reporting_ws_upstream();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let declared = match declared_at_open {
@@ -12756,9 +12404,7 @@ fn a_credential_learned_after_a_tunnel_opens_is_scanned(declared_at_open: bool) 
     let _ = read_until_blank(&mut sock).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(proxy_ca_der).unwrap();
-    let client_config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client_config = client_tls(roots);
     let name = ServerName::try_from("upstream.test".to_string()).unwrap();
     let conn = ClientConnection::new(Arc::new(client_config), name).unwrap();
     let mut tls = StreamOwned::new(conn, sock);
@@ -12822,11 +12468,7 @@ fn a_learned_credential_crosses_its_own_services_websocket_when_the_host_writes_
     let (addr, upstream_ca, got) = spawn_reporting_ws_upstream();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let ctx = Arc::new(
@@ -12873,9 +12515,7 @@ fn a_learned_credential_crosses_its_own_services_websocket_when_the_host_writes_
     let _ = read_until_blank(&mut sock).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(proxy_ca_der).unwrap();
-    let client_config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client_config = client_tls(roots);
     let name = ServerName::try_from("upstream.test".to_string()).unwrap();
     let conn = ClientConnection::new(Arc::new(client_config), name).unwrap();
     let mut tls = StreamOwned::new(conn, sock);
@@ -12941,9 +12581,7 @@ fn ws_send_from_cage(
     let _ = read_until_blank(&mut sock).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(proxy_ca).unwrap();
-    let client_config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client_config = client_tls(roots);
     let name = ServerName::try_from(connect_host.to_string()).unwrap();
     let conn = ClientConnection::new(Arc::new(client_config), name).unwrap();
     let mut tls = StreamOwned::new(conn, sock);
@@ -13008,11 +12646,7 @@ fn a_frame_too_long_for_the_short_length_is_refused_by_the_builder() {
 fn spawn_frame_ws_upstream() -> (SocketAddr, CertificateDer<'static>, thread::JoinHandle<()>) {
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
-    let server_config = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(CertResolver::new(ca))),
-    );
+    let server_config = Arc::new(server_tls(ca));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
@@ -13079,9 +12713,7 @@ fn through_proxy_ws_frames(
     let _ = read_until_blank(&mut sock)?;
     let mut roots = RootCertStore::empty();
     roots.add(proxy_ca).unwrap();
-    let client_config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client_config = client_tls(roots);
     let name = ServerName::try_from(connect_host.to_string()).unwrap();
     let conn = ClientConnection::new(Arc::new(client_config), name).map_err(io::Error::other)?;
     let mut tls = StreamOwned::new(conn, sock);
@@ -13120,11 +12752,7 @@ fn a_websocket_transcript_is_captured_in_both_directions_without_disturbing_the_
     let (addr, upstream_ca, up) = spawn_frame_ws_upstream();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let log = Arc::new(LogRing::new(LOG_RING_CAP));
@@ -13200,11 +12828,7 @@ fn a_websocket_handshake_is_captured_including_the_101_but_not_the_frames() {
     let (addr, upstream_ca, up) = spawn_ws_upstream();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let log = Arc::new(LogRing::new(LOG_RING_CAP));
@@ -13258,11 +12882,7 @@ fn spawn_held_ws_upstream() -> (
 ) {
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
-    let server_config = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(CertResolver::new(ca))),
-    );
+    let server_config = Arc::new(server_tls(ca));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (release, released) = std::sync::mpsc::channel::<()>();
@@ -13311,11 +12931,7 @@ fn a_websocket_capture_is_filed_while_the_tunnel_is_still_open() {
     let (addr, upstream_ca, release, up) = spawn_held_ws_upstream();
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let log = Arc::new(LogRing::new(LOG_RING_CAP));
@@ -13343,9 +12959,7 @@ fn a_websocket_capture_is_filed_while_the_tunnel_is_still_open() {
         let _ = read_until_blank(&mut sock);
         let mut roots = RootCertStore::empty();
         roots.add(proxy_ca_der).unwrap();
-        let client_config = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let client_config = client_tls(roots);
         let name = ServerName::try_from("upstream.test".to_string()).unwrap();
         let conn = ClientConnection::new(Arc::new(client_config), name).unwrap();
         let mut tls = StreamOwned::new(conn, sock);
@@ -13420,11 +13034,7 @@ fn a_declined_websocket_upgrade_is_captured_like_an_ordinary_response() {
     );
     let mut roots = RootCertStore::empty();
     roots.add(upstream_ca).unwrap();
-    let upstream_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    );
+    let upstream_cfg = Arc::new(client_tls(roots));
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let log = Arc::new(LogRing::new(LOG_RING_CAP));

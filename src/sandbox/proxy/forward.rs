@@ -823,11 +823,7 @@ mod tests {
     ) -> (u16, rustls::pki_types::CertificateDer<'static>) {
         let ca = Arc::new(Ca::ephemeral().unwrap());
         let ca_der = ca.ca_cert_der();
-        let server_config = Arc::new(
-            rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_cert_resolver(Arc::new(super::super::ca::CertResolver::new(ca))),
-        );
+        let server_config = Arc::new(super::super::ca::server_tls(ca));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -874,11 +870,7 @@ mod tests {
         let (port, upstream_ca) = spawn_https_upstream(b"");
         let mut roots = rustls::RootCertStore::empty();
         roots.add(upstream_ca).unwrap();
-        let upstream_cfg = Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
+        let upstream_cfg = Arc::new(super::super::ca::client_tls(roots));
         let ctx = ProxyCtx::new(
             Arc::new(Ca::ephemeral().unwrap()),
             EgressPolicy::new(vec![classify("closing.test:*").unwrap()], vec![]),
@@ -933,11 +925,7 @@ mod tests {
         );
         let mut roots = rustls::RootCertStore::empty();
         roots.add(upstream_ca).unwrap();
-        let upstream_cfg = Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
+        let upstream_cfg = Arc::new(super::super::ca::client_tls(roots));
         let dir = TmpDir::new();
         let stats = Arc::new(EgressStats::new(
             dir.join("stats"),
