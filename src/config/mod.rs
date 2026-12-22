@@ -3834,9 +3834,9 @@ fn union_forward(base: &mut Vec<ForwardPort>, extra: Vec<ForwardPort>) {
 /// nothing anywhere to say so. So the key is named, the layer loads on regardless, and the reader
 /// decides which it was.
 ///
-/// Two tables are exceptions, since a key there may be a restriction this sbx cannot apply.
-/// `[fs]` only closes paths, so [`apply_fs`] names the key and a launch stops on it. A host secret
-/// may be narrowed to some programs, so the entry is left out ([`secrets::host_secret_faults`]).
+/// Two tables are exceptions, since a key there may be a restriction this sbx cannot apply. `[fs]`
+/// only closes paths, so [`apply_fs`] names the key and a launch stops on it. A host secret may be
+/// narrowed to some programs, so the entry is left out ([`secrets::host_secret_faults`]).
 ///
 /// Covers the top level and the tables where the silence costs the most: a limit that is not in
 /// effect, and a grant that is not granted, then the tables its entries are written as

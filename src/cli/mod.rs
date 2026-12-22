@@ -1070,6 +1070,7 @@ fn names_a_flag(token: &OsStr) -> bool {
 }
 
 /// Refuse the flag `token` leading the arguments of `sbx run`, which knows none by that name.
+///
 /// `--app` is one the config verbs take, so it is sent to the verb that launches an app.
 fn unknown_run_flag(token: &OsStr) -> ExitCode {
     let flag = diag::visible_path(Path::new(token));

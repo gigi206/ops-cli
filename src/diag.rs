@@ -94,8 +94,8 @@ pub(crate) fn separates_lines(c: char) -> bool {
 }
 
 /// Whether `c` would make a line read as something else where it is printed raw: a control
-/// character, a tab included, one that [`reorders`] the line or one that [`separates_lines`].
-/// [`visible`] writes each of them out but the tab, and [`kept_to_its_line`] refuses each.
+/// character, a tab included, one that [`reorders`] the line or one that [`separates_lines`]. Of
+/// these, [`visible`] writes out all but the tab, and [`kept_to_its_line`] refuses each.
 pub(crate) fn alters_its_line(c: char) -> bool {
     c.is_control() || reorders(c) || separates_lines(c)
 }
