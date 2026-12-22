@@ -68,8 +68,8 @@ a `:selector` that lifts only one sub-rule and leaves the rest denied.
 | `"clone"` | lift **all** of `clone` (both `CLONE_NEWUSER` and `CLONE_NEWNS`) |
 | `"clone:newns"` | lift only `clone(CLONE_NEWNS)` (leaves `CLONE_NEWUSER` denied) |
 | `"clone:newuser"` | lift only `clone(CLONE_NEWUSER)` |
-| `"ioctl"` | lift **all** of the filtered `ioctl` requests (`TIOCSTI` and `TIOCLINUX`) |
-| `"ioctl:tiocsti"` / `"ioctl:tioclinux"` | lift only that one request |
+| `"ioctl"` | lift **all** of the filtered `ioctl` requests (`TIOCSTI`, `TIOCLINUX` and `TIOCSETD`) |
+| `"ioctl:tiocsti"` / `"ioctl:tioclinux"` / `"ioctl:tiocsetd"` | lift only that one request |
 
 A rule is **a name, not `:selector`** for everything except `clone`/`ioctl` (the only
 argument-filtered entries): a `:selector` on any other syscall is rejected.
@@ -103,6 +103,9 @@ opened:
   comes with it.)
 - **`ioctl`, `ioctl:tiocsti`, `ioctl:tioclinux`** → reopens **terminal input injection**
   (writing into the controlling terminal's input queue).
+- **`ioctl`, `ioctl:tiocsetd`** → reopens **setting a terminal's line discipline**, which
+  a program such as `slattach` or `pppd` does. Where the host loads one on request
+  (`dev.tty.ldisc_autoload = 1`), the cage picks which kernel module is loaded and drives it.
 - **`umount2`** → reopens **tearing down a mount**, and only one made in a nested
   namespace. The cage's own mounts stay out of reach, control-plane pins and `[fs]` masks
   among them: the cage holds no capability, and a nested namespace receives them locked,

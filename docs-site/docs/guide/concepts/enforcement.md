@@ -154,7 +154,8 @@ namespace family:
 - **argument-filtered `clone`**: denied only when arg0 carries `CLONE_NEWUSER` or
   `CLONE_NEWNS` (the independent user-namespace escape path).
 - **argument-filtered `ioctl`**: `ioctl(TIOCSTI)` and `ioctl(TIOCLINUX)` (tty
-  injection), while a benign `ioctl` such as `TIOCGWINSZ` is untouched: the
+  injection) and `ioctl(TIOCSETD)` (the line discipline of a terminal, whose kernel
+  module a host may load on request), while a benign `ioctl` such as `TIOCGWINSZ` is untouched: the
   arg-filter is selective, not a blanket `ioctl` block.
 
 ### The ENOSYS set

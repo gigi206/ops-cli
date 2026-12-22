@@ -440,7 +440,7 @@ const LAYERS: {
       'keyctl · add_key · request_key',
       'userfaultfd',
       'clone(CLONE_NEWUSER | CLONE_NEWNS)',
-      'ioctl(TIOCSTI) · ioctl(TIOCLINUX)',
+      'ioctl(TIOCSTI) · ioctl(TIOCLINUX) · ioctl(TIOCSETD)',
       'clone3 → ENOSYS',
     ],
     to: '/docs/configuration/seccomp',

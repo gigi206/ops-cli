@@ -53,8 +53,8 @@
 //! `:selector` (`clone:newns`, `ioctl:tioclinux`) that lifts only one sub-rule and leaves the
 //! rest denied. An empty or absent `allow` list reproduces the mandatory baseline exactly.
 //! Loosening is trusted-only (an untrusted project's `[seccomp]` is dropped), and each token
-//! that reopens a real escape surface (`clone`→userns, `ioctl`→terminal injection,
-//! `umount2`→tearing down a mount a nested namespace made) is surfaced with a
+//! that reopens a real escape surface (`clone`→userns, `ioctl`→terminal injection or a line
+//! discipline, `umount2`→tearing down a mount a nested namespace made) is surfaced with a
 //! [`Caution`] the resolver turns into a warning.
 //!
 //! ## The helpers' own filters
@@ -108,6 +108,41 @@ const CLONE_NEWNS: u64 = 0x0002_0000;
 const TIOCSTI: u64 = 0x5412;
 /// `ioctl` request that drives the Linux console (selection, also injection-capable).
 const TIOCLINUX: u64 = 0x541C;
+/// `ioctl` request that sets a terminal's line discipline, which a kernel built to load one on
+/// request (`dev.tty.ldisc_autoload`) answers by loading its module.
+const TIOCSETD: u64 = 0x5423;
+
+/// One `ioctl` request the filter refuses.
+struct DeniedIoctl {
+    /// The `:selector` that lifts it alone.
+    selector: &'static str,
+    request: u64,
+    caution: Caution,
+    /// What the in-cage contract says it was for ([`refused_families`]).
+    family: &'static str,
+}
+
+/// The `ioctl` requests the filter refuses. `ioctl` is ubiquitous, so these alone are.
+const DENIED_IOCTLS: [DeniedIoctl; 3] = [
+    DeniedIoctl {
+        selector: "tiocsti",
+        request: TIOCSTI,
+        caution: Caution::TerminalInjection,
+        family: TERMINAL_INJECTION,
+    },
+    DeniedIoctl {
+        selector: "tioclinux",
+        request: TIOCLINUX,
+        caution: Caution::TerminalInjection,
+        family: TERMINAL_INJECTION,
+    },
+    DeniedIoctl {
+        selector: "tiocsetd",
+        request: TIOCSETD,
+        caution: Caution::LineDiscipline,
+        family: LINE_DISCIPLINE,
+    },
+];
 
 type Rules = BTreeMap<i64, Vec<SeccompRule>>;
 
@@ -278,10 +313,11 @@ fn eperm_rules(policy: &SeccompPolicy) -> Rules {
             m.insert(libc::SYS_clone, clone_rules);
         }
     }
-    // ioctl is ubiquitous; deny only the terminal-injection requests the policy has not lifted.
+    // ioctl is ubiquitous; deny only the requests listed that the policy has not lifted.
     if !policy.whole.contains(&libc::SYS_ioctl) {
-        let ioctl_rules: Vec<SeccompRule> = [TIOCSTI, TIOCLINUX]
-            .into_iter()
+        let ioctl_rules: Vec<SeccompRule> = DENIED_IOCTLS
+            .iter()
+            .map(|denied| denied.request)
             .filter(|r| !policy.ioctl_reqs.contains(r))
             .map(arg1_is)
             .collect();
@@ -322,13 +358,17 @@ pub(crate) fn refused_families(policy: &SeccompPolicy) -> Vec<&'static str> {
         }
     }
     // The two argument-filtered calls carry their family in the rule rather than in the name:
-    // `clone` is denied only for the namespace flags left unlifted, `ioctl` only for the terminal
-    // requests, so the whole syscall being present says nothing on its own.
+    // `clone` is denied only for the namespace flags left unlifted, `ioctl` only for the requests
+    // left unlifted, so the whole syscall being present says nothing on its own.
     if rules.contains_key(&libc::SYS_clone) {
         push(NAMESPACES);
     }
     if rules.contains_key(&libc::SYS_ioctl) {
-        push(TERMINAL_INJECTION);
+        for denied in &DENIED_IOCTLS {
+            if !policy.ioctl_reqs.contains(&denied.request) {
+                push(denied.family);
+            }
+        }
     }
     out
 }
@@ -378,8 +418,9 @@ const OTHER_PRIVILEGED: &str = "other privileged calls";
 const NAMESPACES: &str =
     "mounting, and creating namespaces (so a nested container or sandbox does not start here)";
 
-/// The family an unlifted `ioctl` request belongs to.
+/// The families an unlifted `ioctl` request belongs to.
 const TERMINAL_INJECTION: &str = "pushing input into the terminal this cage was started from";
+const LINE_DISCIPLINE: &str = "setting the line discipline of a terminal";
 
 /// The ENOSYS filter's rules for a given relaxation policy: `clone3` and the new mount API, minus
 /// any the policy lifts wholesale. A default (empty) policy reproduces the full set.
@@ -640,7 +681,7 @@ pub(crate) enum Allow {
     Whole(i64),
     /// Lift one `clone` namespace flag (`clone:newns`/`clone:newuser`).
     CloneFlag(u64),
-    /// Lift one `ioctl` request (`ioctl:tiocsti`/`ioctl:tioclinux`).
+    /// Lift one `ioctl` request (`ioctl:tiocsti`, `ioctl:tioclinux`, `ioctl:tiocsetd`).
     IoctlReq(u64),
 }
 
@@ -651,9 +692,13 @@ pub(crate) enum Allow {
 pub(crate) enum Caution {
     /// Reopens unprivileged user-namespace creation (bare `clone`, `clone:newuser`, `clone3`).
     Userns,
-    /// Reopens injecting input into the controlling terminal (bare `ioctl`, `ioctl:tiocsti`,
-    /// `ioctl:tioclinux`).
+    /// Reopens injecting input into the controlling terminal (`ioctl:tiocsti`, `ioctl:tioclinux`).
     TerminalInjection,
+    /// Reopens setting a terminal's line discipline (`ioctl:tiocsetd`): where the host loads one on
+    /// request, the cage picks a kernel module and drives it through a terminal of its own.
+    LineDiscipline,
+    /// Reopens both of the two above (bare `ioctl`).
+    EveryIoctl,
     /// Reopens tearing down a mount (`umount2`). The cage's own mounts are out of its reach: the
     /// cage holds no capability, and a nested namespace receives them locked.
     Unmount,
@@ -665,6 +710,13 @@ impl Caution {
         match self {
             Caution::Userns => "unprivileged user-namespace creation",
             Caution::TerminalInjection => "terminal input injection",
+            Caution::LineDiscipline => {
+                "setting a terminal's line discipline (kernel code a host may load on request)"
+            }
+            Caution::EveryIoctl => {
+                "terminal input injection, and setting a terminal's line discipline (kernel code \
+                 a host may load on request)"
+            }
             Caution::Unmount => {
                 "tearing down a mount (only one made in a nested namespace: the cage's own, \
                  control-plane pins and `[fs]` masks among them, stay locked)"
@@ -693,11 +745,11 @@ pub(crate) fn resolve_allow(token: &str) -> Result<(Allow, Option<Caution>), Str
                     "unknown clone flag `{other}` (expected `newuser` or `newns`)"
                 )),
             },
-            "ioctl" => match selector {
-                "tiocsti" => Ok((Allow::IoctlReq(TIOCSTI), Some(Caution::TerminalInjection))),
-                "tioclinux" => Ok((Allow::IoctlReq(TIOCLINUX), Some(Caution::TerminalInjection))),
-                other => Err(format!(
-                    "unknown ioctl request `{other}` (expected `tiocsti` or `tioclinux`)"
+            "ioctl" => match DENIED_IOCTLS.iter().find(|d| d.selector == selector) {
+                Some(denied) => Ok((Allow::IoctlReq(denied.request), Some(denied.caution))),
+                None => Err(format!(
+                    "unknown ioctl request `{selector}` (expected `tiocsti`, `tioclinux` or \
+                     `tiocsetd`)"
                 )),
             },
             other => Err(format!(
@@ -709,10 +761,7 @@ pub(crate) fn resolve_allow(token: &str) -> Result<(Allow, Option<Caution>), Str
         // The two argument-filtered syscalls, lifted wholesale (every flag/request). The caution
         // names what the coarse form reopens; the `:selector` form above is the narrow alternative.
         "clone" => Ok((Allow::Whole(libc::SYS_clone), Some(Caution::Userns))),
-        "ioctl" => Ok((
-            Allow::Whole(libc::SYS_ioctl),
-            Some(Caution::TerminalInjection),
-        )),
+        "ioctl" => Ok((Allow::Whole(libc::SYS_ioctl), Some(Caution::EveryIoctl))),
         name => match denied_number(name) {
             Some(nr) => {
                 let caution = match name {
@@ -781,11 +830,9 @@ impl SeccompPolicy {
                 out.push("clone:newns".to_string());
             }
         }
-        for r in &self.ioctl_reqs {
-            if *r == TIOCSTI {
-                out.push("ioctl:tiocsti".to_string());
-            } else if *r == TIOCLINUX {
-                out.push("ioctl:tioclinux".to_string());
+        for denied in &DENIED_IOCTLS {
+            if self.ioctl_reqs.contains(&denied.request) {
+                out.push(format!("ioctl:{}", denied.selector));
             }
         }
         out.sort();
@@ -894,8 +941,18 @@ mod tests {
             "the debugger family is on the mandatory denylist: {base:?}"
         );
         assert!(
-            base.contains(&NAMESPACES) && base.contains(&TERMINAL_INJECTION),
+            base.contains(&NAMESPACES)
+                && base.contains(&TERMINAL_INJECTION)
+                && base.contains(&LINE_DISCIPLINE),
             "the two argument-filtered calls carry families of their own: {base:?}"
+        );
+        // One request lifted takes its own family out, and no other's.
+        let mut one = SeccompPolicy::default();
+        one.allow(Allow::IoctlReq(TIOCSETD));
+        let after = refused_families(&one);
+        assert!(
+            after.contains(&TERMINAL_INJECTION) && !after.contains(&LINE_DISCIPLINE),
+            "{after:?}"
         );
 
         let mut lifted = SeccompPolicy::default();
@@ -1016,7 +1073,10 @@ mod tests {
         }
         // clone and ioctl are present but conditionally (non-empty rule vecs).
         assert_eq!(m.get(&libc::SYS_clone).map(Vec::len), Some(2));
-        assert_eq!(m.get(&libc::SYS_ioctl).map(Vec::len), Some(2));
+        assert_eq!(
+            m.get(&libc::SYS_ioctl).map(Vec::len),
+            Some(DENIED_IOCTLS.len())
+        );
     }
 
     #[test]
@@ -1136,7 +1196,7 @@ mod tests {
         );
         assert!(matches!(
             resolve_allow("ioctl"),
-            Ok((Allow::Whole(_), Some(Caution::TerminalInjection)))
+            Ok((Allow::Whole(_), Some(Caution::EveryIoctl)))
         ));
         // The two syscalls with a specific, non-default caution.
         assert!(matches!(
@@ -1166,6 +1226,10 @@ mod tests {
         assert!(
             matches!(resolve_allow("ioctl:tioclinux"), Ok((Allow::IoctlReq(r), Some(Caution::TerminalInjection))) if r == TIOCLINUX)
         );
+        assert!(
+            matches!(resolve_allow("ioctl:tiocsetd"), Ok((Allow::IoctlReq(r), Some(Caution::LineDiscipline))) if r == TIOCSETD)
+        );
+        assert!(resolve_allow("ioctl:tiocgetd").is_err());
         // Each token is trimmed (the caller splits a string on commas, this trims the pieces).
         assert!(resolve_allow("  ptrace  ").is_ok());
         // Unknown syscall, unknown selector, a `:selector` on a non-filtered syscall, and empty
@@ -1224,8 +1288,8 @@ mod tests {
         );
         assert_eq!(
             rules.get(&libc::SYS_ioctl).map(Vec::len),
-            Some(2),
-            "lifting `clone` must leave ioctl's two rules intact"
+            Some(DENIED_IOCTLS.len()),
+            "lifting `clone` must leave ioctl's rules intact"
         );
         let mut p = SeccompPolicy::default();
         p.allow(resolve_allow("ioctl").unwrap().0);
@@ -1254,6 +1318,7 @@ mod tests {
             "unshare",
             "clone:newns",
             "ioctl:tioclinux",
+            "ioctl:tiocsetd",
             "clone3",
         ] {
             p.allow(resolve_allow(t).unwrap().0);
@@ -1264,6 +1329,7 @@ mod tests {
                 "clone3",
                 "clone:newns",
                 "ioctl:tioclinux",
+                "ioctl:tiocsetd",
                 "ptrace",
                 "unshare"
             ]
@@ -1441,6 +1507,8 @@ mod tests {
             TIOCSTI | 0x1_0000_0000,
             TIOCSTI | 0xffff_ffff_0000_0000,
             TIOCLINUX | 0x1_0000_0000,
+            TIOCSETD,
+            TIOCSETD | 0x1_0000_0000,
         ];
         // SAFETY: the child does no allocation between `fork` and `_exit` beyond the filter bytes it
         // was handed before forking, and the parent only waits for it.
@@ -1472,7 +1540,7 @@ mod tests {
             status,
             REFUSED_ALL,
             "ioctl request {:#x} was not refused with EPERM — it reached the kernel, which reads \
-             `cmd` as 32 bits and would act on it as TIOCSTI/TIOCLINUX",
+             `cmd` as 32 bits and would act on it",
             requests[(status as usize).saturating_sub(1).min(requests.len() - 1)]
         );
     }
