@@ -608,6 +608,34 @@ pub fn program_in(name: &str, path: &std::ffi::OsStr) -> Option<std::path::PathB
         .find(|p| executable(p))
 }
 
+/// Copy the program at `from` to `to` for a launch to run, ready to execute when this returns.
+pub fn copy_program(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::copy(from, to)
+        .unwrap_or_else(|e| panic!("copy {} to {}: {e}", from.display(), to.display()));
+    settle_program(to);
+}
+
+/// Run the program just written at `path`, with `--version` alone, until the kernel starts it.
+///
+/// A suite's cases are threads of one process. While the descriptor a program is written through is
+/// open, a neighbour's fork copies it, and the kernel refuses to execute (`ETXTBSY`) a file some
+/// process still holds open for writing, until that child executes a program of its own. A launch
+/// makes that exec in the middle of its own work and fails on it, which [`probe`] reads as a host
+/// that cannot sandbox: the test then skips on a host able to run it. An exec that succeeds says no
+/// such descriptor is left, and none can appear after it.
+pub fn settle_program(path: &std::path::Path) {
+    for _ in 0..100 {
+        match Command::new(path).arg("--version").output() {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => panic!("run {}: {e}", path.display()),
+            Ok(_) => return,
+        }
+    }
+    panic!("{} stayed held open for writing", path.display());
+}
+
 /// Whether `p` is a regular file this process may execute. `access(2)` answers, weighing this uid
 /// and its groups against the owner, group and other bits together, as a mode test does not.
 fn executable(p: &std::path::Path) -> bool {

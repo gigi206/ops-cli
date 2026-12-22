@@ -10472,6 +10472,41 @@ fi"#;
     );
 }
 
+/// A program a launch is handed is started at once, so one a neighbour's fork still holds open for
+/// writing is waited out before the launch: the refusal would read as a host that cannot sandbox.
+#[test]
+fn a_program_held_open_for_writing_is_waited_out_before_a_launch() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let program = common::program_in("true", &path).expect("`true` on PATH");
+    let dir = TmpDir::prefixed("r", "held-program");
+    let copy = dir.path().join("true");
+    common::copy_program(&program, &copy);
+    // The copy takes the original's mode, which grants no write where a package manager keeps its
+    // programs read-only.
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&copy)
+        .expect("hold the copy open for writing");
+    let refusal = || {
+        let ran = Command::new(&copy).output();
+        ran.err().and_then(|e| e.raw_os_error())
+    };
+    assert_eq!(
+        refusal(),
+        Some(libc::ETXTBSY),
+        "a held-open program must be refused, or this proves nothing"
+    );
+
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(writer);
+    });
+    common::settle_program(&copy);
+    assert_eq!(refusal(), None, "the program starts once the wait is over");
+}
+
 /// Lifting the mount family reopens a nested namespace, and that namespace still cannot take the
 /// cage apart: its capabilities stop at itself and it receives the cage's mounts locked, so a `[fs]`
 /// mask stays up. The boundary this states is the kernel's, which is why it is run rather than read.
@@ -10494,7 +10529,7 @@ fn a_nested_namespace_cannot_unmount_what_the_cage_mounted() {
     let state = TmpDir::prefixed("r", "nest-state");
     let engine = TmpDir::prefixed("r", "nest-bwrap");
     let stand_in = engine.path().join("bwrap");
-    std::fs::copy(&bwrap, &stand_in).expect("copy bwrap");
+    common::copy_program(&bwrap, &stand_in);
     std::fs::write(project.path().join("k.key"), "TOPSECRET\n").expect("write the masked file");
 
     let script = r#"unshare -Urm sh -c '
