@@ -226,6 +226,35 @@ reserved set), nor one `sbx` sets for a broker of its own: a broker points a cli
 socket, it does not arrange for something to be executed, and it does not stand in for
 another broker.
 
+### What the agent is told
+
+A broker answers like the service it stands in front of, at that service's own address when the
+protocol computes one, and refuses part of what the service does. An agent that is not told reads
+a refusal as a damaged service and repairs it: it kills the agent it is talking to, starts one of
+its own that holds no key, or asks you for the key.
+
+So the generated contract the cage reads at `/opt/sbx/contract.md` names each broker that
+**stands**, with its socket in the cage, the variables that lead to it and its `allow` entries:
+
+```markdown
+## Host services you reach through sbx
+
+Each of these is a socket sbx serves here in front of a service of the host, and sbx rules on
+every request. A refused one is this sandbox's policy, not a broken service:
+
+- `gpg-agent`, at `/run/user/1000/gnupg/S.gpg-agent`: set to allow `decrypt`
+- the SSH agent, at `/tmp/sbx-ssh-agent.sock` (named by `SSH_AUTH_SOCK`): it lists the keys this cage may sign with and signs with those alone, and refuses to add, remove or lock a key
+```
+
+The entries are quoted, not explained, since what one means belongs to the plugin. A caller finds
+them one request at a time anyway, so stating them discloses nothing it could not learn. An empty
+`allow` is not described: whether it lets nothing or everything through is the plugin's to say. The
+host resource is named only by the socket's address, when that is its own (`at_host_path`): a
+`tcp://` endpoint or a socket placed elsewhere is left out, and so is the fact that a credential is
+placed. The summary an agent is handed as an
+[instruction](apps#the-contract-field-handing-the-agent-its-sandbox) names the services and sends
+it to the contract for the rest.
+
 ### Clients that compute the path themselves
 
 Some protocols never read a variable. A GnuPG client derives

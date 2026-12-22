@@ -227,12 +227,13 @@ they write their own: the `ante`, `cortex`, `freebuff`, `freebuff-desktop`, `jco
 `nova`, `pool`, `rovo`, `sigit`, `vibe` and `warp` profiles work this way.
 
 **What the summary says.** The network posture and the hosts the cage may reach (hosts only, never
-their paths), the destinations a credential is attached to, the files sbx protects by name and a
-count of every other masked or read-only path, the families of refused system calls, the resource
-ceilings, and the [declared operations](../cli/task#how-an-agent-finds-them) by name. Its wording
-is sbx's own and fixed; the values in it are ones a trusted layer set, never a file name or a note
-the project chose, because an agent reads its instruction channel with more authority than it reads
-a file. Whatever the summary leaves out, it sends the agent to the full contract for.
+their paths), the destinations a credential is attached to, the [services of the
+host](broker#what-the-agent-is-told) behind a socket of sbx's by name, the files sbx protects by
+name and a count of every other masked or read-only path, the families of refused system calls, the
+resource ceilings, and the [declared operations](../cli/task#how-an-agent-finds-them) by name. Its
+wording is sbx's own and fixed; the values in it are ones a trusted layer set, never a file name or
+a note the project chose, because an agent reads its instruction channel with more authority than it
+reads a file. Whatever the summary leaves out, it sends the agent to the full contract for.
 
 One value in it is not chosen by a trusted layer alone: a host learned by
 [`--net-learn`](../cli/app#learning-an-apps-egress---net-learn) is one the cage asked for, and

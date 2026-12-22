@@ -12108,6 +12108,88 @@ fn secret_check_answers_as_the_launch_does_through_a_plugin_and_its_broker() {
     }
 }
 
+/// The contract and its summary tell a cage of each service of the host it reaches through a socket
+/// of sbx's: the granted SSH agent and the broker that stands, each at the address its variable
+/// holds in that cage. A broker that could not be stood up is told of in neither.
+#[test]
+fn the_contract_names_the_services_a_cage_reaches_through_sbx() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = TmpDir::prefixed("r", "svc");
+    let data = TmpDir::prefixed("r", "svcd");
+    let config = TmpDir::prefixed("r", "svcc");
+    let bare = probe_or_skip!(
+        "contract services e2e",
+        run_in(
+            project.path(),
+            data.path(),
+            &["cat", "/opt/sbx/contract.md"]
+        )
+    );
+    let bare = String::from_utf8_lossy(&bare.stdout);
+    assert!(
+        bare.contains("## Network egress") && !bare.contains("Host services"),
+        "a cage that reaches no such service is told of none: {bare}"
+    );
+
+    let plugin = data.path().join("sbx/plugins/fence");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        "name = \"fence\"\ntype = \"broker\"\nexec = \"broker\"\n\
+         [broker]\ncage_env = [\"FENCE_SOCK\"]\nframing = \"line\"\nmax_frame = 64\n",
+    )
+    .unwrap();
+    let exec = plugin.join("broker");
+    std::fs::write(&exec, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let host = config.path().join("host.sock");
+    let _host = std::os::unix::net::UnixListener::bind(&host).expect("bind the host resource");
+    let agent = config.path().join("agent.sock");
+    let _reached = stand_in_agent(&agent, &[(b"blob", "granted-key")], b"");
+    std::fs::create_dir_all(config.path().join("sbx")).unwrap();
+    std::fs::write(
+        config.path().join("sbx/sbx.toml"),
+        format!(
+            "network = \"none\"\n[ssh_agent]\nallow = [\"granted-key\"]\n\
+             [broker.fence]\nsocket = {}\nallow = [\"decrypt\"]\n\
+             [broker.nosuch]\nsocket = {0}\n",
+            toml_str(&host)
+        ),
+    )
+    .unwrap();
+
+    let out = sbx()
+        .args(["run", "--", "sh", "-c"])
+        .arg(
+            "printf '%s\\n' \"$FENCE_SOCK\" \"$SSH_AUTH_SOCK\"; cat \"$SBX_CONTRACT\"; \
+             echo ----; cat \"$SBX_CONTRACT_SUMMARY\"",
+        )
+        .current_dir(project.path())
+        .env("XDG_CONFIG_HOME", config.path())
+        .env("XDG_DATA_HOME", data.path())
+        .env("SSH_AUTH_SOCK", &agent)
+        .output()
+        .expect("spawn sbx run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let mut lines = stdout.lines();
+    let (fence, ssh) = (lines.next().unwrap(), lines.next().unwrap());
+    let (contract, summary) = stdout.split_once("\n----\n").expect("both documents");
+    for told in [
+        format!("- `fence`, at `{fence}` (named by `FENCE_SOCK`): set to allow `decrypt`\n"),
+        format!("- the SSH agent, at `{ssh}` (named by `SSH_AUTH_SOCK`): "),
+    ] {
+        assert!(contract.contains(&told), "{told}: {contract}\n{stderr}");
+    }
+    assert!(
+        summary.contains(": `fence`, the SSH agent.\n"),
+        "{summary}\n{stderr}"
+    );
+    assert!(!stdout.contains("nosuch"), "{stdout}");
+    assert!(stderr.contains("nosuch"), "{stderr}");
+}
+
 /// `unable to download` is nix's wrapper around every fetch failure, so the signature matched a
 /// `404` as readily as a reset connection, and a build that failed because this code fabricated a
 /// URL skipped green. These e2es exist to catch exactly that. A definite client answer vetoes the

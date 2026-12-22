@@ -93,6 +93,12 @@ relaunching, provided the grant names it *and* the broker is running. If nothing
 at launch there is no broker to pick anything up, and a later `ssh-add` changes nothing
 until the next launch.
 
+The generated contract the cage reads at `/opt/sbx/contract.md` says all this to the agent: that
+the socket is sbx's, that it lists the keys the cage may sign with and signs with those alone, that
+it refuses to add, remove or lock a key, and, under `confirm`, that a person allows each signature.
+It names no key, since the listing does. See
+[what the agent is told](broker#what-the-agent-is-told) of a broker.
+
 ## What this does *not* contain
 
 Any code in the cage can authenticate as an allowed key to **any host that trusts that

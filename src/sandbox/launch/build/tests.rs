@@ -1945,6 +1945,77 @@ fn the_socket_a_standing_broker_note_names_is_written_out() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// The services the contract is told of are the ones that stand, each with the `allow` its own table
+/// holds. A variable is named where the cage's environment still leads to that service's socket: not
+/// for the earlier of two brokers that claim it, nor where the configuration's `[env]` sets it.
+#[test]
+fn a_service_is_told_with_the_variables_that_lead_to_it() {
+    let broker = |name: &str, vars: &[&str]| {
+        let dest = format!("/tmp/{name}.sock");
+        broker::Reachable {
+            name: name.to_string(),
+            src: PathBuf::from("/host.sock"),
+            dest: PathBuf::from(&dest),
+            env: vars
+                .iter()
+                .map(|key| (key.to_string(), dest.clone()))
+                .collect(),
+            host_deadline: Duration::from_secs(1),
+        }
+    };
+    let binding = |name: &str, allow: &[&str]| crate::config::BrokerBinding {
+        name: name.to_string(),
+        socket: crate::config::BrokerTarget::Unix(PathBuf::from("/host.sock")),
+        allow: allow.iter().map(|a| a.to_string()).collect(),
+        secret: Vec::new(),
+        host: crate::plugins::HostConfig::default(),
+        origin: crate::config::Provenance::Global,
+    };
+    let mut cfg = crate::testutil::resolved(Vec::new(), Vec::new());
+    cfg.brokers = vec![
+        binding("absent", &["x"]),
+        binding("one", &["a", "b"]),
+        binding("two", &[]),
+    ];
+    cfg.ssh_agent_confirm = true;
+    let standing = [
+        broker("one", &["ONE", "BOTH", "MOVED"]),
+        broker("two", &["BOTH"]),
+    ];
+    let mut env: Vec<(String, String)> = standing.iter().flat_map(|b| b.env.clone()).collect();
+    env.push(("MOVED".to_string(), "/elsewhere.sock".to_string()));
+    let agent = (
+        sshagent::AUTH_SOCK_ENV.to_string(),
+        sshagent::CAGE_UDS.to_string(),
+    );
+    let told = |name, allow, vars: &[&'static str]| FencedService {
+        grant: ServiceGrant::Broker { name, allow },
+        socket: match name {
+            "one" => Path::new("/tmp/one.sock"),
+            _ => Path::new("/tmp/two.sock"),
+        },
+        vars: vars.to_vec(),
+    };
+    let allow = ["a".to_string(), "b".to_string()];
+    let brokers = [told("one", &allow, &["ONE"]), told("two", &[], &["BOTH"])];
+    assert_eq!(fenced_services(false, &standing, &cfg, &env), brokers);
+
+    let ssh_agent = |vars: &[&'static str]| FencedService {
+        grant: ServiceGrant::SshAgent { confirm: true },
+        socket: Path::new(sshagent::CAGE_UDS),
+        vars: vars.to_vec(),
+    };
+    assert_eq!(
+        fenced_services(true, &[], &cfg, &env),
+        [ssh_agent(&[])],
+        "a variable the cage is not given leads nowhere"
+    );
+    env.insert(0, agent);
+    let all = fenced_services(true, &standing, &cfg, &env);
+    assert_eq!(all[0], ssh_agent(&[sshagent::AUTH_SOCK_ENV]));
+    assert_eq!(all[1..], brokers);
+}
+
 /// The paths a launch's own diagnostics name are written out: each is an environment value
 /// (`SSH_AUTH_SOCK`, `WAYLAND_DISPLAY` under `XDG_RUNTIME_DIR`, `SBX_BWRAP_BIN`) or one of sbx's
 /// own directories, which the environment places, and every printer here keeps line breaks.

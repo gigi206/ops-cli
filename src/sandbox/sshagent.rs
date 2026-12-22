@@ -49,7 +49,7 @@ use std::sync::Arc;
 /// Where the broker's socket appears in the cage. Under the `/tmp` tmpfs (a writable mountpoint — a
 /// bind onto the read-only root would fail). The cage cannot unlink it (a bind-mount target is
 /// busy) and cannot reach the host agent's own socket, which is in no mount it holds.
-const CAGE_UDS: &str = "/tmp/sbx-ssh-agent.sock";
+pub(crate) const CAGE_UDS: &str = "/tmp/sbx-ssh-agent.sock";
 
 /// The variable that points a client at [`CAGE_UDS`]. Named rather than spelled inline because a
 /// second thing now depends on it: a broker plugin's manifest may not claim this name, which would

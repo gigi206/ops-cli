@@ -2,9 +2,10 @@
 //! permits, generated from the resolved config and bound read-only into the cage at
 //! [`CONTRACT_INCAGE`].
 //!
-//! Seven planes are described: the egress posture, the destinations a credential is attached to,
-//! the paths a mask or a read-only bind covers, how execution is mediated, the system calls
-//! refused, the resource ceilings the launch carries, and the declared operations.
+//! Eight planes are described: the egress posture, the destinations a credential is attached to,
+//! the services of the host reached through a socket sbx stands in front of them, the paths a mask
+//! or a read-only bind covers, how execution is mediated, the system calls refused, the resource
+//! ceilings the launch carries, and the declared operations.
 //!
 //! It is purely informational — it enforces nothing (the empty network namespace plus
 //! the host filtering proxy are the boundary). Its job is to let a process inside the
@@ -158,10 +159,11 @@ fn egress_contract(policy: &NetworkPolicy, withdrawn: &[Rule]) -> String {
 }
 
 /// The whole contract the cage is given, in the order a process needs it: why a connection failed,
-/// then what it is authenticated to, what it cannot read or write, what it cannot run, what the
-/// kernel will refuse it, what it may spend, and last what it may invoke instead.
+/// then what it is authenticated to, which services of the host it can reach, what it cannot read or
+/// write, what it cannot run, what the kernel will refuse it, what it may spend, and last what it
+/// may invoke instead.
 ///
-/// One file rather than seven, and the one a process already knows to read
+/// One file rather than one per plane, and the one a process already knows to read
 /// (`$SBX_CONTRACT`). A file per plane would reintroduce the very problem this section exists
 /// to solve — something the cage can only use if it already knows to look for it. The one other
 /// file, [`cage_summary`], is not a second place to look: it is handed to the agent, and it points
@@ -172,9 +174,10 @@ fn egress_contract(policy: &NetworkPolicy, withdrawn: &[Rule]) -> String {
 /// what keeps the document from asserting what this cage does not have.
 pub(crate) fn cage_contract(facts: &CageFacts<'_>) -> String {
     format!(
-        "{CONTRACT_TITLE}{}{}{}{}{}{}{}",
+        "{CONTRACT_TITLE}{}{}{}{}{}{}{}{}",
         egress_contract(facts.policy, facts.withdrawn),
         credentials_section(facts.authenticated),
+        services_section(facts.services),
         covered_paths_section(facts.masks, facts.binds),
         exec_section(facts.proc),
         syscalls_section(facts.refused_syscalls),
@@ -207,15 +210,16 @@ impl Documents {
 ///
 /// A struct rather than a parameter list because every field is a borrowed slice and several are
 /// interchangeable at the call site: the plane a value describes is legible from its name here and
-/// from nothing at all in a positional call of nine arguments.
+/// from nothing at all in a positional call of that many arguments.
 ///
-/// Each field holds what the launch **decided**, never what the configuration asked for. Five of
+/// Each field holds what the launch **decided**, never what the configuration asked for. Six of
 /// them are re-derived rather than read from the config for that reason, and each one would
 /// otherwise let this document assert something the cage does not have: a credential's destination
 /// is denied when it did not resolve, which both withdraws it from the reachable hosts and keeps it
-/// out of the authenticated ones; a bind covered by a later mount is not what the cage finds; a
-/// resource ceiling is absent on a host with no delegation; and a `[seccomp] allow` lifts a refusal
-/// the document would still be claiming.
+/// out of the authenticated ones; a broker declared for a service that is not there stands nothing
+/// up; a bind covered by a later mount is not what the cage finds; a resource ceiling is absent on
+/// a host with no delegation; and a `[seccomp] allow` lifts a refusal the document would still be
+/// claiming.
 pub(crate) struct CageFacts<'a> {
     /// The canonical project root, which the summary resolves the paths sbx protects by itself
     /// against. `None` when the working directory does not resolve, and no mask is placed then.
@@ -238,6 +242,8 @@ pub(crate) struct CageFacts<'a> {
     /// ([`crate::sandbox::egress::Wiring::authenticated`]). Empty under a non-filtering posture,
     /// which injects nothing.
     pub(crate) authenticated: &'a [String],
+    /// The services of the host that stand behind a socket of sbx's in this cage.
+    pub(crate) services: &'a [FencedService<'a>],
     /// The resolved `[proc]` policy.
     pub(crate) proc: &'a ProcPolicy,
     /// The families of system call still refused
@@ -246,6 +252,81 @@ pub(crate) struct CageFacts<'a> {
     /// The unit properties the launch will really carry
     /// ([`crate::sandbox::cgroup::Scope::properties`]).
     pub(crate) limits: &'a [String],
+}
+
+/// A service of the host the cage reaches through a socket sbx stands in front of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FencedService<'a> {
+    /// Which one it is, and what it was granted.
+    pub(crate) grant: ServiceGrant<'a>,
+    /// Where its socket lands in the cage.
+    pub(crate) socket: &'a Path,
+    /// The cage variables whose value leads to that socket.
+    pub(crate) vars: Vec<&'a str>,
+}
+
+/// What stands behind a [`FencedService`], and what the configuration lets through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ServiceGrant<'a> {
+    /// The host's SSH agent, behind sbx's own filter ([`crate::sandbox::sshagent`]). `confirm` when
+    /// a person allows each signature.
+    SshAgent { confirm: bool },
+    /// A `[broker.<name>]`, whose plugin rules on each message under the `allow` entries it is
+    /// handed ([`crate::sandbox::broker`]).
+    Broker { name: &'a str, allow: &'a [String] },
+}
+
+/// The section naming the services of the host behind a socket of sbx's, or an empty string when
+/// none stands.
+///
+/// Such a socket answers like the service itself, at its own address where the protocol computes
+/// one, and refuses part of what the service would do. Without this section a process that meets a
+/// refusal reads it as a damaged agent, and repairs it: it kills the agent, starts one of its own
+/// that holds no key, or asks the user for the key.
+///
+/// The `allow` entries are stated because a caller finds them by asking, one request each, as it
+/// finds an allowed host. They are quoted rather than explained: sbx hands them to the plugin
+/// without reading them, so what an entry means is not sbx's to say, nor is what an empty list
+/// lets through. The SSH agent's are left out: a client lists the keys it may use, while an entry
+/// can name one the agent does not hold. What a broker stands in front of is said no further than
+/// by the address its socket has in the cage, which is the resource's own for a protocol that
+/// computes it, and that it places a credential is left out: neither changes what a caller should
+/// do.
+fn services_section(services: &[FencedService<'_>]) -> String {
+    if services.is_empty() {
+        return String::new();
+    }
+    let lines = services
+        .iter()
+        .map(|service| {
+            let at = code(&service.socket.display().to_string());
+            let vars: Vec<String> = service.vars.iter().map(|var| code(var)).collect();
+            let vars = match vars.is_empty() {
+                true => String::new(),
+                false => format!(" (named by {})", vars.join(", ")),
+            };
+            match &service.grant {
+                ServiceGrant::SshAgent { confirm } => format!(
+                    "- the SSH agent, at {at}{vars}: it lists the keys this cage may sign with and \
+                     signs with those alone, and refuses to add, remove or lock a key{}",
+                    if *confirm {
+                        "; a person on the host allows each signature"
+                    } else {
+                        ""
+                    }
+                ),
+                ServiceGrant::Broker { name, allow } => {
+                    let allowed: Vec<String> = allow.iter().map(|entry| code(entry)).collect();
+                    let allowed = match allowed.is_empty() {
+                        true => String::new(),
+                        false => format!(": set to allow {}", allowed.join(", ")),
+                    };
+                    format!("- {}, at {at}{vars}{allowed}", code(name))
+                }
+            }
+        })
+        .collect();
+    format!("{SERVICES_HEAD}{}{SERVICES_NOTE}", sorted_list(lines))
 }
 
 /// The section naming the destinations a credential is attached to on the way out, or an empty
@@ -728,6 +809,8 @@ fn code(text: &str) -> String {
 ///   trusted author wrote. Every other covered path is counted, with an instruction to read the
 ///   contract before concluding anything about a file: a bare count invites the reader to decide
 ///   which paths it leaves out, and to be wrong about it with confidence.
+/// - **Host services by name.** A broker's is the global configuration's; what it is set to allow
+///   can be a project's and is read by its plugin alone, so it stays in the contract.
 /// - **Operations by name.** A task name is held to a narrow character set where it is declared;
 ///   its description and parameters stay in the contract and in `sbx task list`.
 ///
@@ -737,9 +820,10 @@ fn code(text: &str) -> String {
 /// which is why a host is listed and a path is not.
 pub(crate) fn cage_summary(facts: &CageFacts<'_>) -> String {
     format!(
-        "{SUMMARY_TITLE}{}{}{}{}{}{}{}",
+        "{SUMMARY_TITLE}{}{}{}{}{}{}{}{}",
         summary_network(facts.policy, facts.withdrawn),
         summary_credentials(facts.authenticated),
+        summary_services(facts.services),
         summary_paths(facts.masks, facts.binds, facts.project),
         summary_exec(facts.proc),
         summary_syscalls(facts.refused_syscalls),
@@ -838,6 +922,26 @@ fn summary_credentials(authenticated: &[String]) -> String {
     format!(
         "{SUMMARY_CREDENTIALS_HEAD}{}{SUMMARY_CREDENTIALS_NOTE}",
         sorted_list(lines)
+    )
+}
+
+/// The services of the host behind a socket of sbx's, by name. What a broker is set to allow stays
+/// in the contract: sbx hands those entries on without reading them.
+fn summary_services(services: &[FencedService<'_>]) -> String {
+    if services.is_empty() {
+        return String::new();
+    }
+    let mut names: Vec<String> = services
+        .iter()
+        .map(|service| match &service.grant {
+            ServiceGrant::SshAgent { .. } => "the SSH agent".to_string(),
+            ServiceGrant::Broker { name, .. } => code(name),
+        })
+        .collect();
+    names.sort();
+    format!(
+        "{SUMMARY_SERVICES_HEAD}{}{SUMMARY_SERVICES_NOTE}",
+        names.join(", ")
     )
 }
 
@@ -1066,6 +1170,24 @@ destinations already carries it. Do not go looking for the credential, ask for o
 into a configuration file. A destination not listed here carries no credential of this\n\
 session's.\n";
 
+/// The head of the services section.
+const SERVICES_HEAD: &str = "\
+\n\
+## Host services you reach through sbx\n\
+\n\
+Each of these is a socket sbx serves here in front of a service of the host, and sbx rules on\n\
+every request. A refused one is this sandbox's policy, not a broken service:\n\
+\n";
+
+/// What the services listing means, and what it exists to prevent: replacing an agent that
+/// refuses, or looking for the key it holds.
+const SERVICES_NOTE: &str = "\
+\n\
+What one is \"set to allow\" is written in the terms of that service. A request can wait for a\n\
+person on the host, for a passphrase or a confirmation: let it run rather than start it again.\n\
+The keys and passwords behind these services stay on the host: do not look for them here, ask for\n\
+them, or start a service of your own in place of one.\n";
+
 /// The head of the refused-system-calls section.
 const SYSCALLS_HEAD: &str = "\
 \n\
@@ -1209,6 +1331,20 @@ const SUMMARY_CREDENTIALS_NOTE: &str = "\
 The credential itself is never in this cage: do not look for it, ask for it, or write one into\n\
 a file. A plain request to one of these destinations already carries it.\n";
 
+/// The head of the summary's services plane.
+const SUMMARY_SERVICES_HEAD: &str = "\
+\n\
+## Host services\n\
+\n\
+Reached through a socket where sbx rules on every request: ";
+
+/// What the services listing means, in the summary's length.
+const SUMMARY_SERVICES_NOTE: &str = "\
+.\n\
+A refusal is policy, not a broken service, and a request can wait for a person on the host. Their\n\
+keys stay on the host: do not look for them, or start a service of your own in place of one. The\n\
+full contract gives each one's socket and what it is set to allow.\n";
+
 /// The head of the summary's paths plane.
 const SUMMARY_PATHS_HEAD: &str = "\
 \n\
@@ -1282,6 +1418,67 @@ mod tests {
         let expanded = crate::sandbox::fsmask::expand(&root, &policy, &[], None);
         assert!(expanded.refused.is_none(), "{:?}", expanded.refused);
         (tmp, expanded)
+    }
+
+    /// A `[broker.<name>]` that stands at a socket no variable leads to.
+    fn broker_service<'a>(name: &'a str, allow: &'a [String]) -> FencedService<'a> {
+        FencedService {
+            grant: ServiceGrant::Broker { name, allow },
+            socket: Path::new("/tmp/sbx-broker/a.sock"),
+            vars: Vec::new(),
+        }
+    }
+
+    /// Each service is told with what a caller needs to use it: where its socket is, the variables
+    /// that lead there, and what it was granted, the SSH agent's as what sbx's filter lets through
+    /// and a broker's as the entries its plugin was handed. An empty list is not described, since
+    /// what it lets through is the plugin's to say.
+    #[test]
+    fn a_service_behind_a_socket_of_sbxs_is_told_with_its_socket_and_its_grant() {
+        assert_eq!(services_section(&[]), "");
+        assert_eq!(summary_services(&[]), "");
+        let allow = ["sign".to_string(), "read `x`".to_string()];
+        let agent = |confirm| FencedService {
+            grant: ServiceGrant::SshAgent { confirm },
+            socket: Path::new("/tmp/agent.sock"),
+            vars: vec!["SSH_AUTH_SOCK"],
+        };
+        let services = [
+            agent(false),
+            broker_service("quiet", &[]),
+            FencedService {
+                vars: vec!["PGHOST", "PG_SOCK"],
+                ..broker_service("pg", &allow)
+            },
+        ];
+        let out = services_section(&services);
+        let lines: Vec<&str> = out.lines().filter(|l| l.starts_with("- ")).collect();
+        assert_eq!(
+            lines,
+            [
+                "- `pg`, at `/tmp/sbx-broker/a.sock` (named by `PGHOST`, `PG_SOCK`): set to allow \
+                 `sign`, `` read `x` ``",
+                "- `quiet`, at `/tmp/sbx-broker/a.sock`",
+                "- the SSH agent, at `/tmp/agent.sock` (named by `SSH_AUTH_SOCK`): it lists the \
+                 keys this cage may sign with and signs with those alone, and refuses to add, \
+                 remove or lock a key",
+            ],
+            "{out}"
+        );
+        assert!(
+            out.contains("this sandbox's policy, not a broken service")
+                && out.contains("stay on the host"),
+            "{out}"
+        );
+        assert!(
+            services_section(&[agent(true)])
+                .contains("; a person on the host allows each signature\n")
+        );
+        let summary = summary_services(&services);
+        assert!(
+            summary.contains(": `pg`, `quiet`, the SSH agent.\n") && !summary.contains("sign`"),
+            "{summary}"
+        );
     }
 
     fn proc_policy(mode: ProcMode, deny: &[&str]) -> ProcPolicy {
@@ -1655,6 +1852,7 @@ mod tests {
             masks: &Expanded::default(),
             binds: &[],
             authenticated: &[],
+            services: &[],
             proc: &ProcPolicy::default(),
             refused_syscalls: &[],
             limits: &[],
@@ -1765,6 +1963,7 @@ mod tests {
                 writable: false,
             }],
             authenticated: &["https://api.demo.test".to_string()],
+            services: &[broker_service("pg", &[])],
             proc: &proc_policy(ProcMode::Enforce, &[]),
             refused_syscalls: &["reading or patching another process"],
             limits: &["TasksMax=16384".to_string()],
@@ -1773,6 +1972,7 @@ mod tests {
         let credentials = whole
             .find("## Destinations you are already")
             .expect("the credentials");
+        let services = whole.find("## Host services").expect("the services");
         let paths = whole.find("## Paths this cage").expect("the paths");
         let programs = whole.find("## Programs this cage").expect("the programs");
         let calls = whole.find("## System calls this cage").expect("the calls");
@@ -1782,7 +1982,8 @@ mod tests {
             .expect("the operations");
         assert!(
             posture < credentials
-                && credentials < paths
+                && credentials < services
+                && services < paths
                 && paths < programs
                 && programs < calls
                 && calls < limits
@@ -2343,6 +2544,7 @@ mod tests {
         let network = NetworkPolicy::Allowlist(Box::new(policy));
         let withdrawn = rules(&["https://gone.demo.test/WITHDRAWN-INSTRUCTION"]);
         let authenticated = ["https://api.demo.test/AUTH-INSTRUCTION".to_string()];
+        let allow = ["ALLOW-INSTRUCTION run it".to_string()];
         let tasks = [hostile_task()];
         let facts = CageFacts {
             project: Some(&root),
@@ -2352,6 +2554,7 @@ mod tests {
             masks: &masks,
             binds: &[],
             authenticated: &authenticated,
+            services: &[broker_service("pg", &allow)],
             proc: &ProcPolicy::default(),
             refused_syscalls: &[],
             limits: &[],
@@ -2366,6 +2569,7 @@ mod tests {
             "PATTERN-INSTRUCTION",
             "WITHDRAWN-INSTRUCTION",
             "AUTH-INSTRUCTION",
+            "ALLOW-INSTRUCTION",
             "DESCRIPTION-INSTRUCTION",
             "^SELECT",
         ];
@@ -2381,6 +2585,11 @@ mod tests {
                 docs.summary
             );
         }
+        assert!(
+            docs.summary.contains("request: `pg`.\n"),
+            "a broker is named by the global configuration, so the summary names it:\n{}",
+            docs.summary
+        );
     }
 
     // The files sbx protects under a name it chose are named, by that name and relative to the

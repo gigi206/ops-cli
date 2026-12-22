@@ -31,6 +31,7 @@ use super::equip::{
 };
 use super::startup::compose_startup_cmd;
 use super::*;
+use crate::sandbox::contract::{FencedService, ServiceGrant};
 use crate::sandbox::projectstore::store_lock_wait_note;
 
 /// The programs the in-cage task client is written against: the **cage's** shell, its `socat`, and
@@ -3142,9 +3143,10 @@ pub(super) fn build(
         .cloned()
         .collect();
     // Generate the in-cage contract from the resolved (post-`merge_app`) config, so a process
-    // inside the cage can see which hosts it can reach and which it is authenticated to, why a
-    // direct connection or `ping` fails, which paths a mask or a read-only bind covers, which
-    // system calls are refused, what it may spend, and which declared operations it may invoke.
+    // inside the cage can see which hosts it can reach and which it is authenticated to, which
+    // services of the host answer it through a socket of sbx's, why a direct connection or `ping`
+    // fails, which paths a mask or a read-only bind covers, which system calls are refused, what it
+    // may spend, and which declared operations it may invoke.
     // The tasks are the gated ones — the same list the task plane serves — so the file never
     // advertises an operation the socket would refuse to run. The limits are the ones this host can
     // really apply, taken from the decision the launch itself will take: read from the profile
@@ -3163,6 +3165,12 @@ pub(super) fn build(
             masks: &fs.masks,
             binds: &visible_binds,
             authenticated: &authenticated,
+            services: &fenced_services(
+                ssh_agent.guard.is_some(),
+                &brokers_up.reachable,
+                &prep.cfg,
+                &extra_env,
+            ),
             proc: &prep.cfg.proc,
             refused_syscalls: &refused_syscalls,
             limits: limit_scope.properties(),
@@ -4091,6 +4099,54 @@ fn mise_restates_note(key: &str, side: SbxSide, ours: &str) -> String {
          mise's value alone, without it; set `{key}` in `.sbx.toml`'s `[env]` rather than in \
          mise's to keep it there too"
     )
+}
+
+/// The services of the host this cage reaches through a socket of sbx's, for the in-cage contract:
+/// the ssh-agent broker when `ssh_agent_stands`, and the `brokers` that do.
+///
+/// A variable is named only where `env`, the environment the cage is given, still holds the value
+/// that leads there: two brokers may claim one, and a configuration's own `[env]` is laid over
+/// both, so the one a manifest declares can lead elsewhere.
+fn fenced_services<'a>(
+    ssh_agent_stands: bool,
+    brokers: &'a [broker::Reachable],
+    cfg: &'a crate::config::Resolved,
+    env: &[(String, String)],
+) -> Vec<FencedService<'a>> {
+    let leads = |key: &str, there: &str| {
+        env.iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .is_some_and(|(_, value)| value == there)
+    };
+    let ssh_agent = ssh_agent_stands.then(|| FencedService {
+        grant: ServiceGrant::SshAgent {
+            confirm: cfg.ssh_agent_confirm,
+        },
+        socket: Path::new(sshagent::CAGE_UDS),
+        vars: Some(sshagent::AUTH_SOCK_ENV)
+            .into_iter()
+            .filter(|key| leads(key, sshagent::CAGE_UDS))
+            .collect(),
+    });
+    let brokers = brokers.iter().map(|broker| FencedService {
+        grant: ServiceGrant::Broker {
+            name: &broker.name,
+            allow: cfg
+                .brokers
+                .iter()
+                .find(|binding| binding.name == broker.name)
+                .map_or(&[], |binding| binding.allow.as_slice()),
+        },
+        socket: &broker.dest,
+        vars: broker
+            .env
+            .iter()
+            .filter(|(key, there)| leads(key, there))
+            .map(|(key, _)| key.as_str())
+            .collect(),
+    });
+    ssh_agent.into_iter().chain(brokers).collect()
 }
 
 /// Layer the cage's extra environment by [`EnvLayer`] precedence, lowest first.
