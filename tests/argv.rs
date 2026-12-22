@@ -108,6 +108,7 @@ const READ_ONLY_VERBS: &[&[&str]] = &[
     &["projects", "list"],
     &["config", "show"],
     &["config", "path"],
+    &["config", "check"],
     // The key is the one positional, and a required one.
     &["config", "get", "env.X"],
     // The shell is the one positional of `completion`, and a required one.

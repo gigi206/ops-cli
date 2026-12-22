@@ -189,6 +189,13 @@ A session with no live process left to enter (it ended between `sbx session ls` 
 or its launch is still starting), or a shell that could not be reaped, exits `1`; an id that
 names no live session exits `2`.
 
+## `sbx config check` exits 1 on what a launch would refuse
+
+[`sbx config check`](../cli/config#sbx-config-check) exits 1 when a launch from this directory,
+or the launch of one of its apps, would stop on the configuration, and with `--strict` when it
+would only warn. The launch itself exits 2 there: the check ran and found something, while the
+launch was refused before it ran.
+
 ## `sbx doctor` fails hard on a missing prerequisite
 
 [`sbx doctor`](../cli/doctor) exits non-zero when a load-bearing requirement

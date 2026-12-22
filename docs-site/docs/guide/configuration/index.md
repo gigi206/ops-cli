@@ -145,7 +145,8 @@ for a project you have not trusted too, since its `[fs]` applies without trust. 
 profile that is there and cannot be loaded stops that app alone, even when the project
 declares an app of the same name: what the project wrote does not run in its place.
 Read-only commands such as `sbx config show` still work, set the file aside, and say
-why.
+why. [`sbx config check`](../cli/config#sbx-config-check) turns all of this into an exit
+code without launching.
 
 A value of the **wrong type** costs that value, not the file. `allow = "github.com"`
 where a list belongs is named in a warning with its line and dropped, and everything
@@ -223,6 +224,8 @@ sbx app run review        # launch the agent with its own posture
 ## Editing the config
 
 - [`sbx config show`](../cli/config): the resolved, trust-gated view.
+- [`sbx config check`](../cli/config#sbx-config-check): whether a launch would refuse the
+  configuration, as an exit code for a script or a CI job.
 - [`sbx config set`/`unset`/`get`](../cli/config): a single scalar key.
 - [`sbx config edit`](../cli/config): open the file for array/table fields.
 - [`sbx config path`](../cli/config): where the files are.

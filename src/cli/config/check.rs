@@ -1,0 +1,241 @@
+//! `sbx config check` — what a launch from here would say of the configuration, as an exit code.
+//!
+//! Nothing is validated in this module. The files are resolved by the engine a launch uses
+//! ([`config::load_approved`]) and what that resolution refused or warned about is reported, so the
+//! answer cannot differ from the launch's. Two things are the verb's own: the project is judged as
+//! it applies once approved, because a checkout nobody approved is the usual place to run it, and
+//! the findings of every app are gathered, where a launch only meets those of the app it runs.
+
+use std::ffi::OsString;
+use std::io::IsTerminal;
+use std::path::Path;
+use std::process::ExitCode;
+
+use crate::cli::doctor::{tag_fail, tag_ok, tag_warn};
+use crate::config::{self, PROJECT_CONFIG, Resolved};
+use crate::trust::TrustState;
+use crate::{config_cwd, diag, print_json, style};
+
+use super::config_usage;
+
+/// One thing a launch would say: of the app `app` when it is the launch of that app, of any launch
+/// when there is none.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+struct Finding {
+    app: Option<String>,
+    message: String,
+}
+
+/// The project config that was checked.
+#[derive(Debug, serde::Serialize)]
+struct CheckedProject {
+    path: String,
+    /// The verdict the file has on this machine, which the check sets aside. `None` when none can be
+    /// given: the file, or one its trust covers, could not be read, which is an error of its own.
+    trust: Option<&'static str>,
+}
+
+/// The answer of `sbx config check`, and the document `--json` prints.
+#[derive(Debug, serde::Serialize)]
+struct Report {
+    /// Whether the command exits 0.
+    ok: bool,
+    /// `None` when the directory has no `.sbx.toml`.
+    project: Option<CheckedProject>,
+    /// What stops a launch, or the launch of the app named.
+    errors: Vec<Finding>,
+    /// What a launch says and goes on from.
+    warnings: Vec<Finding>,
+}
+
+/// `sbx config check [--strict] [--json]`: say what a launch from here would refuse or warn about,
+/// without launching. Exits 1 when a launch would stop, or on any warning with `--strict`.
+pub(super) fn config_check(args: &[OsString]) -> ExitCode {
+    let (mut json, mut strict) = (false, false);
+    for arg in args {
+        match arg.to_str() {
+            Some("--json") => json = true,
+            Some("--strict") => strict = true,
+            _ => {
+                diag::error(&format!(
+                    "sbx: config check: unexpected argument {:?}",
+                    arg.to_string_lossy()
+                ));
+                return config_usage("check");
+            }
+        }
+    }
+    let cwd = match config_cwd() {
+        Ok(dir) => dir,
+        Err(code) => return code,
+    };
+
+    let report = check(&cwd, strict);
+    if json {
+        if let Err(code) = print_json("config check", &report) {
+            return code;
+        }
+    } else {
+        let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
+        crate::cli::print_document(&render(&report, &pal));
+        if let Some(note) = project_note(report.project.as_ref()) {
+            diag::note(note);
+        }
+    }
+    if report.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Resolve the configuration of `cwd` and gather what it refuses and warns about.
+fn check(cwd: &Path, strict: bool) -> Report {
+    let (resolved, verdict) = config::load_approved(cwd);
+    let path = cwd.join(PROJECT_CONFIG);
+    let project = (verdict.is_some() || path.symlink_metadata().is_ok()).then(|| CheckedProject {
+        path: path.display().to_string(),
+        trust: verdict.map(|state| match state {
+            TrustState::Trusted => "trusted",
+            TrustState::Untrusted => "untrusted",
+            TrustState::Changed => "changed",
+        }),
+    });
+    let (errors, warnings) = findings(&resolved, config::unloaded_profiles(&resolved));
+    Report {
+        ok: errors.is_empty() && !(strict && !warnings.is_empty()),
+        project,
+        errors,
+        warnings,
+    }
+}
+
+/// What stops a launch of `resolved` and what one only warns about, the baseline's first and then
+/// each app's. `unloaded` names the profiles the load left out, whose apps `resolved` does not have.
+fn findings(resolved: &Resolved, unloaded: Vec<String>) -> (Vec<Finding>, Vec<Finding>) {
+    let of = |app: Option<&str>, said: Vec<String>| -> Vec<Finding> {
+        said.into_iter()
+            .map(|message| Finding {
+                app: app.map(str::to_string),
+                message,
+            })
+            .collect()
+    };
+    let mut errors = of(None, resolved.refusals.clone());
+    errors.extend(of(None, unloaded));
+    let mut warnings = of(None, beyond(&resolved.warnings, &resolved.refusals));
+    for (name, app) in &resolved.apps {
+        // The app folded onto the baseline as its launch folds it, from a baseline that has said
+        // nothing: what is left is what this launch says over `sbx run`, the credentials its
+        // network posture leaves out among it.
+        let mut launched = resolved.clone();
+        launched.warnings.clear();
+        launched.merge_app(app.clone());
+        launched.warnings.retain(|w| !resolved.warnings.contains(w));
+        warnings.extend(of(Some(name), beyond(&launched.warnings, &app.refusals)));
+        errors.extend(of(Some(name), app.refusals.clone()));
+    }
+    (errors, warnings)
+}
+
+/// The `warnings` that say something none of `refusals` does.
+///
+/// A resolution that refuses usually warns of the same thing, for the verbs that show warnings and
+/// never refuse. One fault is one finding here: a warning is left out when a refusal quotes it, or
+/// when it only adds to a refusal that the launch stops.
+fn beyond(warnings: &[String], refusals: &[String]) -> Vec<String> {
+    let folded: Vec<String> = refusals.iter().map(|why| diag::one_line(why)).collect();
+    warnings
+        .iter()
+        .filter(|warning| {
+            let said = diag::one_line(warning);
+            let said = said.strip_prefix("ignoring ").unwrap_or(&said);
+            !folded
+                .iter()
+                .any(|why| why.contains(said) || said.contains(why.as_str()))
+        })
+        .cloned()
+        .collect()
+}
+
+/// The report as text: a line per finding, what stops a launch first, then the count.
+///
+/// Each message is folded onto one line, since it may quote what a file nobody approved wrote, and
+/// a line break there would start a line that reads as a finding of its own.
+fn render(report: &Report, pal: &style::Palette) -> String {
+    let mut out = String::new();
+    for (tag, findings) in [
+        (tag_fail(pal), &report.errors),
+        (tag_warn(pal), &report.warnings),
+    ] {
+        for finding in findings {
+            let app = match &finding.app {
+                Some(name) => format!("app `{name}`: "),
+                None => String::new(),
+            };
+            let said = diag::one_line(&format!("{app}{}", finding.message));
+            out.push_str(&format!("  {tag} {}\n", style::prose(&said, pal)));
+        }
+    }
+    let counted = |n: usize, noun: &str| match n {
+        1 => format!("1 {noun}"),
+        _ => format!("{n} {noun}s"),
+    };
+    let (errors, warnings) = (report.errors.len(), report.warnings.len());
+    if errors + warnings == 0 {
+        out.push_str(&format!("  {} no error, no warning\n", tag_ok(pal)));
+    } else {
+        out.push_str(&format!(
+            "\n{}, {}\n",
+            counted(errors, "error"),
+            counted(warnings, "warning")
+        ));
+    }
+    out
+}
+
+/// What the reader has to know of the project file to read the findings right, when it is not
+/// simply the approved file of this directory.
+fn project_note(project: Option<&CheckedProject>) -> Option<&'static str> {
+    match project {
+        None => Some(
+            "no `.sbx.toml` in this directory: only the global configuration and the imported \
+             profiles were checked",
+        ),
+        Some(project) => match project.trust {
+            Some("untrusted") => Some(
+                "`.sbx.toml` is not trusted on this machine: it was checked as it applies once \
+                 `sbx trust` approves it, and until then a launch leaves its security fields out",
+            ),
+            Some("changed") => Some(
+                "`.sbx.toml`, or a file its trust covers, changed since it was trusted: it was \
+                 checked as it applies once `sbx trust` approves it, and until then a launch stops",
+            ),
+            _ => None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One fault is one finding: a warning a refusal already says, whole or less its opening, is
+    /// left out, and one that says anything else is kept.
+    #[test]
+    fn a_warning_a_refusal_already_says_is_left_out() {
+        let refusals = [
+            "the global config exists but cannot be read: /c/sbx.toml: bad\n  |\n1 | x".to_string(),
+            "has a profile, /c/apps/a.toml, that is there and could not be loaded".to_string(),
+        ];
+        let kept = "`.sbx.toml`: ignoring unknown key `x`".to_string();
+        let warnings = [
+            "ignoring /c/sbx.toml: bad\n  |\n1 | x".to_string(),
+            format!("{}, so a launch of this app stops", refusals[1]),
+            refusals[1].clone(),
+            kept.clone(),
+        ];
+        assert_eq!(beyond(&warnings, &refusals), [kept]);
+        assert_eq!(beyond(&warnings, &[]), warnings);
+    }
+}

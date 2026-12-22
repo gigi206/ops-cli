@@ -1539,8 +1539,9 @@ pub(super) const PAGES: &[Page] = &[
         options: &[],
         details: "Inspect or edit the configuration for the current project. `sbx config show` prints\n\
             the resolved, trust-gated view a launch would use (add --json for the machine-readable\n\
-            model); get/set/add/rm/unset read and edit a single raw layer file; path prints which file a\n\
-            scope targets; and edit opens it in your editor.\n\
+            model); check says whether a launch would refuse it, as an exit code; get/set/add/rm/unset\n\
+            read and edit a single raw layer file; path prints which file a scope targets; and edit\n\
+            opens it in your editor.\n\
             \n\
             Run `sbx config show` for the resolved configuration, or one of the subcommands below.",
     },
@@ -1805,6 +1806,43 @@ pub(super) const PAGES: &[Page] = &[
             This is the one verb whose --trust also blesses a file that was never trusted — `set`,\n\
             `add`, `rm` and `unset` refuse that. The difference is the review: what is blessed is\n\
             what sbx showed you and you confirmed.",
+    },
+    Page {
+        path: &["config", "check"],
+        synopsis: "sbx config check [--strict] [--json]",
+        summary: "check the configuration without launching, for a script or a CI job",
+        options: &[
+            (
+                "--strict",
+                "exit 1 on a warning too, not only on what stops a launch",
+            ),
+            (
+                "--json",
+                "print the findings as a JSON document (for scripts and tooling)",
+            ),
+        ],
+        details: "Resolves the configuration a launch from this directory reads, the project's\n\
+            .sbx.toml, the global config and the imported profiles, bundles and egress groups, and\n\
+            prints what that launch would say. No launch, no nix, no network, and nothing is\n\
+            written.\n\
+            \n\
+            [FAIL] is what stops a launch: a file that cannot be read or parsed, a restriction that\n\
+            cannot be applied, a posture sbx does not know. One that names an app stops that app\n\
+            alone. [warn] is what a launch says and goes on from: a value or an unknown key it leaves\n\
+            out, and also a remark on a setting that does apply, such as a syscall `[seccomp] allow`\n\
+            reopens.\n\
+            \n\
+            The exit code is 1 when there is a [FAIL], 0 otherwise. With --strict a [warn] exits 1\n\
+            too, which is what catches a mistyped key in a CI job.\n\
+            \n\
+            A project is checked as it applies once `sbx trust` approves it, so a fresh checkout\n\
+            nobody approved is checked in full, its security fields included. A note says when the\n\
+            file is not approved on this machine; that alone does not change the exit code. Nothing\n\
+            is approved by the check.\n\
+            \n\
+            Some answers depend on the machine: a bind whose path does not exist here, a credential\n\
+            whose resolver plugin is not installed here. The SBX_* variables of a one-shot override\n\
+            are not read, since they are no file. For the resolved values, see `sbx config show`.",
     },
     Page {
         path: &["config", "show"],

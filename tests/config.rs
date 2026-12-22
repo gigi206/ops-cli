@@ -7960,3 +7960,200 @@ fn what_a_config_verb_names_is_written_out() {
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// The exit code of `out`, with what it printed on stdout and on stderr.
+fn answered(out: std::process::Output) -> (Option<i32>, String, String) {
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// `config check` exits on what a launch would do of the files, a project nobody approved judged
+/// as it applies once approved: its security fields are where the mistakes that matter are, and
+/// a launch under its present verdict sets them aside unread.
+#[test]
+fn config_check_exits_on_what_a_launch_would_refuse() {
+    let unknown_key = "netwrok = \"deny\"\n";
+    let mode = "[proc]\nmode = \"enforcee\"\n";
+    // The project's file, the code without `--strict` and with it, and what is said.
+    for (project, plain, strict, said) in [
+        ("[network]\nmode = \"deny\"\n", 0, 0, "[ ok ]"),
+        (
+            unknown_key,
+            0,
+            1,
+            "[warn] .sbx.toml: ignoring unknown key `netwrok`",
+        ),
+        (
+            mode,
+            1,
+            1,
+            "[FAIL] .sbx.toml: ignoring unknown proc mode `enforcee`",
+        ),
+        (
+            "[fs]\ndeny = [\"../x\"]\n",
+            1,
+            1,
+            "[FAIL] .sbx.toml: cannot apply `[fs] deny`",
+        ),
+        (
+            "x = [\n",
+            1,
+            1,
+            "[FAIL] the project config exists but cannot be read",
+        ),
+    ] {
+        let fx = Project::new("check");
+        fx.write_project(project);
+        for (args, code) in [
+            (&["config", "check"][..], plain),
+            (&["config", "check", "--strict"], strict),
+            (&["config", "check", "--json"], plain),
+        ] {
+            let (exit, stdout, stderr) = answered(fx.run(args));
+            assert_eq!(exit, Some(code), "{project:?} {args:?}: {stdout}{stderr}");
+            if !args.contains(&"--json") {
+                assert!(stdout.contains(said), "{project:?} {args:?}: {stdout}");
+            }
+        }
+    }
+}
+
+/// Each error `config check` reports is one a launch stops on, in the same words, and each file it
+/// passes is one a launch does not refuse. The launch stops before it looks for a sandbox engine,
+/// so the comparison needs none.
+#[test]
+fn config_check_says_what_the_launch_says() {
+    for refused in [
+        "[proc]\nmode = \"enforcee\"\n",
+        "[fs]\ndeny = [\"../x\"]\n",
+        "[network]\nmode = \"denny\"\n",
+    ] {
+        let fx = Project::new("check");
+        fx.write_project(refused);
+        fx.run_ok(&["trust", "--yes"]);
+        let (exit, stdout, _) = answered(fx.run(&["config", "check"]));
+        assert_eq!(exit, Some(1), "{refused:?}: {stdout}");
+        let (exit, _, launch) = answered(fx.run(&["run", "--", "true"]));
+        assert_eq!(exit, Some(2), "{refused:?}: {launch}");
+        let errors: Vec<&str> = stdout
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("[FAIL] "))
+            .collect();
+        assert_eq!(errors.len(), 1, "{refused:?}: {stdout}");
+        assert!(launch.contains(errors[0]), "{refused:?}: {stdout}{launch}");
+    }
+}
+
+/// The trust this machine gave the project changes neither the verdict nor the exit code: a note
+/// tells it, `--json` carries it, and the check records none.
+#[test]
+fn config_check_tells_the_trust_and_records_none() {
+    let fx = Project::new("check");
+    let trust_told = |told: Option<&str>, noted: &str| {
+        let (exit, _, stderr) = answered(fx.run(&["config", "check"]));
+        assert_eq!(exit, Some(0), "{stderr}");
+        assert_eq!(stderr.is_empty(), noted.is_empty(), "{stderr}");
+        assert!(stderr.contains(noted), "{stderr}");
+        let (exit, stdout, stderr) = answered(fx.run(&["config", "check", "--json"]));
+        assert_eq!((exit, stderr.as_str()), (Some(0), ""), "{stdout}");
+        let doc: serde_json::Value = serde_json::from_str(&stdout).expect("a JSON document");
+        assert_eq!(doc["ok"], true, "{stdout}");
+        assert_eq!(doc["project"]["trust"].as_str(), told, "{stdout}");
+    };
+    trust_told(None, "no `.sbx.toml` in this directory");
+    fx.write_project("gpu = true\n");
+    trust_told(Some("untrusted"), "is not trusted on this machine");
+    // Asked twice: the first check approved nothing.
+    trust_told(Some("untrusted"), "is not trusted on this machine");
+    fx.run_ok(&["trust", "--yes"]);
+    trust_told(Some("trusted"), "");
+    fx.write_project("gpu = false\n");
+    trust_told(Some("changed"), "changed since it was trusted");
+}
+
+/// A project no approval can be recorded for is an error, not a note: its security fields can
+/// never apply.
+#[test]
+fn config_check_refuses_a_project_that_cannot_be_trusted() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Project::new("check");
+    fx.write_project("gpu = true\n");
+    fx.write_mise("[tools]\n");
+    let mise = fx.proj.path().join(".mise.toml");
+    std::fs::set_permissions(&mise, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let (exit, stdout, stderr) = answered(fx.run(&["config", "check"]));
+    assert_eq!(exit, Some(1), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("[FAIL] cannot verify the trust of"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("1 error, 0 warnings"), "{stdout}");
+    assert_eq!(stderr, "");
+}
+
+/// The findings of an app are reported with its name, which a launch of the project alone never
+/// meets: what its overlay refuses, a profile that cannot be loaded, and the credentials its own
+/// network posture leaves out.
+#[test]
+fn config_check_gathers_what_each_app_would_say() {
+    let fx = Project::new("check");
+    fx.write_profile("bad", "cmd = [\n");
+    fx.write_profile("strict", "cmd = [\"true\"]\n[proc]\nmode = \"enforcee\"\n");
+    fx.write_profile("open", "cmd = [\"true\"]\nnetwork = \"shared\"\n");
+    let secret = "[secret.\"a.example.com\"]\nfrom = \"env://X\"\nheader = \"Authorization\"\n\
+                  type = \"bearer\"\n";
+    fx.write_project(&format!(
+        "[network]\nmode = \"deny\"\nallow = [\"a.example.com\"]\n{secret}"
+    ));
+    let (exit, stdout, _) = answered(fx.run(&["config", "check", "--json"]));
+    assert_eq!(exit, Some(1), "{stdout}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).expect("a JSON document");
+    let told = |kind: &str| -> Vec<(Option<String>, String)> {
+        let found = doc[kind].as_array().expect("a list of findings").iter();
+        found
+            .map(|f| {
+                let message = f["message"].as_str().expect("a message").to_string();
+                (f["app"].as_str().map(str::to_string), message)
+            })
+            .collect()
+    };
+    let (errors, warnings) = (told("errors"), told("warnings"));
+    let holds = |of: &[(Option<String>, String)], app: Option<&str>, said: &str| {
+        of.iter()
+            .filter(|(name, message)| name.as_deref() == app && message.contains(said))
+            .count()
+    };
+    assert_eq!(
+        holds(&errors, None, "app `bad` has a profile"),
+        1,
+        "{stdout}"
+    );
+    assert_eq!(holds(&errors, Some("strict"), "`enforcee`"), 1, "{stdout}");
+    assert_eq!(errors.len(), 2, "{stdout}");
+    assert_eq!(holds(&warnings, None, "ignoring profile"), 1, "{stdout}");
+    assert_eq!(holds(&warnings, Some("open"), "secret(s)"), 1, "{stdout}");
+    assert_eq!(warnings.len(), 2, "{stdout}");
+
+    // What every launch of the project says is said once, not again for each app.
+    fx.write_project(&format!("network = \"shared\"\n{secret}"));
+    let (_, stdout, _) = answered(fx.run(&["config", "check"]));
+    assert_eq!(stdout.matches("secret(s)").count(), 1, "{stdout}");
+}
+
+/// A name the file spells cannot start a line of its own in the report.
+#[test]
+fn config_check_keeps_each_finding_on_its_line() {
+    let fx = Project::new("check");
+    fx.write_project("[app.\"x\"]\n\"k\\u001b[31m\\n  [ ok ] forged\" = 1\n");
+    let (exit, stdout, _) = answered(fx.run(&["config", "check"]));
+    assert_eq!(exit, Some(0), "{stdout}");
+    assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
+    assert!(
+        !stdout.lines().any(|l| l.starts_with("  [ ok ]")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("forged"), "{stdout}");
+}

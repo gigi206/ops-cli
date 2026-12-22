@@ -172,17 +172,17 @@ fn note_line(pal: &style::Palette, text: &str) -> String {
 }
 
 /// A colored `[ ok ]` status tag (green when the stream is a terminal, plain otherwise).
-fn tag_ok(p: &style::Palette) -> String {
+pub(super) fn tag_ok(p: &style::Palette) -> String {
     format!("{}[ ok ]{}", p.ok, p.reset)
 }
 
 /// A colored `[warn]` status tag (yellow when colored).
-fn tag_warn(p: &style::Palette) -> String {
+pub(super) fn tag_warn(p: &style::Palette) -> String {
     format!("{}[warn]{}", p.warn, p.reset)
 }
 
 /// A colored `[FAIL]` status tag (bold red when colored).
-fn tag_fail(p: &style::Palette) -> String {
+pub(super) fn tag_fail(p: &style::Palette) -> String {
     format!("{}[FAIL]{}", p.err, p.reset)
 }
 

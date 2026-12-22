@@ -50,6 +50,10 @@ pub(crate) fn load(cwd: &Path) -> Resolved {
 const UNREAD_GLOBAL: &str = "the global config exists but cannot be read";
 const UNREAD_PROJECT: &str = "the project config exists but cannot be read";
 
+/// How the warning of a project whose covered files cannot be hashed begins, by which
+/// [`load_approved`] tells a project no approval can be recorded for.
+const UNVERIFIABLE: &str = "cannot verify the trust of";
+
 impl Resolved {
     /// The refusals of the layers that are there and could not be read. What such a layer declares
     /// is unknown, where every other refusal is of a layer that was read: a project changed since
@@ -68,7 +72,22 @@ impl Resolved {
 /// canonicalization, and warning assembly), so a single-source view stays a faithful slice of
 /// the same resolution rather than a parallel code path.
 pub(crate) fn load_scoped(cwd: &Path, source: Source) -> Resolved {
-    load_layers(cwd, source, None)
+    load_layers(cwd, source, ProjectLayer::OnDisk)
+}
+
+/// Resolve the configuration for `cwd` as a launch would once its `.sbx.toml` is approved, with the
+/// verdict the file has now: `None` when the project has no config, or none a verdict can be given
+/// of, the file or one its trust covers being unreadable.
+///
+/// This is how `sbx config check` judges what the files say rather than what this machine approved:
+/// an unapproved project's security fields are set aside before they are validated, so a load under
+/// the verdict it has now says nothing of what is wrong in them. A project no approval can be
+/// recorded for, one of its covered files being unsafe or unreadable, is refused, since its
+/// security fields can never apply.
+pub(crate) fn load_approved(cwd: &Path) -> (Resolved, Option<TrustState>) {
+    let mut verdict = None;
+    let resolved = load_layers(cwd, Source::All, ProjectLayer::Approved(&mut verdict));
+    (resolved, verdict)
 }
 
 /// Resolve the configuration for the project at `cwd` as if its `.sbx.toml` held `bytes` under the
@@ -87,17 +106,23 @@ pub(crate) fn load_as(cwd: &Path, bytes: &[u8], state: TrustState) -> Result<Res
     Ok(load_layers(
         cwd,
         Source::All,
-        Some((raw, state, trust::MiseInputs::default())),
+        ProjectLayer::Given(Box::new(raw), state),
     ))
 }
 
-/// [`load_scoped`], with the project layer taken from `given` instead of read from `cwd` when one is
-/// supplied ([`load_as`]).
-fn load_layers(
-    cwd: &Path,
-    source: Source,
-    given: Option<(RawConfig, TrustState, trust::MiseInputs)>,
-) -> Resolved {
+/// Where [`load_layers`] takes the project layer from, and the verdict it is resolved under.
+enum ProjectLayer<'a> {
+    /// The `.sbx.toml` of the project, under the verdict it has: what a launch reads.
+    OnDisk,
+    /// The same file as if it were approved, the verdict it has left in the slot
+    /// ([`load_approved`]).
+    Approved(&'a mut Option<TrustState>),
+    /// A layer handed in for review under a verdict of the caller's choosing ([`load_as`]).
+    Given(Box<RawConfig>, TrustState),
+}
+
+/// [`load_scoped`], with the project layer taken from where `layer` says.
+fn load_layers(cwd: &Path, source: Source, layer: ProjectLayer<'_>) -> Resolved {
     let mut warnings = Vec::new();
     // Imported app profiles live beside the global config and are trusted by location, so they
     // join the global app layer before resolution — `resolve_app`/`resolve_apps` then gate and
@@ -134,10 +159,8 @@ fn load_layers(
         libraries
     };
     // A project handed in is resolved for review, not for a launch: its binds stay as declared.
-    let as_declared = given.is_some();
-    let mut project = if given.is_some() {
-        given
-    } else if source.includes_project() {
+    let as_declared = matches!(layer, ProjectLayer::Given(..));
+    let mut on_disk = || {
         read_project(cwd, &mut warnings).unwrap_or_else(|why| {
             warnings.push(format!("ignoring {why}"));
             // Folded onto one line: the reason quotes what the file wrote (the path of the value
@@ -146,8 +169,24 @@ fn load_layers(
             refusals.push(format!("{UNREAD_PROJECT}: {}", crate::diag::one_line(&why)));
             None
         })
-    } else {
-        None
+    };
+    let mut project = match layer {
+        ProjectLayer::Given(raw, state) => Some((*raw, state, trust::MiseInputs::default())),
+        ProjectLayer::OnDisk if source.includes_project() => on_disk(),
+        ProjectLayer::OnDisk => None,
+        ProjectLayer::Approved(verdict) => {
+            let mut read = on_disk();
+            if let Some((_, state, _)) = read.as_mut() {
+                let had = std::mem::replace(state, TrustState::Trusted);
+                let unverifiable = warnings.iter().filter(|w| w.starts_with(UNVERIFIABLE));
+                refusals.extend(unverifiable.cloned());
+                *verdict = refusals
+                    .iter()
+                    .all(|why| !why.starts_with(UNVERIFIABLE))
+                    .then_some(had);
+            }
+            read
+        }
     };
     // A project approved once and changed since, its `.sbx.toml` or a file its trust covers. Its
     // security fields are held back until it is re-approved, and what would run in their place is
@@ -1094,10 +1133,7 @@ fn read_project(
             let state = trust::default_store_dir().map_or(TrustState::Untrusted, |store| {
                 trust::unverifiable_verdict(&store, &path)
             });
-            warnings.push(format!(
-                "cannot verify the trust of {}: {e}",
-                path.display()
-            ));
+            warnings.push(format!("{UNVERIFIABLE} {}: {e}", path.display()));
             (state, Vec::new())
         }
         Ok((mise_inputs, sops_inputs)) => {
@@ -1559,6 +1595,14 @@ pub(crate) fn undeclarable_apps(cfg: &super::Resolved) -> Vec<String> {
         .keys()
         .filter_map(|name| undeclarable_app(cfg, name))
         .collect();
+    why.extend(unloaded_profiles(cfg));
+    why
+}
+
+/// The part of [`undeclarable_apps`] about the apps `cfg` does not have: the profile of each that is
+/// there and was not loaded, or the profiles directory when it cannot be read.
+pub(crate) fn unloaded_profiles(cfg: &super::Resolved) -> Vec<String> {
+    let mut why = Vec::new();
     let Some(dir) = profiles_dir() else {
         return why;
     };
@@ -4380,7 +4424,7 @@ mod tests {
         let alone = load_layers(
             project.path(),
             Source::Local,
-            Some((raw, TrustState::Trusted, trust::MiseInputs::default())),
+            ProjectLayer::Given(Box::new(raw), TrustState::Trusted),
         );
         assert!(alone.apps.values().all(|app| app.refusals.is_empty()));
 

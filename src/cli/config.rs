@@ -10,12 +10,14 @@
 //! * [`mod@format`] — the line-level formatters and the posture preamble those two share.
 //! * [`mod@terminal`] — the copy of a view both renderers print from, its text escaped.
 //! * [`mod@edit`] — the key-editing verbs and the trust admission behind them.
+//! * [`mod@check`] — `sbx config check`, what a launch would say of the files, as an exit code.
 //!
 //! Cross-cutting plumbing that other command families also use — `split_scope`/`ScopeArgs`,
 //! `config_cwd`, the transactional confirmation renderers, and `short_rev` — stays at the crate
 //! root and is reached from here via `crate::`.
 
 mod app_detail;
+mod check;
 mod edit;
 mod format;
 mod render;
@@ -30,6 +32,7 @@ use crate::{config, diag, help, style};
 use crate::{config_cwd, print_json};
 
 use app_detail::render_app_detail;
+use check::config_check;
 use edit::{
     ListEdit, config_edit, config_get, config_list_edit, config_path_cmd, config_set, config_unset,
 };
@@ -37,7 +40,7 @@ use render::render_config;
 
 pub(super) use edit::key_file;
 
-/// `sbx config [--json]` and the management verbs `get`/`set`/`unset`/`path`. With no verb it
+/// `sbx config [--json]` and the management verbs `check`/`get`/`set`/`unset`/`path`. With no verb it
 /// shows the resolved configuration for the current project — the layered global + project
 /// environment and host binds (each read-only or read-write), after the trust gate has dropped
 /// anything an untrusted project may not set. The human form renders a colored document with
@@ -47,6 +50,7 @@ pub(super) use edit::key_file;
 pub(crate) fn config_cmd(args: &[OsString]) -> ExitCode {
     match args.first().and_then(|a| a.to_str()) {
         Some("show") => config_show(&args[1..]),
+        Some("check") => config_check(&args[1..]),
         Some("get") => config_get(&args[1..]),
         Some("set") => config_set(&args[1..]),
         Some("add") => config_list_edit(&args[1..], ListEdit::Add),

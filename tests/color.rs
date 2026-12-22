@@ -77,6 +77,7 @@ fn captured_output_carries_no_ansi_escapes() {
         // markers — captured here with a present project config and an absent global, so it must
         // be plain.
         (&["config", "path"], Some(0)),
+        (&["config", "check"], Some(0)),
         // Bare `config` prints its page to stderr (a no-subcommand usage error) — captured, so it
         // too must be plain.
         (&["config"], Some(2)),

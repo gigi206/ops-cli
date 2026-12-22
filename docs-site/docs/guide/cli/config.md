@@ -17,6 +17,7 @@ See also: [Configuration overview](../configuration/) · [The trust gate](../con
 | Subcommand | Purpose |
 |---|---|
 | [`show`](#sbx-config-show) | the resolved, trust-gated configuration a launch would use |
+| [`check`](#sbx-config-check) | whether a launch would refuse the configuration, as an exit code |
 | [`get`](#get-set-add-rm-unset) | read a value from a single layer file |
 | [`set`](#get-set-add-rm-unset) | set a value, or a whole list, in a layer file (comments preserved) |
 | [`add`](#get-set-add-rm-unset) | add one entry to a list field |
@@ -136,6 +137,63 @@ unreadable. What stays behind `--details` is the machinery that decides nothing 
 reachability: muted hosts (they only silence an already-permitted request in the log),
 HTTP/2 designations (a transport choice), and the always-allowed built-in set (identical
 for every app). The compact view counts those instead.
+
+## `sbx config check`
+
+```
+sbx config check [--strict] [--json]
+```
+
+Resolves the configuration a launch from this directory reads (the project's `.sbx.toml`,
+the global config, the imported profiles, [bundles](../configuration/bundles) and
+[egress groups](../networking/groups)) and prints what that launch would say. No launch, no
+nix, no network, and nothing is written.
+
+```
+$ sbx config check
+  [FAIL] .sbx.toml: cannot apply `[fs] deny` entry `../x` (must not contain a `..` component), and a launch stops rather than leave that path open to the cage
+  [warn] .sbx.toml: ignoring unknown key `netwrok` — sbx does not know this field (check the spelling; a newer sbx's fields are ignored here on purpose)
+
+1 error, 1 warning
+```
+
+| Finding | What it is |
+|---|---|
+| `[FAIL]` | what stops a launch: a file that cannot be read or parsed, a restriction that cannot be applied, a posture sbx does not know. One that names an app stops that app alone |
+| `[warn]` | what a launch says and goes on from: a value or an unknown key it leaves out, and also a remark on a setting that does apply, such as a syscall [`[seccomp] allow`](../configuration/seccomp) reopens |
+
+| Option | Meaning |
+|---|---|
+| `--strict` | exit 1 on a `[warn]` too |
+| `--json` | the findings as a JSON document |
+
+The exit code is 1 when there is a `[FAIL]` and 0 otherwise. A mistyped key is a `[warn]`,
+since a launch ignores it and goes on, so a CI job that must catch one passes `--strict`. The
+price is that a remark on a deliberate setting then fails the job as well.
+
+A project is checked as it applies once [`sbx trust`](trust) approves it. A launch of an
+unapproved project leaves its security fields out without reading what is in them, so a check
+under that verdict would pass a fresh checkout, where nothing is approved, whatever those
+fields hold. The verdict the file has on this machine is told in a note and does not change the
+exit code. The check approves nothing.
+
+Two answers are the machine's rather than the file's: a [bind](../configuration/binds) whose path
+does not exist here, and a credential whose [resolver plugin](../secrets/resolvers#binding-a-resolver-plugin) is not installed
+here, are each a `[warn]`. The `SBX_*` variables of a
+[one-shot override](../configuration/overrides) are not read, since the check is of the files;
+[`sbx config show`](#sbx-config-show) folds them in.
+
+The document `--json` prints holds `ok` (true when the command exits 0), `errors` and
+`warnings`, each finding with its `message` and the `app` it concerns (`null` for any launch),
+and `project`: the `path` of the `.sbx.toml` and its `trust` on this machine (`trusted`,
+`untrusted`, `changed`, or `null` when the file, or one its trust covers, cannot be read).
+`project` is `null` where the directory has no `.sbx.toml`, and the check is then of the global
+configuration alone. A job that means to check a project tests it, so that a wrong directory
+does not pass:
+
+```sh
+sbx config check --strict --json | jq -e '.ok and .project != null'
+```
 
 ## get, set, add, rm, unset
 
@@ -416,6 +474,7 @@ security fields stay inert until you review and trust it again.
 sbx config show
 sbx config show --app claude-code
 sbx config show --json
+sbx config check --strict
 sbx config set nixpkgs nixos-23.11 --trust
 sbx config set fs.deny '[".env", "secrets/"]' --trust
 sbx config add fs.deny .env --trust
