@@ -961,7 +961,7 @@ fn app_row_env(o: &mut String, app: &config::view::AppView, pal: &style::Palette
     use std::fmt::Write as _;
     let (n, dim, r) = (pal.name, pal.dim, pal.reset);
     // The environment this overlay adds over the baseline — a count by default, each
-    // `KEY=value` under `--details`, mirroring the baseline `env` section. A free field; the
+    // `KEY=value` under `--details`, mirroring the baseline `env` section. The
     // value shown is the one that enters the cage (a placeholder for a credential profile),
     // never the injected secret, which sbx reads host-side and never prints.
     if !app.env.is_empty() {

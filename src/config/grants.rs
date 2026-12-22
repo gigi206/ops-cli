@@ -307,18 +307,17 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
         out.push(grant(app, field, what, risk, why))
     };
 
-    // A free name is no grant: an untrusted project sets it already. The value is left to the diff,
-    // since a proxy's may carry a password.
-    let reserved = env
-        .iter()
-        .filter(|(name, _)| super::is_reserved_env_key(name));
-    for (name, _) in reserved.filter(|set| !before.env.contains(set)) {
-        push(
-            "env",
-            name.clone(),
-            Risk::Notable,
-            "can change what the cage's programs load, run or reach",
-        );
+    // The value is left to the diff, since a proxy's may carry a password.
+    for (name, _) in env.iter().filter(|set| !before.env.contains(set)) {
+        let (risk, why) = if super::is_reserved_env_key(name) {
+            (
+                Risk::Notable,
+                "can change what the cage's programs load, run or reach",
+            )
+        } else {
+            (Risk::Info, "set in the cage's environment")
+        };
+        push("env", name.clone(), risk, why);
     }
 
     for bind in binds {
@@ -1236,37 +1235,39 @@ mod tests {
     #[test]
     fn a_change_to_a_free_field_or_a_comment_grants_nothing() {
         let before = "[network]\nmode = \"deny\"\nallow = [\"example.com\"]\n";
-        let after = "# reworded\n[env]\nA = \"1\"\n\n[network]\nmode = \"deny\"\nallow = [\"example.com\"]\n";
+        let after = "# reworded\ntimezone = \"UTC\"\n[network]\nmode = \"deny\"\nallow = [\"example.com\"]\n";
         assert_eq!(over(before, after), vec![]);
     }
 
-    /// An `env` name an untrusted project may not set is one the approval lets apply, so it is
+    /// An untrusted project sets no variable, so each one it declares is a grant of the approval:
     /// named, for every launch and for the app that sets it, when it is new and when its value
-    /// changes. Its value is not: a proxy's may carry a password. A free name is no grant, nor is
-    /// one set to what it held.
+    /// changes, and marked when its name chooses what the cage's programs load, run or reach. Its
+    /// value is not shown: a proxy's may carry a password. One set to what it held is no grant.
     #[test]
-    fn a_reserved_variable_is_named_and_its_value_is_not() {
-        let text = "[env]\nLD_PRELOAD = \"/hidden.so\"\nFOO = \"1\"\n\
-                    [app.my]\ncmd = \"sh\"\n[app.my.env]\nBASH_ENV = \"/hidden\"\nBAR = \"2\"\n";
+    fn a_variable_is_named_and_its_value_is_not() {
+        let text = "[env]\nLD_PRELOAD = \"/hidden.so\"\nFOO = \"hidden1\"\n\
+                    [app.my]\ncmd = \"sh\"\n[app.my.env]\nBASH_ENV = \"/hidden\"\n\
+                    BAR = \"hidden2\"\n";
         let first = grants(
             &resolved(text, TrustState::Untrusted),
             &resolved(text, TrustState::Trusted),
         );
-        let named = |grants: &[Grant]| -> Vec<(Option<String>, String)> {
+        let named = |grants: &[Grant]| -> Vec<(Option<String>, String, Risk)> {
             let env = grants.iter().filter(|g| g.field == "env");
             env.map(|g| {
-                assert!(
-                    g.risk == Risk::Notable && !g.why.contains("hidden"),
-                    "{g:?}"
-                );
-                (g.app.clone(), g.what.clone())
+                assert!(!format!("{g:?}").contains("hidden"), "{g:?}");
+                (g.app.clone(), g.what.clone(), g.risk)
             })
             .collect()
         };
-        let preload = (None, "LD_PRELOAD".to_string());
-        let hook = (Some("my".to_string()), "BASH_ENV".to_string());
-        assert_eq!(named(&first), [preload.clone(), hook.clone()]);
-        assert_eq!(named(&over("", text)), [preload.clone(), hook.clone()]);
+        let my = || Some("my".to_string());
+        let plain = (None, "FOO".to_string(), Risk::Info);
+        let preload = (None, "LD_PRELOAD".to_string(), Risk::Notable);
+        let own = (my(), "BAR".to_string(), Risk::Info);
+        let hook = (my(), "BASH_ENV".to_string(), Risk::Notable);
+        let all = [preload.clone(), hook.clone(), plain.clone(), own];
+        assert_eq!(named(&first), all);
+        assert_eq!(named(&over("", text)), all);
         assert_eq!(named(&over(text, text)), []);
         assert_eq!(
             named(&over(text, &text.replace("/hidden.so", "/other.so"))),
@@ -1276,7 +1277,10 @@ mod tests {
             named(&over(text, &text.replace("\"/hidden\"", "\"/other\""))),
             [hook]
         );
-        assert_eq!(named(&over(text, &text.replace("\"1\"", "\"3\""))), []);
+        assert_eq!(
+            named(&over(text, &text.replace("hidden1", "hidden3"))),
+            [plain]
+        );
         assert_eq!(named(&over(text, "")), []);
     }
 

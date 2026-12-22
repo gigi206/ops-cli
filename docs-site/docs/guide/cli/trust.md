@@ -89,12 +89,12 @@ whose cost is written beside it: a filtered network where there was none, a wild
 raw `tcp://` splice, cleartext `http://`, a private address, a port a database or cache
 listens on, a lifted `deny`, a content scan that reads less of each file, a changed or removed
 limit, a display, a device, or an `env` name
-[reserved](../configuration/env#the-reserved-key-denylist-untrusted-only) from an untrusted
-project, whose value is left to the diff. An unmarked line is a grant with no shape that
-calls for more. A grant that only one app receives is named under that app. The marks are
+[reserved](../configuration/env#the-reserved-names) for what it can load or run. Any other
+`env` name is listed unmarked, and the value of either is left to the diff. An unmarked line
+is a grant with no shape that calls for more. A grant that only one app receives is named under that app. The marks are
 heuristics over what is granted, not a verdict: none of them refuses anything.
 
-A change that touches no security field (a comment, a free name of `[env]`, `timezone`) says so:
+A change that touches no security field (a comment, `timezone`) says so:
 `no security field changes`. When the contents do not resolve at all, the review says the
 grants could not be computed and shows the diff alone.
 

@@ -34,7 +34,7 @@
 //! [`SandboxGrant::state`](super::SandboxGrant::state) is a boolean and never a path: sbx picks
 //! the location, so a manifest can neither collide with another plugin's socket nor place one
 //! over a path the cage needs. What a manifest declares is the *variables* that must point at it,
-//! and those pass two barriers: the reserved-key one an untrusted project's `[env]` meets (a
+//! and those pass two barriers: the reserved names, which load code or steer the cage (a
 //! plugin that could set `LD_PRELOAD` or `PATH` would be running code in the cage rather than
 //! brokering), and [`SBX_OWNED_CAGE_ENV`] (a plugin that took the name sbx uses for a broker of
 //! its own would answer that protocol in place of the broker actually granted).
@@ -397,7 +397,7 @@ pub(super) fn validate(
         if !is_valid_env_key(key) {
             return Err(format!("`{field}` has an invalid variable name `{key}`"));
         }
-        // The same barrier an untrusted project's `[env]` meets. A broker plugin is installed
+        // The reserved names. A broker plugin is installed
         // deliberately and is in the trusted computing base, but the variables it sets land in the
         // *agent's* cage, and these particular names load code rather than carry data: a socket
         // path in `LD_PRELOAD` or `PATH` is not a broker declaring its endpoint.
@@ -410,7 +410,7 @@ pub(super) fn validate(
         // A second, narrower barrier, and not the same one. The reserved set above is about names
         // that *load code*; this is about names sbx already uses to point the cage at a channel of
         // its own. Claiming one does not run anything — it **substitutes** one broker for another,
-        // which is why an untrusted `[env]` may set `SSH_AUTH_SOCK` (self-DoS at worst, the socket
+        // which is why a project's `[env]` may set `SSH_AUTH_SOCK` (self-DoS at worst, the socket
         // being sbx's to bind) while a manifest may not: a broker that took that name would be
         // answering the ssh-agent protocol in place of the broker that was actually granted.
         if SBX_OWNED_CAGE_ENV.contains(&key.as_str()) {

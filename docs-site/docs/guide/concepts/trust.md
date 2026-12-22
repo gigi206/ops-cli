@@ -16,8 +16,8 @@ The config schema is split by the trust gate, not by two schemas:
 
 | | Free | Closing | Security |
 |---|---|---|---|
-| Fields | `env`, `timezone` | `[fs]` | every other field: `binds`, `packages`, `network`, `[secret]`, `[proc]`, `[limits]`, `[seccomp]`, `[devices]`, `[ssh_agent]`, `[broker.<name>]`, `[service]`, `[notify]`, `[open]`, `gui`, `gpu`, `audio`, `dbus`, `forward`, `nixpkgs`, `[task.<name>]`, `[app.<name>]`, `[plugin.<name>]`, and the rest of [the field map](../configuration/#the-fields) |
-| From an untrusted project | applied (minus a reserved-key denylist) | applied | **dropped**, with a warning |
+| Fields | `timezone` | `[fs]` | every other field: `env`, `binds`, `packages`, `network`, `[secret]`, `[proc]`, `[limits]`, `[seccomp]`, `[devices]`, `[ssh_agent]`, `[broker.<name>]`, `[service]`, `[notify]`, `[open]`, `gui`, `gpu`, `audio`, `dbus`, `forward`, `nixpkgs`, `[task.<name>]`, `[app.<name>]`, `[plugin.<name>]`, and the rest of [the field map](../configuration/#the-fields) |
+| From an untrusted project | applied | applied | **dropped**, with a warning |
 | From the global config | applied | applied | applied (trusted by location) |
 | From a trusted project | applied | applied | applied¹ |
 | From a project changed since it was trusted | a launch **stops** until it is re-approved² | | |
@@ -39,13 +39,11 @@ and the other read-only verbs still answer, with the fields held back and a line
 a launch would stop. A project you never approved, or revoked with `sbx untrust`, keeps
 the row above: its security fields are dropped and the launch goes on.
 
-The two *free* fields are free for the same reason: neither reads anything from the host,
-and neither reaches past the cage the project declares. [`timezone`](../configuration/timezone)
-says what clock the cage displays; [`env`](../configuration/env) sets a variable an untrusted
-project can only harm itself with, with one exception: a **reserved-key
-denylist** blocks loader-control variables (`LD_*`, `NIX_LD*`, `GCONV_PATH`, `PATH`,
-`HOME`, the proxy-control variables, …) so an untrusted project cannot subvert your
-later interactive sessions. See [`env`](../configuration/env).
+[`timezone`](../configuration/timezone) is the one *free* field: it says what clock the cage
+displays, reads nothing from the host, and names no program and no file. A variable of
+[`env`](../configuration/env) reads nothing from the host either, but it chooses what a tool of
+the cage loads and runs, in the sessions you start there yourself as in an agent's, under more
+names than a list could block. So `env` waits for trust, whatever the name.
 
 [`[fs]`](../configuration/fs) is the one *closing* field, and the only one outside the split.
 It names project paths the cage may not read or may not write, so every mask **subtracts**
@@ -114,8 +112,7 @@ flowchart TB
     class CLOSED,UNTRUSTED,CHANGED hs
 ```
 
-Only the `trusted` outcome applies a security field. The free fields apply on all three,
-`env` minus its reserved keys under the two that are not trusted.
+Only the `trusted` outcome applies a security field. The free field applies on all three.
 
 The key is the directory you are standing in, not the file's target: only the parent
 directories are canonicalized, never the final component. A `.sbx.toml` that is a symlink

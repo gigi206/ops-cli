@@ -62,9 +62,8 @@ location**, so its `[packages]` apply regardless of any project's trust state.
 
 The schema is split by the [trust gate](../concepts/trust), not by two schemas:
 
-- **Free fields**, [`env`](env) (minus a reserved-key denylist) and
-  [`timezone`](timezone), apply from any project. Neither reads anything from the host:
-  they say what the cage's own environment and clock look like.
+- **The free field**, [`timezone`](timezone), applies from any project. It reads nothing from
+  the host and names no program and no file: it says what the cage's own clock looks like.
 - **Security fields**, almost everything else, apply only from a **trusted** source (the
   global config, an app profile, or a project you have run [`sbx trust`](../cli/trust)
   on).
@@ -82,7 +81,7 @@ location**; a project `.sbx.toml` is **trusted by content**.
 
 | Field | Kind | Page |
 |---|---|---|
-| `env` | free | [env](env) |
+| `env` | security | [env](env) |
 | `timezone` | free | [timezone](timezone) |
 | `binds` | security | [binds](binds) |
 | `packages` | security | [packages](packages) |
@@ -195,7 +194,7 @@ you trusted. The mistyped value itself is still dropped, and still named.
 ## A worked example
 
 ```toml
-# extra environment (free: applies even untrusted)
+# extra environment (security: needs trust)
 [env]
 RUST_LOG = "info"
 

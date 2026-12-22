@@ -213,8 +213,8 @@ pub(crate) const BUS_ADDRESS_ENV: &str = "DBUS_SESSION_BUS_ADDRESS";
 /// the bus address, the keyfile GSettings backend (no dconf daemon in the cage), the settings
 /// portal opt-in, the portal directory carrying the GTK backend's `gtk.portal`, and the config
 /// directory carrying the generated `portals.conf`. Most of `XDG_*` are data paths, not code-load
-/// paths, so an untrusted `[env]` that re-points them only sabotages the cage's own portal lookup
-/// (self-DoS), never an escape — like `WAYLAND_DISPLAY`, they need no denylist entry.
+/// paths, so an `[env]` that re-points them only sabotages the cage's own portal lookup
+/// (self-DoS), never an escape — like `WAYLAND_DISPLAY`, they are no reserved names.
 ///
 /// **`XDG_DATA_HOME` and `XDG_CONFIG_HOME` are the exception, and they are reserved**
 /// ([`crate::config::is_reserved_env_key`]). The self-DoS reasoning holds only while nothing

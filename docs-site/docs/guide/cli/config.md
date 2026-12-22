@@ -361,7 +361,7 @@ changes nothing writes nothing, and so re-arms nothing: setting a key to the val
 already holds, adding an entry a list already carries, removing one it does not, or
 unsetting a key that was never set all report `no change` and leave the file (and its
 trust) exactly as it was. The global config and app profiles are trusted by location, so
-a write there needs no trust; a free `env` or `timezone` value needs none either.
+a write there needs no trust; a `timezone` or a mask of `[fs]` needs none either.
 
 sbx writes no config over a link: a file of its own in the link's place would leave the file
 the link leads to, the one a launch reads, as it was. So these verbs refuse a config that is

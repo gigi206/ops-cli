@@ -1414,8 +1414,8 @@ fn cage_env(
     path_dirs.push(PathBuf::from("/opt/sbx/bin"));
 
     // Structural environment first, then the extra (passthrough + config) entries
-    // upserted over it: a trusted config's override wins, while an untrusted one —
-    // already stripped of reserved keys upstream — can only add.
+    // upserted over it: a config's override wins, and an untrusted project has none —
+    // its `[env]` is held back whole upstream.
     //
     // The base glibc is offered to foreign binaries through the nix-ld shim
     // (`NIX_LD`/`NIX_LD_LIBRARY_PATH`), deliberately *not* on `LD_LIBRARY_PATH`: a
@@ -1953,11 +1953,9 @@ fn shared_installs_incage(app: &str) -> String {
 ///   the per-project store inherits that attribute, and nix's store
 ///   canonicalisation — which strips extended attributes — fails with
 ///   `Permission denied` on a file the builder already made read-only; ignoring
-///   the attribute keeps in-cage builds working there. The `NIX_CONFIG` key is on the
-///   untrusted-only env denylist, and so is every key set here: `MISE_` is reserved as a
-///   whole prefix, because the same namespace that holds these data paths also holds the
-///   keys that choose **which files mise executes**. An untrusted `[env]` therefore cannot
-///   overwrite what is set here; a trusted one still can, as it can for every reserved key.
+///   the attribute keeps in-cage builds working there. A trusted `[env]` may overwrite what
+///   is set here, `NIX_CONFIG` and the `MISE_` names alike; an untrusted project's applies
+///   nowhere.
 ///
 /// `per_project_primary` selects the split: `true` for a global app (primary moves
 /// per-project, app-global installs become the read-only fallback), `false` otherwise

@@ -263,8 +263,8 @@ sees:
 Under a [filtering network posture](../networking/modes), `sbx` also sets the proxy
 variables (`http_proxy`/`https_proxy`) and the CA-bundle variables so in-cage tools
 trust the egress proxy's per-session CA. These are managed by `sbx`; a trusted
-[`env`](../configuration/env) can override a cage variable, but the loader-control and
-proxy-control keys are on the [untrusted-only denylist](../configuration/env#the-reserved-key-denylist-untrusted-only).
+[`env`](../configuration/env) can override a cage variable, and
+[`sbx trust`](../cli/trust) marks the ones that load code or steer the proxy.
 
 ## Tool-behavior variables (in-cage, via `env`)
 

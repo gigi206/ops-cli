@@ -44,9 +44,9 @@ sibling cage, with a credential the caller never holds. Declared in a
 **Egress group**, a named set of egress entries, declared once in the global config and
 referenced from any allow/deny list with `@name`. See [Egress groups](../networking/groups).
 
-**Free field**, a config field applied even from an untrusted project: [`env`](../configuration/env)
-and [`timezone`](../configuration/timezone), the two that read nothing from the host. The opposite
-of a security field. See [The trust gate](../concepts/trust).
+**Free field**, a config field applied even from an untrusted project:
+[`timezone`](../configuration/timezone), which reads nothing from the host and names no program
+and no file. The opposite of a security field. See [The trust gate](../concepts/trust).
 
 **Hermetic FHS**, the minimal, self-contained filesystem the cage presents (`/bin/sh`,
 `/usr/bin/env`, `/usr/bin/ldd`, `/nix`, a synthetic `/etc`), with no host `/usr` or ambient

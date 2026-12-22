@@ -367,10 +367,8 @@ pub(crate) const SERVER_ENV: &str = "PULSE_SERVER";
 /// built against.
 ///
 /// The `deb:` launcher's own `makeWrapper --prefix LD_LIBRARY_PATH` prepends the app's closure ahead
-/// of these directories. It is reserved against an untrusted
-/// `[env]` (a code-load path, denylisted alongside `LD_*`); the `ALSA_*` keys are data paths (a
-/// project re-pointing them only self-DoSes its own cage's audio); a trusted config overriding any of
-/// them only breaks its own cage's audio.
+/// of these directories. A config overriding any of these variables only breaks its own cage's
+/// audio.
 pub(crate) fn env(
     layer: Option<&AudioLayer>,
     foreign_lib_paths: &[PathBuf],
@@ -415,14 +413,9 @@ pub(crate) fn env(
         // `PYTHONPATH` so the staged `sitecustomize.py` runs and `find_library('portaudio')` resolves
         // the provisioned `libportaudio.so.2` from `LD_LIBRARY_PATH`.
         //
-        // `PYTHONPATH` *is* a reserved key against an untrusted `[env]`
-        // ([`crate::config::is_reserved_env_key`]), which this line is unaffected by: what is pushed
-        // here is sbx's own environment for the cage, not a config layer's, and the denylist governs
-        // only what an untrusted layer may set. The reasoning that once left it off that list —
-        // that re-pointing it self-DoSes the cage's own Python audio — held for this shim and not
-        // for the mechanism: a `sitecustomize.py` on `PYTHONPATH` runs before the first line of
-        // *any* Python the cage starts, which is the same hole `PYTHONSTARTUP` beside it is
-        // reserved for. `config/tasks.rs` had refused it on those terms all along.
+        // `PYTHONPATH` is a reserved name ([`crate::config::is_reserved_env_key`]): a
+        // `sitecustomize.py` on it runs before the first line of *any* Python the cage starts.
+        // What is pushed here is sbx's own environment for the cage, not a config layer's.
         if l.pyshim.is_some() {
             env.push(("PYTHONPATH".to_string(), PYSHIM_INCAGE.to_string()));
         }

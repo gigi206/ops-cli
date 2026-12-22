@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 /// newer sbx still loads on an older one — the schema is additive, never a hard
 /// parse wall a project could trip a command on.
 ///
-/// Fields are split by the trust gate, not by this struct: `env` is a *free*
-/// field (applied even from an untrusted project, minus a reserved-key denylist),
+/// Fields are split by the trust gate, not by this struct: `timezone` is a *free*
+/// field (applied even from an untrusted project),
 /// `binds` is a *security* field (honored only from a trusted source). The
 /// distinction lives in the loader so the schema stays a plain data shape.
 #[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -216,9 +216,7 @@ pub(crate) struct RawConfig {
     ///
     /// **Not a security field**, and the reason is worth stating rather than assuming: the value
     /// travels one way. It tells the cage what to display; it reads nothing from the host, so no
-    /// layer can learn the host's zone by setting it. And a project can already reach the same
-    /// effect through `[env] TZ`, which is free (`TZ`/`TZDIR` steer data, not code, so neither is a
-    /// reserved key) — gating this one while leaving that open would buy nothing and lie about it.
+    /// layer can learn the host's zone by setting it, and it names no program and no file.
     ///
     /// A zone is a **baseline** choice, like `[network] stats`: it belongs to the machine and the
     /// person, not to an app, so there is no per-app override and a shipped app profile cannot
@@ -1011,8 +1009,8 @@ pub(crate) struct RawBrokerConfig {
 
 /// One `[app.<name>]` entry: the command to run plus an overlay over the sandbox
 /// baseline. The overlay fields reuse the baseline shapes and gate identically — an
-/// untrusted project's app may add `env`/`packages` and choose the command, but its
-/// `binds`/`network`/`secret` are dropped, exactly as for the baseline.
+/// untrusted project's app may add `packages` and choose the command, but its
+/// `env`/`binds`/`network`/`secret` are dropped, exactly as for the baseline.
 #[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct RawApp {
     /// The command to run, as an argv. A bare string is taken as a single-element argv
@@ -1057,7 +1055,7 @@ pub(crate) struct RawApp {
     #[serde(skip)]
     pub(crate) folded: super::load::FoldOrigin,
     /// Extra environment for this app, layered over the baseline (the app wins on a key
-    /// collision). A free field, like the baseline `env`. Skipped when empty on serialize, so an
+    /// collision). A security field, like the baseline `env`. Skipped when empty on serialize, so an
     /// exported profile carries no noise `[env]` table.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) env: BTreeMap<String, String>,
@@ -1875,9 +1873,8 @@ pub(crate) struct RawTask {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) env: BTreeMap<String, String>,
     /// The variable **names** a caller may set for one invocation. An allowlist of names, never a
-    /// free map: an unlisted name is refused. It cannot reuse the `[env]` reserved-key denylist,
-    /// which is untrusted-*config*-only (a trusted config harms only itself) — a caller reaching in
-    /// over the control socket is a different actor.
+    /// free map: an unlisted name is refused. A trusted config's `[env]` may set any name, which
+    /// harms only itself — a caller reaching in over the control socket is a different actor.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) env_allow: Vec<String>,
     /// Whether the caller receives stdout: `"show"` (the default) or `"hide"`. Substitution of

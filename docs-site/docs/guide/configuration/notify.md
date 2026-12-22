@@ -157,7 +157,7 @@ you where to go and change it.
 | `proc` | [`[proc]`](proc) | a program is stopped before it runs |
 | `ssh_agent` | [`[ssh_agent]`](ssh-agent) | a request for a key is refused |
 | `task` | [`[task]`](task) | an invocation is refused |
-| `trust` | [trust gate](../concepts/trust) | a security field, or a reserved [`env`](env) key, is dropped because the config declaring it is not trusted |
+| `trust` | [trust gate](../concepts/trust) | a security field is dropped because the config declaring it is not trusted |
 
 An `events` **list** narrows which events speak at all: everything unnamed goes quiet:
 

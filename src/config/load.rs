@@ -1107,7 +1107,7 @@ fn read_project(
     // Fold the sibling mise files and the sops files the config names into the verdict —
     // trust covers every one of them. A present-but-unsafe one is unverifiable, so the project
     // is never trusted: `Changed` when it was approved, which stops a launch, `Untrusted` when it
-    // never was. Its `.sbx.toml` still parses (its free `env` applies under untrusted rules), but
+    // never was. Its `.sbx.toml` still parses (its `[fs]` masks and its `timezone` apply), but
     // its security fields drop. Verdict over the exact bytes that will
     // be parsed (closes the trust→parse window): hash these bytes — framed with the covered
     // files — and compare to the marker, never re-reading. Only the mise half travels on to

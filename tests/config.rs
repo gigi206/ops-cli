@@ -99,7 +99,8 @@ fn config_json_is_a_valid_document_carrying_the_resolved_model() {
     // The machine-readable surface a script or a future management front-end consumes: the same
     // resolved model the human render shows, as one parseable JSON document on stdout.
     let fx = Project::new("cfg");
-    fx.write_project("[env]\nFOO = \"bar\"\n\n[packages]\njq = \"nix:jq\"\n");
+    fx.write_global("[env]\nFOO = \"bar\"\n");
+    fx.write_project("[packages]\njq = \"nix:jq\"\n");
 
     let doc = common::json_of(&fx.run_ok(&["config", "show", "--json"]));
 
@@ -139,8 +140,8 @@ fn config_show_writes_what_a_config_chose_as_text_that_drives_nothing() {
     // `config show` is how a project's file is read before anyone approves it, so each value below
     // carries its own tag and a right-to-left override, and the ones no gate refuses an escape
     // sequence and a line break as well. The header name is the exception, a plain one: it is held
-    // to the HTTP token, which refuses both. The app comes from the untrusted project, the rest from
-    // the global config, where the gates that let a reordering character through are the ones
+    // to the HTTP token, which refuses both. One app comes from the untrusted project, the other
+    // from its profile and the rest from the global config, where the gates that let a reordering character through are the ones
     // that decide.
     let fx = Project::new("cfg");
     let bound = fx.bind_target("F11\u{202e}X");
@@ -184,11 +185,12 @@ probe = ["F05RLO"]
         &r#"[app.probe]
 cmd = ["F01\u001b[7m\nforgedRLO"]
 contract = { arg = "--F02RLO" }
-
-[app.probe.env]
-F10 = "F10RLO"
 "#
         .replace("RLO", r),
+    );
+    fx.write_profile(
+        "kept",
+        &"cmd = [\"true\"]\n[env]\nF10 = \"F10RLO\"\n".replace("RLO", r),
     );
 
     let mut shown = String::new();
@@ -197,6 +199,7 @@ F10 = "F10RLO"
         &["config", "show", "--details"],
         &["config", "show", "--app", "probe"],
         &["config", "show", "--app", "probe", "--details"],
+        &["config", "show", "--app", "kept"],
     ] {
         let out = fx.run(args);
         assert!(out.status.success(), "{args:?}: {out:?}");
@@ -660,7 +663,7 @@ fn the_global_config_is_honored_in_full() {
         stdout.contains(&*canon.to_string_lossy()),
         "stdout:\n{stdout}"
     );
-    // Both free fields are tagged with their source layer (the global config).
+    // Both fields are tagged with their source layer (the global config).
     assert!(
         stdout.contains("GLOBALVAR=g  (global)"),
         "env provenance:\n{stdout}"
@@ -678,6 +681,7 @@ fn env_provenance_names_the_winning_layer_on_a_same_key_override() {
     let fx = Project::new("cfg");
     fx.write_global("[env]\nFOO = \"g\"\n");
     fx.write_project("[env]\nFOO = \"p\"\n");
+    fx.run_ok(&["trust", "--yes", ".sbx.toml"]);
 
     let out = fx.run(&["config", "show"]);
     assert!(out.status.success());
@@ -693,9 +697,11 @@ fn env_provenance_names_the_winning_layer_on_a_same_key_override() {
 }
 
 #[test]
-fn an_untrusted_project_keeps_env_but_drops_binds() {
+fn an_untrusted_project_keeps_its_clock_but_drops_env_and_binds() {
     let fx = Project::new("cfg");
-    fx.write_project("binds = [\"/etc/ssh\"]\n[env]\nPROJVAR = \"p\"\n");
+    fx.write_project(
+        "timezone = \"Asia/Tokyo\"\nbinds = [\"/etc/ssh\"]\n[env]\nPROJVAR = \"held\"\n",
+    );
 
     let out = fx.run(&["config", "show"]);
     assert!(out.status.success(), "untrusted config must not hard-fail");
@@ -703,15 +709,19 @@ fn an_untrusted_project_keeps_env_but_drops_binds() {
     let stderr = String::from_utf8_lossy(&out.stderr);
 
     // free field applied, tagged with its source layer (the project config)
-    assert!(stdout.contains("PROJVAR=p"), "stdout:\n{stdout}");
     assert!(
-        stdout.contains("PROJVAR=p  (project)"),
-        "env provenance:\n{stdout}"
+        stdout.contains("Asia/Tokyo  (project)"),
+        "the clock's provenance:\n{stdout}"
     );
-    // security field dropped, and not silently
+    // security fields dropped, and not silently
     assert!(
-        !stdout.contains("/etc/ssh"),
-        "untrusted binds must be dropped:\n{stdout}"
+        !stdout.contains("/etc/ssh") && !stdout.contains("PROJVAR"),
+        "untrusted binds and variables must be dropped:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("ignoring `env` variable(s) `PROJVAR` (untrusted — run `sbx trust`)")
+            && !stderr.contains("held"),
+        "a dropped variable is named, its value is not:\n{stderr}"
     );
     assert!(
         stderr.contains("untrusted") && stderr.contains("dropping"),
@@ -745,7 +755,7 @@ fn trusting_the_project_applies_its_binds() {
         "trusted binds must apply:\n{stdout}"
     );
     assert!(stdout.contains("PROJVAR=p"), "stdout:\n{stdout}");
-    // a trusted project's free fields are tagged as the project layer's
+    // each is tagged as the project layer's
     assert!(
         stdout.contains(&format!("{}  (project)", canon.to_string_lossy())),
         "bind provenance:\n{stdout}"
@@ -1541,7 +1551,7 @@ fn a_world_writable_project_config_is_skipped() {
     assert!(out.status.success(), "an unsafe config must not hard-fail");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    // the whole layer is skipped — not even the free env field is applied
+    // the whole layer is skipped
     assert!(
         !stdout.contains("PROJVAR"),
         "unsafe layer must be skipped:\n{stdout}"
@@ -2832,13 +2842,14 @@ fn config_show_compact_app_section_is_secret_posture_aware() {
 #[test]
 fn config_show_single_source_views_restrict_to_one_layer() {
     let fx = Project::new("cfg");
-    // A free env var and a security field in the global config; a different free env var in the
-    // project. Each single-source view shows what *that* layer contributes (over the defaults), so
+    // An env var and a network posture in the global config; a different env var in the project,
+    // approved so that it applies. Each single-source view shows what *that* layer contributes (over the defaults), so
     // its provenance tags read as that layer's own additions.
     fx.write_global(
         "[env]\nGLOBAL_VAR = \"g\"\n[network]\nmode = \"deny\"\nallow = [\"api.example.com\"]\n",
     );
     fx.write_project("[env]\nPROJECT_VAR = \"p\"\n");
+    fx.run_ok(&["trust", "--yes", ".sbx.toml"]);
 
     // --global: the global's var (tagged global) and its network; the project's var is absent.
     let out = fx.run(&["config", "show", "--global"]);
@@ -3018,6 +3029,7 @@ fn config_short_flags_alias_their_long_forms() {
     let fx = Project::new("cfg");
     fx.write_global("[env]\nGLOBAL_VAR = \"g\"\n");
     fx.write_project("[env]\nPROJECT_VAR = \"p\"\n");
+    fx.run_ok(&["trust", "--yes", ".sbx.toml"]);
 
     // `-g` on `show` is `--global`: the global var, not the project's.
     let out = fx.run(&["config", "show", "-g"]);
@@ -6978,12 +6990,14 @@ fn config_edit_never_runs_the_file_it_opens() {
 }
 
 /// A security field `config edit` leaves in an untrusted file is said to wait for trust, as `config
-/// set` says of one it writes; a file that only sets the free `env` table gets no such note.
+/// set` says of one it writes, a variable among them; a file that only sets the clock, which
+/// applies untrusted, gets no such note.
 #[test]
 fn config_edit_says_a_security_field_it_leaves_waits_for_trust() {
     for (body, noted) in [
         ("[network]\\nmode = \"deny\"\\n", true),
-        ("[env]\\nX = \"1\"\\n", false),
+        ("[env]\\nX = \"1\"\\n", true),
+        ("timezone = \"UTC\"\\n", false),
     ] {
         let fx = Project::new("cfg");
         let editor = fx.stage_editor(&format!("#!/bin/sh\nprintf '{body}' >> \"$1\"\n"));

@@ -181,9 +181,9 @@ back.
 
 ## What the trust gate protects
 
-An untrusted project's `.sbx.toml` **cannot** touch security-relevant fields: binds,
-network, secrets, packages, GUI, limits. The two free fields, `env` (minus a
-reserved-key denylist) and `timezone`, apply from an untrusted project, and so does
+An untrusted project's `.sbx.toml` **cannot** touch security-relevant fields: environment
+variables, binds, network, secrets, packages, GUI, limits. The one free field, `timezone`,
+applies from an untrusted project, and so does
 [`[fs]`](../configuration/fs), whose masks can only close a path (its one ceiling,
 `scan_max_kb`, is gated like the rest).
 

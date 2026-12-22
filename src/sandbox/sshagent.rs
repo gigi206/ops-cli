@@ -993,8 +993,8 @@ pub(crate) fn start(
                 dest: PathBuf::from(CAGE_UDS),
                 writable: false,
             }],
-            // `SSH_AUTH_SOCK` is set by sbx and needs no denylist entry, for the reason the Wayland
-            // keys need none: an untrusted `[env]` overriding it can only point an in-cage client at
+            // `SSH_AUTH_SOCK` is set by sbx and is no reserved name, for the reason the Wayland
+            // keys are none: an `[env]` overriding it can only point an in-cage client at
             // a socket that is not this one — self-DoS, never a redirect of the bind, whose source
             // path is sbx's. The host agent's own socket is in no mount the cage holds.
             env: vec![(AUTH_SOCK_ENV.to_string(), CAGE_UDS.to_string())],

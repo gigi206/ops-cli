@@ -421,9 +421,9 @@ pub(crate) const NAME_RULE: &str = "1–64 of [A-Za-z0-9._-], not beginning with
 
 /// Resolve one app: layer its global definition (trusted by location) under its project
 /// definition (gated by the project's verdict), reusing the baseline's per-field gating. The
-/// project layer overrides the global per field. Security fields (`binds`/`network`/`secret`)
-/// are honored only from a trusted source; `env` is free (denylisted for an untrusted
-/// project); the command may come from either (the project wins). Each app collects its own
+/// project layer overrides the global per field. Security fields (`env`/`binds`/`network`/`secret`)
+/// are honored only from a trusted source; the command may come from either (the project wins). Each
+/// app collects its own
 /// warnings, surfaced when the app is launched rather than on every `sbx run`.
 #[allow(clippy::too_many_arguments)]
 fn resolve_app(

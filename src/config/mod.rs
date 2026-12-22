@@ -177,8 +177,8 @@ const NET_GROUPS_DIR: &str = "net-groups";
 /// chooses: a `sitecustomize.py` on `PYTHONPATH` runs before the program's first line, and each of
 /// the others is that language's spelling of it.
 ///
-/// Read by both gates that keep a name of this kind away from a value someone else chose: an
-/// untrusted project's `[env]` ([`is_reserved_env_key`], as written) and a task's environment,
+/// Read by both gates that keep a name of this kind away from a value someone else chose: the
+/// reserved names ([`is_reserved_env_key`], as written) and a task's environment,
 /// whose caller-supplied values are the reason a task refuses them ([`tasks::validate_env_name`],
 /// without regard to case).
 const INTERPRETER_IMPORT_PATHS: &[&str] = &[
@@ -217,14 +217,14 @@ const RUNTIME_OPTION_HOOKS: &[&str] = &[
 /// the project tree, or at a manifest naming one, runs code in whatever program loads that library,
 /// with no file sourced and no command given.
 ///
-/// Read by the same two gates as [`INTERPRETER_IMPORT_PATHS`]: an untrusted project's `[env]`
+/// Read by the same two gates as [`INTERPRETER_IMPORT_PATHS`]: the reserved names
 /// ([`is_reserved_env_key`], as written) and the names a task's caller may set
 /// ([`tasks::validate_caller_env_name`], without regard to case).
 const MODULE_LOAD_PATHS: &[&str] = &[
     // GPU driver-load paths: mesa's libgbm/libEGL `dlopen` a `<driver>_dri.so` / gbm
-    // backend from these, so — like `LD_*`/`NIX_LD` — an untrusted `[env]` could aim a
-    // trusted GPU-enabled app's mesa at an attacker `.so` in the project tree and run
-    // code in the app's cage. Data-redirection vars (`FONTCONFIG_FILE`) stay free; these
+    // backend from these, so — like `LD_*`/`NIX_LD` — an `[env]` could aim a
+    // GPU-enabled app's mesa at an attacker `.so` in the project tree and run
+    // code in the app's cage. Data-redirection vars (`FONTCONFIG_FILE`) are not among them; these
     // are code-load paths. sbx sets them for `gpu = true`; a trusted config still may.
     "LIBGL_DRIVERS_PATH",
     "GBM_BACKENDS_PATH",
@@ -243,8 +243,8 @@ const MODULE_LOAD_PATHS: &[&str] = &[
     // The directories a desktop library `dlopen`s a module from, which is the group
     // `LIBGL_DRIVERS_PATH` opens: sbx sets each of these for a cage that has audio or
     // a GUI, and the `[env]` of a project has the last word over the layer that set
-    // them, so an untrusted one could aim a trusted app's glib, GStreamer, ALSA, GTK
-    // or Qt at a `.so` in the project tree. `XDG_DATA_DIRS` stays free: what is found
+    // them, so one can aim an app's glib, GStreamer, ALSA, GTK
+    // or Qt at a `.so` in the project tree. `XDG_DATA_DIRS` is not among them: what is found
     // through it is data — schemas, icons, mime — not a library to load.
     "GIO_EXTRA_MODULES",
     "GST_PLUGIN_SYSTEM_PATH_1_0",
@@ -259,42 +259,32 @@ const MODULE_LOAD_PATHS: &[&str] = &[
     "OPENSSL_CONF",
 ];
 
-/// Environment keys an *untrusted or changed* project may not set. The point is
-/// not to contain the agent — in Mode B it already runs arbitrary code inside the
-/// cage, so a config-set `LD_PRELOAD` grants it nothing new. It is to stop an
-/// untrusted project from silently reconfiguring the *execution environment* of
-/// the user's own later (Mode A) sessions and the trusted tools they run in that
-/// project. So the list mirrors what glibc itself strips under `AT_SECURE`, for
-/// exactly this threat: the dynamic loader (`LD_*`), the libraries that iconv /
+/// Environment names whose value chooses what the cage's programs load, run or reach, read by two
+/// callers. The barrier of a broker plugin's `cage_env`: a manifest points a client at a socket, and
+/// names nothing to execute. And the review `sbx trust` prints, which marks a project's `[env]` that
+/// sets one ([`grants()`]). It is no barrier to a project no one trusted: such a project's `[env]` is
+/// held back whole ([`apply_env`]), since a list of this kind is never complete.
+///
+/// The list mirrors what glibc itself strips under `AT_SECURE`: the dynamic loader (`LD_*`), the
+/// libraries that iconv /
 /// locale / the resolver load by path (`GCONV_PATH`, `LOCPATH`, `NLSPATH`,
 /// `RESOLV_HOST_CONF`, `HOSTALIASES`), glibc's tunables (`GLIBC_TUNABLES`), and
 /// the shell startup hooks (`BASH_ENV`, `ENV`, `IFS`); plus the structural
 /// userland sbx owns (`HOME`, `PATH`) and the loader the sandbox routes foreign
 /// binaries through (`NIX_LD`, `NIX_LD_LIBRARY_PATH` and every other `NIX_LD_*` name
 /// nix-ld reads — the same `AT_SECURE` concern as `LD_*`, since they steer what code a
-/// foreign binary loads). A trusted config
-/// is exempt — vouching for it honors the whole schema, and overriding these harms
-/// only its own sandbox.
+/// foreign binary loads).
 ///
 /// The cage carries a nix the agent self-equips with, so the three variables that
 /// inject nix configuration (`NIX_CONFIG` inline, `NIX_USER_CONF_FILES` and
-/// `NIX_CONF_DIR` pointing at config files) join the list: an untrusted project
-/// could otherwise aim the *user's* later Mode-A nix at an attacker's substituter
-/// with `require-sigs` off, serving backdoored binaries. In-cage this is not an
-/// escalation (the agent already runs arbitrary code), but the same Mode-A
-/// protection applies, so it is closed for symmetry — completely, since a single
-/// missed pointer leaves the hole open.
+/// `NIX_CONF_DIR` pointing at config files) join the list: a value there aims that nix at
+/// another substituter with `require-sigs` off, serving backdoored binaries.
 ///
 /// Under a network allowlist the cage's only egress is the sbx-managed filtering
 /// proxy (Model B): the proxy-control variables (`http_proxy`/`https_proxy`/
 /// `all_proxy`/`no_proxy`, either case) and the CA-bundle variables the cage trusts
 /// sbx's per-session CA through ([`crate::sandbox::egress::CA_FILE_ENV_KEYS`]) are
-/// reserved for the same reason. In-cage a redirected proxy or a swapped CA only
-/// fails closed (empty netns, sbx-minted certs), but the same Mode-A protection as
-/// `NIX_CONFIG` applies, and the keys sbx *sets* are exactly the keys it protects.
-///
-/// Also the barrier a broker plugin's `cage_env` passes, so the list of names that load code in
-/// the cage is written once and both callers refuse exactly the same set.
+/// reserved with them: the keys sbx *sets* are exactly the keys it protects.
 ///
 /// Finally the whole `SBX_*` prefix, which is sbx's own control namespace rather than any one
 /// variable: everything [`overrides`] reads from the ambient environment lives under it, and so do
@@ -325,8 +315,8 @@ pub(crate) fn is_reserved_env_key(key: &str) -> bool {
                 | "BASH_ENV"
                 | "ENV"
                 // Interactive-shell code-exec hooks: bash runs `PROMPT_COMMAND` before each prompt
-                // and evaluates `$(...)` in `PS1`, so an untrusted `[env]` setting them would run
-                // code in the user's later Mode-A interactive `sbx run`, exactly like `BASH_ENV`/`ENV`.
+                // and evaluates `$(...)` in `PS1`, so setting one runs code in an interactive
+                // `sbx run`, exactly like `BASH_ENV`/`ENV`.
                 | "PROMPT_COMMAND"
                 | "PS1"
                 | "IFS"
@@ -337,8 +327,8 @@ pub(crate) fn is_reserved_env_key(key: &str) -> bool {
                 | "RESOLV_HOST_CONF"
                 | "HOSTALIASES"
                 // Interpreter pre-load hooks, the same shape as `BASH_ENV`/`ENV` above: each names
-                // a file the interpreter runs before the program, so an untrusted `[env]` setting
-                // one runs code in the user's later `sbx run` without needing a prompt or a shell
+                // a file the interpreter runs before the program, so setting
+                // one runs code without needing a prompt or a shell
                 // startup at all. `config/tasks.rs` already refuses these for a task; the reason
                 // it gives there — that the command is sbx's choice — holds here too.
                 | "NODE_OPTIONS"
@@ -429,8 +419,8 @@ pub(crate) fn is_reserved_env_key(key: &str) -> bool {
                 // that only outranks everything else while these stay unset: setting either points
                 // the lookup at a directory the project ships, whose `.desktop` then answers a
                 // sign-in click the *user* made. The cage's `--clearenv` and its three-name
-                // passthrough already keep the host's values out; what they do not cover is an
-                // untrusted `[env]`, which is this denylist's half of the same question.
+                // passthrough already keep the host's values out; what they do not cover is a
+                // project's `[env]`.
                 | "XDG_DATA_HOME"
                 | "XDG_CONFIG_HOME"
                 // curl's configuration directory, the first place curl looks for its `.curlrc`,
@@ -729,7 +719,7 @@ pub(crate) struct Resolved {
     /// the built-in default (`sandbox::binds::DEFAULT_ZONE`), which is a real zone and not
     /// an absence — the cage always carries the database and the `/etc/localtime` link. **Not a
     /// security field** (see [`schema::RawConfig::timezone`]): the value only tells the cage what
-    /// to display, and `[env] TZ` is already free, so gating it would buy nothing. Syntactically
+    /// to display. Syntactically
     /// validated here; the launcher checks the name against the provisioned database, since only it
     /// has one to check against. Baseline-only, like `egress_stats`: a zone belongs to the machine
     /// and the person, not to an app, so `[app.<name>]` carries no override.
@@ -1347,7 +1337,7 @@ impl Resolved {
         // No fatal — apply. Promote the (non-fatal) validation notes to the resolved warnings.
         self.warnings.extend(notes);
 
-        // `env` — a free field; upsert over the resolved set, stamping the override provenance.
+        // `env` — upsert over the resolved set, stamping the override provenance.
         apply_env(
             &mut self.env,
             Some((Provenance::Override, &mut self.env_layer)),
@@ -2184,9 +2174,9 @@ fn declared_vars_of(grant: &crate::plugins::SandboxGrant) -> String {
 /// the project's security-relevant fields by its trust verdict. Pure: the policy
 /// matrix is decided here from already-read inputs.
 ///
-/// Free fields (`env`) apply from any project, minus the reserved-key denylist for
-/// an untrusted one. Security fields (`binds`) apply only from a trusted project;
-/// an untrusted or since-changed project's binds are dropped with a warning.
+/// The free field (`timezone`) and the masks of `[fs]` apply from any project. Security fields
+/// (`env`, `binds`) apply only from a trusted project;
+/// an untrusted or since-changed project's are dropped with a warning.
 fn resolve(
     mut global: RawConfig,
     mut project: Option<(RawConfig, TrustState)>,
@@ -2676,8 +2666,7 @@ fn resolve(
             source: PROJECT_CONFIG,
         };
         warn_unknown_keys(&mut warnings, PROJECT_CONFIG, &proj, Heeded::by(trusted));
-        // `env` is a free field — applied from any project, minus the reserved-key
-        // denylist for an untrusted or changed one.
+        // `env` is a security field — honored only from a trusted project.
         apply_env(
             &mut env,
             Some((Provenance::Project, &mut env_layer)),
@@ -2941,11 +2930,9 @@ fn resolve(
                 |w, _| validate_gui(w, &mut refusals, PROJECT_CONFIG, &value),
             );
         }
-        // `timezone` is **not** a security field, so it applies whatever the project's verdict —
-        // the same treatment `[env]` gets, and for the same reason: the value travels one way (it
-        // tells the cage what to display, and reads nothing from the host), and a project can
-        // already set `TZ` through `[env]`, which is free. Gating this one would only leave the
-        // clock and the `/etc/localtime` link disagreeing.
+        // `timezone` is **not** a security field, so it applies whatever the project's verdict: the
+        // value travels one way (it tells the cage what to display, and reads nothing from the
+        // host), and names no program and no file.
         if let Some(value) = proj.timezone
             && let Some(zone) = validate_timezone(&mut warnings, PROJECT_CONFIG, value)
         {
@@ -4711,11 +4698,14 @@ fn warn_l4_l7_conflicts(network: &NetworkPolicy, warnings: &mut Vec<String>) {
     }
 }
 
-/// Fold a layer's environment into `out`: drop a malformed key, refuse a reserved
-/// key for want of trust when `untrusted` carries the project's verdict ([`refuse_untrusted`]; a
-/// layer that may set one passes `None`), refuse from any layer a key that chooses the project
-/// files a cage's mise reads ([`crate::sandbox::MISE_FILE_ENV_KEYS`]), and upsert the rest so a
-/// later layer overrides an earlier one at the same key.
+/// Fold a layer's environment into `out`: drop a malformed key, refuse from any layer a key that
+/// chooses the project files a cage's mise reads ([`crate::sandbox::MISE_FILE_ENV_KEYS`]), and
+/// upsert the rest so a later layer overrides an earlier one at the same key.
+///
+/// `untrusted` carries the verdict of a project that is not trusted, whose environment is held back
+/// whole and named in one line ([`refuse_untrusted`]); any other layer passes `None`. A variable
+/// chooses what a tool of the cage loads and runs under more names than a list can hold, one a tool
+/// reads its options from among them, so no name of such a project's is let through.
 fn apply_env(
     out: &mut Vec<(String, String)>,
     mut origin: Option<(Provenance, &mut BTreeMap<String, Provenance>)>,
@@ -4725,6 +4715,7 @@ fn apply_env(
     env: BTreeMap<String, String>,
     untrusted: Option<TrustState>,
 ) {
+    let mut held = Vec::new();
     for (key, val) in env {
         let label = folded.label(source, load::Folded::Env, &key);
         let source: &str = &label;
@@ -4743,13 +4734,8 @@ fn apply_env(
             ));
             continue;
         }
-        if let Some(state) = untrusted.filter(|_| is_reserved_env_key(&key)) {
-            refuse_untrusted(
-                warnings,
-                source,
-                &format!("reserved env key `{key}`"),
-                state,
-            );
+        if untrusted.is_some() {
+            held.push(format!("`{}`", crate::diag::visible(&key)));
             continue;
         }
         // Record the admitting layer at the upsert point — admission depends on the checks
@@ -4759,6 +4745,10 @@ fn apply_env(
             map.insert(key.clone(), *layer);
         }
         upsert(out, key, val);
+    }
+    if let Some(state) = untrusted.filter(|_| !held.is_empty()) {
+        let what = format!("`env` variable(s) {}", held.join(", "));
+        refuse_untrusted(warnings, source, &what, state);
     }
 }
 

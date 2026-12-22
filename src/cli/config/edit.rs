@@ -1465,7 +1465,7 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
 }
 
 /// Whether the config at `path` holds a field that applies only once the file is trusted
-/// ([`config::applies_untrusted`]), the keys of its `[env]` and `[fs]` asked one by one: each table
+/// ([`config::applies_untrusted`]), the keys of its `[fs]` asked one by one: the table
 /// applies whoever wrote it, and holds keys that are gated. A file that cannot be read or parsed
 /// holds none worth this note: the loader says what it makes of it. It is read through the safety
 /// gate ([`config::safety::read_safe_bytes`]), as the loader reads it, which refuses a FIFO rather
@@ -1477,13 +1477,12 @@ fn holds_security_fields(path: &Path) -> bool {
         .and_then(|text| text.parse::<toml::Table>().ok())
         .is_some_and(|table| {
             let gated = |segments: &[String]| !config::applies_untrusted(segments);
-            table.iter().any(|(key, value)| {
-                let by_key = ["env", "fs"].contains(&key.as_str());
-                match value.as_table().filter(|_| by_key) {
+            table.iter().any(
+                |(key, value)| match value.as_table().filter(|_| key == "fs") {
                     Some(held) => held.keys().any(|k| gated(&[key.clone(), k.clone()])),
                     None => gated(std::slice::from_ref(key)),
-                }
-            })
+                },
+            )
         })
 }
 
@@ -1659,9 +1658,9 @@ fn trust_note_applies(key: &str, ignored: bool) -> bool {
 /// is worth a note: every field but those [`config::applies_untrusted`] names.
 ///
 /// The key is taken apart as the write took it, quotes included ([`config::manage::split_key`]): an
-/// app name carrying a `.` is one quoted segment (`app."my.app".env.FOO`), and splitting on every
-/// dot would mistake that app's free `env` table for a gated field, sending the user to bless a
-/// whole file to fix a variable that already applies. A key that cannot be taken apart is reported
+/// app name carrying a `.` is one quoted segment (`app."my.app".fs.deny`), and splitting on every
+/// dot would mistake that app's masks for a gated field, sending the user to bless a
+/// whole file to fix a mask that already applies. A key that cannot be taken apart is reported
 /// as gated, the answer that over-reports rather than under-reports.
 fn is_security_key(key: &str) -> bool {
     !config::manage::split_key(key).is_ok_and(|segments| config::applies_untrusted(&segments))
@@ -2062,30 +2061,28 @@ mod tests {
     fn the_trust_note_is_left_out_for_a_key_the_load_ignores() {
         assert!(trust_note_applies("network.mode", false));
         assert!(!trust_note_applies("network.alow", true));
-        assert!(!trust_note_applies("env.FOO", false));
+        assert!(trust_note_applies("env.FOO", false));
+        assert!(!trust_note_applies("timezone", false));
     }
 
-    /// A file is said to hold fields that wait for trust only when it holds one: masks and free
-    /// values apply as they are, and one gated key of `[fs]` beside them is enough.
+    /// A file is said to hold fields that wait for trust only when it holds one: masks and the
+    /// clock apply as they are, and one gated key of `[fs]` beside them is enough.
     #[test]
     fn a_file_of_free_fields_holds_no_security_field() {
         let tmp = crate::testutil::TmpDir::new();
         let path = tmp.path().join("c.toml");
         for (text, holds) in [
-            (
-                "timezone = \"UTC\"\n[env]\nA = \"b\"\n[fs]\ndeny = [\".env\"]\n",
-                false,
-            ),
+            ("timezone = \"UTC\"\n[fs]\ndeny = [\".env\"]\n", false),
             ("[fs]\ndeny = [\".env\"]\nscan_max_kb = 64\n", true),
             ("[fs]\ngit_writable = true\n", true),
-            ("[env]\nA = \"b\"\nLD_PRELOAD = \"/x\"\n", true),
+            ("[env]\nA = \"b\"\n", true),
             (
                 "[fs]\ndeny = [\".env\"]\n[network]\nmode = \"none\"\n",
                 true,
             ),
             ("fs = 1\n", false),
             ("[network]\n", true),
-            ("[fs]\n[env]\n", false),
+            ("[fs]\n", false),
             ("\"fs.deny\" = 1\n", true),
         ] {
             std::fs::write(&path, text).unwrap();
@@ -2106,8 +2103,9 @@ mod tests {
         }
         for key in [
             "fs.scan_max_kb",
-            "env.LD_PRELOAD",
-            "app.demo-app.env.PATH",
+            "env",
+            "env.FOO",
+            "app.demo-app.env.FOO",
             "app.demo-app.fs.git_writable",
             "app.demo-app.timezone",
             "fsx",
@@ -2116,10 +2114,6 @@ mod tests {
         ] {
             assert!(is_security_key(key), "{key}");
         }
-        // the free `env` table — baseline and per-app — is not gated
-        assert!(!is_security_key("env.FOO"));
-        assert!(!is_security_key("env"));
-        assert!(!is_security_key("app.demo-app.env.FOO"));
         // everything else is a security field, including an app's own security overlay
         assert!(is_security_key("binds"));
         assert!(is_security_key("network"));
@@ -2135,17 +2129,17 @@ mod tests {
     fn is_security_key_reads_a_quoted_app_name_as_one_segment() {
         // An app name may carry a `.` — the loader accepts one and `sbx net allow -a my.app` writes
         // one — and it is then addressed as a quoted segment. Splitting the key on every dot walked
-        // straight through the quotes, so `app."my.app".env.FOO` had `app"` where the `env` table
-        // should be and the write was answered with a note calling a free variable a security
+        // straight through the quotes, so `app."my.app".fs.deny` had `app"` where the `fs` table
+        // should be and the write was answered with a note calling a mask a security
         // field, sending the user to bless the whole file to fix something already in effect.
-        assert!(!is_security_key("app.\"my.app\".env.FOO"));
-        assert!(!is_security_key("app.'my.app'.env"));
+        assert!(!is_security_key("app.\"my.app\".fs.deny"));
+        assert!(!is_security_key("app.'my.app'.fs"));
         // The quoting must not swallow the field either: the same app's gated fields stay gated.
         assert!(is_security_key("app.\"my.app\".network"));
         assert!(is_security_key("app.\"my.app\".cmd"));
         // A key whose quote never closed is not one any write accepted; report it gated, the answer
         // that over-reports rather than under-reports.
-        assert!(is_security_key("app.\"my.app.env.FOO"));
+        assert!(is_security_key("app.\"my.app.fs.deny"));
     }
 
     /// A layer whose presence cannot be read is named with the error, not marked absent.

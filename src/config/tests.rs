@@ -1270,7 +1270,7 @@ fn an_app_layers_global_under_project_overriding_the_command_and_unioning_fields
         app.cmd,
         vec!["demo-app".to_string(), "--resume".to_string()]
     );
-    // Free env is unioned across both layers.
+    // The env is unioned across both layers.
     assert!(app.env.iter().any(|(k, v)| k == "BASE" && v == "g"));
     assert!(app.env.iter().any(|(k, v)| k == "EXTRA" && v == "p"));
     // The global package is carried, trusted by location.
@@ -1282,7 +1282,7 @@ fn an_app_layers_global_under_project_overriding_the_command_and_unioning_fields
 }
 
 #[test]
-fn an_untrusted_project_apps_security_fields_drop_but_env_packages_and_command_survive() {
+fn an_untrusted_project_apps_security_fields_drop_but_packages_and_command_survive() {
     let project = raw_with_app(
         "probe",
         raw_app(
@@ -1298,10 +1298,9 @@ fn an_untrusted_project_apps_security_fields_drop_but_env_packages_and_command_s
     // Security fields drop under an untrusted project.
     assert!(app.binds.is_empty(), "binds must drop");
     assert!(app.network.is_none(), "network must drop");
-    // Free fields and the command survive; the package is carried, stamped untrusted, for
-    // the launcher to weigh.
+    assert!(app.env.is_empty(), "env must drop");
+    // The command survives; the package is carried, stamped untrusted, for the launcher to weigh.
     assert_eq!(app.cmd, vec!["id".to_string()]);
-    assert!(app.env.iter().any(|(k, _)| k == "OK"));
     assert!(
         app.packages
             .iter()
@@ -4978,21 +4977,26 @@ fn an_override_bind_inside_the_project_is_named() {
 }
 
 #[test]
-fn an_untrusted_project_keeps_free_env_but_drops_binds() {
+fn an_untrusted_project_keeps_its_clock_but_drops_env_and_binds() {
     let r = resolve_no_plugins(
         RawConfig::default(),
         Some((
-            raw(&[("PROJVAR", "v")], &["/etc/ssh"]),
+            RawConfig {
+                timezone: Some("Asia/Tokyo".into()),
+                ..raw(&[("PROJVAR", "v")], &["/etc/ssh"])
+            },
             TrustState::Untrusted,
         )),
     );
-    // the free env field still applies
-    assert_eq!(get(&r.env, "PROJVAR"), Some("v"));
-    // the security bind is dropped, with a first-approval hint
-    assert!(r.binds.is_empty());
-    assert_eq!(r.warnings.len(), 1);
-    assert!(r.warnings[0].contains("untrusted"));
-    assert!(r.warnings[0].contains("run `sbx trust`"));
+    // the free field still applies
+    assert_eq!(r.timezone.as_deref(), Some("Asia/Tokyo"));
+    // the variable and the bind are dropped, each with a first-approval hint
+    assert!(r.env.is_empty() && r.binds.is_empty());
+    assert_eq!(r.warnings.len(), 2);
+    for warning in &r.warnings {
+        assert!(warning.contains("untrusted"), "{warning}");
+        assert!(warning.contains("run `sbx trust`"), "{warning}");
+    }
 }
 
 #[test]
@@ -5760,14 +5764,15 @@ fn an_unknown_bind_mode_hints_a_case_variant() {
     assert_eq!(bind_mode(Some("rw")), (true, None));
 }
 
-/// A reserved `env` key is dropped for want of trust, from a project's own table and from an app's,
-/// and said with the reason and the remedy every other field held back is given: the launch
-/// announces it as one of them. A key that is not reserved is applied, and every key is once the
-/// project is trusted.
+/// The `env` of a project is held back whole for want of trust, from its own table and from an
+/// app's, in one line that names each variable and no value, with the reason and the remedy every
+/// other field held back is given: the launch announces it as one of them. `RIPGREP_CONFIG_PATH` is
+/// why no name is let through: the file it names has `rg` run a program, and the name is on no
+/// list. Every variable is applied once the project is trusted.
 #[test]
-fn an_untrusted_project_cannot_set_reserved_env_keys() {
-    let env = "[env]\nLD_PRELOAD = \"/tmp/evil.so\"\nPATH = \"/tmp/bin\"\n\
-               BASH_ENV = \"/tmp/rc\"\nSAFE = \"ok\"\n";
+fn an_untrusted_project_sets_no_variable() {
+    let env = "[env]\nLD_PRELOAD = \"/tmp/evil.so\"\nRIPGREP_CONFIG_PATH = \"/tmp/evil.rc\"\n\
+               \"A\\u202eB\" = \"/tmp/evil\"\nSAFE = \"/tmp/evil\"\n";
     let text = format!(
         "{env}[app.my]\ncmd = \"x\"\n{}",
         env.replace("[env]", "[app.my.env]")
@@ -5786,10 +5791,14 @@ fn an_untrusted_project_cannot_set_reserved_env_keys() {
             (PROJECT_CONFIG, &r.env, &r.warnings),
             (".sbx.toml [app.my]", &app.env, &app.warnings),
         ] {
-            assert_eq!(env, &[("SAFE".to_string(), "ok".to_string())], "{source}");
-            let wanted = ["BASH_ENV", "LD_PRELOAD", "PATH"]
-                .map(|key| format!("{source}: ignoring reserved env key `{key}` ({reason})"));
-            assert_eq!(warnings, &wanted);
+            assert!(env.is_empty(), "{source}: {env:?}");
+            assert_eq!(
+                warnings,
+                &[format!(
+                    "{source}: ignoring `env` variable(s) `A\\u{{202e}}B`, `LD_PRELOAD`, \
+                     `RIPGREP_CONFIG_PATH`, `SAFE` ({reason})"
+                )]
+            );
             assert!(warnings.iter().all(|w| super::is_trust_drop(w)), "{source}");
         }
     }
@@ -5805,12 +5814,11 @@ fn an_untrusted_project_cannot_set_reserved_env_keys() {
 /// The three routes to running code that do not name a startup file: a command the tool runs, a
 /// search path an interpreter imports from, and a runtime that loads an agent from its options.
 ///
-/// Each is the same hole `BASH_ENV` is, reached by a different mechanism, so an untrusted `[env]`
-/// sets none of them: `GIT_SSH_COMMAND` runs at the first `git fetch`, which is the ordinary shape
-/// of the work a cage is stood up for, and a search path is answered before the program's first
-/// line.
+/// Each is the same hole `BASH_ENV` is, reached by a different mechanism, so each is reserved like
+/// it: `GIT_SSH_COMMAND` runs at the first `git fetch`, which is the ordinary shape of the work a
+/// cage is stood up for, and a search path is answered before the program's first line.
 #[test]
-fn an_untrusted_project_cannot_set_a_key_that_runs_code_without_naming_a_startup_file() {
+fn a_key_that_runs_code_without_naming_a_startup_file_is_reserved() {
     let keys = [
         // A command the tool runs.
         "GIT_SSH_COMMAND",
@@ -5850,21 +5858,11 @@ fn an_untrusted_project_cannot_set_a_key_that_runs_code_without_naming_a_startup
         // that list is file-valued by construction.
         "SSL_CERT_DIR",
     ];
-    for key in keys {
-        let r = resolve_no_plugins(
-            RawConfig::default(),
-            Some((
-                raw(&[(key, "/tmp/attacker"), ("SAFE", "ok")], &[]),
-                TrustState::Untrusted,
-            )),
-        );
-        assert_eq!(
-            get(&r.env, key),
-            None,
-            "`{key}` reaches the cage from an untrusted project"
-        );
-        assert_eq!(get(&r.env, "SAFE"), Some("ok"), "for {key}");
-    }
+    let unreserved: Vec<&str> = keys
+        .into_iter()
+        .filter(|key| !is_reserved_env_key(key))
+        .collect();
+    assert_eq!(unreserved, Vec::<&str>::new());
 }
 
 /// The same keys stay settable by a **trusted** project: the gate is about an untrusted layer, and
@@ -5931,8 +5929,7 @@ fn reserved_key_predicate_covers_the_ld_family_and_startup_hooks() {
         "GLIBC_TUNABLES",
         "NLSPATH",
         "HOSTALIASES",
-        // GPU driver-load paths (mesa `dlopen`s a `.so` from these): an untrusted `[env]` must
-        // not aim a trusted GPU-enabled app's mesa at an attacker library — code-load, like `LD_*`.
+        // GPU driver-load paths (mesa `dlopen`s a `.so` from these): code-load, like `LD_*`.
         "LIBGL_DRIVERS_PATH",
         "GBM_BACKENDS_PATH",
         "__EGL_VENDOR_LIBRARY_DIRS",
@@ -10569,8 +10566,8 @@ fn zoned(zone: &str) -> RawConfig {
 fn the_timezone_layers_from_any_source_and_a_bad_name_leaves_the_zone_in_effect() {
     // `timezone` is a **free** field, so this asserts the property the security postures beside it
     // do NOT have: an *untrusted* project's zone applies. The reason is in the schema — the value
-    // reads nothing from the host, and `[env] TZ` is already free — so a future gate on this field
-    // has to break this test deliberately.
+    // reads nothing from the host — so a future gate on this field has to break this test
+    // deliberately.
     let r = resolve_no_plugins(zoned("Europe/Paris"), None);
     assert_eq!(r.timezone.as_deref(), Some("Europe/Paris"));
     assert_eq!(r.timezone_origin, Provenance::Global);
@@ -14460,7 +14457,7 @@ fn a_warning_is_a_trust_drop_by_its_close_not_by_a_value_it_quotes() {
         for field in [
             "bind(s)",
             "`gpu` posture",
-            "env key `PATH`",
+            "`env` variable(s) `PATH`",
             "`[broker.*]`",
             "`[plugin.*]`",
         ] {
@@ -14898,8 +14895,6 @@ fn a_trusted_apps_field_lands_in_its_own_slot_and_moves_no_other() {
 fn a_field_is_called_free_exactly_where_an_untrusted_project_applies_it() {
     for (key, value) in [
         ("env.FOO", "\"v\""),
-        ("env.LD_PRELOAD", "\"/x\""),
-        ("app.my.env.PATH", "\"/x\""),
         ("timezone", "\"UTC\""),
         ("fs.deny", "[\".env\"]"),
         ("fs.readonly", "[\"a\"]"),

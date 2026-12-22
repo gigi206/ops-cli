@@ -25,8 +25,8 @@ sbx untrust path/to/.sbx.toml
 ```
 
 After `untrust`, the project's [security fields](../concepts/trust#free-fields-vs-security-fields)
-(binds, network, secrets, packages, …) are dropped from a launch; the free `env` and
-`timezone` fields still apply, and so does `[fs]`, which can only close a path.
+(`env`, binds, network, secrets, packages, …) are dropped from a launch; the free
+`timezone` field still applies, and so does `[fs]`, which can only close a path.
 Re-approve with [`sbx trust`](trust).
 
 Three answers change nothing and exit 0. A file [trusted by location](../concepts/trust#trusted-by-location-vs-trusted-by-content)

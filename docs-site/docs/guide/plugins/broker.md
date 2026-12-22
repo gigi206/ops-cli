@@ -55,9 +55,9 @@ launch:
   `cage_env` to it. A protocol whose clients compute the path themselves says so
   with `at_host_path`, and the socket is then stood at the address of the resource
   it fences: the one the config named, still never one the manifest chose.
-- **`cage_env` and `cage_env_dir` pass the reserved-key barrier** an untrusted
-  project's `[env]` meets. A broker points a client at its socket; names like
-  `LD_PRELOAD` or `PATH` load code in the cage instead. The variables sbx sets
+- **`cage_env` and `cage_env_dir` may take none of the
+  [reserved names](../configuration/env#the-reserved-names).** A broker points a client at its
+  socket; names like `LD_PRELOAD` or `PATH` load code in the cage instead. The variables sbx sets
   itself to point the cage at a channel of its own are refused too
   (`SSH_AUTH_SOCK`, `PULSE_SERVER`, `DBUS_SESSION_BUS_ADDRESS`, `WAYLAND_DISPLAY`,
   `XDG_RUNTIME_DIR`): a broker that took one would stand in for that channel.

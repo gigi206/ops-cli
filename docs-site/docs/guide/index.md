@@ -127,7 +127,7 @@ navbar entry: they are for looking things up, not reading through.
 ## Configuration (`.sbx.toml`)
 
 - [Configuration overview](configuration/): layering, the trust gate, free vs security fields.
-- [`env`](configuration/env): extra environment variables (a free field).
+- [`env`](configuration/env): extra environment variables.
 - [`timezone`](configuration/timezone): the cage's clock (a free field).
 - [`binds`](configuration/binds): extra host paths, read-only or read-write.
 - [`packages`](configuration/packages): tools by backend: `nix:` / `mise:` / `flake:`, and the

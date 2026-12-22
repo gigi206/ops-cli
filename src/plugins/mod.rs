@@ -3175,8 +3175,8 @@ mod tests {
         }
     }
 
-    /// The reserved-key barrier is the config layer's own, not a copy of it: a name that loads
-    /// code in the cage is refused here exactly as an untrusted project's `[env]` is.
+    /// The reserved-key barrier is the config layer's own list, not a copy of it: a name that loads
+    /// code in the cage is refused here.
     #[test]
     fn a_broker_may_not_point_a_code_loading_variable_at_its_socket() {
         let root = crate::testutil::TmpDir::new();

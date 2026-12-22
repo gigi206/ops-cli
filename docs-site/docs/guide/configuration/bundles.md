@@ -151,8 +151,8 @@ provision = ["bash", "-c", "[ -e \"$HOME/.local/bin/tool\" ] && [ -z \"${SBX_UPG
 
 The app's command never runs during a roll: the install is the point. A step that ignores
 the variable simply reports as up to date, which is honest, nothing moved. `SBX_UPGRADE`
-is set by sbx, so it is a reserved environment key: an untrusted project cannot raise it
-and turn every launch into a re-download.
+is set by sbx, and an untrusted project cannot raise it and turn every launch into a
+re-download, since none of its [`env`](env) applies.
 
 `sbx upgrade all` runs these steps too, and the difference is `SBX_UPGRADE`. Under `all`
 it is **not** set, so each step's own guard decides: one that compares the upstream release

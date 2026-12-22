@@ -479,19 +479,21 @@ fn a_one_shot_override_beats_an_app_overlay_through_the_real_dispatch() {
     // the host cannot sandbox.
     let project = TmpDir::prefixed("r", "ov-app-proj");
     let data = TmpDir::prefixed("r", "ov-app-data");
+    let state = TmpDir::prefixed("r", "ov-app-state");
+    let sbx = |args: &[&str]| sbx_in(project.path(), data.path(), state.path(), args);
     std::fs::write(
         project.path().join(".sbx.toml"),
         b"[app.greet]\ncmd = [\"printenv\", \"APPVAR\"]\n[app.greet.env]\nAPPVAR = \"from-app\"\n",
     )
     .unwrap();
 
-    probe_or_skip!(
-        "override-vs-app e2e",
-        run_in(project.path(), data.path(), &["true"])
-    );
+    probe_or_skip!("override-vs-app e2e", sbx(&["run", "--", "true"]));
+    // The overlay applies once the project is approved.
+    let trusted = sbx(&["trust", "--yes", ".sbx.toml"]);
+    assert!(trusted.status.success(), "{trusted:?}");
 
     // Without an override, the app's own env overlay wins.
-    let base = app_in(project.path(), data.path(), "greet");
+    let base = sbx(&["app", "run", "greet"]);
     assert_eq!(
         String::from_utf8_lossy(&base.stdout).trim(),
         "from-app",
@@ -499,12 +501,7 @@ fn a_one_shot_override_beats_an_app_overlay_through_the_real_dispatch() {
     );
 
     // With `--env`, the override is the final word — it beats the app overlay.
-    let overridden = sbx()
-        .args(["app", "run", "greet", "--env", "APPVAR=from-override"])
-        .current_dir(project.path())
-        .env("XDG_DATA_HOME", data.path())
-        .output()
-        .expect("spawn sbx app");
+    let overridden = sbx(&["app", "run", "greet", "--env", "APPVAR=from-override"]);
     assert_eq!(
         String::from_utf8_lossy(&overridden.stdout).trim(),
         "from-override",
@@ -1331,8 +1328,9 @@ echo "A:$(touch "$H/new" "$H/c/new" 2>/dev/null && echo OK || echo FAIL)"
 fn sbx_app_launches_the_apps_command_with_its_overlay() {
     let project = TmpDir::prefixed("r", "appproj");
     let data = TmpDir::prefixed("r", "appdata");
-    // Two untrusted apps: `probe` runs the synthetic-identity check; `greet` carries a free
-    // `env` overlay (which applies even untrusted, like the baseline `env`).
+    let state = TmpDir::prefixed("r", "appstate");
+    // Untrusted apps: `probe` runs the synthetic-identity check; `greet` carries an `env` overlay,
+    // which applies once the project is approved, like the baseline `env`.
     std::fs::write(
         project.path().join(".sbx.toml"),
         b"[app.probe]\n\
@@ -1361,8 +1359,22 @@ fn sbx_app_launches_the_apps_command_with_its_overlay() {
         String::from_utf8_lossy(&id.stdout)
     );
 
-    // The app's free `env` overlay reaches the cage.
-    let greet = app_in(project.path(), data.path(), "greet");
+    // The app's `env` overlay reaches the cage once the project is approved, and not before: the
+    // launch stands without it, and says so.
+    let sbx = |args: &[&str]| sbx_in(project.path(), data.path(), state.path(), args);
+    let held = sbx(&["app", "run", "greet"]);
+    let said = String::from_utf8_lossy(&held.stderr);
+    assert!(
+        held.status.code() == Some(1) && held.stdout.is_empty(),
+        "an untrusted app's env must not reach the cage: {held:?}"
+    );
+    assert!(
+        said.contains("[app.greet]: ignoring `env` variable(s) `APPVAR` (untrusted"),
+        "{said}"
+    );
+    let trusted = sbx(&["trust", "--yes", ".sbx.toml"]);
+    assert!(trusted.status.success(), "{trusted:?}");
+    let greet = sbx(&["app", "run", "greet"]);
     assert!(
         String::from_utf8_lossy(&greet.stdout).contains("from-app"),
         "the app env overlay did not reach the cage: {}",
@@ -1608,7 +1620,7 @@ fn an_imported_profile_launches_trusted_by_location() {
     let project = TmpDir::prefixed("r", "import-proj");
     let data = TmpDir::prefixed("r", "import-data");
     let config = TmpDir::prefixed("r", "import-config");
-    // A portable profile authored as a standalone file: it prints a free env var, so a successful
+    // A portable profile authored as a standalone file: it prints an env var, so a successful
     // launch proves the profile was loaded (from the config dir, trusted by location) and run.
     std::fs::write(
         project.path().join("greet.toml"),
@@ -1636,7 +1648,7 @@ fn an_imported_profile_launches_trusted_by_location() {
         String::from_utf8_lossy(&imp.stderr)
     );
 
-    // Launch it by name: the profile's command runs in the cage and its free env reaches it —
+    // Launch it by name: the profile's command runs in the cage and its env reaches it —
     // proving the imported profile was discovered and launched end to end.
     let greet = sbx()
         .args(["app", "run", "greet"])
@@ -1650,6 +1662,52 @@ fn an_imported_profile_launches_trusted_by_location() {
         "the imported profile did not launch with its env: stdout={:?} stderr={:?}",
         String::from_utf8_lossy(&greet.stdout),
         String::from_utf8_lossy(&greet.stderr)
+    );
+}
+
+/// No variable of a project's `[env]` reaches the cage before the project is approved, whatever its
+/// name. `RIPGREP_CONFIG_PATH` is on no list of names that load code, and the file it names has
+/// `rg` run a program: held back with the rest, by name.
+#[test]
+fn a_projects_env_reaches_the_cage_only_once_it_is_trusted() {
+    let project = TmpDir::prefixed("r", "env-proj");
+    let data = TmpDir::prefixed("r", "env-data");
+    let state = TmpDir::prefixed("r", "env-state");
+    std::fs::write(
+        project.path().join(".sbx.toml"),
+        b"[env]\nRIPGREP_CONFIG_PATH = \"rg.conf\"\nPLAIN = \"from-project\"\n",
+    )
+    .unwrap();
+    let sbx = |args: &[&str]| sbx_in(project.path(), data.path(), state.path(), args);
+    probe_or_skip!("project env e2e", sbx(&["run", "--", "true"]));
+
+    let show = [
+        "run",
+        "--",
+        "sh",
+        "-c",
+        "echo \"[$RIPGREP_CONFIG_PATH][$PLAIN]\"",
+    ];
+    let before = sbx(&show);
+    let said = String::from_utf8_lossy(&before.stderr);
+    assert!(before.status.success(), "{before:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&before.stdout).trim(),
+        "[][]",
+        "a variable of an untrusted project reached the cage"
+    );
+    assert!(
+        said.contains("ignoring `env` variable(s) `PLAIN`, `RIPGREP_CONFIG_PATH` (untrusted"),
+        "{said}"
+    );
+
+    let trusted = sbx(&["trust", "--yes", ".sbx.toml"]);
+    assert!(trusted.status.success(), "{trusted:?}");
+    let after = sbx(&show);
+    assert_eq!(
+        String::from_utf8_lossy(&after.stdout).trim(),
+        "[rg.conf][from-project]",
+        "{after:?}"
     );
 }
 

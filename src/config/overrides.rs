@@ -616,7 +616,8 @@ fn declares_net_groups(raw: &RawConfig) -> bool {
 
 /// Push a notice for each **security** field whose value the environment (either the `SBX_CONFIG`
 /// blob or an `SBX_*` typed variable) contributed — so a stale ambient variable cannot silently
-/// change a launch's posture without a word. `env` is a *free* field (folded without a notice).
+/// change a launch's posture without a word. `env` is folded without a notice: an ambient
+/// `SBX_ENV_<name>` names the one variable it sets.
 ///
 /// A replaced (scalar) field is environment-sourced when the CLI did not set it but the environment
 /// did; a unioned (collection) field is noted whenever the environment contributed any entry, since
@@ -669,7 +670,7 @@ fn push_env_source_notices(env_side: &RawConfig, cli_side: &RawConfig, notices: 
         observe,
         open,
         service,
-        // `env` is a *free* field: folded without a notice, as this function's own doc says.
+        // `env` is folded without a notice, as this function's own doc says.
         env: _,
         // Not a security field: what clock the cage reads changes no boundary.
         timezone: _,
@@ -2128,7 +2129,7 @@ mod tests {
                 "an ambient `{field}` must be named: {said}"
             );
         }
-        // `env` stays free and the clock stays unremarkable — noticing those would be noise.
+        // A variable and the clock stay unremarkable — noticing those would be noise.
         let quiet = ambient(AmbientOverrides {
             config: Some("timezone = \"UTC\"\n[env]\nK = \"1\"\n".into()),
             ..Default::default()
@@ -2136,7 +2137,7 @@ mod tests {
         .unwrap();
         assert!(
             quiet.notices().is_empty(),
-            "a free field is folded without a word: {:?}",
+            "both are folded without a word: {:?}",
             quiet.notices()
         );
     }
@@ -2163,7 +2164,7 @@ mod tests {
         );
         assert_eq!(ov.raw.env.get("ONLY_SBX").map(String::as_str), Some("o"));
         assert_eq!(ov.raw.env.get("ONLY_CFG").map(String::as_str), Some("c"));
-        assert!(ov.notices().is_empty(), "env is free — no notice");
+        assert!(ov.notices().is_empty(), "env is folded without a notice");
     }
 
     #[test]

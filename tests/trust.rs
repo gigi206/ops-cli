@@ -775,8 +775,7 @@ fn a_write_the_load_ignores_is_not_said_to_wait_for_trust() {
         ("gpu = true\n", "set", "network.alow", "x", true),
         ("gpu = true\n", "add", "seccomp.allow", "ptrace", true),
         ("gpu = true\n", "set", "timezone", "UTC", false),
-        ("gpu = true\n", "set", "env.FOO", "1", false),
-        ("gpu = true\n", "set", "env.LD_PRELOAD", "/x", true),
+        ("gpu = true\n", "set", "env.FOO", "1", true),
         ("gpu = true\n", "add", "fs.deny", ".env", false),
         ("gpu = true\n", "add", "fs.readonly", "a", false),
         ("gpu = true\n", "set", "fs.scan_max_kb", "64", true),
@@ -1372,8 +1371,8 @@ fn a_file_no_launch_reads_a_marker_for_has_no_trust_recorded() {
     let (ok, said) = run(&[
         o("config"),
         o("set"),
-        o("env.A"),
-        o("1"),
+        o("timezone"),
+        o("UTC"),
         o("-c"),
         o("other.toml"),
     ]);

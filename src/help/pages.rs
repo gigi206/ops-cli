@@ -1667,8 +1667,8 @@ pub(super) const PAGES: &[Page] = &[
             nor does one to a file either of them links to, which -c writes as that entry. No\n\
             trust is recorded for any other -c file not named .sbx.toml, since a launch reads a\n\
             marker only for a project's .sbx.toml: a write there says so, and --trust records\n\
-            nothing. A free env value needs no trust. Array and table fields (binds, an\n\
-            allowlist, secrets, apps) are edited with `sbx config edit`.",
+            nothing. A timezone and a mask of [fs] need no trust. Array and table fields\n\
+            (binds, an allowlist, secrets, apps) are edited with `sbx config edit`.",
     },
     Page {
         path: &["config", "add"],

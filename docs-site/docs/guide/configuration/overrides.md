@@ -414,7 +414,8 @@ Every field an override carries is either noticed or deliberately not, and the t
 lists are exhaustive: `nixpkgs`, `network`, `gui`, `proc`, `notify`, `gpu`, `audio`,
 `dbus`, `secret`, `redact`, `observe`, `allow_insecure_http`, `fs`, `binds`, `packages`,
 `limits`, `forward`, `seccomp`, `devices`, `ssh_agent`, `open` and `service` are
-named; `env` is free (folded without a word) and `timezone` is not a security field.
+named; `env` is folded without a word, since each `SBX_ENV_<KEY>` names the variable it sets,
+and `timezone` is not a security field.
 
 ## What `sbx config show` reflects
 

@@ -1,6 +1,6 @@
 ---
 sidebar_label: "env"
-description: "Extra environment variables for the cage, and the reserved keys no project may set."
+description: "Extra environment variables for the cage, which a project sets once it is trusted, and the names sbx trust marks."
 ---
 
 # `env`: environment variables
@@ -13,10 +13,18 @@ RUST_LOG   = "info"
 MY_SETTING = "value"
 ```
 
-`env` is a **free** field: it applies even from an **untrusted** project (minus
-a reserved-key denylist, below). An untrusted project setting a variable can only
-affect the process inside its own cage, so it is not gated. The other free field is
-[`timezone`](timezone).
+`env` is a **security** field: it applies from the global config, an app profile, or a
+project you have [trusted](../concepts/trust). An untrusted project sets no variable. Its
+table is held back whole, with one warning that names each variable and no value:
+
+```
+sbx: warning: .sbx.toml: ignoring `env` variable(s) `MY_SETTING`, `RUST_LOG` (untrusted — run `sbx trust`)
+```
+
+A variable chooses what a tool of the cage loads and runs, under more names than any list
+holds: `RIPGREP_CONFIG_PATH`, for one, names a file whose options have `rg` start a program.
+That is why no name is let through, the harmless ones included. [`timezone`](timezone) is the
+one free field, and says what clock the cage reads without a variable.
 
 See also: [The trust gate](../concepts/trust) · [Configuration overview](../configuration/) · [One-shot overrides](overrides).
 
@@ -32,9 +40,7 @@ Inside the cage, environment values are layered:
 structural (set by sbx)  <  passthrough (TERM/LANG/LC_ALL)  <  sbx-injected  <  config env
 ```
 
-So a trusted config `env` value wins over `sbx`'s own structural defaults. (An
-untrusted config's `env` has already lost its reserved keys, see below, so it
-cannot override those.) An app's `[app.<name>.env]` overlays the baseline `env`, the
+So a config's `env` value wins over `sbx`'s own structural defaults. An app's `[app.<name>.env]` overlays the baseline `env`, the
 app winning on a key collision. Two list keys are kept rather than replaced. Under `audio = true`,
 a `PYTHONPATH` the config sets keeps the directory of sbx's audio shim in front of its entries
 (see [Audio](audio)). An `LD_LIBRARY_PATH` it sets keeps its own directories first and the ones
@@ -60,12 +66,15 @@ therefore outranks the [`timezone`](timezone) field, and a name the zone databas
 warns and leaves the cage on `UTC`. The field is the clearer way to say it; this is what happens
 when a config says it through `env` instead.
 
-## The reserved-key denylist (untrusted only)
+## The reserved names
 
-From an **untrusted** project, `env` keys that could subvert your later interactive
-sessions are dropped, each with a warning that names `sbx trust`, like any other field
-held back for want of trust. The denylist is the glibc `AT_SECURE` loader-control set plus a
-few structural keys:
+Some names are known to choose what the cage's programs load, run or reach. A config that
+applies may set them all the same: overriding `PATH` or `LD_PRELOAD` harms only the cage it
+is written for. Two readers treat them apart. [`sbx trust`](../cli/trust) lists every variable
+a project's approval lets apply and marks one of these with `!`, so it stands out before you
+approve it. And a [broker plugin](../plugins/broker) may not ask for one in its `cage_env`: it
+points a client at its socket, and has nothing to load. The list is the glibc `AT_SECURE`
+loader-control set plus a few structural names:
 
 - Loader control: `LD_*` (e.g. `LD_PRELOAD`, `LD_LIBRARY_PATH`), `NIX_LD` and every
   `NIX_LD_*` name (`NIX_LD_LIBRARY_PATH`, and the per-system `NIX_LD_x86_64_linux` and
@@ -75,8 +84,8 @@ few structural keys:
   `PROMPT_COMMAND` and `PS1` (bash evaluates `$(...)` in both before each prompt).
 - Exported shell functions, whole: anything starting with `BASH_FUNC_`. Bash runs a
   `BASH_FUNC_<name>%%` definition when it starts, which is `BASH_ENV`'s hole without
-  the file. A prefix rather than a name at a time, because the name half is the
-  project's to spell.
+  the file. A prefix rather than a name at a time, because the name half is anyone's to
+  spell.
 - Interpreter pre-load hooks: `NODE_OPTIONS`, `PYTHONSTARTUP`, `PERL5OPT`, `RUBYOPT`.
   Each names a file its interpreter runs before the program, so setting one runs code
   in your later `sbx run` without needing a shell startup at all.
@@ -102,8 +111,8 @@ few structural keys:
   `GST_PLUGIN_SYSTEM_PATH_1_0`, `GST_PLUGIN_PATH`, `ALSA_PLUGIN_DIR`, `GTK_MODULES`,
   `GTK_PATH`, `QT_PLUGIN_PATH`, alongside the GPU driver paths below. `sbx` sets these
   for a cage with audio or a GUI, and a project's `[env]` has the last word over the
-  layer that set them, so an untrusted one could aim a trusted app at a library in the
-  project tree. `XDG_DATA_DIRS` stays free: what is found through it is data.
+  layer that set them, so one can aim an app of yours at a library in the
+  project tree. `XDG_DATA_DIRS` is not one of them: what is found through it is data.
 - OpenSSL's configuration file, `OPENSSL_CONF`. A provider entry in it names a module
   OpenSSL loads, and the curl and git of the base userland read it at their first https
   connection, whatever the connection then does.
@@ -136,7 +145,7 @@ few structural keys:
   locations the XDG lookup prefers, and that only outranks everything else while these
   stay unset. Setting either points the lookup at a directory the project ships, whose
   `.desktop` would then answer a sign-in click you made. The rest of the `XDG_*` family
-  stays free: they are data paths whose worst case is the cage sabotaging its own
+  is not reserved: they are data paths whose worst case is the cage sabotaging its own
   lookup.
 - curl's configuration directory, `CURL_HOME`, the first place curl looks for its
   `.curlrc`, ahead of `XDG_CONFIG_HOME` and `HOME`. A `.curlrc` carries any option of
@@ -149,7 +158,7 @@ few structural keys:
 - CA-bundle keys, matched case-insensitively: `NIX_SSL_CERT_FILE`, `SSL_CERT_FILE`,
   `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`,
   `PIP_CERT`, `npm_config_cafile` (a nonstandard tool reading a lowercase variant must
-  not slip a swapped CA past the gate).
+  not slip a swapped CA past the list).
 - GPU driver-load paths: `LIBGL_DRIVERS_PATH`, `GBM_BACKENDS_PATH`,
   `__EGL_VENDOR_LIBRARY_DIRS`, `__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS`, `VK_DRIVER_FILES`,
   `VK_ADD_DRIVER_FILES`, `VK_ICD_FILENAMES`, `VK_LAYER_PATH`, `VK_ADD_LAYER_PATH`
@@ -160,12 +169,7 @@ few structural keys:
   `SBX_ENV_<KEY>` and the rest) and what sbx sets into a cage. It is reserved as a
   prefix rather than name by name so a control variable added later is covered the day
   it exists. A variable that merely contains the letters, like `MY_TOOL_SBX_UPDATE`,
-  is an app's own and stays free.
-
-The denylist is **untrusted-only** by design: a *trusted* config overriding `PATH` or
-`LD_PRELOAD` harms only itself, so the schema stays symmetric. The denylist's job is
-to protect the *host* user's later Mode-A sessions from an untrusted project, not to
-police the already-in-cage agent.
+  is an app's own.
 
 One group is refused from every layer, your global config included: the variables that
 choose which of the project's files the cage's mise reads, `MISE_ENV`, `MISE_AUTO_ENV`,

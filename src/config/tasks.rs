@@ -1496,16 +1496,16 @@ const REFUSED_ENV_NAMES: &[&str] = &[
 /// An environment variable name: the POSIX shape (letters, digits, underscore; not starting with a
 /// digit). Rejected outright are the loader- and interpreter-control names, whatever their case: a
 /// task's command is sbx's choice, and `LD_PRELOAD`/`BASH_ENV`/`PATH` would hand that choice back to
-/// whoever set the variable. This is an allowlist-shaped check on purpose — the `[env]`
-/// reserved-key denylist is untrusted-*config*-only (a trusted config harms only itself), while a
-/// caller reaching in over the control socket is a different actor entirely.
+/// whoever set the variable. This is an allowlist-shaped check on purpose — a trusted config that
+/// sets one harms only itself, while a caller reaching in over the control socket is a different
+/// actor entirely.
 ///
 /// The list here and [`crate::config::is_reserved_env_key`]'s are not meant to match: they answer
 /// different questions about different populations. One way holds all the same, and a test keeps
-/// it: a name refused here or to a caller by name is one an untrusted project may not set either,
-/// since a value that chooses code chooses it in the user's own session too. The prefixes are not
-/// held to it: `NIX_LD` refuses `NIX_LDFLAGS` here, a linker setting an untrusted project keeps as
-/// it keeps `LDFLAGS`. They share four facts,
+/// it: a name refused here or to a caller by name is reserved there too, since a value that
+/// chooses code chooses it in the user's own session. The prefixes are not
+/// held to it: `NIX_LD` refuses `NIX_LDFLAGS` here, a linker setting that is no more reserved there
+/// than `LDFLAGS`. They share four facts,
 /// each written once: a search path an interpreter imports from
 /// ([`super::INTERPRETER_IMPORT_PATHS`]) runs code the value chose before the program's own,
 /// `NODE_PATH` for a module absent from `node_modules` and `CLASSPATH` for a `java` given no `-cp`,
@@ -2046,11 +2046,12 @@ mod tests {
         }
     }
 
-    /// A name a task refuses by name, at either stage, is reserved for an untrusted project's
-    /// `[env]` too: a value that chooses code beside a task's credentials chooses it in the user's
-    /// own session as well, so a name added to one list and not the other is a hole in the other.
+    /// A name a task refuses by name, at either stage, is one the review of a project's `[env]`
+    /// marks and a broker may not set: a value that chooses code beside a task's credentials
+    /// chooses it in the user's own session as well, so a name added to one list and not the other
+    /// is a hole in the other.
     #[test]
-    fn every_name_a_task_refuses_is_reserved_for_an_untrusted_env() {
+    fn every_name_a_task_refuses_is_a_reserved_name() {
         let free: Vec<&str> = REFUSED_ENV_NAMES
             .iter()
             .chain(CALLER_REFUSED_ENV_NAMES)
@@ -2059,7 +2060,7 @@ mod tests {
             .collect();
         assert!(
             free.is_empty(),
-            "refused for a task but free for an untrusted [env]: {free:?}"
+            "refused for a task but not reserved: {free:?}"
         );
     }
 

@@ -120,9 +120,9 @@ sbx session ls|attach|stop       # the live session registry
 sbx gc [--prune]                 # reclaim the project's Nix store
 ```
 
-A project is configured by an optional `.sbx.toml`. Its two free fields, `env` and
-`timezone`, apply from any project, and so does `[fs]`, which can only close a path off
-inside the cage; the security fields (`binds`, `network`, `secret`, `packages`,
+A project is configured by an optional `.sbx.toml`. Its one free field, `timezone`,
+applies from any project, and so does `[fs]`, which can only close a path off
+inside the cage; the security fields (`env`, `binds`, `network`, `secret`, `packages`,
 `[app.<name>]`, …) apply only once the file is **trusted** (`sbx trust`), and the trust
 is re-armed whenever the file changes.
 

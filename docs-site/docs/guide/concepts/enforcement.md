@@ -185,8 +185,8 @@ and nix's own build sandbox wants exactly the `unshare` / `clone(NEWNS)` / `moun
 `pivot_root` syscalls this filter refuses. Because seccomp is process-wide and
 inherited, one filter cannot allow those for nix yet deny them for the agent. So
 `sbx` forces nix's `sandbox = false` and `filter-syscalls = false` (via a
-`NIX_CONFIG` that a project cannot smuggle, since those keys are on the
-untrusted-only environment denylist). The cage, not nix's inner build sandbox, is
+`NIX_CONFIG` that an untrusted project cannot smuggle, since none of its
+[`env`](../configuration/env) applies). The cage, not nix's inner build sandbox, is
 the boundary, and the agent already runs arbitrary code in it, so this is within the
 Mode-B threat model.
 

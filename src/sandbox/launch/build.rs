@@ -389,8 +389,8 @@ impl Drop for LaunchGuard {
 /// otherwise the clock moves and the link stays, and an FHS resolver answers the old zone with no
 /// error anywhere. `env` is layered lowest-first, so the winning entry is the last one.
 ///
-/// This grants nothing: `timezone` is a free field, so a layer that can write `[env] TZ` could
-/// already have written the zone directly.
+/// This grants nothing: `timezone` is a free field, so a layer that can write `[env] TZ` can also
+/// write the zone directly.
 fn declared_zone<'a>(env: &'a [(String, String)], field: Option<&'a str>) -> Option<&'a str> {
     env.iter()
         .rev()
@@ -2017,8 +2017,8 @@ fn unreachable_agent_warning(host_sock: &Path, e: &io::Error) -> String {
 /// own. Not binding is the fail-closed direction for a display hole.
 ///
 /// The keys set here (`WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `FONTCONFIG_FILE`, `XDG_DATA_DIRS`) are
-/// data paths rather than code-load paths, so an untrusted `[env]` that re-points one only
-/// self-DoSes its own cage's lookup and none of them needs a denylist entry.
+/// data paths rather than code-load paths, so an `[env]` that re-points one only
+/// self-DoSes its own cage's lookup and none of them is a reserved name.
 fn display_binds(
     prep: &Prepared,
     font_layer: Option<&crate::sandbox::fonts::FontLayer>,
@@ -2036,9 +2036,9 @@ fn display_binds(
     // also holds the dbus session bus, pulse, and the gpg/ssh agents, which binding the directory
     // would hand to the cage. Best-effort: with no compositor socket found, warn and run without
     // it (the app fails on its own) — not binding is the fail-closed direction for a display hole.
-    // The cage env (`WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR`) is fixed here by sbx; an untrusted
+    // The cage env (`WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR`) is fixed here by sbx; an
     // `[env]` could only mispoint a client at a nonexistent socket (self-DoS), never redirect the
-    // bind, whose source path is set by sbx — so these keys need no denylist entry.
+    // bind, whose source path is set by sbx — so these keys are no reserved names.
 
     // Fonts: bind the generated fontconfig configuration read-only and name it to the cage's
     // fontconfig. The font *files* were provisioned and seeded above; this points fontconfig at
@@ -2094,7 +2094,7 @@ fn display_binds(
         // aborts) and the in-cage portal's file dialog finds the named `Adwaita-dark` theme. An
         // app's own launcher prepends its GTK data dirs, so sbx's entry (carrying the themes) stays
         // reachable at the tail. `XDG_DATA_DIRS` is a data path, not a code-load path (unlike the
-        // mesa driver vars), so it needs no untrusted-`[env]` denylist entry — a project that
+        // mesa driver vars), so it is no reserved name — a project that
         // re-points it only sabotages its own cage's schema/theme lookup.
         if let Some(layer) = &guidata_layer {
             env.extend(layer.env.iter().cloned());
@@ -2141,9 +2141,8 @@ fn missing_compositor_warning(socket: &Path) -> String {
 /// are enumerated with an existence check and then bound firmly, so a device vanishing between
 /// enumeration and exec fails the launch — an accepted rarity, not "never fails".
 ///
-/// The driver-path variables are sbx-controlled *and* reserved against an untrusted `[env]`,
-/// because they load code; a trusted config may still override them, which is self-harm on its own
-/// cage rather than an escape.
+/// The driver-path variables are sbx's to set, and reserved names because they load code; a trusted
+/// config may still override them, which is self-harm on its own cage rather than an escape.
 fn gpu_binds(prep: &Prepared, hw: &HardwareLayers) -> GuiWiring {
     let GuiWiring {
         binds: mut mounts,
@@ -2157,9 +2156,9 @@ fn gpu_binds(prep: &Prepared, hw: &HardwareLayers) -> GuiWiring {
     // The `/sys` paths are checked for existence at enumeration (`drm_sys_paths`) and bound firmly
     // after that check, so a device vanishing between enumeration and exec (a GPU hot-unplug) would
     // fail the launch, an accepted rarity, not "never fails".
-    // The driver-path env vars mesa `dlopen`s from are sbx-controlled *and* reserved against an
-    // untrusted `[env]` (they load code, so `is_reserved_env_key` denylists them alongside `LD_*`);
-    // a *trusted* config may still override them — self-harm on its own cage, not an escape.
+    // The driver-path env vars mesa `dlopen`s from are sbx's to set, and a trusted config may
+    // override them — self-harm on its own cage, not an escape. They load code, so
+    // `is_reserved_env_key` names them alongside `LD_*`.
     if prep.cfg.gpu {
         if let Some(layer) = &hw.gpu {
             env.extend(layer.env.iter().cloned());
@@ -2176,7 +2175,7 @@ fn gpu_binds(prep: &Prepared, hw: &HardwareLayers) -> GuiWiring {
         // neither works alone: bound and not on the loader path, the cage still answers `cannot
         // open shared object file`; on the path and not bound, there is nothing to open.
         // `LD_LIBRARY_PATH` is in the same reserved class as the driver-path variables above, for
-        // the same reason — it loads code, so it is sbx's to set and an untrusted `[env]` may not.
+        // the same reason: it loads code.
         if let Some(wsl) = &hw.wsl {
             env.push((
                 "LD_LIBRARY_PATH".to_string(),
@@ -2264,9 +2263,8 @@ fn audio_binds(prep: &Prepared, hw: &HardwareLayers) -> GuiWiring {
     // and point the app's loader at the provisioned libpulse (both provisioned/seeded above). Both
     // pieces must be present — no host socket, or a failed provision, means no audio (best-effort, a
     // warning, never a failed launch). The socket bind is read-only: same-uid, so a `connect()` still
-    // works (exactly like the Wayland socket). `PULSE_SERVER` is a data path (an untrusted `[env]`
-    // only self-DoSes its own cage's audio), so it needs no denylist entry; `LD_LIBRARY_PATH` is
-    // already reserved against an untrusted `[env]` (a code-load path, alongside `LD_*`).
+    // works (exactly like the Wayland socket). `PULSE_SERVER` is a data path (an `[env]` that
+    // re-points it only self-DoSes its own cage's audio), so it is no reserved name.
     if prep.cfg.audio {
         // Under WSL the audio host is Windows: `$XDG_RUNTIME_DIR/pulse/native` is a symlink WSLg
         // drops, so it is absent before the first WSLg client and on a distro that never publishes
@@ -3057,8 +3055,8 @@ pub(super) fn build(
 
     // Environment. Each source is tagged with where it belongs, and `EnvLayer` — not this list's
     // order — decides which one wins a shared key. The structural HOME/PATH/... are added by the
-    // assembler, which upserts all of these over them. An untrusted config has already lost its
-    // reserved keys upstream — including the proxy and CA keys — so it can neither redirect the
+    // assembler, which upserts all of these over them. An untrusted project's `[env]` was held
+    // back upstream, so it can neither redirect the
     // egress nor swap the CA; a trusted config overriding them only harms its own cage.
     let layers = vec![
         (EnvLayer::Passthrough, passthrough_env()),
@@ -3757,8 +3755,7 @@ fn store_root_of(logical: &Path) -> Option<PathBuf> {
 ///
 /// Held back from the cage's own mise as well, which is kept off the project's files
 /// ([`crate::config::Resolved::withholds_project_mise`]): read there, the file's `[env]` would
-/// reach every program mise starts, past the reserved-key denylist that filters a `.sbx.toml`'s
-/// own.
+/// reach every program mise starts, where a `.sbx.toml`'s own waits for trust.
 ///
 /// mise is provisioned via nix and driven from sbx's store against the **engine**
 /// channel — never this launch's possibly-pinned base reference (mise runs in its own
@@ -3906,7 +3903,7 @@ fn wrap_cage_command(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum EnvLayer {
     /// The host variables carried through unchanged. Lowest on purpose: passthrough is a separate
-    /// channel, not filtered by the untrusted-config denylist, so a host CA variable must not be
+    /// channel, which no trust gate filters, so a host CA variable must not be
     /// able to clobber sbx's hermetic bundle.
     Passthrough,
     /// sbx's hermetic CA bundle.
@@ -3932,8 +3929,8 @@ enum EnvLayer {
     Broker,
     /// The task plane's discovery handles.
     Task,
-    /// The `.sbx.toml` `[env]`: the sbx-native config has the final say. An untrusted one has
-    /// already lost its reserved keys upstream, so overriding here is self-harm only. On a
+    /// The `.sbx.toml` `[env]`: the sbx-native config has the final say. An untrusted project's
+    /// was held back upstream, so overriding here is self-harm only. On a
     /// [`KEPT_LISTS`] key its say is on its own entries, and sbx's stay beside them.
     Config,
 }
