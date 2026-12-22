@@ -3082,7 +3082,7 @@ pub(crate) fn is_valid_bundle_name(name: &str) -> bool {
 /// as a profile file under `apps/<name>.toml` — an inline `[app.<name>]` in `sbx.toml` is forbidden
 /// (it used to shadow an entire imported profile: `cmd`/`packages`/`binds`/`env` and the profile's
 /// `[network]` all dropped, bricking the app). Any inline app present in the global config is
-/// therefore dropped inert with a loud, per-app migration warning, and the profiles take its place
+/// therefore dropped inert with a warning of its own, and the profiles take its place
 /// unconditionally — there is exactly one declaration site, so no collision is possible. `load`
 /// stays infallible: a bad state reachable only by manual editing never wedges the sandbox.
 pub(super) fn merge_profile_apps(
@@ -3103,44 +3103,35 @@ pub(super) fn inline_apps_ignored(
     inline: &BTreeMap<String, RawApp>,
     profiles: &BTreeMap<String, RawApp>,
 ) -> Vec<String> {
-    let apps_dir = profiles_dir()
-        .map(|d| d.display().to_string())
-        .unwrap_or_else(|| format!("<config>/{PROFILES_DIR}"));
     let mut notes = Vec::new();
     for name in inline.keys() {
         let table = super::app_table(name);
-        // Each shape of the forbidden state needs its own remedy. A name no file can carry has no
-        // profile to migrate to, and `export` refuses it. When a profile of the same name was
-        // loaded it is the one that runs, so the inline block is pure dead weight — say to delete
-        // it. When it is there and was not, it is what has to be fixed. Otherwise the inline block
-        // carries the only definition, so point at `export` to migrate it to a profile before it is
-        // dropped.
+        // What the sentence on where a global app lives leaves unsaid. A name no file can carry has
+        // no profile to live in. When a profile of the same name was loaded it is the one that
+        // runs, so the inline block is pure dead weight — say to delete it. When it is there and
+        // was not, it is what has to be fixed.
         let remedy = if !is_valid_file_name(name) {
             format!(
-                "no profile can carry that name, which must be {FILE_NAME_RULE} — rename the \
-                 app and migrate it, or delete the inline {table} from {GLOBAL_CONFIG}"
+                "; no profile can carry that name, which must be {FILE_NAME_RULE} — rename the \
+                 app, or delete the inline {table} from {GLOBAL_CONFIG}"
             )
         } else if profiles.contains_key(name) {
             format!(
-                "the profile {PROFILES_DIR}/{name}.toml already provides it — delete the inline \
+                "; the profile {PROFILES_DIR}/{name}.toml already provides it — delete the inline \
                  {table} from {GLOBAL_CONFIG}"
             )
         } else if profiles_dir().is_some_and(|dir| unloaded_profile(&dir, name).is_some()) {
-            // Exporting would hand the file back as it is, and it would still not load.
             format!(
-                "the profile {PROFILES_DIR}/{name}.toml could not be loaded — fix it, then delete \
+                "; the profile {PROFILES_DIR}/{name}.toml could not be loaded — fix it, then delete \
                  the inline {table} from {GLOBAL_CONFIG}"
             )
         } else {
-            format!(
-                "migrate it with `sbx app export {name} --out {apps_dir}/{name}.toml`, then delete \
-                 the inline {table} from {GLOBAL_CONFIG}"
-            )
+            String::new()
         };
         notes.push(format!(
             "app `{name}`: an inline {table} in {GLOBAL_CONFIG} is forbidden — global apps \
              live as profile files under {PROFILES_DIR}/<name>.toml. The inline declaration is \
-             ignored; {remedy}."
+             ignored{remedy}."
         ));
     }
     notes
@@ -4464,14 +4455,15 @@ mod tests {
         );
     }
 
-    /// An inline app of the global config is sent to `sbx app export` only under a name a profile
-    /// file can carry: under another, the export is refused, and the app is told to be renamed.
+    /// An inline app of the global config is told where a global app lives and that it is ignored,
+    /// and nothing more when a profile file could carry its name: under another, it is told to be
+    /// renamed.
     #[test]
-    fn an_inline_app_is_sent_to_an_export_only_under_a_name_a_file_can_carry() {
+    fn an_inline_app_is_told_to_be_renamed_only_under_a_name_no_file_can_carry() {
         let _lock = crate::testutil::env_lock();
         let home = TmpDir::new();
         let _cfg = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", home.path());
-        for (name, exported) in [
+        for (name, carried) in [
             ("my", true),
             ("my.app", true),
             ("a/b", false),
@@ -4482,14 +4474,21 @@ mod tests {
             let inline = BTreeMap::from([(name.to_string(), RawApp::default())]);
             let said = inline_apps_ignored(&inline, &BTreeMap::new());
             assert_eq!(said.len(), 1, "{said:?}");
-            assert_eq!(said[0].contains("`sbx app export "), exported, "{said:?}");
-            assert_eq!(said[0].contains(FILE_NAME_RULE), !exported, "{said:?}");
+            assert!(
+                said[0].contains("live as profile files under apps/"),
+                "{said:?}"
+            );
+            assert_eq!(
+                said[0].ends_with("The inline declaration is ignored."),
+                carried,
+                "{said:?}"
+            );
+            assert_eq!(said[0].contains(FILE_NAME_RULE), !carried, "{said:?}");
         }
     }
 
     /// The inline block of an app whose profile is there and could not be loaded is told to fix
-    /// that profile: `sbx app export` hands the same file back, and deleting the block after it
-    /// would lose what the block declares. With no file there, the export is how it is migrated.
+    /// that profile before the block is deleted, which would lose what the block declares.
     #[test]
     fn an_inline_app_over_a_profile_that_could_not_be_loaded_is_told_to_fix_it() {
         let home = TmpDir::new();
@@ -4499,15 +4498,14 @@ mod tests {
         let _lock = crate::testutil::env_lock();
         let _cfg_home = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", home.path());
 
-        for (name, export) in [("broken", false), ("fresh", true)] {
+        for (name, unloaded) in [("broken", true), ("fresh", false)] {
             let mut global =
                 schema::parse(format!("[app.{name}]\ncmd = [\"inline\"]\n").as_bytes()).unwrap();
             let mut warnings = Vec::new();
             merge_profile_apps(&mut global, BTreeMap::new(), &mut warnings);
             assert!(
                 warnings.len() == 1
-                    && warnings[0].contains("sbx app export") == export
-                    && warnings[0].contains("could not be loaded — fix it") != export,
+                    && warnings[0].contains("could not be loaded — fix it") == unloaded,
                 "{name}: {warnings:?}"
             );
         }
