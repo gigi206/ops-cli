@@ -1368,18 +1368,13 @@ fn cage_spec(
         symlink("usr/bin", "/bin"),
         // The dynamic loader cache, where the host has one.
         ro_try("/etc/ld.so.cache"),
-        // The plugin itself, read-only at its real path so `exec` resolves and any sibling helper
-        // it ships is reachable; a same-uid write cannot tamper with it through a read-only bind.
-        Mount::RoBind {
-            src: plugin.dir.to_path_buf(),
-            dest: plugin.dir.to_path_buf(),
-        },
     ];
 
-    // The structural pseudo-filesystems first, so the grant's own binds layer ON TOP of them. In
-    // particular the `/tmp` tmpfs must precede the grant paths: `CAGE_HOME` is `/tmp`, and bwrap
-    // applies mounts in argv order, so a tmpfs mounted AFTER a grant path under `/tmp` would shadow
-    // it (a manifest granting e.g. an agent socket under `/tmp/...` would silently vanish).
+    // The structural pseudo-filesystems first, so the plugin and the grant's own binds layer ON TOP
+    // of them. In particular the `/tmp` tmpfs must precede both: `CAGE_HOME` is `/tmp`, and bwrap
+    // applies mounts in argv order, so a tmpfs mounted AFTER a path under `/tmp` would shadow it (a
+    // manifest granting e.g. an agent socket under `/tmp/...` would silently vanish, and so would
+    // the plugin where the data directory is there).
     mounts.push(Mount::Proc {
         dest: PathBuf::from("/proc"),
     });
@@ -1388,6 +1383,13 @@ fn cage_spec(
     });
     mounts.push(Mount::Tmpfs {
         dest: PathBuf::from(CAGE_HOME),
+    });
+
+    // The plugin itself, read-only at its real path so `exec` resolves and any sibling helper it
+    // ships is reachable; a same-uid write cannot tamper with it through a read-only bind.
+    mounts.push(Mount::RoBind {
+        src: plugin.dir.to_path_buf(),
+        dest: plugin.dir.to_path_buf(),
     });
 
     // The grant's extra read-only paths, layered over the structural mounts above. Each becomes a
@@ -1895,6 +1897,38 @@ mod tests {
         assert!(
             fenced > raw,
             "bwrap applies mounts in argv order, so the fence must come last: {argv:?}"
+        );
+    }
+
+    /// A plugin is reached where it is installed, wherever that is: the cage's own filesystems are
+    /// mounted before it, so a data directory under `/tmp` is not covered by the cage's empty one.
+    #[test]
+    fn the_plugin_is_bound_after_the_filesystems_the_cage_mounts_for_itself() {
+        let dir = TmpDir::new();
+        let p = plugin_in(dir.path(), SandboxGrant::default());
+        let spec =
+            cage_spec(&plan_for(&p, "test://x"), &[], &[], &[], &[], &[]).expect("valid spec");
+        let plugin = spec
+            .mounts
+            .iter()
+            .position(|m| matches!(m, Mount::RoBind { dest, .. } if *dest == p.dir))
+            .expect("the plugin is bound");
+        let own: Vec<usize> = spec
+            .mounts
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                matches!(
+                    m,
+                    Mount::Proc { .. } | Mount::Dev { .. } | Mount::Tmpfs { .. }
+                )
+            })
+            .map(|(at, _)| at)
+            .collect();
+        assert!(
+            own.len() >= 3 && own.iter().all(|at| *at < plugin),
+            "bwrap applies mounts in argv order: {:?}",
+            spec.mounts
         );
     }
 
