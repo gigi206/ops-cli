@@ -85,8 +85,9 @@ that is a link is refused too, with exit code 2, since a file of sbx's own in it
 would leave the file it leads to as it was: the refusal names the
 `sbx config edit -c <file>` that opens that file. The same holds for `sbx proc` and
 `sbx fs` rules. `sbx net pending allow|deny --all --save` is refused before it drains
-anything; a request answered by id keeps its answer, and its `--save` is refused after it
-with a warning, as any write it cannot make is.
+anything, as it is for a `-g -a <name>` no profile file can be named after; a request
+answered by id keeps its answer, and its `--save` is refused after it with a warning, as
+any write it cannot make is.
 See the [rule grammar](../networking/rules).
 
 The validation is the same one the config resolver applies, and it knows which verb you

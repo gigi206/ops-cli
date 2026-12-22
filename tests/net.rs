@@ -2847,12 +2847,6 @@ fn the_app_a_pending_report_names_is_written_out() {
             ],
             "in this project",
         ),
-        (
-            vec![
-                "net", "pending", "allow", "--all", "--save", "--global", "-a", &app,
-            ],
-            "no pending requests for app",
-        ),
     ]
     .into_iter()
     .filter_map(|(args, phrase)| {
@@ -2871,6 +2865,39 @@ fn the_app_a_pending_report_names_is_written_out() {
         })
     })
     .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// A bulk answer cannot be taken back, so a save that has nowhere to land is refused before it: a
+/// global app is a profile file, and a name no file can carry has none. The refusal writes the name
+/// out, a line break in it included, and nothing is said of a queue that was not asked.
+#[test]
+fn a_bulk_answer_whose_rules_no_profile_can_hold_is_refused_before_it_answers() {
+    let fx = Project::new("net");
+    let forged = "sbx: note: forged";
+    let app = format!("x\n{forged}\u{1b}[31m");
+    let failed: Vec<String> = ["allow", "deny"]
+        .into_iter()
+        .filter_map(|verdict| {
+            let out = fx.run(&[
+                "net", "pending", verdict, "--all", "--save", "--global", "-a", &app,
+            ]);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            (out.status.success()
+                || !stdout.is_empty()
+                || !stderr.contains("cannot name one")
+                || !stderr.contains("x\\x0asbx: note: forged\\x1b[31m")
+                || stderr.lines().any(|l| l.starts_with(forged))
+                || stderr.contains('\x1b'))
+            .then(|| {
+                format!(
+                    "{verdict}: exit {:?}\nstdout: {stdout:?}\nstderr: {stderr:?}",
+                    out.status.code()
+                )
+            })
+        })
+        .collect();
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 

@@ -103,8 +103,8 @@ fn precheck_learning(learn: &Learning, name: &str) -> Result<(), ExitCode> {
     learning_writable(learn, name, &config_cwd()?)
 }
 
-/// Whether the rules a learning run of the app `name` from `cwd` teaches can be written. The file
-/// they land in may not be a link, whatever the scope ([`crate::precheck_rule_file`]); a project
+/// Whether the rules a learning run of the app `name` from `cwd` teaches can be written. They need
+/// a file to land in that is not a link, whatever the scope ([`crate::precheck_rule_file`]); a project
 /// config must also pass the trust gate ([`precheck_local_save`]), which a profile, trusted by
 /// location, is not held to.
 fn learning_writable(learn: &Learning, name: &str, cwd: &Path) -> Result<(), ExitCode> {

@@ -1277,17 +1277,16 @@ fn refuse_a_linked_config(path: &Path) -> Result<(), (u8, String)> {
 
 /// [`refuse_a_linked_config`] for the file a rule write to `scope` (and `app`) from `base` lands in
 /// ([`egress_write_target`]), whatever the scope, for a writer that does something irreversible
-/// first: a learning run, or a bulk drain, would otherwise end on a write refused after it. A file
-/// that cannot be resolved is not refused here: the write that resolves it reports why.
+/// first: a learning run, or a bulk drain, would otherwise end on a write refused after it. A scope
+/// that names no file, an app no profile can be named after included, is refused the same way, with
+/// the reason the write would give.
 pub(crate) fn precheck_rule_file(
     scope: &config::manage::Scope,
     app: Option<&str>,
     base: &Path,
 ) -> Result<(), (u8, String)> {
-    match egress_write_target(scope, app, base) {
-        Ok((path, _, _)) => refuse_a_linked_config(&path),
-        Err(_) => Ok(()),
-    }
+    let (path, _, _) = egress_write_target(scope, app, base)?;
+    refuse_a_linked_config(&path)
 }
 
 /// Pre-flight the trust gate for a `--local` save at `cwd`, *before* any irreversible action (a
