@@ -5534,7 +5534,8 @@ pub(crate) fn write_text(
 
 /// An empty config file made for an editor to fill ([`blank_for_editor`]). Dropped, it takes the
 /// file away again when it is still the one made and still empty, so an editor that saved nothing
-/// leaves nothing behind.
+/// leaves nothing behind. An editor may save by putting a file of its own in its place, which has
+/// the umask's mode: that one is given the mode the blank had.
 pub(crate) struct Blank {
     path: PathBuf,
     file: std::fs::File,
@@ -5542,15 +5543,22 @@ pub(crate) struct Blank {
 
 impl Drop for Blank {
     fn drop(&mut self) {
-        use std::os::unix::fs::MetadataExt as _;
-        let untouched = match (self.file.metadata(), std::fs::symlink_metadata(&self.path)) {
-            (Ok(made), Ok(there)) => {
-                there.len() == 0 && (made.dev(), made.ino()) == (there.dev(), there.ino())
-            }
-            _ => false,
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+        let (Ok(made), Ok(there)) = (self.file.metadata(), std::fs::symlink_metadata(&self.path))
+        else {
+            return;
         };
-        if untouched {
-            let _ = std::fs::remove_file(&self.path);
+        if (made.dev(), made.ino()) == (there.dev(), there.ino()) {
+            if there.len() == 0 {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        } else if there.is_file()
+            && let Ok(saved) = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&self.path)
+        {
+            let _ = saved.set_permissions(std::fs::Permissions::from_mode(0o600));
         }
     }
 }

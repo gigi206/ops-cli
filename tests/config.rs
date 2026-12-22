@@ -6656,21 +6656,28 @@ fn config_edit_trust_says_a_file_the_editor_never_saved_was_not_saved() {
 
 /// A config file `sbx config edit` brings into being is owner-only, as the one `config set` writes
 /// is, whatever the umask: a config may carry a token, and the editor left to create the file gives
-/// it the umask's mode. A file already there keeps its own.
+/// it the umask's mode. So is one the editor saves by putting its own file in that one's place. A
+/// file already there keeps its own mode.
 #[test]
 fn config_edit_creates_the_file_owner_only() {
     use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::process::CommandExt as _;
     let fx = Project::new("cfg");
-    let editor = fx.stage_editor("#!/bin/sh\nprintf '[env]\\nA = \"1\"\\n' >> \"$1\"\n");
+    let editor = fx.stage_editor(
+        "#!/bin/sh\ncase \"$1\" in\n\
+         *replaced.toml) printf '[env]\\nA = \"1\"\\n' > \"$1.new\" && mv \"$1.new\" \"$1\" ;;\n\
+         *) printf '[env]\\nA = \"1\"\\n' >> \"$1\" ;;\nesac\n",
+    );
     let global = fx.config_home.path().join("sbx/sbx.toml");
     let named = fx.proj.path().join("named.toml");
+    let replaced = fx.proj.path().join("replaced.toml");
     let kept = fx.proj.path().join("kept.toml");
     std::fs::write(&kept, "").unwrap();
     std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o640)).unwrap();
     let rows = [
         (vec!["-g"], &global, 0o600),
         (vec!["-c", "named.toml"], &named, 0o600),
+        (vec!["-c", "replaced.toml"], &replaced, 0o600),
         (vec!["-l"], &fx.proj.path().join(".sbx.toml"), 0o600),
         (vec!["-c", "kept.toml"], &kept, 0o640),
     ];
