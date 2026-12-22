@@ -2394,9 +2394,13 @@ fn an_open_named_in_bytes_no_name_can_carry_is_refused_rather_than_resolved_unde
     );
 }
 
-/// Memory holding `bytes` up to the very end of a page with nothing mapped after it: a path written
-/// there has no NUL that this supervisor's read, or the kernel's own copy, can reach. The page is
-/// unmapped when this drops.
+/// Memory holding `bytes` up to the very end of a page, before one that no read reaches: a path
+/// written there has no NUL that this supervisor's read, or the kernel's own copy, can reach. The
+/// two pages are unmapped when this drops.
+///
+/// They map a file of one page, so the second lies past its end and faults, even to a read that
+/// overrides a page's protection, as this supervisor's does. It stays mapped, which keeps its
+/// address from being handed to another thread of the suite.
 struct AtTheEdge {
     page: *mut libc::c_void,
     size: usize,
@@ -2405,25 +2409,31 @@ struct AtTheEdge {
 
 impl AtTheEdge {
     fn new(bytes: &[u8]) -> AtTheEdge {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
         // SAFETY: `sysconf` reads a constant of the system and has no precondition.
         let size =
             usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).expect("page size");
         assert!(bytes.len() <= size);
-        // SAFETY: a fresh anonymous mapping, which nothing else refers to.
+        // SAFETY: the name is a string with its NUL, and the descriptor is owned at once.
+        let file = unsafe {
+            let fd = libc::memfd_create(c"edge".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(fd >= 0, "make a file of memory");
+            std::fs::File::from_raw_fd(fd)
+        };
+        file.set_len(size as u64).expect("size the file to a page");
+        // SAFETY: a fresh private mapping, which nothing else refers to and which outlives the
+        // descriptor it is made from.
         let page = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
                 2 * size,
                 libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
                 0,
             )
         };
         assert_ne!(page, libc::MAP_FAILED, "map two pages");
-        // SAFETY: the second page of the mapping just made, which nothing points into.
-        let unmapped = unsafe { libc::munmap(page.cast::<u8>().add(size).cast(), size) };
-        assert_eq!(unmapped, 0, "unmap the second page");
         let edge = AtTheEdge {
             page,
             size,
@@ -2443,9 +2453,34 @@ impl AtTheEdge {
 
 impl Drop for AtTheEdge {
     fn drop(&mut self) {
-        // SAFETY: the first page of the mapping `new` made, the only part still mapped.
-        unsafe { libc::munmap(self.page, self.size) };
+        // SAFETY: the two pages of the mapping `new` made.
+        unsafe { libc::munmap(self.page, 2 * self.size) };
     }
+}
+
+/// The page after the edge is not one the kernel can hand out again: a mapping of another thread
+/// landing there would put a NUL within reach of the bytes, and of the read under test.
+#[test]
+fn the_page_after_the_edge_stays_taken() {
+    let edge = AtTheEdge::new(b"x");
+    // SAFETY: an address, never read through; the flag has the kernel refuse one that is taken
+    // rather than replace it.
+    let landed = unsafe {
+        libc::mmap(
+            edge.start().add(1).cast(),
+            edge.size,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+            -1,
+            0,
+        )
+    };
+    let refused = std::io::Error::last_os_error().raw_os_error();
+    if landed != libc::MAP_FAILED {
+        // SAFETY: the mapping just made.
+        unsafe { libc::munmap(landed, edge.size) };
+    }
+    assert_eq!((landed, refused), (libc::MAP_FAILED, Some(libc::EEXIST)));
 }
 
 /// The errno the kernel fails an `open` of the pathname at `path` with, or 0 if it opens.
