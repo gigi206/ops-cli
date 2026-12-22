@@ -202,16 +202,16 @@ profile (`--app <name> -g`) is also held to how the loader reads a profile, one 
 not at all, so a value that would make it drop the profile, such as a malformed
 `contract`, is refused instead of costing you the app.
 
-`add` and `rm` are the safe half: they never restate a list, so nothing is lost by
-omission. Adding an entry already present, or removing one that is not there, changes
-nothing and says so. That matters beyond tidiness: an unchanged file keeps its trust
-marker, so repeating a command cannot disarm a trusted config's security fields.
-Removing the last entry leaves `deny = []` rather than deleting the key, because "nothing
 Three values are not checked yet, and are still committed and then dropped at the next
 load: a relative `binds` path (a write checks only that a bare string does not end in the
 command line's `:ro`/`:rw`), an `[open]` key that is not a URI scheme, and a `[packages]`
 name outside the characters the loader admits.
 
+`add` and `rm` are the safe half: they never restate a list, so nothing is lost by
+omission. Adding an entry already present, or removing one that is not there, changes
+nothing and says so. That matters beyond tidiness: an unchanged file keeps its trust
+marker, so repeating a command cannot disarm a trusted config's security fields.
+Removing the last entry leaves `deny = []` rather than deleting the key, because "nothing
 is closed here" and "this layer says nothing" are different claims. Use `unset` for the
 second.
 
