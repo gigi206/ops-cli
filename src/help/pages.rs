@@ -2027,6 +2027,11 @@ pub(super) const PAGES: &[Page] = &[
             date: it says the source could not be checked, quoting nix's warning, keeps the\n\
             lock, and exits non-zero. A launch, which may run offline, keeps the answer nix had.\n\
             \n\
+            A config file that cannot be read, or a project changed since it was trusted, stops a\n\
+            launch. A roll names the parts that layer decides, leaves their locks alone, rolls\n\
+            the others and exits non-zero: rolled without it, they would move to what the\n\
+            configuration does not ask for.\n\
+            \n\
             A `mise:` package rolls in its app's cage, and one still not installed after the\n\
             roll (its first install refused, say, by the egress allowlist) fails that app with\n\
             mise's output rather than reading as up to date.\n\

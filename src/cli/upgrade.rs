@@ -282,6 +282,121 @@ fn upgrade_project(project_arg: Option<&std::ffi::OsStr>) -> Result<std::path::P
     }
 }
 
+/// One part of a roll, in the terms that decide whether a run does it: the target that asks for it
+/// and the configuration that says what it resolves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    NixChannel,
+    MiseEngine,
+    NixTools,
+    MisePackages,
+    ProjectTools,
+    Flake,
+    Deb,
+    AppImage,
+    Binary,
+    Distro,
+    Tarball,
+    InstallSteps,
+}
+
+impl Part {
+    /// Every part, in the order a run does them.
+    const ALL: [Part; 12] = [
+        Part::NixChannel,
+        Part::MiseEngine,
+        Part::NixTools,
+        Part::MisePackages,
+        Part::ProjectTools,
+        Part::Flake,
+        Part::Deb,
+        Part::AppImage,
+        Part::Binary,
+        Part::Distro,
+        Part::Tarball,
+        Part::InstallSteps,
+    ];
+
+    /// The part, as a sentence lists it.
+    fn name(self) -> &'static str {
+        match self {
+            Part::NixChannel => "the nix channel",
+            Part::MiseEngine => "the mise engine",
+            Part::NixTools => "the project's `nix:` tools",
+            Part::MisePackages => "the `mise:` packages",
+            Part::ProjectTools => "the project's own mise tools",
+            Part::Flake => "the `flake:` packages",
+            Part::Deb => "the `deb:` packages",
+            Part::AppImage => "the `appimage:` packages",
+            Part::Binary => "the `binary:` packages",
+            Part::Distro => "the distribution image",
+            Part::Tarball => "the `tarball:` packages",
+            Part::InstallSteps => "the bundles' install steps",
+        }
+    }
+
+    /// Whether `sbx upgrade <what>` does this part, `narrowed` to one app or not.
+    ///
+    /// The engine, the project's `nix:` tools and the distribution image have no per-app unit: the
+    /// first is host-global, the others are the project's, so a run narrowed to one app leaves
+    /// them alone rather than do project-wide work under a flag that reads as "only this app".
+    fn asked_for(self, what: &str, narrowed: bool) -> bool {
+        match self {
+            Part::NixChannel => matches!(what, "nix" | "all"),
+            Part::MiseEngine | Part::NixTools => matches!(what, "mise" | "all") && !narrowed,
+            Part::MisePackages | Part::ProjectTools => matches!(what, "mise" | "all"),
+            Part::Flake | Part::Deb | Part::AppImage | Part::Binary | Part::Tarball => {
+                what == "all"
+            }
+            Part::Distro => matches!(what, "distro" | "all") && !narrowed,
+            Part::InstallSteps => matches!(what, "provision" | "all"),
+        }
+    }
+
+    /// Whether what this part resolves is decided by a layer the load set aside
+    /// ([`config::Resolved::set_aside`]), so that it would be rolled to what a launch of the
+    /// configuration as written does not ask for.
+    ///
+    /// A project's `nixpkgs` pin and its image each stand in for the global one, so either answers
+    /// without the global config, while a project set aside may hold one nobody can see: rolled
+    /// then, the machine's global lock would move for a project that pins its own. The engine
+    /// follows the global config alone. Every package backend takes its declarations from both
+    /// layers and drops from the project's lock the pins neither declares, and the parts that run
+    /// in a cage would build one a launch refuses.
+    fn undecided(self, cfg: &config::Resolved) -> bool {
+        let config::SetAside { global, project } = cfg.set_aside();
+        match self {
+            Part::NixChannel => project || (global && cfg.nixpkgs_project.is_none()),
+            Part::MiseEngine => global,
+            Part::NixTools => project,
+            Part::Distro => project || (global && cfg.distro_origin != config::Provenance::Project),
+            Part::MisePackages
+            | Part::ProjectTools
+            | Part::Flake
+            | Part::Deb
+            | Part::AppImage
+            | Part::Binary
+            | Part::Tarball
+            | Part::InstallSteps => global || project,
+        }
+    }
+}
+
+/// What a run says of the parts it leaves alone because a layer that decides them was set aside,
+/// `None` when it leaves none. The warnings of the load have named the file and the fault.
+fn undecided_note(verb: &str, held: &[Part]) -> Option<String> {
+    if held.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = held.iter().map(|part| part.name()).collect();
+    Some(format!(
+        "sbx: {verb}: not rolled: {} — the configuration that decides this was not taken as it is \
+         written. Fix or move aside a file that cannot be read, re-approve one that changed, then \
+         run it again.",
+        names.join(", ")
+    ))
+}
+
 /// The roll itself, behind both spellings that reach it: `sbx upgrade [target] [--app <name>]` and
 /// `sbx app upgrade <name>`, which is that command with the target defaulted and the app named.
 ///
@@ -337,6 +452,21 @@ fn run_upgrade(
     }
     let only = app_arg;
 
+    // A layer the load set aside decides some of what was asked for: that part is named and left
+    // alone, the rest is rolled, and the run fails.
+    let asked = |part: Part| part.asked_for(what, only.is_some());
+    let held: Vec<Part> = Part::ALL
+        .into_iter()
+        .filter(|part| asked(*part) && part.undecided(&cfg))
+        .collect();
+    let rolls = |part: Part| asked(part) && !held.contains(&part);
+    if let Some(note) = undecided_note(verb, &held) {
+        diag::error(&note);
+        if !Part::ALL.into_iter().any(rolls) {
+            return ExitCode::FAILURE;
+        }
+    }
+
     // The store and the engine are resolved only now, AFTER the name has been judged. A name that
     // selects no work is a question the config alone answers, and answering it first is what keeps
     // a typo from being reported as a broken installation on a host whose data directory or nix is
@@ -366,44 +496,47 @@ fn run_upgrade(
     // the engine's trust-independence structural rather than dependent on an earlier path not
     // early-returning.
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
-    let mut ok = true;
+    let mut ok = held.is_empty();
     // What this run replaced, and so repointed store paths for. Tracked across the three channels
     // that build through nix — `nix`, `mise` (its project `nix:` tools) and `flake` — and kept
     // apart by what each one reaches, because they do not reach the same homes. Read once at the
     // close (below).
     let mut moved = Moved::default();
-    if matches!(what, "nix" | "all") {
+    if rolls(Part::NixChannel) {
         let (roll, scope) = upgrade_nix_channel(&nix, &layout, &cwd, &cfg, only, mode, &pal);
         ok &= roll.ok;
         if roll.moved {
             moved.base = scope;
         }
     }
-    if matches!(what, "mise" | "all") {
-        // Under `--app`, the engine and the project's `nix:` tools are deliberately left alone:
-        // both are project-wide (the engine is host-global, the tools are the project's own), so
-        // rolling them here would make a flag that reads as "only this app" do project-wide work.
-        if only.is_none() {
-            // The engine is deliberately not tracked as moving anything: it runs host-side, out of
-            // its own private home under sbx's data directory, so no app home ever holds a path
-            // into it. The project's `nix:` tools are the opposite — they resolve to store paths
-            // the cage binds, so rolling one repoints exactly what a home can hold.
-            ok &= upgrade_mise_engine(&nix, &layout, &cfg, mode, &pal);
-            let roll = upgrade_mise_tools(&nix, &layout, &cwd, &cfg, mode, &pal);
-            ok &= roll.ok;
-            moved.project_tools |= roll.moved;
-        }
+    // Under `--app`, the engine and the project's `nix:` tools are deliberately left alone
+    // ([`Part::asked_for`]).
+    if rolls(Part::MiseEngine) {
+        // The engine is deliberately not tracked as moving anything: it runs host-side, out of
+        // its own private home under sbx's data directory, so no app home ever holds a path
+        // into it. The project's `nix:` tools are the opposite — they resolve to store paths
+        // the cage binds, so rolling one repoints exactly what a home can hold.
+        ok &= upgrade_mise_engine(&nix, &layout, &cfg, mode, &pal);
+    }
+    if rolls(Part::NixTools) {
+        let roll = upgrade_mise_tools(&nix, &layout, &cwd, &cfg, mode, &pal);
+        ok &= roll.ok;
+        moved.project_tools |= roll.moved;
+    }
+    if rolls(Part::MisePackages) {
         // The project's and apps' `mise:` `[packages]` are equipped in-cage, not host-side, so
         // their roll runs `mise upgrade` inside a cage (per home) rather than rewriting a lock.
         // Pass the target directory and its already-loaded config: the groups are computed from the
         // config before any sandbox work (so a project with no `mise:` package keeps this cheap and
         // sandbox-free), and the cage is built against `cwd` so `--project` retargets it too.
         ok &= sandbox::upgrade_mise_packages(&cwd, &cfg, &pal, only, mode);
+    }
+    if rolls(Part::ProjectTools) {
         // The project's own mise tools, which a launch installs when they are missing and never
         // moves: rolled here, in the project's home and in each app's that does not read it.
         ok &= sandbox::upgrade_project_tools(&cwd, &cfg, &pal, only, mode);
     }
-    if matches!(what, "all") {
+    if rolls(Part::Flake) {
         // The project's and apps' `flake:` `[packages]` re-resolve to a fixed revision and the
         // per-project flake lock is rewritten — a host-side lock rewrite (the new pin builds
         // in-cage at the next launch), like the `nix:` tools.
@@ -411,23 +544,23 @@ fn run_upgrade(
         ok &= roll.ok;
         moved.flake |= roll.moved;
     }
-    if matches!(what, "all") {
+    if rolls(Part::Deb) {
         // The project's and apps' `deb:` `[packages]` re-resolve their `.deb` URL to a new content
         // hash and the per-project deb lock is rewritten — a host-side lock rewrite (the new hash
         // builds host-side at the next launch), like the `nix:` tools and `flake:` packages.
         ok &= upgrade_deb_packages(&nix, &layout, &cwd, &cfg, only, mode, &pal);
     }
-    if matches!(what, "all") {
+    if rolls(Part::AppImage) {
         // The project's and apps' `appimage:` `[packages]` re-resolve their `.AppImage` URL to a new
         // content hash and the per-project appimage lock is rewritten — the exact `deb:` shape.
         ok &= upgrade_appimage_packages(&nix, &layout, &cwd, &cfg, only, mode, &pal);
     }
-    if matches!(what, "all") {
+    if rolls(Part::Binary) {
         // The project's and apps' `binary:` `[packages]` re-resolve to a new content hash and the
         // per-project binary lock is rewritten — the same shape as the three archive backends.
         ok &= upgrade_binary_packages(&nix, &layout, &cwd, &cfg, only, mode, &pal);
     }
-    if matches!(what, "distro" | "all") && only.is_none() {
+    if rolls(Part::Distro) {
         // The declared distribution image: its tag is re-resolved to whatever digest the registry
         // serves now and the lock is rewritten — a host-side lock rewrite like the channels above,
         // and the new root filesystem is unpacked at the next launch.
@@ -438,7 +571,7 @@ fn run_upgrade(
         // this point; what this guard covers is the defaulted `all`.
         ok &= upgrade_distro(&layout, &cwd, &cfg, mode, &pal);
     }
-    if matches!(what, "all") {
+    if rolls(Part::Tarball) {
         // The project's and apps' `tarball:` `[packages]` re-resolve their `.tar.gz` URL to a new
         // content hash and the per-project tarball lock is rewritten — the exact `deb:` shape.
         ok &= upgrade_tarball_packages(&nix, &layout, &cwd, &cfg, only, mode, &pal);
@@ -456,14 +589,14 @@ fn run_upgrade(
     // reports nothing to do. Raising `SBX_UPGRADE` is the only thing that advances an agent whose
     // guard cannot tell — a checkout of a branch has no version to compare — and the way to
     // re-install over a guard that is wrong; the rule below says which runs raise it.
-    if matches!(what, "all") && !mode.applies() {
+    if rolls(Part::InstallSteps) && !mode.applies() {
         // An install step records no version, so a dry run has nothing to compare for it and runs
         // none: it names the apps whose install step a real roll would run, so the report does not
         // read as though they were checked and found current.
         for line in provision_dry_run_summary(&cfg, only, &pal) {
             outln!("{line}");
         }
-    } else if matches!(what, "provision" | "all") {
+    } else if rolls(Part::InstallSteps) {
         // ONE rule for forcing, written once. Naming a single app is a request to re-install it,
         // not to poll it: the user who typed the name has already decided, and that is the same
         // reading the `provision` verb carries. So `sbx upgrade provision`, `sbx upgrade --app
@@ -1833,6 +1966,75 @@ mod tests {
                 app: None,
                 mode: sandbox::RollMode::Apply,
             }
+        );
+    }
+
+    /// Which parts each layer set aside holds back: the engine follows the global config alone, the
+    /// project's `nix:` tools the project alone, the channel and the image either unless the project
+    /// answers for itself, and the rest both.
+    #[test]
+    fn a_layer_set_aside_holds_back_the_parts_it_decides() {
+        let rolled = |global: bool, project: bool, own: bool| {
+            let mut cfg = crate::testutil::resolved_channels(None, None);
+            let aside = [
+                (global, "the global config exists but cannot be read: x"),
+                (project, "the project config exists but cannot be read: x"),
+            ];
+            cfg.refusals = aside
+                .into_iter()
+                .filter(|(is, _)| *is)
+                .map(|(_, why)| why.to_string())
+                .collect();
+            if own {
+                cfg.nixpkgs_project = Some("nixos-25.05".into());
+                cfg.distro_origin = config::Provenance::Project;
+            }
+            let free = Part::ALL.into_iter().filter(|part| !part.undecided(&cfg));
+            free.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rolled(false, false, false),
+            Part::ALL,
+            "nothing is set aside"
+        );
+        assert_eq!(rolled(true, false, false), [Part::NixTools]);
+        assert_eq!(
+            rolled(true, false, true),
+            [Part::NixChannel, Part::NixTools, Part::Distro],
+            "the project answers for its own channel and image"
+        );
+        assert_eq!(rolled(false, true, false), [Part::MiseEngine]);
+        assert_eq!(rolled(false, true, true), [Part::MiseEngine]);
+        assert!(rolled(true, true, false).is_empty());
+    }
+
+    /// What each target does, whole and narrowed to one app.
+    #[test]
+    fn each_target_asks_for_its_own_parts() {
+        let asked = |what: &str, narrowed: bool| {
+            let parts = Part::ALL.into_iter();
+            parts
+                .filter(|part| part.asked_for(what, narrowed))
+                .collect::<Vec<_>>()
+        };
+        let project_wide = [Part::MiseEngine, Part::NixTools, Part::Distro];
+        assert_eq!(asked("all", false), Part::ALL);
+        for what in ["all", "nix", "mise", "distro", "provision"] {
+            let mut kept = asked(what, false);
+            kept.retain(|part| !project_wide.contains(part));
+            assert_eq!(asked(what, true), kept, "{what}, narrowed");
+        }
+        assert_eq!(asked("nix", false), [Part::NixChannel]);
+        assert_eq!(asked("distro", false), [Part::Distro]);
+        assert_eq!(asked("provision", false), [Part::InstallSteps]);
+        assert_eq!(
+            asked("mise", false),
+            [
+                Part::MiseEngine,
+                Part::NixTools,
+                Part::MisePackages,
+                Part::ProjectTools
+            ]
         );
     }
 

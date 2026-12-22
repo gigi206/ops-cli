@@ -674,6 +674,247 @@ fn a_mise_roll_whose_preparation_fails_is_a_failure_not_a_missing_sandbox() {
     assert_eq!(out.status.code(), Some(1), "{log}");
 }
 
+/// A `nix` stand-in that resolves every reference to a revision of its own, derived from the
+/// reference, and appends its arguments to the file `FAKE_NIX_LOG` names: which channel a roll
+/// wrote is then read off its lock, with no network.
+fn resolving_nix(dir: &Path) -> std::path::PathBuf {
+    let nix = dir.join("nix");
+    let script = r#"#!/bin/sh
+echo "$*" >> "$FAKE_NIX_LOG"
+for last; do :; done
+rev=$(printf %s "$last" | sha1sum | cut -c1-40)
+case "$*" in
+*"flake metadata"*--json*) printf '{"revision":"%s","url":"%s/%s"}\n' "$rev" "$last" "$rev" ;;
+*"flake metadata"*) printf 'Resolved URL:  %s\nRevision:      %s\n' "$last" "$rev" ;;
+*) echo "nix (Nix) 2.34.0" ;;
+esac
+"#;
+    // Written by a child shell, so no descriptor open on it is held across another test's exec.
+    let written = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+            "sh",
+        ])
+        .arg(script)
+        .arg(&nix)
+        .status()
+        .expect("spawn /bin/sh");
+    assert!(written.success());
+    nix
+}
+
+/// Every lock under `data`, by its path there and the source its first line names.
+fn locks_under(data: &Path) -> std::collections::BTreeMap<String, String> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut dirs = vec![data.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "lock") {
+                let name = path.strip_prefix(data).unwrap().display().to_string();
+                // The project's own directory is named after its path, which a test does not choose.
+                let name = match name.strip_prefix("sbx/projects/") {
+                    Some(rest) => format!("project/{}", rest.split_once('/').unwrap().1),
+                    None => name.trim_start_matches("sbx/").to_string(),
+                };
+                let body = std::fs::read_to_string(&path).unwrap_or_default();
+                if !body.is_empty() {
+                    found.insert(name, body);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// A roll leaves alone each channel that a configuration it could not take decides, and rolls the
+/// others: a global config that cannot be read, a project one that cannot, or a project changed
+/// since it was trusted. Resolved without that layer, the global channel would be locked on the
+/// default source, or the machine's global lock rewritten for a project that pins its own, and the
+/// pins of the packages the layer declares dropped as no longer declared.
+///
+/// Each row holds the whole of what the roll wrote, so a channel rolled by mistake shows as well as
+/// one left out. The rows with nothing set aside are the witnesses: the same command, rolling.
+#[test]
+fn a_roll_leaves_alone_what_a_configuration_set_aside_decides() {
+    let bin = TmpDir::new("nixb");
+    let nix = resolving_nix(bin.path());
+    let good = "nixpkgs = \"nixos-24.11\"\n[packages]\ntool = \"flake:github:demo/tool\"\n";
+    let pin = "nixpkgs = \"nixos-25.05\"\n";
+    // Which layer is set aside, and how: the global config, the project one, and what is added to
+    // each once the project is trusted.
+    let states = [
+        ("nothing", None, "", ""),
+        ("nothing, a project that pins", Some(pin), "", ""),
+        ("the global config", None, "[[[\n", ""),
+        (
+            "the global config, a project that pins",
+            Some(pin),
+            "[[[\n",
+            "",
+        ),
+        ("the project config", Some(pin), "", "[[[\n"),
+        ("a changed project", Some(pin), "", "# changed\n"),
+    ];
+    let (global, project, engine, app) = (
+        "nixpkgs.lock",
+        "project/nixpkgs.lock",
+        "mise-engine.lock",
+        "apps/demo/nixpkgs.lock",
+    );
+    let (old, pinned) = ("nixos-24.11", "nixos-25.05");
+    // Per command and state: the exit code, whether a channel is said to be left alone, and every
+    // lock written with the source it holds. An app inherits a project's pin, so there is no
+    // revision of its own to roll under one, whatever the global config says.
+    type Cell<'a> = (i32, bool, &'a [(&'a str, &'a str)]);
+    let rows: [(&[&str], [Cell; 6]); 4] = [
+        (
+            &["upgrade", "nix"],
+            [
+                (0, false, &[(global, old)]),
+                (0, false, &[(project, pinned)]),
+                (1, true, &[]),
+                (0, false, &[(project, pinned)]),
+                (1, true, &[]),
+                (1, true, &[]),
+            ],
+        ),
+        (
+            &["upgrade", "mise"],
+            [
+                (0, false, &[(engine, old)]),
+                (0, false, &[(engine, old)]),
+                (1, true, &[]),
+                (1, true, &[]),
+                (1, true, &[(engine, old)]),
+                (1, true, &[(engine, old)]),
+            ],
+        ),
+        (
+            &["upgrade", "nix", "--app", "demo"],
+            [
+                (0, false, &[(app, old)]),
+                (1, false, &[]),
+                (1, true, &[]),
+                (1, false, &[]),
+                (1, true, &[]),
+                (1, true, &[]),
+            ],
+        ),
+        (
+            &["upgrade", "nix", "--dry-run"],
+            [
+                (0, false, &[]),
+                (0, false, &[]),
+                (1, true, &[]),
+                (0, false, &[]),
+                (1, true, &[]),
+                (1, true, &[]),
+            ],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (args, per_state) in rows {
+        for ((state, body, after_global, after_project), (code, held, expected)) in
+            states.into_iter().zip(per_state)
+        {
+            let (config, data, proj) = (TmpDir::new("upc"), TmpDir::new("upd"), TmpDir::new("upp"));
+            let log = config.path().join("nix.log");
+            let run = |args: &[&str]| {
+                sbx()
+                    .args(args)
+                    .current_dir(proj.path())
+                    .env("XDG_CONFIG_HOME", config.path())
+                    .env("XDG_DATA_HOME", data.path())
+                    .env("XDG_STATE_HOME", config.path().join("state"))
+                    .env("SBX_NIX_BIN", &nix)
+                    .env("FAKE_NIX_LOG", &log)
+                    .output()
+                    .expect("spawn sbx")
+            };
+            write_profile(config.path(), "demo", "cmd = [\"demo\"]\n");
+            if let Some(body) = body {
+                let file = proj.path().join(".sbx.toml");
+                std::fs::write(&file, body).unwrap();
+                let trusted = run(&["trust", "--yes", ".sbx.toml"]);
+                assert!(trusted.status.success(), "{trusted:?}");
+                std::fs::write(&file, format!("{body}{after_project}")).unwrap();
+            }
+            let global_file = config.path().join("sbx/sbx.toml");
+            std::fs::write(&global_file, format!("{good}{after_global}")).unwrap();
+            let _ = std::fs::remove_file(&log);
+
+            let out = run(args);
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            let locks = locks_under(data.path());
+            let written: Vec<(&str, bool)> = locks
+                .iter()
+                .map(|(name, body)| {
+                    let source = expected.iter().find(|(n, _)| n == name).map(|(_, s)| *s);
+                    (name.as_str(), source.is_some_and(|s| body.contains(s)))
+                })
+                .collect();
+            if written.len() != expected.len()
+                || written.iter().any(|(_, right)| !right)
+                || out.status.code() != Some(code)
+                || held != said.contains("not rolled")
+            {
+                wrong.push(format!(
+                    "{args:?}, set aside: {state}: exit {:?}, locks {locks:?}, expected \
+                     {expected:?} and {code}\n{said}",
+                    out.status.code()
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The pins of the packages a global config declares survive a roll run while that config cannot be
+/// read: read as declaring none, they would be dropped as no longer declared, and the next launch
+/// would pin whatever is newest.
+#[test]
+fn a_roll_keeps_the_pins_of_packages_an_unread_config_declares() {
+    let bin = TmpDir::new("nixb");
+    let nix = resolving_nix(bin.path());
+    let (config, data, proj) = (TmpDir::new("upc"), TmpDir::new("upd"), TmpDir::new("upp"));
+    let file = config.path().join("sbx/sbx.toml");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let good = "[packages]\ntool = \"flake:github:demo/tool\"\n";
+    let roll = |global: String| {
+        std::fs::write(&file, global).unwrap();
+        let out = sbx()
+            .arg("upgrade")
+            .current_dir(proj.path())
+            .env("XDG_CONFIG_HOME", config.path())
+            .env("XDG_DATA_HOME", data.path())
+            .env("SBX_NIX_BIN", &nix)
+            .env("FAKE_NIX_LOG", config.path().join("nix.log"))
+            .output()
+            .expect("spawn sbx upgrade");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.code(), said, locks_under(data.path()))
+    };
+    let (code, said, pinned) = roll(good.to_string());
+    assert_eq!(code, Some(0), "{said}");
+    assert!(
+        pinned
+            .values()
+            .any(|lock| lock.contains("github:demo/tool")),
+        "the package is pinned to begin with: {pinned:?}\n{said}"
+    );
+    let (code, said, after) = roll(format!("{good}[[[\n"));
+    assert_eq!(code, Some(1), "{said}");
+    assert_eq!(after, pinned, "{said}");
+}
+
 /// The install-step roll, the same way: a preparation that fails on a host that can sandbox fails
 /// the app it was made for.
 #[test]

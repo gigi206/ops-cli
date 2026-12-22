@@ -63,6 +63,20 @@ the anonymous ceiling of 60 an hour per IP unless nix's own configuration gives 
 `all` carries on past a channel that fails. Each one reports its own outcome, what the others
 moved stays moved, and the command exits 1, so running it again retries what failed.
 
+A roll resolves what the configuration declares, so it leaves alone what it cannot tell. When the
+global config or the project's `.sbx.toml` cannot be read, or the project changed since it was
+trusted, a launch refuses; `sbx upgrade` names the parts that layer decides, leaves their locks as
+they are, rolls the others and exits 1:
+
+| Set aside | Still rolled |
+|---|---|
+| the global config | the channel and the image of a project that declares its own, and the project's `nix:` tools |
+| the project, unreadable or changed | the mise engine |
+
+A dry run leaves the same parts out. Fix the file, move it aside or re-approve the project with
+[`sbx trust`](trust), then run it again. A project never approved is not in this case: its pin is
+withheld, as at launch, and the global channel is what its cage uses.
+
 - `sbx upgrade nix` rolls the base channel, leaving the mise engine lock untouched.
 - `sbx upgrade mise` rolls the mise engine + the project's `nix:` tools + `mise:`
   packages (an in-cage `mise upgrade` per home) + the declared operations' tool pool

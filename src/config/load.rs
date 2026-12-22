@@ -50,6 +50,19 @@ pub(crate) fn load(cwd: &Path) -> Resolved {
 const UNREAD_GLOBAL: &str = "the global config exists but cannot be read";
 const UNREAD_PROJECT: &str = "the project config exists but cannot be read";
 
+/// How the refusal of a project changed since it was trusted goes on, past the name of its file.
+const CHANGED_PROJECT: &str = ", or a file its trust covers, changed since it was trusted";
+
+/// Which layers a load did not take as they are written ([`Resolved::set_aside`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SetAside {
+    /// The global config is there and could not be read.
+    pub(crate) global: bool,
+    /// The project config is there and could not be read, or it changed since it was trusted and
+    /// its security fields are held back.
+    pub(crate) project: bool,
+}
+
 /// How the warning of a project whose covered files cannot be hashed begins, by which
 /// [`load_approved`] tells a project no approval can be recorded for.
 const UNVERIFIABLE: &str = "cannot verify the trust of";
@@ -63,6 +76,21 @@ impl Resolved {
             .iter()
             .map(String::as_str)
             .filter(|why| why.starts_with(UNREAD_GLOBAL) || why.starts_with(UNREAD_PROJECT))
+    }
+
+    /// The layers a launch stops on because this resolution is without what they say, or without
+    /// part of it. A project never approved is not one: its security fields are withheld by
+    /// design, and a launch runs without them.
+    pub(crate) fn set_aside(&self) -> SetAside {
+        let changed = |why: &String| {
+            why.strip_prefix(PROJECT_CONFIG)
+                .is_some_and(|rest| rest.starts_with(CHANGED_PROJECT))
+        };
+        let refusals = || self.refusals.iter();
+        SetAside {
+            global: refusals().any(|why| why.starts_with(UNREAD_GLOBAL)),
+            project: refusals().any(|why| why.starts_with(UNREAD_PROJECT) || changed(why)),
+        }
     }
 }
 
@@ -201,8 +229,8 @@ fn load_layers(cwd: &Path, source: Source, layer: ProjectLayer<'_>) -> Resolved 
              stops until it is re-approved, and `sbx trust` shows what changed"
         ));
         refusals.push(format!(
-            "{PROJECT_CONFIG}, or a file its trust covers, changed since it was trusted, so its \
-             security fields are held back: review what changed and re-approve it with `sbx trust`"
+            "{PROJECT_CONFIG}{CHANGED_PROJECT}, so its security fields are held back: review what \
+             changed and re-approve it with `sbx trust`"
         ));
     }
 
@@ -3413,7 +3441,8 @@ mod tests {
     }
 
     /// Only a layer that could not be read declares what nobody can tell. A project changed since it
-    /// was trusted is refused at launch too, and was read.
+    /// was trusted is refused at launch too, and was read. Both are set aside, by the layer they are
+    /// of; a project never approved is not, nor is a refusal of an entry of a layer that was taken.
     #[test]
     fn an_unread_layer_is_told_from_a_refused_one_that_was_read() {
         let _lock = crate::testutil::env_lock();
@@ -3422,10 +3451,22 @@ mod tests {
         let _state = crate::testutil::EnvVar::set("XDG_STATE_HOME", root.join("state"));
         let config = root.join(PROJECT_CONFIG);
         std::fs::write(&config, "[packages]\njq = \"nix:jq\"\n").unwrap();
+        let aside = |global, project| SetAside { global, project };
+        assert_eq!(
+            load(root.path()).set_aside(),
+            aside(false, false),
+            "never approved"
+        );
         let store = trust::default_store_dir().expect("a trust store under the fixture root");
         trust::trust(&store, &config).unwrap();
+        assert_eq!(
+            load(root.path()).set_aside(),
+            aside(false, false),
+            "trusted"
+        );
         std::fs::write(&config, "[packages]\nfd = \"nix:fd\"\n").unwrap();
         let changed = load(root.path());
+        assert_eq!(changed.set_aside(), aside(false, true), "changed");
         assert!(
             !changed.refusals.is_empty() && changed.unread_layers().next().is_none(),
             "{:?}",
@@ -3434,10 +3475,29 @@ mod tests {
 
         std::fs::write(&config, "[packages\n").unwrap();
         let unread = load(root.path());
+        assert_eq!(unread.set_aside(), aside(false, true), "unread");
         let unread: Vec<_> = unread.unread_layers().collect();
         assert!(
             unread.len() == 1 && unread[0].contains(PROJECT_CONFIG),
             "{unread:?}"
+        );
+
+        std::fs::write(&config, "[fs]\nmisspelled = [\"x\"]\n").unwrap();
+        let refused = load(root.path());
+        assert!(!refused.refusals.is_empty(), "the entry stops a launch");
+        trust::trust(&store, &config).unwrap();
+        assert_eq!(
+            load(root.path()).set_aside(),
+            aside(false, false),
+            "an entry refused"
+        );
+        let global = root.join("config/sbx/sbx.toml");
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        std::fs::write(&global, "[packages\n").unwrap();
+        assert_eq!(
+            load(root.path()).set_aside(),
+            aside(true, false),
+            "unread, global"
         );
     }
 
