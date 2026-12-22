@@ -98,7 +98,9 @@ launch:
   greeting is a frame from the host that must not reach the cage unseen.
 - **So does a `query`.** The answer a plugin asks the host for is read by the plugin, so a
   manifest without `inspect_replies` has its plugin refused a query, and the frame it was
-  deciding with it, as it is never shown a reply.
+  deciding with it, as it is never shown a reply. Under `pgwire` a query is refused the same
+  way while the plugin decides the startup packet: the host resource reads the first message
+  it receives as that packet, so nothing can be asked of it before.
 
 `deny_frame` is optional because it does not generalise: it fits a protocol whose
 refusal is the same whatever was refused, and a protocol whose refusal must echo a

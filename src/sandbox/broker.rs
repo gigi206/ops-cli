@@ -904,6 +904,17 @@ pub(crate) fn relay_one<H: Read + Write>(
                          `inspect_replies`: a query's answer is the host's"
                         .to_string());
                 }
+                // The connection's first message under `pgwire` is the startup packet, the one with no
+                // type byte. The host resource reads whatever comes first as that packet, and a query
+                // is written with its type byte, so one sent before it could only be misread: the
+                // resource closes, and the refusal would blame it.
+                if matches!(spec.framing, Framing::PgWire) && !typed {
+                    return Err(
+                        "the plugin asked to query the host resource before the cage's \
+                         startup packet reached it, which `pgwire` has no message for"
+                            .to_string(),
+                    );
+                }
                 // Guard: never in a query. The plugin reads what comes back, so a service that
                 // echoes would hand it the secret — the one path where placing the value would
                 // let the plugin read it.
@@ -2708,6 +2719,59 @@ mod tests {
         assert!(err.contains("needs `inspect_replies`"), "{err}");
         assert!(host.seen.is_empty(), "the query never reached the host");
         assert_eq!(plugin.shown, vec![(Direction::Up, b"p".to_vec())]);
+    }
+
+    /// Under `pgwire` the host resource reads the first message it receives as the startup packet,
+    /// so a query the plugin asks for while it decides that packet is refused, naming why, before
+    /// anything reaches the host. One asked for on any later message is served.
+    #[test]
+    fn a_pgwire_query_waits_for_the_startup_packet() {
+        let spec = BrokerSpec {
+            framing: Framing::PgWire,
+            ..inspecting(None)
+        };
+        for started in [false, true] {
+            let (mut host, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            for reply in [b"Zanswer", b"Zresult"] {
+                write_frame(&mut peer, Framing::PgWire, reply, true).unwrap();
+            }
+            let mut plugin = ScriptedPlugin::new(vec![
+                Answer {
+                    verdict: Verdict::Query(b"Qlookup".to_vec()),
+                    expect_reply: true,
+                    more: false,
+                    label: None,
+                },
+                ScriptedPlugin::forward(),
+                ScriptedPlugin::forward(),
+            ]);
+            let mut progress = Progress::default();
+            let relayed = relay_one(
+                b"Qcage",
+                7,
+                &spec,
+                &mut plugin,
+                &mut host,
+                None,
+                started,
+                &mut progress,
+            );
+            assert_eq!(relayed.is_ok(), started, "{:?}", relayed.as_ref().err());
+            // Half closed: dropped with replies unread, the socket would reset the peer's read.
+            host.shutdown(std::net::Shutdown::Write).unwrap();
+            let sent =
+                std::iter::from_fn(|| read_frame(&mut peer, Framing::PgWire, 4096, true).unwrap())
+                    .collect::<Vec<_>>();
+            if started {
+                assert_eq!(relayed.unwrap().to_cage, [b"Zresult"]);
+                assert_eq!(sent, [&b"Qlookup"[..], b"Qcage"]);
+            } else {
+                let err = relayed.expect_err("a query before the startup packet");
+                assert!(err.contains("before the cage's startup packet"), "{err}");
+                assert!(sent.is_empty(), "nothing reached the host: {sent:?}");
+                assert_eq!(progress.queries, 0);
+            }
+        }
     }
 
     /// Whatever goes wrong with the plugin, the frame is refused rather than forwarded on a guess.
