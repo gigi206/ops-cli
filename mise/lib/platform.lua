@@ -35,56 +35,6 @@ function M.normalize_os(os)
   end
 end
 
--- Detect current architecture
---
--- The vfox RUNTIME object exposes `archType` (convention matches `osType`).
--- Upstream mise-nix code used `RUNTIME.arch`, which is never populated by
--- vfox -- the check always fell through to the `uname -m` branch. We accept
--- both field names defensively so the fast path works on either API shape,
--- without breaking when one of them is nil.
-function M.detect_arch()
-  if RUNTIME and (RUNTIME.archType or RUNTIME.arch) then
-    return M.normalize_arch(RUNTIME.archType or RUNTIME.arch)
-  else
-    -- Fallback for cases where RUNTIME is not available (like testing)
-    local uname_ok, uname_result = shell.try_exec("uname -m")
-    if uname_ok and uname_result then
-      uname_result = uname_result:gsub("%s+", "")  -- trim whitespace
-      return M.normalize_arch(uname_result)
-    end
-
-    -- Default fallback to x86_64
-    return "x86_64"
-  end
-end
-
--- Normalize architecture names to Nix system format
-function M.normalize_arch(arch)
-  arch = arch:lower()
-  if arch == "arm64" or arch == "aarch64" then
-    return "aarch64"
-  elseif arch == "x86_64" or arch == "amd64" then
-    return "x86_64"
-  else
-    return arch
-  end
-end
-
--- Get Nix system identifier (arch-os)
-function M.get_nix_system()
-  local arch = M.detect_arch()
-  local os = M.detect_os()
-
-  -- Convert OS to Nix system format
-  if os == "macos" then
-    return arch .. "-darwin"
-  elseif os == "linux" then
-    return arch .. "-linux"
-  else
-    return arch .. "-" .. os
-  end
-end
-
 -- Get the nixpkgs repository URL (configurable via environment)
 function M.get_nixpkgs_repo_url()
   return os.getenv("MISE_NIX_NIXPKGS_REPO_URL") or "https://github.com/NixOS/nixpkgs"
@@ -124,11 +74,6 @@ end
 -- Get the impure flag for nix build command
 function M.get_impure_flag()
   return M.needs_impure_mode() and "--impure " or ""
-end
-
--- Get the full nix build prefix (env vars + impure flag)
-function M.get_nix_build_prefix()
-  return M.get_env_prefix() .. M.get_impure_flag()
 end
 
 -- Choose the best store path that has binaries

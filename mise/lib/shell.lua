@@ -66,15 +66,6 @@ function M.symlink_force(src, dst)
   file.symlink(src, dst)
 end
 
--- Batch create multiple symlinks
-function M.symlink_batch(operations)
-  if not operations or #operations == 0 then return end
-
-  for _, op in ipairs(operations) do
-    M.symlink_force(op.src, op.dst)
-  end
-end
-
 -- Check if running in containerized environment (K8s/PVC).
 -- /.dockerenv presence is probed via path_exists rather than try_exec("test -f"):
 -- try_exec returns (ok, stdout) and ok is the pcall-success boolean — true even

@@ -41,11 +41,6 @@ function M.extract_extension_id(tool_or_flake)
     "^vscode%+install=vscode%-extensions%.(.+)")
 end
 
--- Directory management
-function M.get_extensions_dir()
-  return os.getenv("HOME") .. "/.vscode/extensions"
-end
-
 -- Removed: Extension symlink installation is no longer used
 -- We now only use VSIX installation for proper VSCode integration
 
