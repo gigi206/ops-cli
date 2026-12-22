@@ -5367,11 +5367,17 @@ fn a_command_a_refusal_recommends_reaches_the_refused_file() {
 #[test]
 fn a_rule_for_a_profile_is_weighed_without_the_project_it_is_written_from() {
     let mine = |posture: &str| format!("[app.my]\ncmd = \"x\"\nnetwork = \"{posture}\"\n");
-    // The global posture, the project's text, and whether a rule finds a posture to join.
-    for (global, project, joins) in [
-        ("shared", mine("deny"), false),
-        ("deny", mine("shared"), true),
-        ("allow", "network = \"none\"\n".to_string(), true),
+    // The global posture, the project's text, the verbs whose rule is written, and whether it finds
+    // a posture to join.
+    for (global, project, writes, joins) in [
+        ("shared", mine("deny"), &["allow"][..], false),
+        ("deny", mine("shared"), &["allow", "deny", "mute"], true),
+        (
+            "allow",
+            "network = \"none\"\n".to_string(),
+            &["allow"],
+            true,
+        ),
     ] {
         for verb in ["allow", "deny", "mute"] {
             let at = format!("{verb} over {global}");
@@ -5388,7 +5394,7 @@ fn a_rule_for_a_profile_is_weighed_without_the_project_it_is_written_from() {
                 let said = String::from_utf8_lossy(&out.stdout).into_owned()
                     + &String::from_utf8_lossy(&out.stderr);
                 let opened = denies_not_reaching(&said).map(|(line, _)| format!("{line}\n"));
-                let opens = text.contains("shared") && verb == "deny" && joins;
+                let opens = text.contains("shared") && verb == "deny" && writes.contains(&verb);
                 assert_eq!(opened.is_some(), opens, "{at}: {said}");
                 let said = said.replace(&opened.unwrap_or_default(), "");
                 let profile = std::fs::read_to_string(fx.profile_path("my")).unwrap();
@@ -5396,7 +5402,7 @@ fn a_rule_for_a_profile_is_weighed_without_the_project_it_is_written_from() {
             };
             let (code, said, profile) = write(&project);
             assert_eq!((code, said.clone(), profile.clone()), write(""), "{at}");
-            assert_eq!(code == Some(0), joins || verb == "allow", "{at}: {said}");
+            assert_eq!(code == Some(0), writes.contains(&verb), "{at}: {said}");
             assert_eq!(
                 profile.contains("mode = \"deny\""),
                 !joins && verb == "allow",
@@ -6020,7 +6026,7 @@ fn a_write_says_what_the_network_it_lays_leaves_behind() {
             &allows,
             &bare,
             "",
-            &["net", "mute", "x.test", "-a", "my", "-g"],
+            &["net", "allow", "x.test", "-a", "my", "-g"],
             PROFILE,
             &[mode, setting, deny],
         ),
@@ -6200,6 +6206,84 @@ fn a_write_says_what_the_network_it_lays_leaves_behind() {
         let shown = String::from_utf8_lossy(&shown.stdout);
         assert!(shown.contains(&format!("network: {kept}")), "{at}: {shown}");
     }
+}
+
+/// A `deny` or a `mute` aimed at an app that runs under an inherited denylist is refused, in each
+/// file it can be written to: the table it needs would take the app to `deny`, closing every host
+/// the gesture was not about. Nothing is written, and the command the refusal gives keeps the
+/// posture: the rule then goes in and the app still runs under `allow`. An app with a posture of
+/// its own, one under a mode a table inherits, and an `allow` rule are written as before.
+#[test]
+fn a_rule_that_would_close_an_app_under_a_denylist_is_refused() {
+    let open = "[network]\nmode = \"allow\"\ndeny = [\"worse.test\"]\n";
+    let (bare, posed) = ("cmd = \"x\"\n", "cmd = \"x\"\nnetwork = \"allow\"\n");
+    let asks = "network = \"ask\"\n";
+    let cases = [
+        (open, "", bare, "deny", "-g", true),
+        (open, "", bare, "mute", "-g", true),
+        ("network = \"allow\"\n", "", bare, "deny", "-g", true),
+        (open, "", bare, "deny", "-l", true),
+        ("", "network = \"allow\"\n", bare, "mute", "-l", true),
+        (open, "", bare, "allow", "-g", false),
+        (open, "", posed, "deny", "-g", false),
+        (open, "", posed, "deny", "-l", false),
+        (asks, "", bare, "deny", "-g", false),
+        ("network = \"deny\"\n", "", bare, "mute", "-g", false),
+    ];
+    let mut failed = Vec::new();
+    for (global, project, profile, verb, scope, refused) in cases {
+        let fx = Project::new("net");
+        let config = fx.config_home.path().join("sbx");
+        std::fs::create_dir_all(config.join("apps")).unwrap();
+        std::fs::write(config.join("sbx.toml"), global).unwrap();
+        std::fs::write(config.join("apps/my.toml"), profile).unwrap();
+        let local = fx.proj.path().join(".sbx.toml");
+        if !project.is_empty() {
+            std::fs::write(&local, project).unwrap();
+            assert!(fx.run(&["trust", "--yes"]).status.success());
+        }
+        let held = || {
+            let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_default();
+            (read(&config.join("apps/my.toml")), read(&local))
+        };
+        let before = held();
+        let rule = ["net", verb, "bad.test", "-a", "my", scope];
+        let at = format!("{rule:?} over {global:?}, {project:?}, {profile:?}");
+        let out = fx.run(&rule);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        if !refused {
+            if !out.status.success() {
+                failed.push(format!("{at}: refused\n{err}"));
+            }
+            continue;
+        }
+        let (Some(2), true, true) = (
+            out.status.code(),
+            held() == before,
+            err.contains("would run under `deny`"),
+        ) else {
+            failed.push(format!("{at}: {}, {:?}\n{err}", out.status, held()));
+            continue;
+        };
+        let repair = err
+            .split('`')
+            .find(|quoted| quoted.starts_with("sbx config set "));
+        let repair = repair.unwrap_or_else(|| panic!("{at}: no command in {err}"));
+        run_as_a_shell_reads_it(&fx, repair, "", &at);
+        if scope == "-l" {
+            fx.run_ok(&["trust", "--yes"]);
+        }
+        fx.run_ok(&rule);
+        let shown = fx.run_ok(&["config", "show", "-a", "my"]);
+        let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+        let written = held();
+        if !shown.contains("network: allow")
+            || !(written.0.contains("bad.test") || written.1.contains("bad.test"))
+        {
+            failed.push(format!("{at}: after {repair}: {written:?}\n{shown}"));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
 /// A write to a `[broker.<name>]` of a project says when the load leaves the table out because no

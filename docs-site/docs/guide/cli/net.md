@@ -100,6 +100,12 @@ an app profile that sets a `network` of its own does not, and the command names 
 rule misses, with the command that adds it there
 ([what a table does not inherit](../configuration/network#what-a-table-does-not-inherit)).
 
+A `deny` or a `mute` for an app that runs under an inherited `network = "allow"` is refused,
+with exit code 2. It needs a `[network]` table of the app's own, which does not take that posture
+up: the app would run under `deny`, and every host no rule allows would close. The refusal gives
+the command that keeps the posture, `sbx config set network allow -a <app> -g` for a profile;
+run it, then the rule goes in.
+
 `--session` instead loads the rule into the **live overlay** of the running session(s),
 which the proxy folds into its effective policy: so it takes effect **immediately**, on an
 allowlist or denylist session as well as [`ask`](../networking/ask): a `--session allow` opens

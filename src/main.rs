@@ -1623,9 +1623,14 @@ fn inherited_posture(
     };
     // The app's own posture when a layer set one, else the baseline it runs under. A filtering
     // posture is the one that reads rules at all: `none`/`shared` carry none.
-    let effective = entry.network.as_ref().unwrap_or(&resolved.network);
-    match effective {
-        config::NetworkPolicy::Allowlist(_) => Inherited::FilteringPosture,
+    match (&entry.network, &resolved.network) {
+        (None, config::NetworkPolicy::Allowlist(baseline))
+            if baseline.default_action() == allowlist::DefaultAction::Allow =>
+        {
+            Inherited::Denylist
+        }
+        (Some(config::NetworkPolicy::Allowlist(_)), _)
+        | (None, config::NetworkPolicy::Allowlist(_)) => Inherited::FilteringPosture,
         _ => Inherited::Nothing,
     }
 }

@@ -307,6 +307,10 @@ pub(crate) enum ManageError {
     /// mute; refuse rather than write an inert rule. An app that inherits a filtering posture is
     /// not refused: the rule joins it ([`Inherited::FilteringPosture`]).
     MuteNeedsPosture(PostureAt),
+    /// A `deny` or a `mute` was aimed at an app that runs under an inherited denylist
+    /// ([`Inherited::Denylist`]): the table that would carry it takes the app to `deny`, so refuse
+    /// and let the user write the posture first.
+    RuleClosesApp(EgressList, PostureAt),
     /// The target's network is explicitly `shared`/`none` (a non-filtering posture); adding a rule
     /// would silently flip a deliberate choice, so refuse and let the user change it explicitly.
     NonFilteringPosture(String, PostureAt),
@@ -903,6 +907,15 @@ impl std::fmt::Display for ManageError {
                 "no filtering network posture is set, so a `mute` rule would be inert (there is no \
                  proxy to suppress a refusal from) — set a posture first: {} or {}{}",
                 at.command("deny"),
+                at.command("allow"),
+                at.then_retry()
+            ),
+            ManageError::RuleClosesApp(list, at) => write!(
+                f,
+                "the app runs under the `allow` of the layer below, which a `[network]` table of its \
+                 own does not keep: with this `{}` rule in one, it would run under `deny`, and \
+                 every host no rule allows would close — keep its posture first: {}{}",
+                list.key(),
                 at.command("allow"),
                 at.then_retry()
             ),
@@ -4198,6 +4211,11 @@ pub(crate) enum Inherited {
     /// **not** name a `mode`: naming one is declaring a policy of one's own, which replaces exactly
     /// what the rule meant to add to.
     FilteringPosture,
+    /// The denylist (`mode = "allow"`) an app runs under with no `network` of its own in any layer.
+    /// A table written for it replaces that posture rather than amending it, and one with no `mode`
+    /// takes `deny`, so a `deny` or a `mute` refuses: a gesture about one host would close the
+    /// others. An `allow` rule is written, closing them being what an allowlist asks for.
+    Denylist,
 }
 
 /// Add an egress `rule` to the `list` (allow/deny) of the target file's network policy — the
@@ -4250,7 +4268,10 @@ pub(crate) fn add_egress_rule(
     };
 
     let outcome = match case {
-        NetCase::Absent if inherited == Inherited::FilteringPosture => {
+        NetCase::Absent if inherited == Inherited::Denylist && list != EgressList::Allow => {
+            return Err(ManageError::RuleClosesApp(list, at(false)));
+        }
+        NetCase::Absent if inherited != Inherited::Nothing => {
             // Absent *here*, declared one layer down. The rule joins that layer, so this table is
             // written mode-less: it amends rather than replaces, and every list is legitimate —
             // a `deny` tightens the inherited posture and a `mute` has denials to suppress.
@@ -15496,6 +15517,7 @@ mod tests {
             ManageError::InvalidValue(odd(), "d".into(), Retry::Named),
             ManageError::DenyNeedsPosture(at()),
             ManageError::MuteNeedsPosture(at()),
+            ManageError::RuleClosesApp(EgressList::Deny, at()),
             ManageError::NonFilteringPosture(odd(), at()),
             ManageError::MalformedNetwork(odd()),
             ManageError::ProcNonEnforcingPosture(odd()),
