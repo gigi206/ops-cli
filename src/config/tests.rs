@@ -14279,6 +14279,60 @@ fn an_untrusted_projects_unknown_key_is_reported_too() {
     );
 }
 
+/// A section a project's trust drops whole is told in one line: the keys sbx does not know in it are
+/// named once the project is trusted, and not beside the line that drops the section. A key at the
+/// top level, and one of a table that is read either way, are named whatever the trust.
+#[test]
+fn a_section_dropped_for_want_of_trust_is_told_in_one_line() {
+    let text = "zztop = 1\nbinds = [{ path = \"/x\", zzbind = 1 }]\n\
+                [limits]\nzzlim = 1\n[seccomp]\nzzsec = 1\n[devices]\nzzdev = 1\n\
+                [ssh_agent]\nzzssh = 1\n[redact]\nzzred = 1\n[observe]\nzzobs = 1\n\
+                [distro]\nimage = \"x\"\nzzdis = 1\n[task.defaults]\nzztd = 1\n\
+                [plugin.x]\nzzplug = 1\n[open.a]\ncmd = \"true\"\nzzopen = 1\n\
+                [service.s]\ncmd = \"true\"\nzzsvc = 1\n[secret.defaults]\nzzsd = 1\n\
+                [flakes.f]\nflake = \"x\"\nzzfl = 1\n\
+                [app.a]\nzzapp = 1\n[app.a.open.b]\ncmd = \"true\"\nzzappopen = 1\n";
+    let dropped = [
+        ("zzbind", "bind(s)"),
+        ("zzlim", "`[limits]`"),
+        ("zzsec", "`[seccomp]`"),
+        ("zzdev", "`[devices]`"),
+        ("zzssh", "`[ssh_agent]`"),
+        ("zzred", "`[redact]`"),
+        ("zzobs", "`[observe]`"),
+        ("zzdis", "`distro`"),
+        ("zztd", "`[task.defaults]`"),
+        ("zzplug", "`[plugin.*]`"),
+        ("zzopen", "`[open]`"),
+        ("zzsvc", "`[service]`"),
+        ("zzsd", "`[secret.defaults]`"),
+        ("zzappopen", "`[open]`"),
+    ];
+    for state in [
+        TrustState::Untrusted,
+        TrustState::Changed,
+        TrustState::Trusted,
+    ] {
+        let proj = schema::parse(text.as_bytes()).expect("parses");
+        let mut r = resolve_no_plugins(RawConfig::default(), Some((proj, state)));
+        let app = r.apps.remove("a").expect("the app");
+        let said = [r.warnings, app.warnings].concat();
+        let named = |what: &str| said.iter().any(|w| w.contains(what));
+        for (key, section) in dropped {
+            let trusted = state == TrustState::Trusted;
+            assert_eq!(
+                named(&format!("`{key}`")),
+                trusted,
+                "{state:?}: {key}: {said:#?}"
+            );
+            assert!(trusted || named(section), "{state:?}: {section}: {said:#?}");
+        }
+        for key in ["`zztop`", "`zzfl`", "`zzapp`"] {
+            assert!(named(key), "{state:?}: {key}: {said:#?}");
+        }
+    }
+}
+
 /// A dropped bind is named, so the warning that precedes a re-approval says what it would grant;
 /// and the name, which comes from a file nobody vouched for, cannot forge a line of its own.
 #[test]

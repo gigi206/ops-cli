@@ -357,7 +357,7 @@ fn collect_from(cli: &CliOverrides, ambient: &AmbientOverrides) -> Result<Overri
     let t0 = match &ambient.config {
         Some(s) => {
             let mut parsed = parse_blob(s).map_err(|e| format!("{SBX_CONFIG}: {e}"))?;
-            super::warn_unknown_keys(&mut unknown, SBX_CONFIG, &parsed);
+            super::warn_unknown_keys(&mut unknown, SBX_CONFIG, &parsed, super::Heeded::Whole);
             blob_groups |= drop_net_groups(&mut parsed);
             declares_dropped(&parsed, &mut dropped);
             parsed
@@ -399,7 +399,12 @@ fn collect_from(cli: &CliOverrides, ambient: &AmbientOverrides) -> Result<Overri
     let mut t2 = RawConfig::default();
     for (i, c) in cli.config.iter().enumerate() {
         let mut parsed = parse_blob(c).map_err(|e| format!("--config (#{}): {e}", i + 1))?;
-        super::warn_unknown_keys(&mut unknown, &format!("--config (#{})", i + 1), &parsed);
+        super::warn_unknown_keys(
+            &mut unknown,
+            &format!("--config (#{})", i + 1),
+            &parsed,
+            super::Heeded::Whole,
+        );
         blob_groups |= drop_net_groups(&mut parsed);
         declares_dropped(&parsed, &mut dropped);
         t2 = overlay_into(t2, parsed);

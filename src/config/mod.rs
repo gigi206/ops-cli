@@ -2234,7 +2234,7 @@ fn resolve(
 
     // Say what was passed over before anything is applied, so a misspelled field is named next to
     // the values that did take effect rather than inferred from their absence.
-    warn_unknown_keys(&mut warnings, GLOBAL_CONFIG, &global);
+    warn_unknown_keys(&mut warnings, GLOBAL_CONFIG, &global, Heeded::Whole);
     // The global config is trusted by location, so it is honored in full: no
     // denylist, only key validation and the absolute-bind requirement.
     apply_env(
@@ -2675,9 +2675,7 @@ fn resolve(
             state,
             source: PROJECT_CONFIG,
         };
-        // Reported for an untrusted project too: an unknown key is a spelling question, not a
-        // capability, so withholding the answer would only leave the author guessing.
-        warn_unknown_keys(&mut warnings, PROJECT_CONFIG, &proj);
+        warn_unknown_keys(&mut warnings, PROJECT_CONFIG, &proj, Heeded::by(trusted));
         // `env` is a free field — applied from any project, minus the reserved-key
         // denylist for an untrusted or changed one.
         apply_env(
@@ -3858,16 +3856,32 @@ fn union_forward(base: &mut Vec<ForwardPort>, extra: Vec<ForwardPort>) {
 /// by [`warn_unknown_task_keys`] and [`apps::warn_unknown_app_keys`] instead, each called where the
 /// layer that supplied the entry — and the trust gate it passed — is known.
 ///
-/// A project's layer is reported whatever its trust, beside the note that a section waits for it:
-/// an unknown key is a question of spelling, which an approval does not settle. The keys of
-/// `[network]`, `[proc]`, `[notify]`, `[broker.<name>]` and `[task.<name>]` are named by the reader
-/// of each, which an untrusted project does not reach, so it has those sections named whole.
-pub(super) fn warn_unknown_keys(warnings: &mut Vec<String>, source: &str, raw: &schema::RawConfig) {
+/// `heeded` is what the layer is read for. A section a project's trust drops whole is named whole,
+/// where it is dropped, and none of its keys is named beside it: one line says the section waits,
+/// and its keys are named once it is read. The keys of `[network]`, `[proc]`, `[notify]`,
+/// `[broker.<name>]` and `[task.<name>]` are named by the reader of each, which an untrusted
+/// project does not reach either.
+pub(super) fn warn_unknown_keys(
+    warnings: &mut Vec<String>,
+    source: &str,
+    raw: &schema::RawConfig,
+    heeded: Heeded,
+) {
+    warnings.extend(raw.rest.keys().map(|key| unknown_key(source, key, "")));
+    warn_unknown_entry_keys(
+        warnings,
+        source,
+        &load::FoldOrigin::NONE,
+        &EntryTables::of_layer(raw),
+        heeded,
+    );
+    if heeded == Heeded::Free {
+        return;
+    }
     let mut report = |section: &str, keys: &BTreeMap<String, schema::RawIgnored>| {
         let notes = keys.keys().map(|key| unknown_key(source, key, section));
         warnings.extend(notes);
     };
-    report("", &raw.rest);
     if let Some(limits) = &raw.limits {
         report(" under `[limits]`", &limits.rest);
     }
@@ -3902,12 +3916,6 @@ pub(super) fn warn_unknown_keys(warnings: &mut Vec<String>, source: &str, raw: &
     {
         report(" under `[task.defaults]`", &defaults.rest);
     }
-    warn_unknown_entry_keys(
-        warnings,
-        source,
-        &load::FoldOrigin::NONE,
-        &EntryTables::of_layer(raw),
-    );
     // A `[plugin.<name>]` table names the variables one plugin reads, so an unknown key there is
     // named with the plugin it was written under: two plugins can misspell different things. The
     // reason says what the table supplies, since a setting written there for the plugin to read is
@@ -3947,6 +3955,23 @@ fn unknown_key(source: &str, key: &str, under: &str) -> String {
 fn under_table(path: &[&str]) -> String {
     let path: Vec<String> = path.iter().map(ToString::to_string).collect();
     format!(" under `[{}]`", schema::render_path(&path))
+}
+
+/// What of a layer or an app is read, and so whose unknown keys are worth naming.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Heeded {
+    /// Every table.
+    Whole,
+    /// Its free fields alone: those of a project no one trusted, or changed since, whose security
+    /// sections are dropped whole.
+    Free,
+}
+
+impl Heeded {
+    /// What of a project is read, `trusted` saying whether it is.
+    pub(super) fn by(trusted: bool) -> Self {
+        if trusted { Heeded::Whole } else { Heeded::Free }
+    }
 }
 
 /// The tables of a layer, an app or a bundle that hold an entry each, or one form of an entry that
@@ -4004,17 +4029,23 @@ impl<'a> EntryTables<'a> {
 ///
 /// An entry a bundle brought is named by the bundle, as `folded` or its own stamp has it, and so is
 /// what a bundle wrote in a package source that another file dresses.
+///
+/// Of a project read for its free fields alone (`heeded`), the package sources and the inline
+/// flakes are named: a package is withheld where it is installed, entry by entry, not with its
+/// table. The other tables are dropped whole, and named so.
 fn warn_unknown_entry_keys(
     warnings: &mut Vec<String>,
     source: &str,
     folded: &load::FoldOrigin,
     tables: &EntryTables<'_>,
+    heeded: Heeded,
 ) {
     type Unknown = BTreeMap<String, schema::RawIgnored>;
     let mut report = |source: &str, under: &str, keys: &Unknown| {
         warnings.extend(keys.keys().map(|key| unknown_key(source, key, under)));
     };
-    for bind in tables.binds {
+    let whole = heeded == Heeded::Whole;
+    for bind in tables.binds.iter().filter(|_| whole) {
         if let RawBind::Detailed(table) = bind {
             let under = match &table.path {
                 Some(path) => format!(" under the `binds` entry `{path}`"),
@@ -4023,13 +4054,13 @@ fn warn_unknown_entry_keys(
             report(source, &under, &table.rest);
         }
     }
-    for (name, entry) in tables.open {
+    for (name, entry) in tables.open.iter().filter(|_| whole) {
         if let schema::RawOpen::Detailed(table) = entry {
             let source = folded.label(source, load::Folded::Open, name);
             report(&source, &under_table(&["open", name]), &table.rest);
         }
     }
-    for (name, entry) in tables.service {
+    for (name, entry) in tables.service.iter().filter(|_| whole) {
         if let schema::RawService::Detailed(table) = entry {
             let source = folded.label(source, load::Folded::Service, name);
             report(&source, &under_table(&["service", name]), &table.rest);
@@ -4064,7 +4095,7 @@ fn warn_unknown_entry_keys(
             }
         }
     }
-    if let Some(defaults) = tables.defaults {
+    if let Some(defaults) = tables.defaults.filter(|_| whole) {
         let source = load::entry_source(source, defaults.from_bundle.as_deref());
         let mut report = |at: &[&str], keys| {
             report(
@@ -4176,7 +4207,7 @@ fn unknown_key_notes(mut raw: schema::RawConfig, file: &str, global: bool) -> Ve
     if global && !raw.mise_files.is_empty() {
         notes.push(global_mise_files_ignored(file));
     }
-    warn_unknown_keys(&mut notes, file, &raw);
+    warn_unknown_keys(&mut notes, file, &raw, Heeded::Whole);
     name_ignored_open_keys(&mut notes, file, &raw.open);
     if let Some(network) = &raw.network {
         warn_if_baseline_sets_default_methods(&mut notes, file, network);
@@ -4392,7 +4423,13 @@ fn unknown_bundle_key_notes(bundle: &schema::RawBundle, name: &str) -> Vec<Strin
     let mut notes = load::unread_bundle_keys(name, bundle);
     name_ignored_open_keys(&mut notes, &label, &bundle.open);
     let tables = EntryTables::of_bundle(bundle);
-    warn_unknown_entry_keys(&mut notes, &label, &load::FoldOrigin::NONE, &tables);
+    warn_unknown_entry_keys(
+        &mut notes,
+        &label,
+        &load::FoldOrigin::NONE,
+        &tables,
+        Heeded::Whole,
+    );
     if let Some(secret) = &bundle.secret {
         notes.extend(secrets::left_out_for_unknown_keys(&label, &secret.hosts));
     }
@@ -4412,7 +4449,7 @@ fn unknown_bundle_key_notes(bundle: &schema::RawBundle, name: &str) -> Vec<Strin
 /// reads ([`task_defaults_unread`]).
 fn unknown_app_key_notes(app: &schema::RawApp, source: &str) -> Vec<String> {
     let mut notes = Vec::new();
-    apps::warn_unknown_app_keys(&mut notes, source, app);
+    apps::warn_unknown_app_keys(&mut notes, source, app, Heeded::Whole);
     name_ignored_open_keys(&mut notes, source, &app.open);
     if let Some(network) = &app.network {
         apps::warn_if_app_sets_stats(&mut notes, source, network);
