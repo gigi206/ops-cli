@@ -60,6 +60,51 @@ fn the_project_s_mise_tools_are_equipped_only_once_it_is_approved() {
     }
 }
 
+/// A withheld mise file is said to lose its `[env]` only when it sets variables, through that table
+/// or a key mise read before it, or when what it sets cannot be read; whatever it declares, the line
+/// says that the cage's mise does not read it, and closes on the remedy.
+#[test]
+fn a_withheld_mise_file_is_said_to_lose_the_env_it_declares() {
+    const ENV: &str = "its `[env]` is not mapped into the cage";
+    let mut cfg = declaring_tools(crate::trust::TrustState::Untrusted);
+    let mut said_of = |name: &str, text: &[u8]| {
+        cfg.mise.as_mut().expect("the fixture's file").files = vec![(name.into(), text.to_vec())];
+        let line = withheld_mise(&cfg).expect("the file is withheld");
+        assert!(
+            line.contains("the cage's own mise does not read the project's files")
+                && crate::config::is_trust_drop(&line),
+            "{line}"
+        );
+        line
+    };
+    for (name, text) in [
+        ("mise.toml", &b"[env]\nA = \"1\"\n"[..]),
+        ("mise.toml", b"env.A = \"1\"\n[tools]\nnode = \"26\"\n"),
+        ("mise.toml", b"env_file = \".env\"\n"),
+        ("mise.toml", b"dotenv = \".env\"\n"),
+        ("mise.toml", b"env_path = [\"bin\"]\n"),
+        ("mise.toml", b"[env\n"),
+        ("mise.toml", b"\xff"),
+    ] {
+        let line = said_of(name, text);
+        assert!(line.contains(ENV), "{text:?}: {line}");
+    }
+    for (name, text, tools) in [
+        ("mise.toml", &b"[tools]\nnode = \"26\"\n"[..], true),
+        ("mise.toml", b"[vars]\nenv = \"1\"\n", false),
+        ("mise.toml", b"", false),
+        (".tool-versions", b"node 26\n", true),
+    ] {
+        let line = said_of(name, text);
+        assert!(!line.contains("[env]"), "{text:?}: {line}");
+        assert_eq!(
+            line.contains("its tools [node@26] are not equipped"),
+            tools,
+            "{text:?}: {line}"
+        );
+    }
+}
+
 /// The line a withheld mise file earns names tools out of a file nobody approved, so a key that
 /// carries an escape or a line break reaches the terminal as text.
 #[test]

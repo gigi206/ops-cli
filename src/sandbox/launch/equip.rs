@@ -257,9 +257,9 @@ pub(super) fn auto_equip_tokens(cfg: &crate::config::Resolved) -> Vec<String> {
     declared_equip_tokens(cfg)
 }
 
-/// The warning for a project whose mise files are withheld for want of trust, naming the files and
-/// the tools they declare that [`auto_equip_tokens`] would equip; `None` when they are honoured or
-/// there are none. It closes on the reason and its remedy (`crate::config::untrusted_reason`), the
+/// The warning for a project whose mise files are withheld for want of trust, naming the files,
+/// their `[env]` when one sets variables ([`declares_env`]) and the tools they declare that
+/// [`auto_equip_tokens`] would equip; `None` when they are honoured or there are none. It closes on the reason and its remedy (`crate::config::untrusted_reason`), the
 /// close a trust drop is recognised by. The `nix:` tools have a line of their own
 /// ([`crate::sandbox::nixhub::withheld`]).
 pub(super) fn withheld_mise(cfg: &crate::config::Resolved) -> Option<String> {
@@ -267,21 +267,47 @@ pub(super) fn withheld_mise(cfg: &crate::config::Resolved) -> Option<String> {
         .mise
         .as_ref()
         .filter(|mise| mise.state != crate::trust::TrustState::Trusted)?;
+    let mut what = Vec::new();
+    if declares_env(&mise.files) {
+        what.push("its `[env]` is not mapped into the cage".to_string());
+    }
     let tools = declared_equip_tokens(cfg);
-    let what = if tools.is_empty() {
-        "its `[env]` is not mapped into the cage".to_string()
-    } else {
-        format!(
-            "its `[env]` is not mapped into the cage, its tools [{}] are not equipped",
+    if !tools.is_empty() {
+        what.push(format!(
+            "its tools [{}] are not equipped",
             mise_token_display(&tools)
-        )
+        ));
+    }
+    let what = match what.is_empty() {
+        true => String::new(),
+        false => format!("{}, and ", what.join(", ")),
     };
     Some(format!(
-        "withholding mise file(s) `{}`: {what}, and the cage's own mise does not read the \
-         project's files ({})",
+        "withholding mise file(s) `{}`: {what}the cage's own mise does not read the project's \
+         files ({})",
         mise.name,
         crate::config::untrusted_reason(mise.state)
     ))
+}
+
+/// Whether one of the project's mise files sets environment variables: an `[env]`, or one of the
+/// keys mise read for the same end before it (`env_file`, `dotenv`, `env_path`). A file that does
+/// not parse is one whose variables are unknown, and counts as setting some; `.tool-versions` holds
+/// tools alone.
+fn declares_env(files: &[(String, Vec<u8>)]) -> bool {
+    files
+        .iter()
+        .filter(|(name, _)| name != crate::trust::TOOL_VERSIONS_NAME)
+        .any(|(_, bytes)| {
+            let table = std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|text| toml::from_str::<toml::Table>(text).ok());
+            table.is_none_or(|table| {
+                ["env", "env_file", "dotenv", "env_path"]
+                    .iter()
+                    .any(|key| table.contains_key(*key))
+            })
+        })
 }
 
 /// The install specs of every non-`nix:` tool the project's mise files declare, whatever the
