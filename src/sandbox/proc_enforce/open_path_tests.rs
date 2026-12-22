@@ -718,6 +718,21 @@ fn wrong_reads(pid: u32, lens: &OpenLens, file: &str) -> Vec<String> {
         matches!(stands(), Standing::Unwalked),
     );
     expect("full: an exec through self is refused", refused());
+    let written = std::ffi::CString::new(file).expect("a path with no NUL");
+    let at = written.as_ptr() as u64;
+    expect(
+        "full: the name of an exec is refused with the errno met",
+        read_exec_path(std::process::id(), at, None) == ExecName::Unterminated(libc::EMFILE),
+    );
+    let named =
+        super::open_lens::open_name(true, &Undecidable::default(), std::process::id(), at, None);
+    expect(
+        "full: the name of an open is refused with the errno met",
+        matches!(
+            named,
+            super::open_lens::OpenName::Unterminated(libc::EMFILE)
+        ),
+    );
     let outcome = super::open_lens::open_is_refused(lens, pid, libc::AT_FDCWD, file);
     expect(
         "full: an open is answered EACCES",

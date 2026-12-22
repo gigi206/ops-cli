@@ -58,6 +58,43 @@ pub(super) fn handed(name: &CStr, bytes: &[u8]) -> io::Result<std::os::fd::Owned
     write(name, bytes).map(Into::into)
 }
 
+/// The limit on open descriptors this process was started under, once [`raise_descriptor_limit`]
+/// has raised it, or nothing where it was left as it was.
+static STARTED_UNDER: std::sync::OnceLock<Option<libc::rlimit>> = std::sync::OnceLock::new();
+
+/// How many descriptors [`raise_descriptor_limit`] asks for: far above what a session's servers hold
+/// at once, each of which caps its connections, and far below a hard limit some hosts put at a
+/// thousand million, which a program that walks every number up to its limit would walk.
+const DESCRIPTORS_WANTED: libc::rlim_t = 65_536;
+
+/// Raise this process's soft limit on open descriptors toward its hard one, for the supervisor of a
+/// cage's calls: short of a descriptor it refuses each call it cannot read, and a login shell often
+/// leaves the soft limit at 1024.
+///
+/// Called once the supervised cage has started, and undone in every cage started after it
+/// ([`inherit_across_exec`]): the limit is part of what a program is given, and one written for
+/// `select` misbehaves on a descriptor numbered past 1023.
+pub(super) fn raise_descriptor_limit() {
+    STARTED_UNDER.get_or_init(|| {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `getrlimit` writes the one `rlimit` it is handed.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+            return None;
+        }
+        let raised = libc::rlimit {
+            rlim_cur: limit.rlim_max.min(DESCRIPTORS_WANTED),
+            ..limit
+        };
+        // SAFETY: `setrlimit` reads the one `rlimit` it is handed.
+        let taken = raised.rlim_cur > limit.rlim_cur
+            && unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0;
+        taken.then_some(limit)
+    });
+}
+
 /// Let the exec `command` performs inherit `files`, and only that one.
 ///
 /// Registered as a `pre_exec` closure, which `std` runs in the child between the fork and the
@@ -76,11 +113,15 @@ pub(crate) fn inherit_across_exec(command: &mut Command, files: Vec<File>) {
 
     let fds: Vec<libc::c_int> = files.iter().map(|f| f.as_raw_fd()).collect();
     // SAFETY: the closure runs in the child between fork and exec, where only async-signal-safe
-    // calls are allowed. It calls `fcntl` and, on failure, `Error::last_os_error`, which reads
-    // `errno` and allocates nothing. Naming `files` only moves them into the closure.
+    // calls are allowed. It reads a cell set before the fork, calls `setrlimit` and `fcntl` and, on
+    // failure, `Error::last_os_error`, which reads `errno` and allocates nothing. Naming `files`
+    // only moves them into the closure.
     unsafe {
         command.pre_exec(move || {
             let _owned = &files;
+            if let Some(Some(limit)) = STARTED_UNDER.get() {
+                libc::setrlimit(libc::RLIMIT_NOFILE, limit);
+            }
             match clear_cloexec(&fds) {
                 true => Ok(()),
                 false => Err(io::Error::last_os_error()),
@@ -240,6 +281,59 @@ pub(crate) fn default_signals_across_exec() {
 mod tests {
     use std::io::Read;
     use std::process::Command;
+
+    /// The raised limit on descriptors is this process's own: a cage it starts afterwards is given
+    /// the limit this process was started under, and one started where nothing was raised keeps it.
+    ///
+    /// Run in a process of its own, since the limit is the whole process's.
+    #[test]
+    fn a_raised_descriptor_limit_is_not_handed_to_the_next_cage() {
+        let ran = crate::testutil::run_alone(concat!(
+            module_path!(),
+            "::the_limits_read_around_the_raise"
+        ));
+        assert!(
+            ran.ended_well(),
+            "the process ended with {}: {}{}",
+            ran.status,
+            ran.stdout,
+            ran.stderr
+        );
+    }
+
+    /// The limits read by [`a_raised_descriptor_limit_is_not_handed_to_the_next_cage`]; anywhere
+    /// else it does nothing.
+    #[test]
+    #[ignore = "run alone, since it changes the limit of its process"]
+    fn the_limits_read_around_the_raise() {
+        crate::testutil::when_run_alone(|_| {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `getrlimit` writes the one `rlimit` it is handed, `setrlimit` reads it.
+            unsafe {
+                assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+                limit.rlim_cur = 256;
+                assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+            }
+            let given = |cage: bool| {
+                let mut command = Command::new("/bin/sh");
+                command.args(["-c", "ulimit -n"]);
+                if cage {
+                    super::inherit_across_exec(&mut command, Vec::new());
+                }
+                let out = command.output().expect("the shell runs");
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            };
+            assert_eq!((given(true), given(false)), ("256".into(), "256".into()));
+            super::raise_descriptor_limit();
+            let own = given(false).parse::<u64>().expect("a number");
+            assert!(own > 256, "the limit was not raised: {own}");
+            assert_eq!(given(true), "256");
+            Ok(())
+        });
+    }
 
     /// Each exec sbx writes by hand calls [`super::default_signals_across_exec`] first. The three
     /// sites are pinned against their source: an exec that skipped it fails nothing else, since the

@@ -26,9 +26,26 @@ use super::notify::notif_id_valid;
 pub(super) fn open_target_mem(
     pid: u32,
     notif: Option<(libc::c_int, u64)>,
-) -> Option<std::fs::File> {
-    let file = std::fs::File::open(format!("/proc/{pid}/mem")).ok()?;
-    still_parked(notif).then_some(file)
+) -> Result<std::fs::File, Unopened> {
+    let opened = std::fs::File::open(format!("/proc/{pid}/mem"));
+    if !still_parked(notif) {
+        return Err(Unopened::OutOfReach);
+    }
+    opened.map_err(|e| match e.raw_os_error() {
+        Some(errno @ (libc::EMFILE | libc::ENFILE | libc::ENOMEM)) => Unopened::Short(errno),
+        _ => Unopened::OutOfReach,
+    })
+}
+
+/// Why a target's memory was not opened ([`open_target_mem`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unopened {
+    /// This supervisor may not read it, or the target left its call.
+    OutOfReach,
+    /// This process has no descriptor or no memory left to open it with, and the errno it met. It
+    /// says nothing of the target, which is still parked: read as out of reach, it would let a
+    /// call through unexamined for as long as the supervisor is short.
+    Short(libc::c_int),
 }
 
 /// Whether the target of `notif` is still parked in its call, which a caller with no notification
@@ -41,7 +58,7 @@ fn still_parked(notif: Option<(libc::c_int, u64)>) -> bool {
 /// a register, and that word has to be read the same careful way the path is.
 pub(super) fn read_u64(pid: u32, addr: u64, notif: Option<(libc::c_int, u64)>) -> Option<u64> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = open_target_mem(pid, notif)?;
+    let mut file = open_target_mem(pid, notif).ok()?;
     file.seek(SeekFrom::Start(addr)).ok()?;
     let mut buf = [0u8; 8];
     file.read_exact(&mut buf).ok()?;
@@ -215,13 +232,23 @@ pub(super) fn open_resolve(
 /// refused with `EFAULT`, which costs the cage a call the kernel would have run and gives it
 /// nothing either. `process_vm_readv` honours the protections, so it would refuse that way every
 /// name held in a page the target can write but not read.
+///
+/// A supervisor with no descriptor or no memory left to open that memory with refuses the call with
+/// the errno it met, one both `open` and `execve` answer on their own account, and says so once.
 pub(super) fn read_path_bytes(
     pid: u32,
     addr: u64,
     notif: Option<(libc::c_int, u64)>,
 ) -> Option<Result<Vec<u8>, libc::c_int>> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = open_target_mem(pid, notif)?;
+    let mut file = match open_target_mem(pid, notif) {
+        Ok(file) => file,
+        Err(Unopened::OutOfReach) => return None,
+        Err(Unopened::Short(errno)) => {
+            say_once_that_reads_are_refused(errno);
+            return Some(Err(errno));
+        }
+    };
     let mut buf = [0u8; libc::PATH_MAX as usize];
     let n = match file
         .seek(SeekFrom::Start(addr))
@@ -241,6 +268,19 @@ pub(super) fn read_path_bytes(
     })
 }
 
+/// Say, the first time, that this supervisor is refusing the calls whose path it has nothing left to
+/// read with: the cage sees an errno of its own, and nothing there points at the supervisor.
+fn say_once_that_reads_are_refused(errno: libc::c_int) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        crate::diag::warn(&format!(
+            "the supervisor of this session cannot read what the cage opens or runs ({}), so each \
+             such call is refused with that error until it can",
+            std::io::Error::from_raw_os_error(errno)
+        ));
+    }
+}
+
 /// What a supervisor could make of the path a notified exec carries ([`read_exec_path`]).
 ///
 /// The failures are answered differently, which is why they are told apart, as
@@ -253,7 +293,8 @@ pub(super) enum ExecName {
     /// The path was read and is no UTF-8 text, so it is a name no rule can be matched against.
     Unnameable(Vec<u8>),
     /// Bytes with no NUL in reach, or memory opened and not read at all, and the errno the kernel
-    /// fails such a call with ([`read_path_bytes`]).
+    /// fails such a call with; or nothing left to open that memory with, and the errno met
+    /// ([`read_path_bytes`]).
     Unterminated(libc::c_int),
     /// This supervisor may not read the target's memory, or the target left its call.
     Unreadable,
@@ -315,7 +356,7 @@ pub(super) fn read_argv(
     if addr == 0 {
         return None;
     }
-    let mut file = open_target_mem(pid, notif)?;
+    let mut file = open_target_mem(pid, notif).ok()?;
     let mut pointers: Vec<u64> = Vec::new();
     let mut complete = false;
     for i in 0..ARGV_WORDS_READ {

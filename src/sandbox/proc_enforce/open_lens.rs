@@ -45,7 +45,8 @@ pub(super) enum OpenName {
     Unusable,
     /// Bytes with no NUL in reach, which are not a path, or memory this supervisor opened and
     /// could not read at all ([`super::target::read_path_bytes`]), and the errno the kernel fails
-    /// such an open with. Answered with it, as the kernel would have:
+    /// such an open with; or nothing left to open that memory with, and the errno met. Answered
+    /// with it, as the kernel would have:
     /// neither decided under the bytes read, which name a file the cage never finished naming, nor
     /// allowed unexamined like a read that did not work, where a sibling writing the NUL before the
     /// kernel's own read would have it open a file the lens never scanned.

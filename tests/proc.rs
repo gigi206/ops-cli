@@ -846,6 +846,60 @@ fn enforce_blocks_a_denied_binary_in_a_real_cage() {
     );
 }
 
+/// The supervisor of a cage's calls opens descriptors to read them, and refuses the calls it is too
+/// short to read, so it raises its own limit; the cage keeps the one sbx was started under, which
+/// is part of what its programs are given. Read from inside for the one, and from the host for the
+/// other, while the cage is held open on its input.
+#[test]
+fn a_supervisor_raises_its_own_descriptor_limit_and_not_the_cages() {
+    use std::io::BufRead as _;
+    use std::os::unix::process::CommandExt as _;
+
+    const STARTED_UNDER: libc::rlim_t = 512;
+
+    let (project, data) = (TmpDir::new("p"), TmpDir::new("p"));
+    probe_or_skip!(
+        "supervisor descriptor limit e2e",
+        sandbox_probe(project.path(), data.path())
+    );
+
+    let mut run = sbx_isolated();
+    run.args(["run", "--config", "[proc]\nmode = \"enforce\"\n", "--"])
+        .args(["sh", "-c", "ulimit -Sn; read -r _"])
+        .current_dir(project.path())
+        .env("XDG_DATA_HOME", data.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    // SAFETY: the closure runs between fork and exec and calls `getrlimit` and `setrlimit` alone.
+    unsafe {
+        run.pre_exec(|| {
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit);
+            limit.rlim_cur = STARTED_UNDER;
+            match libc::setrlimit(libc::RLIMIT_NOFILE, &limit) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        });
+    }
+    let mut child = run.spawn().expect("spawn sbx run");
+    let mut inside = String::new();
+    std::io::BufReader::new(child.stdout.take().expect("stdout"))
+        .read_line(&mut inside)
+        .expect("read the cage's limit");
+    let limits = std::fs::read_to_string(format!("/proc/{}/limits", child.id())).unwrap();
+    drop(child.stdin.take());
+    child.wait().expect("the cage ends once its input does");
+
+    assert_eq!(inside.trim(), STARTED_UNDER.to_string(), "the cage's own");
+    let raised = limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max open files"))
+        .and_then(|rest| rest.split_whitespace().next()?.parse::<libc::rlim_t>().ok())
+        .expect("the supervisor's limit");
+    assert!(raised > STARTED_UNDER, "the supervisor's: {raised}");
+}
+
 #[test]
 fn an_override_config_proc_enforces_without_trusting_the_project() {
     // The un-ignoring of an override's `[proc]`: a one-shot `--config` blob is trusted *by

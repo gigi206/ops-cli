@@ -1030,8 +1030,9 @@ enum Because {
     /// kernel's own reason.
     ShebangTooDeep,
     /// The path the `execve` carried has no NUL in reach ([`target::read_path_bytes`]), so it is
-    /// not a path, and the kernel fails the call with this errno. The refusal answers with it and
-    /// is not announced: no rule refused anything, and nothing was there to be refused.
+    /// not a path, and the kernel fails the call with this errno; or this supervisor had nothing
+    /// left to read it with, and met this errno. The refusal answers with it and is not announced:
+    /// no rule refused anything, and the second case is said where it is met.
     Unterminated(libc::c_int),
 }
 
@@ -1286,6 +1287,8 @@ fn supervise(listener: UnixListener, stop: &AtomicBool, cx: &Deciding<'_>) {
         None => return, // stopped before the shim connected, or the handoff failed
     };
     drop(listener); // one handoff only; the agent cannot connect a second fd
+    // The shim has connected, so the cage this supervises has started under the limit as it was.
+    super::memfd::raise_descriptor_limit();
     recv_loop(notif_fd, stop, cx);
     close_supervision(notif_fd, cx.pending);
 }
