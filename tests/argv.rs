@@ -636,6 +636,8 @@ fn a_token_a_parser_refuses_is_written_out() {
     );
     let (flag, dash, word) = (flag.as_str(), dash.as_str(), word.as_str());
     let cases: &[(&[&str], &str)] = &[
+        (&["run", flag], "run: unknown flag"),
+        (&["run", "--observe", dash, "true"], "run: unknown flag"),
         (&["app", "run", flag], "sbx: unknown flag"),
         (&["app", "export", flag], "sbx: unknown flag"),
         (&["app", "rm", flag], "app rm: unknown option"),

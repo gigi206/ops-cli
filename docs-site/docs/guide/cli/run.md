@@ -10,7 +10,8 @@ sbx run [--detach] [--observe] [override flags] [--] [command [args...]]
 
 Run `<command>` inside the project sandbox and propagate its exit status, or, with no
 command, open the project's sandboxed shell. A `--` separates `sbx`'s flags from the
-command's, so `sbx run -- --detach` runs the literal `--detach`.
+command's, so `sbx run -- --detach` runs the literal `--detach`. Before it, a flag `sbx run`
+does not know is refused with exit code 2 rather than taken for the command.
 
 See also: [Quick start](../getting-started/quickstart) · [`sbx app`](app) · [One-shot overrides](../configuration/overrides) · [Sessions](../housekeeping/sessions).
 

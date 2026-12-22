@@ -1006,6 +1006,11 @@ struct RunLaunch {
 /// before scanning the command, so `sbx run -- --detach` (or `-- --help`) runs the literal
 /// argument.
 ///
+/// A flag sbx does not know is refused rather than taken for the command: the cage would start,
+/// tools installed and services up, to run a program of that name, and a misspelled `--detach`
+/// would run its workload in the foreground of nothing. The refusal says what `--` is for, the way
+/// to run a command whose name does begin with a dash.
+///
 /// Kept apart from the dispatch arm so the head rules are unit-tested without launching a cage, the
 /// way [`app`]'s launch parser is — the two read the same flag grammar and must not drift. `Err`
 /// carries the code the caller returns, which for a help flag is a success.
@@ -1017,11 +1022,13 @@ fn parse_run_launch(mut cmd: Vec<OsString>) -> Result<RunLaunch, ExitCode> {
     // refusal below and to the value parsers, which take paths. Reading the whole token as text
     // here ended the loop on the first argument that was not — handing a dropped `--net=<bytes>`
     // on as the command instead of refusing it.
-    while let Some(name) = cmd
-        .first()
-        .and_then(|a| crate::flag_name(a))
-        .map(str::to_string)
-    {
+    while let Some(first) = cmd.first() {
+        let Some(name) = crate::flag_name(first).map(str::to_string) else {
+            if names_a_flag(first) {
+                return Err(unknown_run_flag(first));
+            }
+            break;
+        };
         if let Some(code) = refuse_flag_value(&cmd[0], RUN_VALUELESS_FLAGS, &["run"]) {
             return Err(code);
         }
@@ -1043,6 +1050,7 @@ fn parse_run_launch(mut cmd: Vec<OsString>) -> Result<RunLaunch, ExitCode> {
             _ => match crate::take_override_flag(&mut cmd, &mut cli, "run") {
                 Some(Ok(())) => {}
                 Some(Err(c)) => return Err(c),
+                None if names_a_flag(&cmd[0]) => return Err(unknown_run_flag(&cmd[0])),
                 None => break,
             },
         }
@@ -1053,6 +1061,21 @@ fn parse_run_launch(mut cmd: Vec<OsString>) -> Result<RunLaunch, ExitCode> {
         observe,
         cli,
     })
+}
+
+/// Whether `token` is written as a flag: a dash with something after it.
+fn names_a_flag(token: &OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    matches!(token.as_bytes(), [b'-', _, ..])
+}
+
+/// Refuse the flag `token` leading the arguments of `sbx run`, which knows none by that name.
+fn unknown_run_flag(token: &OsStr) -> ExitCode {
+    let flag = diag::visible_path(Path::new(token));
+    diag::error(&format!("sbx: run: unknown flag `{flag}`"));
+    diag::error("       a command whose name begins with a dash goes after `--`.");
+    diag::error("       run `sbx help run` for usage.");
+    ExitCode::from(2)
 }
 
 /// Route a resolved command name to its handler. `main` has already peeled off the help paths
@@ -1287,6 +1310,33 @@ mod tests {
         assert_eq!(l.cli.env, vec!["A=1".to_string()]);
         assert!(!l.detach);
         assert_eq!(l.cmd, v(&["--detach=false"]));
+    }
+
+    /// A leading token written as a flag that `run` does not know is refused, whatever precedes it
+    /// and in either spelling, instead of being run as the command. A lone dash and what follows
+    /// the command, or a `--`, stay the command's.
+    #[test]
+    fn an_unknown_run_flag_is_refused_rather_than_run() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let v = |xs: &[&str]| -> Vec<OsString> { xs.iter().map(OsString::from).collect() };
+        for bad in [
+            v(&["--app", "claude"]),
+            v(&["--detatch", "npm", "test"]),
+            v(&["-d", "npm"]),
+            v(&["--bogus=1", "npm"]),
+            v(&["--observe", "--net=none", "--bogus", "npm"]),
+            vec![OsString::from_vec(b"-\x80".to_vec()), OsString::from("npm")],
+        ] {
+            assert!(parse_run_launch(bad.clone()).is_err(), "{bad:?}");
+        }
+        for (args, cmd) in [
+            (v(&["--", "--app", "claude"]), v(&["--app", "claude"])),
+            (v(&["npm", "--app"]), v(&["npm", "--app"])),
+            (v(&["--observe", "npm", "-x"]), v(&["npm", "-x"])),
+            (v(&["-"]), v(&["-"])),
+        ] {
+            assert_eq!(parse_run_launch(args.clone()).unwrap().cmd, cmd, "{args:?}");
+        }
     }
 
     /// The launch parser reads each leading token to decide what it is, and it read the whole
