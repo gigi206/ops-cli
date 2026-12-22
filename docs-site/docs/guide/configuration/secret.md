@@ -101,7 +101,7 @@ concrete inspected-TLS host: no `{verb}` prefix, no `tcp://` or `http://` scheme
 
 An entry at fault for what it says itself is dropped when the config loads, and the credential is
 never sent. `sbx config set` and `sbx config add` therefore refuse to write one, and say why: a
-host no credential goes to, a `header`, `type`, `prefix`, `name`, `by` or `by_other` that is not
+key sbx does not know, a host no credential goes to, a `header`, `type`, `prefix`, `name`, `by` or `by_other` that is not
 one, a `sign` beside the `header`, `type` or `prefix` it answers.
 
 What another file or a plugin decides is written: a `header` or a `type` that a `[secret.defaults]`
@@ -110,10 +110,12 @@ then names each credential, and each [task](task) that uses one, that the load n
 the reason. So does removing such a default, for the project and the apps that relied on it, and so
 do `sbx config edit`, `sbx app import` and `sbx bundle import`.
 
-A key the entry does not know, such as a misspelled `heder`, is named in a warning and ignored,
-as it is elsewhere in a config, so that a file written for a newer sbx still loads. The entry is
-read without it: a `heder` that was meant as the `header` leaves the entry with no header, and
-the entry is dropped with its own warning, after the one naming the key.
+A key sbx does not know is one of those faults, where elsewhere in a config it is named and
+ignored so that a file written for a newer sbx still loads. The rest of the file loads here too,
+and no launch stops, but this entry is dropped and the warning names the key: a misspelled `byy`
+was a [`by`](#by-the-programs-that-get-it) meant to narrow the credential to some programs, and
+an entry read without it would hand the credential to all of them. In a task's `inject`, the task
+is dropped.
 
 A **port** may be a wildcard where a host may not. `api.example.com` sends the credential to
 `443`, `api.example.com:8443` to that port alone, and `api.example.com:*` to every port of that

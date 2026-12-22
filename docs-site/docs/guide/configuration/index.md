@@ -134,7 +134,8 @@ ignored, with a warning naming it. A config written for a newer `sbx` still load
 older one, save where skipping a field would let the file allow more than it says: a key
 under `[fs]` this `sbx` does not know, and a posture value it does not know (a `network`
 or `proc` mode, a `gui` posture, `gpu = "auto"`), stop a launch instead, as the paragraphs
-below describe. A config file that is malformed (or fails the
+below describe, and one in a [`[secret]`](secret#a-secret-entrys-fields) entry drops that
+entry. A config file that is malformed (or fails the
 [safety gate](../concepts/trust#the-safety-gate)) refuses a launch (exit 2) rather
 than letting it run without what the file says, and so does a project changed since you
 [trusted](../concepts/trust) it, whose security fields are held back until it is

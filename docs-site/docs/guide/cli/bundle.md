@@ -58,7 +58,7 @@ real value is read on the host at launch and never enters the cage.
 
 A key sbx does not know, at the top of a bundle or in one of its tables, is named in a
 warning, whether an app uses the bundle or not: a misspelled `libs` is ignored wherever it is
-read.
+read, and a `[secret]` entry that holds such a key is left out.
 
 A name that matches no bundle is an error naming what *is* declared, never a blank
 success. `export`, `import` and `rm` are reserved subcommand verbs, so a bundle named
@@ -136,8 +136,8 @@ in `use`.
 The file is copied as its author wrote it, so the import also warns of what a launch will not
 read in it: an egress rule that does not parse, a `deny` rule or a reservation that names an
 [egress group](net#sbx-net-groups) not there yet, a credential with no source, a declared
-operation the launch would drop, a key sbx does not know. Any of these but an unknown key makes
-`sbx config` refuse a write to the file that repairs nothing in it; importing the missing group
+operation the launch would drop, a key sbx does not know. Any of these but an unknown key outside
+a `[secret]` entry makes `sbx config` refuse a write to the file that repairs nothing in it; importing the missing group
 repairs it too. The warning names the first one and the commands to repair it with. A file that
 holds several is repaired one at a time, in any order: each write that takes one out is made, and
 names what is left.

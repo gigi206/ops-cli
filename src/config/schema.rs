@@ -1693,9 +1693,8 @@ pub(crate) struct RawHostSecret {
     /// without the header, `"deny"` refuses it with a `403` whose reason is `by-mismatch`. Only
     /// meaningful beside `by`, and refused without it.
     pub(crate) by_other: Option<String>,
-    /// Every key of this entry sbx does not know, kept so it can be named: a misspelled field costs
-    /// the entry what it was written for (`heder` leaves it without a header, so it is dropped),
-    /// and only the name says which key that was.
+    /// Every key of this entry sbx does not know, kept so it can be named: one costs the entry,
+    /// since it may be a restriction misspelled (`byy`), and only the name says which key that was.
     #[serde(flatten)]
     pub(crate) rest: BTreeMap<String, RawIgnored>,
     /// The bundle this entry came from, stamped when a bundle is folded into an app that names it

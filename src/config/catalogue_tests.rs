@@ -159,7 +159,7 @@ fn table_cell(page: &str, name: &str, column: usize) -> Option<String> {
 }
 
 /// The unknown keys of every host secret an app or a bundle declares, under `[secret]` and in each
-/// task's `inject`, as `host: key`: each is a line on every launch of the app that carries it.
+/// task's `inject`, as `host: key`: each costs the app that carries it the credential.
 fn unknown_host_secret_keys(
     secret: Option<&schema::RawSecretSection>,
     task: Option<&schema::RawTaskSection>,

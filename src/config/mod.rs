@@ -3722,9 +3722,10 @@ fn union_fs(
 /// note a launch can go past: the same sentence goes to `warnings`, for the verbs that show the
 /// configuration, and to `refusals`, which a launch stops on.
 ///
-/// A key the table does not know is one of those entries. Everywhere else an unknown key is named
-/// and ignored, so that a file written for a newer sbx loads on an older one; here whatever the key
-/// meant, a misspelled `deny` or a newer sbx's field, closes something this sbx cannot close.
+/// A key the table does not know is one of those entries. Elsewhere an unknown key is named and
+/// ignored, or costs the host secret it is in, so that a file written for a newer sbx loads on an
+/// older one; here whatever the key meant, a misspelled `deny` or a newer sbx's field, closes
+/// something this sbx cannot close.
 fn apply_fs(
     warnings: &mut Vec<String>,
     refusals: &mut Vec<String>,
@@ -3847,8 +3848,9 @@ fn union_forward(base: &mut Vec<ForwardPort>, extra: Vec<ForwardPort>) {
 /// nothing anywhere to say so. So the key is named, the layer loads on regardless, and the reader
 /// decides which it was.
 ///
-/// The one exception is `[fs]`, which only closes paths: whatever a key there meant is a
-/// restriction this sbx cannot apply, so [`apply_fs`] names it and a launch stops on it.
+/// Two tables are exceptions, since a key there may be a restriction this sbx cannot apply.
+/// `[fs]` only closes paths, so [`apply_fs`] names the key and a launch stops on it. A host secret
+/// may be narrowed to some programs, so the entry is left out ([`secrets::host_secret_faults`]).
 ///
 /// Covers the top level and the tables where the silence costs the most: a limit that is not in
 /// effect, and a grant that is not granted, then the tables its entries are written as
@@ -4088,8 +4090,9 @@ fn warn_unknown_entry_keys(
 }
 
 /// Report the keys a `[task.<name>]` entry declared that sbx does not know, the task-scoped half of
-/// [`warn_unknown_keys`], those of the table form of each of its `params` and credentials, and
-/// those of each host its `inject` table names ([`secrets::warn_unknown_secret_keys`]).
+/// [`warn_unknown_keys`], and those of the table form of each of its `params` and credentials. One
+/// in a host its `inject` table names is a fault, which costs the task
+/// ([`secrets::host_secret_faults`]).
 ///
 /// A task is where an ignored key costs the most, because one of this table's fields is what
 /// stands the exec supervisor up: `spawn` absent means no supervision at all, so `spwan = ["ssh"]`
@@ -4125,8 +4128,6 @@ fn warn_unknown_task_keys(
                 report(&["secret", var], &table.rest);
             }
         }
-        let table = format!("task.{}.inject", crate::diag::visible(name));
-        secrets::warn_unknown_secret_keys(warnings, &label, &table, &task.inject);
     }
 }
 
@@ -4156,16 +4157,16 @@ fn task_defaults_unread(source: &str, section: &schema::RawTaskSection) -> Optio
 /// ([`warn_unknown_broker_keys`]), with the `socket` and the `secret` a config other than the
 /// `global` one names there ([`project_broker_socket_ignored`], [`project_broker_secret_ignored`]),
 /// `[apps]` ([`apps::warn_apps_section`], dropped whole from the `global` config and read key by
-/// key from any other), [`warn_unknown_proc_keys`], [`warn_unknown_notify_keys`], the host secrets
-/// ([`secrets::warn_unknown_secret_keys`]), the tasks and their `inject`
+/// key from any other), [`warn_unknown_proc_keys`], [`warn_unknown_notify_keys`], the tasks
 /// ([`warn_unknown_task_keys`]), and each inline app's own keys and tables
 /// ([`unknown_app_key_notes`]). A table the loader ignores whole is named itself, and no key in it:
 /// the `[mise]` of any other config than the `global` one ([`project_mise_ignored`]) and the
 /// `mise_files` of the `global` one ([`global_mise_files_ignored`]), an inline app
 /// of the `global` config ([`load::inline_apps_ignored`]), one whose name no app can carry in any
 /// other ([`apps::app_name_ignored`]), and an inline `[bundle.<name>]`
-/// ([`load::inline_bundles_ignored`]). An unknown key under `[fs]` is no note: the loader stops a
-/// launch on it.
+/// ([`load::inline_bundles_ignored`]). An unknown key under `[fs]` is no note, the loader stopping
+/// a launch on it, nor is one of a host secret, which costs the entry
+/// ([`secrets::host_secret_faults`]).
 fn unknown_key_notes(mut raw: schema::RawConfig, file: &str, global: bool) -> Vec<String> {
     let mut notes = Vec::new();
     // Taken out, as the load takes it, so that no key in it is named.
@@ -4200,9 +4201,6 @@ fn unknown_key_notes(mut raw: schema::RawConfig, file: &str, global: bool) -> Ve
     }
     if let Some(notify) = &raw.notify {
         warn_unknown_notify_keys(&mut notes, file, notify);
-    }
-    if let Some(secret) = &raw.secret {
-        secrets::warn_unknown_secret_keys(&mut notes, file, "secret", &secret.hosts);
     }
     if let Some(task) = &raw.task {
         warn_unknown_task_keys(&mut notes, file, task);
@@ -4386,9 +4384,9 @@ fn unknown_network_key_notes(notes: &mut Vec<String>, source: &str, table: &sche
 }
 
 /// [`unknown_key_notes`] for the bundle file `name`, each note as the loader prints it where an app
-/// pulls the bundle in: the keys no app reads of it ([`load::unread_bundle_keys`]), and its host
-/// secrets', tasks' and `reserve` entries' unknown keys under the bundle's label
-/// ([`load::bundle_source`]).
+/// pulls the bundle in: the keys no app reads of it ([`load::unread_bundle_keys`]), and its tasks'
+/// and `reserve` entries' unknown keys under the bundle's label ([`load::bundle_source`]), with the
+/// host secrets such a key costs ([`secrets::left_out_for_unknown_keys`]).
 fn unknown_bundle_key_notes(bundle: &schema::RawBundle, name: &str) -> Vec<String> {
     let label = load::bundle_source(name);
     let mut notes = load::unread_bundle_keys(name, bundle);
@@ -4396,7 +4394,7 @@ fn unknown_bundle_key_notes(bundle: &schema::RawBundle, name: &str) -> Vec<Strin
     let tables = EntryTables::of_bundle(bundle);
     warn_unknown_entry_keys(&mut notes, &label, &load::FoldOrigin::NONE, &tables);
     if let Some(secret) = &bundle.secret {
-        secrets::warn_unknown_secret_keys(&mut notes, &label, "secret", &secret.hosts);
+        notes.extend(secrets::left_out_for_unknown_keys(&label, &secret.hosts));
     }
     if let Some(task) = &bundle.task {
         warn_unknown_task_keys(&mut notes, &label, task);
@@ -4427,9 +4425,6 @@ fn unknown_app_key_notes(app: &schema::RawApp, source: &str) -> Vec<String> {
     }
     if let Some(notify) = &app.notify {
         warn_unknown_notify_keys(&mut notes, source, notify);
-    }
-    if let Some(secret) = &app.secret {
-        secrets::warn_unknown_secret_keys(&mut notes, source, "secret", &secret.hosts);
     }
     if let Some(task) = &app.task {
         notes.extend(task_defaults_unread(source, task));

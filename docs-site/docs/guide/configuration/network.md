@@ -47,9 +47,9 @@ groups](../networking/groups) impose nothing here: each lives in a file of its o
 `net-groups/`, so a config that references one with `@<name>` is free to keep the bare
 string.
 
-A key `[network]` does not know is **ignored and named** in the launch warnings, the same
-contract every table follows: a config written for a newer sbx still loads, and a
-misspelled field is not left to read as a rule in force.
+A key `[network]` does not know is **ignored and named** in the launch warnings, as in most
+tables: a config written for a newer sbx still loads, and a misspelled field is not left to
+read as a rule in force.
 
 ## The modes
 

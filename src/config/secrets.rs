@@ -6,7 +6,7 @@
 use super::*;
 
 /// Validate and fold a layer's `[secret]` host entries into `out`, expanding any terse `key`
-/// through `defaults`. Each entry is fully validated (kind, source, target, header, type); a
+/// through `defaults`. Each entry is fully validated (keys, kind, source, target, header, type); a
 /// malformed one is dropped with a warning naming the host — fail-closed, since a credential
 /// injection is security-relevant. A later entry for the same (host, header) overrides an
 /// earlier one (last-wins) with a warning, so a duplicate destination never silently emits two
@@ -19,7 +19,6 @@ pub(super) fn apply_secret_section(
     defaults: &SecretDefaults,
     plugins: &PluginRegistry,
 ) {
-    warn_unknown_secret_keys(warnings, source, "secret", &hosts);
     for (host, entry) in hosts {
         let list = match entry {
             RawHostSecrets::One(s) => vec![s],
@@ -40,34 +39,22 @@ pub(super) fn secret_left_out(source: &str, host: &str, why: &str) -> String {
     format!("{source}: ignoring secret for `{host}` — {why}")
 }
 
-/// Name every key a host entry of `hosts` declared that sbx does not know, under `table`, the path
-/// the entries sit at (`secret`, `task.<name>.inject`), worded as [`super::warn_unknown_keys`]
-/// words a table's. The entry still loads, or is dropped, on its known fields alone: the note comes
-/// first, because a misspelled field is often what costs the entry the one it meant.
-pub(super) fn warn_unknown_secret_keys(
-    warnings: &mut Vec<String>,
-    source: &str,
-    table: &str,
+/// What the load says of each entry of `hosts` it leaves out for a key sbx does not know, under
+/// `label`, for a table no load reads: a bundle's that no app pulls in.
+pub(super) fn left_out_for_unknown_keys(
+    label: &str,
     hosts: &BTreeMap<String, RawHostSecrets>,
-) {
+) -> Vec<String> {
+    let mut said = Vec::new();
     for (host, entry) in hosts {
         let entries = match entry {
             RawHostSecrets::One(one) => std::slice::from_ref(one),
             RawHostSecrets::Many(many) => many.as_slice(),
         };
-        for raw in entries {
-            let label = super::load::entry_source(source, raw.from_bundle.as_deref());
-            for key in raw.rest.keys() {
-                warnings.push(format!(
-                    "{label}: ignoring unknown key `{}` under `[{table}.\"{}\"]` — sbx does not \
-                     know this field (check the spelling; a newer sbx's fields are ignored here on \
-                     purpose)",
-                    crate::diag::visible(key),
-                    crate::diag::visible(host),
-                ));
-            }
-        }
+        let faults = entries.iter().filter_map(unknown_secret_keys);
+        said.extend(faults.map(|why| secret_left_out(label, host, &why)));
     }
+    said
 }
 
 /// Total host secrets in a section — counting each element of a `[[secret."host"]]` array — for
@@ -144,8 +131,8 @@ pub(super) fn upsert_secret(
 }
 
 /// Validate one host entry into a [`HeaderSecret`], or report why it is malformed. `host` is the
-/// section key (the injection target). Every check fails closed: an unknown kind, a missing or
-/// both-set source, a non-concrete target, a bad header name, or a missing/unknown type each
+/// section key (the injection target). Every check fails closed: an unknown key or kind, a missing
+/// or both-set source, a non-concrete target, a bad header name, or a missing/unknown type each
 /// drops the secret. What the entry alone shows is asked first ([`host_secret_faults`]).
 pub(super) fn validate_host_secret(
     host: &str,
@@ -260,14 +247,16 @@ pub(super) fn validate_host_secret(
 }
 
 /// Every fault of the secret for `host` its entry alone shows, for the loader
-/// ([`validate_host_secret`]) and for the write gate ([`super::manage`]) alike: a kind, a target, a
-/// header, a type, a prefix, a name, a `by` or a `by_other` that is not one, and a signer beside
-/// what it answers. Its source is held apart ([`source_form`], [`from_faults`]). What is left reads
+/// ([`validate_host_secret`]) and for the write gate ([`super::manage`]) alike: a key sbx does not
+/// know, a kind, a target, a header, a type, a prefix, a name, a `by` or a `by_other` that is not
+/// one, and a signer beside what it answers. Its source is held apart ([`source_form`], [`from_faults`]). What is left reads
 /// more than the entry: a `header` or a `type` it leaves out, like a terse key, comes from the
 /// `[secret.defaults]` a project's file inherits from the global one, and a scheme or a signer is
 /// the installed plugins' to answer.
 pub(super) fn host_secret_faults(host: &str, raw: &RawHostSecret) -> Vec<String> {
     let mut faults = Vec::new();
+    // First, since it is often what costs the entry the field the other faults miss.
+    faults.extend(unknown_secret_keys(raw));
     // Optional, defaulting to the only kind today.
     let kind = raw.kind.as_deref().unwrap_or("http-header");
     if kind != "http-header" {
@@ -303,6 +292,29 @@ pub(super) fn host_secret_faults(host: &str, raw: &RawHostSecret) -> Vec<String>
     faults.extend(validate_by(raw.by.as_deref().unwrap_or_default()).err());
     faults.extend(validate_by_other(raw).err());
     faults
+}
+
+/// The fault of a host secret that holds keys sbx does not know, naming each, or `None` when it
+/// holds none. Elsewhere in a config such a key is named and ignored, so that a file written for a
+/// newer sbx loads on an older one; here two of the fields narrow who the credential is attached
+/// for (`by`, `by_other`), so read without one it was misspelled into, the entry would hand it to
+/// every program of the cage. An entry left out widens nothing.
+fn unknown_secret_keys(raw: &RawHostSecret) -> Option<String> {
+    let named: Vec<String> = raw
+        .rest
+        .keys()
+        .map(|key| format!("`{}`", crate::diag::visible(key)))
+        .collect();
+    let keys = match named.len() {
+        0 => return None,
+        1 => "key",
+        _ => "keys",
+    };
+    Some(format!(
+        "unknown {keys} {} (check the spelling; a key sbx does not know may be a restriction, \
+         like `by`, so the credential is not used without it)",
+        named.join(", ")
+    ))
 }
 
 /// A credential's `by_other`: what a program its `by` does not name gets. Refused without a `by`,

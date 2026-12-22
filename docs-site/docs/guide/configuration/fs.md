@@ -492,9 +492,9 @@ A refused entry **stops the launch**, naming it: left out, it would leave the pa
 app declares stops that app's launch alone.
 
 So does a key `[fs]` does not know, such as a misspelled `denny`. Elsewhere in a config an
-unknown key is named and ignored, so that a file written for a newer sbx still loads; here
-the table only closes paths, and whatever the key meant is a restriction this sbx cannot
-apply.
+unknown key is named and ignored, or costs the [`[secret]`](secret) entry it is in, so that a
+file written for a newer sbx still loads; here the table only closes paths, and whatever the
+key meant is a restriction this sbx cannot apply.
 
 The config verbs refuse to write either one: `sbx config add fs.deny /etc/shadow` and
 `sbx config set fs.denny '[".env"]'` name what is wrong and leave the file as it was. In a file

@@ -11677,133 +11677,85 @@ fn an_unknown_key_under_redact_is_named() {
     );
 }
 
-/// A key a host secret declared that sbx does not know is named under the table and the host it was
-/// written for, once, in each table that declares host secrets, and ahead of the drop it may cause:
-/// `heder` is why its entry has no header. An untrusted project's section is counted, not read, so
+/// A host secret that declares a key sbx does not know is left out and the key is named, wherever
+/// one is declared: `byy` may be the `by` that narrows it, and read without it the entry would hand
+/// the credential to every program. The secret beside it still stands, no launch stops on it, and
+/// one of a task's `inject` costs the task. An untrusted project's section is counted, not read, so
 /// its keys are not named.
 #[test]
-fn an_unknown_key_of_a_host_secret_is_named_under_its_host() {
-    let global = r#"
-[secret."one.example.com"]
-from = "env://ONE"
-header = "Authorization"
-type = "bearer"
-heder = "X"
-[secret."one.example.com".example]
-a = 1
-[[secret."many.example.com"]]
-from = "env://MANY"
-header = "X-Key"
-type = "raw"
-typo = true
-[secret."dropped.example.com"]
-from = "env://DROPPED"
-type = "raw"
-heder = "X-Key"
-[secret."line\nbreak.example.com"]
-from = "env://LINE"
-header = "X-Key"
-type = "raw"
-"bad\nkey" = 1
-[task.t]
-cmd = ["true"]
-[task.t.inject."inject.example.com"]
-from = "env://INJECT"
-header = "X-Key"
-type = "raw"
-injct = 1
-[app.my]
-cmd = "my"
-[app.my.secret."app.example.com"]
-from = "env://APP"
-header = "X-Key"
-type = "raw"
-apptypo = 1
-[app.my.task.at]
-cmd = ["true"]
-[app.my.task.at.inject."ai.example.com"]
-from = "env://AI"
-header = "X-Key"
-type = "raw"
-aitypo = 1
-"#;
-    let raw: RawConfig = toml::from_str(global).expect("the document parses");
-    let r = resolve_no_plugins(raw, None);
-    // The position of the one note naming `key` under `table`, when there is exactly one.
-    let named = |warnings: &[String], key: &str, table: &str| {
-        let said = format!("unknown key `{key}` under `[{table}]`");
-        let mut at = warnings
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| w.contains(&said));
-        match (at.next(), at.next()) {
-            (Some((i, _)), None) => Some(i),
-            _ => None,
-        }
-    };
-    for (key, table) in [
-        ("heder", r#"secret."one.example.com""#),
-        ("example", r#"secret."one.example.com""#),
-        ("typo", r#"secret."many.example.com""#),
-        ("heder", r#"secret."dropped.example.com""#),
-        ("injct", r#"task.t.inject."inject.example.com""#),
-    ] {
-        assert!(
-            named(&r.warnings, key, table).is_some(),
-            "{key} {table}: {:?}",
-            r.warnings
-        );
-    }
-    // An app's tables are named with the app's own notices, where its other fields are.
-    let app = &r.apps["my"].warnings;
-    for (key, table) in [
-        ("apptypo", r#"secret."app.example.com""#),
-        ("aitypo", r#"task.at.inject."ai.example.com""#),
-    ] {
-        assert!(named(app, key, table).is_some(), "{key} {table}: {app:?}");
-    }
-    // A line feed in the host or in the key cannot start a line of its own.
-    let broken: Vec<_> = r
-        .warnings
-        .iter()
-        .filter(|w| w.contains("unknown key") && w.contains("break.example.com"))
-        .collect();
-    assert!(
-        broken.len() == 1 && broken[0].contains("bad") && !broken[0].contains('\n'),
-        "{broken:?}"
+fn a_host_secret_with_a_key_sbx_does_not_know_is_left_out_and_the_key_named() {
+    let shape = "header = \"X-Key\"\ntype = \"raw\"\n";
+    let text = format!(
+        "[secret.\"sound.example\"]\nfrom = \"env://S\"\n{shape}by = [\"git\"]\n\
+         [secret.\"one.example\"]\nfrom = \"env://ONE\"\n{shape}byy = [\"git\"]\n\
+         [secret.\"one.example\".nested]\na = 1\n\
+         [[secret.\"many.example\"]]\nfrom = \"env://M\"\n{shape}\
+         [[secret.\"many.example\"]]\nfrom = \"env://N\"\ntype = \"raw\"\nheader = \"X-N\"\n\
+         manytypo = true\n\
+         [secret.\"bare.example\"]\nfrom = \"env://B\"\ntype = \"raw\"\nheder = \"X-Key\"\n\
+         [secret.\"line\\nbreak.example\"]\nfrom = \"env://L\"\n{shape}\"bad\\nkey\" = 1\n\
+         [task.t]\ncmd = [\"true\"]\nnetwork = [\"i.example\"]\n\
+         [task.t.inject.\"i.example\"]\nfrom = \"env://I\"\n{shape}injtypo = 1\n\
+         [app.my]\ncmd = \"my\"\n\
+         [app.my.secret.\"app.example\"]\nfrom = \"env://A\"\n{shape}apptypo = 1\n\
+         [app.my.task.at]\ncmd = [\"true\"]\nnetwork = [\"i.example\"]\n\
+         [app.my.task.at.inject.\"i.example\"]\nfrom = \"env://I\"\n{shape}aitypo = 1\n"
     );
-    let note = named(&r.warnings, "heder", r#"secret."dropped.example.com""#).unwrap();
-    let drop = r
-        .warnings
-        .iter()
-        .position(|w| w.contains("ignoring secret for `dropped.example.com`"))
-        .expect("the entry with no header is dropped");
-    assert!(note < drop, "{:?}", r.warnings);
+    let raw: RawConfig = toml::from_str(&text).expect("the document parses");
+    let r = resolve_no_plugins(raw, None);
+    let app = &r.apps["my"];
+    for (warnings, what, keys) in [
+        (
+            &r.warnings,
+            "secret for `one.example`",
+            "unknown keys `byy`, `nested`",
+        ),
+        (
+            &r.warnings,
+            "secret for `many.example`",
+            "unknown key `manytypo`",
+        ),
+        (
+            &r.warnings,
+            "secret for `bare.example`",
+            "unknown key `heder`",
+        ),
+        (&r.warnings, "task `t`", "unknown key `injtypo`"),
+        (
+            &app.warnings,
+            "secret for `app.example`",
+            "unknown key `apptypo`",
+        ),
+        (&app.warnings, "task `at`", "unknown key `aitypo`"),
+    ] {
+        let said = format!("ignoring {what} — {keys} ");
+        let named = warnings.iter().filter(|w| w.contains(&said)).count();
+        assert_eq!(named, 1, "{said}: {warnings:#?}");
+    }
+    let about =
+        |w: &&String| w.contains("break.example") && w.contains("unknown key `bad\\x0akey`");
+    assert_eq!(r.warnings.iter().filter(about).count(), 1, "{r:#?}");
+    let sent: Vec<_> = r.secrets.iter().map(|s| s.to.to_string()).collect();
+    assert_eq!(
+        sent,
+        ["https://many.example", "https://sound.example"],
+        "{:#?}",
+        r.secrets
+    );
+    assert!(app.secrets.is_empty(), "{:#?}", app.secrets);
+    assert!(r.refusals.is_empty(), "{:#?}", r.refusals);
+    assert!(app.refusals.is_empty(), "{:#?}", app.refusals);
 
     let project = || {
-        let text = "[secret.\"proj.example.com\"]\nfrom = \"env://P\"\nprojtypo = 1\n";
-        toml::from_str::<RawConfig>(text).expect("the project parses")
+        let text = format!("[secret.\"proj.example\"]\nfrom = \"env://P\"\n{shape}projtypo = 1\n");
+        toml::from_str::<RawConfig>(&text).expect("the project parses")
     };
-    let trusted = resolve_no_plugins(RawConfig::default(), Some((project(), TrustState::Trusted)));
-    assert!(
-        named(
-            &trusted.warnings,
-            "projtypo",
-            r#"secret."proj.example.com""#
-        )
-        .is_some(),
-        "{:?}",
-        trusted.warnings
-    );
-    let untrusted = resolve_no_plugins(
-        RawConfig::default(),
-        Some((project(), TrustState::Untrusted)),
-    );
-    assert!(
-        !untrusted.warnings.iter().any(|w| w.contains("projtypo")),
-        "{:?}",
-        untrusted.warnings
-    );
+    for (trust, times) in [(TrustState::Trusted, 1), (TrustState::Untrusted, 0)] {
+        let r = resolve_no_plugins(RawConfig::default(), Some((project(), trust)));
+        let named = r.warnings.iter().filter(|w| w.contains("projtypo")).count();
+        assert_eq!(named, times, "{:#?}", r.warnings);
+        assert!(r.secrets.is_empty(), "{:#?}", r.secrets);
+    }
 }
 
 #[test]
@@ -17368,12 +17320,15 @@ fn each_file_that_dresses_a_resolver_table_names_its_unknown_keys() {
     )
     .unwrap();
     let (_, said) = crate::config::bundles();
-    for key in ["top", "lisb", "stypo", "htypo", "ttypo", "rtypo"] {
+    for key in ["top", "lisb", "stypo", "ttypo", "rtypo"] {
         let named = said
             .iter()
             .filter(|w| w.starts_with(&format!("bundle `one`: ignoring unknown key `{key}`")));
         assert_eq!(named.count(), 1, "{key}: {said:#?}");
     }
+    let dropped = "bundle `one`: ignoring secret for `h.test` — unknown key `htypo` ";
+    let named = said.iter().filter(|w| w.starts_with(dropped)).count();
+    assert_eq!(named, 1, "{said:#?}");
 }
 
 /// A bundle both layers of an app name, its profile and the project's `[app.<name>]`, is read once
@@ -17699,8 +17654,9 @@ fn a_field_of_a_resolver_table_is_named_by_the_file_that_wrote_it() {
 }
 
 /// What a bundle brings an app is named by the bundle when the loader ignores a key of it or
-/// drops it, in the app's notes, at both app layers: a host secret's unknown key and its drop (in
-/// both table forms), a task's unknown key, an `inject` entry's, and the task's drop. The same
+/// drops it, in the app's notes, at both app layers: a host secret's drop, for a key sbx does not
+/// know and for a source it lacks (in both table forms), a task's unknown key, and a task's drop,
+/// for a value and for such a key of its `inject`. The same
 /// written in the app keeps the app's file; a host or a task the app declares itself shadows the
 /// bundle's, which then says nothing of its own; of two bundles declaring one host, the later's
 /// entry is the one named. A write into the bundle file notes an unknown key in the words the
@@ -17727,7 +17683,7 @@ fn what_a_bundle_brings_is_named_by_the_bundle_when_the_loader_drops_it() {
         format!(
             "[secret.\"{h}.example\"]\n{}{h}typo = 1\n\
              [[secret.\"{h}drop.example\"]]\nheader = \"X-A\"\n\
-             [task.{t}]\ncmd = [\"true\"]\n{t}typo = 1\n\
+             [task.{t}]\ncmd = [\"true\"]\nnetwork = [\"i.example\"]\n{t}typo = 1\n\
              [task.{t}.inject.\"i.example\"]\n{}{t}ityp = 1\n\
              [task.{t}drop]\ncmd = [\"true\"]\nstdout = \"bogus\"\n",
             sound("B", "X-A"),
@@ -17773,21 +17729,17 @@ fn what_a_bundle_brings_is_named_by_the_bundle_when_the_loader_drops_it() {
     .unwrap();
     let said = |label: &str, h: &str, t: &str| {
         [
-            format!("{label}: ignoring unknown key `{h}typo` under `[secret.\"{h}.example\"]`"),
+            format!("{label}: ignoring secret for `{h}.example` — unknown key `{h}typo` "),
             format!("{label}: ignoring secret for `{h}drop.example`"),
             format!("{label}: ignoring unknown key `{t}typo` under `[task.{t}]`"),
-            format!(
-                "{label}: ignoring unknown key `{t}ityp` under `[task.{t}.inject.\"i.example\"]`"
-            ),
+            format!("{label}: ignoring task `{t}` — unknown key `{t}ityp` "),
             format!("{label}: ignoring task `{t}drop`"),
         ]
     };
     let expect = |warnings: &[String], app_label: &str| {
         let mut wanted = said("bundle `b`", "b", "bt").to_vec();
         wanted.extend(said(app_label, "a", "at"));
-        wanted.push(
-            "bundle `c`: ignoring unknown key `ctypo` under `[secret.\"both.example\"]`".into(),
-        );
+        wanted.push("bundle `c`: ignoring secret for `both.example` — unknown key `ctypo` ".into());
         wanted.push("bundle `b`: a later secret overrides an earlier one for `X-D`".into());
         for line in &wanted {
             assert!(
@@ -17851,13 +17803,12 @@ fn what_a_bundle_brings_is_named_by_the_bundle_when_the_loader_drops_it() {
     let w = bundles.join("w.toml");
     std::fs::write(
         &w,
-        "[secret.\"w.example\"]\nfrom = \"env://W\"\nheader = \"X-W\"\ntype = \"bearer\"\n\
-         [task.wt]\ncmd = [\"true\"]\n",
+        "[open.wo]\ncmd = [\"true\"]\n[task.wt]\ncmd = [\"true\"]\n",
     )
     .unwrap();
     std::fs::write(apps.join("usesw.toml"), "cmd = [\"true\"]\nuse = [\"w\"]\n").unwrap();
     let mut notes = Vec::new();
-    for key in ["secret.\"w.example\".wtypo", "task.wt.wttypo"] {
+    for key in ["open.wo.wotypo", "task.wt.wttypo"] {
         let written = crate::config::manage::set(&w, key, "1")
             .unwrap_or_else(|e| panic!("{key}: an unknown key is written with a note: {e}"));
         assert_eq!(written.notes.len(), 1, "{key}: {:?}", written.notes);

@@ -2383,7 +2383,7 @@ enum ReadAs {
 /// What `before` already held is not repeated, so a key from a newer sbx is not named again at
 /// every write of another key (the key a write wrote is named on each write to it, by
 /// [`written_key_notes`]); the two are counted rather than compared as sets, since one note can
-/// stand twice (two entries of a `[[secret."host"]]` with the same misspelling) and the second is
+/// stand twice (two `binds` entries of one path with the same misspelling) and the second is
 /// still new. A `before` that does not read had no load to name its keys, so every note of `doc` is
 /// new.
 ///
@@ -10499,17 +10499,7 @@ mod tests {
             ),
             ("proc.mdoe", "enforce", "unknown key `mdoe` in `[proc]`"),
             ("notify.typo", "1", "unknown key `typo` in `[notify]`"),
-            (
-                r#"secret."h.example".heder"#,
-                "X",
-                r#"`heder` under `[secret."h.example"]`"#,
-            ),
             ("task.t.cmdd", "x", "unknown key `cmdd` under `[task.t]`"),
-            (
-                r#"task.t.inject."h.example".heder"#,
-                "X",
-                r#"`heder` under `[task.t.inject."h.example"]`"#,
-            ),
             (
                 "app.my.cmdd",
                 "z",
@@ -10529,11 +10519,6 @@ mod tests {
                 "app.my.proc.mdoe",
                 "enforce",
                 "[app.my]: ignoring unknown key `mdoe` in `[proc]`",
-            ),
-            (
-                r#"app.my.secret."h.example".heder"#,
-                "X",
-                r#"[app.my]: ignoring unknown key `heder` under `[secret."h.example"]`"#,
             ),
             (
                 "binds",
@@ -10693,9 +10678,7 @@ mod tests {
             format!("proc.\"{forged}\""),
             format!("notify.\"{forged}\""),
             format!("limits.\"{forged}\""),
-            format!("secret.\"h.example\".\"{forged}\""),
             format!("task.t.\"{forged}\""),
-            format!("task.t.inject.\"h.example\".\"{forged}\""),
             format!("app.my.\"{forged}\""),
             format!("app.my.contract.\"{forged}\""),
         ] {
@@ -12363,14 +12346,14 @@ mod tests {
         );
         // A write of an array of tables declares what they hold, whatever key of one the load does
         // not know: that key is named by each write of the array, the first and the next.
-        let p = doc_at(tmp.path(), "[secret.defaults]\nheader = \"X-A\"\n");
-        for from in ["env://X", "env://Y"] {
-            let entries = format!("[{{ from = \"{from}\", typo = 1 }}]");
-            let written = set(&p, r#"secret."h.test""#, &entries).unwrap();
-            assert!(!written.ignored, "{from}");
+        let p = doc_at(tmp.path(), "gpu = true\n");
+        for path in ["/x", "/y"] {
+            let entries = format!("[{{ path = \"{path}\", typo = 1 }}]");
+            let written = set(&p, "binds", &entries).unwrap();
+            assert!(!written.ignored, "{path}");
             assert!(
                 written.notes.len() == 1 && written.notes[0].contains("unknown key `typo`"),
-                "{from}: {:?}",
+                "{path}: {:?}",
                 written.notes
             );
         }
@@ -13009,11 +12992,6 @@ mod tests {
         for (key, note) in [
             ("cmd", "bundle `b`: ignoring unknown key `cmd`".to_string()),
             (
-                r#"secret."h.example".heder"#,
-                r#"bundle `b`: ignoring unknown key `heder` under `[secret."h.example"]`"#
-                    .to_string(),
-            ),
-            (
                 "task.t.cmdd",
                 "bundle `b`: ignoring unknown key `cmdd` under `[task.t]`".to_string(),
             ),
@@ -13245,10 +13223,8 @@ mod tests {
     #[test]
     fn the_notes_a_write_introduces_are_counted_and_read_the_way_the_loader_reads_the_file() {
         let doc = |text: &str| text.parse::<DocumentMut>().unwrap();
-        let one = "[[secret.\"h.example\"]]\nfrom = \"env://A\"\ntypo = 1\n\
-                   [[secret.\"h.example\"]]\nfrom = \"env://B\"\n";
-        let two = "[[secret.\"h.example\"]]\nfrom = \"env://A\"\ntypo = 1\n\
-                   [[secret.\"h.example\"]]\nfrom = \"env://B\"\ntypo = 1\n";
+        let one = "[[binds]]\npath = \"/a\"\ntypo = 1\n[[binds]]\npath = \"/a\"\n";
+        let two = "[[binds]]\npath = \"/a\"\ntypo = 1\n[[binds]]\npath = \"/a\"\ntypo = 1\n";
         let new = introduced_notes(Path::new("f.toml"), one, &doc(two), ConfigShape::Layer);
         assert_eq!(new.len(), 1, "{new:?}");
         assert!(new[0].contains("`typo`"), "{new:?}");
@@ -13359,8 +13335,9 @@ mod tests {
     }
 
     /// A host secret the loader would drop for what its own entry says is refused, in the loader's
-    /// words, wherever the loader reads one: a host no credential is sent to, a kind, a header, a
-    /// type or a name it does not take, a signer beside the header it would set, a program list it
+    /// words, wherever the loader reads one: a key sbx does not know, which may be a restriction
+    /// misspelled, a host no credential is sent to, a kind, a header, a type or a name it does not
+    /// take, a signer beside the header it would set, a program list it
     /// cannot read. What a `[secret.defaults]` or an installed plugin may answer is written: the
     /// header or the type left out, a key to expand, a scheme or a signer unknown here.
     #[test]
@@ -13390,9 +13367,39 @@ mod tests {
                 "env://Y",
                 "concrete host",
             ),
+            (
+                held,
+                r#"secret."a.test".byy"#,
+                "[\"git\"]",
+                "unknown key `byy`",
+            ),
+            (
+                "[app.demo.secret.\"a.test\"]\nfrom = \"env://Y\"\n",
+                r#"app.demo.secret."a.test".byy"#,
+                "[\"git\"]",
+                "unknown key `byy`",
+            ),
+            (
+                "[task.t]\ncmd = [\"sh\"]\n[task.t.inject.\"a.test\"]\nfrom = \"env://Y\"\n",
+                r#"task.t.inject."a.test".byy"#,
+                "[\"git\"]",
+                "unknown key `byy`",
+            ),
+            (
+                held,
+                "secret.\"a.test\".\"a\nsbx: note: forged\"",
+                "1",
+                r"unknown key `a\x0asbx: note: forged`",
+            ),
             (held, r#"secret."a.test".kind"#, "cookie", "unknown kind"),
             (held, r#"secret."a.test".header"#, "a b", "HTTP token"),
             (held, r#"secret."a.test".header"#, "Host", "sbx's to write"),
+            (
+                held,
+                r#"secret."a.test".header"#,
+                "Proxy-Authorization",
+                "sbx's to write",
+            ),
             (held, r#"secret."a.test".type"#, "digest", "unknown `type`"),
             (
                 held,
