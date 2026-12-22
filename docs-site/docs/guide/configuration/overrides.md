@@ -353,6 +353,16 @@ sub-table (the resolver order and per-resolver bindings) is the exception and is
 outright: two orders are not additive, and interleaving them would make the answer depend
 on which tier was written first rather than on which one ranks higher.
 
+An override's secrets are resolved through the override's own `defaults` alone. Those of the
+config files do not carry into it, unlike a project's, which start from the global ones: a
+secret copied from a file into `--config` may need the `type`, the `header` or the resolver it
+took from there. One that misses any of them is left out with a warning naming what to add, so
+write them on the entry:
+
+```sh
+sbx run --config 'secret."api.example.com" = { from = "env://TOKEN", header = "Authorization", type = "bearer" }'
+```
+
 `forward` is keyed by its **cage** port, the one the caged service listens on. Naming a cage
 port the config already forwards moves it to your host port instead of opening a second hole,
 which is what lets `--forward 9200:9119` resolve a host-port collision rather than add to it.

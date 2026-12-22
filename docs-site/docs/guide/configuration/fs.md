@@ -660,7 +660,9 @@ This is different, and it has three named holes:
    project points at the same file, the content is readable through it. `sbx` warns at
    launch when a masked file has more than one link. That holds for a `readonly` entry too,
    where the alias is not merely readable but *writable*: the re-bind refuses writes on the
-   path it covers, and the second name reaches the same inode around it.
+   path it covers, and the second name reaches the same inode around it. What is looked at is
+   each masked *file*: a masked directory is covered whole without being walked, so a file
+   under it that another name in the project reaches is not warned about.
 2. **A file that appears mid-session**, outside a denied directory. The masks are resolved
    at launch; a file created afterwards matching a file pattern is not covered. A denied
    directory does not have this hole.
