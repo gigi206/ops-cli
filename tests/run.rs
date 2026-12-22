@@ -11913,6 +11913,69 @@ fn a_broker_that_cannot_be_provided_warns_and_the_launch_still_succeeds() {
     );
 }
 
+/// A launch that stands its brokers up and then stops, here on a credential that does not resolve,
+/// takes down what it stood up: the socket of each broker, the record's, and the directory made for
+/// this launch, which nothing would remove after it.
+#[test]
+fn a_launch_that_stops_after_its_brokers_leaves_nothing_behind() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = TmpDir::prefixed("r", "bstop");
+    let data = TmpDir::prefixed("r", "bstopd");
+    let config = TmpDir::prefixed("r", "bstopc");
+    probe_or_skip!(
+        "stopped broker launch e2e",
+        run_in(project.path(), data.path(), &["true"])
+    );
+
+    let plugin = data.path().join("sbx/plugins/fake-broker");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        "name = \"fake-broker\"\ntype = \"broker\"\nexec = \"broker\"\n\
+         [broker]\ncage_env = [\"FAKE_SOCK\"]\nframing = \"line\"\nmax_frame = 64\n",
+    )
+    .unwrap();
+    let exec = plugin.join("broker");
+    std::fs::write(&exec, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let host = config.path().join("host.sock");
+    let _host = std::os::unix::net::UnixListener::bind(&host).expect("bind the host resource");
+    let sbx_cfg = config.path().join("sbx");
+    std::fs::create_dir_all(&sbx_cfg).unwrap();
+    std::fs::write(
+        sbx_cfg.join("sbx.toml"),
+        format!(
+            "[network]\nmode = \"deny\"\nallow = [\"cache.nixos.org\"]\n\
+             [broker.fake-broker]\nsocket = {}\n\
+             [secret.\"cache.nixos.org\"]\nfrom = \"env://SBX_E2E_NEVER_SET\"\n\
+             header = \"Authorization\"\ntype = \"bearer\"\n",
+            toml_str(&host)
+        ),
+    )
+    .unwrap();
+
+    let out = sbx()
+        .args(["run", "--", "true"])
+        .current_dir(project.path())
+        .env("XDG_CONFIG_HOME", config.path())
+        .env("XDG_DATA_HOME", data.path())
+        .env_remove("SBX_E2E_NEVER_SET")
+        .output()
+        .expect("spawn sbx run");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("broker: `fake-broker` stands in front of")
+            && stderr.contains("SBX_E2E_NEVER_SET"),
+        "the launch stops on the credential, its broker standing: {stderr}"
+    );
+    let left: Vec<_> = std::fs::read_dir(data.path().join("sbx/broker"))
+        .expect("the brokers' directory")
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "left behind: {left:?}");
+}
+
 /// `unable to download` is nix's wrapper around every fetch failure, so the signature matched a
 /// `404` as readily as a reset connection, and a build that failed because this code fabricated a
 /// URL skipped green. These e2es exist to catch exactly that. A definite client answer vetoes the

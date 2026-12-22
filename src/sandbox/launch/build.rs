@@ -1499,22 +1499,20 @@ fn forward_ports<'a>(
 
 /// The broker plugins standing in front of a host resource, and the record they share.
 ///
-/// Field order is the drop order the three locals had — `broker_guards`, `reachable`, then
-/// `feed` were declared in that order, so on an early exit `feed` dropped first, then the
-/// reachables, then the guards. That is the **opposite** of the order [`LaunchGuard`]'s own `Drop`
-/// uses on the success path, which tears the brokers down and only then their shared feed. Both
-/// satisfy the property either order is there to give — a reader following the record sees the last
-/// decision before the socket goes — so this reproduces what the locals did rather than changing
-/// it. No `Drop` of its own: the launch moves `guards` and `feed` out separately.
+/// Field order is the drop order, and it is the one [`LaunchGuard`] tears them down in: the brokers,
+/// then the record they share. A reader following the record sees the last decision before its socket
+/// goes, and the directory the brokers' sockets are in, which the record's guard removes only once
+/// empty, is empty by then. No `Drop` of its own: the launch moves `guards` and `feed` out
+/// separately.
 struct BrokersUp {
-    /// The reader's end of the shared decision record. `None` when no broker stood up, which takes
-    /// the launch back to needing no live parent.
-    feed: Option<broker::BrokerFeed>,
+    /// One guard per standing broker. Each owns a socket file and a detached accept loop.
+    guards: Vec<broker::Broker>,
     /// What the cage is told about each standing broker: the socket to bind and the variables that
     /// point its clients at it.
     reachable: Vec<broker::Reachable>,
-    /// One guard per standing broker. Each owns a socket file and a detached accept loop.
-    guards: Vec<broker::Broker>,
+    /// The reader's end of the shared decision record. `None` when no broker stood up, which takes
+    /// the launch back to needing no live parent.
+    feed: Option<broker::BrokerFeed>,
 }
 
 /// Stand up one broker per `[broker.<name>]`, pairing an installed plugin with the host resource
@@ -1756,9 +1754,9 @@ fn broker_plugins(
     }
 
     Ok(BrokersUp {
-        feed: broker_feed,
-        reachable: brokers,
         guards: broker_guards,
+        reachable: brokers,
+        feed: broker_feed,
     })
 }
 
