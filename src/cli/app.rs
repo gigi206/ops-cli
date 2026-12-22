@@ -1116,7 +1116,7 @@ fn app_export(args: &[OsString]) -> ExitCode {
     let mut warnings = Vec::new();
     let exported = config::export_profile(&cwd, name, &mut warnings);
     for w in &warnings {
-        diag::warn(w);
+        diag::warn_config(w);
     }
     let bytes = match exported {
         Ok(Some(b)) => b,
