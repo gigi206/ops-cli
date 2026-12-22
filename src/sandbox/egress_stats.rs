@@ -544,9 +544,12 @@ fn parse(contents: &str) -> Option<SessionStats> {
 ///
 /// The thread holds a [`Weak`](std::sync::Weak), so it ends on its own once the launch lets go of
 /// its counters. There is no stop flag, and so none to forget to set on a path that exits early.
+///
+/// A thread the host refuses is let go without a word: the counters are still written as decisions
+/// are made and once more when the launch ends, so what is lost is how soon they read true.
 pub(crate) fn start_flusher(stats: &Arc<EgressStats>) {
     let weak = Arc::downgrade(stats);
-    std::thread::spawn(move || {
+    let _ = std::thread::Builder::new().spawn(move || {
         loop {
             std::thread::sleep(FLUSH_INTERVAL);
             // The upgraded handle is dropped at the end of this arm, so holding it never keeps the

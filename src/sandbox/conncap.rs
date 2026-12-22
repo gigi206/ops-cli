@@ -125,6 +125,73 @@ where
     }
 }
 
+/// Start the thread one of the launch's servers runs on, `who` naming what it serves.
+///
+/// Unlike a connection's ([`spawn_conn`]), a refusal here is the launch's to act on, so it is an
+/// error rather than a line: a server with no thread leaves a socket that accepts and never
+/// answers, and the caller takes back what it bound before it hands the error on. The bare
+/// `std::thread::spawn` panics instead, past the servers already standing.
+pub(super) fn spawn_server<F>(who: &str, work: F) -> std::io::Result<std::thread::JoinHandle<()>>
+where
+    F: FnOnce() + Send + 'static,
+{
+    server_thread()
+        .spawn(work)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("no thread to serve {who}: {e}")))
+}
+
+/// The builder [`spawn_server`] starts from.
+fn server_thread() -> std::thread::Builder {
+    let builder = std::thread::Builder::new();
+    #[cfg(test)]
+    let builder = match server_refused() {
+        true => builder.stack_size(usize::MAX / 8),
+        false => builder,
+    };
+    builder
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// How many servers this thread still starts before the one [`refuse_server`] named.
+    static REFUSED_SERVER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Refuse a thread to the server the calling thread starts after `before` others: a stack no host
+/// can map, the way `RLIMIT_NPROC` refuses one.
+#[cfg(test)]
+pub(super) fn refuse_server(before: usize) {
+    REFUSED_SERVER.with(|left| left.set(Some(before)));
+}
+
+/// Whether the server about to start is the one [`refuse_server`] named.
+#[cfg(test)]
+fn server_refused() -> bool {
+    REFUSED_SERVER.with(|left| {
+        let before = left.get();
+        left.set(before.and_then(|n| n.checked_sub(1)));
+        before == Some(0)
+    })
+}
+
+/// The sockets left anywhere under `dir`.
+#[cfg(test)]
+pub(super) fn sockets_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    use std::os::unix::fs::FileTypeExt as _;
+    let (mut dirs, mut sockets) = (vec![dir.to_path_buf()], Vec::new());
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("a listing").flatten() {
+            let kind = entry.file_type().expect("a file type");
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if kind.is_socket() {
+                sockets.push(entry.path());
+            }
+        }
+    }
+    sockets
+}
+
 /// A ceiling on live connections, shared by an accept loop and the threads it spawns.
 #[derive(Clone)]
 pub(super) struct ConnCap {

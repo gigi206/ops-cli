@@ -1242,7 +1242,7 @@ pub(crate) fn start(
         let control_log = log.clone();
         let control_capture = capture;
         let control_stop = stop.clone();
-        std::thread::spawn(move || {
+        super::conncap::spawn_server("the egress control socket", move || {
             let _ = super::control::serve(
                 control_listener,
                 super::control::Planes {
@@ -1254,20 +1254,13 @@ pub(crate) fn start(
                 },
                 control_stop,
             );
-        });
-    }
-    {
-        let (report_log, report_stats, report_stop) = (log.clone(), stats.clone(), stop.clone());
-        std::thread::spawn(move || {
-            super::control::serve_reports(report_end, report_log, report_stats, report_stop);
-        });
+        })
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&control_uds);
+            unlink_socket(e)
+        })?;
     }
     let control_uds = Some(control_uds);
-    if let Some(stats) = &stats {
-        // The trailing write, so the debounce below only bounds how *often* the file is rewritten
-        // and never how much of the session it reflects once the traffic stops.
-        super::egress_stats::start_flusher(stats);
-    }
 
     // The control plane is serving from here on, and the only thing that stops its accept thread
     // and unlinks its socket is the `Egress` guard's `Drop` — a guard this function does not build
@@ -1286,6 +1279,18 @@ pub(crate) fn start(
         let _ = reports.shutdown(std::net::Shutdown::Read);
         unlink_socket(e)
     };
+    {
+        let (report_log, report_stats, report_stop) = (log.clone(), stats.clone(), stop.clone());
+        super::conncap::spawn_server("the report channel of the capture tap", move || {
+            super::control::serve_reports(report_end, report_log, report_stats, report_stop);
+        })
+        .map_err(unwind_control)?;
+    }
+    if let Some(stats) = &stats {
+        // The trailing write, so the debounce below only bounds how *often* the file is rewritten
+        // and never how much of the session it reflects once the traffic stops.
+        super::egress_stats::start_flusher(stats);
+    }
 
     // Write the CA bundle owner-only, outside every writable mount, then bind it read-only — the
     // agent gets a trust anchor it cannot rewrite. It always opens with the per-session MITM CA,
@@ -2553,6 +2558,48 @@ mod tests {
             took < super::super::proxy::child::STOP_WAIT,
             "the guard waited out a bound: {took:?}"
         );
+    }
+
+    /// Either of the launch's own egress servers left without a thread fails the start with an error
+    /// naming it, and every socket the start had bound is gone.
+    #[test]
+    fn an_egress_server_without_its_thread_fails_the_start_and_leaves_no_socket() {
+        for (before, who) in [
+            (0, "the egress control socket"),
+            (1, "the report channel of the capture tap"),
+        ] {
+            let data = TmpDir::new();
+            let layout = Layout::under(data.path());
+            std::fs::create_dir_all(layout.data_dir()).unwrap();
+            crate::sandbox::conncap::refuse_server(before);
+            let started = start(
+                &layout,
+                EgressPolicy::default(),
+                &[],
+                Path::new("/"),
+                Path::new(UNUSED_BWRAP),
+                None,
+                false,
+                None,
+                "-6",
+                None,
+                crate::sandbox::redact::MIN_LEN_DEFAULT,
+                &[],
+                None,
+                Plane::Agent,
+                None,
+                Unresolved::Abort,
+                None,
+                None,
+            );
+            let error = started.map(|_| ()).expect_err(who).to_string();
+            assert!(
+                error.starts_with(&format!("no thread to serve {who}: ")),
+                "{error}"
+            );
+            let left = crate::sandbox::conncap::sockets_under(data.path());
+            assert!(left.is_empty(), "{who}: {left:?}");
+        }
     }
 
     /// A session that ends gives a `--follow` that read it its next read before the control socket

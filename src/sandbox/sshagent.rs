@@ -964,23 +964,26 @@ pub(crate) fn start(
     let control_uds =
         super::sshagent_control::agent_control_socket(layout.data_dir(), std::process::id());
     let served = ring.clone();
-    if let Err(e) = super::lens::bind_and_serve(&control_uds, move |control| {
+    let guard = SshAgent {
+        host_uds: host_uds.clone(),
+        control_uds,
+    };
+    if let Err(e) = super::lens::bind_and_serve(&guard.control_uds, move |control| {
         super::sshagent_control::serve(control, served)
     }) {
-        crate::diag::warn(&unreadable_log_warning(&control_uds, &e));
+        crate::diag::warn(&unreadable_log_warning(&guard.control_uds, &e));
     }
 
     let filter = Filter::new(allow);
     let host_sock = host_sock.to_path_buf();
     let serving = ring;
     let confirm = confirm_with.map(|askpass| Arc::new(Confirmer::new(askpass)));
-    std::thread::spawn(move || serve(listener, host_sock, filter, serving, confirm));
+    super::conncap::spawn_server("the ssh-agent broker", move || {
+        serve(listener, host_sock, filter, serving, confirm)
+    })?;
 
     Ok((
-        SshAgent {
-            host_uds: host_uds.clone(),
-            control_uds,
-        },
+        guard,
         Wiring {
             // Read-only: the cage runs same-uid, and a read-only bind is enough to `connect()` — the
             // same property the Wayland socket relies on. Only the socket file crosses, never its
@@ -1003,6 +1006,33 @@ pub(crate) fn start(
 mod tests {
     use super::*;
     use crate::sandbox::sshagent_control::AgentEvent;
+
+    /// The broker left without a thread fails its start with an error naming it, and both its own
+    /// socket and the control socket beside it, already serving, are gone.
+    #[test]
+    fn a_broker_without_its_thread_fails_the_start_and_leaves_no_socket() {
+        let data = crate::testutil::TmpDir::new();
+        // The control socket's server is the first one a start puts up.
+        crate::sandbox::conncap::refuse_server(1);
+        let started = start(
+            &Layout::under(data.path()),
+            &[],
+            Path::new("/nonexistent/agent.sock"),
+            None,
+            Arc::new(crate::sandbox::notify_sink::Notifier::disabled()),
+            None,
+        );
+        let error = started
+            .map(|_| ())
+            .expect_err("the thread is refused")
+            .to_string();
+        assert!(
+            error.starts_with("no thread to serve the ssh-agent broker: "),
+            "{error}"
+        );
+        let left = crate::sandbox::conncap::sockets_under(data.path());
+        assert!(left.is_empty(), "{left:?}");
+    }
 
     /// A stand-in for the host agent: replies are queued, requests are recorded. Lets every
     /// decision be tested without an agent, a socket or a key.

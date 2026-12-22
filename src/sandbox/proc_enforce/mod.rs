@@ -434,41 +434,51 @@ fn start_inner(
 
     let notif_socket = dir.join(format!("notif-{}{instance}.sock", std::process::id()));
     let _ = std::fs::remove_file(&notif_socket);
-    let listener = UnixListener::bind(&notif_socket)?;
+    // The guard comes before the socket and the thread, so one of them refused takes back both
+    // sockets.
+    let mut guard = ProcEnforce {
+        stop: Arc::new(AtomicBool::new(false)),
+        handle: None,
+        notif_socket,
+        control_socket,
+        ring: ring.clone(),
+        undecidable: Arc::new(Undecidable::default()),
+        learned: learn.then(|| Arc::new(crate::sandbox::proclearn::Learned::default())),
+        // Captured before the policy moves into the thread below.
+        unmatched: unmatched_word(&policy),
+    };
+    let listener = UnixListener::bind(&guard.notif_socket)?;
     listener.set_nonblocking(true)?;
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let flag = stop.clone();
-    let kept = ring.clone();
-    // Captured before the policy moves into the thread below.
-    let unmatched = unmatched_word(&policy);
-    let undecidable = Arc::new(Undecidable::default());
-    let counted = undecidable.clone();
-    let learned = learn.then(|| Arc::new(crate::sandbox::proclearn::Learned::default()));
-    let recording = learned.clone();
+    let flag = guard.stop.clone();
+    let counted = guard.undecidable.clone();
+    let recording = guard.learned.clone();
     let lens = open.map(|(policy, root)| OpenLens::new(policy, root));
     let exec_mounts = CageMounts::default();
     let binfmt = read_binfmt_rules();
     let lens_armed = lens.is_some();
-    let handle = std::thread::spawn(move || {
-        supervise(
-            listener,
-            &flag,
-            &Deciding {
-                policy: &policy,
-                overlay: &overlay,
-                ring: &ring,
-                pending: &pending,
-                notifier: &notifier,
-                open: lens.as_ref(),
-                // One cache either way: the lens keeps its own, and a launch without one gets this.
-                mounts: lens.as_ref().map_or(&exec_mounts, |l| l.mounts()),
-                binfmt: &binfmt,
-                undecidable: &counted,
-                learn: recording.as_deref(),
-            },
-        );
-    });
+    guard.handle = Some(super::conncap::spawn_server(
+        "the exec policy",
+        move || {
+            supervise(
+                listener,
+                &flag,
+                &Deciding {
+                    policy: &policy,
+                    overlay: &overlay,
+                    ring: &ring,
+                    pending: &pending,
+                    notifier: &notifier,
+                    open: lens.as_ref(),
+                    // One cache either way: the lens keeps its own, and a launch without one gets this.
+                    mounts: lens.as_ref().map_or(&exec_mounts, |l| l.mounts()),
+                    binfmt: &binfmt,
+                    undecidable: &counted,
+                    learn: recording.as_deref(),
+                },
+            );
+        },
+    )?);
 
     let binds = vec![
         ExtraBind {
@@ -477,22 +487,13 @@ fn start_inner(
             writable: false,
         },
         ExtraBind {
-            src: notif_socket.clone(),
+            src: guard.notif_socket.clone(),
             dest: PathBuf::from(NOTIF_SOCK_CAGE_PATH),
             writable: true,
         },
     ];
     Ok((
-        ProcEnforce {
-            stop,
-            handle: Some(handle),
-            notif_socket,
-            control_socket,
-            ring: kept,
-            undecidable,
-            learned,
-            unmatched,
-        },
+        guard,
         Wiring {
             binds,
             open_lens: lens_armed,

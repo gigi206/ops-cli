@@ -1015,18 +1015,12 @@ pub(crate) fn bind_and_serve(
 ) -> io::Result<()> {
     let _ = std::fs::remove_file(socket);
     let listener = UnixListener::bind(socket)?;
-    let started = std::thread::Builder::new()
-        .name("sbx-lens-serve".to_string())
-        .spawn(move || {
-            let _ = serve(listener);
-        });
-    if let Err(e) = started {
+    super::conncap::spawn_server("it", move || {
+        let _ = serve(listener);
+    })
+    .inspect_err(|_| {
         let _ = std::fs::remove_file(socket);
-        return Err(io::Error::new(
-            e.kind(),
-            format!("no thread to serve it: {e}"),
-        ));
-    }
+    })?;
     Ok(())
 }
 

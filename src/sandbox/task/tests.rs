@@ -2171,6 +2171,41 @@ fn a_failed_wait_is_reported_as_it_is() {
     assert!(begun.elapsed() < Duration::from_secs(30));
 }
 
+/// Either of the task plane's servers left without a thread fails the start with an error naming
+/// it, and the session's directory, sockets and client are gone.
+#[test]
+fn a_task_server_without_its_thread_fails_the_start_and_leaves_nothing() {
+    for (before, who) in [(0, "the task plane"), (1, "the task log")] {
+        let data = crate::testutil::TmpDir::new();
+        let program = Path::new("/nonexistent/program");
+        crate::sandbox::conncap::refuse_server(before);
+        let started = crate::sandbox::task_control::start(
+            data.path(),
+            std::process::id(),
+            engine_at(data.path(), Vec::new()),
+            &crate::sandbox::task_control::ClientPrograms {
+                bash: program,
+                socat: program,
+                head: program,
+            },
+            None,
+        );
+        let error = started.map(|_| ()).expect_err(who).to_string();
+        assert!(
+            error.starts_with(&format!("no thread to serve {who}: ")),
+            "{error}"
+        );
+        let tasks = crate::sandbox::task_control::tasks_dir(data.path());
+        let left: Vec<_> = std::fs::read_dir(&tasks)
+            .expect("the tasks directory")
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|name| name != crate::sandbox::task_control::SWEEP_LOCK)
+            .collect();
+        assert!(left.is_empty(), "{who}: {left:?}");
+    }
+}
+
 /// Both stream readers are joined before either one's error is returned: an error on stdout does
 /// not leave the stderr reader running detached.
 #[test]

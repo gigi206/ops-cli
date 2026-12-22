@@ -2200,6 +2200,9 @@ pub(crate) fn start(
     let host_uds = host_socket(layout.data_dir(), &binding.name, pid);
     let _ = std::fs::remove_file(&host_uds);
     let listener = UnixListener::bind(&host_uds)?;
+    let guard = Broker {
+        host_uds: host_uds.clone(),
+    };
 
     let bwrap = bwrap.to_path_buf();
     let allow = binding.allow.clone();
@@ -2208,7 +2211,7 @@ pub(crate) fn start(
     // launcher's `plugin` outlives neither.
     let serving = plugin.clone();
     let serving_ring = ring;
-    std::thread::spawn(move || {
+    super::conncap::spawn_server(&format!("broker `{}`", binding.name), move || {
         let plugin = serving;
         let ring = serving_ring;
         let cap = super::conncap::ConnCap::new(MAX_CONCURRENT_CONNS);
@@ -2283,13 +2286,11 @@ pub(crate) fn start(
                 }
             });
         }
-    });
+    })?;
 
     let (cage_dir, cage_path) = cage_socket(&binding.name, &plugin.broker, &binding.socket);
     Ok((
-        Broker {
-            host_uds: host_uds.clone(),
-        },
+        guard,
         Reachable {
             name: binding.name.clone(),
             src: host_uds,
@@ -2809,6 +2810,40 @@ mod tests {
             host: Default::default(),
         };
         (root, plugin)
+    }
+
+    /// A broker left without a thread fails its start with an error naming it, and the socket the
+    /// start had bound is gone.
+    #[test]
+    fn a_broker_without_its_thread_fails_the_start_and_leaves_no_socket() {
+        let (root, plugin) = staged_broker("exit 0");
+        let binding = crate::config::BrokerBinding {
+            name: "pg".to_string(),
+            socket: crate::config::BrokerTarget::Unix("/nonexistent/pg.sock".into()),
+            allow: Vec::new(),
+            secret: Vec::new(),
+            host: Default::default(),
+            origin: crate::config::Provenance::Global,
+        };
+        super::super::conncap::refuse_server(0);
+        let started = start(
+            &crate::store::Layout::under(root.path()),
+            &binding,
+            &plugin,
+            std::path::Path::new("/nonexistent/bwrap"),
+            None,
+            std::sync::Arc::new(super::super::broker_control::BrokerRing::new(1)),
+        );
+        let error = started
+            .map(|_| ())
+            .expect_err("the thread is refused")
+            .to_string();
+        assert!(
+            error.starts_with("no thread to serve broker `pg`: "),
+            "{error}"
+        );
+        let left = super::super::conncap::sockets_under(root.path());
+        assert!(left.is_empty(), "{left:?}");
     }
 
     /// The whole chain, for real: a plugin started in its own cage, a handshake it must accept,

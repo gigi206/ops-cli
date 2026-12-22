@@ -38,6 +38,34 @@ fn o_path_probe(path: &std::path::Path) -> std::fs::File {
     unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) }
 }
 
+/// The supervisor left without a thread fails the start with an error naming it, and both the
+/// handoff socket and the control socket beside it, already serving, are gone.
+#[test]
+fn a_supervisor_without_its_thread_fails_the_start_and_leaves_no_socket() {
+    let data = TmpDir::new();
+    // The control socket's server is the first one a start puts up.
+    crate::sandbox::conncap::refuse_server(1);
+    let started = start(
+        data.path(),
+        Path::new("/nonexistent/shim"),
+        ProcPolicy::new(ProcMode::Enforce, &[], &[]),
+        None,
+        Arc::new(crate::sandbox::notify_sink::Notifier::disabled()),
+        false,
+        None,
+    );
+    let error = started
+        .map(|_| ())
+        .expect_err("the thread is refused")
+        .to_string();
+    assert!(
+        error.starts_with("no thread to serve the exec policy: "),
+        "{error}"
+    );
+    let left = crate::sandbox::conncap::sockets_under(data.path());
+    assert!(left.is_empty(), "{left:?}");
+}
+
 #[test]
 fn ioctl_codes_match_the_kernel_abi() {
     // Computed once against the struct sizes; pin the well-known x86_64/aarch64 values so a wrong

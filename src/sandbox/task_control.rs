@@ -778,19 +778,28 @@ pub(crate) fn start(
     record: Option<&super::lens::RecordWiring>,
 ) -> io::Result<TaskPlane> {
     let dir = claim_task_dir(data_dir, pid)?;
-
-    let cage_socket = dir.join("control.sock");
-    let log_path = log_socket(data_dir, pid);
-    let shim = shim_path(data_dir, pid);
+    // The guard comes first, so whatever fails below takes back what the plane put on disk.
+    let plane = TaskPlane {
+        cage_socket: dir.join("control.sock"),
+        log_socket: log_socket(data_dir, pid),
+        shim: shim_path(data_dir, pid),
+        dir,
+    };
     // A leftover from a crashed session would make the bind fail; the directory is per-pid and
     // owner-only, so removing a stale socket here is safe.
-    let _ = std::fs::remove_file(&cage_socket);
-    let _ = std::fs::remove_file(&log_path);
+    let _ = std::fs::remove_file(&plane.cage_socket);
+    let _ = std::fs::remove_file(&plane.log_socket);
 
     // The in-cage client, written before the launch so bwrap finds it present. It is generated
     // rather than shipped, so it always matches the session it was written for and there is no
     // build in which it is missing.
-    super::task_shim::write(&shim, client.bash, client.socat, client.head, CAGE_TASK_UDS)?;
+    super::task_shim::write(
+        &plane.shim,
+        client.bash,
+        client.socat,
+        client.head,
+        CAGE_TASK_UDS,
+    )?;
 
     let engine = Arc::new(engine);
     let log = Arc::new(
@@ -799,15 +808,15 @@ pub(crate) fn start(
     let results = Arc::new(TaskResults::default());
     let quota = Arc::new(AtomicU64::new(DEFAULT_CALL_QUOTA));
 
-    let cage_listener = UnixListener::bind(&cage_socket)?;
-    let log_listener = UnixListener::bind(&log_path)?;
+    let cage_listener = UnixListener::bind(&plane.cage_socket)?;
+    let log_listener = UnixListener::bind(&plane.log_socket)?;
 
     {
         let engine = Arc::clone(&engine);
         let log = Arc::clone(&log);
         let quota = Arc::clone(&quota);
         let cap = super::conncap::ConnCap::new(MAX_CONCURRENT_CONNS);
-        std::thread::spawn(move || {
+        super::conncap::spawn_server("the task plane", move || {
             for stream in cage_listener.incoming() {
                 let stream = match stream {
                     Ok(s) => s,
@@ -831,7 +840,7 @@ pub(crate) fn start(
                     let _ = serve_cage(stream, &engine, &log, &quota, CAGE_FIRST_REQUEST);
                 });
             }
-        });
+        })?;
     }
     {
         let engine = Arc::clone(&engine);
@@ -839,7 +848,7 @@ pub(crate) fn start(
         let results = Arc::clone(&results);
         let quota = Arc::clone(&quota);
         let cap = super::conncap::ConnCap::new(MAX_CONCURRENT_CONNS);
-        std::thread::spawn(move || {
+        super::conncap::spawn_server("the task log", move || {
             let mut gate = super::peer::PeerGate::new("task control (logs)");
             for stream in log_listener.incoming() {
                 let stream = match stream {
@@ -873,15 +882,10 @@ pub(crate) fn start(
                     let _ = serve_host(stream, &engine, &log, &results, &quota, CAGE_FIRST_REQUEST);
                 });
             }
-        });
+        })?;
     }
 
-    Ok(TaskPlane {
-        cage_socket,
-        log_socket: log_path,
-        shim,
-        dir,
-    })
+    Ok(plane)
 }
 
 /// Serve one connection on the crossing socket, with the whole request read under
