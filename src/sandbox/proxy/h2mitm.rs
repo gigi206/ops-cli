@@ -746,7 +746,9 @@ async fn relay(
         }
     }
     for (h, v) in &injected {
-        builder = builder.header(h.as_str(), v.as_str());
+        // As bytes: a credential may carry the `obs-text` that [`super::wire::carries_control_byte`]
+        // admits and HTTP/1.1 writes verbatim, and only the byte conversion documents accepting it.
+        builder = builder.header(h.as_str(), v.as_bytes());
     }
     // The client's own headers were decoded by `h2` and cannot fail to be re-added, so the only way
     // this builder refuses is a header **sbx** is adding whose value cannot be one. It is a backstop
@@ -3887,6 +3889,43 @@ mod tests {
             seen.header("content-type"),
             Some("application/grpc"),
             "the client's other headers are carried through untouched"
+        );
+    }
+
+    /// A credential whose value is not ASCII reaches the upstream byte for byte. The HTTP/1.1 planes
+    /// write such a value verbatim, so refusing it here would make one secret work on one plane and
+    /// fail on the other.
+    #[test]
+    fn an_injected_credential_that_is_not_ascii_crosses_the_h2_plane_unchanged() {
+        use crate::allowlist::classify;
+        use crate::sandbox::proxy::HeaderInjection;
+
+        let trace = Arc::new(H2Trace::default());
+        let (addr, upstream_ca) = spawn_h2_upstream(
+            1,
+            vec![b"h2".to_vec()],
+            UpstreamReply::grpc("PONG"),
+            Arc::clone(&trace),
+        );
+        let (ctx, _stats, _log, _dir) = relaying_ctx(upstream_ca);
+        let ctx = ctx.with_injections(vec![HeaderInjection::fixed(
+            classify("grpc.test:*").unwrap(),
+            "authorization".to_string(),
+            "Bearer clé-privée".to_string(),
+        )]);
+
+        let answer = through_h2_proxy(
+            &ctx,
+            "grpc.test",
+            addr.port(),
+            grpc_request(&[]),
+            None,
+            &trace,
+        );
+        assert_eq!(answer.status, StatusCode::OK, "the stream was relayed");
+        assert_eq!(
+            trace.seen_one().header("authorization"),
+            Some("Bearer clé-privée")
         );
     }
 

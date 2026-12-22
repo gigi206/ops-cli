@@ -1810,7 +1810,7 @@ mod tests {
                 "{case}, in a header name"
             );
             assert!(
-                http::HeaderValue::from_str(&value).is_err(),
+                http::HeaderValue::from_bytes(value.as_bytes()).is_err(),
                 "{case} is no more acceptable on the HTTP/2 plane, which is where this rule is from"
             );
         }
@@ -1821,7 +1821,7 @@ mod tests {
         ] {
             assert!(!head_carries_control_byte(&with("X-Note", value)), "{case}");
             assert!(
-                http::HeaderValue::from_str(value).is_ok(),
+                http::HeaderValue::from_bytes(value.as_bytes()).is_ok(),
                 "{case} is carried on the HTTP/2 plane, so it must be carried here"
             );
         }
