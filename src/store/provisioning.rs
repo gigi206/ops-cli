@@ -1449,6 +1449,14 @@ mod provision_tests {
             skip_incapable!("skipping provision_expr: no nix on PATH");
             return;
         };
+        // What this builds is in no cache, and nix builds into a store that is not the host's only
+        // in its sandbox, which takes a user namespace. A download needs none.
+        if !matches!(crate::probe_userns(), crate::Userns::Ok) {
+            skip_incapable!(
+                "skipping provision_expr: no capable user namespace, which nix builds in"
+            );
+            return;
+        }
         let base = TmpDir::new();
         let layout = Layout::under(&base.join("sbx"));
         let Ok(nixpkgs) = LockTarget::global(&layout, None).resolve(&nix, &layout) else {
