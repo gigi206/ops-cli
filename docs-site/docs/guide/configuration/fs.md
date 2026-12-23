@@ -322,7 +322,8 @@ refuses too, since a directory it keeps in place of its files can hide a submodu
 it on yourself, `git sparse-checkout reapply --no-sparse-index` writes it in full, and the sparse
 checkout stays. So does an index the cage wrote for your git to read other entries from than those that follow one
 another in it, or a submodule named by a path git never writes, absolute or with a `..`. So does
-a link where a submodule's `.git` is looked for. Holding a submodule's configuration costs what holding `.git/config` costs:
+a link where a submodule's `.git` is looked for, or anything there that is neither a directory nor a
+file, which the cage could replace with a repository. Holding a submodule's configuration costs what holding `.git/config` costs:
 `git submodule update` rewrites the submodule's configuration every time it runs and is
 refused, as are `git submodule sync`, `git config` and `git remote add` inside a submodule, and
 `git mv` or `git rm` of a submodule's directory, which is held in place. The commits, branches

@@ -1495,7 +1495,8 @@ const SUBMODULE_DEPTH: usize = 8;
 /// found in the index ([`gitlinks`]), and for each the `.git` in its directory decides: a file is
 /// held read-only and the repository it names is protected when the cage writes it ([`Reach`]) and
 /// refuses the launch when it lies in sbx's data directory, a directory is the repository, a link
-/// refuses the launch, and none means there is no repository for git to read yet. Each repository
+/// or anything else the cage could replace with one refuses the launch, and none means there is no
+/// repository for git to read yet. Each repository
 /// found gets what the project's own does: its `config`, and its carrier and its other work trees'
 /// ([`repo_carrier`]), and a link or a `commondir` in it refuses the launch ([`git_repo_refusal`]).
 ///
@@ -1622,6 +1623,18 @@ fn submodule_carrier(
                     continue;
                 }
                 canon
+            }
+            _ if reach.holds(&dot_git) => {
+                refused.get_or_insert_with(|| {
+                    visible(&format!(
+                        "`{}` is neither a directory nor a file, where your git looks for a \
+                         submodule's repository: sbx has nothing to hold there, and the cage could \
+                         put a repository in its place. Remove it, then launch again. \
+                         {GIT_WRITABLE_HINT}",
+                        dot_git.display()
+                    ))
+                });
+                continue;
             }
             _ => continue,
         };
@@ -10348,6 +10361,35 @@ mod tests {
             why.contains(&format!("`{}`", crate::diag::visible_path(&last))),
             "{why}"
         );
+    }
+
+    /// A `.git` in a gitlink's directory that is neither a directory nor a file refuses the launch
+    /// where the cage writes it, since the cage could put a repository there in its place. In
+    /// another work tree of the repository, which the cage does not write, nothing is refused.
+    #[test]
+    fn a_submodules_git_of_another_kind_refuses_the_launch() {
+        let tmp = TmpDir::new();
+        let Some((main, feat, git)) = linked_worktree(&tmp) else {
+            skip_incapable!("skipping a special `.git`: no git, or a cage mount");
+            return;
+        };
+        add_gitlinks(&main, git, &["emb".to_string()]);
+        std::fs::create_dir(main.join("emb")).unwrap();
+        let refused = |project: &Path, binds: &[crate::config::Bind]| {
+            expand(project, &FsPolicy::default(), binds, None).refused
+        };
+        let binds = [rw_bind(&main.canonicalize().unwrap())];
+        assert_eq!(refused(&main, &[]), None, "no `.git`, no repository");
+        assert_eq!(refused(&feat, &binds), None, "nor there");
+        crate::testutil::make_fifo(&main.join("emb/.git"));
+        for why in [refused(&main, &[]), refused(&feat, &binds)] {
+            let why = why.expect("a FIFO is no repository sbx can hold");
+            assert!(
+                why.contains("emb/.git` is neither a directory nor a file"),
+                "{why}"
+            );
+        }
+        assert_eq!(refused(&feat, &[]), None, "not the cage's to write");
     }
 
     /// Gitlinks with no `.git` count against a ceiling of their own, those of every index together:
