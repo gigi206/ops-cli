@@ -558,6 +558,16 @@ fn handed_on(path: &str, links: &[Link]) -> String {
     format!("{path} ({})", named.join(" -> "))
 }
 
+/// The file one notified `execve` names, as [`decide_behind`] is handed it.
+struct Notified<'a> {
+    /// The path a rule reads.
+    path: &'a str,
+    /// The spelling the syscall carried.
+    written: &'a str,
+    /// How the record names it: the path, and after a loader's the programs its arguments name.
+    shown: &'a str,
+}
+
 /// Decide the programs one `execve` runs behind the file it names, whose first bytes are `head` and
 /// whose own verdict is `verdict`. `Some` where one of them changes the answer or could not be
 /// established, `None` where the verdict stands.
@@ -571,35 +581,32 @@ fn handed_on(path: &str, links: &[Link]) -> String {
 ///
 /// The handlers are asked of a script too, ELF binaries included: the kernel tries `binfmt_misc`
 /// before its built-in formats. Which of the two it takes is not settled here, so both are decided.
-///
-/// `named` is the path a rule reads and the spelling the syscall carried.
 fn decide_behind(
     cx: &Deciding<'_>,
     caller: &[String],
     pid: u32,
     notif: Option<(libc::c_int, u64)>,
-    named: (&str, &str),
+    named: &Notified<'_>,
     head: Vec<u8>,
     verdict: Verdict,
 ) -> Option<Decided> {
-    let (path, written) = named;
     let decided = |verdict, links: &[Link], because| {
         let shown = if links.is_empty() {
-            path.to_string()
+            named.shown.to_string()
         } else {
-            handed_on(path, links)
+            handed_on(named.shown, links)
         };
         Some(Decided {
             verdict,
             shown,
-            probed: written.to_string(),
+            probed: named.written.to_string(),
             because,
         })
     };
     let mut stricter = verdict;
     let mut links: Vec<Link> = Vec::new();
     // Each file still to be looked behind, with how many interpreters the kernel has loaded by then.
-    let mut files = vec![(path.to_string(), head, 0)];
+    let mut files = vec![(named.path.to_string(), head, 0)];
     while let Some((file, head, hops)) = files.pop() {
         // A handler whose interpreter was decided already is not followed again: one that claims
         // every file claims its own interpreter too, and what is behind that is known by then.
@@ -753,6 +760,7 @@ fn exec_verdict(
         // Decide against the config policy folded with the live `--session` overlay (deny wins
         // across both). The overlay read-lock is held only for this decision.
         let mut verdict = decide_target(cx, caller, pid, &path);
+        let mut shown = path.clone();
         // A dynamic loader named on the command line runs the program its own arguments name,
         // inside this one syscall and with no notification of its own, so the rule the cage is
         // reaching around is the one about *that* program. Read only for a loader: an ordinary exec
@@ -780,14 +788,10 @@ fn exec_verdict(
                 // what the verdict was taken across. Showing the program alone would name a file
                 // the syscall did not carry; showing the loader alone would hide the rule that
                 // decided.
-                let shown = format!("{path} {}", named.join(" "));
-                return Decided {
-                    verdict,
-                    shown,
-                    probed: written.clone(),
-                    because: Because::Policy,
-                };
+                shown = format!("{path} {}", named.join(" "));
             }
+            // The answer is not settled yet: a name is all that says this is a loader, and a file
+            // the cage gave that name can be a script, which runs the interpreter its line names.
         }
         // A `#!` line makes one `execve` run a *different* program too: the kernel reads the line
         // and executes the interpreter it names, with the script's path appended. The supervisor is
@@ -801,8 +805,13 @@ fn exec_verdict(
         if verdict != Verdict::Deny && cx.governs() {
             match exec_head(cx.mounts, pid, dirfd, &written, by_descriptor, notif) {
                 Ok(head) => {
+                    let named = Notified {
+                        path: &path,
+                        written: &written,
+                        shown: &shown,
+                    };
                     if let Some(behind) =
-                        decide_behind(cx, caller, pid, notif, (&path, &written), head, verdict)
+                        decide_behind(cx, caller, pid, notif, &named, head, verdict)
                     {
                         return behind;
                     }
@@ -828,7 +837,7 @@ fn exec_verdict(
                 Err(_) => {
                     return Decided {
                         verdict: Verdict::Deny,
-                        shown: path.clone(),
+                        shown,
                         probed: written.clone(),
                         because: Because::UnreadableShebang,
                     };
@@ -837,7 +846,7 @@ fn exec_verdict(
         }
         return Decided {
             verdict,
-            shown: path.clone(),
+            shown,
             probed: written.clone(),
             because: Because::Policy,
         };

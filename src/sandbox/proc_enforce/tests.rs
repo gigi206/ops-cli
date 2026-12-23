@@ -4447,6 +4447,45 @@ fn the_interpreter_a_shebang_names_is_decided_too() {
     );
 }
 
+/// A script does not escape its `#!` line by carrying a dynamic loader's name.
+///
+/// A loader is recognised by its name, and the program its arguments name is decided for it. That
+/// answers for a real loader only: the kernel reads the file, not the name, and runs the interpreter
+/// the line names whatever the arguments are.
+#[test]
+fn a_script_named_like_a_loader_is_still_decided_by_its_shebang() {
+    need_host_programs!("/bin/sh");
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TmpDir::new();
+    let path = dir.join("ld-script.so");
+    std::fs::write(&path, "#!/bin/sh\nexit 7\n").expect("write the script");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    settle_script(&path);
+    let script = path.to_str().expect("utf-8 script path").to_string();
+    // The argument is what the loader's own arm reads as the program.
+    let argv = [script.as_str(), "/nonexistent/program"];
+
+    // The witness: the script runs here, argument and all.
+    let elsewhere = ProcPolicy::new(ProcMode::Enforce, &[], &["/bin/nonexistent".to_string()]);
+    let (code, _) = run_under_supervisor(&argv, &elsewhere, &ProcOverlay::new());
+    assert_eq!(code, Some(7), "the script must really run here");
+
+    let denied = ProcPolicy::new(ProcMode::Enforce, &[], &["sh".to_string()]);
+    let (code, ring) = run_under_supervisor(&argv, &denied, &ProcOverlay::new());
+    let events = ring.snapshot(None).events;
+    assert_eq!(
+        code,
+        Some(126),
+        "a denied interpreter must not run because the script is named like a loader: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.verdict == "deny" && e.command.contains("/bin/sh")),
+        "the record names the interpreter the rule spoke about: {events:?}"
+    );
+}
+
 /// A `#!` line naming a script is followed to the program the kernel really starts.
 ///
 /// The kernel does not stop at one substitution: it re-enters its handler loop for the interpreter
