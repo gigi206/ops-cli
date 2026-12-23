@@ -1583,7 +1583,6 @@ const UNDOCUMENTED_MODULE_ITEMS: &[(&str, &str)] = &[
     ("cli/task.rs", "RunOutputView"),
     ("cli/task.rs", "listing_args"),
     ("cli/task.rs", "one_plane"),
-    ("config/fspolicy.rs", "glob_walk"),
     ("config/schema.rs", "NetworkField"),
     ("config/view.rs", "NetworkView"),
     ("main.rs", "read_sysctl"),
