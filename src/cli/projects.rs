@@ -69,7 +69,59 @@ fn projects_show_cmd(args: &[OsString]) -> ExitCode {
     sandbox::projects_show(id, json, &pal)
 }
 
+/// What `sbx projects rm` was asked to remove, and how.
+#[derive(Debug, PartialEq, Eq)]
+struct Removal {
+    /// The trees named, each once.
+    ids: Vec<String>,
+    dead: bool,
+    markerless: bool,
+    /// Whether to remove, rather than say what would go.
+    apply: bool,
+    gc: bool,
+    force: bool,
+}
+
+/// The arguments that remove the trees `ids` names and no others, for a process that runs sbx to do
+/// it, or why there is no such removal.
+///
+/// The command reads its flags from between the ids, so an id that begins as a flag does is refused
+/// here: it would be read as one, and as another removal than the one asked for.
+pub(crate) fn rm_args(ids: &[String]) -> Result<Vec<OsString>, String> {
+    if ids.is_empty() {
+        return Err("no project tree is named".into());
+    }
+    let named = |id: &String| sandbox::gc::is_safe_tree_id(id) && !id.starts_with('-');
+    if let Some(id) = ids.iter().find(|id| !named(id)) {
+        return Err(format!("`{}` names no project tree", diag::visible(id)));
+    }
+    let verb = ["projects", "rm"].map(OsString::from);
+    Ok(verb
+        .into_iter()
+        .chain(ids.iter().map(OsString::from))
+        .collect())
+}
+
 fn projects_rm_cmd(args: &[OsString]) -> ExitCode {
+    let removal = match parse_rm_args(args) {
+        Ok(removal) => removal,
+        Err(code) => return code,
+    };
+    let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
+    sandbox::projects_rm(
+        &removal.ids,
+        removal.dead,
+        removal.markerless,
+        removal.apply,
+        removal.gc,
+        removal.force,
+        &pal,
+    )
+}
+
+/// Read a removal off the arguments of `sbx projects rm`. One that cannot be read is said, and
+/// answered with the exit code of the command.
+fn parse_rm_args(args: &[OsString]) -> Result<Removal, ExitCode> {
     let mut ids: Vec<&str> = Vec::new();
     let (mut dead, mut markerless) = (false, false);
     let (mut dry_run, mut yes) = (false, false);
@@ -82,19 +134,19 @@ fn projects_rm_cmd(args: &[OsString]) -> ExitCode {
             Some("-y") | Some("--yes") => yes = true,
             Some("--gc") => do_gc = true,
             Some("-f") | Some("--force") => force = true,
-            Some("--help") | Some("-h") => return help::show(&["projects", "rm"]),
+            Some("--help") | Some("-h") => return Err(help::show(&["projects", "rm"])),
             Some(flag) if flag.starts_with('-') => {
                 diag::error(&format!(
                     "sbx: projects rm: unknown flag `{}`",
                     diag::visible(flag)
                 ));
                 diag::hint("       run `sbx help projects rm` for usage.");
-                return ExitCode::from(2);
+                return Err(ExitCode::from(2));
             }
             Some(id) => ids.push(id),
             None => {
                 diag::error("sbx: projects rm: argument is not valid UTF-8");
-                return ExitCode::from(2);
+                return Err(ExitCode::from(2));
             }
         }
     }
@@ -106,15 +158,64 @@ fn projects_rm_cmd(args: &[OsString]) -> ExitCode {
             "sbx: projects rm: name a project id, or use --dead / --markerless. \
              Run `sbx projects list` to list them.",
         );
-        return ExitCode::from(2);
+        return Err(ExitCode::from(2));
     }
     let targeted = !ids.is_empty();
     let bulk = dead || markerless;
     let Some(apply) = sandbox::projects_rm_apply(targeted, bulk, dry_run, yes) else {
         diag::error("sbx: projects rm: `--dry-run` and `--yes` are contradictory — pick one.");
-        return ExitCode::from(2);
+        return Err(ExitCode::from(2));
     };
-    let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
-    let ids: Vec<String> = ids.into_iter().map(str::to_string).collect();
-    sandbox::projects_rm(&ids, dead, markerless, apply, do_gc, force, &pal)
+    Ok(Removal {
+        ids: ids.into_iter().map(str::to_string).collect(),
+        dead,
+        markerless,
+        apply,
+        gc: do_gc,
+        force,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the console runs removes the trees the person was shown, at once, and nothing a flag
+    /// would add to them.
+    #[test]
+    fn the_arguments_of_a_removal_read_back_as_the_trees_named() {
+        let ids = ["2bc5e4d12dc35468", "a tree"].map(String::from);
+        let args = rm_args(&ids).unwrap();
+        assert_eq!(args[..2], ["projects", "rm"]);
+        let removal = Removal {
+            ids: ids.to_vec(),
+            dead: false,
+            markerless: false,
+            apply: true,
+            gc: false,
+            force: false,
+        };
+        assert_eq!(parse_rm_args(&args[2..]), Ok(removal));
+    }
+
+    #[test]
+    fn an_id_the_command_would_read_as_a_flag_or_a_path_is_refused() {
+        for id in [
+            "--markerless",
+            "--dead",
+            "--force",
+            "-y",
+            "--gc",
+            "-",
+            "",
+            "..",
+            "/etc",
+            "a/b",
+        ] {
+            let named = ["2bc5e4d12dc35468", id].map(String::from);
+            let refused = rm_args(&named).unwrap_err();
+            assert_eq!(refused, format!("`{id}` names no project tree"));
+        }
+        assert!(rm_args(&[]).is_err());
+    }
 }

@@ -291,7 +291,7 @@ a.trust { text-decoration: none; }
 .rules dd { margin: 0; color: var(--ink); overflow-wrap: anywhere; }
 .rules .rules { margin-top: 0.5rem; }
 
-.entries { display: grid; gap: 0.6rem; }
+.entries { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.6rem; }
 .entry { border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--surface); }
 .entry > summary { padding: 0.55rem 0.8rem; color: var(--ink); }
 .entry > summary .about { color: var(--muted); font-size: 0.9rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; text-align: right; }
@@ -398,6 +398,20 @@ a.trust { text-decoration: none; }
 .diff { background: var(--stone); color: var(--stone-ink); border-radius: var(--radius); max-height: 32rem; margin-top: 0.6rem; }
 .tree div { white-space: pre; }
 
+/* What takes room: one bar a row, all of one measure. */
+.facts.wide { grid-template-columns: 6.5rem 1fr; margin-top: 1.5rem; }
+.segments.choice { margin: 0.7rem 0 0.6rem; }
+.bars { margin-top: 0.8rem; border-top: 1px solid var(--line); }
+.bars li { display: grid; grid-template-columns: minmax(0, 15rem) minmax(3rem, 1fr) 5.5rem; align-items: center; gap: 0 1rem; padding: 0.55rem 0.2rem; border-bottom: 1px solid var(--line); }
+.bars b { color: var(--ink); font-weight: 500; overflow-wrap: anywhere; }
+.bars small { display: block; color: var(--muted); font-size: 0.87rem; }
+.bars i { height: 0.6rem; width: var(--part); min-width: 2px; border-radius: 0 4px 4px 0; background: var(--muted); }
+.size { color: var(--ink); text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.entry > summary .size { min-width: 5.5rem; }
+.section-title + .help, .help + .entries { margin-top: 0.4rem; }
+.entry > summary b { overflow-wrap: anywhere; }
+.row.more-of { margin-top: 0.8rem; }
+
 /* What a session does or prints, line by line: the page is as tall as the window, and the lines
    scroll. */
 .titled { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 1rem; }
@@ -469,6 +483,8 @@ dialog > input:focus { outline: none; border-color: var(--line-strong); }
   .segments { flex-wrap: wrap; }
   .pairs li, .pairs .add { grid-template-columns: 1fr 1.4fr auto; }
   .sums a { grid-template-columns: 1fr; gap: 0; }
+  .bars li { grid-template-columns: minmax(0, 1fr) auto; }
+  .bars i { grid-area: 2 / 1 / auto / span 2; margin-top: 0.35rem; }
   .journal > [data-feed], .journal.days > [data-feed] { grid-template-columns: max-content max-content minmax(0, 1fr); padding: 0.15rem 0.8rem; }
   .journal .what { grid-column: 1 / -1; }
   .tools input[type="search"] { max-width: none; }

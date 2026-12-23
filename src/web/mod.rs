@@ -1,5 +1,5 @@
-//! The web console (`sbx web`): the configuration, the sessions, started and followed, and what they
-//! wait for a person to decide, from a browser on this machine.
+//! The web console (`sbx web`): the configuration, the sessions, started and followed, what they wait
+//! for a person to decide, and what sbx keeps on disk, from a browser on this machine.
 //!
 //! It is served by the command a person runs, for as long as it runs, on a loopback port, to that
 //! person alone ([`auth`]). Its page is built in, and loads nothing from anywhere else.
@@ -7,6 +7,7 @@
 mod always;
 mod api;
 mod auth;
+mod clean;
 mod http;
 mod journal;
 mod live;
@@ -16,6 +17,7 @@ mod roll;
 mod rules;
 mod runs;
 mod start;
+mod storage;
 
 use std::io::{BufRead as _, IsTerminal as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};

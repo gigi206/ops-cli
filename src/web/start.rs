@@ -57,6 +57,7 @@ pub(super) fn start(runs: &Runs, args: &Start) -> Answer {
         of: json!({ "app": args.app }),
         what: diag::visible(&display_argv(&named.collect::<Vec<_>>())),
         args: detached_launch(args.app.as_deref(), &args.words, args.observe),
+        may_stop: false,
     })?;
     Ok(json!({ "id": id }))
 }

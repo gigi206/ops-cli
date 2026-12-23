@@ -7,16 +7,13 @@
 //! A dry run is asked for by the person and never by the page: it questions every source afresh,
 //! and the ones on GitHub answer a limited number of times an hour.
 
-use std::os::unix::process::ExitStatusExt as _;
-
 use serde::Deserialize;
 use serde_json::{Map, Value as Json, json};
 
 use super::api::{Answer, OnProject, project_dir};
 use super::http::Response;
-use super::runs::{Asked, Kind, Runs, Seen};
+use super::runs::{Asked, Kind, Runs, as_typed};
 use crate::cli::upgrade::{TARGETS, app_selector_refusal, roll_args};
-use crate::config::view::display_argv;
 use crate::{config, diag, help};
 
 /// What to roll, and where.
@@ -93,44 +90,15 @@ pub(super) fn roll(runs: &Runs, args: &Roll) -> Answer {
     }
     let line = roll_args(&args.target, args.app.as_deref(), args.check)
         .map_err(|why| unfit(&as_shown(&why)))?;
-    let words = std::iter::once("sbx".into()).chain(line.iter().map(|w| w.to_string_lossy()));
-    let words: Vec<String> = words.map(std::borrow::Cow::into_owned).collect();
     let id = runs.run(Asked {
         kind: Kind::Roll,
         project,
-        what: display_argv(&words),
+        what: as_typed(&line),
         of: json!({ "target": args.target, "app": args.app, "check": args.check }),
         args: line,
+        may_stop: true,
     })?;
     Ok(json!({ "id": id }))
-}
-
-/// How the last roll goes: what it said past what the page has, and how it ended.
-pub(super) fn progress(runs: &Runs, args: &Seen) -> Answer {
-    let Some(roll) = runs.last(Kind::Roll) else {
-        return Ok(json!({ "run": null }));
-    };
-    roll.progress(args, |ended| {
-        let Some(ended) = ended else {
-            return Ok(json!({ "state": "under way" }));
-        };
-        let status = ended.status.as_ref();
-        // It may have ended by itself as it was asked to stop, and is told as it ended.
-        let stopped = roll.is_stopped() && status.is_ok_and(|s| s.signal().is_some());
-        Ok(json!({
-            "state": if stopped { "stopped" } else { "ended" },
-            "code": status.ok().and_then(|s| s.code()),
-            "why": status.map_or_else(Clone::clone, ToString::to_string),
-        }))
-    })
-}
-
-/// The last roll in a word, for the other pages: what it is, and whether it is under way.
-pub(super) fn last(runs: &Runs) -> Json {
-    runs.last(Kind::Roll).map_or(
-        Json::Null,
-        |roll| json!({ "what": roll.what, "ended": roll.ended().is_some() }),
-    )
 }
 
 #[cfg(test)]

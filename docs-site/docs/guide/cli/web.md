@@ -1,5 +1,5 @@
 ---
-description: "The configuration, the upgrades, the sessions and the requests that wait for an answer, from a browser on this machine."
+description: "The configuration, the upgrades, the storage, the sessions and the requests that wait for an answer, from a browser on this machine."
 ---
 
 # `sbx web`
@@ -214,8 +214,9 @@ did not start.
   full-screen interface, is started from a terminal, without `--detach`.
 - It gets the environment `sbx web` was run in, which is where a credential such as
   `env://GITHUB_TOKEN` is looked for.
-- The console starts one session at a time, and none while an [upgrade](#upgrades) is under way. A
-  start under way cannot be cancelled. If one never ends, run `sbx web` again to start another.
+- The console starts one session at a time, and none while an [upgrade](#upgrades) or a
+  [cleaning](#free-room) is under way. A start under way cannot be cancelled. If one never ends, run
+  `sbx web` again to start another.
 - One-shot [overrides](../configuration/overrides) and the learning options are used from the terminal.
 
 ### Activity
@@ -274,9 +275,57 @@ install step that is cut short leaves what it had written: upgrade that app agai
 
 - Upgrading one app runs its [install step](../configuration/bundles#the-install-step) whatever its
   guard says, which downloads the app again.
-- The console runs one upgrade at a time, and none while a session is being started. An upgrade goes
-  on when the console stops, and the report is then lost.
+- The console runs one upgrade at a time, and none while a session is being started or room is being
+  [freed](#free-room). An upgrade goes on when the console stops, and the report is then lost.
 - `sbx` itself is upgraded from a terminal, with [`sbx upgrade self`](upgrade#upgrading-sbx-itself).
+
+## Storage
+
+**Storage** is about what `sbx` keeps on this machine for all your projects: where it is, how much of
+the disk its [volume](storage) takes when it has one, and how much is free there.
+
+**Measure what takes room** reads every file to tell the size of each part, of what is kept for each
+project and of the home of each app, as [`sbx store`](store), [`sbx projects list`](projects#list)
+and [`sbx app list`](app#listing-apps) do. It can take minutes, so it runs when you ask for it. You
+can leave the page meanwhile, or stop it, and the page says how old the figures are.
+
+The sizes are those of the files. Files can share what they hold and a volume compresses it, so the
+sizes add up to more than the disk gives, and removing something can give back
+[less than its size](store#how-the-sizes-are-counted).
+
+### Free room
+
+| Button | What it runs |
+|---|---|
+| **Check what can go** | [`sbx gc`](gc), for this project or, under **Everywhere**, with `--all` |
+| **Merge identical files** | [`sbx gc --optimise`](gc#deduplication), in the same places |
+| **Remove what is kept for it**, on a project | [`sbx projects rm`](projects#rm) |
+| **Check for unused tools**, on an app or on all of them | [`sbx app prune --stale`](app#dropping-stale-versions) |
+| **Empty its home**, on an app | [`sbx app prune --reset`](app#resetting-an-app) |
+
+A check reports what can go, and a button under that report then removes it, after a confirmation.
+What can go is worked out again at that moment. Merging files and removing what is kept for a project
+have no check: they start once you confirm.
+
+The page shows what the command says, as it does for an upgrade. That report tells how much was freed
+and what was left alone, such as the store of a project a session is using. A check can be stopped,
+but a removal goes on to its end.
+
+- What is kept for a project includes the home its sandboxes write to, with the history and the
+  logins of the apps that keep them [by project](../apps/home). The folder of the project is not touched.
+- A project whose folder is gone may be on a disk that is not plugged in: check before you remove
+  it.
+- The project a session is using is not removed, and neither is the one of the top bar. When what is
+  kept for a project changed since it was measured, nothing is removed, and the page says so.
+- A tool is unused when neither the project of the top bar nor the global settings ask for it. One
+  that another project alone asks for counts as unused, and is installed again there when needed.
+- **Check what can go** gets the project ready first, as a launch does, which can download.
+- The console frees room for one thing at a time, and not while a session is being started or an
+  upgrade is under way.
+
+What stays in the terminal: [`sbx storage`](storage), which moves the data and its volume,
+[`sbx app prune --drop`](app#taking-a-named-entry), [`sbx app rm --purge`](app#removing-an-app), and
+the sizes each part [holds alone](store#what-each-subtree-holds-alone---shared).
 
 ## Who can reach it
 
@@ -289,7 +338,8 @@ A loopback port is open to every program of the machine, so the console checks e
   open in the same browser cannot use it.
 
 Whoever has that session can change your configuration, approve a project, start a command in a
-sandbox and run an upgrade, as you can from a terminal.
+sandbox, run an upgrade and remove what `sbx` keeps, app logins included, as you can from a
+terminal.
 
 The page loads nothing from the network. A program that already runs as you, outside a sandbox, can
 write your configuration or answer a request without the console, and the console does not protect
@@ -306,5 +356,6 @@ user, root included, is refused.
 - [Run an agent in the background](../how-to/background-agent): the same, from the terminal.
 - [`sbx logs`](logs): what a session does, live or after it ended, from the terminal.
 - [Upgrading toolchains](../housekeeping/upgrade): what each kind of package does on an upgrade.
+- [Garbage collection](../housekeeping/gc): what takes room, and which command frees it.
 - [`sbx trust`](trust) and [the trust gate](../concepts/trust): what approving a project means.
 - [Configuration overview](../configuration/): the layers, and every field.

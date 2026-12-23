@@ -953,7 +953,8 @@ function drawMap() {
     h("section", {},
       link("#/", "Overview", route.page === "home"),
       link("#/trust", "Trust", route.page === "trust", overview.trust && overview.trust !== "trusted" && h("span", { class: "dot", title: "Waits for you" })),
-      link("#/upgrade", "Upgrades", route.page === "upgrade", h("span", { class: "count", "data-live": "rolling" }))),
+      link("#/upgrade", "Upgrades", route.page === "upgrade", h("span", { class: "count", "data-live": "rolling" })),
+      link("#/storage", "Storage", route.page === "storage", h("span", { class: "count", "data-live": "cleaning" }))),
     h("section", {}, h("h2", {}, "Running"),
       link("#/sessions", "Sessions", ["sessions", "activity", "start"].includes(route.page), h("span", { class: "count", "data-live": "sessions" })),
       link("#/requests", "Requests", route.page === "requests", h("span", { class: "count", "data-live": "requests" }))),
@@ -999,7 +1000,7 @@ async function drawPage() {
   marks = [];
   const page = $(".page");
   if (!page) return;
-  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, start: drawStart, upgrade: drawUpgrade, activity: () => (route.view === "output" ? drawOutput() : drawActivity()), requests: drawRequests, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
+  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, start: drawStart, upgrade: drawUpgrade, storage: drawStorage, activity: () => (route.view === "output" ? drawOutput() : drawActivity()), requests: drawRequests, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
   const turn = drawing;
   const content = await draw();
   // The person has gone to another page since, which this one must not take the place of.
@@ -1231,7 +1232,7 @@ function drawWaiting() {
   const silent = live?.unread.length ?? 0;
   const number = (name, n) => { const at = $(`[data-live="${name}"]`); if (at) at.replaceChildren(n ? String(n) : ""); };
   number("sessions", live?.sessions.length);
-  number("rolling", live?.rolling && (live.rolling.ended ? "ended" : "under way"));
+  for (const run of ["rolling", "cleaning"]) number(run, live?.[run] && (live[run].ended ? "ended" : "under way"));
   number("requests", waiting || (silent && "?"));
   $('[data-live="requests"]')?.classList.toggle("waits", waiting + silent > 0);
   const chip = $(".asks");
@@ -1837,6 +1838,7 @@ async function leaveRun(id, href) {
   history.replaceState(null, "", href);
   route = readRoute();
   await drawPage();
+  listen();
 }
 
 // ---------------------------------------------------------------- starting a session
@@ -2160,9 +2162,11 @@ async function drawUpgradeForm() {
   ];
 }
 
-/** How an upgrade goes, or what a check of one finds, until the person is done with it. */
-function drawRoll(run) {
-  const { id, project: at, what, of } = run;
+/** How a command run for the person goes, until they are done with it. `goes` tells, for a way it
+ * goes, its title and what follows it; `name` is the call that follows it, and `meanwhile` a line to
+ * read while it is under way. */
+function drawRun(name, run, goes, meanwhile) {
+  const { id, project: at, what } = run;
   const box = lineBox("What it says", () => true, "Nothing yet. What it does shows here as it goes.");
   const title = h("h1", {});
   const state = h("div", { class: "state", role: "status" });
@@ -2176,36 +2180,27 @@ function drawRoll(run) {
     try {
       await act();
     } catch (error) {
-      button.disabled = false;
       lost = error.message;
       box.tell();
     }
+    button.disabled = false;
   };
-  const button = (label, act, kind = "") => h("button", { class: `button ${kind}`, type: "button", onclick: attempt(act) }, label);
-  const again = (label, check) => button(label, () => upgrade(at, { ...of, check }), "primary");
-  const over = (kind, words, ...buttons) => h("div", { class: `notice ${kind}` },
-    words.map((line) => h("p", {}, line)),
-    kind && run.warned.map((warning) => h("p", { class: "help" }, coded(warning))),
-    h("div", { class: "row" }, buttons, button(of.check ? "Back" : "Done", () => leaveRun(id, "#/upgrade"))));
-  /** The title and what follows it, for each way it goes. */
-  const goes = ({ state: how, code, why }) => {
-    if (how === "under way") return [of.check ? "Checking what would move" : "Upgrading", () => h("div", { class: "row" }, button("Stop it", () => call("interrupt", { id })), h("p", { class: "hint" }, "It goes on without this page."))];
-    if (how === "stopped") return ["Stopped before its end", () => over("", of.check ? [] : ["What had moved by then stays moved, and an install cut short is left unfinished. Upgrade again for the rest."], again(of.check ? "Check again" : "Upgrade again", of.check))];
-    if (code === 0) return of.check
-      ? ["What an upgrade would move", () => over("", ["Nothing was changed. What moves is decided again when you upgrade."], again("Upgrade", false))]
-      : ["The upgrade is done", () => over(run.warned.length ? "waits" : "", ["The next session you start uses what moved."])];
-    if (code === 1) return of.check
-      ? ["A part could not be checked", () => over("bad", ["What it said tells which, and why."], again("Check again", true))]
-      : ["A part was not upgraded", () => over("bad", ["What it said tells which, and why. What the others moved stays moved."], again("Upgrade again", false))];
-    return [of.check ? "Nothing was checked" : "The upgrade did not end as it should", () => over("bad", [`What it said tells why (${why}).`])];
+  const parts = {
+    button: (label, act, kind = "") => h("button", { class: `button ${kind}`, type: "button", onclick: attempt(act) }, label),
+    over: (kind, words, ...buttons) => h("div", { class: `notice ${kind}` },
+      words.map((line) => h("p", {}, line)),
+      kind && run.warned.map((warning) => h("p", { class: "help" }, coded(warning))),
+      h("div", { class: "row" }, buttons)),
+    /** What stands under one that is under way, which `stops` says can be ended. */
+    going: (stops) => h("div", { class: "row" }, stops && parts.button("Stop it", () => call("interrupt", { id })), h("p", { class: "hint" }, "It goes on without this page.")),
   };
   box.tell = () => {
     const { came, age } = run;
-    const [name, follows] = goes(came);
-    title.textContent = name;
+    const [words, follows] = goes(came, run, parts);
+    title.textContent = words;
     state.replaceChildren(...[
       box.count(),
-      came.state === "under way" && h("p", { class: "hint" }, `For ${span(age)}.${of.check ? "" : " What is installed inside a sandbox is told once that part has ended."}`),
+      came.state === "under way" && h("p", { class: "hint" }, `For ${span(age)}.${meanwhile ? ` ${meanwhile}` : ""}`),
       unread(lost),
     ].filter(Boolean));
     if (drew === came.state) return;
@@ -2213,7 +2208,7 @@ function drawRoll(run) {
     next.replaceChildren(follows());
   };
 
-  followRun("rolling", id, box, (now) => {
+  followRun(name, id, box, (now) => {
     run = now;
     lost = undefined;
     box.tell();
@@ -2226,6 +2221,291 @@ function drawRoll(run) {
     title,
     h("p", { class: "lead" }, h("code", {}, what), " in ", h("code", {}, at)),
     box.el, state, next);
+}
+
+/** How an upgrade goes, or what a check of one finds. */
+function drawRoll(roll) {
+  const { id, project: at, of } = roll;
+  const goes = ({ state: how, code, why }, run, { button, over, going }) => {
+    const again = (label, check) => button(label, () => upgrade(at, { ...of, check }), "primary");
+    const done = button(of.check ? "Back" : "Done", () => leaveRun(id, "#/upgrade"));
+    if (how === "under way") return [of.check ? "Checking what would move" : "Upgrading", () => going(true)];
+    if (how === "stopped") return ["Stopped before its end", () => over("", of.check ? [] : ["What had moved by then stays moved, and an install cut short is left unfinished. Upgrade again for the rest."], again(of.check ? "Check again" : "Upgrade again", of.check), done)];
+    if (code === 0) return of.check
+      ? ["What an upgrade would move", () => over("", ["Nothing was changed. What moves is decided again when you upgrade."], again("Upgrade", false), done)]
+      : ["The upgrade is done", () => over(run.warned.length ? "waits" : "", ["The next session you start uses what moved."], done)];
+    if (code === 1) return of.check
+      ? ["A part could not be checked", () => over("bad", ["What it said tells which, and why."], again("Check again", true), done)]
+      : ["A part was not upgraded", () => over("bad", ["What it said tells which, and why. What the others moved stays moved."], again("Upgrade again", false), done)];
+    return [of.check ? "Nothing was checked" : "The upgrade did not end as it should", () => over("bad", [`What it said tells why (${why}).`], done)];
+  };
+  return drawRun("rolling", roll, goes, of.check ? "" : "What is installed inside a sandbox is told once that part has ended.");
+}
+
+// ---------------------------------------------------------------- what takes room, and freeing it
+
+/** A size as sbx prints one. */
+function size(bytes) {
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let unit = 0;
+  while (bytes >= 1024 && unit < units.length - 1) { bytes /= 1024; unit += 1; }
+  return `${unit ? bytes.toFixed(1) : bytes} ${units[unit]}`;
+}
+/** A size a part of which could not be read is a minimum. */
+const sizeRead = (bytes, unreadable) => `${unreadable ? "at least " : ""}${size(bytes)}`;
+
+/** The places of the data directory a person has a word for. */
+const PLACES = { "apps/": "Homes of your apps", "projects/": "Your projects", "store/": "Programs all projects share" };
+/** What is known of the project of a tree, by the state it was listed in. */
+const TREES = { live: "in use", dead: "project gone", markerless: "project unknown", unreadable: "project unknown", unknown: "may be in use" };
+/** How many of a list are shown before a person asks for the others. */
+const FIRST = 8;
+
+async function drawStorage() {
+  const { run } = await call("cleaning", {});
+  if (run) return drawCleaning(run);
+  const [place, measured] = await Promise.all([call("storage", {}), call("measured", {})]);
+  const { dir, free, volume, image, trim } = place;
+  const parts = { whole: h("div", {}), trees: h("div", {}), apps: h("div", {}) };
+  const draws = { whole: drawPlaces, trees: drawTrees, apps: drawHomes };
+  const known = {};
+  const status = h("div", { role: "status" });
+  const again = h("button", { class: "button", type: "button", onclick: () => measure(again) });
+  let following = false;
+
+  const take = ({ measuring, made }) => {
+    for (const [name, now] of Object.entries(made)) {
+      const was = known[name];
+      if (was && same([was.told, was.unread, was.said], [now.told, now.unread, now.said])) continue;
+      known[name] = now;
+      parts[name].replaceChildren(...[
+        unread(now.unread),
+        now.told && draws[name](now.told, place),
+        now.told && now.said.length > 0 && h("div", { class: "notice waits" }, now.said.map((line) => h("p", {}, coded(line)))),
+      ].flat().filter(Boolean));
+    }
+    const ages = Object.values(made).map(({ age }) => age);
+    again.textContent = measuring ? "Stop measuring" : ages.length ? "Measure again" : "Measure what takes room";
+    again.dataset.measuring = measuring ?? "";
+    status.replaceChildren(h("p", { class: "hint" }, measuring
+      ? `Measuring ${{ trees: "your projects", apps: "your apps", whole: "everything sbx keeps" }[measuring]}. It goes on without this page.`
+      : ages.length ? `Measured ${ago(Math.max(...ages))}.` : "Every file is read for it, which can take minutes when there is a lot."));
+    return !measuring;
+  };
+  const follow = () => {
+    if (following) return;
+    following = true;
+    keepAsking("measured", status, () => ({}), (now) => { following = !take(now); return !following; }, (why) => status.replaceChildren(unread(why)));
+  };
+  const measure = async (button) => {
+    button.disabled = true;
+    try {
+      await call(button.dataset.measuring ? "unmeasure" : "measure", { project });
+      take(await call("measured", {}));
+      follow();
+    } catch (error) {
+      status.replaceChildren(unread(error.message));
+    }
+    button.disabled = false;
+  };
+  if (!take(measured)) setTimeout(follow);
+
+  return [
+    h("h1", {}, "Storage"),
+    h("p", { class: "lead" }, "What sbx keeps on this machine for all your projects, and what of it can go."),
+    h("dl", { class: "facts wide" },
+      h("dt", {}, "Kept in"), h("dd", { class: "mono" }, dir),
+      volume && [h("dt", {}, "On the disk"), h("dd", {}, `${size(volume.host_bytes)}, in a volume that can grow to ${size(volume.capacity_bytes)}${volume.compression ? ` (compressed, ${volume.compression})` : ""}`),
+        h("dt", {}, "Volume"), h("dd", { class: "mono" }, image)],
+      free !== null && [h("dt", {}, "Free"), h("dd", {}, `${size(free)} on that disk`)]),
+    unread(place.unread),
+    trim && h("p", { class: "hint" }, `The volume holds ${size(volume.reclaimable_bytes)} on the disk that nothing in it uses any more. `, h("code", {}, trim), " in a terminal gives it back."),
+    h("div", { class: "row section-title" }, again), status,
+    parts.whole,
+    drawSweeps(),
+    parts.trees,
+    parts.apps,
+    h("p", { class: "hint section-title" }, "Where sbx keeps its data is changed from a terminal, with ", h("code", {}, "sbx storage"), "."),
+  ];
+}
+
+const ago = (seconds) => (seconds < 60 ? "just now" : `${span(seconds)} ago`);
+
+/** Rows of what each thing takes, next to one another: the longest bar is the largest. */
+function drawBars(rows) {
+  const most = Math.max(1, ...rows.map(({ bytes }) => bytes));
+  return h("ul", { class: "bars" }, rows.map(({ name, about, bytes }) => {
+    const bar = h("i", { "aria-hidden": "true" });
+    bar.style.setProperty("--part", `${(100 * bytes) / most}%`);
+    return h("li", {}, h("span", {}, h("b", {}, name), about && h("small", {}, about)), bar, h("span", { class: "size" }, size(bytes)));
+  }));
+}
+
+function drawPlaces({ bytes, subtrees, unreadable, shares_storage: shares }, { volume }) {
+  const large = subtrees.filter((of) => of.bytes >= bytes / 100);
+  const rest = subtrees.filter((of) => !large.includes(of));
+  const rows = large.map((of) => ({ name: PLACES[of.label] ?? of.label, about: PLACES[of.label] ? "" : of.purpose, bytes: of.bytes }));
+  if (rest.length) rows.push({ name: "Everything else", bytes: rest.reduce((sum, of) => sum + of.bytes, 0) });
+  return [
+    h("h2", { class: "section-title" }, "What takes room"),
+    drawBars(rows),
+    h("p", { class: "hint" }, `${sizeRead(bytes, unreadable)} in all.`,
+      volume ? " The volume compresses it and stores once what several files share, so it takes less on the disk." : shares !== false && " Files can share what they hold, so it may take less on the disk."),
+  ];
+}
+
+/** The first of `cards`, and a button for the others. */
+function firstOf(cards, one, many) {
+  const box = h("div", { class: "entries" }, cards.slice(0, FIRST));
+  const others = cards.slice(FIRST);
+  return [box, others.length > 0 && h("div", { class: "row more-of" }, h("button", { class: "button", type: "button", onclick: (e) => { e.currentTarget.parentElement.remove(); box.append(...others); others[0].querySelector("summary").focus(); } }, `Show ${count(others.length, `other ${one}`, `other ${many ?? `${one}s`}`)}`))];
+}
+
+function drawTrees(trees) {
+  if (!trees.length) return [h("h2", { class: "section-title" }, "Projects"), h("p", { class: "lead" }, "Nothing is kept for any project yet.")];
+  const sorted = trees.toSorted((a, b) => b.own_bytes - a.own_bytes);
+  const gone = sorted.filter((tree) => tree.state === "dead");
+  const named = (tree) => tree.project ?? `Tree ${tree.id}`;
+  const short = (tree) => named(tree).split("/").pop() || "/";
+  const remove = (of) => async (e) => {
+    const [first] = of;
+    const lost = "What a sandbox there kept in its home goes for good, the history and the logins of its apps included.";
+    const text = first.state === "dead"
+      ? `${of.map(named).join(", ")}: ${of.length === 1 ? "this folder is" : "these folders are"} not there any more. If ${of.length === 1 ? "it is" : "one is"} on a disk that is only unplugged, keep it. ${lost}`
+      : first.project
+        ? `The folder ${named(first)} is not touched. ${lost} The rest is set up again when you next start a session there, which may download it.`
+        : `sbx does not know which project it was made for. ${lost}`;
+    await cleanAsked(e.currentTarget, of.length === 1 ? `Remove what sbx keeps for ${short(first)}?` : `Remove what sbx keeps for ${of.length} projects?`, text, "Remove it",
+      { what: "trees", trees: of.map(({ id, state }) => ({ id, state })) });
+  };
+  const button = (label, of) => h("button", { class: "button danger", type: "button", onclick: remove(of) }, label);
+  const about = (tree) => [tree.project === project ? "this project" : TREES[tree.state], tree.project].filter(Boolean).join(", ");
+  const card = (tree) => h("details", { class: "entry" },
+    h("summary", {}, h("b", {}, short(tree)), h("span", { class: "about" }, about(tree)), h("span", { class: "size" }, sizeRead(tree.own_bytes, tree.unreadable))),
+    h("div", { class: "inside" },
+      h("dl", { class: "facts" },
+        tree.project && [h("dt", {}, "Folder"), h("dd", { class: "mono" }, tree.project)],
+        h("dt", {}, "Last used"), h("dd", {}, tree.last_used),
+        h("dt", {}, "Holds"), h("dd", {}, tree.bytes > tree.own_bytes ? `${size(tree.bytes)}, of which ${size(tree.own_bytes)} is its own` : size(tree.bytes)),
+        h("dt", {}, "Tree"), h("dd", { class: "mono" }, tree.id)),
+      tree.state === "live" ? h("p", { class: "help" }, "A session is using it. Stop the session to remove this.")
+        : tree.project === project ? h("p", { class: "help" }, "This page is on this project. Open another one to remove what is kept for this one.")
+          : h("div", { class: "row end" }, button("Remove what is kept for it", [tree]))));
+  return [
+    h("h2", { class: "section-title" }, "Projects"),
+    h("p", { class: "help" }, "What sbx keeps for each project, outside its folder: its programs, and what its sandboxes have in their home. The size is what the project does not share."),
+    ...firstOf(sorted.map(card), "project"),
+    gone.length > 1 && h("div", { class: "row more-of" }, button(`Remove the ${gone.length} whose project is gone`, gone)),
+  ];
+}
+
+function drawHomes({ apps, total_bytes: total }) {
+  const homes = apps.filter((app) => app.home_bytes !== null).toSorted((a, b) => b.home_bytes - a.home_bytes);
+  if (!homes.length) return [h("h2", { class: "section-title" }, "Apps"), h("p", { class: "lead" }, "No app has a home yet.")];
+  const card = (app) => h("details", { class: "entry" },
+    h("summary", {}, h("b", {}, app.name), h("span", { class: "about" }, !app.profile && "not in your apps"), h("span", { class: "size" }, sizeRead(app.home_bytes, app.unreadable))),
+    h("div", { class: "inside" },
+      h("p", { class: "help" }, `Kept in: ${app.home_locations}.`),
+      h("p", { class: "help" }, "What each part of it takes is told by ", h("code", {}, `sbx app show ${quoted(app.name)}`), "."),
+      h("div", { class: "row end" },
+        check("Check for unused tools", { what: "tools", app: app.name }),
+        check("Empty its home…", { what: "home", app: app.name }))));
+  return [
+    h("h2", { class: "section-title" }, "Apps"),
+    h("p", { class: "help" }, `The home of each app holds its tools, its settings and its logins: ${size(total)} in all.`),
+    ...firstOf(homes.map(card), "app"),
+    h("div", { class: "row more-of" }, check("Check every app for unused tools", { what: "tools", app: null })),
+    h("p", { class: "hint" }, "A tool is unused when neither this project nor the settings of every project ask for it. One that another project alone asks for counts as unused, and is installed again there when it is needed."),
+  ];
+}
+
+/** What a store holds that nothing uses, and what it holds twice. */
+function drawSweeps() {
+  let all = false;
+  const about = h("div", {});
+  const segment = (label, on) => h("button", { type: "button", "aria-pressed": String(all === on), onclick: (e) => { all = on; for (const other of e.currentTarget.parentElement.children) other.setAttribute("aria-pressed", String(other === e.currentTarget)); draw(); } }, label);
+  const draw = () => about.replaceChildren(
+    h("p", { class: "help" }, all ? "Also the programs all projects share, the images nothing names any more, and the files sessions left behind when they were cut short." : "The programs of this project that its settings no longer ask for, and the builds a newer one replaced."),
+    h("div", { class: "row" }, check("Check what can go", { what: "unused", all }),
+      h("button", { class: "button", type: "button", onclick: (e) => cleanAsked(e.currentTarget, "Merge identical files?", "Files that hold the same thing are replaced by one copy with several names. Nothing is lost, and it cannot be taken back.", "Merge them", { what: "copies", all }) }, "Merge identical files")),
+    h("p", { class: "hint" }, "A check only tells what can go. It gets this project ready first, as starting a session does, which may download."));
+  draw();
+  return [
+    h("h2", { class: "section-title" }, "What nothing uses any more"),
+    h("div", { class: "segments choice", role: "group", "aria-label": "Where to look" }, segment("In this project", false), segment("Everywhere", true)),
+    about,
+  ];
+}
+
+/** Run the cleaning `of` in the project `at`, and turn the page to how it goes. */
+async function clean(at, check, of) {
+  await call("clean", { project: at, check, of });
+  history.replaceState(null, "", "#/storage");
+  route = readRoute();
+  await drawPage();
+  listen();
+}
+
+/** A button that looks at what a cleaning would take. */
+function check(label, of) {
+  return h("button", { class: "button", type: "button", onclick: async (e) => {
+    const button = e.currentTarget;
+    button.disabled = true;
+    try {
+      await clean(project, true, of);
+    } catch (error) {
+      button.disabled = false;
+      inform("It was not checked", [coded(error.message)]);
+    }
+  } }, label);
+}
+
+/** Run the cleaning `of` once the person agrees to it. */
+async function cleanAsked(button, title, text, yes, of) {
+  if (!(await ask(title, text, yes))) return;
+  button.disabled = true;
+  try {
+    await clean(project, false, of);
+  } catch (error) {
+    button.disabled = false;
+    inform("Nothing was removed", [coded(error.message)]);
+  }
+}
+
+/** What is said of each cleaning: while it is looked for, what a check found, what it takes when it
+ * is not a check, and what is asked before that. */
+const CLEANINGS = {
+  unused: { looks: "Looking for what nothing uses", found: "What nothing uses any more", goes: "Freeing room", yes: "Remove it", title: "Remove what nothing uses?", loses: "It cannot be taken back. What turns out to be needed is downloaded or built again." },
+  copies: { goes: "Merging identical files" },
+  trees: { goes: "Removing what is kept for projects" },
+  tools: { looks: "Looking for unused tools", found: "Tools nothing asks for", goes: "Removing unused tools", yes: "Remove them", title: "Remove the tools nothing asks for?", loses: "It cannot be taken back. A tool that turns out to be needed is installed again." },
+  home: { looks: "Looking at what its home holds", found: "What its home holds", goes: "Emptying its home", yes: "Empty it", title: "Empty its home?", loses: "Its settings, its history and its logins go for good, in every project. The file that describes the app is not touched." },
+};
+
+/** How a cleaning goes, or what a check of one finds. */
+function drawCleaning(cleaning) {
+  const { id, project: at, of: { check: checks, of } } = cleaning;
+  const say = CLEANINGS[of.what];
+  const goes = ({ state: how, code, why }, run, { button, over, going }) => {
+    const done = button(checks ? "Back" : "Done", async () => {
+      // What it freed is known once it is measured again.
+      if (!checks) await call("measure", { project });
+      await leaveRun(id, "#/storage");
+    });
+    const again = button("Check again", () => clean(at, true, of));
+    const apply = button(`${say.yes}…`, async () => {
+      if (await ask(of.app ? `${of.app}: ${say.title.toLowerCase()}` : say.title, say.loses, say.yes)) await clean(at, false, of);
+    }, "danger");
+    if (how === "under way") return [checks ? say.looks : say.goes, () => going(checks)];
+    if (how === "stopped") return ["Stopped before its end", () => over("", ["None of what it found is gone."], again, done)];
+    if (checks && code === 0) return [say.found, () => over("", ["What it said tells what can go, and what would be left alone. None of it is gone yet, and it is worked out again when you remove it."], apply, done)];
+    // What stopped the look at one store or one home would stop its removal; among all the apps, the
+    // others can still go.
+    if (checks) return ["Not everything could be looked at", () => over("bad", [`What it said tells what, and why (${why}).`], again, of.what === "tools" && !of.app && apply, done)];
+    if (code === 0) return ["The cleaning has ended", () => over(run.warned.length ? "waits" : "", ["What it said tells what was freed, and what was left alone."], done)];
+    return ["A part was left as it was", () => over("bad", [`What it said tells which, and why (${why}).`], done)];
+  };
+  return drawRun("cleaning", cleaning, goes);
 }
 
 // ---------------------------------------------------------------- finding, choosing, telling

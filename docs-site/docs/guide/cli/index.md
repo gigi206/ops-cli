@@ -23,7 +23,7 @@ See also: [Configuration overview](../configuration/) · [Exit codes](../referen
 | Command | Purpose |
 |---|---|
 | [`sbx config`](config) | inspect and edit the configuration |
-| [`sbx web`](web) | configure sandboxes, start them, upgrade them and answer what they ask, from a browser on this machine |
+| [`sbx web`](web) | configure sandboxes, start them, upgrade them, free the room they take and answer what they ask, from a browser on this machine |
 | [`sbx search`](search) | discover `nix:` tools via nixhub |
 | [`sbx test`](test) | check whether an access would be allowed |
 | [`sbx bundle`](bundle) | list, export and import reusable [tool bundles](../configuration/bundles) |

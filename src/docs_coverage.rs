@@ -1676,7 +1676,6 @@ const UNDOCUMENTED_MODULE_ITEMS: &[(&str, &str)] = &[
     ("cli/projects.rs", "projects_list_cmd"),
     ("cli/projects.rs", "projects_rm_cmd"),
     ("cli/search.rs", "run"),
-    ("cli/storage.rs", "StatusView"),
     ("cli/storage.rs", "down"),
     ("cli/storage.rs", "fail"),
     ("cli/storage.rs", "init"),

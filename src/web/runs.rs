@@ -5,16 +5,17 @@
 //! may fetch and build for minutes, so [`Runs::run`] answers once it is started, and the page asks
 //! how it goes ([`Run::progress`]).
 //!
-//! The console holds the last of each [`Kind`]. Another of either is refused while one is under way:
-//! both build in the store of the project, and two first ones would set it up at once. One that has
-//! ended is held until the page is done with it ([`Runs::leave`]), so that why it failed is still
-//! told to a person who was on another page.
+//! The console holds the last of each [`Kind`]. Another of any kind is refused while one is under
+//! way: they build in the store of the project or sweep it, and two first ones would set it up at
+//! once. One that has ended is held until the page is done with it ([`Runs::leave`]), so that why it
+//! failed is still told to a person who was on another page.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead as _, BufReader};
 use std::os::fd::AsRawFd as _;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +29,7 @@ use super::api::{Answer, shown};
 use super::http::Response;
 use super::{live, output};
 use crate::cli::session::{STOP_DEFAULT_DELAY, tail_bytes};
+use crate::config::view::display_argv;
 use crate::sandbox::locks::locked;
 use crate::session::StopOutcome;
 use crate::{diag, sandbox, session};
@@ -62,6 +64,8 @@ pub(super) enum Kind {
     Launch,
     /// To roll what is pinned forward: the work is the command, which ends with it.
     Roll,
+    /// To free room, or to tell what would be freed.
+    Clean,
 }
 
 /// What this console has run, of which it holds the last of each kind.
@@ -90,6 +94,10 @@ pub(super) struct Asked {
     /// What the page asked for, given back to it with the progress.
     pub(super) of: Json,
     pub(super) args: Vec<OsString>,
+    /// Whether the page may end it before its end. Not a launch: its daemon left the command before
+    /// it began to build, and the end of the command would not be its end. Nor what removes a tree,
+    /// which would be left neither whole nor gone.
+    pub(super) may_stop: bool,
 }
 
 /// One command.
@@ -100,6 +108,7 @@ pub(super) struct Run {
     pub(super) project: PathBuf,
     pub(super) what: String,
     of: Json,
+    may_stop: bool,
     /// The process of the command, and its start time: a pid alone may be another's by the time it
     /// is stopped.
     process: (u32, Option<u64>),
@@ -155,7 +164,7 @@ impl Runs {
         if let Some(last) = held.last.values().find(|last| last.ended().is_none()) {
             let still = match last.kind {
                 Kind::Launch => "still being started",
-                Kind::Roll => "still under way",
+                Kind::Roll | Kind::Clean => "still under way",
             };
             return Err(Response::refusal(
                 409,
@@ -179,6 +188,7 @@ impl Runs {
             project: asked.project,
             what: asked.what,
             of: asked.of,
+            may_stop: asked.may_stop,
             process: (command.id(), session::read_start_ticks(command.id())),
             stopped: AtomicBool::new(false),
             said,
@@ -210,19 +220,22 @@ impl Runs {
         Ok(json!({}))
     }
 
-    /// Stop the roll `args` name, and the cage a step of it runs in, as a session is stopped.
-    ///
-    /// A launch is not stopped here: its daemon left the command before it began to build, and the
-    /// end of the command would not be its end.
+    /// Stop the run `args` name, and the cage a step of it runs in, as a session is stopped.
     pub(super) fn stop(&self, args: &Named) -> Answer {
-        let roll = self.last(Kind::Roll).filter(|roll| roll.id == args.id);
-        let Some(roll) = roll else {
-            return Err(Response::refusal(404, "this upgrade is not held any more"));
+        let held = locked(&self.held);
+        let named = held.last.values().find(|run| run.id == args.id).cloned();
+        drop(held);
+        let Some(run) = named else {
+            return Err(Response::refusal(404, "this run is not held any more"));
         };
-        let (pid, Some(start)) = roll.process else {
+        if !run.may_stop {
+            let why = format!("`{}` goes on to its end once it is started", run.what);
+            return Err(Response::refusal(422, &why));
+        }
+        let (pid, Some(start)) = run.process else {
             return Err(Response::refusal(500, "its process could not be named"));
         };
-        roll.stopped.store(true, Ordering::SeqCst);
+        run.stopped.store(true, Ordering::SeqCst);
         match session::stop_process(pid, start, STOP_DEFAULT_DELAY) {
             StopOutcome::NotSignalled(errno) => Err(live::unsignalled(errno)),
             StopOutcome::Terminated | StopOutcome::Killed | StopOutcome::AlreadyGone => {
@@ -230,6 +243,43 @@ impl Runs {
             }
         }
     }
+
+    /// How the last run of `kind` goes, for one whose work is the command: what it said past what
+    /// the page has, and how it ended.
+    pub(super) fn follow(&self, kind: Kind, args: &Seen) -> Answer {
+        let Some(run) = self.last(kind) else {
+            return Ok(json!({ "run": null }));
+        };
+        run.progress(args, |ended| {
+            let Some(ended) = ended else {
+                return Ok(json!({ "state": "under way" }));
+            };
+            let status = ended.status.as_ref();
+            // It may have ended by itself as it was asked to stop, and is told as it ended.
+            let stopped = run.is_stopped() && status.is_ok_and(|s| s.signal().is_some());
+            Ok(json!({
+                "state": if stopped { "stopped" } else { "ended" },
+                "code": status.ok().and_then(|s| s.code()),
+                "why": status.map_or_else(Clone::clone, ToString::to_string),
+            }))
+        })
+    }
+
+    /// The last run of `kind` in a word, for the other pages: what it is, and whether it is under
+    /// way.
+    pub(super) fn in_a_word(&self, kind: Kind) -> Json {
+        self.last(kind).map_or(
+            Json::Null,
+            |run| json!({ "what": run.what, "ended": run.ended().is_some() }),
+        )
+    }
+}
+
+/// The command that runs sbx with `args`, as a person types it.
+pub(super) fn as_typed(args: &[OsString]) -> String {
+    let words = args.iter().map(|word| word.to_string_lossy().into_owned());
+    let line: Vec<String> = std::iter::once("sbx".into()).chain(words).collect();
+    diag::visible(&display_argv(&line))
 }
 
 /// Where this process opens `file` again, for a handle with an offset and a mode of its own.
@@ -243,7 +293,7 @@ impl Run {
     }
 
     /// Whether the page asked for the end of this run.
-    pub(super) fn is_stopped(&self) -> bool {
+    fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
     }
 
@@ -344,7 +394,7 @@ pub(super) mod tests {
         pub(in crate::web) fn new(script: &str) -> Self {
             let tmp = TmpDir::new();
             std::fs::create_dir_all(tmp.path().join("shop")).unwrap();
-            for verb in ["run", "app", "upgrade"] {
+            for verb in ["run", "app", "upgrade", "gc", "projects", "store"] {
                 std::fs::write(tmp.path().join("shop").join(verb), script).unwrap();
             }
             let state = State::starting_with(Some(tmp.path().join("data")), "/bin/sh".into());

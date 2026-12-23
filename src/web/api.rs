@@ -17,9 +17,10 @@ use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
 use super::http::Response;
-use super::runs::Runs;
+use super::runs::{Kind, Runs};
+use super::storage::Reports;
+use super::{clean, roll, start, storage};
 use super::{journal, live, output, reconcile, rules};
-use super::{roll, start};
 use crate::cli::config::LaunchRefusals;
 use crate::cli::trust::{Review, Shown, line_diff};
 use crate::config::manage::{self, ManageError};
@@ -347,6 +348,7 @@ pub(super) struct State {
     /// The data directory, for the projects sbx has launched and the sessions that run.
     data_dir: Option<PathBuf>,
     runs: Runs,
+    reports: Reports,
 }
 
 impl State {
@@ -359,7 +361,8 @@ impl State {
     pub(super) fn starting_with(data_dir: Option<PathBuf>, exe: PathBuf) -> Self {
         State {
             data_dir,
-            runs: Runs::with(exe),
+            runs: Runs::with(exe.clone()),
+            reports: Reports::with(exe),
         }
     }
 }
@@ -367,7 +370,7 @@ impl State {
 /// Answer the call `name`, or `None` when there is none by that name.
 pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
     let data_dir = state.data_dir.as_deref();
-    let runs = &state.runs;
+    let (runs, reports) = (&state.runs, &state.reports);
     let answer = match name {
         "overview" => read(body).and_then(|args| overview(&args, data_dir)),
         "document" => read(body).and_then(|args| document(&args)),
@@ -379,21 +382,28 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
         "revoke" => read(body).and_then(|args| revoke(&args)),
         "effective" => read(body).and_then(|args| effective(&args)),
         "rules" => read(body).and_then(|args| rules::describe(&args)),
-        "live" => sessions_dir(data_dir).and_then(live::now).map(|mut now| {
+        "live" => held_dir(data_dir).and_then(live::now).map(|mut now| {
             now["starting"] = start::last(runs);
-            now["rolling"] = roll::last(runs);
+            now["rolling"] = runs.in_a_word(Kind::Roll);
+            now["cleaning"] = runs.in_a_word(Kind::Clean);
             now
         }),
-        "inside" => on_sessions(body, data_dir, live::inside),
-        "journal" => on_sessions(body, data_dir, journal::since),
-        "output" => on_sessions(body, data_dir, output::past),
-        "stop" => on_sessions(body, data_dir, live::stop),
-        "answer" => on_sessions(body, data_dir, live::answer),
+        "inside" => on_data(body, data_dir, live::inside),
+        "journal" => on_data(body, data_dir, journal::since),
+        "output" => on_data(body, data_dir, output::past),
+        "stop" => on_data(body, data_dir, live::stop),
+        "answer" => on_data(body, data_dir, live::answer),
         "start" => read(body).and_then(|args| start::start(runs, &args)),
-        "starting" => on_sessions(body, data_dir, |at, seen| start::progress(at, runs, seen)),
+        "starting" => on_data(body, data_dir, |at, seen| start::progress(at, runs, seen)),
         "upgrades" => read(body).and_then(|args| roll::choices(&args)),
         "roll" => read(body).and_then(|args| roll::roll(runs, &args)),
-        "rolling" => read(body).and_then(|args| roll::progress(runs, &args)),
+        "rolling" => read(body).and_then(|args| runs.follow(Kind::Roll, &args)),
+        "storage" => held_dir(data_dir).and_then(storage::place),
+        "measure" => read(body).and_then(|args| reports.measure(&args)),
+        "measured" => Ok(reports.told()),
+        "unmeasure" => Ok(reports.stop()),
+        "clean" => on_data(body, data_dir, |at, args| clean::clean(at, runs, args)),
+        "cleaning" => read(body).and_then(|args| runs.follow(Kind::Clean, &args)),
         "interrupt" => read(body).and_then(|args| runs.stop(&args)),
         "leave" => read(body).and_then(|args| runs.leave(&args)),
         _ => return None,
@@ -401,18 +411,19 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
     Some(answer.map_or_else(|refused| refused, |value| Response::json(200, &value)))
 }
 
-/// The directory the sessions of this machine are recorded in, for the calls about them.
-fn sessions_dir(data_dir: Option<&Path>) -> Result<&Path, Response> {
-    data_dir.ok_or_else(|| Response::refusal(500, "no directory was found to keep sessions in"))
+/// The data directory, for the calls about what is in it: the sessions of this machine, and what
+/// takes room there.
+fn held_dir(data_dir: Option<&Path>) -> Result<&Path, Response> {
+    data_dir.ok_or_else(|| Response::refusal(500, "no data directory was found"))
 }
 
-/// Answer a call about the sessions with `made`, given its arguments.
-fn on_sessions<T: for<'a> Deserialize<'a>>(
+/// Answer a call about what the data directory holds with `made`, given its arguments.
+fn on_data<T: for<'a> Deserialize<'a>>(
     body: &[u8],
     data_dir: Option<&Path>,
     made: impl FnOnce(&Path, &T) -> Answer,
 ) -> Answer {
-    made(sessions_dir(data_dir)?, &read(body)?)
+    made(held_dir(data_dir)?, &read(body)?)
 }
 
 /// Where the page starts: the project it is on, the ones sbx has launched, and what the global

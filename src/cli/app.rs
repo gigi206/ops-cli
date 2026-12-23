@@ -2522,6 +2522,39 @@ fn render_app_show(v: &AppShow, pal: &style::Palette) -> String {
     s
 }
 
+/// What a prune of apps takes from their homes, for [`prune_args`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Taken<'a> {
+    /// The mise tools the configuration does not declare and the installed versions nothing asks
+    /// for, of the one app named or of every one with a home.
+    Unused(Option<&'a str>),
+    /// All that the homes of one app hold.
+    Everything(&'a str),
+}
+
+/// The arguments that prune what is `taken`, or say what that would be unless `apply`, for a
+/// process that runs sbx to do it. `Err` when the app is no name an app can have, which the command
+/// could read as a flag of its own.
+pub(crate) fn prune_args(taken: Taken<'_>, apply: bool) -> Result<Vec<OsString>, String> {
+    let (app, flag) = match taken {
+        Taken::Unused(app) => (app, "--stale"),
+        Taken::Everything(app) => (Some(app), "--reset"),
+    };
+    if let Some(name) = app.filter(|name| !config::is_valid_app_name(name)) {
+        return Err(format!(
+            "no app is named `{}`: {}",
+            diag::visible(name),
+            config::NAME_RULE
+        ));
+    }
+    Ok(["app", "prune", app.unwrap_or("--all")]
+        .into_iter()
+        .chain([flag])
+        .chain(apply.then_some("--yes"))
+        .map(OsString::from)
+        .collect())
+}
+
 /// What `sbx app prune` was asked to do: which app(s), whether the caches go too, and whether this
 /// is the applying run.
 struct PruneArgs {
@@ -2638,12 +2671,48 @@ fn parse_prune_args(args: &[OsString]) -> Result<PruneArgs, ExitCode> {
 
 #[cfg(test)]
 mod prune_args_tests {
-    use super::parse_prune_args;
+    use super::{Taken, parse_prune_args, prune_args};
     use std::ffi::OsString;
 
     fn parse(args: &[&str]) -> Result<super::PruneArgs, std::process::ExitCode> {
         let owned: Vec<OsString> = args.iter().map(OsString::from).collect();
         parse_prune_args(&owned)
+    }
+
+    /// What the console runs is read by the command as what the person chose, whichever it is.
+    #[test]
+    fn the_arguments_of_a_prune_read_back_as_the_prune_asked_for() {
+        for taken in [
+            Taken::Unused(None),
+            Taken::Unused(Some("demo")),
+            Taken::Everything("demo"),
+        ] {
+            for apply in [false, true] {
+                let args = prune_args(taken, apply).unwrap();
+                assert_eq!(args[..2], ["app", "prune"]);
+                let Ok(read) = parse_prune_args(&args[2..]) else {
+                    panic!("{args:?} is not a prune");
+                };
+                let told = match read.name.as_deref() {
+                    Some(app) if read.reset => Taken::Everything(app),
+                    app => Taken::Unused(app),
+                };
+                assert_eq!(told, taken, "{args:?}");
+                assert_eq!(read.apply, apply, "{args:?}");
+                assert_eq!(read.all, read.name.is_none(), "{args:?}");
+                assert_eq!(read.stale, !read.reset, "{args:?}");
+                assert!(read.drop.is_empty(), "{args:?}");
+            }
+        }
+        for name in ["--all", "-y", "", "..", "a b"] {
+            for taken in [Taken::Unused(Some(name)), Taken::Everything(name)] {
+                let refused = prune_args(taken, true).unwrap_err();
+                assert!(
+                    refused.starts_with(&format!("no app is named `{name}`")),
+                    "{refused}"
+                );
+            }
+        }
     }
 
     #[test]

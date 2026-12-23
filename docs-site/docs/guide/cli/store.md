@@ -21,6 +21,8 @@ The one write is a pair of small probe files, created in the data directory and 
 which decides whether the sizes are exact or an upper bound
 ([below](#how-the-sizes-are-counted)).
 
+The [web console](web#storage) shows the same sizes, beside what can be removed.
+
 See also: [`sbx gc`](gc) · [`sbx projects`](projects) · [`sbx app`](app) · [Directory layout](../concepts/directory-layout).
 
 ## Output
