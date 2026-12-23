@@ -489,7 +489,9 @@ fn upstream_uri(uri: http::Uri) -> Result<http::Uri, http::Error> {
 #[allow(clippy::too_many_arguments)]
 /// Connect the upstream `checked` cleared over HTTP/2 (validate cert, require ALPN `h2`) and relay
 /// the RPC: request headers + body, then the response headers + body + trailers (`grpc-status`).
-/// A pre-forward failure answers the client with a `502`; a mid-stream error just ends the stream.
+/// A pre-forward failure answers the client with a `502`. Past the response head, a half that ends
+/// before its end ends the other: an upstream's reset is passed on with its reason, and a client that
+/// takes its request back has it taken back upstream ([`RelayEnd`]).
 async fn relay(
     req: Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<Bytes>,
@@ -815,15 +817,18 @@ async fn relay(
     // simply an atomic nobody reads any more.
     let up_bytes = Arc::clone(&flow.up);
     let up_bound = capacity_bound.clone();
+    // Left to run past a response that ends first, since a server may answer before it has read the
+    // whole request and go on reading it. A reset of either stream ends it, whichever half met it.
     if request_ends {
         if let Some(sink) = &req_sink {
             sink.mark_source_ended();
         }
     } else {
+        let (mut client_body, mut up_send_body) = (client_body, up_send_body);
         tokio::spawn(async move {
-            let _ = relay_body(
-                client_body,
-                up_send_body,
+            let ended = relay_body(
+                &mut client_body,
+                &mut up_send_body,
                 req_sink,
                 Some(trailer_rules),
                 up_bytes,
@@ -831,6 +836,10 @@ async fn relay(
                 "cage to upstream",
             )
             .await;
+            if let Err(end) = ended {
+                // A cage that goes without a word has cancelled what it asked for.
+                end.pass_on(&mut up_send_body, h2::Reason::CANCEL);
+            }
         });
     }
 
@@ -842,7 +851,16 @@ async fn relay(
     // refuse what the others wait for. What bounds it is that the upstream is one the policy allowed
     // and one this proxy connected to itself, where the peer [`CapacityBound`] answers is a cage
     // process. The connection cap is the ceiling on how many such streams can be held at once.
-    let resp = match resp_fut.await {
+    //
+    // The client can end the wait: a call it cancels is cancelled upstream, and nobody is left to
+    // answer. Looked at first, since the pump passes the same reset on and the upstream's half then
+    // fails with it, which would read as an upstream that closed.
+    let answered = tokio::select! {
+        biased;
+        _ = std::future::poll_fn(|cx| respond.poll_reset(cx)) => return,
+        answered = resp_fut => answered,
+    };
+    let resp = match answered {
         Ok(r) => r,
         // The pump reset the request because its trailers carried a secret, before any response
         // came: answered as the head's tripwire answers, beside the allow already counted.
@@ -856,7 +874,7 @@ async fn relay(
             return;
         }
     };
-    let (mut rparts, up_body) = resp.into_parts();
+    let (mut rparts, mut up_body) = resp.into_parts();
     // The h2 response's `:status` is already final, so it goes straight to the decision the two
     // HTTP/1.1 planes reach through their own status-line parse.
     note_final_status(ctx, seq, creds, &injected_ids, rparts.status.as_u16());
@@ -895,7 +913,7 @@ async fn relay(
         Ok(h) => h,
         Err(_) => return,
     };
-    // From here the response head is committed; a mid-stream failure just ends the stream (no
+    // From here the response head is committed; a mid-stream failure resets the stream (no
     // second response can be sent). Relay the response body + trailers (gRPC status), masking a
     // reflected secret out of the DATA and trailers when the host is an injection target.
     //
@@ -903,7 +921,7 @@ async fn relay(
     // once, the status in the head and no message behind it, and a client given the same head with
     // an empty DATA frame after it looks for the status in trailers that never come.
     let response_ends = up_body.is_end_stream();
-    let client_send_body = match respond.send_response(head, response_ends) {
+    let mut client_send_body = match respond.send_response(head, response_ends) {
         Ok(s) => s,
         Err(_) => return,
     };
@@ -915,30 +933,33 @@ async fn relay(
         .as_ref()
         .filter(|c| c.keeps_body())
         .map(|c| c.response_sink());
-    if response_ends {
-        // Nothing follows the head.
+    let ended = if response_ends {
+        Ok(())
     } else if masks_reflection {
-        let _ = relay_body_redacting(
-            up_body,
-            client_send_body,
+        relay_body_redacting(
+            &mut up_body,
+            &mut client_send_body,
             &creds.needles,
             res_sink,
             Arc::clone(&flow.down),
             &capacity_bound,
             "upstream to cage",
         )
-        .await;
+        .await
     } else {
-        let _ = relay_body(
-            up_body,
-            client_send_body,
+        relay_body(
+            &mut up_body,
+            &mut client_send_body,
             res_sink,
             None,
             Arc::clone(&flow.down),
             &capacity_bound,
             "upstream to cage",
         )
-        .await;
+        .await
+    };
+    if let Err(end) = ended {
+        end.pass_on(&mut client_send_body, h2::Reason::INTERNAL_ERROR);
     }
     // The trailers tripped while the response was relayed: the reset ended it, and only the record
     // is left to write. A request whose trailers trip after its response has ended is reset all the
@@ -1008,29 +1029,45 @@ fn append_headers(out: &mut String, headers: &http::HeaderMap) {
     out.push_str("\r\n");
 }
 
-/// Why a body relay stopped early.
-///
-/// Two causes and not one, because they are not the same event: an `h2::Error` is what a peer did
-/// to the stream, while [`Self::CapacityStalled`] is what sbx did to a peer that would not read.
-/// They are told apart here rather than folded into one, since `h2::Error` cannot be built from
-/// outside the crate and a relay that reported this as a peer failure would blame the wrong side.
-#[derive(Debug)]
+/// Why a body relay stopped before its end, which decides what the half it was relaying to is told
+/// ([`Self::pass_on`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RelayEnd {
-    /// The h2 stack ended the stream: a reset, a protocol error, or the connection going away.
-    ///
-    /// The error itself is not carried, because no caller renders it: every relay here answers a
-    /// peer-side end by stopping, and the peer that caused it is the one side that already knows
-    /// what it did. What the callers need from this type is the other variant.
-    H2,
-    /// The peer granted no flow-control capacity within its [`CapacityBound`], and sbx ended the
-    /// stream. Told apart from the variant above because it is sbx's own act, reported where it
-    /// happens rather than left to read as something the peer did.
+    /// The half it was reading ended before the end of its message, for the reason its peer reset it
+    /// with, or `None` when it gave none that says so.
+    Source(Option<h2::Reason>),
+    /// The half it was writing takes nothing more: its peer reset it, or the connection is gone.
+    Destination,
+    /// The peer it was writing to granted no flow-control capacity within its [`CapacityBound`], and
+    /// sbx ends the stream. Told apart from the two above because it is sbx's own act.
     CapacityStalled,
 }
 
-impl From<h2::Error> for RelayEnd {
-    fn from(_: h2::Error) -> Self {
-        Self::H2
+impl RelayEnd {
+    /// An error met reading the source.
+    ///
+    /// A `NO_ERROR` is what a server resets a request with once it has answered it whole, and h2
+    /// reports the end of that answer rather than the reset. Met here it cut a message short, and a
+    /// client given it would take what it has for the whole.
+    fn source(e: h2::Error) -> Self {
+        Self::Source(e.reason().filter(|reason| *reason != h2::Reason::NO_ERROR))
+    }
+
+    /// An error met writing to the destination.
+    fn destination(_: h2::Error) -> Self {
+        Self::Destination
+    }
+
+    /// Reset `dst`, the half that was being written, so its peer learns that the message it is
+    /// reading has no end. h2 resets a stream by itself only when nothing holds it any more, and the
+    /// other direction of the same exchange holds it. The source's own reason is passed on, since a
+    /// client decides by it whether the call may be sent again, and `unsaid` where it gave none.
+    fn pass_on(self, dst: &mut h2::SendStream<Bytes>, unsaid: h2::Reason) {
+        match self {
+            Self::Source(reason) => dst.send_reset(reason.unwrap_or(unsaid)),
+            Self::CapacityStalled => dst.send_reset(h2::Reason::CANCEL),
+            Self::Destination => {}
+        }
     }
 }
 
@@ -1059,7 +1096,7 @@ struct CapacityBound {
 
 impl CapacityBound {
     /// Wait for `f` within this bound, reporting an expiry as the [`RelayEnd`] every relay here
-    /// propagates. Dropping the send stream on that error resets the stream, which is the answer a
+    /// propagates. The stream is reset on that error ([`RelayEnd::pass_on`]), which is the answer a
     /// peer that is not reading has earned.
     ///
     /// Said on the supervisor's stderr as it happens: the stream's own log event was written when
@@ -1085,7 +1122,7 @@ impl CapacityBound {
 }
 
 /// Send `chunk` downstream under HTTP/2 flow control, in as many DATA frames as the peer's window
-/// grants, and report how many bytes actually left.
+/// grants.
 ///
 /// **What was granted, not what was asked for** — and that is the difference between relaying and
 /// deadlocking. h2 assigns at most the peer's stream window (`try_assign_capacity` bounds the
@@ -1097,15 +1134,13 @@ impl CapacityBound {
 /// initial window, so an in-cage client advertising a small one wedged the stream and held the
 /// tunnel's thread and its upstream connection with it.
 ///
-/// `Ok(0)` with a non-empty chunk means the downstream reset or closed and relaying should stop —
-/// the same signal the `None` arm of `poll_capacity` carried before.
+/// [`RelayEnd::Destination`] means the downstream reset or closed and relaying should stop.
 async fn send_granted(
     dst: &mut h2::SendStream<Bytes>,
     mut chunk: Bytes,
     bound: &CapacityBound,
     way: &'static str,
-) -> Result<usize, RelayEnd> {
-    let mut sent = 0;
+) -> Result<(), RelayEnd> {
     while !chunk.is_empty() {
         dst.reserve_capacity(chunk.len());
         let granted = match dst.capacity() {
@@ -1117,18 +1152,32 @@ async fn send_granted(
             {
                 Some(Ok(n)) if n > 0 => n,
                 Some(Ok(_)) => continue,
-                Some(Err(e)) => return Err(e.into()),
-                // The downstream reset/closed: stop relaying (dropping `dst` sends a reset).
-                None => return Ok(sent),
+                Some(Err(e)) => return Err(RelayEnd::destination(e)),
+                None => return Err(RelayEnd::Destination),
             },
             n => n,
         };
         let take = granted.min(chunk.len());
         let piece = chunk.split_to(take);
-        dst.send_data(piece, false)?;
-        sent += take;
+        dst.send_data(piece, false).map_err(RelayEnd::destination)?;
     }
-    Ok(sent)
+    Ok(())
+}
+
+/// The next DATA frame of `src`, `None` once it has no more.
+///
+/// `dst` is watched while none arrives, because a relay whose source says nothing has no other way
+/// to learn that nobody reads it any more: a call the client cancels while the upstream thinks, or
+/// a request an upstream stops reading while the client keeps its half open.
+async fn next_frame(
+    src: &mut h2::RecvStream,
+    dst: &mut h2::SendStream<Bytes>,
+) -> Result<Option<Bytes>, RelayEnd> {
+    tokio::select! {
+        biased;
+        frame = src.data() => frame.transpose().map_err(RelayEnd::source),
+        _ = std::future::poll_fn(|cx| dst.poll_reset(cx)) => Err(RelayEnd::Destination),
+    }
 }
 
 /// What the request direction of [`relay_body`] holds its trailers to: the strip and the tripwire
@@ -1165,41 +1214,34 @@ struct RequestTrailers {
 /// Counted as each frame is *read*, which is what the HTTP/1.1 planes' `CountingReader` counts, so
 /// the two transports answer the same question the same way.
 async fn relay_body(
-    mut src: h2::RecvStream,
-    mut dst: h2::SendStream<Bytes>,
+    src: &mut h2::RecvStream,
+    dst: &mut h2::SendStream<Bytes>,
     cap: Option<Arc<CapBuf>>,
     request: Option<RequestTrailers>,
     bytes: Arc<std::sync::atomic::AtomicU64>,
     bound: &CapacityBound,
     way: &'static str,
 ) -> Result<(), RelayEnd> {
-    while let Some(chunk) = src.data().await {
-        let chunk = chunk?;
+    while let Some(chunk) = next_frame(src, dst).await? {
         let len = chunk.len();
         bytes.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
         if let Some(cap) = &cap {
             cap.push(&chunk);
         }
-        let forwarded = match len {
-            0 => Ok(0),
-            _ => send_granted(&mut dst, chunk, bound, way).await,
-        };
+        let forwarded = send_granted(dst, chunk, bound, way).await;
         // Return the consumed window to the sender so it can keep sending, whether or not the
         // frame went on. Its size was drawn from the connection's window as well as the stream's,
         // which every stream of the connection shares, and what a stream took and never released
         // h2 gives back only once nothing holds the stream any more: the other half of the
         // exchange can hold it for as long as it runs.
         let _ = src.flow_control().release_capacity(len);
-        if forwarded? < len {
-            // The downstream reset/closed part-way: stop relaying.
-            return Ok(());
-        }
+        forwarded?;
     }
     // The DATA stream ended on its own: everything this direction will ever carry has been captured.
     if let Some(cap) = &cap {
         cap.mark_source_ended();
     }
-    match src.trailers().await? {
+    match src.trailers().await.map_err(RelayEnd::source)? {
         Some(trailers) => {
             // The request head's tripwire, asked of its trailers before anything of them is sent.
             // Blocked rather than stripped, as the head is: a request trying to carry a secret out
@@ -1230,11 +1272,11 @@ async fn relay_body(
             // to drop is the connection-specific set alone. A reflected secret in a response
             // trailer is `relay_body_redacting`'s to mask, which is a different question.
             let injected = request.as_ref().map(|rules| rules.injected.as_slice());
-            dst.send_trailers(strip_trailers(trailers, injected))?;
+            dst.send_trailers(strip_trailers(trailers, injected))
         }
-        None => dst.send_data(Bytes::new(), true)?,
+        None => dst.send_data(Bytes::new(), true),
     }
-    Ok(())
+    .map_err(RelayEnd::destination)
 }
 
 /// Hold a direction's trailers to the same strip its head passed: no connection-specific header,
@@ -1298,16 +1340,15 @@ fn strip_trailers(trailers: http::HeaderMap, injected: Option<&[String]>) -> htt
 /// real controls are the empty netns, the allowlist, the per-host `to` scoping, and the outbound
 /// tripwire. Equal-length masking keeps every byte count intact.
 async fn relay_body_redacting(
-    mut src: h2::RecvStream,
-    mut dst: h2::SendStream<Bytes>,
+    src: &mut h2::RecvStream,
+    dst: &mut h2::SendStream<Bytes>,
     needles: &[SecretNeedle],
     cap: Option<Arc<CapBuf>>,
     bytes: Arc<std::sync::atomic::AtomicU64>,
     bound: &CapacityBound,
     way: &'static str,
 ) -> Result<(), RelayEnd> {
-    while let Some(chunk) = src.data().await {
-        let chunk = chunk?;
+    while let Some(chunk) = next_frame(src, dst).await? {
         let len = chunk.len();
         bytes.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
         // Captured before the masking, like the HTTP/1.1 path: the capture is masked when it is
@@ -1325,46 +1366,27 @@ async fn relay_body_redacting(
         let sent = if needles.iter().any(|n| n.find_in(&chunk, 0).is_some()) {
             let mut buf = chunk.to_vec();
             redact_in_place(&mut buf, needles);
-            send_masked(&mut dst, buf, bound, way).await
+            send_granted(dst, Bytes::from(buf), bound, way).await
         } else {
-            send_granted(&mut dst, chunk, bound, way)
-                .await
-                .map(|sent| sent == len)
+            send_granted(dst, chunk, bound, way).await
         };
         // Return the consumed receive-window for the original chunk so the sender keeps sending,
         // whether or not the frame went on, for the reason [`relay_body`] gives.
         let _ = src.flow_control().release_capacity(len);
-        if !sent? {
-            return Ok(());
-        }
+        sent?;
     }
     if let Some(cap) = &cap {
         cap.mark_source_ended();
     }
-    match src.trailers().await? {
+    match src.trailers().await.map_err(RelayEnd::source)? {
         Some(trailers) => {
             let mut trailers = strip_trailers(trailers, None);
             redact_header_map(&mut trailers, needles);
-            dst.send_trailers(trailers)?;
+            dst.send_trailers(trailers)
         }
-        None => dst.send_data(Bytes::new(), true)?,
+        None => dst.send_data(Bytes::new(), true),
     }
-    Ok(())
-}
-
-/// Send one masked DATA frame under flow control (never end-of-stream). Returns `Ok(false)` when
-/// the downstream reset/closed (stop relaying), `Ok(true)` when sent (or the frame was empty).
-async fn send_masked(
-    dst: &mut h2::SendStream<Bytes>,
-    data: Vec<u8>,
-    bound: &CapacityBound,
-    way: &'static str,
-) -> Result<bool, RelayEnd> {
-    if data.is_empty() {
-        return Ok(true);
-    }
-    let len = data.len();
-    Ok(send_granted(dst, Bytes::from(data), bound, way).await? == len)
+    .map_err(RelayEnd::destination)
 }
 
 /// Whether the client's decoded request head carries any configured secret value verbatim — the
@@ -2116,7 +2138,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let (sent, received) = rt.block_on(async {
+        let ((), received) = rt.block_on(async {
             let (client_io, server_io) = tokio::io::duplex(64 * 1024);
 
             // The cage's leg: a client that advertises a small window and drains what arrives.
@@ -2154,17 +2176,16 @@ mod tests {
                 let mut stream = respond
                     .send_response(http::Response::new(()), false)
                     .unwrap();
-                let sent = {
+                {
                     let driver = async { while conn.accept().await.is_some() {} };
                     tokio::pin!(driver);
                     tokio::select! {
                         r = send_granted(&mut stream, Bytes::from(vec![b'x'; PAYLOAD]), &bound, "test") => r.unwrap(),
                         () = &mut driver => panic!("the connection ended before the body was sent"),
                     }
-                };
+                }
                 let _ = stream.send_data(Bytes::new(), true);
                 while conn.accept().await.is_some() {}
-                sent
             };
 
             tokio::time::timeout(std::time::Duration::from_secs(30), async {
@@ -2174,10 +2195,9 @@ mod tests {
             .expect("the relay stalled: the send is waiting for a window the peer cannot grant")
         });
 
-        assert_eq!(sent, PAYLOAD, "every byte of the chunk must leave");
         assert_eq!(
             received, PAYLOAD,
-            "and arrive, in as many frames as the window takes"
+            "every byte of the chunk arrives, in as many frames as the window takes"
         );
     }
 
@@ -2264,8 +2284,8 @@ mod tests {
     /// stream of the connection sends on.
     ///
     /// Both relays, since both return the window after a send that can fail, and both ways a
-    /// send ends early: a peer that grants nothing until the bound runs out, which is an error, and
-    /// one that resets the stream, which ends the relay quietly. The cage's stream is held open
+    /// send ends early: a peer that grants nothing until the bound runs out, and one that resets the
+    /// stream. The cage's stream is held open
     /// throughout, as the live response half of an exchange holds it.
     #[test]
     fn a_frame_the_relay_could_not_forward_still_returns_its_window() {
@@ -2343,18 +2363,24 @@ mod tests {
                     dest: Arc::from("upstream.test:443"),
                 };
                 let counted = Arc::new(std::sync::atomic::AtomicU64::new(0));
-                let src = req.into_body();
+                let mut src = req.into_body();
                 let ended = match redacting {
                     true => {
-                        relay_body_redacting(src, dst, &[], None, counted, &bound, "test").await
+                        relay_body_redacting(&mut src, &mut dst, &[], None, counted, &bound, "test")
+                            .await
                     }
-                    false => relay_body(src, dst, None, None, counted, &bound, "test").await,
+                    false => {
+                        relay_body(&mut src, &mut dst, None, None, counted, &bound, "test").await
+                    }
                 };
+                drop((src, dst));
                 assert_eq!(
-                    ended.is_err(),
-                    !resets,
-                    "precondition: a send that ran out its bound ends in an error, and one the peer \
-                     reset ends quietly (redacting: {redacting}, resets: {resets})"
+                    ended,
+                    Err(match resets {
+                        true => RelayEnd::Destination,
+                        false => RelayEnd::CapacityStalled,
+                    }),
+                    "precondition: the send ended early (redacting: {redacting})"
                 );
 
                 let (_probe_response, mut probe) = cage_send
@@ -3412,6 +3438,298 @@ mod tests {
             });
         });
         (addr, ca_der)
+    }
+
+    /// A loopback HTTP/2 TLS upstream for one stream, which `answer` holds to do as it likes with:
+    /// the shape of a test about how a stream ends, where [`spawn_h2_upstream`] only answers whole.
+    /// `window` is the window it grants each stream.
+    fn spawn_h2_upstream_answering<F>(
+        window: u32,
+        answer: impl FnOnce(h2::RecvStream, h2::server::SendResponse<Bytes>) -> F + Send + 'static,
+    ) -> (
+        std::net::SocketAddr,
+        rustls::pki_types::CertificateDer<'static>,
+    )
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        let ca = Arc::new(super::super::Ca::ephemeral().unwrap());
+        let ca_der = ca.ca_cert_der();
+        let mut cfg = super::super::ca::server_tls(ca);
+        cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let (sock, _) = listener.accept().await.unwrap();
+                let tls = acceptor.accept(sock).await.unwrap();
+                let mut conn = h2::server::Builder::new()
+                    .initial_window_size(window)
+                    .handshake::<_, Bytes>(tls)
+                    .await
+                    .unwrap();
+                let (req, respond) = conn.accept().await.unwrap().unwrap();
+                let answering = answer(req.into_body(), respond);
+                tokio::pin!(answering);
+                tokio::select! {
+                    () = &mut answering => while conn.accept().await.is_some() {},
+                    _ = async { while conn.accept().await.is_some() {} } => answering.await,
+                }
+            });
+        });
+        (addr, ca_der)
+    }
+
+    /// Drive one stream through the real handler as [`through_h2_proxy_sending`] does, with a
+    /// `client` that holds both halves of it, and the task that drives its connection: aborted, the
+    /// connection is gone.
+    fn holding_an_h2_stream<T, F>(
+        ctx: &ProxyCtx,
+        port: u16,
+        client: impl FnOnce(
+            h2::client::ResponseFuture,
+            h2::SendStream<Bytes>,
+            tokio::task::JoinHandle<()>,
+        ) -> F,
+    ) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        use std::time::Duration;
+        let _settle = super::super::events::Settle(ctx.events.clone());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+            let client = async {
+                let (mut send, conn) = h2::client::handshake(client_io).await.unwrap();
+                let driven = tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                let (answer, body) = send.send_request(grpc_request(&[]), false).unwrap();
+                client(answer, body, driven).await
+            };
+            let proxy = async {
+                let mut conn = h2::server::handshake(server_io).await.unwrap();
+                let pool = UpstreamPool::default();
+                let who = super::super::Who::nobody();
+                let (req, respond) = conn.accept().await.unwrap().unwrap();
+                let relayed = stream(req, respond, "grpc.test", port, ctx, &who, &pool);
+                // The connection is driven beside the stream and past it, as the tunnel drives it.
+                tokio::join!(relayed, async { while conn.accept().await.is_some() {} });
+                std::future::pending::<()>().await
+            };
+            tokio::time::timeout(Duration::from_secs(20), async {
+                tokio::select! {
+                    out = client => out,
+                    () = proxy => unreachable!("the proxy leg never ends by itself"),
+                }
+            })
+            .await
+            .expect("an end of the stream was never told to the other side")
+        })
+    }
+
+    /// The reason a stream was reset for, as the half `send` of it learns it, or `None` when it is
+    /// told nothing within a few seconds.
+    async fn told(
+        reset: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<Result<h2::Reason, h2::Error>>,
+    ) -> Option<h2::Reason> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            std::future::poll_fn(reset),
+        )
+        .await
+        .ok()?
+        .ok()
+    }
+
+    /// A call the client cancels is cancelled upstream, before the answer has begun and once it is
+    /// being relayed. The upstream says nothing at the time, which is when nothing but the reset
+    /// tells the relay: held until the upstream's next frame, the stream and the call behind it last
+    /// for as long as the upstream is silent. A request already sent whole has no half left whose end
+    /// would tell it. A client that goes, or that resets the call without a reason, has cancelled it
+    /// too. The record keeps the allow alone, since the upstream did not fail.
+    #[test]
+    fn a_call_the_client_cancels_is_cancelled_upstream() {
+        let ways = [
+            Some(h2::Reason::CANCEL),
+            Some(h2::Reason::NO_ERROR),
+            // Its connection gone, which gives no reason.
+            None,
+        ];
+        for (answering, asked_whole, reset) in ways.into_iter().flat_map(|reset| {
+            [(false, false), (true, false), (false, true), (true, true)]
+                .map(|(answering, asked_whole)| (answering, asked_whole, reset))
+        }) {
+            let (tell, learnt) = std::sync::mpsc::channel();
+            let (arrived, has_arrived) = tokio::sync::oneshot::channel();
+            let (addr, upstream_ca) =
+                spawn_h2_upstream_answering(65_535, move |mut body, mut respond| async move {
+                    if asked_whole {
+                        while body.data().await.is_some() {}
+                    }
+                    arrived.send(()).unwrap();
+                    let reason = if answering {
+                        let mut send = respond.send_response(Response::new(()), false).unwrap();
+                        send.send_data(Bytes::from_static(b"PART"), false).unwrap();
+                        told(|cx| send.poll_reset(cx)).await
+                    } else {
+                        told(|cx| respond.poll_reset(cx)).await
+                    };
+                    tell.send(reason).unwrap();
+                });
+            let (ctx, _stats, log, _dir) = relaying_ctx(upstream_ca);
+            let reason =
+                holding_an_h2_stream(&ctx, addr.port(), |answer, mut body, conn| async move {
+                    if asked_whole {
+                        body.send_data(Bytes::new(), true).unwrap();
+                    }
+                    has_arrived.await.unwrap();
+                    let held = if answering {
+                        let mut recv = answer.await.unwrap().into_body();
+                        assert_eq!(recv.data().await.unwrap().unwrap(), "PART");
+                        Ok(recv)
+                    } else {
+                        Err(answer)
+                    };
+                    match reset {
+                        Some(reason) => body.send_reset(reason),
+                        None => conn.abort(),
+                    }
+                    let reason = tokio::task::spawn_blocking(move || learnt.recv().unwrap())
+                        .await
+                        .unwrap();
+                    drop(held);
+                    reason
+                });
+            assert_eq!(
+                reason,
+                Some(h2::Reason::CANCEL),
+                "answering: {answering}, asked whole: {asked_whole}, reset: {reset:?}"
+            );
+            assert_eq!(
+                log.snapshot(None, None, false)
+                    .events
+                    .iter()
+                    .map(|e| e.reason.as_str())
+                    .collect::<Vec<_>>(),
+                ["allowed"],
+                "answering: {answering}, asked whole: {asked_whole}, reset: {reset:?}"
+            );
+        }
+    }
+
+    /// An upstream that resets a call while it answers resets it for the client, with its reason:
+    /// what the client has is not the whole answer, and the reason is what it decides by whether to
+    /// call again. The client keeps its own half open and says nothing, as in a bidirectional call,
+    /// which is what held the stream in place of the reset. An upstream that ends its answer first
+    /// is no such case, and the client reads the end.
+    #[test]
+    fn an_upstream_that_resets_a_call_midway_resets_it_for_the_client() {
+        for (ends, sent, expected) in [
+            (
+                false,
+                Some(h2::Reason::REFUSED_STREAM),
+                Err(Some(h2::Reason::REFUSED_STREAM)),
+            ),
+            (
+                false,
+                Some(h2::Reason::NO_ERROR),
+                Err(Some(h2::Reason::INTERNAL_ERROR)),
+            ),
+            // Its request half dropped once the answer is whole, which h2 tells by a `NO_ERROR`.
+            (true, None, Ok(b"PART".to_vec())),
+        ] {
+            let (seen, was_seen) = tokio::sync::oneshot::channel();
+            let (addr, upstream_ca) =
+                spawn_h2_upstream_answering(65_535, move |_body, mut respond| async move {
+                    let mut send = respond.send_response(Response::new(()), false).unwrap();
+                    send.send_data(Bytes::from_static(b"PART"), ends).unwrap();
+                    // Not before the client has the part: a reset takes back what is still queued.
+                    was_seen.await.unwrap();
+                    if let Some(reason) = sent {
+                        send.send_reset(reason);
+                    }
+                });
+            let (ctx, _stats, _log, _dir) = relaying_ctx(upstream_ca);
+            let got = holding_an_h2_stream(&ctx, addr.port(), |answer, held, _conn| async move {
+                let mut recv = answer.await.unwrap().into_body();
+                let mut got = recv.data().await.unwrap().unwrap().to_vec();
+                seen.send(()).unwrap();
+                let got = loop {
+                    match recv.data().await {
+                        Some(Ok(more)) => got.extend_from_slice(&more),
+                        Some(Err(e)) => break Err(e.reason()),
+                        None => break Ok(got),
+                    }
+                };
+                drop(held);
+                got
+            });
+            assert_eq!(got, expected, "ends: {ends}, reset: {sent:?}");
+        }
+    }
+
+    /// A side that grants no window until the bound runs out has the stream reset on both sides, as
+    /// the report on it says: an upstream that reads nothing of the request, whose client gets the
+    /// refusal an upstream that closes gives, and a client that reads nothing of the answer.
+    #[test]
+    fn a_stream_that_runs_out_its_window_bound_is_reset_on_both_sides() {
+        // Past the default window, which is what the request is sent on until the upstream's own
+        // window reaches the relay.
+        const BODY: usize = 100_000;
+        for upstream_stalls in [true, false] {
+            let (tell, learnt) = std::sync::mpsc::channel();
+            let window = if upstream_stalls { 0 } else { 65_535 };
+            let (addr, upstream_ca) =
+                spawn_h2_upstream_answering(window, move |_body, mut respond| async move {
+                    let reason = if upstream_stalls {
+                        told(|cx| respond.poll_reset(cx)).await
+                    } else {
+                        let mut send = respond.send_response(Response::new(()), false).unwrap();
+                        send.send_data(Bytes::from(vec![b'x'; BODY]), false)
+                            .unwrap();
+                        told(|cx| send.poll_reset(cx)).await
+                    };
+                    tell.send(reason).unwrap();
+                });
+            let (ctx, _stats, _log, _dir) = relaying_ctx(upstream_ca);
+            let ctx = ctx.with_timeout(std::time::Duration::from_millis(500));
+            let (client, upstream) =
+                holding_an_h2_stream(&ctx, addr.port(), |answer, mut body, _conn| async move {
+                    let client = if upstream_stalls {
+                        body.send_data(Bytes::from(vec![b'x'; BODY]), false)
+                            .unwrap();
+                        Ok(answer.await.unwrap().status())
+                    } else {
+                        // Held and never read, so its window is never given back.
+                        let _unread = answer.await.unwrap();
+                        Err(told(|cx| body.poll_reset(cx)).await)
+                    };
+                    let upstream = tokio::task::spawn_blocking(move || learnt.recv().unwrap())
+                        .await
+                        .unwrap();
+                    (client, upstream)
+                });
+            assert_eq!(upstream, Some(h2::Reason::CANCEL), "{upstream_stalls}");
+            assert_eq!(
+                client,
+                match upstream_stalls {
+                    true => Ok(StatusCode::BAD_GATEWAY),
+                    false => Err(Some(h2::Reason::CANCEL)),
+                }
+            );
+        }
     }
 
     /// One exchange, for the tests that send a single stream.
