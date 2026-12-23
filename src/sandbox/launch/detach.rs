@@ -498,14 +498,36 @@ fn open_detach_log(path: &Path) -> io::Result<File> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    // A session stopped in the middle of a line leaves it open, and a header is read only as a line
+    // of its own.
+    let own_line = if ends_inside_a_line(path) { "\n" } else { "" };
     // Best-effort: a header that cannot be written costs the reader its session split, which is a
     // degraded listing — never a reason to refuse a session that is otherwise ready to run.
     let _ = writeln!(
         file,
-        "{SESSION_LOG_HEADER_OPEN}{} started={started}{SESSION_LOG_HEADER_CLOSE}",
+        "{own_line}{SESSION_LOG_HEADER_OPEN}{} started={started}{SESSION_LOG_HEADER_CLOSE}",
         std::process::id()
     );
     Ok(file)
+}
+
+/// Whether the log at `path` ends on a line that is not finished. One that cannot be read is taken
+/// for one that does: an empty line is the lesser fault.
+///
+/// It is read through a handle of its own. The one [`open_detach_log`] returns becomes the
+/// session's output, inside the cage, and must not let it read what an earlier session printed.
+fn ends_inside_a_line(path: &Path) -> bool {
+    use std::os::unix::fs::FileExt as _;
+    let last = || {
+        let log = File::open(path)?;
+        let Some(at) = log.metadata()?.len().checked_sub(1) else {
+            return Ok(b'\n');
+        };
+        let mut last = [0];
+        log.read_exact_at(&mut last, at)?;
+        io::Result::Ok(last[0])
+    };
+    last().map_or(true, |byte| byte != b'\n')
 }
 
 /// Note in a detached session's log what the trust gate dropped from its launch.

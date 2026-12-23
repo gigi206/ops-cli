@@ -64,6 +64,32 @@ fn detach_log_path_is_keyed_by_pid_under_logs() {
     assert_eq!(path, PathBuf::from("/var/lib/sbx/logs/4242.log"));
 }
 
+/// A session stopped in the middle of a line leaves its log without a last line break, and a
+/// header stuck to that line would be read by nobody: the next session of the pid would show this
+/// one's output as its own.
+#[test]
+fn a_header_starts_its_line_whatever_the_session_before_left() {
+    use std::io::Write as _;
+    let dir = crate::testutil::TmpDir::new();
+    let path = detach_log_path(dir.path(), std::process::id());
+    let headers = |log: &[u8]| {
+        log.split(|b| *b == b'\n')
+            .filter(|line| parse_session_header(line).is_some())
+            .count()
+    };
+    let mut first = open_detach_log(&path).expect("open the session log");
+    first.write_all(b"half a line").unwrap();
+    drop(open_detach_log(&path).expect("reopen the session log"));
+    let log = std::fs::read(&path).unwrap();
+    assert_eq!(headers(&log), 2, "{}", String::from_utf8_lossy(&log));
+
+    // No empty line is added to a log that ends its last one, nor to a new one.
+    drop(open_detach_log(&path).expect("reopen the session log"));
+    let log = std::fs::read(&path).unwrap();
+    assert_eq!(headers(&log), 3);
+    assert!(!log.starts_with(b"\n") && !log.windows(2).any(|two| two == b"\n\n"));
+}
+
 #[test]
 fn the_header_open_detach_log_writes_is_the_one_the_parser_reads() {
     // The writer/parser seam. Both halves live in this file precisely so a change to one is
