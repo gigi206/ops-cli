@@ -287,6 +287,9 @@ A bare `--` ends the options: everything after it is read as an id, even `--all`
 (no session answers to `--all`, so `sbx session stop -- --all` reports an unknown session
 rather than stopping everything).
 
+The **Sessions** page of the [web console](web#sessions) stops a session the same way, with the
+default delay.
+
 `--all` targets every session, interactive shells included. An interactive session stopped this
 way gives its terminal back before it ends: that terminal reads `sbx: this session was asked to
 stop.` and returns to its usual mode. While `sbx` is stuck writing the session's output to a

@@ -815,6 +815,7 @@ function drawFrame() {
       h("button", { class: "button menu-button", type: "button", onclick: () => $(".map").classList.toggle("open") }, "Menu"),
       h("a", { class: "brand", href: "#/" }, h("img", { src: "/mark.svg", alt: "" }), h("span", {}, "sbx")),
       h("button", { class: "button project", type: "button", title: `Project: ${project}`, onclick: chooseProject }, h("span", {}, h("bdi", { dir: "ltr" }, project))),
+      h("a", { class: "trust waits asks", href: "#/requests", hidden: true }),
       trust && h("button", { class: `trust${overview.trust === "trusted" ? "" : " waits"}`, type: "button", onclick: () => (location.hash = "#/trust") }, h("span", {}, trust), h("b", { "aria-hidden": "true" }, "Review")),
       h("div", { class: "spacer" }),
       h("button", { class: "button finder", type: "button", onclick: find, "aria-label": "Find a setting" }, h("b", { "aria-hidden": "true" }, "Find"), h("span", {}, "Find a setting"), h("kbd", {}, "Ctrl K")),
@@ -823,6 +824,7 @@ function drawFrame() {
     h("main", { class: "page", tabindex: "-1" }),
     pane),
     h("button", { class: "button primary sheet-button", type: "button", hidden: true, onclick: () => pane.classList.toggle("open") }));
+  drawLive();
 }
 
 const themeButton = () => h("button", { class: "quiet theme", type: "button", onclick: switchTheme, "aria-label": "Switch between light and dark" }, "Theme");
@@ -836,6 +838,9 @@ function drawMap() {
     h("section", {},
       link("#/", "Overview", route.page === "home"),
       link("#/trust", "Trust", route.page === "trust", overview.trust && overview.trust !== "trusted" && h("span", { class: "dot", title: "Waits for you" }))),
+    h("section", {}, h("h2", {}, "Running"),
+      link("#/sessions", "Sessions", route.page === "sessions", h("span", { class: "count", "data-live": "sessions" })),
+      link("#/requests", "Requests", route.page === "requests", h("span", { class: "count", "data-live": "requests" }))),
     ...[...groups].map(([group, sections]) => h("section", {}, h("h2", {}, group),
       sections.map((section) => link(linkTo(scope, section.id), section.title, route.page === "edit" && route.section === section.id)))),
     h("section", {}, h("h2", {}, "Library"),
@@ -844,10 +849,12 @@ function drawMap() {
       link("#/groups", "Network groups", route.page === "groups", number(overview.groups.length))),
     h("section", { class: "in-map" }, themeButton()));
   $(".map").classList.remove("open");
+  drawWaiting();
 }
 
 let drawing = 0;
 async function drawRoute() {
+  if (!token) return;
   route = readRoute();
   const turn = ++drawing;
   drawMap();
@@ -874,10 +881,11 @@ async function drawPage() {
   marks = [];
   const page = $(".page");
   if (!page) return;
-  const draw = { edit: drawSection, trust: drawTrust, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
+  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, requests: drawRequests, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
   const content = await draw();
   page.replaceChildren(...[content].flat(Infinity).filter(Boolean));
   drawMarks();
+  drawLive();
   if (route.field) {
     const found = document.getElementById(`s-${route.field}`);
     for (let up = found; up; up = up.parentElement) if (up.tagName === "DETAILS") up.open = true;
@@ -1058,6 +1066,277 @@ async function refreshTrust() {
   await drawRoute();
 }
 
+// ---------------------------------------------------------------- what runs, and what waits
+
+/** What the sessions said last, and why they could not be asked since. */
+let live;
+let lost;
+let listening;
+let turnOfLive = 0;
+
+/** Ask the sessions what they run and hold, now and again after a while. */
+async function listen() {
+  clearTimeout(listening);
+  const turn = ++turnOfLive;
+  try {
+    const now = await call("live", {});
+    if (turn !== turnOfLive) return;
+    live = now;
+    lost = undefined;
+  } catch (e) {
+    if (turn !== turnOfLive || !token) return;
+    lost = e.message;
+  }
+  drawLive();
+  listening = setTimeout(listen, lost || document.hidden ? 10000 : 2000);
+}
+
+const span = (seconds) => {
+  const [n, unit] = seconds < 60 ? [seconds, "s"] : seconds < 3600 ? [seconds / 60, "min"] : seconds < 86400 ? [seconds / 3600, "h"] : [seconds / 86400, "d"];
+  return `${Math.floor(n)} ${unit}`;
+};
+
+function drawWaiting() {
+  const waiting = live ? parkedCards().size : 0;
+  // A session that does not answer may have something waiting, so it is told wherever a count is.
+  const silent = live?.unread.length ?? 0;
+  const number = (name, n) => { const at = $(`[data-live="${name}"]`); if (at) at.replaceChildren(n ? String(n) : ""); };
+  number("sessions", live?.sessions.length);
+  number("requests", waiting || (silent && "?"));
+  $('[data-live="requests"]')?.classList.toggle("waits", waiting + silent > 0);
+  const chip = $(".asks");
+  const words = [
+    waiting && (waiting === 1 ? "1 request waits for you" : `${waiting} requests wait for you`),
+    silent && (silent === 1 ? "1 session does not answer" : `${silent} sessions do not answer`),
+  ].filter(Boolean).join(", ");
+  if (chip && chip.dataset.words !== words) {
+    chip.dataset.words = words;
+    chip.hidden = !words;
+    chip.replaceChildren(h("span", {}, words), h("b", { "aria-hidden": "true" }, waiting ? `${waiting} waiting` : `${silent} silent`));
+  }
+  document.title = waiting || silent ? `(${waiting || "?"}) sbx` : "sbx";
+}
+
+/** The parts of a live page already drawn, by what each is about. They are changed in place, so
+ * that what a person is reading, or about to press, stays where it is. */
+const drawn = new Map();
+/** When what is on screen has stood still long enough to be what a click was meant for. */
+let steadyFrom = 0;
+
+function drawLive() {
+  drawWaiting();
+  const box = $(".live");
+  if (!box) return;
+  if (!live) {
+    box.replaceChildren(h("p", { class: "lead" }, lost ?? "Asking the sessions…"));
+    return;
+  }
+  const now = route.page === "sessions" ? new Map(live.sessions.map((s) => [`${s.pid}/${s.start}`, s])) : parkedCards();
+  const make = route.page === "sessions" ? sessionCard : parkedCard;
+  let moved = !$(".cards", box);
+  if (moved) box.replaceChildren(h("div", { class: "above" }), h("div", { class: "cards" }), h("div", { class: "below" }));
+  const cards = $(".cards", box);
+  for (const [key, card] of drawn) {
+    if (now.has(key)) continue;
+    if (card.el.contains(document.activeElement)) $(".page").focus({ preventScroll: true });
+    card.el.remove();
+    drawn.delete(key);
+    moved = true;
+  }
+  for (const [key, of] of now) {
+    let card = drawn.get(key);
+    if (!card) {
+      card = make(of);
+      drawn.set(key, card);
+      cards.append(card.el);
+      moved = true;
+    }
+    moved = card.update(of) || moved;
+  }
+  if (moved) steadyFrom = performance.now() + 500;
+  const above = $(".above", box);
+  const whole = String(!live.unread.length);
+  if (moved || above.dataset.whole !== whole) {
+    above.dataset.whole = whole;
+    above.replaceChildren(...[route.page === "requests" ? aboveRequests(now) : aboveSessions(now)].flat().filter(Boolean));
+  }
+  $(".below", box).replaceChildren(...[
+    lost && h("div", { class: "notice bad" }, h("p", {}, `This may be out of date. ${lost}`)),
+    ...live.unread.map(({ session, why }) => h("div", { class: "notice bad" }, h("p", {}, `${nameOf(session)} did not say what it has waiting (${why}). It may be stopped or stuck.`))),
+  ].filter(Boolean));
+}
+
+const sessionOf = (pid) => live.sessions.find((s) => s.pid === pid);
+const nameOf = (pid) => sessionOf(pid)?.name ?? `Session ${pid}`;
+
+function drawRequests() {
+  drawn.clear();
+  return [h("h1", {}, "Requests"), h("p", { class: "lead" }, "What a sandbox has stopped on until you answer."), h("div", { class: "live" })];
+}
+
+/** What waits, one card per destination of a session and one per program. */
+function parkedCards() {
+  const cards = new Map();
+  for (const request of live.requests) {
+    const to = `${request.host.includes(":") ? `[${request.host}]` : request.host}:${request.port}`;
+    const key = `${request.session}/${to}`;
+    if (!cards.has(key)) cards.set(key, { session: request.session, to, requests: [] });
+    cards.get(key).requests.push(request);
+  }
+  for (const program of live.programs) cards.set(`${program.session}/${program.start}/${program.id}`, { session: program.session, to: program.rules.name ?? program.path, program });
+  return cards;
+}
+const idsOf = (parked) => (parked.program ? [parked.program.id] : parked.requests.map(({ id }) => id));
+
+/** What answering `parked` sends: the ids on screen, and what the session is to remember. */
+function answersTo(parked, hold) {
+  const { program } = parked;
+  if (program) return [{ kind: "program", pid: program.session, start: program.start, id: program.id, remember: hold === "once" ? null : hold }];
+  return parked.requests.map(({ id }) => ({ kind: "request", id, remember: hold !== "once" }));
+}
+
+async function decide(parked, allow, hold, buttons) {
+  if (performance.now() < steadyFrom) return;
+  for (const button of buttons) button.disabled = true;
+  const sent = parked.flatMap((of) => answersTo(of, hold).map((item) => ({ item, about: of.to })));
+  try {
+    const { outcomes } = await call("answer", { allow, parked: sent.map(({ item }) => item) });
+    const missed = [...new Set(outcomes.map(({ why }, i) => why && `${sent[i].about}: ${why}.`).filter(Boolean))];
+    if (missed.length) inform(outcomes.some(({ answered }) => answered) ? "Not everything was answered" : "Nothing was answered", missed);
+    else toast(`${allow ? "Allowed" : "Denied"} ${parked.length === 1 ? parked[0].to : `all ${parked.length}`}`);
+  } catch (e) {
+    inform("The answer did not go through", [e.message]);
+  }
+  for (const button of buttons) button.disabled = false;
+  await listen();
+}
+
+function parkedCard(first) {
+  let parked = first;
+  let hold = "once";
+  const { rules } = first.program ?? {};
+  const holds = first.program
+    ? [["once", "Just this once"], rules.path && ["path", "This file, for the session"], rules.name && ["name", `Any ${rules.name}, for the session`]].filter(Boolean)
+    : [["once", "Just this once"], ["session", "For this session"]];
+  const meaning = () => ({
+    once: parked.program
+      ? holds.length > 1 ? "Answers this start alone. The next one asks again." : "No rule names it alone, so it can only be answered this once."
+      : `Answers ${parked.requests.length === 1 ? "this request" : `these ${parked.requests.length} requests`} alone. The next one asks again.`,
+    session: `Answers every request to ${parked.to} the same way, whatever its method or path, until the session ends. A WebSocket still needs a rule of its own.`,
+    path: `Answers every start of ${rules?.path} the same way until the session ends.`,
+    name: `Answers every program named ${rules?.name} the same way, wherever its file is, until the session ends.`,
+  })[hold];
+  const asked = h("ul", { class: "asked" });
+  const means = h("p", { class: "hint" });
+  const choose = (to) => {
+    hold = to;
+    for (const button of $(".segments", el).children) button.setAttribute("aria-pressed", String(button.dataset.hold === hold));
+    means.textContent = visible(meaning());
+  };
+  const session = sessionOf(first.session);
+  const answer = (allow) => decide([parked], allow, hold, el.querySelectorAll(".row button"));
+  const el = h("section", { class: "parked", "aria-label": first.to },
+    h("h2", { class: "mono" }, first.to),
+    h("p", { class: "where" }, first.program ? "A program wants to start in " : "Asked by ", h("b", {}, nameOf(first.session)), session && [", ", h("span", { class: "mono" }, session.project)]),
+    asked,
+    h("div", { class: "answers" },
+      h("div", { class: "segments", role: "group", "aria-label": "How long the answer holds" }, holds.map(([id, label]) =>
+        h("button", { type: "button", "data-hold": id, "aria-pressed": String(id === hold), onclick: () => choose(id) }, label))),
+      h("div", { class: "row" },
+        h("button", { class: "button", type: "button", onclick: () => answer(false) }, "Deny"),
+        h("button", { class: "button primary", type: "button", onclick: () => answer(true) }, "Allow"))),
+    means);
+  return {
+    el,
+    update(next) {
+      const grew = idsOf(next).some((id) => !idsOf(parked).includes(id));
+      parked = next;
+      asked.replaceChildren(...(next.program
+        ? [h("li", {}, h("code", {}, next.program.path), h("span", {}, `refused in ${next.program.left} s without an answer`))]
+        : next.requests.map((request) => h("li", {},
+            h("code", {}, request.method && `${request.method} `, request.path),
+            h("span", {}, request.count > 1 && `${request.count} times, `, `waiting ${span(request.waiting)}`)))));
+      means.textContent = visible(meaning());
+      return grew;
+    },
+  };
+}
+
+function aboveRequests(now) {
+  if (!now.size) {
+    const at = (section) => linkTo({ kind: "project" }, section);
+    return h("div", { class: "notice" }, h("p", {}, live.unread.length ? "Nothing is waiting in the sessions that answered." : "Nothing is waiting."),
+      h("p", { class: "help" }, "A sandbox asks here once its ", h("a", { href: at("network") }, "network"), " or its ", h("a", { href: at("programs") }, "programs"), " are set to ask you."));
+  }
+  if (now.size === 1) return null;
+  const all = (label, allow) => h("button", { class: "button", type: "button", onclick: (e) => decide([...parkedCards().values()], allow, "once", e.target.parentElement.children) }, label);
+  return h("div", { class: "row" }, all(`Deny all ${now.size}`, false), all(`Allow all ${now.size}, this once`, true));
+}
+
+function drawSessions() {
+  drawn.clear();
+  return [h("h1", {}, "Sessions"), h("p", { class: "lead" }, "The sandboxes running on this machine, of every project."), h("div", { class: "live" })];
+}
+const aboveSessions = (now) => !now.size && h("div", { class: "notice" }, h("p", {}, "No sandbox is running."), h("p", { class: "help" }, "Start one with ", h("code", {}, "sbx run"), " in the folder of a project."));
+
+const VERDICTS = { allow: "Allows", deny: "Refuses", mute: "Leaves out of the log" };
+function sessionCard(session) {
+  const about = { pid: session.pid, start: session.start };
+  const age = h("span", { class: "about" });
+  const asks = h("a", { href: "#/requests", hidden: true });
+  const found = h("div", {}, h("p", { class: "help" }, "Reading what it runs…"));
+  const show = async () => {
+    try {
+      const detail = await call("inside", about);
+      const unread = [...new Set(detail.unread)].join(", ");
+      found.replaceChildren(...[
+        h("h3", {}, "What it runs"),
+        h("pre", { class: "toml diff tree" }, detail.processes.map(({ depth, pid, command }) => h("div", {}, `${"  ".repeat(depth)}${pid}  ${command}`))),
+        detail.deeper > 0 && h("p", { class: "hint" }, `${count(detail.deeper, "process", "processes")} deeper than these.`),
+        h("h3", {}, "Rules given while it runs"),
+        detail.rules.length
+          ? h("ul", { class: "given" }, detail.rules.map(({ about: on, verdict, rule }) => h("li", {}, h("span", {}, `${VERDICTS[verdict]}${on === "programs" ? " the program" : ""}`), h("code", {}, rule))))
+          : !unread && h("p", { class: "help" }, "None. An answer given for the session shows here."),
+        unread && h("p", { class: "help" }, `The session did not say all of them (${unread}).`),
+      ].filter(Boolean));
+    } catch (e) {
+      found.replaceChildren(h("p", {}, e.message));
+    }
+  };
+  const stop = async (e) => {
+    const button = e.target;
+    if (!(await ask(`Stop ${session.name}?`, "It is asked to end, and killed if it is still there after 10 seconds.", "Stop it"))) return;
+    button.disabled = true;
+    try {
+      const { ended } = await call("stop", about);
+      toast({ stopped: `Stopped ${session.name}`, killed: `${session.name} did not end by itself, and was killed`, gone: `${session.name} had already ended` }[ended]);
+    } catch (error) {
+      inform("It was not stopped", [error.message]);
+    }
+    button.disabled = false;
+    await listen();
+  };
+  const el = h("details", { class: "entry", ontoggle: (e) => { if (e.target === el && el.open) show(); } },
+    h("summary", {}, h("b", {}, session.name), asks, age),
+    h("div", { class: "inside" },
+      h("dl", { class: "facts" },
+        h("dt", {}, "Project"), h("dd", { class: "mono" }, session.project),
+        h("dt", {}, "Runs"), h("dd", {}, session.app ? `The app ${session.app}` : session.kind === "shell" ? "A shell" : "A command", session.detached ? ", in the background" : ", in a terminal"),
+        h("dt", {}, "Process"), h("dd", { class: "mono" }, session.pid)),
+      found,
+      h("div", { class: "row end" }, h("button", { class: "button", type: "button", onclick: show }, "Read again"), h("button", { class: "button danger", type: "button", onclick: stop }, "Stop it"))));
+  return {
+    el,
+    update(next) {
+      const waiting = [...parkedCards().values()].filter((of) => of.session === next.pid).length;
+      asks.hidden = !waiting;
+      asks.textContent = `${waiting} waiting`;
+      age.textContent = next.age === null ? "" : `for ${span(next.age)}`;
+      return false;
+    },
+  };
+}
+
 // ---------------------------------------------------------------- finding, choosing, telling
 
 let index;
@@ -1201,6 +1480,8 @@ async function start() {
   project = overview.project;
   drawFrame();
   await drawRoute();
+  listen();
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && token) listen(); });
   addEventListener("hashchange", drawRoute);
   addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k" && token) { e.preventDefault(); if (!$("dialog[open]")) find(); }

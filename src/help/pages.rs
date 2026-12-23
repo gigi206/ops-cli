@@ -1578,7 +1578,7 @@ pub(super) const PAGES: &[Page] = &[
     Page {
         path: &["web"],
         synopsis: "sbx web [--port <port>] [--no-open]",
-        summary: "edit the configuration from a browser on this machine",
+        summary: "configure sandboxes, and answer what they ask, from a browser on this machine",
         options: &[
             (
                 "--port <port>",
@@ -1595,6 +1595,10 @@ pub(super) const PAGES: &[Page] = &[
             written when you save. A project's config is trusted as `sbx trust` does it: over\n\
             contents the page showed, and no others. A credential is written as the reference\n\
             that finds it, and its value is never read.\n\n\
+            The sessions of the machine are listed there too, with what each runs, and can be\n\
+            stopped. What they wait for you to decide, a network request or a program under\n\
+            `mode = \"ask\"`, is allowed or denied for once or for the session. No such answer\n\
+            is written to a file.\n\n\
             The link opens one session, once, within two minutes; Enter in the terminal prints\n\
             another. The page answers the user who started it alone, at that address alone.",
     },

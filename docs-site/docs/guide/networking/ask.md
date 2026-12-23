@@ -69,6 +69,9 @@ blocks inside the cage while it waits for your live decision.
 
 The tool sees the network appear (or a 403) the instant you answer.
 
+The **Requests** page of the [web console](../cli/web#requests) lists the same requests and
+answers them, for once or for the session.
+
 ---
 
 ## Watching live

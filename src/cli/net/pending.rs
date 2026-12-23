@@ -295,17 +295,17 @@ pub(super) fn net_pending_watch(args: &[OsString]) -> ExitCode {
 /// One collapsed group of identical pending requests (same verb, same URL): the representative id
 /// (the lowest seq — the id to answer, which wakes the whole group), how many were collapsed, and the
 /// longest wait (the oldest still parked).
-struct PendingGroup<'a> {
-    seq: u64,
-    request: &'a sandbox::control::PendingRow,
-    count: usize,
-    waiting_secs: u64,
+pub(crate) struct PendingGroup<'a> {
+    pub(crate) seq: u64,
+    pub(crate) request: &'a sandbox::control::PendingRow,
+    pub(crate) count: usize,
+    pub(crate) waiting_secs: u64,
 }
 
 /// Collapse a session's parked requests by verb and URL, preserving first-seen (lowest-seq) order. A
 /// tool that retries one request re-parks it many times; those are a single decision, so the listing
 /// shows one line per request rather than one per connection.
-fn group_pending(rows: &[sandbox::control::PendingRow]) -> Vec<PendingGroup<'_>> {
+pub(crate) fn group_pending(rows: &[sandbox::control::PendingRow]) -> Vec<PendingGroup<'_>> {
     let mut groups: Vec<PendingGroup> = Vec::new();
     for row in rows {
         match groups.iter_mut().find(|g| g.request.is_retried_by(row)) {

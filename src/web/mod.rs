@@ -1,4 +1,5 @@
-//! The web console (`sbx web`): the configuration, edited from a browser on this machine.
+//! The web console (`sbx web`): the configuration, the running sessions and what they wait for a
+//! person to decide, from a browser on this machine.
 //!
 //! It is served by the command a person runs, for as long as it runs, on a loopback port, to that
 //! person alone ([`auth`]). Its page is built in, and loads nothing from anywhere else.
@@ -6,6 +7,7 @@
 mod api;
 mod auth;
 mod http;
+mod live;
 mod reconcile;
 
 use std::io::{BufRead as _, IsTerminal as _};
@@ -26,6 +28,9 @@ const CONNECTIONS_MAX: usize = 32;
 
 /// The stack of a thread that answers: it resolves a whole configuration, as the main thread does.
 const ANSWER_STACK: usize = 8 * 1024 * 1024;
+
+/// The call that exchanges a link's ticket for a session, made by a page that has none yet.
+const SIGN_IN: &str = "session";
 
 /// The files the page is made of, by the path each is asked for at.
 const ASSETS: &[(&str, &str, &[u8])] = &[
@@ -235,7 +240,7 @@ fn route(console: &Console, request: &Request) -> Response {
     if !console.gate.is_own_page(head) || !from_here {
         return Response::refusal(403, "a call is made from the console's own page");
     }
-    if call == "session" {
+    if call == SIGN_IN {
         return open_session(console, &request.body);
     }
     if !console.gate.is_signed_in(head) {
@@ -380,6 +385,14 @@ mod tests {
             status("POST", "/api/document", &[("Authorization", "Bearer x")]),
             401
         );
+    }
+
+    /// The sign-in is answered first, so another call by its name would never be reached: the page
+    /// making it would be told that its session has ended.
+    #[test]
+    fn no_other_call_takes_the_name_of_the_sign_in() {
+        assert!(api::call(SIGN_IN, b"{}", None).is_none());
+        assert!(api::call("overview", b"{}", None).is_some());
     }
 
     /// The page's own policy refuses inline scripts and styles, so markup that has some shows a

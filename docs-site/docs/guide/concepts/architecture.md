@@ -514,6 +514,7 @@ Of the secret sources in the project, a `sops` file is decrypted only as the byt
 | `src/cli/proc.rs`, `src/observe.rs` | the command lines of the cage's processes | `sbx proc ls`, `sbx proc live` |
 | `src/sandbox/inspect.rs`, `src/cli/app.rs`, `src/sandbox/projects.rs` | the app homes and install pools, their tools and their entries | `sbx app show`, `sbx app list`, `sbx projects show` |
 | `src/web/http.rs`, `auth.rs`, `src/sandbox/proxy/wire.rs` | the requests that reach its loopback port, which a cage on `network = "shared"` can make too: past the head and the size of the body, nothing is read of one that carries no session | `sbx web` |
+| `src/web/live.rs`, `src/sandbox/control/`, `src/sandbox/proc_control.rs` | the requests and the programs a session has parked, whose hosts, paths and names the cage chose, and the command lines of its processes | `sbx web`, `sbx net pending`, `sbx proc pending` |
 
 ### In what reads an earlier session's work
 

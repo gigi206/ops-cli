@@ -1,5 +1,5 @@
 ---
-description: "Edit the configuration from a browser on this machine: forms for every setting, the file as it will be written, and the trust review."
+description: "The configuration, the running sessions and the requests that wait for an answer, from a browser on this machine."
 ---
 
 # `sbx web`
@@ -65,6 +65,45 @@ approval. If a file changes between the review and the approval, nothing is appr
 **Save only** writes without approving. If the project was trusted before, a launch then stops until
 its contents are approved again.
 
+## Requests
+
+Under [`[network] mode = "ask"`](../networking/ask) a request the rules do not decide waits for a
+person, and so does a program under [`[proc] mode = "ask"`](../configuration/proc). The **Requests**
+page lists both, for every session of the machine. The top bar and the title of the browser tab
+count them wherever you are in the console.
+
+Each one says which session asks and what for, and is allowed or denied for as long as you choose:
+
+| Choice | What it decides |
+|---|---|
+| **Just this once** | what waits, and nothing after it |
+| **For this session**, for a request | its host and port, any method and path, until the session ends. A [WebSocket](../networking/ask#remembering-vs-persisting-an-answer) still needs a rule of its own |
+| **This file, for the session** | the program at that path, until the session ends |
+| **Any *name*, for the session** | every program of that name, wherever it is, until the session ends |
+
+A request that a tool retried is one line, answered at once with its retries. **Deny all** and
+**Allow all** answer what the page shows, one by one and this once: what arrives after the page was
+drawn stays waiting.
+
+A program is refused when nobody answers in time, and the page counts the seconds left. A request
+waits for as long as [`ask_timeout`](../networking/ask) says.
+
+No answer given here is written to a file. A rule for every launch is added on the **Network** or
+the **Programs** page, or by [`sbx net pending allow --save`](net).
+
+## Sessions
+
+The **Sessions** page lists what [`sbx session ls`](session#ls) lists. A session opens on the
+processes it runs and the rules it was given while it runs, whether from this page or from a
+terminal. **Stop it** does what [`sbx session stop`](session#stop) does, after a confirmation.
+
+A session that was reached and did not say what it has waiting is named as such on both pages, and
+the top bar says that it does not answer. It may be stopped or stuck, and it may have something
+waiting.
+
+The output of a [detached session](session#logs) and the journals of [the network](net) and of
+[the programs](proc#logs) are read from the terminal, and a session is started from there.
+
 ## Who can reach it
 
 A loopback port is open to every program of the machine, so the console checks each request:
@@ -76,7 +115,8 @@ A loopback port is open to every program of the machine, so the console checks e
   open in the same browser cannot use it.
 
 The page loads nothing from the network. A program that already runs as you, outside a sandbox, can
-write your configuration without the console, and the console does not protect against it.
+write your configuration or answer a request without the console, and the console does not protect
+against it.
 
 The connection has to be made on this machine and by your user. A relay that opens it as another
 user, root included, is refused.
@@ -84,5 +124,7 @@ user, root included, is refused.
 ## See also
 
 - [`sbx config`](config): the same settings from the terminal.
+- [Ask mode](../networking/ask), [`sbx proc pending`](proc#pending) and [`sbx session`](session): the
+  same answers and the same sessions, from the terminal.
 - [`sbx trust`](trust) and [the trust gate](../concepts/trust): what approving a project means.
 - [Configuration overview](../configuration/): the layers, and every field.

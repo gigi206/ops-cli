@@ -476,8 +476,17 @@ pub(crate) struct OverlayRule {
 /// This answer has no ceiling of its own: the overlay holds every rule the host loaded into it, as
 /// many as were loaded, so any bound would be one a real listing could run past.
 pub(crate) fn read_overlay_rules(socket: &Path) -> io::Result<Vec<OverlayRule>> {
+    read_overlay_rules_within(socket, QUERY_TIMEOUT)
+}
+
+/// [`read_overlay_rules`] with the session given `timeout` to answer, for a caller that must not
+/// wait as long on a slow one.
+pub(crate) fn read_overlay_rules_within(
+    socket: &Path,
+    timeout: Duration,
+) -> io::Result<Vec<OverlayRule>> {
     let mut out = Vec::new();
-    for line in read_within(socket, "RULES", QUERY_TIMEOUT, u64::MAX)? {
+    for line in read_within(socket, "RULES", timeout, u64::MAX)? {
         if let Some(rest) = line.strip_prefix("rule allow ") {
             out.push(OverlayRule {
                 verdict: "allow",

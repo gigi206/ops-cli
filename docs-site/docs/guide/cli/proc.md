@@ -212,6 +212,9 @@ sbx proc pending
 sbx proc pending deny 12345.4211      # refuse it (EPERM)
 ```
 
+The **Requests** page of the [web console](web#requests) lists and answers the same `execve`s, and
+can have the session remember the answer.
+
 A parked `execve` that is not decided within the ask timeout is auto-denied (fail-closed), so a
 process tree never hangs indefinitely on a stalled decision. Because a coding agent spawns
 constantly, `ask` is meant to run against a populated `allow` list: see

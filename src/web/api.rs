@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
 use super::http::Response;
-use super::reconcile;
+use super::{live, reconcile};
 use crate::cli::config::LaunchRefusals;
 use crate::cli::trust::{Review, Shown, line_diff};
 use crate::config::manage::{self, ManageError};
@@ -25,7 +25,7 @@ use crate::trust::{self, ConfigRead, TrustState};
 use crate::{config, diag};
 
 /// What a call answers with: a document for the page, or the refusal it shows.
-type Answer = Result<Json, Response>;
+pub(super) type Answer = Result<Json, Response>;
 
 /// The config file a call is about.
 #[derive(Debug, Clone, Deserialize)]
@@ -211,7 +211,7 @@ fn state_word(state: TrustState) -> &'static str {
 }
 
 /// `path` as the page shows it.
-fn shown(path: &Path) -> String {
+pub(super) fn shown(path: &Path) -> String {
     diag::visible_path(path)
 }
 
@@ -352,9 +352,27 @@ pub(super) fn call(name: &str, body: &[u8], data_dir: Option<&Path>) -> Option<R
         "approve" => read(body).and_then(|args| approve(&args)),
         "revoke" => read(body).and_then(|args| revoke(&args)),
         "effective" => read(body).and_then(|args| effective(&args)),
+        "live" => sessions_dir(data_dir).and_then(live::now),
+        "inside" => on_sessions(body, data_dir, live::inside),
+        "stop" => on_sessions(body, data_dir, live::stop),
+        "answer" => on_sessions(body, data_dir, live::answer),
         _ => return None,
     };
     Some(answer.map_or_else(|refused| refused, |value| Response::json(200, &value)))
+}
+
+/// The directory the sessions of this machine are recorded in, for the calls about them.
+fn sessions_dir(data_dir: Option<&Path>) -> Result<&Path, Response> {
+    data_dir.ok_or_else(|| Response::refusal(500, "no directory was found to keep sessions in"))
+}
+
+/// Answer a call about the sessions with `made`, given its arguments.
+fn on_sessions<T: for<'a> Deserialize<'a>>(
+    body: &[u8],
+    data_dir: Option<&Path>,
+    made: impl FnOnce(&Path, &T) -> Answer,
+) -> Answer {
+    made(sessions_dir(data_dir)?, &read(body)?)
 }
 
 /// Where the page starts: the project it is on, the ones sbx has launched, and what the global

@@ -923,7 +923,17 @@ fn send_remember(data_dir: &Path, pid: u32, verb: &str, rule: &str) -> io::Resul
 /// Query a session's live manual rules (`RULES`) — the runtime rules added by `--session` answers.
 /// A connect error (the session is gone) propagates so the caller can skip it.
 pub(crate) fn query_manual(data_dir: &Path, pid: u32) -> io::Result<Vec<ManualRuleRow>> {
-    let stream = connect(&control_socket(data_dir, pid), Duration::from_secs(10))?;
+    query_manual_within(data_dir, pid, Duration::from_secs(10))
+}
+
+/// [`query_manual`] with the session given `timeout` to answer, for a caller that must not wait as
+/// long on a slow one.
+pub(crate) fn query_manual_within(
+    data_dir: &Path,
+    pid: u32,
+    timeout: Duration,
+) -> io::Result<Vec<ManualRuleRow>> {
+    let stream = connect(&control_socket(data_dir, pid), timeout)?;
     (&stream).write_all(b"RULES\n")?;
     (&stream).flush()?;
     let mut rules = Vec::new();
