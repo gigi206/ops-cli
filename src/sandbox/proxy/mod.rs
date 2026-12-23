@@ -2219,21 +2219,25 @@ fn pump_to_eof<R: Read, W: Write>(r: &mut R, w: &mut W) -> io::Result<()> {
 /// **body**; a secret reflected in a response *header* is masked by [`relay_response_head`] under
 /// the same decision, since the head is relayed before this runs.
 ///
-/// Streaming-safe **without delaying the stream**: what is held back after each read is the longest
-/// suffix of the window that is a proper prefix of some needle (see [`needle_prefix_suffix`]), which
-/// is exactly the run that could still turn out to be the start of a secret the next read completes.
-/// Every emitted byte was therefore scanned in a window that held everything a needle covering it
-/// could need, and same-length replacement never shifts a position, so re-scanning the carry is
-/// harmless. Memory stays bounded at `carry + one read`.
+/// Streaming-safe: what is held back after each read is the end of the window a secret the next
+/// read completes could begin in (see [`held_back`]). Every emitted byte was therefore scanned in a
+/// window that held everything a needle covering it could need, and same-length replacement never
+/// shifts a position, so re-scanning the carry is harmless. Memory stays bounded at
+/// `carry + one read`.
 ///
-/// Holding a *fixed* `max_needle_len - 1` bytes instead would be equally safe and would stall the
-/// response this proxy exists to carry. A streaming completion arrives as small server-sent events,
-/// and an event that does not end in a needle prefix (they end `\n\n`) would still be held: the cage
-/// would see each event only once the *next* one arrived, and the last event before an idle gap not
-/// at all until the gap ended. The HTTP/2 twin, `relay_body_redacting` in `h2mitm.rs`, refuses to
-/// carry bytes across frames at all for a stronger form of the same reason, an interactive RPC
-/// deadlocking rather than lagging; that plane accepts a split secret as the residual, and this one
-/// does not have to.
+/// **How much is held never depends on what a secret says**, because the cage sees it: each write
+/// here is a TLS record on its connection, and a record's length crosses in the clear. Holding only
+/// the bytes that spell the beginning of a needle would be the least a scan can do, and would tell
+/// a cage that can place text in a response how much of a guess is right, one character at a time.
+/// The `needles` here are every secret of the launch, those of other hosts included.
+///
+/// Holding a *fixed* number of bytes instead would keep that quiet and would stall the response
+/// this proxy exists to carry. A streaming completion arrives as small server-sent events, and the
+/// cage would see each one whole only once the *next* had arrived. An event ends on a line ending,
+/// which no credential contains, so nothing is held past one. The HTTP/2 twin,
+/// `relay_body_redacting` in `h2mitm.rs`, refuses to carry bytes across frames at all for a
+/// stronger form of the same reason, an interactive RPC deadlocking rather than lagging; that plane
+/// accepts a split secret as the residual, and this one does not have to.
 ///
 /// A backstop, not a wall (see the module doc): a re-encoded, compressed, or framing-split value
 /// evades the byte match. The load-bearing boundary remains the empty netns plus the allowlist; this
@@ -2243,15 +2247,23 @@ fn pump_redacting<R: Read, W: Write>(
     w: &mut W,
     needles: &[SecretNeedle],
 ) -> io::Result<()> {
-    let max_len = needles
+    // Rounded up, so that the most ever held says no more of the longest secret than its order of
+    // size.
+    let most = needles
         .iter()
         .map(|n| n.as_bytes().len())
         .max()
-        .unwrap_or(0);
+        .map_or(0, usize::next_power_of_two);
+    // A credential is one line: it is refused at resolution with a control character in it, and one
+    // learned from a header holds none. A needle's type does not say so, and one that spans lines
+    // is not finished with at the end of a line.
+    let one_line = !needles
+        .iter()
+        .any(|n| memchr::memchr2(b'\r', b'\n', n.as_bytes()).is_some());
     // One window, reused for the whole stream: the carry sits at its head and each read is appended
     // behind it, so a body of any length costs the two allocations below and no more. Draining the
-    // emitted prefix shifts only the carry, which is shorter than the longest needle.
-    let mut window: Vec<u8> = Vec::with_capacity(max_len.saturating_sub(1) + RELAY_CHUNK);
+    // emitted prefix shifts only the carry, which is `most` bytes at the longest.
+    let mut window: Vec<u8> = Vec::with_capacity(most + RELAY_CHUNK);
     let mut buf = vec![0u8; RELAY_CHUNK];
     loop {
         let n = match r.read(&mut buf) {
@@ -2264,9 +2276,8 @@ fn pump_redacting<R: Read, W: Write>(
         };
         window.extend_from_slice(&buf[..n]);
         redact_in_place(&mut window, needles);
-        // Hold back only what could still become a secret: the tail that spells the start of one.
-        // Everything before it is finished with, whatever the next read brings.
-        let split = window.len() - needle_prefix_suffix(&window, needles);
+        // Everything before what is held is finished with, whatever the next read brings.
+        let split = window.len() - held_back(&window, most, one_line);
         w.write_all(&window[..split])?;
         window.drain(..split);
     }
@@ -2276,12 +2287,27 @@ fn pump_redacting<R: Read, W: Write>(
     Ok(())
 }
 
+/// How many bytes at the end of `window` [`pump_redacting`] keeps for the next read: the last
+/// `most`, or, where every needle is `one_line`, those of them after the last line ending.
+///
+/// Decided by the response and by two facts about the launch's secrets, the order of size of the
+/// longest and whether they are single lines, and never by what one says: the caller's writes are
+/// visible to the cage. `most` is at least the length of the longest needle, so a needle the window
+/// holds only the beginning of begins inside what is kept.
+fn held_back(window: &[u8], most: usize, one_line: bool) -> usize {
+    let tail = &window[window.len().saturating_sub(most)..];
+    match memchr::memrchr2(b'\r', b'\n', tail) {
+        Some(end) if one_line => tail.len() - (end + 1),
+        _ => tail.len(),
+    }
+}
+
 /// The length of the longest suffix of `window` that is a **proper prefix** of some needle.
 ///
-/// This is what a streaming scan must hold back, and no more: a suffix that spells the beginning of
-/// a needle may turn out to be that needle once the next read arrives, while a suffix that spells no
-/// beginning cannot become one however the stream continues. Ordinary traffic ends in neither, so
-/// the usual answer is zero and the stream is passed through untouched.
+/// This is what a record cut short may still hold of a secret, and no more: a suffix that spells
+/// the beginning of a needle may be that needle, cut, while a suffix that spells no beginning is
+/// part of none. It depends on what the needles say, so it decides nothing the cage can observe: a
+/// relayed response is cut by [`held_back`] instead.
 ///
 /// A needle already complete inside the window was masked before this is asked, so the suffix
 /// considered here is only ever an incomplete one.
@@ -2316,10 +2342,9 @@ pub(crate) fn redact_record_in_place(buf: &mut [u8], needles: &[SecretNeedle], h
 
 /// [`redact_record_in_place`] for a record cut short at a size cap. A needle the cut went through
 /// left only its beginning at the end of `buf`, where no search for the whole needle finds it, so
-/// that beginning is masked as well, at equal length and however short: it is what a streaming scan
-/// holds back for the same reason ([`needle_prefix_suffix`]), and the record is marked cut there
-/// already. The needles are those that mask the record of an exchange with `host`, as for a whole
-/// value.
+/// that beginning is masked as well, at equal length and however short ([`needle_prefix_suffix`]),
+/// and the record is marked cut there already. The needles are those that mask the record of an
+/// exchange with `host`, as for a whole value.
 pub(crate) fn redact_cut_record_in_place(buf: &mut [u8], needles: &[SecretNeedle], host: &str) {
     redact_record_in_place(buf, needles, host);
     let begun = needle_prefix_suffix(buf, needles.iter().filter(|n| n.masks_record_for(host)));

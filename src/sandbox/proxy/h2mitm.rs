@@ -1274,9 +1274,9 @@ fn strip_trailers(trailers: http::HeaderMap, injected: Option<&[String]>) -> htt
 /// latency and the tail is always released by the next read or by the end of the body. On HTTP/2 the
 /// client may have to act on a complete response message before it sends its next request (gRPC
 /// reflection, any client-streaming or bidirectional RPC), and there the tail is released by a next
-/// frame that will never be sent: a stall with no end. Holding only what *begins* a needle, as the
-/// other plane does, does not make that safe either — a frame ends on some needle's first byte often
-/// enough that the stall would be a live risk rather than a corner.
+/// frame that will never be sent: a stall with no end. Holding nothing past a line ending, as the
+/// other plane does, does not make that safe either: a gRPC message is binary, and ends on one only
+/// by accident.
 ///
 /// The residual is therefore a secret split across two DATA frames (a 16 KiB boundary), which is
 /// then not masked — rare, and the same best-effort class as the gzip-compressed-body limit; the

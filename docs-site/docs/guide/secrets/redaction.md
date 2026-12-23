@@ -105,10 +105,16 @@ response back, replacing it with an **equal-length run of `*`**:
 - **equal-length**: the `*` run is the same byte length as the secret, so
   `Content-Length`/chunked framing stays intact and `*` never introduces a
   `CR`/`LF`;
-- **streaming-safe on HTTP/1.1**: the proxy carries the trailing bytes of each
-  chunk so a value straddling two reads is still caught. On HTTP/2 each DATA frame
-  is masked on its own and relayed whole, so a value split across two frames is
-  not masked.
+- **streaming-safe on HTTP/1.1**: the proxy holds back the end of a line still
+  open, up to the size of the longest secret, so a value straddling two reads is
+  still caught. A stream whose events end on a line ending, as server-sent events
+  do, is not delayed. On HTTP/2 each DATA frame is masked on its own and relayed
+  whole, so a value split across two frames is not masked;
+- **silent about what it looks for**: how much is held back is decided by the
+  response, never by what a secret says. The cage sees the size of every piece
+  that reaches it, so holding only what looks like the beginning of a secret would
+  let it test guesses at one. What the sizes can still show is the order of size
+  of the longest secret.
 
 ### Scoped to injection-target responses only
 
