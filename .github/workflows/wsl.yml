@@ -41,6 +41,7 @@ on:
       - .github/actions/build-static-sbx/**
       - src/**
       - proc-shim/**
+      - .cargo/**
       - Cargo.toml
       - Cargo.lock
       - build.rs

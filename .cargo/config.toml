@@ -1,0 +1,5 @@
+# Seed the random generator of `aws-lc` from the kernel's `getrandom`. Its default seed is timing
+# noise the process collects from the processor itself, some 25 ms of work that every launch would
+# wait for.
+[env]
+AWS_LC_SYS_NO_JITTER_ENTROPY = "1"

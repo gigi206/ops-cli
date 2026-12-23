@@ -23,7 +23,7 @@
 //! hands it the fingerprint it pinned, and the key material is bound to that fingerprint **before**
 //! the key reaches the verifier, so a successful verification under the wrong key is not reachable.
 
-use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_2048_8192_SHA512};
+use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_2048_8192_SHA512};
 
 /// A v4 OpenPGP fingerprint: the 20 bytes that name a key, and the only trust anchor this module
 /// takes. Rendered as the uppercase hex a vendor publishes.
@@ -36,7 +36,7 @@ pub(crate) fn hex(fpr: &Fingerprint) -> String {
     crate::plugins::catalogue::to_hex(fpr).to_uppercase()
 }
 
-/// The RSA public key this module verifies with: the two components `ring` needs, plus the
+/// The RSA public key this module verifies with: the two components `aws-lc-rs` needs, plus the
 /// fingerprint they hash to. Built only by [`parse_public_key`], so a value of this type has always
 /// had its fingerprint derived from the very bytes that carry `n` and `e`.
 pub(crate) struct PublicKey {
@@ -198,7 +198,7 @@ fn mpi(body: &[u8], at: usize) -> Result<(&[u8], usize), String> {
     Ok((value, at + 2 + len))
 }
 
-/// Parse an armored RSA public key into the components `ring` verifies with, deriving its
+/// Parse an armored RSA public key into the components `aws-lc-rs` verifies with, deriving its
 /// fingerprint from the packet body as OpenPGP defines it: `SHA-1` over `0x99`, the two-byte body
 /// length, and the body. SHA-1 is used here because the v4 fingerprint **is** that construction —
 /// it names a key, it does not attest anything, and the signature is what carries the security.
@@ -227,10 +227,10 @@ pub(crate) fn parse_public_key(armored: &str) -> Result<PublicKey, String> {
     if end != body.len() {
         return Err("the public-key packet carries bytes past its RSA exponent".to_string());
     }
-    // SHA-1 is reached for through `ring`'s legacy handle rather than a new dependency: the v4
+    // SHA-1 is reached for through `aws-lc-rs`'s legacy handle rather than a new dependency: the v4
     // fingerprint *is* this construction, it names a key rather than attesting anything, and the
     // signature verified above it is what carries the security.
-    let mut h = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
+    let mut h = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY);
     h.update(&[0x99]);
     h.update(
         &u16::try_from(body.len())
@@ -398,7 +398,7 @@ fn parse_signature(bytes: &[u8], pinned: &Fingerprint, form: Form) -> Result<Sig
         *body.get(at + 1).ok_or("truncated signature packet")?,
     ]) as usize;
     // Past the unhashed subpackets and the two-byte digest prefix lies the signature MPI. The
-    // prefix is a transmission check the verifier does not need: `ring` recomputes the digest.
+    // prefix is a transmission check the verifier does not need: `aws-lc-rs` recomputes the digest.
     let (value, end) = mpi(body, at + 2 + unhashed_len + 2)?;
     // An RSA signature packet ends with its MPI. Bytes after it are no shape a signer emits, and
     // they are covered by nothing the verification hashes, so they are refused rather than carried.
@@ -477,7 +477,7 @@ fn verify(
     } else {
         &RSA_PKCS1_2048_8192_SHA256
     };
-    ring::signature::RsaPublicKeyComponents {
+    aws_lc_rs::signature::RsaPublicKeyComponents {
         n: key.modulus.as_slice(),
         e: key.exponent.as_slice(),
     }

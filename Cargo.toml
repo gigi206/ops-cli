@@ -35,19 +35,23 @@ bundled-bwrap = []
 # supplies the timers.
 async-channel = "2"
 async-io = "2"
+# The cryptography behind the egress proxy's TLS (`rustls`, `tokio-rustls` and `rcgen` below are
+# built on it too), the signatures of plugin stores and of OpenPGP files, and random tokens. It
+# offers post-quantum key exchange, so a connection that has it keeps it across the proxy.
+# `.cargo/config.toml` sets how its C sources are built.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 # The egress proxy's HTTP/2 (gRPC) man-in-the-middle path. `h2` is tokio-based, so a designated
 # `[network] http2` host is handled on a per-connection current-thread tokio runtime confined to the
 # h2 branch — the synchronous HTTP/1.1 path is untouched. `tokio-rustls` reuses the project's rustls
-# 0.23 (ring) stack; `http`/`bytes` are the header-map + DATA-chunk types `h2` exposes.
+# 0.23 stack; `http`/`bytes` are the header-map + DATA-chunk types `h2` exposes.
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await-macro"] }
 h2 = "0.4"
 http = "1"
 libc = "0.2"
-rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "crypto"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }
 regex = "1"
-ring = "0.17"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 seccompiler = "0.5"
 sha2 = "0.11"
 serde = { version = "1", features = ["derive"] }
@@ -59,7 +63,7 @@ tar = { version = "0.4", default-features = false }
 toml = "1"
 toml_edit = "0.25"
 tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "macros"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 webpki-roots = "1"
 zbus = { version = "6", default-features = false, features = ["default-rt", "proxy", "service"] }
 # Raw DEFLATE, for reading a `permessage-deflate` WebSocket in the traffic capture: those

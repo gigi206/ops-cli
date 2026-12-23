@@ -56,7 +56,7 @@
       "description": "The TLS and hashing stack backs the egress proxy's certificates and the trust gate's digests. A major here is a review, not a merge: surface it on the dashboard rather than opening a pull request.",
       "matchManagers": ["cargo"],
       "matchPackageNames": [
-        "ring",
+        "aws-lc-rs",
         "rustls",
         "tokio-rustls",
         "rcgen",

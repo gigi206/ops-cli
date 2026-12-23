@@ -28,7 +28,7 @@ use rustls::{
 /// up a process-wide default, so none of them depends on an install having run first.
 fn provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
-    Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())))
+    Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider())))
 }
 
 /// The TLS versions rustls enables by default, on a builder that already holds [`provider`].
@@ -308,6 +308,39 @@ mod tests {
         let _ = server_tls(ca);
         let _ = client_tls(RootCertStore::empty());
         assert!(CryptoProvider::get_default().is_none());
+    }
+
+    /// A tool and an upstream that support the post-quantum hybrid get it from the proxy: its two
+    /// configurations, set against each other, agree on that group.
+    #[test]
+    fn both_sides_of_the_proxy_agree_on_a_post_quantum_key_exchange() {
+        let ca = Arc::new(Ca::ephemeral().unwrap());
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.ca_cert_der()).unwrap();
+        let name = upstream_server_name("hybrid.example.com").unwrap();
+        let mut client = rustls::ClientConnection::new(Arc::new(client_tls(roots)), name).unwrap();
+        let mut server = rustls::ServerConnection::new(Arc::new(server_tls(ca))).unwrap();
+        while client.is_handshaking() || server.is_handshaking() {
+            let mut wire = Vec::new();
+            client.write_tls(&mut wire).unwrap();
+            server.read_tls(&mut wire.as_slice()).unwrap();
+            server.process_new_packets().unwrap();
+            wire.clear();
+            server.write_tls(&mut wire).unwrap();
+            client.read_tls(&mut wire.as_slice()).unwrap();
+            client.process_new_packets().unwrap();
+        }
+        let hybrid = Some(rustls::NamedGroup::X25519MLKEM768);
+        let agreed = |group: Option<&dyn rustls::crypto::SupportedKxGroup>| group.map(|g| g.name());
+        assert_eq!(agreed(client.negotiated_key_exchange_group()), hybrid);
+        assert_eq!(agreed(server.negotiated_key_exchange_group()), hybrid);
+    }
+
+    /// The random generator is built to seed itself from `getrandom`: `.cargo/config.toml` reaches
+    /// every build made in this tree, the crate that compiles it included.
+    #[test]
+    fn the_random_generator_is_built_without_its_timing_seed() {
+        assert_eq!(option_env!("AWS_LC_SYS_NO_JITTER_ENTROPY"), Some("1"));
     }
 
     #[test]

@@ -661,6 +661,10 @@ read, so an authority you added there (a company CA, for example) is refused too
 cage-only CA lets the proxy inspect the request, but the connection to the real world is
 still fully validated: the MITM adds inspection without weakening the chain.
 
+The key exchange is not weakened either. On both sides, toward the tool and toward the
+upstream, the proxy prefers the post-quantum hybrid `X25519MLKEM768` and uses it whenever
+the peer supports it.
+
 ### Credential injection and redaction
 
 Because the L7 path decrypts the request, it is also where a

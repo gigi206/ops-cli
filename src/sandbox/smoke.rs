@@ -301,9 +301,9 @@ struct ScratchDir(PathBuf);
 
 impl ScratchDir {
     fn new() -> io::Result<Self> {
-        use ring::rand::SecureRandom;
+        use aws_lc_rs::rand::SecureRandom;
         let mut bytes = [0u8; 3];
-        ring::rand::SystemRandom::new()
+        aws_lc_rs::rand::SystemRandom::new()
             .fill(&mut bytes)
             .map_err(|_| io::Error::other("no system randomness for the probe scratch name"))?;
         let suffix: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
