@@ -130,6 +130,7 @@ plausibly runs.
 | `[exec.git] spawn = []` | that is what having no section already means |
 | `[exec."git*"]` | a caller is one executable, so two patterns matching it would both claim it |
 | `spawn = ["git*"]`, on the task or in a section | an entry with no `/` is looked up as a name, as it is written, so no program answers to it. Write the pattern as a path, `/nix/store/*/bin/git*` |
+| `spawn = ["."]` or `spawn = [".."]`, on the task or in a section | it is a directory, and the list names programs |
 | `spawn = { git = [...] }` or `spawn = ["git", { ssh = [...] }]` | the per-parent graph: parsed only to be refused by name, since the filter governs the whole tree at any depth |
 
 Each costs the whole task, so `sbx config set` and `sbx config add` refuse to write one, with the

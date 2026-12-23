@@ -679,6 +679,11 @@ fn spawn_names(faults: &mut Vec<String>, whose: &str, entries: Vec<String>) -> V
                  it is written, so no program answers to this one and the task could never run. \
                  Name the program, or write the pattern as a path, such as `/nix/store/*/bin/git`."
             ));
+        } else if matches!(trimmed, "." | "..") {
+            faults.push(format!(
+                "{whose} lists `{trimmed}`, which is a directory and not a program, so the task \
+                 could never run. Name the program, or write its path."
+            ));
         }
     }
     entries
@@ -2503,6 +2508,26 @@ mod tests {
             .into_iter()
             .collect();
         validate(raw).expect("a pattern written as a path is one the list may hold");
+    }
+
+    /// A `spawn` list names programs, and a bare `.` or `..` is a directory wherever it is looked
+    /// up. It is refused in the task's own list and in a node's; every place that takes one is
+    /// reported together.
+    #[test]
+    fn a_directory_is_no_program_a_spawn_list_may_name() {
+        let mut taken = Vec::new();
+        for (own, nodes) in [(".", "ssh"), ("..", "ssh"), ("git", "."), ("git", " .. ")] {
+            let mut raw = raw_task();
+            raw.spawn = Some(spawn_names(&["git", own]));
+            raw.exec = [("git".to_string(), node(&[nodes]))].into_iter().collect();
+            if !validate(raw).is_err_and(|e| e.contains("a directory and not a program")) {
+                taken.push((own, nodes));
+            }
+        }
+        assert!(taken.is_empty(), "taken: {taken:?}");
+        let mut raw = raw_task();
+        raw.spawn = Some(spawn_names(&[".git", "..x"]));
+        validate(raw).expect("a name that opens on a dot is still a name");
     }
 
     // What the command may run is `spawn`. A node for the command itself would be the other half of

@@ -11644,7 +11644,7 @@ mod tests {
             (
                 &layer,
                 format!(
-                    "{task}spawn = [\"*\", \"**\", \"l*\"]\nnetwork = [\"b1!!\", \"b2!!\"]\n\
+                    "{task}spawn = [\"*\", \"**\", \"l*\", \".\"]\nnetwork = [\"b1!!\", \"b2!!\"]\n\
                      packages = [\"nix:a\", \"nix:b\"]\nunmask = [\"../a\", \"../b\"]\n\
                      env_allow = [\"A B\", \"C D\"]\nenv = {{ \"E F\" = \"1\" }}\nallow = []\n\
                      [task.t.params]\nx = \"[\"\ny = \"[\"\n"
@@ -11653,6 +11653,7 @@ mod tests {
                     ("rm", "task.t.spawn", "*"),
                     ("rm", "task.t.spawn", "**"),
                     ("rm", "task.t.spawn", "l*"),
+                    ("rm", "task.t.spawn", "."),
                     ("rm", "task.t.network", "b1!!"),
                     ("rm", "task.t.network", "b2!!"),
                     ("rm", "task.t.packages", "nix:a"),
@@ -12262,6 +12263,8 @@ mod tests {
             ("spawn", "[\"**\"]"),
             ("spawn", "[\"ls\", \"l*\"]"),
             ("exec.ls.spawn", "[\"c?t\"]"),
+            ("spawn", "[\"ls\", \".\"]"),
+            ("exec.ls.spawn", "[\"..\"]"),
             ("spawn", "[\"cat\"]"),
             ("spawn", "[\"\"]"),
             ("cmd", "[\"ls\"]"),

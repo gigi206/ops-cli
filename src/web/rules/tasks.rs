@@ -147,13 +147,6 @@ fn started(text: &str, caller: Option<&str>) -> Json {
         return fault(text, "not saved", &format!("sbx does not save it: {why}."));
     }
     let entry = text.trim();
-    if matches!(entry, "." | "..") {
-        return fault(
-            text,
-            "stops the task",
-            "No program has this name. The task does not run while the list holds this entry.",
-        );
-    }
     let rule = ProcRule::new(entry);
     if rule.pattern().is_empty() {
         return fault(text, "matches nothing", "No program has this path.");
@@ -497,8 +490,8 @@ mod tests {
         for (entry, gist) in [
             ("git*", "not saved"),
             ("ld?", "not saved"),
-            (".", "stops the task"),
-            ("..", "stops the task"),
+            (".", "not saved"),
+            ("..", "not saved"),
             ("./", "matches nothing"),
             ("*", "not saved"),
             ("**", "not saved"),
