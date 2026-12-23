@@ -213,6 +213,16 @@ pub(super) fn inspect_framing(
             detail: super::CONTROL_BYTE_DETAIL,
         });
     }
+    // The one control byte a field value may carry, and a request line may not: a recipient is free
+    // to split the line on any blank (RFC 9112 3), and one that does ends the method or the target at
+    // the tab this proxy read as a byte of it.
+    if head.request_line.contains('\t') {
+        return Err(FramingRefusal {
+            reason: "bad-request:control-char",
+            detail: "the request line carries a tab, which another parser could read as the end of \
+                     the method or of the target, so it is refused rather than forwarded",
+        });
+    }
     // Counted before the first value is read, on the same terms as `Content-Length` and `Host`
     // below. RFC 9112 6.1 has a sender apply the chunked coding at most once, so two of these
     // headers is a framing the request states twice and this proxy would answer from one of them.
@@ -291,9 +301,10 @@ fn content_length(value: &str) -> Option<u64> {
 ///
 /// Split on **SP**, never on Unicode whitespace, and that distinction is the whole guard:
 /// `split_whitespace` ends a token at U+00A0, U+0085, U+1680, U+2000‥U+200A, U+2028/9, U+202F,
-/// U+205F, U+3000 — and at HTAB, which [`head_carries_control_byte`] deliberately permits. An origin
-/// server treats every one of those as ordinary request-target bytes, because it splits the line on
-/// SP alone.
+/// U+205F and U+3000, which an origin server treats as ordinary request-target bytes: it splits the
+/// line on SP, or on the ASCII blanks, and never on those. HTAB is the byte servers read
+/// differently, so a line carrying one is refused by [`inspect_framing`] rather than split either
+/// way.
 ///
 /// That matters here and not in most proxies because the tunneled and WebSocket-upgrade planes
 /// forward the client's request line **verbatim**: [`reserialize_request`] copies
@@ -1927,12 +1938,11 @@ mod tests {
     /// short here at a byte the origin reads as ordinary is a smuggling desync straight past the
     /// allowlist. Each character below ends a token for `split_whitespace` and for nothing else;
     /// under it the target read out was `/v1/public`, while the origin — splitting on SP, then
-    /// normalising `..` — fetched `/admin`. HTAB is in the list because
-    /// `head_carries_control_byte` deliberately allows it, so it was reachable through a head that
-    /// passed every other guard.
+    /// normalising `..` — fetched `/admin`. HTAB is not one of them: servers read it differently, so
+    /// [`inspect_framing`] refuses the line.
     #[test]
     fn a_request_target_is_not_cut_short_at_unicode_whitespace() {
-        for sep in ['\u{a0}', '\t', '\u{2000}', '\u{3000}', '\u{205f}', '\u{85}'] {
+        for sep in ['\u{a0}', '\u{2000}', '\u{3000}', '\u{205f}', '\u{85}'] {
             let line = format!("GET /v1/public{sep}/../../admin HTTP/1.1");
             let head = Head {
                 request_line: line.clone(),
@@ -1949,6 +1959,33 @@ mod tests {
                  request does not go to"
             );
         }
+    }
+
+    /// A tab in the request line is refused, since a server that splits the line on any blank ends
+    /// the method or the target there. In a field value it is an ordinary byte.
+    #[test]
+    fn a_tab_is_refused_in_the_request_line_alone() {
+        let framing = |line: &str, value: &str| {
+            let head = Head {
+                request_line: line.to_string(),
+                headers: vec![("X-Note".to_string(), value.to_string())],
+            };
+            inspect_framing(&head, true)
+                .map(|_| ())
+                .map_err(|r| r.reason)
+        };
+        for line in [
+            "GET /admin\t HTTP/1.1",
+            "DELETE\t /v1/x HTTP/1.1",
+            "GET /v1/public/..\t HTTP/1.1",
+        ] {
+            assert_eq!(
+                framing(line, "v"),
+                Err("bad-request:control-char"),
+                "{line:?}"
+            );
+        }
+        assert_eq!(framing("GET /admin HTTP/1.1", "a\tb"), Ok(()));
     }
 
     /// A line no two parsers would agree on is refused outright, rather than read as its first three

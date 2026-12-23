@@ -13324,6 +13324,40 @@ fn a_request_head_carrying_a_control_byte_is_refused_on_every_plane() {
     )
     .unwrap();
     refused(&resp, "the absolute-form https plane");
+
+    // 4. A tab, which a field value may carry, in the request line: after the target, then after
+    //    the method, on each plane.
+    for (method, path) in [("GET", "/p\t"), ("GET\t", "/p")] {
+        let ctx = |rule: &str| {
+            let ctx = ProxyCtx::new(Arc::new(Ca::ephemeral().unwrap()), policy(&[rule])).unwrap();
+            Arc::new(ctx.with_resolver(refuser()))
+        };
+        let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
+        let der = proxy_ca.ca_cert_der();
+        let tunnelled = ProxyCtx::new(proxy_ca, policy(&["host.test:*"]))
+            .unwrap()
+            .with_resolver(refuser());
+        let head = format!("{method} {path} HTTP/1.1\r\nHost: host.test\r\n\r\n");
+        let resp = through_proxy(
+            Arc::new(tunnelled),
+            der,
+            "host.test",
+            "host.test",
+            443,
+            head.as_bytes(),
+        )
+        .unwrap();
+        refused(&resp, "a tab on the tunnelled plane");
+        for (rule, url) in [
+            ("http://upstream.test:*", "http://upstream.test"),
+            ("host.test:*", "https://host.test:443"),
+        ] {
+            let host = url.split('/').nth(2).unwrap();
+            let head = format!("{method} {url}{path} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            let resp = through_cleartext(ctx(rule), head.as_bytes()).unwrap();
+            refused(&resp, url);
+        }
+    }
 }
 
 /// A body too large to hold is refused **permanently**, at every declared size — including the sizes

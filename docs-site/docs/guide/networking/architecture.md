@@ -325,7 +325,9 @@ which is what makes the proxy's own reading of it the one the upstream sees. For
 hold, no header may carry a byte a different parser would break a line on, so a control
 byte in a request line, a header name or a header value is refused as
 `bad-request:control-char`. The rule is the one HTTP/2 enforces by construction: a byte
-must be a tab, visible ASCII, or above ASCII. Without it a single carriage return inside
+must be visible ASCII, above ASCII, or, outside the request line, a tab. A tab in the
+request line is refused because a server may split that line on any blank, and would then
+serve a method or a path other than the one judged. Without the rule a single carriage return inside
 a header value reaches a lenient upstream as a header of the caller's own choosing,
 including one placed in front of a credential the proxy strips and replaces.
 
