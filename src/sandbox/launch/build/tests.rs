@@ -2162,6 +2162,35 @@ fn the_project_lane_installs_what_is_missing_and_the_app_lane_pins() {
     }
 }
 
+/// The cage's mise is told to trust an approved project's file whatever it declares and wherever
+/// the network lets the launch fetch: its shell hook refuses a file with only an `[env]` otherwise. A
+/// project that is not approved, and a cage that serves only its group's declarations, get none.
+#[test]
+fn an_approved_mise_file_is_trusted_without_a_tool_to_equip() {
+    let dir = TmpDir::new();
+    let mut cfg = crate::testutil::resolved_channels(None, None);
+    cfg.network = crate::config::NetworkPolicy::Isolated;
+    cfg.mise = Some(crate::config::MiseConfig {
+        name: "mise.toml".into(),
+        state: crate::trust::TrustState::Trusted,
+        files: vec![("mise.toml".into(), b"[env]\nDEMO = \"1\"\n".to_vec())],
+    });
+    let mut prep = stand_in_prepared(
+        dir.path(),
+        cfg,
+        stand_in_userland("/bin/bash".into(), "/bin/mise".into()),
+    );
+    let trusts = |prep: &Prepared| {
+        !mise_equip_lanes(prep, binds::Runtime::ProjectDefault, &mut Vec::new()).is_empty()
+    };
+    assert!(trusts(&prep));
+    prep.project_lane = false;
+    assert!(!trusts(&prep), "a cage of the group's declarations alone");
+    prep.project_lane = true;
+    prep.cfg.mise.as_mut().expect("the fixture's file").state = crate::trust::TrustState::Untrusted;
+    assert!(!trusts(&prep), "a project that is not approved");
+}
+
 /// The note a standing broker earns is written out: the socket is the global config's own text,
 /// and `diag::note`, which prints it, keeps line breaks. A `tcp://` target, whose host the
 /// allowlist grammar has already canonicalized, comes back as it is.

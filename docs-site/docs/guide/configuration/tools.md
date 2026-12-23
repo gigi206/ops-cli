@@ -87,6 +87,9 @@ subdirectory, or under a name sbx does not look for, is not read either, and a `
 writes the project's own file is refused by mise. `mise use -g` is not affected. Add a `.sbx.toml`,
 which may be empty, and approve it with `sbx trust` to use them.
 
+In the cage, mise is told to trust the files of a project you approved, whether or not they
+declare a tool, so an interactive shell does not ask for a `mise trust` on top of your approval.
+
 A trusted project's mise `[env]` also maps into the cage, extracted by provenance so
 only variables whose source is an authorized mise file are kept.
 

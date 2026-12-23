@@ -1339,7 +1339,8 @@ fn proc_lens<'a>(
     })
 }
 
-/// Register the two mise equip lanes, and hand back the environment the project's lane needs.
+/// Register the two mise equip lanes, and hand back the environment that has the cage's mise trust
+/// an approved project's configuration.
 ///
 /// Mise-backed tools are equipped **in-cage at launch** rather than provisioned host-side, in two
 /// distinct lanes with different owners. Lane 1 is the app's `[packages] mise:` tools: durable,
@@ -1360,7 +1361,20 @@ fn mise_equip_lanes<'a>(
     runtime: binds::Runtime,
     wraps: &mut Vec<(WrapLayer, CommandWrap<'a>)>,
 ) -> Vec<(String, String)> {
-    let mut autoequip_env: Vec<(String, String)> = Vec::new();
+    // Tell the in-cage mise to trust the configuration of a project approved as it stands, whether or
+    // not it declares a tool or the network lets one be fetched: the hook an interactive shell runs
+    // leaves a file mise does not trust alone, and asks for the approval `sbx trust` already gave.
+    // This applies for the whole launch, so an agent's own `sbx mise` there reads the project config
+    // too. A distinct key, so its
+    // position in the env layering is immaterial; a trusted config could still override it
+    // (self-harm only).
+    let mut trusted_env: Vec<(String, String)> = Vec::new();
+    if prep.project_lane && prep.cfg.mise.is_some() && !prep.cfg.withholds_project_mise() {
+        trusted_env.push((
+            "MISE_TRUSTED_CONFIG_PATHS".to_string(),
+            prep.cwd.to_string_lossy().into_owned(),
+        ));
+    }
     let global_mise = crate::sandbox::packages::mise_packages(&prep.cfg.packages);
     // The project's own lane, unless this cage serves only the declarations of its group.
     let auto_equip = if prep.project_lane {
@@ -1424,15 +1438,6 @@ fn mise_equip_lanes<'a>(
                         )
                     }),
                 ));
-                // Tell the in-cage mise to trust the project config so the installed tools
-                // resolve. The project is approved as it stands, or it would have no tool to
-                // equip. This applies for the whole launch, so an agent's own `sbx mise` there
-                // reads the project config too. A distinct key, so its position in the env layering
-                // is immaterial; a trusted config could still override it (self-harm only).
-                autoequip_env.push((
-                    "MISE_TRUSTED_CONFIG_PATHS".to_string(),
-                    prep.cwd.to_string_lossy().into_owned(),
-                ));
             }
             if !global_mise.is_empty() {
                 if !prep.in_batch {
@@ -1471,7 +1476,7 @@ fn mise_equip_lanes<'a>(
         }
     }
 
-    autoequip_env
+    trusted_env
 }
 
 /// Whether a failed install of the project's own tools should name `[apps] read_project_pool`.
@@ -2808,11 +2813,11 @@ pub(super) fn build(
     // trust the project config so they resolve through the shims on PATH. Both fetch, so both wrap
     // the command *before* the egress wrap below — under an allowlist the forwarder is up before
     // either install — and both are skipped under `network = "none"`.
-    // The two mise equip lanes, and the one environment key the project's needs. A cage that does
-    // not equip keeps that key and drops the lanes, so its mise reads the configuration an equipped
+    // The two mise equip lanes, and the one environment key an approved project's file needs. A cage
+    // that does not equip keeps that key and drops the lanes, so its mise reads the configuration an equipped
     // cage would.
     let mut equip_wraps = Vec::new();
-    let autoequip_env = mise_equip_lanes(prep, runtime, &mut equip_wraps);
+    let mise_trust_env = mise_equip_lanes(prep, runtime, &mut equip_wraps);
     if prep.equips {
         wraps.extend(equip_wraps);
     }
@@ -3206,7 +3211,7 @@ pub(super) fn build(
         (EnvLayer::Passthrough, passthrough_env()),
         (EnvLayer::Cacert, binds::cacert_env()),
         (EnvLayer::Gui, gui.env),
-        (EnvLayer::AutoEquip, autoequip_env),
+        (EnvLayer::MiseTrust, mise_trust_env),
         (EnvLayer::Mise, mise_env(prep)?),
         (EnvLayer::Egress, egress_env),
         (EnvLayer::SshAgent, ssh_agent.env),
@@ -4108,8 +4113,8 @@ enum EnvLayer {
     /// The Wayland GUI hole. Its keys (`WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR`) collide with nothing
     /// else, so the position is immaterial; it sits here to keep one documented order.
     Gui,
-    /// The non-`nix:` auto-equip variable.
-    AutoEquip,
+    /// The variable that has the cage's mise trust an approved project's files.
+    MiseTrust,
     /// A trusted project's mise `[env]`. Its value for a [`KEPT_LISTS`] key carries sbx's entries,
     /// as the config's does, in the cage's environment; a process mise itself starts is handed
     /// mise's own value again (see [`KEPT_LISTS`]).
