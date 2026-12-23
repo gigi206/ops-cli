@@ -275,17 +275,23 @@ moved there by its `.git` or with a directory above it, one put in the place of 
 directory that lacked only a `HEAD` and was given one, or a stopped rebase moved into a
 repository that was there. A directory you had renamed during the session is named the same way
 when it holds a repository; one moved out of the project, or removed, is not. The walk at
-launch lasts 500 milliseconds at most. A repository it did not reach, as from a home directory,
-or that lay in a directory it skipped, is judged by ctimes alone, and the end of the session says
-that it had not looked at it.
+launch lasts 500 milliseconds at most. A repository it did not reach, as from a home directory, in
+a directory it could not list or in a cache it had no time to finish, is judged by ctimes alone,
+and the end of the session says that it had not looked at it.
 
 The walk goes below a bare repository too, and stops at a `.git`. It ends after 250,000
 directories or 3 seconds, and says so: a launch from your home directory reaches that bound. It
-says as well when it could not list a directory whose permissions the cage took away. It skips a directory tagged as a cache before the session, by the
-`CACHEDIR.TAG` of the Cache Directory Tagging convention (cargo's `target/`, pytest's and
-ruff's caches), which keeps a Rust project's walk to a few tens of milliseconds; a tag the cage
-writes during the session, or moves in with the directory it tags, is not honored, and a
-repository placed inside a directory tagged before is not looked for. For a bare repository, your own git can refuse it outright:
+says as well when it could not list a directory whose permissions the cage took away. An empty
+`.git` file, which git refuses to run beside, is not named.
+
+A directory tagged as a cache, by the `CACHEDIR.TAG` of the Cache Directory Tagging convention
+(cargo's `target/`, a virtual environment uv made, pytest's and ruff's caches), is walked after all
+the others, so that a large one keeps no repository among your sources from being found, and for
+100 milliseconds at most at launch. The end of the session names a cache it had no time to finish,
+where a repository the cage planted may not be named. A tag the cage writes during the session, or
+moves in with the directory it tags, is not honored.
+
+For a bare repository, your own git can refuse it outright:
 `git config --global safe.bareRepository explicit` has git read a bare repository only when
 named with `--git-dir`, which the cage cannot turn off from the repository's configuration,
 while submodules and worktrees keep working.

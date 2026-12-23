@@ -1741,8 +1741,9 @@ fn what_appeared_in_the_projects_git_is_named_after_the_session() {
 
 /// A repository below the root that the cage moves, by a directory above it or by its `.git`, keeps
 /// its files' times and is named all the same once the cage has exited, as is a directory that
-/// lacked only a `HEAD` and was given one. One the cage worked in, which rewrote its index, is not.
-/// Run under a network posture with no proxy, as the test above.
+/// lacked only a `HEAD` and was given one, and one the cage made in a directory tagged as a cache.
+/// One the cage worked in, which rewrote its index, is not. Run under a network posture with no
+/// proxy, as the test above.
 #[test]
 fn a_repository_the_cage_moved_is_named_after_the_session() {
     let (project, data, config) = (TmpDir::new("f"), TmpDir::new("f"), TmpDir::new("f"));
@@ -1761,7 +1762,14 @@ fn a_repository_the_cage_moved_is_named_after_the_session() {
             std::fs::write(head, b"ref: refs/heads/main\n").unwrap();
         }
     }
-    std::fs::create_dir_all(root.join("to")).unwrap();
+    for dir in ["to", "target"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    std::fs::write(
+        root.join("target/CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
     std::fs::create_dir_all(config.path().join("sbx")).unwrap();
     std::fs::write(
         config.path().join("sbx/sbx.toml"),
@@ -1777,6 +1785,7 @@ fn a_repository_the_cage_moved_is_named_after_the_session() {
             "mv in/tree to/tree && mv by/git/.git to/.git \
              && echo 'ref: refs/heads/main' > half/HEAD \
              && : > worked/.git/index.lock && mv worked/.git/index.lock worked/.git/index \
+             && mkdir -p target/made/.git && echo '[core]' > target/made/.git/config \
              && echo MOVED",
         ])
         .current_dir(root)
@@ -1794,6 +1803,7 @@ fn a_repository_the_cage_moved_is_named_after_the_session() {
         ("to/tree", "to/tree/.git"),
         ("to", "to/.git"),
         ("half", "half"),
+        ("target/made", "target/made/.git/config"),
     ] {
         assert!(
             stderr.lines().any(|line| {
