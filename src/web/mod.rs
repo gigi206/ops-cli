@@ -4,6 +4,7 @@
 //! It is served by the command a person runs, for as long as it runs, on a loopback port, to that
 //! person alone ([`auth`]). Its page is built in, and loads nothing from anywhere else.
 
+mod always;
 mod api;
 mod auth;
 mod http;

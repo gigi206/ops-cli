@@ -1597,8 +1597,9 @@ pub(super) const PAGES: &[Page] = &[
             that finds it, and its value is never read.\n\n\
             The sessions of the machine are listed there too, with what each runs, and can be\n\
             stopped. What they wait for you to decide, a network request or a program under\n\
-            `mode = \"ask\"`, is allowed or denied for once or for the session. No such answer\n\
-            is written to a file.\n\n\
+            `mode = \"ask\"`, is allowed or denied for once, for the session or for good. The last\n\
+            answers for the session at once, then shows the rule that does so for later launches\n\
+            and the line it takes in the project's config, written when you save it.\n\n\
             The link opens one session, once, within two minutes; Enter in the terminal prints\n\
             another. The page answers the user who started it alone, at that address alone.",
     },

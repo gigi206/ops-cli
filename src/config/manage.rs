@@ -4251,6 +4251,31 @@ pub(crate) fn add_egress_rule(
     rule: &str,
     inherited: Inherited,
 ) -> Result<Written<AddOutcome>, ManageError> {
+    let writing = hold_for_write(path)?;
+    let mut doc = read_or_empty(path)?;
+    let before = doc.to_string();
+    let outcome = lay_egress_rule(path, &mut doc, app, list, rule, inherited)?;
+    let text = commit_rule(path, &doc, &before, &outcome)?;
+    let notes = introduced_notes(path, &before, &doc, super::load::config_shape(path));
+    Ok(Written {
+        outcome,
+        text,
+        writing,
+        notes,
+        ignored: false,
+    })
+}
+
+/// [`add_egress_rule`] short of the write: lay the rule onto `doc`, which is what the file at
+/// `path` holds, for a caller that shows what the write would give before it is made.
+pub(crate) fn lay_egress_rule(
+    path: &Path,
+    doc: &mut DocumentMut,
+    app: Option<&str>,
+    list: EgressList,
+    rule: &str,
+    inherited: Inherited,
+) -> Result<AddOutcome, ManageError> {
     // Inspect the current `network` field into an owned decision first, so the read borrow is
     // released before the document is mutated below.
     enum NetCase {
@@ -4263,10 +4288,8 @@ pub(crate) fn add_egress_rule(
     }
 
     let at = |table| PostureAt::of(path, app, table);
-    let writing = hold_for_write(path)?;
-    let mut doc = read_or_empty(path)?;
     let before = doc.to_string();
-    let parent = layer_parent(&mut doc, app, "network")?;
+    let parent = layer_parent(doc, app, "network")?;
     let case = match parent.get("network") {
         None => NetCase::Absent,
         Some(Item::Value(v)) if v.is_str() => {
@@ -4359,20 +4382,12 @@ pub(crate) fn add_egress_rule(
     };
 
     if matches!(outcome, AddOutcome::Added { .. })
-        && let Err(detail) = admit_rule_edit(path, &before, &doc)
+        && let Err(detail) = admit_rule_edit(path, &before, doc)
     {
         let key = format!("[network] {}", list.key());
-        return Err(refusal_of(path, &before, &doc, &key, detail));
+        return Err(refusal_of(path, &before, doc, &key, detail));
     }
-    let text = commit_rule(path, &doc, &before, &outcome)?;
-    let notes = introduced_notes(path, &before, &doc, super::load::config_shape(path));
-    Ok(Written {
-        outcome,
-        text,
-        writing,
-        notes,
-        ignored: false,
-    })
+    Ok(outcome)
 }
 
 /// Add a process/exec `rule` to the `[proc]` `list` of the target file (baseline or `[app.<name>]`).
@@ -4394,6 +4409,29 @@ pub(crate) fn add_proc_rule(
     rule: &str,
     below: &ProcPolicy,
 ) -> Result<Written<AddOutcome>, ManageError> {
+    let writing = hold_for_write(path)?;
+    let mut doc = read_or_empty(path)?;
+    let before = doc.to_string();
+    let outcome = lay_proc_rule(path, &mut doc, app, list, rule, below)?;
+    let text = commit_rule(path, &doc, &before, &outcome)?;
+    Ok(Written {
+        outcome,
+        text,
+        writing,
+        notes: Vec::new(),
+        ignored: false,
+    })
+}
+
+/// [`add_proc_rule`] short of the write, as [`lay_egress_rule`] is.
+pub(crate) fn lay_proc_rule(
+    path: &Path,
+    doc: &mut DocumentMut,
+    app: Option<&str>,
+    list: ProcList,
+    rule: &str,
+    below: &ProcPolicy,
+) -> Result<AddOutcome, ManageError> {
     enum ProcCase {
         Absent,
         BareMode(String),
@@ -4402,10 +4440,8 @@ pub(crate) fn add_proc_rule(
         Malformed(String),
     }
 
-    let writing = hold_for_write(path)?;
-    let mut doc = read_or_empty(path)?;
     let before = doc.to_string();
-    let parent = layer_parent(&mut doc, app, "proc")?;
+    let parent = layer_parent(doc, app, "proc")?;
     let case = match parent.get("proc") {
         None => ProcCase::Absent,
         Some(Item::Value(v)) if v.is_str() => {
@@ -4473,19 +4509,12 @@ pub(crate) fn add_proc_rule(
     };
 
     if matches!(outcome, AddOutcome::Added { .. })
-        && let Err(detail) = admit_rule_edit(path, &before, &doc)
+        && let Err(detail) = admit_rule_edit(path, &before, doc)
     {
         let key = format!("[proc] {}", list.key());
-        return Err(refusal_of(path, &before, &doc, &key, detail));
+        return Err(refusal_of(path, &before, doc, &key, detail));
     }
-    let text = commit_rule(path, &doc, &before, &outcome)?;
-    Ok(Written {
-        outcome,
-        text,
-        writing,
-        notes: Vec::new(),
-        ignored: false,
-    })
+    Ok(outcome)
 }
 
 /// Write `doc` unless the rule was already there, and return the text a caller attests to.

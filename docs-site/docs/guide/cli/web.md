@@ -77,9 +77,13 @@ Each one says which session asks and what for, and is allowed or denied for as l
 | Choice | What it decides |
 |---|---|
 | **Just this once** | what waits, and nothing after it |
-| **For this session**, for a request | its host and port, any method and path, until the session ends. A [WebSocket](../networking/ask#remembering-vs-persisting-an-answer) still needs a rule of its own |
-| **This file, for the session** | the program at that path, until the session ends |
-| **Any *name*, for the session** | every program of that name, wherever it is, until the session ends |
+| **For this session** | the same thing asked again, until the session ends |
+| **Always** | the same, and then in later launches, once you save the [rule](#always) it shows |
+
+The last two decide a request by its host and port, whatever its method and path. A
+[WebSocket](../networking/ask#remembering-vs-persisting-an-answer) still needs a rule of its own.
+They decide a program by **This file**, the one at that path, or by **Any *name***, every program
+of that name wherever it is.
 
 A request that a tool retried is one line, answered at once with its retries. **Deny all** and
 **Allow all** answer what the page shows, one by one and this once: what arrives after the page was
@@ -88,8 +92,27 @@ drawn stays waiting.
 A program is refused when nobody answers in time, and the page counts the seconds left. A request
 waits for as long as [`ask_timeout`](../networking/ask) says.
 
-No answer given here is written to a file. A rule for every launch is added on the **Network** or
-the **Programs** page, or by [`sbx net pending allow --save`](net).
+### Always
+
+**Always** answers for the session at once, so nothing waits while you read. The console then shows
+the rule that has later launches answer the same way: the config of the session's project, the lines
+that change in it, and what they grant. **Save the rule** writes that text and trusts it, and is
+refused if the file changed in between. **Not now** writes nothing, and the answer ends with the
+session.
+
+The rule of an [app](../apps/) goes in the project's `[app.<name>]` table, where it adds to the app's
+profile in this project alone. An app reads a rule with no method as its
+[`default_methods`](../configuration/network#default_methods-apps), so a rule for another method is
+written `{*} <host>`, which covers them all.
+
+The console offers a rule only when it adds to the policy the launches have. Otherwise it says
+why, and leads to the page where you can act when there is one:
+
+- the project's config holds contents you have not approved: they are [reviewed](#trust) first;
+- the policy comes from the global config or from the app's profile, and a table written in the
+  project would [replace it](../configuration/network#what-a-table-does-not-inherit): the rule is
+  added there, on the **Network** or the **Programs** page;
+- a `deny` rule covers it, since a `deny` wins over an `allow`.
 
 ## Sessions
 

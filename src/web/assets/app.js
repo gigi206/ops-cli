@@ -1189,21 +1189,23 @@ function parkedCards() {
 const idsOf = (parked) => (parked.program ? [parked.program.id] : parked.requests.map(({ id }) => id));
 
 /** What answering `parked` sends: the ids on screen, and what the session is to remember. */
-function answersTo(parked, hold) {
+function answersTo(parked, hold, width) {
   const { program } = parked;
-  if (program) return [{ kind: "program", pid: program.session, start: program.start, id: program.id, remember: hold === "once" ? null : hold }];
+  if (program) return [{ kind: "program", pid: program.session, start: program.start, id: program.id, remember: hold === "once" ? null : width }];
   return parked.requests.map(({ id }) => ({ kind: "request", id, remember: hold !== "once" }));
 }
 
-async function decide(parked, allow, hold, buttons) {
+async function decide(parked, allow, hold, buttons, width) {
   if (performance.now() < steadyFrom) return;
   for (const button of buttons) button.disabled = true;
-  const sent = parked.flatMap((of) => answersTo(of, hold).map((item) => ({ item, about: of.to })));
+  const sent = parked.flatMap((of) => answersTo(of, hold, width).map((item) => ({ item, about: of.to })));
+  const session = sessionOf(parked[0].session);
   try {
-    const { outcomes } = await call("answer", { allow, parked: sent.map(({ item }) => item) });
+    const { outcomes, rule } = await call("answer", { allow, always: hold === "always", parked: sent.map(({ item }) => item) });
     const missed = [...new Set(outcomes.map(({ why }, i) => why && `${sent[i].about}: ${why}.`).filter(Boolean))];
-    if (missed.length) inform(outcomes.some(({ answered }) => answered) ? "Not everything was answered" : "Nothing was answered", missed);
-    else toast(`${allow ? "Allowed" : "Denied"} ${parked.length === 1 ? parked[0].to : `all ${parked.length}`}`);
+    if (rule && !rule.already) offerRule(rule, { to: parked[0].program?.rules[width] ?? parked[0].to, allow, session, missed });
+    else if (missed.length) inform(outcomes.some(({ answered }) => answered) ? "Not everything was answered" : "Nothing was answered", missed);
+    else toast(`${allow ? "Allowed" : "Denied"} ${parked.length === 1 ? parked[0].to : `all ${parked.length}`}${rule ? ". Later launches already answer this way." : ""}`);
   } catch (e) {
     inform("The answer did not go through", [e.message]);
   }
@@ -1211,41 +1213,99 @@ async function decide(parked, allow, hold, buttons) {
   await listen();
 }
 
+/** The rule that has later launches answer as was just done, shown before it is written, or why there is none. */
+function offerRule(rule, { to, allow, session, missed }) {
+  const until = `${allow ? "allowed" : "denied"} until this session ends.`;
+  const close = (label) => h("button", { class: "button", type: "button", onclick: () => box.close() }, label);
+  const act = (label, does) => h("button", { class: "button primary", type: "button", onclick: async (e) => { e.target.disabled = true; await does(); box.close(); } }, label);
+  const save = async () => {
+    try {
+      const written = await call("apply", { project: rule.project, target: { kind: "project" }, base: rule.base, text: rule.text, trust: true });
+      const said = [...written.stops.map((stop) => `A launch now stops: ${stop}`), ...written.notes.filter((note) => !rule.notes.includes(note))];
+      if (!written.trusted) said.unshift("A launch stops until you approve the project's config.");
+      if (rule.project === project) {
+        if (drafts.get("project/")?.touched) said.push("What you changed on this project's pages and did not save was made from the file as it was. Load the file again there before you save.");
+        await refreshTrust();
+      }
+      if (said.length) inform(written.trusted ? "The rule is saved" : "The rule is saved, and not trusted", said);
+      else toast(`Saved. Later launches ${allow ? "allow" : "deny"} ${to}.`);
+    } catch (e) {
+      inform("The rule was not saved", [e.message, `${to} is ${until}`]);
+    }
+  };
+  const go = async () => {
+    const { trust, scope, section } = rule.at;
+    try {
+      if (trust && !(await openProject(session.project))) return;
+      location.hash = trust ? "#/trust" : linkTo(scope, section);
+    } catch (e) {
+      inform("This project could not be opened", [e.message]);
+    }
+  };
+  const box = h("dialog", { class: "rule", onclose: () => box.remove() }, h("div", { class: "ask" }, rule.why
+    ? [
+      h("h2", {}, "Not saved for later launches"),
+      h("p", {}, `${to} is ${until}`),
+      h("p", {}, `No rule was offered: ${rule.why}.`),
+      missed.length > 0 && h("ul", {}, missed.map((line) => h("li", {}, line))),
+      h("div", { class: "row" }, close("Close"), rule.at && (!rule.at.trust || session) && act(rule.at.trust ? "Review the project" : "Open those settings", go)),
+    ]
+    : [
+      h("h2", {}, `Always ${allow ? "allow" : "deny"} ${to}?`),
+      h("p", {}, `It is ${until} Save this rule for later launches${session ? ` of ${session.name}` : ""} to answer the same way.`),
+      missed.length > 0 && h("ul", {}, missed.map((line) => h("li", {}, line))),
+      h("p", { class: "mono" }, rule.path),
+      h("pre", { class: "toml diff" }, drawDiff(rule.diff)),
+      told("A launch would stop", rule.stops, true),
+      told("Note", rule.notes),
+      rule.grants?.length > 0 && h("div", {}, h("h3", {}, "What this change grants"), drawGrants(rule.grants)),
+      h("div", { class: "row" }, close("Not now"), act("Save the rule", save)),
+    ]));
+  document.body.append(box);
+  box.showModal();
+}
+
 function parkedCard(first) {
   let parked = first;
   let hold = "once";
   const { rules } = first.program ?? {};
-  const holds = first.program
-    ? [["once", "Just this once"], rules.path && ["path", "This file, for the session"], rules.name && ["name", `Any ${rules.name}, for the session`]].filter(Boolean)
-    : [["once", "Just this once"], ["session", "For this session"]];
-  const meaning = () => ({
-    once: parked.program
-      ? holds.length > 1 ? "Answers this start alone. The next one asks again." : "No rule names it alone, so it can only be answered this once."
-      : `Answers ${parked.requests.length === 1 ? "this request" : `these ${parked.requests.length} requests`} alone. The next one asks again.`,
-    session: `Answers every request to ${parked.to} the same way, whatever its method or path, until the session ends. A WebSocket still needs a rule of its own.`,
-    path: `Answers every start of ${rules?.path} the same way until the session ends.`,
-    name: `Answers every program named ${rules?.name} the same way, wherever its file is, until the session ends.`,
-  })[hold];
+  const widths = [rules?.path && ["path", "This file"], rules?.name && ["name", `Any ${rules.name}`]].filter(Boolean);
+  let width = widths[0]?.[0];
+  const holds = [["once", "Just this once"], ...(!first.program || width ? [["session", "For this session"], ["always", "Always"]] : [])];
+  const meaning = () => {
+    if (hold === "once") {
+      if (!parked.program) return `Answers ${parked.requests.length === 1 ? "this request" : `these ${parked.requests.length} requests`} alone. The next one asks again.`;
+      return width ? "Answers this start alone. The next one asks again." : "No rule names it alone, so it can only be answered this once.";
+    }
+    const until = hold === "session" ? "until the session ends." : "until the session ends, then shows you the rule to save for later launches.";
+    if (!parked.program) return `Answers every request to ${parked.to} the same way, whatever its method or path, ${until} A WebSocket still needs a rule of its own.`;
+    return width === "path" ? `Answers every start of ${rules.path} the same way ${until}` : `Answers every program named ${rules.name} the same way, wherever its file is, ${until}`;
+  };
   const asked = h("ul", { class: "asked" });
   const means = h("p", { class: "hint" });
-  const choose = (to) => {
-    hold = to;
-    for (const button of $(".segments", el).children) button.setAttribute("aria-pressed", String(button.dataset.hold === hold));
-    means.textContent = visible(meaning());
+  const choice = (label, options, picked, pick) => {
+    const group = h("div", { class: "segments", role: "group", "aria-label": label }, options.map(([id, text]) =>
+      h("button", { type: "button", "aria-pressed": String(id === picked), onclick: (e) => {
+        for (const button of group.children) button.setAttribute("aria-pressed", String(button === e.currentTarget));
+        pick(id);
+        which.hidden = hold === "once";
+        means.textContent = visible(meaning());
+      } }, text)));
+    return group;
   };
+  const which = h("div", { class: "which", hidden: true }, widths.length > 1 && choice("What the answer is for", widths, width, (id) => { width = id; }));
   const session = sessionOf(first.session);
-  const answer = (allow) => decide([parked], allow, hold, el.querySelectorAll(".row button"));
+  const answer = (allow) => decide([parked], allow, hold, el.querySelectorAll(".row button"), width);
   const el = h("section", { class: "parked", "aria-label": first.to },
     h("h2", { class: "mono" }, first.to),
     h("p", { class: "where" }, first.program ? "A program wants to start in " : "Asked by ", h("b", {}, nameOf(first.session)), session && [", ", h("span", { class: "mono" }, session.project)]),
     asked,
     h("div", { class: "answers" },
-      h("div", { class: "segments", role: "group", "aria-label": "How long the answer holds" }, holds.map(([id, label]) =>
-        h("button", { type: "button", "data-hold": id, "aria-pressed": String(id === hold), onclick: () => choose(id) }, label))),
+      choice("How long the answer holds", holds, hold, (id) => { hold = id; }),
       h("div", { class: "row" },
         h("button", { class: "button", type: "button", onclick: () => answer(false) }, "Deny"),
         h("button", { class: "button primary", type: "button", onclick: () => answer(true) }, "Allow"))),
-    means);
+    which, means);
   return {
     el,
     update(next) {
@@ -1395,6 +1455,21 @@ function find() {
   box.showModal();
 }
 
+/** Turn the page to the project at `path`: whether it did, the person having a say where a change is unsaved. */
+async function openProject(path) {
+  if (path === project) return true;
+  const waiting = [...drafts.values()].filter((draft) => draft.touched && draft.target.kind === "project");
+  if (waiting.length && !(await ask("Leave without saving?", "The changes to this project's file are not saved.", "Leave"))) return false;
+  const next = await call("overview", { project: path });
+  overview = next;
+  project = next.project;
+  sessionStorage.setItem("sbx-project", project);
+  drafts.delete("project/");
+  drawFrame();
+  await drawRoute();
+  return true;
+}
+
 function chooseProject() {
   const input = h("input", { class: "mono", "aria-label": "Folder of the project", placeholder: "/path/to/a/project", spellcheck: "false", value: "" });
   const results = h("div", { class: "results" });
@@ -1403,17 +1478,8 @@ function chooseProject() {
     h("form", { onsubmit: (e) => { e.preventDefault(); go(input.value.trim() || results.firstChild?.dataset.path); } }, input), results, h("div", { class: "ask" }, said, h("p", { class: "help" }, "A folder not listed is opened by its full path.")));
   const go = async (path) => {
     if (!path) return;
-    const waiting = [...drafts.values()].filter((draft) => draft.touched && draft.target.kind === "project");
-    if (waiting.length && !(await ask("Leave without saving?", "The changes to this project's file are not saved.", "Leave"))) return;
     try {
-      const next = await call("overview", { project: path });
-      overview = next;
-      project = next.project;
-      sessionStorage.setItem("sbx-project", project);
-      drafts.delete("project/");
-      box.close();
-      drawFrame();
-      await drawRoute();
+      if (await openProject(path)) box.close();
     } catch (e) {
       said.textContent = e.message;
       said.hidden = false;

@@ -4,7 +4,8 @@
 //! page showed. Each request or program is answered by the id it was listed under, which its
 //! session gives once, in the session it was listed for; the forms that answer whatever is parked
 //! by then are not used here. What an answer has the session remember is read from what that id
-//! holds, and names that destination or that program alone.
+//! holds, and names that destination or that program alone; so is the rule offered with it for the
+//! launches to come ([`always`]).
 
 use std::collections::BTreeMap;
 use std::io;
@@ -14,6 +15,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
+use super::always::{self, Asked};
 use super::api::{Answer, shown};
 use super::http::Response;
 use crate::cli::net::group_pending;
@@ -246,11 +248,17 @@ enum Parked {
 pub(super) struct Decision {
     allow: bool,
     parked: Vec<Parked>,
+    /// Whether the page offers the rule that has later launches answer the same way. What is
+    /// parked is then one destination, or one program.
+    #[serde(default)]
+    always: bool,
 }
 
-/// What came of answering one thing: how many it released, and what a person must know besides.
+/// What came of answering one thing: how many it released, whether its session holds the answer,
+/// and what a person must know besides.
 struct Outcome {
     answered: usize,
+    held: bool,
     why: Option<String>,
 }
 
@@ -258,6 +266,7 @@ impl Outcome {
     fn answered(answered: usize) -> Self {
         Outcome {
             answered,
+            held: false,
             why: None,
         }
     }
@@ -265,7 +274,18 @@ impl Outcome {
     fn not(why: impl Into<String>) -> Self {
         Outcome {
             answered: 0,
+            held: false,
             why: Some(why.into()),
+        }
+    }
+
+    /// Nothing was waiting any more, and the session decides `what` by itself all the same.
+    fn late(what: &str) -> Self {
+        Outcome {
+            held: true,
+            ..Outcome::not(format!(
+                "it was no longer waiting; its session decides that {what} this way from now on"
+            ))
         }
     }
 }
@@ -281,26 +301,96 @@ fn unsure(e: &io::Error) -> Outcome {
     ))
 }
 
-/// Answer what `args` names, each on its own, and say what came of each in the same order.
+/// Answer what `args` names, each on its own, and say what came of each in the same order. The rule
+/// for later launches comes with it, once something was answered: what waits is not kept waiting
+/// for a person to read it.
 pub(super) fn answer(data_dir: &Path, args: &Decision) -> Answer {
+    // Read first: what is answered is no longer listed.
+    let asked = args.always.then(|| asked(data_dir, &args.parked));
     let outcomes = args
         .parked
         .iter()
         .map(|parked| match parked {
-            Parked::Request { id, remember } => {
-                answer_request(data_dir, id, args.allow, *remember)
-            }
+            Parked::Request { id, remember } => answer_request(data_dir, id, args.allow, *remember),
             Parked::Program {
                 session,
                 id,
                 remember,
             } => answer_program(data_dir, session, id, args.allow, remember.as_deref()),
         })
-        .map(|outcome| {
-            outcome.map(|of| json!({ "answered": of.answered, "why": of.why.as_deref().map(diag::visible) }))
-        })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(json!({ "outcomes": outcomes }))
+    let rule = asked
+        .filter(|_| outcomes.iter().any(|of| of.answered > 0 || of.held))
+        .map(|asked| match asked {
+            Ok((session, asked)) => always::plan(&session, args.allow, &asked),
+            Err(why) => always::none(&why),
+        });
+    let outcomes: Vec<Json> = outcomes
+        .iter()
+        .map(|of| json!({ "answered": of.answered, "why": of.why.as_deref().map(diag::visible) }))
+        .collect();
+    Ok(json!({ "outcomes": outcomes, "rule": rule }))
+}
+
+/// What `parked` names, as its session lists it, and that session; or why no rule can be made of it.
+fn asked(data_dir: &Path, parked: &[Parked]) -> Result<(Session, Asked), String> {
+    const SEVERAL: &str = "a rule names one destination or one program";
+    match parked {
+        [
+            Parked::Program {
+                session,
+                id,
+                remember: Some(width),
+            },
+        ] => {
+            let found = session.found(data_dir).map_err(|_| ENDED)?;
+            let id = id.parse().map_err(|_| GONE)?;
+            let path = listed_program(&proc_control_socket(data_dir, found.pid), id)
+                .map_err(|e| silence(&e))?
+                .ok_or(GONE)?;
+            let rule = rule_for(&path, ProcGranularity::parse(width)?)?.to_string();
+            Ok((found, Asked::Program { path, rule }))
+        }
+        [Parked::Request { id, .. }, ..] => {
+            let (pid, ..) = control::parse_id(id).ok_or(GONE)?;
+            let found = live_sessions(data_dir)
+                .map_err(|refused| refused.why().unwrap_or_default())?
+                .into_iter()
+                .find(|session| session.pid == pid)
+                .ok_or(ENDED)?;
+            let socket = control::control_socket(data_dir, pid);
+            let held =
+                control::session_pending(pid, &socket, SAYS_WITHIN).map_err(|e| silence(&e))?;
+            let mut rows = Vec::new();
+            for parked in parked {
+                let Parked::Request { id, .. } = parked else {
+                    return Err(SEVERAL.into());
+                };
+                rows.extend(
+                    held.rows
+                        .iter()
+                        .find(|row| *id == control::format_id(held.pid, row.seq, held.incarnation)),
+                );
+            }
+            let first = rows.first().ok_or(GONE)?;
+            if rows
+                .iter()
+                .any(|row| (&row.host, row.port) != (&first.host, first.port))
+            {
+                return Err(SEVERAL.into());
+            }
+            let asked = Asked::Requests {
+                host: first.host.clone(),
+                port: first.port,
+                each: rows
+                    .iter()
+                    .map(|row| (row.method.clone().unwrap_or_default(), row.path.clone()))
+                    .collect(),
+            };
+            Ok((found, asked))
+        }
+        _ => Err(SEVERAL.into()),
+    }
 }
 
 /// Answer a parked request, and with it the identical retries waiting beside it.
@@ -319,10 +409,7 @@ fn answer_request(
     };
     let outcome = match control::answer_request(data_dir, pid, seq, incarnation, verdict, remember)
     {
-        Ok(control::AnswerOutcome::Answered { count: 0, .. }) => Outcome::not(
-            "it was no longer waiting; its session decides that destination this way from now \
-                 on",
-        ),
+        Ok(control::AnswerOutcome::Answered { count: 0, .. }) => Outcome::late("destination"),
         Ok(control::AnswerOutcome::Answered { count, .. }) => Outcome::answered(count),
         Ok(control::AnswerOutcome::NotFound) => Outcome::not(GONE),
         Ok(control::AnswerOutcome::Unconfirmed) => Outcome::not(
@@ -360,9 +447,7 @@ fn answer_program(
     }
     Ok(match proc_control::answer_pending(&socket, id, allow) {
         Ok(Some(_)) => Outcome::answered(1),
-        Ok(None) if width.is_some() => Outcome::not(
-            "it was no longer waiting; its session decides that program this way from now on",
-        ),
+        Ok(None) if width.is_some() => Outcome::late("program"),
         Ok(None) => Outcome::not(GONE),
         Err(e) if control::session_gone(&e) => Outcome::not(ENDED),
         Err(e) => unsure(&e),
@@ -384,12 +469,10 @@ fn remember_program(
             silence(&e)
         )),
     };
-    let listed = proc_control::read_pending_within(socket, SAYS_WITHIN)
+    let listed = listed_program(socket, id)
         .map_err(not_asked)?
-        .into_iter()
-        .find(|row| row.id == id)
         .ok_or_else(|| Outcome::not(GONE))?;
-    let rule = rule_for(&listed.path, width).map_err(|why| {
+    let rule = rule_for(&listed, width).map_err(|why| {
         Outcome::not(format!(
             "no rule names it alone ({why}), so nothing was answered"
         ))
@@ -404,6 +487,13 @@ fn remember_program(
             "its session refused to remember it, so nothing was answered",
         )),
     }
+}
+
+/// The program parked as `id` in the session behind `socket`, as it lists it.
+fn listed_program(socket: &Path, id: u64) -> io::Result<Option<String>> {
+    let rows = proc_control::read_pending_within(socket, SAYS_WITHIN)?;
+    let row = rows.into_iter().find(|row| row.id == id);
+    Ok(row.map(|row| row.path))
 }
 
 /// The refusal of an id no listing gives.
@@ -437,13 +527,18 @@ mod tests {
 
     impl Machine {
         fn new() -> Self {
+            Self::on(Path::new("/work/shop"))
+        }
+
+        /// [`Self::new`], with the session in `project`.
+        fn on(project: &Path) -> Self {
             let machine = Machine {
                 data: TmpDir::new(),
                 requests: Arc::new(control::PendingState::new()),
                 programs: Arc::new(PendingExec::new()),
                 overlay: Arc::new(ProcOverlay::new()),
             };
-            let me = registered(machine.data.path());
+            let me = registered(machine.data.path(), project);
             let planes = control::Planes {
                 state: machine.requests.clone(),
                 manual: Arc::new(control::ManualRules::new()),
@@ -505,10 +600,10 @@ mod tests {
         }
     }
 
-    /// This process as a session registered under `data_dir`.
-    fn registered(data_dir: &Path) -> Session {
+    /// This process as a session of `project` registered under `data_dir`.
+    fn registered(data_dir: &Path, project: &Path) -> Session {
         let runtime = SessionRuntime::GlobalApp("demo".into());
-        let me = Session::current(PathBuf::from("/work/shop"), Kind::Run, runtime).unwrap();
+        let me = Session::current(project.to_path_buf(), Kind::Run, runtime).unwrap();
         Registry::at(data_dir).register(&me).unwrap();
         me
     }
@@ -633,6 +728,75 @@ mod tests {
         assert_eq!(detail["processes"][0]["pid"], session["pid"]);
     }
 
+    /// What waits is let go before anything is shown, and the rule shown is for what that was.
+    #[test]
+    fn an_answer_for_good_is_given_at_once_and_comes_with_the_rule_that_keeps_it() {
+        let desk = super::super::api::tests::Desk::new();
+        let apps = desk.config_dir().join("apps");
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::write(
+            apps.join("demo.toml"),
+            "cmd = \"demo\"\nnetwork = \"ask\"\n",
+        )
+        .unwrap();
+        let machine = Machine::on(&desk.project());
+        let parked = [
+            machine.request("GET", "/v1"),
+            machine.request("POST", "/v1"),
+        ];
+        machine.program(1, "/usr/bin/git");
+        let now = machine.get("live", json!({}));
+        let ids: Vec<Json> = (0..2)
+            .map(|i| json!({ "kind": "request", "id": now["requests"][i]["id"], "remember": true }))
+            .collect();
+        let always = |parked: Json| {
+            machine.get(
+                "answer",
+                json!({ "allow": true, "always": true, "parked": parked }),
+            )
+        };
+
+        let answer = always(json!(ids));
+        for (outcome, parked) in answer["outcomes"].as_array().unwrap().iter().zip(parked) {
+            assert_eq!(outcome["answered"], 1, "{answer}");
+            assert_eq!(machine.requests.wait(parked, None), control::Verdict::Allow);
+        }
+        assert_eq!(answer["rule"]["rule"], "{*} api.test", "{answer}");
+        assert!(
+            !desk.config().exists(),
+            "nothing is written with the answer"
+        );
+        let session = &now["sessions"][0];
+        let about = json!({ "pid": session["pid"], "start": session["start"] });
+        assert_eq!(
+            machine.get("inside", about)["rules"][0]["rule"],
+            "https://api.test"
+        );
+
+        // What is answered no longer waits, so there is nothing to make a rule of.
+        assert_eq!(always(json!(ids))["rule"], Json::Null);
+        // The configuration lets every program run, and only this session asked.
+        let answer = always(json!([named(&now["programs"][0], Some("name"))]));
+        assert_eq!(answer["rule"], json!({ "already": true }), "{answer}");
+        assert_eq!(answer["outcomes"][0]["answered"], 1);
+    }
+
+    #[test]
+    fn a_rule_is_offered_for_one_destination_or_one_program() {
+        let machine = Machine::new();
+        let _parked = machine.request("GET", "/v1");
+        machine.program(1, "/usr/bin/git");
+        let now = machine.get("live", json!({}));
+        let both = json!([
+            { "kind": "request", "id": now["requests"][0]["id"], "remember": true },
+            named(&now["programs"][0], Some("name")),
+        ]);
+        let args = json!({ "allow": true, "always": true, "parked": both });
+        let answer = machine.get("answer", args);
+        assert_eq!(answer["outcomes"][1]["answered"], 1);
+        assert!(answer["rule"]["why"].is_string(), "{answer}");
+    }
+
     /// The cage names its own programs, and a rule reads `*` as any name.
     #[test]
     fn a_program_no_rule_names_alone_is_neither_remembered_nor_answered() {
@@ -710,7 +874,7 @@ mod tests {
     #[test]
     fn a_session_that_does_not_answer_is_still_looked_into() {
         let data = TmpDir::new();
-        let me = registered(data.path());
+        let me = registered(data.path(), Path::new("/work/shop"));
         let _held = [
             bound(&control::control_socket(data.path(), me.pid)),
             bound(&proc_control_socket(data.path(), me.pid)),

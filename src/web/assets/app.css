@@ -365,6 +365,7 @@ a.trust { text-decoration: none; }
 .parked .where b { color: var(--body); font-weight: 500; }
 .parked .hint { margin: 0; max-width: 62ch; }
 .answers { width: 100%; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.6rem 1rem; }
+.which:empty { display: none; }
 .asked { width: 100%; max-height: 16rem; overflow-y: auto; }
 .asked li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 1rem; padding: 0.3rem 0; }
 .asked li + li { border-top: 1px solid var(--line); }
@@ -391,7 +392,11 @@ dialog > input:focus { outline: none; border-color: var(--line-strong); }
 .results button { display: grid; grid-template-columns: 1fr auto; gap: 0 1rem; width: 100%; border: 0; background: none; text-align: left; padding: 0.5rem 0.7rem; border-radius: 6px; color: var(--ink); }
 .results button small { color: var(--muted); }
 .results [aria-selected="true"], .results button:hover { background: var(--chosen); }
-.ask { padding: 1.3rem 1.4rem; display: grid; gap: 0.8rem; }
+.ask { padding: 1.3rem 1.4rem; display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.8rem; overflow-wrap: anywhere; }
+.rule { width: min(46rem, calc(100vw - 2rem)); }
+.rule .diff { margin: 0; max-height: 16rem; padding: 0.4rem 0 0.8rem; }
+.rule h3 { font-size: 1rem; }
+.rule li { padding: 0.12rem 0; }
 .toast { position: fixed; bottom: 1.4rem; left: 50%; translate: -50% 0; background: var(--ink); color: var(--paper); padding: 0.6rem 1.05rem; border-radius: var(--radius); z-index: 9; max-width: calc(100vw - 2rem); }
 
 @media (max-width: 1080px) {

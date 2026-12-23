@@ -59,6 +59,12 @@ impl Response {
         )
     }
 
+    /// What a refusal says, or `None` for an answer that is none.
+    pub(super) fn why(&self) -> Option<String> {
+        let said: serde_json::Value = serde_json::from_slice(&self.body).ok()?;
+        said["error"].as_str().map(str::to_string)
+    }
+
     #[cfg(test)]
     pub(super) fn status(&self) -> u16 {
         self.status

@@ -30,7 +30,7 @@ pub(super) type Answer = Result<Json, Response>;
 /// The config file a call is about.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
-enum Target {
+pub(super) enum Target {
     /// The `.sbx.toml` of the project the page is on.
     Project,
     /// The global `sbx.toml`.
@@ -44,12 +44,12 @@ enum Target {
 }
 
 /// A [`Target`] found on disk.
-struct Place {
+pub(super) struct Place {
     /// The entry the target names.
     entry: PathBuf,
     /// The file it is written in: the entry, or the file an entry trusted by location links to,
     /// which is what `-c` names to a verb that refuses the link.
-    file: PathBuf,
+    pub(super) file: PathBuf,
     /// Whether a launch applies it under a trust marker.
     gated: bool,
 }
@@ -97,16 +97,16 @@ fn base_of(read: &ConfigRead) -> Option<String> {
 }
 
 /// A target as one read found it, and what its trust says.
-struct Found {
-    place: Place,
-    read: ConfigRead,
+pub(super) struct Found {
+    pub(super) place: Place,
+    pub(super) read: ConfigRead,
     /// The text read, empty where there is no file.
-    text: String,
-    base: String,
+    pub(super) text: String,
+    pub(super) base: String,
     /// The verdict and the files it covers, for a project's config.
     trust: Option<(TrustState, trust::TrustInputs)>,
     /// Why a write to a project's config cannot be trusted along with it, when it cannot.
-    untrusted_write: Option<String>,
+    pub(super) untrusted_write: Option<String>,
 }
 
 impl Found {
@@ -127,7 +127,7 @@ impl Found {
 }
 
 /// Read the target of a call, once.
-fn find(target: &Target, project: &Path) -> Result<Found, Response> {
+pub(super) fn find(target: &Target, project: &Path) -> Result<Found, Response> {
     let place = target.place(project)?;
     if place.gated
         && let Some(link) = manage::link_at(&place.entry)
@@ -446,13 +446,18 @@ fn preview(args: &Edit) -> Answer {
         }
         None => laid_on.clone(),
     };
-    let verdict = manage::judge_document(&found.place.file, &found.text, &text);
+    Ok(outcome(&project, &found, &text))
+}
+
+/// What writing `text` over what was `found` would do, for the page to show before it is written.
+pub(super) fn outcome(project: &Path, found: &Found, text: &str) -> Json {
+    let verdict = manage::judge_document(&found.place.file, &found.text, text);
     let mut grants = Json::Null;
     let mut stops = Vec::new();
     if let Some((state, _)) = &found.trust {
         // What a launch reads today, against what it reads once the edit is approved.
-        let before = config::load_as(&project, found.text.as_bytes(), *state);
-        let after = config::load_as(&project, text.as_bytes(), TrustState::Trusted);
+        let before = config::load_as(project, found.text.as_bytes(), *state);
+        let after = config::load_as(project, text.as_bytes(), TrustState::Trusted);
         if let (Ok(before), Ok(after)) = (before, after) {
             let mut given = config::grants(&before, &after);
             config::sort_grants(&mut given);
@@ -461,11 +466,11 @@ fn preview(args: &Edit) -> Answer {
         }
     }
     let parsed = text.parse::<toml_edit::DocumentMut>().ok();
-    let why_untrusted = found.untrusted_with(&text);
-    Ok(json!({
+    let why_untrusted = found.untrusted_with(text);
+    json!({
         "text": text,
         "value": parsed.as_ref().map(reconcile::to_json),
-        "diff": diff_json(&found.text, &text),
+        "diff": diff_json(&found.text, text),
         "changed": text != found.text,
         "refused": verdict.brought,
         "faults": verdict.held,
@@ -475,7 +480,7 @@ fn preview(args: &Edit) -> Answer {
         "gated": found.place.gated,
         "may_trust": found.place.gated && why_untrusted.is_none(),
         "why_untrusted": why_untrusted,
-    }))
+    })
 }
 
 /// Write an edit, and trust it where the person asked for it and the contents it was made from
@@ -664,19 +669,19 @@ fn effective(args: &Effective) -> Answer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::testutil::{EnvLock, EnvVar, TmpDir, env_lock};
 
     /// A project and the directories of a user, every one of them the test's own.
-    struct Desk {
+    pub(in crate::web) struct Desk {
         tmp: TmpDir,
         _env: [EnvVar; 3],
         _lock: EnvLock,
     }
 
     impl Desk {
-        fn new() -> Self {
+        pub(in crate::web) fn new() -> Self {
             let lock = env_lock();
             let tmp = TmpDir::new();
             for dir in ["config/sbx", "state", "data", "shop"] {
@@ -694,16 +699,21 @@ mod tests {
             }
         }
 
-        fn project(&self) -> PathBuf {
+        pub(in crate::web) fn project(&self) -> PathBuf {
             self.tmp.path().join("shop").canonicalize().unwrap()
         }
 
-        fn config(&self) -> PathBuf {
+        /// The directory of the global config.
+        pub(in crate::web) fn config_dir(&self) -> PathBuf {
+            self.tmp.path().join("config/sbx")
+        }
+
+        pub(in crate::web) fn config(&self) -> PathBuf {
             self.project().join(config::PROJECT_CONFIG)
         }
 
         /// The status and the answer of a call on the project.
-        fn call(&self, name: &str, mut args: Json) -> (u16, Json) {
+        pub(in crate::web) fn call(&self, name: &str, mut args: Json) -> (u16, Json) {
             args["project"] = json!(self.project());
             let answer = call(name, args.to_string().as_bytes(), None).expect("the call exists");
             let body = serde_json::from_slice(answer.body()).expect("an answer is JSON");
@@ -711,13 +721,13 @@ mod tests {
         }
 
         /// The answer of a call that is let through.
-        fn get(&self, name: &str, args: Json) -> Json {
+        pub(in crate::web) fn get(&self, name: &str, args: Json) -> Json {
             let (status, answer) = self.call(name, args);
             assert_eq!(status, 200, "{name}: {answer}");
             answer
         }
 
-        fn trust_word(&self) -> Json {
+        pub(in crate::web) fn trust_word(&self) -> Json {
             self.get("overview", json!({}))["trust"].clone()
         }
     }
@@ -909,6 +919,28 @@ mod tests {
         let write = json!({ "target": target, "base": doc["base"], "text": seen["text"] });
         desk.get("apply", write);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "gpu = true\n");
+    }
+
+    #[test]
+    fn an_edit_whose_approval_cannot_be_kept_is_written_and_says_so() {
+        let desk = Desk::new();
+        let store = trust::default_store_dir().unwrap();
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(&store, "not a directory").unwrap();
+        let doc = desk.get("document", json!({ "target": project_file() }));
+        let write = json!({
+            "target": project_file(), "base": doc["base"], "text": "gpu = true\n", "trust": true,
+        });
+        let done = desk.get("apply", write);
+        assert_eq!(done["trusted"], false, "{done}");
+        assert!(
+            done["notes"].to_string().contains("not be trusted"),
+            "{done}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(desk.config()).unwrap(),
+            "gpu = true\n"
+        );
     }
 
     #[test]

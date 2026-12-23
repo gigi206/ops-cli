@@ -1,0 +1,642 @@
+//! The rule that has the launches to come answer as a person just did.
+//!
+//! An answer held for its session ends with it. [`plan`] lays the rule that outlives it onto the
+//! config of the project the session runs in, as `sbx net allow` and `sbx proc allow` lay theirs,
+//! and shows what that gives. It writes nothing: the page writes the text it showed, over the
+//! contents it was made from, through [`super::api`]'s `apply`.
+//!
+//! A rule is offered only where a launch resolved over that text answers what was asked as the
+//! person did, and keeps the whole of the policy it has without it. A table written in a project
+//! replaces the one the global config gives it, so the rule of a project that takes its policy from
+//! there would have it stop asking, or lose its other rules, for one answer.
+
+use std::path::Path;
+
+use serde_json::{Value as Json, json};
+use toml_edit::DocumentMut;
+
+use super::api::{self, Target, shown};
+use crate::allowlist::{Decision, EgressPolicy, Slot};
+use crate::config::manage::{self, EgressList, ProcList, Scope};
+use crate::config::{self, LayersBelow, NetworkPolicy, Provenance, Resolved};
+use crate::diag;
+use crate::proc_policy::{ProcMode, ProcPolicy, Verdict};
+use crate::session::Session;
+use crate::trust::{ConfigRead, TrustState};
+
+/// What was answered, as its session had it parked.
+pub(super) enum Asked {
+    /// Requests to one destination.
+    Requests {
+        host: String,
+        port: u16,
+        /// The method, empty where the session does not say it, and the path of each.
+        each: Vec<(String, String)>,
+    },
+    /// The start of a program, and the rule that names it.
+    Program { path: String, rule: String },
+}
+
+/// Why no rule is offered, and the page where the person can act on it.
+struct Unsaved {
+    why: String,
+    at: Json,
+}
+
+impl Unsaved {
+    fn because(why: impl Into<String>) -> Self {
+        Unsaved {
+            why: why.into(),
+            at: Json::Null,
+        }
+    }
+
+    fn json(self) -> Json {
+        json!({ "why": diag::visible_lines(&self.why), "at": self.at })
+    }
+}
+
+/// The answer to a page that asked for a rule where `why` leaves none to offer.
+pub(super) fn none(why: &str) -> Json {
+    Unsaved::because(why).json()
+}
+
+/// The rule that has the launches of `session`'s project answer `asked` as it was, and what writing
+/// it would do; that they already do; or why none is offered.
+pub(super) fn plan(session: &Session, allow: bool, asked: &Asked) -> Json {
+    planned(session, allow, asked).unwrap_or_else(Unsaved::json)
+}
+
+/// [`plan`], with why there is none as an error.
+fn planned(session: &Session, allow: bool, asked: &Asked) -> Result<Json, Unsaved> {
+    let project = session.project.as_path();
+    let Some(named) = project.to_str() else {
+        return Err(Unsaved::because(
+            "the path of its project is not text, and no trust can be recorded for it",
+        ));
+    };
+    let found = api::find(&Target::Project, project)
+        .map_err(|refused| Unsaved::because(refused.why().unwrap_or_default()))?;
+    let file = found.place.file.as_path();
+    if let Some(why) = &found.untrusted_write {
+        return Err(Unsaved {
+            why: format!("{}: {why}", shown(file)),
+            at: json!({ "trust": true }),
+        });
+    }
+
+    let app = session.app();
+    let over = |text: &str| {
+        config::load_as(project, text.as_bytes(), TrustState::Trusted)
+            .map_err(|why| Unsaved::because(format!("{}: {why}", shown(file))))
+    };
+    let layers = over(&found.text)?;
+    if let Some(name) = app.filter(|name| !layers.apps.contains_key(*name)) {
+        return Err(Unsaved::because(format!(
+            "no app is named `{}` any more",
+            diag::visible(name)
+        )));
+    }
+    let now = launched(layers.clone(), app);
+    if let Some(stop) = now.refusals.first() {
+        return Err(Unsaved::because(format!("a launch there stops: {stop}")));
+    }
+    if asked.decided(&now, allow) {
+        return Ok(json!({ "already": true }));
+    }
+
+    // The app's own table first, which reaches the fewest launches.
+    let tables = app.map(Some).into_iter().chain([None]);
+    let mut refused = None;
+    for (table, rule) in tables.flat_map(|table| asked.rules(allow).map(move |rule| (table, rule)))
+    {
+        let text = match asked.laid(file, &found.text, table, allow, &rule, project) {
+            Ok(text) => text,
+            Err(why) => {
+                refused.get_or_insert(why);
+                continue;
+            }
+        };
+        let after = launched(over(&text)?, app);
+        if !asked.decided(&after, allow) || !asked.keeps(&now, &after) {
+            continue;
+        }
+        let was = match &found.read {
+            ConfigRead::Absent => Err(std::io::ErrorKind::NotFound.into()),
+            read => Ok(read.bytes().to_vec()),
+        };
+        let mut plan = api::outcome(project, &found, &text);
+        let mut notes = LayersBelow::over(file, &was).replaced(&text);
+        notes.extend(asked.notes(&now, &rule, app.is_some() && table.is_none()));
+        if let Some(held) = plan["notes"].as_array_mut() {
+            held.extend(notes.into_iter().map(|note| json!(diag::visible(&note))));
+        }
+        plan["rule"] = json!(rule);
+        plan["project"] = json!(named);
+        plan["path"] = json!(shown(file));
+        plan["base"] = json!(found.base);
+        return Ok(plan);
+    }
+    Err(asked.unsaved(&layers, &now, app, allow, refused))
+}
+
+/// What a launch of `app`, or of the project itself, runs under.
+fn launched(mut layers: Resolved, app: Option<&str>) -> Resolved {
+    if let Some(app) = app.and_then(|name| layers.apps.remove(name)) {
+        layers.refusals.extend(app.refusals.iter().cloned());
+        layers.merge_app(app);
+    }
+    layers
+}
+
+impl Asked {
+    /// The section of the page's settings that holds the rules for this.
+    fn section(&self) -> &'static str {
+        match self {
+            Asked::Requests { .. } => "network",
+            Asked::Program { .. } => "programs",
+        }
+    }
+
+    /// The rules that may answer this, the narrowest first. A destination is named with its port,
+    /// but for the one a bare host stands for. An allow rule with no method takes an app's
+    /// `default_methods`, so one that names every method follows it.
+    fn rules(&self, allow: bool) -> impl Iterator<Item = String> + use<> {
+        let (rule, every_method) = match self {
+            Asked::Requests { host, port, .. } => {
+                let to = match port {
+                    443 => host.clone(),
+                    port => format!("{host}:{port}"),
+                };
+                let every_method = allow.then(|| format!("{{*}} {to}"));
+                (to, every_method)
+            }
+            Asked::Program { rule, .. } => (rule.clone(), None),
+        };
+        std::iter::once(rule).chain(every_method)
+    }
+
+    /// `text`, what `file` holds, with `rule` laid onto the table of `app` or the project's own.
+    fn laid(
+        &self,
+        file: &Path,
+        text: &str,
+        app: Option<&str>,
+        allow: bool,
+        rule: &str,
+        project: &Path,
+    ) -> Result<String, String> {
+        let mut doc: DocumentMut = text.parse().map_err(|e| format!("{}: {e}", shown(file)))?;
+        match self {
+            Asked::Requests { .. } => {
+                let (list, slot) = match allow {
+                    true => (EgressList::Allow, Slot::Allow),
+                    false => (EgressList::Deny, Slot::Deny),
+                };
+                manage::admit_egress_rule(rule, slot)?;
+                let inherited = crate::inherited_posture(&Scope::Local, app, project);
+                manage::lay_egress_rule(file, &mut doc, app, list, rule, inherited)
+            }
+            Asked::Program { .. } => {
+                let list = match allow {
+                    true => ProcList::Allow,
+                    false => ProcList::Deny,
+                };
+                let below = crate::proc_below(&Scope::Local, app, project);
+                manage::lay_proc_rule(file, &mut doc, app, list, rule, &below)
+            }
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(doc.to_string())
+    }
+
+    /// Whether a launch under `policy` answers all of this by itself, and as the person did.
+    fn decided(&self, policy: &Resolved, allow: bool) -> bool {
+        match self {
+            Asked::Requests { host, port, each } => match &policy.network {
+                NetworkPolicy::Shared => allow,
+                NetworkPolicy::Isolated => !allow,
+                NetworkPolicy::Allowlist(egress) => each.iter().all(|(method, path)| match egress
+                    .explain(host, *port, path, method)
+                {
+                    Decision::AllowedBy(_) | Decision::AllowedDefault => allow,
+                    Decision::DeniedBy(_) | Decision::DeniedDefault => !allow,
+                    Decision::Ask => false,
+                }),
+            },
+            Asked::Program { path, .. } => match policy.proc.decide(&[], path) {
+                Verdict::Allow => allow,
+                Verdict::Deny => !allow,
+                Verdict::Ask => false,
+            },
+        }
+    }
+
+    /// Whether the policy of this kind in `now` is still whole in `after`.
+    fn keeps(&self, now: &Resolved, after: &Resolved) -> bool {
+        match self {
+            Asked::Requests { .. } => match (&now.network, &after.network) {
+                (NetworkPolicy::Allowlist(now), NetworkPolicy::Allowlist(after)) => {
+                    keeps_egress(now, after)
+                }
+                _ => false,
+            },
+            Asked::Program { .. } => keeps_programs(&now.proc, &after.proc),
+        }
+    }
+
+    /// What a person must know of `rule` besides its text. `whole` says that the rule of an app is
+    /// written for its whole project.
+    fn notes(&self, now: &Resolved, rule: &str, whole: bool) -> Vec<String> {
+        let (asks, what, flag) = match self {
+            Asked::Requests { .. } => {
+                use crate::allowlist::DefaultAction::Ask;
+                let asks = matches!(&now.network, NetworkPolicy::Allowlist(egress) if egress.default_action() == Ask);
+                (asks, "network", "--net")
+            }
+            Asked::Program { .. } => (now.proc.mode == ProcMode::Ask, "program", "--proc"),
+        };
+        let mut notes = Vec::new();
+        if whole {
+            notes.push(format!(
+                "The {what} policy of this app is the project's, so the rule is written for every \
+                 launch of the project that has none of its own."
+            ));
+        }
+        if !asks {
+            notes.push(format!(
+                "The configuration does not ask here: this session was started with a {what} policy \
+                 of its own, or the configuration changed since. A launch started with `{flag}` \
+                 does not read this rule."
+            ));
+        }
+        if rule.starts_with("{*} ") {
+            notes.push(
+                "`{*}` stands for every method. Without it, the rule of an app covers its \
+                 `default_methods` alone, which are GET and HEAD unless it sets others."
+                    .into(),
+            );
+        }
+        if rule.starts_with("/nix/store/") {
+            notes.push(
+                "The path of this file changes when its package is updated, and the rule no longer \
+                 names it then."
+                    .into(),
+            );
+        }
+        notes
+    }
+
+    /// Why no rule written in the project does it: a rule that wins over it, a policy held by a file
+    /// under the project's, or what the writer `refused`.
+    fn unsaved(
+        &self,
+        layers: &Resolved,
+        now: &Resolved,
+        app: Option<&str>,
+        allow: bool,
+        refused: Option<String>,
+    ) -> Unsaved {
+        if allow && let Some(rule) = self.denied_by(now) {
+            return Unsaved::because(format!(
+                "the configuration denies it with `{}`, and a `deny` wins over an `allow`",
+                diag::visible(&rule)
+            ));
+        }
+        let own = app.and_then(|name| Some((name, layers.apps.get(name)?)));
+        let (own, origin, what) = match self {
+            Asked::Requests { .. } => (
+                own.filter(|(_, app)| app.network.is_some())
+                    .map(|(name, app)| (name, app.network_origin)),
+                layers.network_origin,
+                "network",
+            ),
+            Asked::Program { .. } => (
+                own.filter(|(_, app)| app.proc.is_some())
+                    .map(|(name, app)| (name, app.proc_origin)),
+                layers.proc_origin,
+                "program",
+            ),
+        };
+        let held = match own {
+            Some((name, Provenance::Global)) => Some((
+                "the settings of the app",
+                json!({ "kind": "app", "name": name }),
+            )),
+            None if origin == Provenance::Global => {
+                Some(("the global settings", json!({ "kind": "global" })))
+            }
+            _ => None,
+        };
+        match held {
+            Some((held, scope)) => Unsaved {
+                why: format!(
+                    "its {what} policy is set in {held}, and a rule written in the project would \
+                     replace that policy rather than add to it. Add the rule there"
+                ),
+                at: json!({ "scope": scope, "section": self.section() }),
+            },
+            None => Unsaved::because(refused.unwrap_or_else(|| {
+                format!("no {what} rule written in the project has its launches answer this way")
+            })),
+        }
+    }
+
+    /// The `deny` rule that decides some of this in `now`.
+    fn denied_by(&self, now: &Resolved) -> Option<String> {
+        match self {
+            Asked::Requests { host, port, each } => {
+                let NetworkPolicy::Allowlist(egress) = &now.network else {
+                    return None;
+                };
+                each.iter().find_map(|(method, path)| {
+                    match egress.explain(host, *port, path, method) {
+                        Decision::DeniedBy(rule) => Some(rule.to_string()),
+                        _ => None,
+                    }
+                })
+            }
+            Asked::Program { path, .. } => {
+                let alone = |rule| ProcPolicy {
+                    mode: ProcMode::Enforce,
+                    deny: vec![rule],
+                    ..ProcPolicy::default()
+                };
+                let mut deny = now.proc.deny.iter();
+                deny.find(|rule| alone((*rule).clone()).decide(&[], path) == Verdict::Deny)
+                    .map(|rule| rule.as_str().to_string())
+            }
+        }
+    }
+}
+
+/// Whether `after` holds the posture of `now`, each of its rules and each of its settings.
+fn keeps_egress(now: &EgressPolicy, after: &EgressPolicy) -> bool {
+    let held = |was: &[crate::allowlist::Rule], is: &[crate::allowlist::Rule]| {
+        let is: Vec<String> = is.iter().map(ToString::to_string).collect();
+        was.iter().all(|rule| is.contains(&rule.to_string()))
+    };
+    now.default_action() == after.default_action()
+        && held(now.allow_rules(), after.allow_rules())
+        && held(now.deny_rules(), after.deny_rules())
+        && held(now.mute_rules(), after.mute_rules())
+        && after.settings_dropped_from(now).is_empty()
+}
+
+/// Whether `after` holds the mode of `now` and each of its rules. A policy that blocks nothing is
+/// kept by one that blocks what its `deny` names alone.
+fn keeps_programs(now: &ProcPolicy, after: &ProcPolicy) -> bool {
+    let mode = now.mode == after.mode
+        || matches!(
+            (now.mode, after.mode),
+            (ProcMode::Off | ProcMode::Observe, ProcMode::Enforce)
+        );
+    mode && now.allow.iter().all(|rule| after.allow.contains(rule))
+        && now.deny.iter().all(|rule| after.deny.contains(rule))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::api::tests::Desk;
+    use super::*;
+    use crate::session::{Kind, SessionRuntime};
+
+    impl Desk {
+        /// The plan of a rule for what a session of `app`, or of the project itself, asked.
+        fn plan(&self, app: Option<&str>, allow: bool, asked: &Asked) -> Json {
+            let runtime = match app {
+                Some(name) => SessionRuntime::GlobalApp(name.into()),
+                None => SessionRuntime::Project,
+            };
+            let session = Session::current(self.project(), Kind::Run, runtime).unwrap();
+            plan(&session, allow, asked)
+        }
+
+        /// Write what `plan` showed, as the page does.
+        fn save(&self, plan: &Json) -> (u16, Json) {
+            let write = json!({
+                "target": { "kind": "project" }, "base": plan["base"], "text": plan["text"],
+                "trust": true,
+            });
+            self.call("apply", write)
+        }
+
+        fn write_global(&self, file: &str, text: &str) {
+            let file = self.config_dir().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+
+        /// Put `text` in the project's config, and approve it.
+        fn approved(&self, text: &str) {
+            std::fs::write(self.config(), text).unwrap();
+            let shown = self.get("review", json!({}));
+            self.get("approve", json!({ "digest": shown["digest"] }));
+        }
+    }
+
+    fn request(port: u16, methods: &[&str]) -> Asked {
+        Asked::Requests {
+            host: "api.test".into(),
+            port,
+            each: methods
+                .iter()
+                .map(|method| (method.to_string(), "/v1".to_string()))
+                .collect(),
+        }
+    }
+
+    fn program(path: &str, rule: &str) -> Asked {
+        Asked::Program {
+            path: path.into(),
+            rule: rule.into(),
+        }
+    }
+
+    const GIT: &str = "/usr/bin/git";
+
+    #[test]
+    fn a_rule_is_shown_before_it_is_written_and_answers_from_then_on() {
+        let desk = Desk::new();
+        let held = "[network]\nmode = \"ask\"\nallow = [\"example.com\"] # kept\n";
+        desk.approved(held);
+        for (allow, rule) in [(true, "api.test"), (false, "api.test:8443")] {
+            let port = if allow { 443 } else { 8443 };
+            let asked = request(port, &["GET", "POST"]);
+            let before = std::fs::read_to_string(desk.config()).unwrap();
+            let plan = desk.plan(None, allow, &asked);
+            assert_eq!(plan["rule"], rule, "{plan}");
+            assert_eq!(plan["may_trust"], true, "{plan}");
+            assert_eq!(plan["notes"], json!([]), "{plan}");
+            assert_eq!(
+                std::fs::read_to_string(desk.config()).unwrap(),
+                before,
+                "a plan writes nothing"
+            );
+            assert_eq!(
+                desk.save(&plan),
+                (200, json!({ "trusted": true, "stops": [], "notes": [] }))
+            );
+            assert_eq!(desk.trust_word(), "trusted");
+            assert_eq!(desk.plan(None, allow, &asked), json!({ "already": true }));
+        }
+        let text = std::fs::read_to_string(desk.config()).unwrap();
+        assert!(text.contains("# kept"), "{text}");
+    }
+
+    #[test]
+    fn a_rule_shown_over_contents_that_changed_is_not_written() {
+        let desk = Desk::new();
+        desk.approved("network = \"ask\"\n");
+        let plan = desk.plan(None, true, &request(443, &["GET"]));
+        let since = "network = \"ask\"\ngpu = true\n";
+        std::fs::write(desk.config(), since).unwrap();
+        assert_eq!(desk.save(&plan).0, 409);
+        assert_eq!(std::fs::read_to_string(desk.config()).unwrap(), since);
+    }
+
+    /// An app reads its unscoped rules as its `default_methods`, so the host alone would have the
+    /// next launch ask again about the request that was just allowed.
+    #[test]
+    fn the_rule_of_an_app_answers_the_method_that_was_asked_and_joins_its_own_rules() {
+        let desk = Desk::new();
+        desk.write_global(
+            "apps/demo.toml",
+            "cmd = \"demo\"\n[network]\nmode = \"ask\"\nallow = [\"example.com\"]\n",
+        );
+        for (methods, rule) in [
+            (&["GET"][..], "api.test"),
+            (&["GET", "POST"], "{*} api.test"),
+        ] {
+            let asked = request(443, methods);
+            let plan = desk.plan(Some("demo"), true, &asked);
+            assert_eq!(plan["rule"], rule, "{plan}");
+            let text = plan["text"].as_str().unwrap();
+            assert!(text.contains("[app.demo.network]"), "{text}");
+            let widened = plan["notes"].to_string().contains("every method");
+            assert_eq!(widened, rule.contains('*'), "{plan}");
+            assert!(
+                !text.contains("mode"),
+                "it amends the app's own policy: {text}"
+            );
+        }
+        let asked = request(443, &["POST"]);
+        assert_eq!(desk.save(&desk.plan(Some("demo"), true, &asked)).0, 200);
+        assert_eq!(
+            desk.plan(Some("demo"), true, &asked),
+            json!({ "already": true })
+        );
+    }
+
+    /// What is asked about on port 80 is a request inside TLS, which an `http://` rule never names.
+    #[test]
+    fn a_rule_names_the_port_that_was_asked() {
+        let desk = Desk::new();
+        desk.approved("network = \"ask\"\n");
+        for port in [80, 8443] {
+            let plan = desk.plan(None, true, &request(port, &["GET"]));
+            assert_eq!(plan["rule"], format!("api.test:{port}"), "{plan}");
+        }
+    }
+
+    /// A table written in the project would take the place of the global one, posture included.
+    #[test]
+    fn a_policy_set_under_the_project_is_not_replaced_by_one_rule() {
+        let desk = Desk::new();
+        desk.write_global(
+            "sbx.toml",
+            "[network]\nmode = \"ask\"\nallow = [\"example.com\"]\n[proc]\nmode = \"ask\"\n",
+        );
+        desk.write_global("apps/demo.toml", "cmd = \"demo\"\n[proc]\nmode = \"ask\"\n");
+        let global = json!({ "kind": "global" });
+        let app = json!({ "kind": "app", "name": "demo" });
+        for allow in [true, false] {
+            for (who, asked, scope, section) in [
+                (None, request(443, &["GET"]), &global, "network"),
+                (None, program(GIT, "git"), &global, "programs"),
+                (Some("demo"), program(GIT, "git"), &app, "programs"),
+            ] {
+                let plan = desk.plan(who, allow, &asked);
+                assert_eq!(
+                    plan["at"],
+                    json!({ "scope": scope, "section": section }),
+                    "{who:?} {allow}: {plan}"
+                );
+                assert!(plan["why"].is_string() && plan["text"].is_null(), "{plan}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_project_whose_contents_nobody_approved_gets_no_rule() {
+        let desk = Desk::new();
+        let ask = "network = \"ask\"\n";
+        std::fs::write(desk.config(), ask).unwrap();
+        let asked = request(443, &["GET"]);
+        for word in ["untrusted", "changed"] {
+            assert_eq!(desk.trust_word(), word);
+            let plan = desk.plan(None, true, &asked);
+            assert_eq!(plan["at"], json!({ "trust": true }), "{word}: {plan}");
+            desk.approved(ask);
+            std::fs::write(desk.config(), "network = \"ask\"\ngpu = true\n").unwrap();
+        }
+    }
+
+    #[test]
+    fn an_allow_that_a_deny_beats_is_not_offered() {
+        let desk = Desk::new();
+        desk.approved(
+            "[network]\nmode = \"ask\"\ndeny = [\"*.test\"]\n[proc]\nmode = \"ask\"\ndeny = [\"gi?\"]\n",
+        );
+        for (asked, rule) in [
+            (request(443, &["GET"]), "*.test"),
+            (program(GIT, "git"), "gi?"),
+        ] {
+            let plan = desk.plan(None, true, &asked);
+            let why = plan["why"].as_str().unwrap();
+            assert!(why.contains(rule), "{why}");
+            assert_eq!(desk.plan(None, false, &asked), json!({ "already": true }));
+        }
+    }
+
+    #[test]
+    fn a_program_is_decided_by_its_file_or_by_its_name() {
+        let desk = Desk::new();
+        desk.approved("[proc]\nmode = \"ask\"\n");
+        for (allow, rule) in [(true, "git"), (false, "/usr/bin/curl")] {
+            let path = if allow { GIT } else { rule };
+            let asked = program(path, rule);
+            let plan = desk.plan(None, allow, &asked);
+            assert_eq!(plan["rule"], rule, "{plan}");
+            assert_eq!(desk.save(&plan).0, 200);
+            assert_eq!(desk.plan(None, allow, &asked), json!({ "already": true }));
+        }
+        let stored = "/nix/store/abc-jq/bin/jq";
+        let plan = desk.plan(None, true, &program(stored, stored));
+        assert!(plan["notes"].to_string().contains("updated"), "{plan}");
+    }
+
+    /// An app with no program policy of its own runs under the project's, and one of its own would
+    /// take its place.
+    #[test]
+    fn an_app_under_the_policy_of_its_project_gets_the_rule_there() {
+        let desk = Desk::new();
+        desk.write_global("apps/demo.toml", "cmd = \"demo\"\n");
+        desk.approved("[proc]\nmode = \"ask\"\n");
+        let plan = desk.plan(Some("demo"), true, &program(GIT, "git"));
+        let text = plan["text"].as_str().unwrap();
+        assert!(!text.contains("app.demo"), "{text}");
+        assert!(plan["notes"].to_string().contains("every launch"), "{plan}");
+    }
+
+    /// `--net ask` over a project that says nothing: its other launches refuse what no rule allows.
+    #[test]
+    fn a_rule_for_a_session_that_asked_on_its_own_says_what_reads_it() {
+        let desk = Desk::new();
+        let plan = desk.plan(None, true, &request(443, &["GET"]));
+        assert_eq!(plan["rule"], "api.test", "{plan}");
+        assert!(plan["notes"].to_string().contains("--net"), "{plan}");
+        let denied = desk.plan(None, false, &request(443, &["GET"]));
+        assert_eq!(denied, json!({ "already": true }));
+    }
+}
