@@ -485,8 +485,9 @@ mainstream distribution uses, and a project that needs another one sets `PATH` t
 ## Settings a declared image takes over
 
 [`timezone`](timezone) has no effect: the image supplies its own `/etc/localtime`, and `sbx`
-stops emitting the link that setting writes. Declaring both is reported as a warning rather
-than left to be discovered.
+stops emitting the link that setting writes and the `TZ` variable that goes with it. Declaring
+both is reported as a warning rather than left to be discovered. A `TZ` set through
+[`env`](env) still applies, to the programs that read it.
 
 `NIX_LD` and `NIX_LD_LIBRARY_PATH` are not set either. They steer the `nix-ld` shim, which
 is not mounted over an image's own loader: a foreign binary gets the distribution's loader

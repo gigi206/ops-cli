@@ -3718,6 +3718,42 @@ fn a_distribution_cage_carries_no_nix_ld_substitution() {
     }
 }
 
+/// The zone of a distribution cage is the image's, for the programs that read `TZ` as for those
+/// that read `/etc/localtime`, whatever `timezone` says. A `TZ` the configuration sets is kept, with
+/// the database it is looked up in.
+#[test]
+fn a_distribution_cage_takes_its_zone_from_the_image() {
+    let zone_env = |distro: bool, env: &[(String, String)]| {
+        let overlay = Overlay {
+            env,
+            binds: &[],
+            bin_paths: &[],
+            timezone: "Europe/Paris",
+            fresh_release_tokens: &[],
+            ignore_project_mise: false,
+            mise_files: &[],
+            share_install_pools: false,
+            share_project_pool: false,
+            git_config_read_only: false,
+        };
+        let mut userland = userland();
+        userland.distro = distro.then(|| PathBuf::from("/store/distro/rootfs"));
+        let mut found = cage_env(&base_paths(), &userland, &nix_mount(), &overlay);
+        found.retain(|(key, _)| key == "TZ" || key == "TZDIR");
+        found.sort();
+        found
+    };
+    let pair = |key: &str, value: &str| (key.to_string(), value.to_string());
+    let database = pair("TZDIR", CAGE_ZONEINFO);
+    assert_eq!(zone_env(true, &[]), std::slice::from_ref(&database));
+    let declared = pair("TZ", "Asia/Tokyo");
+    assert_eq!(
+        zone_env(true, std::slice::from_ref(&declared)),
+        [declared, database.clone()]
+    );
+    assert_eq!(zone_env(false, &[]), [pair("TZ", "Europe/Paris"), database]);
+}
+
 #[test]
 fn a_distribution_leads_the_base_userland_on_path_but_not_the_declared_tools() {
     let spec = assembled_on_distro();

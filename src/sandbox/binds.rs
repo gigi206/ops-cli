@@ -1519,8 +1519,13 @@ fn cage_env(
     // the interpreter path, and it is what a foreign binary gets — which is the whole point of
     // declaring one. Nothing then reads either variable, so carrying them would leave the cage
     // describing a substitution that is not happening.
+    //
+    // Nor is `/etc/localtime` sbx's there: the image supplies it, and a `TZ` beside it would give
+    // the programs that read the variable another zone than those that read the file. `TZDIR`
+    // stays, naming the database, which is mounted all the same, for a `TZ` a trusted `[env]` sets.
     if userland.distro.is_some() {
-        env.retain(|(key, _)| key != "NIX_LD" && key != "NIX_LD_LIBRARY_PATH");
+        let hermetic_only = ["NIX_LD", "NIX_LD_LIBRARY_PATH", "TZ"];
+        env.retain(|(key, _)| !hermetic_only.contains(&key.as_str()));
     }
     env.extend(mise_env(
         paths.mise_project_src.is_some(),
