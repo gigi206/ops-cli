@@ -2342,9 +2342,14 @@ fn pump_redacting<R: Read, W: Write>(
         .iter()
         .any(|n| memchr::memchr2(b'\r', b'\n', n.as_bytes()).is_some());
     // One window, reused for the whole stream: the carry sits at its head and each read is appended
-    // behind it, so a body of any length costs the two allocations below and no more. Draining the
+    // behind it, so a body of any length costs the allocations below and no more. Draining the
     // emitted prefix shifts only the carry, which is `most` bytes at the longest.
+    //
+    // Kept twice, as it came and masked. A value may begin a longer one, and masked where it is
+    // looked for it would take away the beginning the longer one is recognised by once the next
+    // read brings its end.
     let mut window: Vec<u8> = Vec::with_capacity(most + RELAY_CHUNK);
+    let mut masked: Vec<u8> = Vec::with_capacity(most + RELAY_CHUNK);
     let mut buf = vec![0u8; RELAY_CHUNK];
     loop {
         let n = match r.read(&mut buf) {
@@ -2356,14 +2361,18 @@ fn pump_redacting<R: Read, W: Write>(
             Err(e) => return Err(e),
         };
         window.extend_from_slice(&buf[..n]);
-        redact_in_place(&mut window, needles);
+        masked.extend_from_slice(&buf[..n]);
+        for found in occurrences(&window, needles) {
+            masked[found].fill(b'*');
+        }
         // Everything before what is held is finished with, whatever the next read brings.
         let split = window.len() - held_back(&window, most, one_line);
-        w.write_all(&window[..split])?;
+        w.write_all(&masked[..split])?;
         window.drain(..split);
+        masked.drain(..split);
     }
     // The trailing carry was already scanned in its final window (a needle cannot extend past EOF).
-    w.write_all(&window)?;
+    w.write_all(&masked)?;
     w.flush().ok();
     Ok(())
 }
@@ -2390,8 +2399,8 @@ fn held_back(window: &[u8], most: usize, one_line: bool) -> usize {
 /// part of none. It depends on what the needles say, so it decides nothing the cage can observe: a
 /// relayed response is cut by [`held_back`] instead.
 ///
-/// A needle already complete inside the window was masked before this is asked, so the suffix
-/// considered here is only ever an incomplete one.
+/// Asked of the window as it came, before anything in it is masked: a needle complete inside it may
+/// be the beginning of a longer one.
 fn needle_prefix_suffix<'a>(
     window: &[u8],
     needles: impl IntoIterator<Item = &'a SecretNeedle>,
@@ -2427,27 +2436,35 @@ pub(crate) fn redact_record_in_place(buf: &mut [u8], needles: &[SecretNeedle], h
 /// and the record is marked cut there already. The needles are those that mask the record of an
 /// exchange with `host`, as for a whole value.
 pub(crate) fn redact_cut_record_in_place(buf: &mut [u8], needles: &[SecretNeedle], host: &str) {
-    redact_record_in_place(buf, needles, host);
     let begun = needle_prefix_suffix(buf, needles.iter().filter(|n| n.masks_record_for(host)));
+    redact_record_in_place(buf, needles, host);
     let end = buf.len();
     buf[end - begun..].fill(b'*');
 }
 
-/// The masking itself, over whichever needles the caller selected.
-fn mask_each<'a>(buf: &mut [u8], needles: impl Iterator<Item = &'a SecretNeedle>) {
-    for needle in needles {
-        let len = needle.as_bytes().len();
-        if len == 0 || len > buf.len() {
-            continue;
-        }
-        // Left to right, non-overlapping: a match is masked and the search resumes past it, so a
-        // needle cannot match inside the `*` run its own occurrence just produced.
-        let mut at = 0;
-        while let Some(found) = needle.find_in(buf, at) {
-            buf[found..found + len].fill(b'*');
-            at = found + len;
-        }
+/// The masking itself, over whichever needles the caller selected: every occurrence is found before
+/// any is masked, so that a needle which begins a longer one does not hide it.
+fn mask_each<'a>(buf: &mut [u8], needles: impl IntoIterator<Item = &'a SecretNeedle>) {
+    let found: Vec<_> = occurrences(buf, needles).collect();
+    for range in found {
+        buf[range].fill(b'*');
     }
+}
+
+/// Where each of `needles` occurs in `buf`: for each, left to right, the search resuming past an
+/// occurrence. Those of two needles may overlap.
+fn occurrences<'a>(
+    buf: &[u8],
+    needles: impl IntoIterator<Item = &'a SecretNeedle>,
+) -> impl Iterator<Item = std::ops::Range<usize>> {
+    needles.into_iter().flat_map(move |needle| {
+        let mut at = 0;
+        std::iter::from_fn(move || {
+            let found = needle.find_in(buf, at)?;
+            at = found + needle.as_bytes().len();
+            Some(found..at)
+        })
+    })
 }
 
 /// Compose one egress notice line: a bold-red `sbx:` tag, the red `head`, then each yellow

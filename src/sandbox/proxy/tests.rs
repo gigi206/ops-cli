@@ -11327,6 +11327,43 @@ fn pump_redacting_masks_a_match_straddling_read_boundaries() {
     );
 }
 
+/// A value that begins another does not hide it, whichever is listed first and however the two are
+/// cut by the reads: the longer one is masked whole. The cage can put the shorter there, by sending
+/// the beginning of a declared secret as a credential of its own, which the proxy learns; and a
+/// record cut inside the longer one keeps nothing of it.
+#[test]
+fn a_value_that_begins_another_does_not_hide_it() {
+    let short = || SecretNeedle::named("short", b"SECRET".to_vec());
+    let long = || SecretNeedle::named("long", b"SECRET-AND-MORE".to_vec());
+    let sent = b"xxSECRET-AND-MORE yy SECRET zz";
+    let masked = "xx*************** yy ****** zz";
+    for (order, needles) in [
+        ("short first", [short(), long()]),
+        ("long first", [long(), short()]),
+    ] {
+        let mut whole = sent.to_vec();
+        redact_in_place(&mut whole, &needles);
+        assert_eq!(String::from_utf8_lossy(&whole), masked, "{order}");
+        for chunk in 1..=sent.len() {
+            let mut r = ChunkReader {
+                data: sent.to_vec(),
+                pos: 0,
+                chunk,
+            };
+            let mut out = Vec::new();
+            pump_redacting(&mut r, &mut out, &needles).unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out),
+                masked,
+                "{order}, {chunk} bytes a read"
+            );
+        }
+        let mut cut = b"xxSECRET-AND".to_vec();
+        redact_cut_record_in_place(&mut cut, &needles, "host.test");
+        assert_eq!(String::from_utf8_lossy(&cut), "xx**********", "{order}");
+    }
+}
+
 /// A response body crosses whole however the upstream's reads are split and interrupted, on either
 /// pump and under every framing. An interrupted read moves no byte: the pumps ended the relay on
 /// one, and the chunked framing lost the `\r` it had read of a chunk's closing CRLF when the read
