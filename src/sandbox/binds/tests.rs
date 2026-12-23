@@ -401,6 +401,23 @@ fn structural_symlinks_lists_every_link_assemble_emits() {
     }
 }
 
+/// A link the host has where sbx mounts drops the bind that holds it, in either mode, and the note
+/// says what stands there. The file it leads to, mounted on by its own path, does not.
+#[test]
+fn a_link_of_the_host_where_sbx_mounts_drops_the_bind_that_holds_it() {
+    use super::nesting::launch_unestablishable_bind_warning;
+    let tmp = TmpDir::new();
+    let (file, link) = (tmp.path().join("file"), tmp.path().join("link"));
+    std::fs::write(&file, b"").unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    for writable in [false, true] {
+        let note = |at: &Path| launch_unestablishable_bind_warning(tmp.path(), writable, [at]);
+        let said = note(&link).expect("a mount cannot stand on a link");
+        assert!(said.contains("is a symbolic link on this host"), "{said}");
+        assert_eq!(note(&file), None);
+    }
+}
+
 /// A path sbx mounts on that cannot be looked at is not taken for one that is merely absent.
 ///
 /// Absent, a writable bind gets its mountpoint created inside it, as far as the nearest directory
@@ -503,6 +520,14 @@ fn a_bind_that_cannot_hold_an_sbx_mount_is_named_by_the_path_that_blocks_it() {
         blocking_dest(Path::new("/etc"), false, false, present),
         Some(CAGE_LOCALTIME)
     );
+    // So does one the host has where sbx mounts, in either mode.
+    for writable in [false, true] {
+        assert_eq!(
+            blocking_dest(Path::new("/var/lib"), writable, false, |_| Room::Link),
+            Some("/var/lib/dbus/machine-id"),
+            "a mount cannot stand on a link of the host"
+        );
+    }
     // A declared distribution supplies its own `/etc/localtime`, so it no longer blocks.
     assert_eq!(blocking_dest(Path::new("/etc"), false, true, present), None);
     // Only an ancestor is concerned: the structural path itself, or a path beside it, is not.
@@ -1575,7 +1600,7 @@ fn every_component_of_an_open_destination_is_a_mountpoint() {
 }
 
 #[test]
-fn build_spec_refuses_an_open_pin_parent_the_cage_pointed_out_of_the_home() {
+fn build_spec_refuses_an_open_destination_the_cage_pointed_out_of_the_home() {
     // The pins `home_mountpoint_pins` emits are read-write binds whose *sources* are the home's
     // own `.config` and `.local/share`. Those sit below the writable home bind, so they are
     // entries in-cage code can replace with a symlink and leave behind — and the pin then binds
@@ -1593,7 +1618,6 @@ fn build_spec_refuses_an_open_pin_parent_the_cage_pointed_out_of_the_home() {
     std::fs::create_dir_all(&home).unwrap();
     let outside = data.join("outside");
     std::fs::create_dir_all(&outside).unwrap();
-    std::os::unix::fs::symlink(&outside, home.join(".config")).unwrap();
 
     let mut open = std::collections::BTreeMap::new();
     open.insert(
@@ -1615,32 +1639,56 @@ fn build_spec_refuses_an_open_pin_parent_the_cage_pointed_out_of_the_home() {
         share_project_pool: false,
         git_config_read_only: false,
     };
-    let err = build_spec(
-        data.path(),
-        project.path(),
-        Runtime::ProjectDefault,
-        &userland(),
-        &nix_mount(),
-        &overlay,
-        &[],
-        NetPolicy::Shared,
-        &Default::default(),
-        &Default::default(),
-        crate::sandbox::seccomp::SeccompPolicy::default(),
-        &[],
-        &open,
-        false,
-        vec![OsString::from("/bin/sh")],
-    )
-    .expect_err("a repointed pin parent must fail the launch");
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
-    assert!(
-        std::fs::symlink_metadata(home.join(".config"))
-            .unwrap()
-            .file_type()
-            .is_symlink(),
-        "the planted link must be reported, not replaced"
-    );
+    let plan = || {
+        build_spec(
+            data.path(),
+            project.path(),
+            Runtime::ProjectDefault,
+            &userland(),
+            &nix_mount(),
+            &overlay,
+            &[],
+            NetPolicy::Shared,
+            &Default::default(),
+            &Default::default(),
+            crate::sandbox::seccomp::SeccompPolicy::default(),
+            &[],
+            &open,
+            false,
+            vec![OsString::from("/bin/sh")],
+        )
+    };
+    // The two destinations are held to the same rule as the directories above them: bubblewrap
+    // makes a mountpoint where a link leads, or refuses to mount on it, according to its version.
+    // Each refusal comes before what the next case plants a link at is made.
+    for rel in [
+        super::super::openuri::APPLICATIONS_REL,
+        ".config",
+        super::super::openuri::MIMEAPPS_REL,
+    ] {
+        let planted = home.join(rel);
+        std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &planted).unwrap();
+        let err = plan().expect_err("a link the cage left must fail the launch");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+        let named = format!("`{}` is a symlink", planted.display());
+        assert!(err.to_string().contains(&named), "{err}");
+        assert!(
+            planted.is_symlink(),
+            "the planted link must be reported, not replaced"
+        );
+        std::fs::remove_file(&planted).unwrap();
+    }
+
+    // What a program of the cage wrote there itself is mounted over, and a directory is not a place
+    // for a file.
+    let mimeapps = home.join(super::super::openuri::MIMEAPPS_REL);
+    std::fs::write(&mimeapps, b"[Default Applications]\n").unwrap();
+    plan().expect("a file is mounted over");
+    std::fs::remove_file(&mimeapps).unwrap();
+    std::fs::create_dir(&mimeapps).unwrap();
+    let err = plan().expect_err("a file cannot be mounted on a directory");
+    assert!(err.to_string().contains("is a directory"), "{err}");
 }
 
 /// A mountpoint pin laid over the home is mounted from the directory the plan made, never by its

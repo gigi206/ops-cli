@@ -177,8 +177,10 @@ common cases are `/etc`, which holds the `/etc/localtime` link, and `/etc/ssl` o
 without `ca-bundle.crt` (Debian and Ubuntu); the cage's TLS never needs the latter, since `sbx`
 binds its own CA bundle. Bind a narrower path instead, such as the directory holding your own
 certificate. A declared [`distro`](distro) supplies some of those paths itself, so they no longer
-block. A **read-write** bind is dropped for a link alone, which fails in any mode: a missing path
-under it is created in the host directory where the host allows it.
+block. A path that is a symbolic link on the host blocks as well, since a mount cannot stand on
+one: `/var/lib` often holds `dbus/machine-id` as a link. A **read-write** bind is dropped for a link
+too, `sbx`'s own or the host's, and for a missing path only where the host does not let you create
+it: elsewhere the path is created in the host directory.
 
 The same holds for what `sbx` mounts under `/run` on some launches only: the audio socket, the
 desktop portal, the GPU bridge. Whether one is there depends on the posture and on the hardware

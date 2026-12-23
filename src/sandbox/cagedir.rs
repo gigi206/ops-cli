@@ -85,6 +85,28 @@ pub(crate) fn hold_under(root: &Path, rel: &str, mode: u32) -> io::Result<OwnedF
     walk(root, Path::new(rel), Some(mode), libc::O_PATH).map(|(_, dir)| dir)
 }
 
+/// Make the directories above `rel` as [`ensure_under`] does, and refuse a link or a directory at
+/// `rel` itself, where the caller mounts a file: bubblewrap 0.12.0 refuses to mount on a link, and
+/// an earlier one follows it and makes the mountpoint where it leads, which for a link a cage left
+/// is any path of the host. Nothing is made at `rel`: one that is absent is bubblewrap's to make.
+///
+/// What is looked at is what an earlier session left. A cage of the same home still running can put
+/// a link there afterwards.
+pub(crate) fn ensure_file_place(root: &Path, rel: &str, mode: u32) -> io::Result<()> {
+    let (parent, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+    let (at, dir) = walk(root, Path::new(parent), Some(mode), libc::O_PATH)?;
+    let found = match super::attach::lstat_at(&dir, OsStr::new(name)) {
+        Ok(stat) => match stat.st_mode & libc::S_IFMT {
+            libc::S_IFLNK => "a symlink",
+            libc::S_IFDIR => "a directory",
+            _ => return Ok(()),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    Err(wrong_kind(&at.join(name), found))
+}
+
 /// A descriptor for the directory `rel` names under `root`, resolved one component at a time,
 /// following nothing and creating nothing: the walk of [`ensure_under`], for a caller that lists
 /// what is there or removes it.
@@ -124,7 +146,7 @@ pub(crate) fn hold_beneath(root: &Path, rel: &Path) -> io::Result<OwnedFd> {
 pub(crate) fn hold_entry_beneath(root: &Path, rel: &Path) -> io::Result<OwnedFd> {
     use std::os::fd::AsRawFd;
     let found_alone = |e: io::Error| match e.get_ref().and_then(|e| e.downcast_ref()) {
-        Some(refused @ NotADirectory { .. }) => {
+        Some(refused @ WrongKind { .. }) => {
             io::Error::new(io::ErrorKind::InvalidData, refused.found())
         }
         None => e,
@@ -363,42 +385,42 @@ fn describe(at: &Path, dir: libc::c_int, name: &std::ffi::CString, e: io::Error)
     }
     // SAFETY: `fstatat` returned success, so `st` is initialised.
     let mode = unsafe { st.assume_init() }.st_mode;
-    not_a_directory(at, mode & libc::S_IFMT == libc::S_IFLNK)
+    let link = mode & libc::S_IFMT == libc::S_IFLNK;
+    wrong_kind(at, if link { "a symlink" } else { "not a directory" })
 }
 
-/// The refusal [`ensure_under`] returns for a component that exists and is not a directory, naming
-/// what was found and what to do about it.
-fn not_a_directory(at: &Path, is_symlink: bool) -> io::Error {
+/// The refusal of an entry that exists and is not what has to stand there, naming what was `found`
+/// and what to do about it.
+fn wrong_kind(at: &Path, found: &'static str) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        NotADirectory {
+        WrongKind {
             at: at.to_path_buf(),
-            is_symlink,
+            found,
         },
     )
 }
 
-/// A component [`walk`] found and refused for not being a directory, carried by the refusal
-/// [`not_a_directory`] builds so a caller can name it without the remedy that refusal gives.
+/// An entry [`walk`] or [`ensure_file_place`] found and refused for what it is, carried by the
+/// refusal [`wrong_kind`] builds so a caller can name it without the remedy that refusal gives.
 #[derive(Debug)]
-struct NotADirectory {
+struct WrongKind {
     at: PathBuf,
-    is_symlink: bool,
+    found: &'static str,
 }
 
-impl NotADirectory {
+impl WrongKind {
     /// What was found, and where.
     fn found(&self) -> String {
-        let kind = if self.is_symlink {
-            "a symlink"
-        } else {
-            "not a directory"
-        };
-        format!("`{}` is {kind}", crate::diag::visible_path(&self.at))
+        format!(
+            "`{}` is {}",
+            crate::diag::visible_path(&self.at),
+            self.found
+        )
     }
 }
 
-impl std::fmt::Display for NotADirectory {
+impl std::fmt::Display for WrongKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
@@ -409,7 +431,7 @@ impl std::fmt::Display for NotADirectory {
     }
 }
 
-impl std::error::Error for NotADirectory {}
+impl std::error::Error for WrongKind {}
 
 #[cfg(test)]
 mod tests {

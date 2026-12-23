@@ -2250,26 +2250,21 @@ pub(crate) fn build_spec(
         stage(&open_mimeapps, super::openuri::mimeapps(open))?;
         // bwrap creates a missing mountpoint, but it would create it in the *host* home this bind
         // exposes — leaving a stray empty file or directory behind after the cage is gone. Creating
-        // the parents here (owner-only, like the mise pool) keeps that placement sbx's decision
-        // rather than a side effect. They are also the *sources* of the mountpoint pins the cage
+        // the directories here (owner-only, like the mise pool) keeps that placement sbx's decision
+        // rather than a side effect. The parents are also the *sources* of the mountpoint pins the cage
         // lays over them (see `home_mountpoint_pins`), and bwrap fails a bind whose source is
         // missing, so this loop is what makes those pins bindable at all.
         //
-        // Anchored on `rt.home_src` through `cagedir`, not `create_dir_all`, because these parents
-        // sit *below* a bind the cage owns: `.config` and `.local/share` are entries in-cage code
+        // Anchored on `rt.home_src` through `cagedir`, not `create_dir_all`, because they sit
+        // *below* a bind the cage owns: `.config` and `.local/share` are entries in-cage code
         // can replace with a symlink and leave behind for the next launch. `create_dir_all` stats
         // through such a link, finds a directory and reports the parents made; the pin then binds
         // whatever the link named — read-write, since these pins are read-write — into the next
         // cage. `ensure_under` refuses a component that is not a real directory, and the home's
-        // mount point is the one component the cage cannot exchange, so it is the anchor.
-        for rel in [
-            super::openuri::APPLICATIONS_REL,
-            super::openuri::MIMEAPPS_REL,
-        ] {
-            if let Some((parent, _)) = rel.rsplit_once('/') {
-                super::cagedir::ensure_under(&rt.home_src, parent, 0o700)?;
-            }
-        }
+        // mount point is the one component the cage cannot exchange, so it is the anchor. The two
+        // destinations are held to the same rule, a mount not standing on a link either.
+        super::cagedir::ensure_under(&rt.home_src, super::openuri::APPLICATIONS_REL, 0o700)?;
+        super::cagedir::ensure_file_place(&rt.home_src, super::openuri::MIMEAPPS_REL, 0o700)?;
         (Some(open_apps.as_path()), Some(open_mimeapps.as_path()))
     };
 
