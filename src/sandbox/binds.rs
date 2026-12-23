@@ -28,8 +28,8 @@ use std::path::{Path, PathBuf};
 use self::held::hold_parents;
 pub(crate) use self::held::{held_source_check, hold_bind_sources};
 pub(crate) use self::nesting::{
-    bind_reaches_the_cage, launch_unestablishable_bind_warning, structural_nesting_warning,
-    unestablishable_bind_warning,
+    bind_reaches_the_cage, launch_mount_over, launch_unestablishable_bind_warning,
+    structural_nesting_warning, unestablishable_bind_warning,
 };
 pub(crate) use self::runtime::{
     Runtime, dir_as_entered, home_src, project_id, project_identity, project_lane_pool,
@@ -1642,7 +1642,7 @@ fn git_config_env(env: &mut Vec<(String, String)>, key: &str, value: &str) {
 /// of these is not reconciled by the exact-destination shadowing `assemble` relies on, so
 /// [`structural_nesting_warning`] surfaces it. Kept in lockstep with `assemble` by
 /// `structural_dests_lists_every_fixed_mount_assemble_emits`, which fails if a new structural mount
-/// is added without being listed here.
+/// is added without being listed here, or in [`LAUNCHER_DESTS`] when only some launches make it.
 pub(super) const STRUCTURAL_DESTS: &[&str] = &[
     "/nix",
     "/proc",
@@ -1669,7 +1669,6 @@ pub(super) const STRUCTURAL_DESTS: &[&str] = &[
     OPEN_ROUTER_INCAGE,
     CAGE_CA_BUNDLE,
     SHELL_RC_INCAGE,
-    SSH_CONFIG_INCAGE,
     super::miseplugin::INCAGE_DIR,
     MISE_PROJECT_INCAGE,
     MISE_SHARED_INCAGE,
@@ -1692,8 +1691,9 @@ pub(super) const STRUCTURAL_SYMLINKS: &[&str] = &[
     CAGE_LOCALTIME,
 ];
 
-/// The destinations the **launcher** binds into a cage, as opposed to the structural mounts
-/// [`assemble`] emits. Kept apart from [`STRUCTURAL_DESTS`] because that list carries a second
+/// The destinations only some launches mount: what the **launcher** binds into a cage, as opposed to
+/// the structural mounts [`assemble`] emits, and the one of those it emits for a launch that needs
+/// it, the ssh client configuration. Kept apart from [`STRUCTURAL_DESTS`] because that list carries a second
 /// contract — every entry has to be a mountpoint a provisioned distribution tree already has
 /// (`distro_mountpoints_cover_every_structural_destination`) — and a launcher bind's destination
 /// need not be: it is made writable at launch by `distro_writable`, which walks the extra binds and
@@ -1701,12 +1701,16 @@ pub(super) const STRUCTURAL_SYMLINKS: &[&str] = &[
 /// populate is in [`DISTRO_MOUNTPOINTS`] as well, there being no directory to cover for it.
 ///
 /// What they share is the *shadowing*: the launcher's binds are appended after the config's, so a
-/// `[[binds]]` aimed at one of them is replaced without a word. Most of what the launcher binds sits
-/// under `/tmp` or `/opt/sbx`, both structural and therefore already covered; these five are the
-/// ones no covered root contains, and they were silent. The direction is safe either way — the
-/// launcher's mount is the later one and wins — but a bind that quietly does nothing is exactly what
-/// [`nesting::structural_nesting_warning`] exists to name.
+/// `[[binds]]` aimed at one of them is replaced on a launch that mounts it. Most of what the
+/// launcher binds sits under `/tmp` or `/opt/sbx`, both structural and therefore already covered;
+/// these are the ones no covered root contains. The direction is safe either way — the launcher's
+/// mount is the later one and wins — but a bind that quietly does nothing is exactly what
+/// [`nesting::structural_nesting_warning`] exists to name. Whether a given launch makes one is asked
+/// of that launch's own list ([`nesting::launch_mount_over`],
+/// [`nesting::launch_unestablishable_bind_warning`]).
 pub(super) const LAUNCHER_DESTS: &[&str] = &[
+    SSH_CONFIG_INCAGE,
+    super::audio::ASOUND_CONF_INCAGE,
     super::audio::CAGE_SOCK,
     super::portal::CAGE_DIR,
     super::gpu::CAGE_NVIDIA,

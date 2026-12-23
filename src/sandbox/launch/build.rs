@@ -411,6 +411,38 @@ impl Drop for LaunchGuard {
     }
 }
 
+/// Where this launch mounts something another launch may not: its own binds, and the ssh client
+/// configuration when a `tcp://` destination needs one, which [`binds::build_spec`] mounts.
+fn launch_dests(
+    extra_binds: &[binds::ExtraBind],
+    connect_only: &[egress::ConnectOnly],
+) -> Vec<PathBuf> {
+    let ssh_config =
+        egress::needs_ssh_config(connect_only).then(|| PathBuf::from(binds::SSH_CONFIG_INCAGE));
+    extra_binds
+        .iter()
+        .map(|e| e.dest.clone())
+        .chain(ssh_config)
+        .collect()
+}
+
+/// The config binds the cage of a launch mounting at `launch_dests` finds at their own path, for the
+/// contract it reads.
+fn visible_binds(
+    config_binds: &[crate::config::Bind],
+    project_root: Option<&Path>,
+    launch_dests: &[PathBuf],
+) -> Vec<crate::config::Bind> {
+    config_binds
+        .iter()
+        .filter(|b| {
+            binds::bind_reaches_the_cage(&b.path, project_root)
+                && !binds::launch_mount_over(&b.path, launch_dests.iter().map(PathBuf::as_path))
+        })
+        .cloned()
+        .collect()
+}
+
 /// Which zone name this cage was asked for: whatever `TZ` will finally read, and the `timezone`
 /// field when nothing set `TZ`.
 ///
@@ -2995,6 +3027,7 @@ pub(super) fn build(
     // intermediates it spares, so one dropped after them would leave a writable directory unpinned.
     // The pins cannot trigger the drop, each being created on the host before it is bound, and the
     // binds appended after them land under sbx's own structural mounts.
+    let launch_dests = launch_dests(&extra_binds, &tcp_plan.connect_only);
     let config_binds: Vec<crate::config::Bind> = prep
         .cfg
         .binds
@@ -3003,7 +3036,7 @@ pub(super) fn build(
             match binds::launch_unestablishable_bind_warning(
                 &b.path,
                 b.writable,
-                extra_binds.iter().map(|e| e.dest.as_path()),
+                launch_dests.iter().map(PathBuf::as_path),
             ) {
                 Some(note) => {
                     crate::diag::warn_config(&note);
@@ -3179,11 +3212,7 @@ pub(super) fn build(
     // does not have: a read-only bind inside the project takes a write, through the project's own
     // read-write mount. The root is canonical because the bind paths are.
     let project_root = std::fs::canonicalize(&prep.cwd).ok();
-    let visible_binds: Vec<crate::config::Bind> = config_binds
-        .iter()
-        .filter(|b| binds::bind_reaches_the_cage(&b.path, project_root.as_deref()))
-        .cloned()
-        .collect();
+    let visible_binds = visible_binds(&config_binds, project_root.as_deref(), &launch_dests);
     // Generate the in-cage contract from the resolved (post-`merge_app`) config, so a process
     // inside the cage can see which hosts it can reach and which it is authenticated to, which
     // services of the host answer it through a socket of sbx's, why a direct connection or `ping`

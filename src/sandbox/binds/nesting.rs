@@ -42,7 +42,7 @@ enum Nesting {
 /// were the only one.
 fn structural_nesting_conflict(dest: &Path) -> Option<Nesting> {
     let under = |s: &str| dest != Path::new(s) && dest.starts_with(s);
-    // The launcher's own destinations, mounted after the config binds like the structural ones and
+    // The destinations only some launches mount, after the config binds like the structural ones and
     // shadowing a bind the same way — but with the exact match reported rather than passed over.
     // For a structural mount that collision is the control working (a config bind must not displace
     // `/nix`), and the user who wrote it learns nothing from being told. For one of these it is the
@@ -97,8 +97,9 @@ fn named_mounts(paths: &[&str]) -> String {
 }
 
 /// Whether a config bind at canonical `dest` is what the cage finds at that path, or `false` when a
-/// mount the launch emits after the config binds replaces it: the project, at or under its root,
-/// and a structural or launcher destination, at or under it.
+/// mount every launch emits after the config binds replaces it: the project, at or under its root,
+/// and a structural destination, at or under it. What a launch mounts besides is asked of
+/// [`launch_mount_over`].
 ///
 /// For the in-cage contract, which must not describe a bind the cage never sees. A read-only bind
 /// inside the project is covered by the project's read-write mount, so listing it as refusing a
@@ -108,11 +109,20 @@ fn named_mounts(paths: &[&str]) -> String {
 ///
 /// `project` is the canonical project root, as for the warning.
 pub(crate) fn bind_reaches_the_cage(dest: &Path, project: Option<&Path>) -> bool {
-    project_over(dest, project).is_none()
-        && !STRUCTURAL_DESTS
-            .iter()
-            .chain(LAUNCHER_DESTS)
-            .any(|s| dest.starts_with(s))
+    project_over(dest, project).is_none() && !STRUCTURAL_DESTS.iter().any(|s| dest.starts_with(s))
+}
+
+/// Whether one of the mounts only some launches make ([`LAUNCHER_DESTS`]) replaces the config bind
+/// at `dest` on this one, `mounted` being this launch's own list. The `[fs]` masks and the
+/// directories held above them are in such a list too, over a bind rather than instead of it, and
+/// count for nothing here.
+pub(crate) fn launch_mount_over<'a>(
+    dest: &Path,
+    mounted: impl IntoIterator<Item = &'a Path>,
+) -> bool {
+    mounted
+        .into_iter()
+        .any(|m| dest.starts_with(m) && LAUNCHER_DESTS.iter().any(|s| m.starts_with(s)))
 }
 
 /// A warning when a config bind at canonical `dest` cannot be established, or `None` when it can.
@@ -152,11 +162,12 @@ pub(crate) fn unestablishable_bind_warning(
     Some(dropped_note(dest, blocking, obstacle))
 }
 
-/// The launch-time counterpart of [`unestablishable_bind_warning`], for the destinations the
-/// launcher adds on this launch only (the audio socket, the desktop portal, the GPU bridge, all
-/// under `/run`). Whether one is mounted is decided by the posture and by the hardware found at the
-/// launch, so it cannot be asked where the configuration is folded: a `/run` bind works on a launch
-/// that mounts none of them and fails on one that mounts any. `mounted` is this launch's own list.
+/// The launch-time counterpart of [`unestablishable_bind_warning`], for the destinations mounted on
+/// this launch only (the audio socket, the desktop portal and the GPU bridge under `/run`, the ALSA
+/// and ssh configurations under `/etc`). Whether one is mounted is decided by the posture and by the
+/// hardware found at the launch, so it cannot be asked where the configuration is folded: a `/run`
+/// bind works on a launch that mounts none of them and fails on one that mounts any. `mounted` is
+/// this launch's own list.
 ///
 /// Whether the bind has room for one is read by [`Room`] as for the structural mounts; the launcher
 /// lays no link of its own. A destination under a structural mount that itself lies inside the bind
@@ -383,6 +394,11 @@ pub(crate) fn structural_nesting_warning(
     }
     structural_nesting_conflict(dest).map(|nesting| match nesting {
         Nesting::Shadowed(structural) => {
+            let when = if LAUNCHER_DESTS.contains(&structural) {
+                " on a launch that uses that mount"
+            } else {
+                ""
+            };
             // A `/dev/*` path is the common case worth steering: a plain bind of a device node is
             // both shadowed here *and* (were it not) `nodev` — visible but unusable. `[devices]` is
             // the field that actually exposes a host device with device access.
@@ -393,7 +409,7 @@ pub(crate) fn structural_nesting_warning(
             };
             format!(
                 "bind `{shown}` sits at or under the sandbox's own mount `{structural}` — the cage mounts \
-                 over it, so the bind is shadowed and will not appear inside{dev_hint}"
+                 over it{when}, so the bind is shadowed and will not appear inside{dev_hint}"
             )
         }
         Nesting::Contains(inside) => {
@@ -407,17 +423,20 @@ pub(crate) fn structural_nesting_warning(
                     String::new()
                 }
             };
+            let on_some = inside.iter().all(|s| LAUNCHER_DESTS.contains(s));
             match inside.as_slice() {
                 [structural] => format!(
                     "bind `{shown}` contains the sandbox's own mount `{structural}` — the cage \
-                     mounts that path over part of it, so `{structural}` inside the cage is sbx's, \
-                     not your bind's{}",
+                     mounts that path over part of it{}, so `{structural}` inside the cage is \
+                     sbx's, not your bind's{}",
+                    if on_some { " on a launch that uses that mount" } else { "" },
                     around("it"),
                 ),
                 _ => format!(
                     "bind `{shown}` contains the sandbox's own mounts {} — the cage mounts those \
-                     paths over parts of it, so inside the cage they are sbx's, not your bind's{}",
+                     paths over parts of it{}, so inside the cage they are sbx's, not your bind's{}",
                     named_mounts(&inside),
+                    if on_some { " on a launch that uses those mounts" } else { "" },
                     around("them"),
                 ),
             }

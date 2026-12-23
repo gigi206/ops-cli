@@ -890,6 +890,61 @@ echo end"#;
     }
 }
 
+/// The contract names a config bind unless a mount of this launch replaces it: the ssh client
+/// configuration is one only where a `tcp://` destination needs it, and a mask or a directory held
+/// above one is laid over a bind, not instead of it.
+#[test]
+fn the_contract_leaves_out_a_bind_this_launch_mounts_over() {
+    let read_only = |path: &str| crate::config::Bind {
+        path: path.into(),
+        writable: false,
+    };
+    let config = [
+        "/etc/asound.conf",
+        "/etc/ssh/ssh_config",
+        "/nix",
+        "/p/vendor",
+        "/w/ref",
+    ]
+    .map(read_only);
+    let extra = |dests: &[&str]| -> Vec<binds::ExtraBind> {
+        dests
+            .iter()
+            .map(|dest| binds::ExtraBind {
+                src: "/host/source".into(),
+                dest: dest.into(),
+                writable: false,
+            })
+            .collect()
+    };
+    let reaches = |host: &str| egress::ConnectOnly {
+        host: host.into(),
+        ports: vec![22],
+    };
+    let named = |extra_binds: &[binds::ExtraBind], connect_only: &[egress::ConnectOnly]| {
+        let dests = launch_dests(extra_binds, connect_only);
+        visible_binds(&config, Some(Path::new("/p")), &dests)
+            .into_iter()
+            .map(|b| b.path.display().to_string())
+            .collect::<Vec<_>>()
+    };
+    let laid = extra(&["/tmp/sbx-egress.sock", "/w", "/w/ref/.env"]);
+    assert_eq!(
+        named(&laid, &[]),
+        ["/etc/asound.conf", "/etc/ssh/ssh_config", "/w/ref"]
+    );
+    assert_eq!(
+        named(&laid, &[reaches("git.example.test")]),
+        ["/etc/asound.conf", "/w/ref"]
+    );
+    // A host the configuration cannot name has no file written for it.
+    assert_eq!(named(&laid, &[reaches("2001:db8::1")]).len(), 3);
+    assert_eq!(
+        named(&extra(&["/etc/asound.conf"]), &[]),
+        ["/etc/ssh/ssh_config", "/w/ref"]
+    );
+}
+
 /// Whatever a launch lays, each config bind the cage is told of is what it finds at that path, in
 /// its own mode: a directory held above a mask or above a bind is laid under the binds inside it.
 #[test]

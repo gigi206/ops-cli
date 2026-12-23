@@ -374,9 +374,13 @@ fn structural_dests_lists_every_fixed_mount_assemble_emits() {
             continue;
         }
         assert!(
-            STRUCTURAL_DESTS.iter().any(|s| Path::new(s) == dest),
-            "structural mount destination {dest:?} is not in STRUCTURAL_DESTS — list it, or \
-             the bind-nesting warning will not catch a config bind that overlaps it"
+            STRUCTURAL_DESTS
+                .iter()
+                .chain(LAUNCHER_DESTS)
+                .any(|s| Path::new(s) == dest),
+            "structural mount destination {dest:?} is not in STRUCTURAL_DESTS, nor in \
+             LAUNCHER_DESTS for one some launches make — list it, or the bind-nesting warning will \
+             not catch a config bind that overlaps it"
         );
     }
 }
@@ -795,24 +799,39 @@ fn a_bind_containing_several_sbx_mounts_names_more_than_the_first() {
 ///
 /// The launcher appends its binds after the config's, so a `[[binds]]` at one of them is shadowed
 /// the same way a bind under `/nix` is. Most of what it binds sits under `/tmp` or `/opt/sbx`, both
-/// structural, so those were already caught; the five under `/run` were not, and a bind aimed there
-/// did nothing and said nothing. Two lists rather than one because `STRUCTURAL_DESTS` also carries
-/// the distribution-mountpoint contract, which these do not take part in: their writability is
-/// arranged at launch by `distro_writable`.
+/// structural; what it binds elsewhere, and the ssh client configuration, are mounted by some
+/// launches only, and the warning says so. Two lists rather than one because `STRUCTURAL_DESTS` also
+/// carries the distribution-mountpoint contract, and names what every launch mounts.
 #[test]
 fn a_bind_at_one_of_the_launchers_own_destinations_is_named() {
     for dest in [
+        "/etc/asound.conf",
+        "/etc/ssh/ssh_config",
         "/run/sbx-pulse",
         "/run/sbx-portal",
         "/run/sbx-nvidia",
         "/run/sbx-programs",
         "/run/sbx-state",
     ] {
-        let w = structural_nesting_warning(Path::new(dest), false, None);
+        let w = structural_nesting_warning(Path::new(dest), false, None).unwrap_or_else(|| {
+            panic!("`{dest}` is bound by the launch and would replace this bind without a word")
+        });
         assert!(
-            w.is_some(),
-            "`{dest}` is bound by the launch and would replace this bind without a word"
+            w.contains("over it on a launch that uses that mount"),
+            "{w}"
         );
+    }
+    // So is a bind around them, and one around a mount every launch makes is told so plainly.
+    let around = |dest: &str| {
+        structural_nesting_warning(Path::new(dest), false, None).expect("a nesting note")
+    };
+    let ssh = around("/etc/ssh");
+    assert!(ssh.contains("on a launch that uses that mount"), "{ssh}");
+    let run = around("/run");
+    assert!(run.contains("on a launch that uses those mounts"), "{run}");
+    for always in ["/etc", "/etc/ssl"] {
+        let w = around(always);
+        assert!(!w.contains("on a launch"), "{w}");
     }
     // The ones already covered keep being covered, by the structural root that contains them.
     for covered in ["/tmp/sbx-egress.sock", "/opt/sbx/egress-ca.pem"] {
@@ -836,7 +855,6 @@ fn a_bind_reaches_the_cage_only_where_no_later_mount_covers_it() {
         "/home/u/work/api/vendor",
         "/tmp/scratch",
         "/nix",
-        "/run/sbx-state",
     ] {
         assert!(
             !bind_reaches_the_cage(Path::new(covered), Some(project)),
@@ -846,7 +864,7 @@ fn a_bind_reaches_the_cage_only_where_no_later_mount_covers_it() {
     // The exact structural collision is the one case the warning passes over: there the
     // structural mount is what the cage finds, which is not the bind.
     assert!(structural_nesting_warning(Path::new("/nix"), false, Some(project)).is_none());
-    for shadowed in ["/home/u/work/api/vendor", "/tmp/scratch", "/run/sbx-state"] {
+    for shadowed in ["/home/u/work/api/vendor", "/tmp/scratch"] {
         assert!(
             structural_nesting_warning(Path::new(shadowed), false, Some(project)).is_some(),
             "the host is told about `{shadowed}` too"
@@ -859,6 +877,40 @@ fn a_bind_reaches_the_cage_only_where_no_later_mount_covers_it() {
             "`{seen}` is what the cage finds at that path"
         );
     }
+}
+
+/// A mount only some launches make replaces a bind on those alone, and a mask laid over part of a
+/// bind, or a directory held above it, replaces none.
+#[test]
+fn a_mount_of_this_launch_replaces_the_bind_at_its_path() {
+    let over = |dest: &str, mounted: &[&str]| {
+        launch_mount_over(Path::new(dest), mounted.iter().map(Path::new))
+    };
+    for dest in ["/etc/ssh/ssh_config", "/etc/asound.conf", "/run/sbx-pulse"] {
+        assert!(
+            bind_reaches_the_cage(Path::new(dest), None),
+            "`{dest}` is mounted by some launches only"
+        );
+        assert!(over(dest, &["/tmp/sbx-egress.sock", dest]));
+        assert!(!over(dest, &["/tmp/sbx-egress.sock"]));
+    }
+    assert!(over("/run/sbx-nvidia/lib/x", &["/run/sbx-nvidia/lib"]));
+    assert!(!over("/run/sbx-nvidia", &["/run/sbx-nvidia/lib"]));
+    assert!(!over("/srv/work/ref", &["/srv/work", "/srv/work/ref"]));
+}
+
+/// The ssh client configuration is mounted only for a `tcp://` destination that needs it, so a bind
+/// of `/etc/ssh` on a host without one is dropped on that launch and on no other.
+#[test]
+fn a_bind_around_the_ssh_configuration_is_dropped_only_where_it_is_mounted() {
+    use super::nesting::{Room, blocked_launcher_dest, blocking_dest};
+    let ssh = Path::new("/etc/ssh");
+    assert_eq!(blocking_dest(ssh, false, false, |_| Room::Missing), None);
+    let config = Path::new(SSH_CONFIG_INCAGE);
+    assert_eq!(
+        blocked_launcher_dest(ssh, false, [config], |_| Room::Missing),
+        Some(config)
+    );
 }
 
 #[test]
@@ -3333,7 +3385,13 @@ fn distro_mountpoints_cover_every_structural_destination() {
     // added later would otherwise land on a destination no image has and no launch can create. Each
     // destination has to be accounted for by exactly one of the three: the image supplies it, the
     // tree carries a mountpoint for it, or a tmpfs covers the directory it is under.
-    for dest in crate::sandbox::binds::STRUCTURAL_DESTS {
+    //
+    // The ssh client configuration is one of them on a launch that needs it, and `distro_writable`,
+    // which reads the binds, does not see it: the tree carries a mountpoint for it like the others.
+    for dest in crate::sandbox::binds::STRUCTURAL_DESTS
+        .iter()
+        .chain(&[SSH_CONFIG_INCAGE])
+    {
         let supplied = crate::sandbox::binds::DISTRO_SUPPLIED.contains(dest);
         let carried = crate::sandbox::binds::DISTRO_MOUNTPOINTS
             .iter()

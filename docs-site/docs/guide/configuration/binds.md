@@ -168,6 +168,12 @@ with a tmpfs) may be listed by `sbx config show` yet dropped by the launch; an
 bind's destination nests with a structural mount, naming the mount a descendant sits under, or
 the mounts an ancestor contains (the first few, then how many more).
 
+Some mounts are made only by a launch that uses them: `/etc/ssh/ssh_config` for a privileged
+[`tcp://`](../networking/rules) destination, `/etc/asound.conf` and the sound socket for
+[`audio`](audio), the desktop portal, the GPU libraries. The warning says so for a bind at one of
+those paths, or around it: on a launch that does not make the mount, the bind is what the cage
+finds.
+
 A **read-only** ancestor can be impossible to establish at all. `sbx` mounts its own files
 after the config binds, so each one under the bind must find room inside the bound host
 directory: a path the host does not carry would have to be created, and a link `sbx` creates
