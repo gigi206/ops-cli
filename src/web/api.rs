@@ -17,7 +17,8 @@ use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
 use super::http::Response;
-use super::start::{self, Starts};
+use super::runs::Runs;
+use super::start;
 use super::{journal, live, output, reconcile, rules};
 use crate::cli::config::LaunchRefusals;
 use crate::cli::trust::{Review, Shown, line_diff};
@@ -345,7 +346,7 @@ struct Effective {
 pub(super) struct State {
     /// The data directory, for the projects sbx has launched and the sessions that run.
     data_dir: Option<PathBuf>,
-    starts: Starts,
+    runs: Runs,
 }
 
 impl State {
@@ -358,7 +359,7 @@ impl State {
     pub(super) fn starting_with(data_dir: Option<PathBuf>, exe: PathBuf) -> Self {
         State {
             data_dir,
-            starts: Starts::with(exe),
+            runs: Runs::with(exe),
         }
     }
 }
@@ -366,7 +367,7 @@ impl State {
 /// Answer the call `name`, or `None` when there is none by that name.
 pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
     let data_dir = state.data_dir.as_deref();
-    let starts = &state.starts;
+    let runs = &state.runs;
     let answer = match name {
         "overview" => read(body).and_then(|args| overview(&args, data_dir)),
         "document" => read(body).and_then(|args| document(&args)),
@@ -379,7 +380,7 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
         "effective" => read(body).and_then(|args| effective(&args)),
         "rules" => read(body).and_then(|args| rules::describe(&args)),
         "live" => sessions_dir(data_dir).and_then(live::now).map(|mut now| {
-            now["starting"] = start::last(starts);
+            now["starting"] = start::last(runs);
             now
         }),
         "inside" => on_sessions(body, data_dir, live::inside),
@@ -387,9 +388,9 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
         "output" => on_sessions(body, data_dir, output::past),
         "stop" => on_sessions(body, data_dir, live::stop),
         "answer" => on_sessions(body, data_dir, live::answer),
-        "start" => read(body).and_then(|args| start::start(starts, &args)),
-        "starting" => on_sessions(body, data_dir, |at, seen| start::progress(at, starts, seen)),
-        "leave" => read(body).and_then(|args| start::leave(starts, &args)),
+        "start" => read(body).and_then(|args| start::start(runs, &args)),
+        "starting" => on_sessions(body, data_dir, |at, seen| start::progress(at, runs, seen)),
+        "leave" => read(body).and_then(|args| runs.leave(&args)),
         _ => return None,
     };
     Some(answer.map_or_else(|refused| refused, |value| Response::json(200, &value)))

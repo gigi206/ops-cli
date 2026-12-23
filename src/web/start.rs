@@ -1,42 +1,25 @@
-//! Starting a session: `sbx run --detach` and `sbx app run --detach`, run for the person.
+//! Starting a session: `sbx run --detach` and `sbx app run --detach`, run for the person ([`Runs`]).
 //!
 //! The launch is a command of its own and not a call into it: the daemon is forked, which takes a
-//! process of a single thread. It is the command a person would type, so what it refuses is refused
-//! here in the same words.
+//! process of a single thread.
 //!
-//! A first launch may fetch and build for minutes, so [`start`] answers once the command runs, and
-//! the page asks how it goes ([`progress`]). The console holds one launch, the last. Another is
-//! refused while that one is under way: two first launches would set up the same store at once.
 //! Nothing here ends a launch, as an interrupt at a terminal would not: its daemon left the
-//! terminal before it began to build. One that has ended is held until the page is done with it
-//! ([`leave`]), so that why it failed is still told to a person who was on another page.
+//! terminal before it began to build.
 
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead as _, BufReader};
-use std::os::fd::AsRawFd as _;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
-use super::api::{Answer, project_dir, shown};
+use super::api::{Answer, project_dir};
 use super::http::Response;
+use super::runs::{Asked, Ended, Runs, Seen};
 use super::{live, output};
 use crate::cli::app::detached_launch;
-use crate::cli::session::{last_header_at, tail_bytes};
+use crate::cli::session::last_header_at;
 use crate::config::view::display_argv;
-use crate::sandbox::locks::locked;
 use crate::{config, diag, sandbox, session};
-
-/// How much of the end of what a launch said is searched for the session it announces, which its
-/// last lines name.
-const ANNOUNCED_WITHIN: u64 = 64 * 1024;
-
-/// How many warnings of a launch are told apart from the rest of what it said, which holds them all.
-const WARNINGS_MAX: usize = 20;
 
 /// What to start, and where.
 #[derive(Deserialize)]
@@ -50,144 +33,8 @@ pub(super) struct Start {
     observe: bool,
 }
 
-/// How far the page has read what a launch says.
-#[derive(Deserialize)]
-pub(super) struct Seen {
-    /// The launch it read, if it has read one.
-    id: Option<u64>,
-    #[serde(default)]
-    from: u64,
-}
-
-/// The launch the page is done with.
-#[derive(Deserialize)]
-pub(super) struct Leave {
-    id: u64,
-}
-
-/// What this console has started, of which it holds the last.
-pub(super) struct Starts {
-    /// The `sbx` a launch runs.
-    exe: PathBuf,
-    held: Mutex<Held>,
-}
-
-/// The last launch, and how many there were: the number names one to the page.
-///
-/// It is kept to be read, so it is taken back after a panic: a number may then have named no launch.
-#[derive(Default)]
-struct Held {
-    count: u64,
-    last: Option<Arc<Launch>>,
-}
-
-/// One launch.
-struct Launch {
-    id: u64,
-    began: Instant,
-    project: PathBuf,
-    app: Option<String>,
-    /// The app and its arguments, or the command, as one line.
-    what: String,
-    /// All that is said until the session runs, by sbx and by what it runs to set it up.
-    said: File,
-    ended: OnceLock<Ended>,
-}
-
-/// How the command of a launch ended.
-struct Ended {
-    at: SystemTime,
-    came: Came,
-    /// The first [`WARNINGS_MAX`] warnings it gave. What was set aside on the way is said there and
-    /// nowhere else, and downloads may have pushed it far up.
-    warned: Vec<String>,
-}
-
-/// What came of a launch.
-enum Came {
-    /// A session: its pid, and its start time unless it was over by then.
-    Session(u32, Option<u64>),
-    /// None, and how the command ended.
-    Nothing(String),
-}
-
-impl Starts {
-    /// A console that starts sessions with the `sbx` at `exe`.
-    pub(super) fn with(exe: PathBuf) -> Self {
-        Starts {
-            exe,
-            held: Mutex::default(),
-        }
-    }
-
-    /// The command that starts what `args` ask for in `project`, saying all it says in `said`.
-    ///
-    /// A file and not a pipe: the launch goes on when the console stops, and would be stopped by a
-    /// pipe nobody reads any more. It is written at its end, wherever that is by then.
-    fn command(&self, args: &Start, project: &Path, said: &File) -> std::io::Result<Command> {
-        let said = OpenOptions::new().append(true).open(path_of(said))?;
-        let mut command = Command::new(&self.exe);
-        command
-            .args(detached_launch(
-                args.app.as_deref(),
-                &args.words,
-                args.observe,
-            ))
-            .current_dir(project)
-            .stdin(Stdio::null())
-            .stdout(said.try_clone()?)
-            .stderr(said);
-        sandbox::away_from_the_terminal(&mut command);
-        Ok(command)
-    }
-}
-
-/// Where this process opens `file` again, for a handle with an offset and a mode of its own.
-fn path_of(file: &File) -> PathBuf {
-    format!("/proc/self/fd/{}", file.as_raw_fd()).into()
-}
-
-impl Launch {
-    /// Wait for the command to end, and tell what came of it.
-    ///
-    /// The start time of the session is read at once, so that a process given its pid later is
-    /// never taken for it.
-    fn wait(&self, mut command: Child) {
-        let status = command.wait();
-        let at = SystemTime::now();
-        let session = status.as_ref().is_ok_and(|s| s.success()).then(|| {
-            let (said, ..) = tail_bytes(&path_of(&self.said), ANNOUNCED_WITHIN).ok()?;
-            sandbox::announced_session(&String::from_utf8_lossy(&said))
-        });
-        let came = match (session.flatten(), status) {
-            (Some(pid), _) => Came::Session(pid, session::read_start_ticks(pid)),
-            (None, Ok(status)) => Came::Nothing(status.to_string()),
-            (None, Err(e)) => Came::Nothing(e.to_string()),
-        };
-        let warned = self.warnings();
-        let _ = self.ended.set(Ended { at, came, warned });
-    }
-
-    /// The warnings in what was said, but for the one about `--observe`: it tells that a terminal
-    /// is not shown the programs as they start, and the page reads them elsewhere.
-    fn warnings(&self) -> Vec<String> {
-        let Ok(said) = File::open(path_of(&self.said)) else {
-            return Vec::new();
-        };
-        let lines = BufReader::new(said).split(b'\n').map_while(Result::ok);
-        lines
-            .filter_map(|line| {
-                let line = String::from_utf8_lossy(&line);
-                diag::warning_in(&line).map(diag::visible)
-            })
-            .filter(|warning| !warning.starts_with(sandbox::OBSERVE_FEED_ABSENT))
-            .take(WARNINGS_MAX)
-            .collect()
-    }
-}
-
 /// Start a session, or say why nothing was run.
-pub(super) fn start(starts: &Starts, args: &Start) -> Answer {
+pub(super) fn start(runs: &Runs, args: &Start) -> Answer {
     let unfit = |why: &str| Err(Response::refusal(422, why));
     let project = project_dir(&args.project)?;
     let first = args.words.first();
@@ -203,91 +50,35 @@ pub(super) fn start(starts: &Starts, args: &Start) -> Answer {
     if args.words.iter().any(|word| word.contains('\0')) {
         return unfit("a word of a command cannot hold a NUL character");
     }
-
-    let mut held = locked(&starts.held);
-    if let Some(last) = held.last.as_ref().filter(|last| last.ended.get().is_none()) {
-        return Err(Response::refusal(
-            409,
-            &format!("`{}` is still being started: one at a time", last.what),
-        ));
-    }
-    let not_run = |e: std::io::Error| {
-        let why = format!("sbx could not be run: {e}");
-        Response::refusal(500, &diag::visible(&why))
-    };
-    let said = sandbox::memfd::empty(c"sbx-launch").map_err(not_run)?;
-    let command = starts
-        .command(args, &project, &said)
-        .and_then(|mut command| command.spawn())
-        .map_err(not_run)?;
     let named = args.app.iter().chain(&args.words).cloned();
-    held.count += 1;
-    let launch = Arc::new(Launch {
-        id: held.count,
-        began: Instant::now(),
+    let id = runs.run(Asked {
         project,
         app: args.app.clone(),
         what: diag::visible(&display_argv(&named.collect::<Vec<_>>())),
-        said,
-        ended: OnceLock::new(),
-    });
-    let own = Arc::clone(&launch);
-    std::thread::Builder::new()
-        .spawn(move || own.wait(command))
-        .map_err(|e| {
-            let why = format!("the launch goes on, and this console cannot follow it: {e}");
-            Response::refusal(500, &why)
-        })?;
-    let id = launch.id;
-    held.last = Some(launch);
+        args: detached_launch(args.app.as_deref(), &args.words, args.observe),
+    })?;
     Ok(json!({ "id": id }))
 }
 
 /// How the last launch goes: what it said past what the page has, and what came of it.
-pub(super) fn progress(data_dir: &Path, starts: &Starts, args: &Seen) -> Answer {
-    let Some(launch) = locked(&starts.held).last.clone() else {
+pub(super) fn progress(data_dir: &Path, runs: &Runs, args: &Seen) -> Answer {
+    let Some(launch) = runs.last() else {
         return Ok(json!({ "launch": null }));
     };
-    // Looked at before what was said is read, so that nothing said before the end is left out.
-    let ended = launch.ended.get();
-    let from = match args.id {
-        Some(id) if id == launch.id => args.from,
-        _ => 0,
-    };
-    let (text, next, cut) =
-        output::read(&path_of(&launch.said), Some(from), false).map_err(|e| {
-            let why = format!("what the launch says could not be read: {e}");
-            Response::refusal(500, &diag::visible(&why))
-        })?;
-    let came = match ended {
-        None => json!({ "state": "starting" }),
-        Some(ended) => came_of(data_dir, &launch.project, ended)?,
-    };
-    Ok(json!({
-        "launch": {
-            "id": launch.id,
-            "project": shown(&launch.project),
-            "app": launch.app,
-            "what": launch.what,
-            "age": launch.began.elapsed().as_secs(),
-            "came": came,
-            "warned": ended.map(|ended| &ended.warned),
-        },
-        "text": text,
-        "next": next,
-        "cut": cut,
-    }))
+    launch.progress(args, |ended| match ended {
+        None => Ok(json!({ "state": "starting" })),
+        Some(ended) => came_of(data_dir, &launch.project, ended),
+    })
 }
 
 /// The last launch in a word, for the page that lists the sessions: one that is under way or failed
 /// is not among them.
-pub(super) fn last(starts: &Starts) -> Json {
-    let last = locked(&starts.held).last.clone();
-    last.map_or(Json::Null, |launch| {
-        let state = match launch.ended.get().map(|ended| &ended.came) {
+pub(super) fn last(runs: &Runs) -> Json {
+    runs.last().map_or(Json::Null, |launch| {
+        let state = match launch.ended() {
             None => "starting",
-            Some(Came::Nothing(_)) => "failed",
-            Some(Came::Session(..)) => "started",
+            Some(Ended { session: None, .. }) => "failed",
+            Some(_) => "started",
         };
         json!({ "what": launch.what, "state": state })
     })
@@ -298,9 +89,10 @@ pub(super) fn last(starts: &Starts) -> Json {
 /// The pid was read from what the launch said, and what sets the cage up says things there too. The
 /// page is sent only to a session this launch can have started.
 fn came_of(data_dir: &Path, project: &Path, ended: &Ended) -> Answer {
-    let (pid, start) = match &ended.came {
-        Came::Session(pid, start) => (*pid, *start),
-        Came::Nothing(why) => return Ok(json!({ "state": "failed", "why": why })),
+    let Some((pid, start)) = ended.session else {
+        let why = ended.status.as_ref().map(ToString::to_string);
+        let why = why.unwrap_or_else(Clone::clone);
+        return Ok(json!({ "state": "failed", "why": why }));
     };
     if let Some(start) = start {
         let is_it = |s: &session::Session| {
@@ -334,18 +126,13 @@ fn printed(data_dir: &Path, pid: u32, launched: SystemTime) -> Json {
     json!({ "state": "over", "pid": pid, "printed": text, "cut": cut })
 }
 
-/// Forget the launch `args` name, for a page that is done with it. One still under way is kept: what
-/// comes of it has not been told.
-pub(super) fn leave(starts: &Starts, args: &Leave) -> Answer {
-    let mut held = locked(&starts.held);
-    held.last
-        .take_if(|last| last.id == args.id && last.ended.get().is_some());
-    Ok(json!({}))
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::time::Instant;
+
     use super::super::api::{State, call};
+    use super::super::runs::WARNINGS_MAX;
     use super::*;
     use crate::session::{Kind, Registry, Session, SessionRuntime};
     use crate::testutil::TmpDir;

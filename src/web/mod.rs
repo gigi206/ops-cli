@@ -13,6 +13,7 @@ mod live;
 mod output;
 mod reconcile;
 mod rules;
+mod runs;
 mod start;
 
 use std::io::{BufRead as _, IsTerminal as _};
