@@ -399,16 +399,13 @@ pub(crate) fn upgrade_mise_packages(
         // clean roll only mise's own version-transition summary is surfaced; the install/progress
         // noise is shown only when the roll fails, so its cause is visible.
         let (code, out) = run_rolled(prep, &spec, guard);
-        // A clean exit is not yet a clean roll: see [`not_installed`].
-        let absent = match code {
-            0 => match not_installed(&out, &tokens) {
-                Ok(tools) if tools.is_empty() => None,
-                Ok(tools) => Some(format!("not installed: {}", tools.join(", "))),
-                Err(why) => Some(format!("could not be checked — {why}")),
-            },
+        // A clean exit is not yet a clean roll: see [`shortfall`].
+        let short = match code {
+            0 => shortfall(&out, &tokens)
+                .unwrap_or_else(|why| Some(format!("could not be checked — {why}"))),
             _ => None,
         };
-        if let Some(why) = absent {
+        if let Some(why) = short {
             outln!(
                 "{}",
                 roll_line(&name, width, &format!("{warn}{why}{r}"), pal)
@@ -841,18 +838,43 @@ fn parse_mise_state(
         match to {
             Some(to) if to != from => checks.push(MiseCheck::Behind { tool, from, to }),
             _ => {
-                let failed = format!("Error getting latest version for {key}:");
-                match captured.lines().find_map(|l| l.split_once(&failed)) {
-                    Some((_, why)) => checks.push(MiseCheck::Unknown {
-                        tool,
-                        why: crate::sandbox::sanitize(why.trim()),
-                    }),
-                    None => checks.push(MiseCheck::Current { tool, version }),
-                }
+                checks.push(match lookup_failure(captured, &key) {
+                    Some(why) => MiseCheck::Unknown { tool, why },
+                    None => MiseCheck::Current { tool, version },
+                });
             }
         }
     }
     Ok(checks)
+}
+
+/// Why mise could not look up what is newest for `key`, from the warning it prints before it exits 0
+/// all the same: `outdated` and `upgrade --bump` word it one way, a plain `upgrade` another. The tool
+/// is followed by the version the configuration pins, when it pins one, as every launch does. The
+/// words are the registry's as much as mise's, so they are sanitised.
+fn lookup_failure(captured: &str, key: &str) -> Option<String> {
+    const SAID: [&str; 2] = [
+        "Error getting latest version for ",
+        "Failed to resolve tool version list for ",
+    ];
+    captured.lines().find_map(|line| {
+        let (_, named) = SAID.iter().find_map(|said| line.split_once(said))?;
+        let after = named.strip_prefix(key)?;
+        let why = match after.strip_prefix('@') {
+            Some(pinned) => pinned.split_once(": ")?.1,
+            None => after.strip_prefix(": ")?,
+        };
+        Some(crate::sandbox::sanitize(why.trim()))
+    })
+}
+
+/// How a roll names the tools whose newest version could not be looked up.
+fn unchecked_line(tools: &[(String, String)]) -> String {
+    let named: Vec<String> = tools
+        .iter()
+        .map(|(tool, why)| format!("{tool} ({why})"))
+        .collect();
+    format!("could not be checked: {}", named.join("; "))
 }
 
 /// The status column of one group's dry-run line: how many tools would roll, how many are not
@@ -1410,20 +1432,31 @@ fn token_names_app(token: &str, name: &str) -> bool {
     last == name
 }
 
-/// The declared tools a roll that exited 0 left uninstalled, read from the report
+/// What a roll that exited 0 did not do for the declared tools: those it left uninstalled, and those
+/// whose newest version it could not look up. `None` when it did it all. Read from the report
 /// [`mise_upgrade_cmd`] prints after the upgrade; an error when that report is missing or unreadable.
 ///
 /// mise answers `All tools are up to date` over a pool that holds nothing, which is what the launch's
-/// best-effort equip leaves when a first install fails, so a clean exit alone would report a tool
-/// that cannot be installed as current.
-fn not_installed(captured: &str, tokens: &[String]) -> Result<Vec<String>, String> {
-    Ok(parse_mise_state(captured, tokens, "bump")?
-        .into_iter()
-        .filter_map(|check| match check {
-            MiseCheck::NotEquipped { tool } => Some(tool),
-            _ => None,
-        })
-        .collect())
+/// best-effort equip leaves when a first install fails, and moves nothing for a tool whose registry
+/// did not answer. Either way it exits 0, so a clean exit alone would report as current a tool that
+/// cannot be installed, or one nobody asked about.
+fn shortfall(captured: &str, tokens: &[String]) -> Result<Option<String>, String> {
+    let (mut absent, mut unchecked) = (Vec::new(), Vec::new());
+    for check in parse_mise_state(captured, tokens, "bump")? {
+        match check {
+            MiseCheck::NotEquipped { tool } => absent.push(tool),
+            MiseCheck::Unknown { tool, why } => unchecked.push((tool, why)),
+            MiseCheck::Current { .. } | MiseCheck::Behind { .. } => {}
+        }
+    }
+    let mut parts = Vec::new();
+    if !absent.is_empty() {
+        parts.push(format!("not installed: {}", absent.join(", ")));
+    }
+    if !unchecked.is_empty() {
+        parts.push(unchecked_line(&unchecked));
+    }
+    Ok((!parts.is_empty()).then(|| parts.join("; ")))
 }
 
 /// Whether mise reported nothing to do. mise prints `All tools are up to date` (to stderr) when a

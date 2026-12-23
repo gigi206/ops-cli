@@ -745,6 +745,44 @@ fn a_plain_roll_reads_latest_where_a_bump_roll_reads_bump() {
     );
 }
 
+/// A tool pinned by a launch whose registry does not answer is neither current nor rolled, in a roll
+/// as in a dry run. The warnings are what mise 2026.11.6 prints in a cage whose network posture
+/// refuses the registry: the pinned form first, and the bare one a roll adds.
+#[test]
+fn a_tool_whose_registry_does_not_answer_is_not_called_up_to_date() {
+    let tokens = ["npm:prettier", "npm:pre"].map(String::from).to_vec();
+    let pinned = "mise WARN  Error getting latest version for npm:prettier@3.0.0: HTTP error: HTTP \
+                  status client error (403 Forbidden) for url (https://registry.npmjs.org/prettier)\n";
+    let bare = pinned.replace("@3.0.0", "");
+    let state = |warned: &str| {
+        format!(
+            "{MISE_STATE_MARKER}\n{{\"ls\":{{\"npm:prettier\":[{{\"version\":\"3.0.0\",\"installed\":true}}],\
+             \"npm:pre\":[{{\"version\":\"1.0.0\",\"installed\":true}}]}}\n,\"outdated\":{{}}}}\n{warned}\
+             mise WARN  Could not check 1 tool for updates: npm:prettier@3.0.0\n"
+        )
+    };
+    for warned in [pinned.to_string(), bare.clone(), format!("{pinned}{bare}")] {
+        let checks = parse_mise_state(&state(&warned), &tokens, "bump").unwrap();
+        assert!(
+            matches!(&checks[0], MiseCheck::Unknown { tool, why }
+                if tool == "npm:prettier" && why.starts_with("HTTP error: ") && why.contains("403")),
+            "{warned}: {checks:?}"
+        );
+        assert!(
+            matches!(&checks[1], MiseCheck::Current { .. }),
+            "a tool whose name begins the same was looked up: {checks:?}"
+        );
+        let short = shortfall(&state(&warned), &tokens)
+            .unwrap()
+            .expect("a shortfall");
+        assert!(
+            short.starts_with("could not be checked: npm:prettier (HTTP error: "),
+            "{short}"
+        );
+    }
+    assert_eq!(shortfall(&state(""), &tokens), Ok(None));
+}
+
 /// A roll whose equip could not install a tool exits 0 with the same verdict a current pool gets,
 /// so only the pool's listing after it tells the two apart. Both captures are what mise 2026.10.17
 /// printed in a cage, the first with the attestation host refused, the second after a roll.
@@ -759,17 +797,20 @@ fn a_roll_over_a_tool_the_equip_never_installed_names_it() {
         mise_up_to_date(&refused),
         "mise's own verdict cannot tell this roll from a current one"
     );
-    assert_eq!(not_installed(&refused, &tokens), Ok(vec!["yq".to_string()]));
+    assert_eq!(
+        shortfall(&refused, &tokens),
+        Ok(Some("not installed: yq".to_string()))
+    );
 
     let rolled = format!(
         "Upgraded 1 tool:\n  yq 4.50.1 → 4.54.2\n{MISE_STATE_MARKER}\n{{\"ls\":{{\n  \"yq\": [{{\
          \"version\": \"4.54.2\", \"requested_version\": \"4.54.2\", \"installed\": true, \
          \"active\": true}}]\n}}\n,\"outdated\":{{}}}}\n"
     );
-    assert_eq!(not_installed(&rolled, &tokens), Ok(vec![]));
+    assert_eq!(shortfall(&rolled, &tokens), Ok(None));
 
     // An exit 0 with no report is not read as a pool holding everything.
-    assert!(not_installed("mise All tools are up to date\n", &tokens).is_err());
+    assert!(shortfall("mise All tools are up to date\n", &tokens).is_err());
 }
 
 #[test]

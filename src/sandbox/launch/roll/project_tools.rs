@@ -172,6 +172,22 @@ pub(super) fn project_tools_moves(captured: &str, mode: RollMode) -> (Vec<String
     }
 }
 
+/// The tools of `tokens` mise could not look up, each with why. mise leaves such a tool where it is,
+/// says `All tools are up to date` and exits 0, in a dry run as in a roll.
+pub(super) fn project_tools_unchecked(captured: &str, tokens: &[String]) -> Vec<(String, String)> {
+    let mut unchecked: Vec<(String, String)> = Vec::new();
+    for token in tokens {
+        let key = mise_tool_key(token);
+        let tool = crate::sandbox::sanitize(&key);
+        if !unchecked.iter().any(|(seen, _)| *seen == tool)
+            && let Some(why) = lookup_failure(captured, &key)
+        {
+            unchecked.push((tool, why));
+        }
+    }
+    unchecked
+}
+
 /// Roll the project's own mise tools forward, home by home (see the module). Returns whether every
 /// home rolled cleanly; a home that fails makes this `false` but never aborts the others.
 ///
@@ -302,6 +318,15 @@ pub(crate) fn upgrade_project_tools(
         if code != 0 {
             say(format!("{warn}mise upgrade exited {code}{r}"));
             crate::diag::warn(&format!("`{}`: mise upgrade exited {code}", home.label()));
+            echo_cage_output(&out);
+            ok = false;
+            continue;
+        }
+        let unchecked = project_tools_unchecked(&out, &tokens);
+        if !unchecked.is_empty() {
+            let why = unchecked_line(&unchecked);
+            say(format!("{warn}{why}{r}"));
+            crate::diag::warn(&format!("`{}`: {why}", home.label()));
             echo_cage_output(&out);
             ok = false;
             continue;

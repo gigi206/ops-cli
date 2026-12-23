@@ -198,6 +198,24 @@ fn the_project_tools_report_reads_mise_s_own_lines() {
     assert_eq!(project_tools_moves("", RollMode::DryRun), (vec![], true));
 }
 
+/// A tool mise could not look up is named with why, whichever mode asked: mise says everything is up
+/// to date beside it, and exits 0.
+#[test]
+fn a_project_tool_that_could_not_be_looked_up_is_named() {
+    let tokens = ["npm:prettier@3", "npm:prettier@3", "npm:pre"].map(String::from);
+    let out = "mise WARN  Failed to resolve tool version list for npm:prettier: [/p/mise.toml] \
+               npm:prettier@3: timed out after 3.00s\nmise All tools are up to date\n";
+    assert_eq!(
+        project_tools_unchecked(out, &tokens),
+        vec![(
+            "npm:prettier".to_string(),
+            "[/p/mise.toml] npm:prettier@3: timed out after 3.00s".to_string()
+        )]
+    );
+    let current = "mise All tools are up to date\n";
+    assert_eq!(project_tools_unchecked(current, &tokens), vec![]);
+}
+
 /// A home counts as having equipped the project's tools when the pool the project's lane installs
 /// into holds an `installs` directory: the home's own mise data for the project's shell and a
 /// project-scoped app, a global app's per-project pool for a global app. A home with none is never
