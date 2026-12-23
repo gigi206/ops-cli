@@ -31,11 +31,11 @@ use crate::{diag, observe};
 /// How long a session is given to say what it holds. The page asks every few seconds, and a
 /// session that is stopped or stuck must hold neither the answer of the others for long, nor what
 /// is known of it without asking it.
-const SAYS_WITHIN: Duration = Duration::from_secs(1);
+pub(super) const SAYS_WITHIN: Duration = Duration::from_secs(1);
 
 /// Why a session did not answer, for a person: the system reports a wait that ran out as a resource
 /// that is unavailable.
-fn silence(e: &io::Error) -> String {
+pub(super) fn silence(e: &io::Error) -> String {
     match e.kind() {
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "no answer in time".into(),
         _ => diag::visible(&e.to_string()),
@@ -52,7 +52,7 @@ pub(super) struct OnSession {
 
 impl OnSession {
     /// The live session this names, or `None` when it has ended.
-    fn find(&self, data_dir: &Path) -> Result<Option<Session>, Response> {
+    pub(super) fn find(&self, data_dir: &Path) -> Result<Option<Session>, Response> {
         Ok(live_sessions(data_dir)?
             .into_iter()
             .find(|s| s.pid == self.pid && s.start_ticks.to_string() == self.start))
@@ -502,7 +502,7 @@ fn not_an_id(id: &str) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::proc_policy::ProcMode;
     use crate::sandbox::proc_enforce::{PendingExec, ProcOverlay};
@@ -518,15 +518,18 @@ mod tests {
 
     /// A data directory with one session in it, which is this process: its control sockets are
     /// served by the servers a launch serves them with.
-    struct Machine {
+    pub(in crate::web) struct Machine {
         data: TmpDir,
         requests: Arc<control::PendingState>,
         programs: Arc<PendingExec>,
         overlay: Arc<ProcOverlay>,
+        /// What the session records of its connections, and of the programs it starts.
+        pub(in crate::web) log: Arc<control::LogRing>,
+        pub(in crate::web) execs: Arc<proc_control::ExecRing>,
     }
 
     impl Machine {
-        fn new() -> Self {
+        pub(in crate::web) fn new() -> Self {
             Self::on(Path::new("/work/shop"))
         }
 
@@ -537,12 +540,14 @@ mod tests {
                 requests: Arc::new(control::PendingState::new()),
                 programs: Arc::new(PendingExec::new()),
                 overlay: Arc::new(ProcOverlay::new()),
+                log: Arc::new(control::LogRing::new(4)),
+                execs: Arc::new(proc_control::ExecRing::new(4)),
             };
             let me = registered(machine.data.path(), project);
             let planes = control::Planes {
                 state: machine.requests.clone(),
                 manual: Arc::new(control::ManualRules::new()),
-                log: Arc::new(control::LogRing::new(4)),
+                log: machine.log.clone(),
                 flows: Arc::new(control::FlowRegistry::new()),
                 capture: None,
             };
@@ -552,8 +557,8 @@ mod tests {
             });
             let listener = bound(&proc_control_socket(machine.data.path(), me.pid));
             let (programs, overlay) = (machine.programs.clone(), machine.overlay.clone());
+            let ring = machine.execs.clone();
             std::thread::spawn(move || {
-                let ring = Arc::new(proc_control::ExecRing::new(4));
                 let _ =
                     proc_control::serve_enforced(listener, ring, programs, overlay, ProcMode::Ask);
             });
@@ -573,7 +578,7 @@ mod tests {
             self.programs.park(nobody.as_raw_fd(), id, 1, path);
         }
 
-        fn call(&self, name: &str, args: Json) -> (u16, Json) {
+        pub(in crate::web) fn call(&self, name: &str, args: Json) -> (u16, Json) {
             let body = args.to_string();
             let answer = super::super::api::call(name, body.as_bytes(), Some(self.data.path()))
                 .expect("the call exists");
@@ -582,7 +587,7 @@ mod tests {
         }
 
         /// The answer of a call that is let through.
-        fn get(&self, name: &str, args: Json) -> Json {
+        pub(in crate::web) fn get(&self, name: &str, args: Json) -> Json {
             let (status, answer) = self.call(name, args);
             assert_eq!(status, 200, "{name}: {answer}");
             answer
@@ -601,14 +606,14 @@ mod tests {
     }
 
     /// This process as a session of `project` registered under `data_dir`.
-    fn registered(data_dir: &Path, project: &Path) -> Session {
+    pub(in crate::web) fn registered(data_dir: &Path, project: &Path) -> Session {
         let runtime = SessionRuntime::GlobalApp("demo".into());
         let me = Session::current(project.to_path_buf(), Kind::Run, runtime).unwrap();
         Registry::at(data_dir).register(&me).unwrap();
         me
     }
 
-    fn bound(socket: &Path) -> UnixListener {
+    pub(in crate::web) fn bound(socket: &Path) -> UnixListener {
         std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
         UnixListener::bind(socket).unwrap()
     }

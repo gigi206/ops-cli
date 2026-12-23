@@ -181,8 +181,29 @@ A session that was reached and did not say what it has waiting is named as such 
 the top bar says that it does not answer. It may be stopped or stuck, and it may have something
 waiting.
 
-The output of a [detached session](session#logs) and the journals of [the network](net) and of
-[the programs](proc#logs) are read from the terminal, and a session is started from there.
+The output of a [detached session](session#logs) is read from the terminal, and a session is
+started from there.
+
+### Activity
+
+**Follow what it does**, in a session, opens its feeds in one column of time, as
+[`sbx logs --follow`](logs) shows them: the programs it starts, where it connects, the files it
+writes, what it asked your keys and its plugins, and the operations it ran. The words of each line
+are the ones [`sbx logs`](logs#what-it-shows) uses.
+
+New lines arrive every second and the last one stays in view. Scroll up and the page stays where
+you are, with a button that counts what came since and goes back to the end. The buttons above the
+lines keep one feed, **Refused or asked only** keeps what was refused or waited for an answer, and
+the search keeps the lines that hold a text.
+
+- A session records only what its launch set up. What it does not record is listed under the lines,
+  each with [what it needs](logs#a-feed-that-is-not-recording-says-so).
+- The page keeps the latest 2000 lines and counts the earlier ones it leaves out. Events that
+  happened faster than it reads them are counted where they are missing.
+- A session that does not answer is named, and asked again from where the page was.
+- When the session ends, the lines stay until you leave the page. A session that ran with
+  [`[observe] record`](../configuration/observe) is still read afterwards by [`sbx logs`](logs),
+  in the terminal.
 
 ## Who can reach it
 
@@ -206,5 +227,6 @@ user, root included, is refused.
 - [`sbx config`](config): the same settings from the terminal.
 - [Ask mode](../networking/ask), [`sbx proc pending`](proc#pending) and [`sbx session`](session): the
   same answers and the same sessions, from the terminal.
+- [`sbx logs`](logs): what a session does, live or after it ended, from the terminal.
 - [`sbx trust`](trust) and [the trust gate](../concepts/trust): what approving a project means.
 - [Configuration overview](../configuration/): the layers, and every field.

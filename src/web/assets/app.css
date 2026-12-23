@@ -397,6 +397,33 @@ a.trust { text-decoration: none; }
 .entry > summary a { color: var(--waiting-strong); font-weight: 600; font-size: 0.9rem; }
 .diff { background: var(--stone); color: var(--stone-ink); border-radius: var(--radius); max-height: 32rem; margin-top: 0.6rem; }
 .tree div { white-space: pre; }
+
+/* What a session does, line by line: the page is as tall as the window, and the lines scroll. */
+.page:has(> .activity) { display: flex; flex-direction: column; padding-bottom: 1.5rem; }
+.page > .activity { flex: 1; max-width: none; min-height: 0; display: flex; flex-direction: column; }
+.tools { display: flex; flex-wrap: wrap; align-items: center; gap: 0.7rem 1.1rem; margin: 1.3rem 0 0.7rem; }
+.tools input[type="search"] { flex: 1; min-width: 11rem; max-width: 22rem; margin-left: auto; }
+.lines { position: relative; flex: 1; min-height: 15rem; display: flex; }
+.lines:has(> .journal[hidden]) { display: none; }
+.journal { flex: 1; min-width: 0; max-height: none; margin: 0; padding: 0.6rem 0; overflow-y: auto; font: 400 0.82rem/1.65 var(--mono); font-variant-ligatures: none; }
+.journal > div { display: grid; grid-template-columns: 5.4rem 5.6rem 4.6rem minmax(0, 1fr); gap: 0 0.9rem; padding: 0 1.1rem; }
+.journal > div:hover { background: var(--stone-raised); }
+.journal.days > div { grid-template-columns: 9rem 5.6rem 4.6rem minmax(0, 1fr); }
+.journal:not(.days) time i { display: none; }
+.journal time, .journal time + span { color: var(--stone-muted); }
+.journal time i { font-style: normal; }
+.journal b { font-weight: 500; color: var(--stone-muted); }
+.journal [data-tone="let"] b { color: var(--stone-add); }
+.journal [data-tone="refused"] b { color: var(--stone-del); }
+.journal [data-tone="asked"] b { color: var(--stone-string); }
+.journal .what { overflow-wrap: anywhere; white-space: pre-wrap; }
+.journal > .gap { display: block; color: var(--stone-string); }
+.journal:not([data-empty=""])::after { content: attr(data-empty); display: block; padding: 0 1.1rem; color: var(--stone-muted); }
+.latest { position: absolute; right: 1.1rem; bottom: 0.9rem; }
+.state .hint:empty { display: none; }
+.activity .notice { margin-top: 0.8rem; }
+.activity .more { margin-top: 0.9rem; }
+.activity .facts { padding-bottom: 0.9rem; }
 .signin { max-width: 32rem; margin: 18vh auto 0; padding: 0 1.5rem; display: grid; gap: 1rem; }
 .signin img { width: 44px; }
 
@@ -437,6 +464,9 @@ dialog > input:focus { outline: none; border-color: var(--line-strong); }
   .segments { flex-wrap: wrap; }
   .pairs li, .pairs .add { grid-template-columns: 1fr 1.4fr auto; }
   .sums a { grid-template-columns: 1fr; gap: 0; }
+  .journal > div, .journal.days > div { grid-template-columns: max-content max-content minmax(0, 1fr); padding: 0.15rem 0.8rem; }
+  .journal .what { grid-column: 1 / -1; }
+  .tools input[type="search"] { max-width: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation-duration: 0.01s !important; }

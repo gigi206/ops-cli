@@ -910,6 +910,7 @@ const linkTo = (scope, section) => `#/edit/${scope.kind}/${enc(scope.name ?? "-"
 
 function readRoute() {
   const [, page, kind, name, section, field] = location.hash.split("/").map(decodeURIComponent);
+  if (page === "activity") return { page, pid: Number(kind), start: name };
   if (page !== "edit") return { page: page || "home" };
   const scope = name === "-" ? { kind } : { kind, name };
   return { page, scope, section: section || sectionsOf(scope)[0].id, field };
@@ -952,7 +953,7 @@ function drawMap() {
       link("#/", "Overview", route.page === "home"),
       link("#/trust", "Trust", route.page === "trust", overview.trust && overview.trust !== "trusted" && h("span", { class: "dot", title: "Waits for you" }))),
     h("section", {}, h("h2", {}, "Running"),
-      link("#/sessions", "Sessions", route.page === "sessions", h("span", { class: "count", "data-live": "sessions" })),
+      link("#/sessions", "Sessions", ["sessions", "activity"].includes(route.page), h("span", { class: "count", "data-live": "sessions" })),
       link("#/requests", "Requests", route.page === "requests", h("span", { class: "count", "data-live": "requests" }))),
     ...[...groups].map(([group, sections]) => h("section", {}, h("h2", {}, group),
       sections.map((section) => link(linkTo(scope, section.id), section.title, route.page === "edit" && route.section === section.id)))),
@@ -996,7 +997,7 @@ async function drawPage() {
   marks = [];
   const page = $(".page");
   if (!page) return;
-  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, requests: drawRequests, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
+  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, activity: drawActivity, requests: drawRequests, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
   const content = await draw();
   page.replaceChildren(...[content].flat(Infinity).filter(Boolean));
   drawMarks();
@@ -1281,7 +1282,7 @@ function drawLive() {
   ].filter(Boolean));
 }
 
-const sessionOf = (pid) => live.sessions.find((s) => s.pid === pid);
+const sessionOf = (pid) => live?.sessions.find((s) => s.pid === pid);
 const nameOf = (pid) => sessionOf(pid)?.name ?? `Session ${pid}`;
 
 function drawRequests() {
@@ -1499,7 +1500,9 @@ function sessionCard(session) {
         h("dt", {}, "Runs"), h("dd", {}, session.app ? `The app ${session.app}` : session.kind === "shell" ? "A shell" : "A command", session.detached ? ", in the background" : ", in a terminal"),
         h("dt", {}, "Process"), h("dd", { class: "mono" }, session.pid)),
       found,
-      h("div", { class: "row end" }, h("button", { class: "button", type: "button", onclick: show }, "Read again"), h("button", { class: "button danger", type: "button", onclick: stop }, "Stop it"))));
+      h("div", { class: "row end" },
+        h("a", { class: "button", href: `#/activity/${session.pid}/${enc(session.start)}` }, "Follow what it does"),
+        h("button", { class: "button", type: "button", onclick: show }, "Read again"), h("button", { class: "button danger", type: "button", onclick: stop }, "Stop it"))));
   return {
     el,
     update(next) {
@@ -1510,6 +1513,163 @@ function sessionCard(session) {
       return false;
     },
   };
+}
+
+// ---------------------------------------------------------------- what a session does
+
+/** What each feed of a session is about, by the name it is given in the lines of `sbx logs`. */
+const FEEDS = { proc: "Programs", net: "Network", fs: "Files", ssh: "SSH keys", broker: "Brokers", signer: "Signatures", task: "Tasks" };
+/** The most lines kept on screen: past them, the oldest leave. */
+const LINES_MAX = 2000;
+
+/** Words sbx wrote for a terminal, with what it puts between backticks as code. */
+const coded = (text) => text.split("`").map((part, i) => (i % 2 ? h("code", {}, part) : part));
+
+/** The page of one session, which asks for what is new for as long as it is shown. */
+function drawActivity() {
+  const about = { pid: route.pid, start: route.start };
+  const name = nameOf(about.pid);
+  /** What was read of each feed, as the server is to be told it. */
+  const after = {};
+  const absent = {};
+  const silent = {};
+  const shown = { feed: "all", refused: false, words: "" };
+  let earlier = 0;
+  let unseen = 0;
+  /** How far down the lines were when the last of them was put in view. */
+  let end = 0;
+
+  const title = h("h1", {}, name);
+  const which = h("div", { class: "segments", role: "group", "aria-label": "What to show", hidden: true });
+  const log = h("div", { class: "diff journal", role: "log", "aria-live": "off", "aria-label": `What ${name} does`, tabindex: 0, onscroll: () => { if (!away()) seen(); } });
+  const latest = h("button", { class: "button latest", type: "button", hidden: true, onclick: () => toEnd() });
+  const state = h("div", { class: "state", role: "status" });
+  const others = h("div", {});
+
+  /** Whether a person scrolled up from the last line, which is kept in view until then. */
+  const away = () => log.scrollTop < end - 4 && log.scrollHeight - log.scrollTop - log.clientHeight > 4;
+  const seen = () => { unseen = 0; latest.hidden = true; };
+  const toEnd = () => {
+    log.scrollTop = log.scrollHeight;
+    end = log.scrollTop;
+    seen();
+  };
+  new ResizeObserver(() => away() || toEnd()).observe(log);
+  const fits = (line) => (shown.feed === "all" || line.dataset.feed === shown.feed)
+    && (!shown.refused || ["refused", "asked"].includes(line.dataset.tone))
+    && line.textContent.toLowerCase().includes(shown.words);
+  const filter = () => {
+    for (const line of log.children) line.hidden = !fits(line);
+    toEnd();
+    tell();
+  };
+
+  const today = new Date().toDateString();
+  const lineOf = (row) => {
+    const at = new Date(row.at);
+    if (at.toDateString() !== today) log.classList.add("days");
+    const line = h("div", { "data-feed": row.feed, "data-tone": row.tone },
+      h("time", { datetime: at.toISOString() }, h("i", {}, at.toLocaleDateString([], { day: "numeric", month: "short" }), " "), at.toLocaleTimeString([], { hourCycle: "h23" })),
+      h("span", {}, FEEDS[row.feed] ?? row.feed), h("b", {}, row.token), h("span", { class: "what" }, row.subject));
+    return Object.assign(line, { at: row.at });
+  };
+  /** Put a line where it happened: an operation is told once it ends, at the time it began. */
+  const place = (line) => {
+    let next = null;
+    for (let last = log.lastElementChild; last?.at > line.at; last = last.previousElementSibling) next = last;
+    log.insertBefore(line, next);
+  };
+
+  /** Say how many lines are shown, and why there are not more. */
+  const tell = (ended, why) => {
+    if (ended !== undefined) state.ended = ended;
+    state.why = why;
+    const lines = [...log.children];
+    const visibleLines = lines.filter((line) => !line.hidden).length;
+    const read = Object.keys(after).length;
+    log.dataset.empty = visibleLines ? "" : lines.length ? "No line matches." : read ? "Nothing yet. What it does shows here as it happens." : "";
+    log.hidden = tools.hidden = !lines.length && !read;
+    const mute = Object.entries(silent).map(([feed, reason]) => `${FEEDS[feed]} (${reason})`);
+    state.replaceChildren(...[
+      h("p", { class: "hint" }, [
+        lines.length > 0 && (visibleLines === lines.length ? count(lines.length, "line") : `${visibleLines} of ${count(lines.length, "line")}`),
+        earlier > 0 && `${count(earlier, "earlier line")} not shown`,
+      ].filter(Boolean).join(", ")),
+      mute.length > 0 && !state.ended && h("div", { class: "notice bad" }, h("p", {}, `It did not answer for: ${mute.join(", ")}. It may be stopped or stuck, and is asked again.`)),
+      why && h("div", { class: "notice bad" }, h("p", {}, `This may be out of date. ${why}`)),
+      state.ended && h("div", { class: "notice" }, h("p", {}, "This session has ended.", lines.length > 0 && " What it did just before may be missing here."),
+        h("p", { class: "help" }, "If it ran with ", h("code", {}, "[observe] record"), ", ", h("code", {}, `sbx logs ${about.pid}`), " still reads what it did, from the folder of its project.")),
+    ].filter(Boolean));
+    const reasons = Object.entries(absent);
+    others.replaceChildren(...(reasons.length && !state.ended ? [
+      h("details", { class: "more", open: others.querySelector("details")?.open ?? !read },
+        h("summary", {}, read ? `${count(reasons.length, "other thing")} this session does not record` : "This session records nothing of what it does"),
+        h("dl", { class: "facts" }, reasons.map(([feed, reason]) => [h("dt", {}, FEEDS[feed]), h("dd", {}, coded(reason))]))),
+    ] : []));
+  };
+
+  const tools = h("div", { class: "tools", hidden: true }, which,
+    h("label", { class: "switch" }, h("input", { type: "checkbox", onchange: (e) => { shown.refused = e.target.checked; filter(); } }), "Refused or asked only"),
+    h("input", { type: "search", placeholder: "Find in these lines", "aria-label": "Find in these lines", oninput: (e) => { shown.words = e.target.value.trim().toLowerCase(); filter(); } }));
+  const choose = (feed) => { shown.feed = feed; drawWhich(); filter(); };
+  const drawWhich = () => {
+    const read = Object.keys(FEEDS).filter((feed) => feed in after);
+    which.hidden = read.length < 2;
+    if (which.dataset.of !== `${read} ${shown.feed}`) {
+      which.dataset.of = `${read} ${shown.feed}`;
+      which.replaceChildren(...["all", ...read].map((feed) => h("button", { type: "button", "aria-pressed": String(shown.feed === feed), onclick: () => choose(feed) }, FEEDS[feed] ?? "All")));
+    }
+  };
+
+  const take = (answer) => {
+    for (const feed of answer.feeds) {
+      delete absent[feed.name];
+      delete silent[feed.name];
+      if (feed.state === "read") after[feed.name] = feed.cursor;
+      else if (feed.state === "absent") absent[feed.name] = feed.why;
+      else if (feed.state === "silent") silent[feed.name] = feed.why;
+    }
+    const held = away();
+    earlier += answer.left;
+    if (answer.missed) {
+      const at = answer.rows[0]?.at ?? log.lastElementChild?.at ?? 0;
+      place(Object.assign(h("div", { class: "gap" }, `${count(answer.missed, "event")} went by before this page could read ${answer.missed === 1 ? "it" : "them"}`), { at }));
+    }
+    for (const row of answer.rows) {
+      const line = lineOf(row);
+      line.hidden = !fits(line);
+      if (!line.hidden) unseen += 1;
+      place(line);
+    }
+    for (; log.children.length > LINES_MAX; earlier += 1) log.firstElementChild.remove();
+    drawWhich();
+    tell(answer.ended);
+    if (!held) toEnd();
+    else if (unseen) { latest.hidden = false; latest.textContent = `${count(unseen, "new line")}`; }
+  };
+
+  const follow = async () => {
+    try {
+      const answer = await call("journal", { ...about, after });
+      if (!log.isConnected) return;
+      title.textContent = visible(sessionOf(about.pid)?.name ?? title.textContent);
+      take(answer);
+      if (answer.ended) return;
+    } catch (e) {
+      if (!log.isConnected || !token) return;
+      tell(undefined, e.message);
+      if (e.status === 400) return;
+    }
+    setTimeout(follow, state.why ? 5000 : document.hidden ? 10000 : 1000);
+  };
+  follow();
+
+  return h("section", { class: "activity" },
+    title,
+    h("p", { class: "lead" }, "What it does, as it happens. ", h("a", { href: "#/sessions" }, "All sessions")),
+    tools,
+    h("div", { class: "lines" }, log, latest),
+    state, others);
 }
 
 // ---------------------------------------------------------------- finding, choosing, telling

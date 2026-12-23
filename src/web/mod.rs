@@ -8,6 +8,7 @@ mod always;
 mod api;
 mod auth;
 mod http;
+mod journal;
 mod live;
 mod reconcile;
 mod rules;
