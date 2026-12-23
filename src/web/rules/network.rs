@@ -64,6 +64,8 @@ enum Reader {
     EachApp,
     /// The sandbox of a project, for which such an entry covers them all.
     Project,
+    /// One task, for which it covers them all too, and which no app runs under.
+    Task,
 }
 
 /// What an entry is described against.
@@ -72,6 +74,26 @@ struct Reading<'a> {
     reader: Reader,
     policy: Option<&'a EgressPolicy>,
     secrets: &'a [HeaderSecret],
+}
+
+/// What is told of a rule: a few words for its line, whether they call for a look, and each thing
+/// it decides, by name.
+pub(super) struct Told {
+    pub(super) gist: String,
+    pub(super) wide: bool,
+    pub(super) facts: Vec<(&'static str, String)>,
+}
+
+/// A rule as the proxy of a task reads it: one that allows, with no app, no reservation and none
+/// of the session's credentials to narrow or widen it.
+pub(super) fn of_a_task(rule: &Rule) -> Told {
+    let reading = Reading {
+        list: List::Allow,
+        reader: Reader::Task,
+        policy: None,
+        secrets: &[],
+    };
+    reading.told(rule)
 }
 
 /// Describe each entry of a list, in the order given.
@@ -134,19 +156,17 @@ impl Reading<'_> {
         })
     }
 
-    /// One rule: a few words for its line, and each thing it decides.
+    /// One rule, as the page reads it.
     fn rule(&self, text: &str, rule: &Rule) -> Json {
+        let Told { gist, wide, facts } = self.told(rule);
+        row(text, &gist, wide, &facts)
+    }
+
+    /// One rule: a few words for its line, and each thing it decides.
+    fn told(&self, rule: &Rule) -> Told {
         let every_host = rule.opens_every_host();
         let mut facts = vec![("Destination", destination(rule, every_host))];
-        let ports = ports_of(&rule.kind);
-        match (self.list, ports) {
-            (List::Mute, _) => facts.push(("Port", "any, whichever the rule names".into())),
-            (_, Some(ports)) => facts.push(("Port", self.port(rule, ports))),
-            (_, None) => facts.push((
-                "Port",
-                "any the pattern admits: the URL names it unless it is 443".into(),
-            )),
-        }
+        facts.push(("Port", self.port(rule)));
         if !(self.list == List::Allow && rule.layer == Layer::L4) {
             facts.push(("Methods", self.methods(rule)));
         }
@@ -157,8 +177,11 @@ impl Reading<'_> {
                 facts.push(("Worth a look", traits.join(", ")));
             }
         }
-        let wide = every_host && self.list == List::Allow;
-        row(text, &self.gist(rule, every_host), wide, &facts)
+        Told {
+            gist: self.gist(rule, every_host),
+            wide: every_host && self.list == List::Allow,
+            facts,
+        }
     }
 
     /// What the closed line says beside the rule: what its text does not show at a glance.
@@ -185,14 +208,7 @@ impl Reading<'_> {
                 }
             }
             (List::Deny, _) => {
-                words.extend(ports_of(&rule.kind).map(|ports| match ports {
-                    Ports::Any => "every port".into(),
-                    Ports::Ranges(ranges) => {
-                        let several =
-                            ranges.len() > 1 || ranges.iter().any(|(low, high)| low != high);
-                        format!("port{} {}", if several { "s" } else { "" }, numbers(ports))
-                    }
-                }));
+                words.extend(at_ports(&rule.kind));
                 words.extend(scoped(&rule.methods));
             }
             (List::Mute, _) => words.extend(scoped(&rule.methods)),
@@ -202,10 +218,12 @@ impl Reading<'_> {
 
     /// The ports a rule covers. A `deny` leaves the others as they were, and the one a request in
     /// the clear takes is easily thought covered.
-    fn port(&self, rule: &Rule, ports: &Ports) -> String {
-        let named = numbers(ports);
+    fn port(&self, rule: &Rule) -> String {
+        let named = port(&rule.kind);
+        let clear = ports_of(&rule.kind).is_none_or(|ports| ports.admits(80));
         match self.list {
-            List::Deny if rule.layer == Layer::L7 && !ports.admits(80) => {
+            List::Mute => "any, whichever the rule names".into(),
+            List::Deny if rule.layer == Layer::L7 && !clear => {
                 format!("{named}. HTTP in the clear takes port 80, which is not refused here")
             }
             _ => named,
@@ -249,11 +267,7 @@ impl Reading<'_> {
                 _ => "every method, and WebSocket".into(),
             };
         }
-        let verbs = named.iter().map(|verb| match verb.as_str() {
-            "WS" => "WebSocket",
-            verb => verb,
-        });
-        sentence(&verbs.collect::<Vec<_>>())
+        sentence(&verbs_named(named))
     }
 
     /// The kinds of connection a rule decides. A raw connection shows neither a method nor a path:
@@ -290,8 +304,17 @@ impl Reading<'_> {
     }
 }
 
+/// Methods as the page writes them.
+pub(super) fn verbs_named(verbs: &[String]) -> Vec<&str> {
+    let verbs = verbs.iter().map(|verb| match verb.as_str() {
+        "WS" => "WebSocket",
+        verb => verb,
+    });
+    verbs.collect()
+}
+
 /// Where a rule leads.
-fn destination(rule: &Rule, every_host: bool) -> String {
+pub(super) fn destination(rule: &Rule, every_host: bool) -> String {
     match &rule.kind {
         RuleKind::Host(host, _) => format!("{host}, without its subdomains"),
         RuleKind::Subdomain(domain, _) => format!("{domain} and every name under it"),
@@ -321,7 +344,7 @@ fn names_address(kind: &RuleKind) -> bool {
 }
 
 /// The ports a rule names, or `None` for a pattern, which reads them in the URL.
-fn ports_of(kind: &RuleKind) -> Option<&Ports> {
+pub(super) fn ports_of(kind: &RuleKind) -> Option<&Ports> {
     match kind {
         RuleKind::Ip(_, ports)
         | RuleKind::Host(_, ports)
@@ -331,8 +354,27 @@ fn ports_of(kind: &RuleKind) -> Option<&Ports> {
     }
 }
 
+/// The ports a rule names, in full.
+pub(super) fn port(kind: &RuleKind) -> String {
+    match ports_of(kind) {
+        Some(ports) => numbers(ports),
+        None => "any the pattern admits: the URL names it unless it is 443".into(),
+    }
+}
+
+/// The ports a rule names, for its line. A pattern shows its own.
+pub(super) fn at_ports(kind: &RuleKind) -> Option<String> {
+    ports_of(kind).map(|ports| match ports {
+        Ports::Any => "every port".into(),
+        Ports::Ranges(ranges) => {
+            let several = ranges.len() > 1 || ranges.iter().any(|(low, high)| low != high);
+            format!("port{} {}", if several { "s" } else { "" }, numbers(ports))
+        }
+    })
+}
+
 /// A set of ports in words.
-fn numbers(ports: &Ports) -> String {
+pub(super) fn numbers(ports: &Ports) -> String {
     match ports {
         Ports::Any => "any".into(),
         Ports::Ranges(ranges) => {

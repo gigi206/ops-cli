@@ -84,7 +84,7 @@ fn every(rule: &ProcRule) -> bool {
 }
 
 /// The programs a rule names, for its line and in full.
-fn named(rule: &ProcRule) -> (&'static str, String) {
+pub(super) fn named(rule: &ProcRule) -> (&'static str, String) {
     let pattern = rule.pattern();
     if every(rule) {
         return ("every program", "every program".into());

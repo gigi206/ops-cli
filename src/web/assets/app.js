@@ -209,10 +209,10 @@ let resolved;
 
 function drawMarks() {
   marks = marks.filter(({ dot }) => dot.isConnected);
-  for (const { dot, reset, turn, slot, retell } of marks) {
+  for (const { dot, reset, turn, slot, rules, retell } of marks) {
     dot.hidden = same(slot.get(), slot.was());
     if (reset) reset.hidden = slot.get() === undefined;
-    if (turn) turn.hidden = !Array.isArray(slot.get()) || !slot.get().length;
+    if (turn) turn.hidden = !rules();
     retell();
   }
   drawCounts();
@@ -259,11 +259,12 @@ function drawField(field, slot, path) {
   const name = titled ? h("h2", { class: "name" }, field.label) : h("label", {}, field.label);
   const place = path.join(".");
   let retell;
-  const reads = () => isRuleList(field) && Array.isArray(own.get()) && own.get().length > 0 && !editing.has(place);
+  const rules = () => rulesOf(field, own.get());
+  const reads = () => rules() && !editing.has(place);
   const draw = () => {
     // An empty list has nothing to read: it opens on the line that adds a first rule.
-    if (isRuleList(field) && !own.get()?.length) editing.add(place);
-    const read = reads() && ruleList(field, own.get(), () => readBy(field, slot, path));
+    if (isRuleList(field) && !rules()) editing.add(place);
+    const read = reads() && ruleList(field, rules(), () => readBy(field, slot, path));
     retell = read?.tell;
     holder.replaceChildren(read ? read.list : CONTROLS[field.kind](field, own, path, id));
     // Rules that are read hold no control for the label to name.
@@ -281,7 +282,7 @@ function drawField(field, slot, path) {
     class: "quiet", type: "button", hidden: true, title: "Take this setting out of the file",
     onclick: () => { own.set(undefined); draw(); drawMarks(); },
   }, "Unset");
-  marks.push({ dot, reset, turn, slot: own, retell: () => retell?.() });
+  marks.push({ dot, reset, turn, slot: own, rules, retell: () => retell?.() });
   draw();
   const text = field.help;
   return h("div", { class: `field${titled ? " block" : ""}`, id: `s-${place}`, role: titled ? "group" : null },
@@ -562,6 +563,11 @@ const editing = new Set();
 let toldRules = new Map();
 
 const isRuleList = (field) => field.rule !== undefined;
+/** The entries of a list that are there to read, or none: a shape that is no list of words is left to the control. */
+function rulesOf(field, held) {
+  const list = field.kind === "programs" && typeof held === "string" ? [held] : held;
+  return isRuleList(field) && Array.isArray(list) && list.length && list.every((rule) => typeof rule === "string") ? list : null;
+}
 
 /** What decides how the rules of a list are read, besides their text. */
 function readBy(field, table, path) {
@@ -569,6 +575,7 @@ function readBy(field, table, path) {
   if (field.rule === "network") {
     return ["app", "here"].includes(kind) ? { app: name } : { shared: kind === "bundle" || path[0] === "apps" };
   }
+  if (field.rule === "tasks" && path.at(-3) === "exec") return { caller: path.at(-2) };
   if (field.rule === "programs") {
     const slot = childSlot(table, "mode");
     if (slot.get() !== undefined) return { mode: String(slot.get()) };
@@ -600,7 +607,7 @@ function ruleList(field, rules, by) {
   const rows = rules.map((rule) => {
     const gist = h("span", { class: "gist" });
     const inside = h("div", { class: "inside" }, h("p", { class: "hint" }, "Reading the rule…"));
-    return { gist, inside, line: h("li", {}, h("details", {}, h("summary", {}, h("code", {}, String(rule)), gist), inside)) };
+    return { gist, inside, line: h("li", {}, h("details", {}, h("summary", {}, h("code", {}, rule), gist), inside)) };
   });
   let asked;
   const tell = () => {
@@ -609,7 +616,7 @@ function ruleList(field, rules, by) {
     if (turn === asked) return;
     asked = turn;
     const draw = (each) => { if (turn === asked) rows.forEach(each); };
-    tellRules(field, under, rules.map(String)).then(
+    tellRules(field, under, rules).then(
       (said) => draw((row, i) => { drawGist(row.gist, said[i]); row.inside.replaceChildren(...drawFacts(said[i])); }),
       (e) => draw((row) => row.inside.replaceChildren(h("p", { class: "hint" }, `What this rule does could not be read: ${e.message}`))));
   };

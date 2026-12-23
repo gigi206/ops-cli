@@ -479,7 +479,7 @@ const OPEN_ENDED: &[&str] = &[
 /// ([`crate::proc_policy::glob_match`], the matcher the entry is enforced with) or when the text
 /// before its first wildcard is one's name, versioned or not: `py*` admits `python`, and
 /// `python3.*` admits `python3.14`.
-fn names_an_interpreter(base: &str) -> bool {
+pub(crate) fn names_an_interpreter(base: &str) -> bool {
     let is_one = |name: &str| {
         let stem = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
         OPEN_ENDED.contains(&name) || OPEN_ENDED.contains(&stem)
@@ -680,6 +680,14 @@ fn spawn_names(faults: &mut Vec<String>, whose: &str, entries: Vec<String>) -> V
         .map(|e| e.trim().to_string())
         .filter(|e| !e.is_empty())
         .collect()
+}
+
+/// What one entry of a `spawn` list is refused for ([`spawn_names`]), for a reader who is shown the
+/// entry rather than the task.
+pub(crate) fn spawn_entry_fault(entry: &str) -> Option<String> {
+    let mut faults = Vec::new();
+    spawn_names(&mut faults, ROOT_SPAWN, vec![entry.to_string()]);
+    faults.into_iter().next()
 }
 
 /// Read the `[task.<name>.exec.<program>]` sections against the root `spawn` list, and return them

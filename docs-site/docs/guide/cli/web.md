@@ -43,8 +43,9 @@ from.
 ### Lists of rules
 
 A list of rules is there to be read, one line per entry: destinations, programs, project files,
-system calls and devices. A line opens on what its entry does. An entry that `sbx` refuses is marked,
-with the reason, and so is an allowed one that matches every host or every program.
+system calls and devices, those of a group or a task included. A line opens on what its entry does.
+An entry that `sbx` refuses is marked, with the reason, and so is an allowed one that matches every
+host or every program.
 
 **Edit** turns the list into fields, and **Done** brings the lines back. The lines describe the list
 as it is on the page, saved or not.
@@ -80,6 +81,22 @@ launch is marked.
 [`[devices]`](../configuration/devices#the-grammar). A system call opens on how much of it is given
 back, and on the [risk](../configuration/seccomp#cautions) that comes with it. A device opens on
 whether this machine has it.
+
+**A network group**, on its own page, opens each entry on the destination, the ports and the methods
+it names. What becomes of it depends on the list that names the group, so the line of the group in
+that list tells the rest.
+
+**A task** has lists of its own, and the destinations and programs of the session do not apply to
+it:
+
+- a [destination](../tasks/network) that names no method is open to every one, whatever the
+  `default_methods` of an app. A `tcp://` one also says how the command gets to it: as it would
+  outside a sandbox, through ssh alone, or by a tunnel the client has to open;
+- a [program](../tasks/execution#what-the-command-may-run-spawn) named without a path is the one the
+  task's sandbox finds, and the line says who may start it. An interpreter is pointed out, and an
+  entry that stops the task is marked;
+- a [closed file](../configuration/fs#opening-a-path-for-one-operation) it may read says which files
+  the entry names. It opens only what the unreadable files of the project include.
 
 ## What it writes
 

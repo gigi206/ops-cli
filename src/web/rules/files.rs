@@ -52,6 +52,33 @@ fn path(text: &str, closed: bool) -> Json {
         Err(why) => return refused(text, &format!("The entry {why}")),
     };
     let folder_only = entry.ends_with('/');
+    let (gist, covers) = covered(&entry);
+    let sees = match (closed, folder_only) {
+        (true, false) => "a file shows its name and does not open. A folder is empty",
+        (true, true) => "the folder is empty",
+        (false, _) => "it can be read, and not changed",
+    };
+    let when = match folder_only {
+        true => {
+            "looked up when a sandbox starts, so the folder has to be there. What is added to it \
+             later is covered too"
+        }
+        false => {
+            "looked up when a sandbox starts. A file added later is not covered, unless its folder \
+             is"
+        }
+    };
+    let facts = [
+        ("Covers", covers),
+        ("In the sandbox", sees.into()),
+        ("When", when.into()),
+    ];
+    row(text, &gist, false, &facts)
+}
+
+/// The files a path entry names, for its line and in full.
+pub(super) fn covered(entry: &str) -> (String, String) {
+    let folder_only = entry.ends_with('/');
     let body = entry.trim_end_matches('/');
     let (place, name) = match body.rsplit_once('/') {
         Some((folder, name)) => (format!("in {folder}"), name),
@@ -75,33 +102,13 @@ fn path(text: &str, closed: bool) -> Json {
              it"
         ),
     };
-    let sees = match (closed, folder_only) {
-        (true, false) => "a file shows its name and does not open. A folder is empty",
-        (true, true) => "the folder is empty",
-        (false, _) => "it can be read, and not changed",
-    };
-    let when = match folder_only {
-        true => {
-            "looked up when a sandbox starts, so the folder has to be there. What is added to it \
-             later is covered too"
-        }
-        false => {
-            "looked up when a sandbox starts. A file added later is not covered, unless its folder \
-             is"
-        }
-    };
     let gist = match (wild, folder_only) {
         (false, false) => place,
         (false, true) => "a folder and all it holds".into(),
         (true, false) => format!("names that match, {place}"),
         (true, true) => format!("folders that match, {place}"),
     };
-    let facts = [
-        ("Covers", covers),
-        ("In the sandbox", sees.into()),
-        ("When", when.into()),
-    ];
-    row(text, &gist, false, &facts)
+    (gist, covers)
 }
 
 /// The characters a pattern reads as something else than themselves.

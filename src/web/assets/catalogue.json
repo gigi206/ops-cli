@@ -109,7 +109,7 @@
       {"key": "task", "kind": "table", "label": "Tasks", "help": "Commands the agent may ask for by name, run outside its own sandbox with only what each one declares.", "type": "RawTaskSection"}
     ]},
     "RawGroupFile": { "fields": [
-      {"key": "entries", "kind": "words", "label": "Destinations", "help": "What @name stands for in a list of rules. A group cannot name another group.", "placeholder": "registry.npmjs.org"}
+      {"key": "entries", "kind": "words", "label": "Destinations", "help": "What @name stands for in a list of rules, which decides what becomes of them. A group cannot name another group.", "placeholder": "registry.npmjs.org", "rule": "groups"}
     ]},
     "RawApps": { "fields": [
       {"key": "read_project_pool", "kind": "switch", "label": "Apps may use the project's tools", "help": "Installed apps read the mise tools that sbx run installed for this project. On once the project is trusted.", "default": true},
@@ -284,23 +284,23 @@
       {"key": "description", "kind": "text", "label": "What it does", "help": "The agent chooses a task by this line."},
       {"key": "cmd", "kind": "argv", "label": "Command", "help": "One argument per line. {name} is replaced by a parameter.", "placeholder": "psql", "listOnly": true},
       {"key": "params", "kind": "tables", "label": "Parameters", "help": "What the caller may fill in, and within which bounds.", "type": "RawTaskParamTable", "keyLabel": "Name", "keyPlaceholder": "table", "add": "Add a parameter"},
-      {"key": "network", "kind": "words", "label": "Destinations it may reach", "help": "None, no network.", "placeholder": "tcp://db.internal:5432"},
+      {"key": "network", "kind": "words", "label": "Destinations it may reach", "help": "None, no network.", "placeholder": "tcp://db.internal:5432", "rule": "tasks"},
       {"key": "secret", "kind": "tables", "label": "Credentials in its environment", "type": "RawTaskSecretTable", "keyLabel": "Variable", "keyPlaceholder": "PGPASSWORD", "add": "Add a credential"},
       {"key": "inject", "kind": "tables", "label": "Credentials added to its requests", "help": "The task never sees their value.", "type": "RawHostSecret", "many": true, "keyLabel": "Host", "keyPlaceholder": "api.example.com", "add": "Add a credential"},
       {"key": "env", "kind": "pairs", "label": "Environment variables", "keyLabel": "Variable", "valueLabel": "Value", "add": "Add a variable"},
       {"key": "env_allow", "kind": "words", "label": "Variables the caller may set", "help": "Their values are not checked.", "placeholder": "LANG"},
       {"key": "packages", "kind": "words", "label": "Mise tools it needs", "placeholder": "mise:jq"},
-      {"key": "unmask", "kind": "words", "label": "Closed project files it may read", "help": "Entries of the unreadable list, opened for this task alone.", "placeholder": "config/prod.key"},
+      {"key": "unmask", "kind": "words", "label": "Closed project files it may read", "help": "Entries of the unreadable list, opened for this task alone.", "placeholder": "config/prod.key", "rule": "tasks"},
       {"key": "output", "kind": "switch", "label": "Give it a folder whose files are kept", "default": false},
       {"key": "stdout", "kind": "choice", "label": "Output", "options": [{"value": "show", "label": "Given to the caller"}, {"value": "hide", "label": "Withheld"}], "default": "show"},
       {"key": "stderr", "kind": "choice", "label": "Error output", "options": [{"value": "show", "label": "Given to the caller"}, {"value": "hide", "label": "Withheld"}], "default": "show"},
       {"key": "timeout", "kind": "text", "label": "Stop it after", "placeholder": "30s"},
       {"key": "max_output", "kind": "text", "label": "Output kept at most", "placeholder": "64KiB"},
-      {"key": "spawn", "kind": "programs", "label": "Programs the command may run", "help": "Left unset, anything. An empty list, nothing but the command.", "placeholder": "git"},
+      {"key": "spawn", "kind": "programs", "label": "Programs the command may run", "help": "Left unset, anything. An empty list, nothing but the command.", "placeholder": "git", "rule": "tasks"},
       {"key": "exec", "kind": "tables", "label": "What those programs may run in turn", "type": "RawTaskExecNode", "keyLabel": "Program", "add": "Add a program", "advanced": true}
     ]},
     "RawTaskExecNode": { "fields": [
-      {"key": "spawn", "kind": "programs", "label": "May run", "placeholder": "git-remote-https"}
+      {"key": "spawn", "kind": "programs", "label": "May run", "placeholder": "git-remote-https", "rule": "tasks"}
     ]},
     "RawTaskParamTable": { "shorthand": "match", "fields": [
       {"key": "match", "kind": "text", "label": "Pattern the whole value matches", "placeholder": "^[a-z_]+$"},
