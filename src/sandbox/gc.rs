@@ -3104,9 +3104,16 @@ pub(crate) fn sweep_distro_trees(
         }
         let usage = crate::sandbox::tree_usage(&path);
         // Only what actually went is reported: a tree the removal left on the disk would otherwise
-        // be announced as freed on this run and on every run after it.
-        if prune && force_remove_dir_all(&path).is_err() {
-            continue;
+        // be announced as freed on this run and on every run after it. A launch adds mountpoints to
+        // a tree under the lock this waits for, and finds the tree whole or gone.
+        if prune {
+            let adding = dir.join(distro_store::MOUNTPOINTS_LOCK);
+            let Ok(_none) = crate::sandbox::projectstore::flock_at(&adding, true, None) else {
+                continue;
+            };
+            if force_remove_dir_all(&path).is_err() {
+                continue;
+            }
         }
         freed.push((name, usage.bytes));
     }
@@ -7405,6 +7412,33 @@ done"#,
         assert!(freed[0].0.contains(&"c".repeat(64)), "{freed:?}");
         assert!(kept.is_dir() && by_project.is_dir(), "a locked tree stays");
         assert!(!orphan.exists(), "an unlocked, unheld tree goes");
+    }
+
+    /// A tree is not removed while a launch gives one its missing mountpoints, or part of it would
+    /// be left at its name for the next launch to run on.
+    #[test]
+    fn a_distribution_tree_is_not_removed_under_a_launch_that_adds_to_it() {
+        let data = TmpDir::new();
+        let orphan = distro_tree(data.path(), "c", &[]);
+        let lock = data
+            .path()
+            .join("distro")
+            .join(distro_store::MOUNTPOINTS_LOCK);
+        let adding = crate::sandbox::projectstore::flock_at(&lock, true, None).unwrap();
+        let (done, swept) = std::sync::mpsc::channel();
+        let root = data.path().to_path_buf();
+        let sweep = std::thread::spawn(move || {
+            let freed = sweep_distro_trees(&root, &BTreeSet::new(), true);
+            done.send(freed.len()).unwrap();
+        });
+        assert!(
+            swept.recv_timeout(Duration::from_millis(400)).is_err() && orphan.is_dir(),
+            "the sweep waits for the launch"
+        );
+        drop(adding);
+        assert_eq!(swept.recv_timeout(Duration::from_secs(20)), Ok(1));
+        assert!(!orphan.exists());
+        sweep.join().unwrap();
     }
 
     /// A lock that cannot be read, or that is not the shape sbx writes, says nothing about which

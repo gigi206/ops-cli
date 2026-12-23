@@ -274,11 +274,14 @@ pub(super) enum Mountpoint {
 /// A distribution image carries the paths *it* needs, which is not the same set: a Debian image has
 /// no `/nix`, an Alpine one no `/usr/share/zoneinfo`, and neither has `/etc/machine-id`. Under a
 /// read-only root bubblewrap cannot create a missing one — it refuses with `Read-only file system`
-/// and the launch stops — so they are created in the tree when it is unpacked, once, for every
-/// project that will ever run on that image.
+/// and the launch stops — so they are created in the tree, for every project that will ever run on
+/// that image.
 ///
-/// Empty directories and empty files: a mountpoint is a name to mount over, and nothing here is
-/// ever read. What the cage sees at each of these paths is the mount sbx puts there.
+/// Empty directories and empty files: a mountpoint is a name to mount over, and what the cage sees
+/// at each of these paths is the mount sbx puts there. The last four are mounted by some launches
+/// only, and read as empty in the others: the ssh client configuration, and three of
+/// [`LAUNCHER_DESTS`] that sit directly in `/etc` or in `/run`, which an image populates, so that
+/// [`distro_writable`] has no directory to cover for them.
 ///
 /// Two of them are also tmpfs destinations ([`DISTRO_TMPFS`]), which is what covers everything
 /// *under* them without naming it: `/opt/sbx/…` and `/home/sandbox` need no entry of their own.
@@ -302,6 +305,9 @@ pub(super) const DISTRO_MOUNTPOINTS: &[(&str, Mountpoint)] = &[
     (CAGE_CA_BUNDLE, Mountpoint::File),
     (XDG_OPEN_INCAGE, Mountpoint::File),
     (SSH_CONFIG_INCAGE, Mountpoint::File),
+    (super::audio::ASOUND_CONF_INCAGE, Mountpoint::File),
+    (super::audio::CAGE_SOCK, Mountpoint::File),
+    (super::portal::CAGE_DIR, Mountpoint::Dir),
 ];
 
 /// The binary directories a distribution userland contributes to `PATH`, in the order a
@@ -351,15 +357,16 @@ pub(super) const DISTRO_SUPPLIED: &[&str] = &[
 
 /// Create in `rootfs` every mountpoint of [`DISTRO_MOUNTPOINTS`] the image does not already carry.
 ///
-/// Called once, when the tree is unpacked, because that is the only moment it can be: a launch
-/// binds the tree read-only, and a read-only root is precisely what cannot be given a mountpoint.
-/// Idempotent, so re-running it over a tree an earlier version of sbx unpacked adds what that
-/// version did not know to need.
+/// Called before the cage exists, since a launch binds the tree read-only and a read-only root is
+/// precisely what cannot be given a mountpoint: when the tree is unpacked, and by each launch on
+/// one already there. Idempotent, so over a tree an earlier version of sbx unpacked it adds what
+/// that version did not know to need, and changes nothing afterwards. The caller keeps two of them
+/// apart ([`crate::sandbox::distro::store::provision`]).
 ///
-/// A path the image already carries is left exactly as it is — including a symlink, which is what a
-/// distribution often makes of `/etc/resolv.conf`. Replacing one would be sbx editing the image
-/// rather than adding to it, and the mount that lands there follows the link the way every other
-/// reader of that image does.
+/// A file or a directory the image already carries is left exactly as it is. A symlink, which is
+/// what a distribution often makes of `/etc/resolv.conf`, is replaced by an empty mountpoint, for a
+/// mount cannot stand on one: bubblewrap 0.12.0 refuses to, and an earlier one follows the link and
+/// makes the mountpoint where it leads, outside the tree for one with an absolute target.
 ///
 /// Above that last component, a symlink is refused rather than followed, and the walk comes first.
 /// The image's layers and its `[distro] run` steps both write this tree, and `layers.rs` refuses
@@ -384,12 +391,15 @@ pub(super) fn create_distro_mountpoints(rootfs: &Path) -> io::Result<()> {
                 )
             })?;
         let name = std::ffi::OsStr::new(name);
+        let dest = crate::sandbox::cagedir::entry(&parent, name)?;
         match crate::sandbox::attach::lstat_at(&parent, name) {
+            Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFLNK => {
+                std::fs::remove_file(&dest)?;
+            }
             Ok(_) => continue,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let dest = crate::sandbox::cagedir::entry(&parent, name)?;
         let created = match kind {
             Mountpoint::Dir => {
                 use std::os::unix::fs::DirBuilderExt as _;
@@ -438,8 +448,10 @@ pub(super) fn create_distro_mountpoints(rootfs: &Path) -> io::Result<()> {
 /// creating the file would write a project's mountpoint into a tree other projects share, so the
 /// launch stops and says which directory it will not hide.
 ///
-/// So is a destination that is not an absolute path, or that climbs with `..`: the rules above read
-/// a destination's ancestors and its first component, which for such a path name another one.
+/// So is a destination the image carries as a symlink, which a mount cannot stand on
+/// ([`create_distro_mountpoints`]), and one that is not an absolute path, or that climbs with `..`:
+/// the rules above read a destination's ancestors and its first component, which for such a path
+/// name another one.
 pub(super) fn distro_writable(
     rootfs: &Path,
     project: &Path,
@@ -457,8 +469,18 @@ pub(super) fn distro_writable(
         {
             return Err(not_a_mount_destination(dest));
         }
-        if out.iter().any(|t| dest.starts_with(t)) || in_image(rootfs, dest) {
+        if out.iter().any(|t| dest.starts_with(t)) {
             continue;
+        }
+        match kind_in_image(rootfs, dest) {
+            Some(libc::S_IFLNK) => {
+                return Err(io::Error::other(format!(
+                    "the image carries `{}` as a link, and a mount cannot stand on one",
+                    crate::diag::visible_path(dest)
+                )));
+            }
+            Some(_) => continue,
+            None => {}
         }
         let anchor = writable_anchor(rootfs, dest)?;
         if !out.contains(&anchor) {
@@ -468,14 +490,16 @@ pub(super) fn distro_writable(
     Ok(out)
 }
 
-/// Whether `dest` is a path the image itself carries. The last component is not followed, so a
-/// symlink counts as carried: it is what an image put there, and the mount lands on it rather than
-/// through it. Anything that cannot be read as the image reads it counts as not carried, and
-/// [`writable_anchor`] then says why.
-fn in_image(rootfs: &Path, dest: &Path) -> bool {
+/// The file type (`S_IFMT`) of what the image itself carries at `dest`, or `None` when it carries
+/// nothing there. The last component is not followed, so a symlink is reported as one. Anything that
+/// cannot be read as the image reads it counts as not carried, and [`writable_anchor`] then says
+/// why.
+fn kind_in_image(rootfs: &Path, dest: &Path) -> Option<libc::mode_t> {
     crate::sandbox::attach::open_dir_path(rootfs)
         .and_then(|root| image_entry(&root, dest))
-        .is_ok_and(|entry| entry.is_some())
+        .ok()
+        .flatten()
+        .map(|stat| stat.st_mode & libc::S_IFMT)
 }
 
 /// What the image at `root` carries at `dest`, looked at as the cage will see it: every component
@@ -512,19 +536,23 @@ fn image_entry(root: &std::os::fd::OwnedFd, dest: &Path) -> io::Result<Option<li
     }
 }
 
-/// Whether the directory the image carries at `dest` holds nothing, read beneath the image's root
-/// as [`image_entry`] reads it.
+/// Whether the directory at `dest` holds nothing of the image's, read beneath the image's root as
+/// [`image_entry`] reads it. A mountpoint sbx has there ([`DISTRO_MOUNTPOINTS`]) does not count: what
+/// is mounted on it is mounted after the cover, so a `/run` the image leaves empty stays one a
+/// mount of any name can go in.
 fn image_dir_is_empty(root: &std::os::fd::OwnedFd, dest: &Path) -> io::Result<bool> {
     use std::os::fd::AsRawFd as _;
     const LISTED: libc::c_int =
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let relative = dest.strip_prefix("/").unwrap_or(dest);
     let dir = crate::sandbox::attach::open_in_root(root, relative, LISTED)?;
-    Ok(
-        std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?
-            .next()
-            .is_none(),
-    )
+    for entry in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
+        let at = dest.join(entry?.file_name());
+        if !DISTRO_MOUNTPOINTS.iter().any(|(p, _)| at == Path::new(p)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The refusal of a mount destination the rules that place a mount cannot read: one that is not an
@@ -1632,9 +1660,10 @@ pub(super) const STRUCTURAL_SYMLINKS: &[&str] = &[
 /// The destinations the **launcher** binds into a cage, as opposed to the structural mounts
 /// [`assemble`] emits. Kept apart from [`STRUCTURAL_DESTS`] because that list carries a second
 /// contract — every entry has to be a mountpoint a provisioned distribution tree already has
-/// (`distro_mountpoints_cover_every_structural_destination`) — and these are not: a launcher bind's
-/// destination is made writable at launch by `distro_writable`, which walks the extra binds and
-/// puts a tmpfs above whatever the image lacks.
+/// (`distro_mountpoints_cover_every_structural_destination`) — and a launcher bind's destination
+/// need not be: it is made writable at launch by `distro_writable`, which walks the extra binds and
+/// puts a tmpfs above whatever the image lacks. One that sits directly in a directory images
+/// populate is in [`DISTRO_MOUNTPOINTS`] as well, there being no directory to cover for it.
 ///
 /// What they share is the *shadowing*: the launcher's binds are appended after the config's, so a
 /// `[[binds]]` aimed at one of them is replaced without a word. Most of what the launcher binds sits

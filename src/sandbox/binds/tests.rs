@@ -3471,27 +3471,132 @@ fn a_mount_below_a_missing_directory_in_a_populated_one_gets_that_directory() {
 fn the_mountpoints_a_tree_is_given_are_empty_and_of_the_right_kind() {
     let tmp = crate::testutil::TmpDir::new();
     let rootfs = image_like(tmp.path());
-    // A path the image already carries, as a symlink, must survive untouched: replacing it would be
-    // sbx editing the image rather than adding to it.
-    std::os::unix::fs::symlink("/run/resolv.conf", rootfs.join("etc/resolv.conf")).unwrap();
+    // A symlink is what a mount cannot stand on, whatever it leads to: a file outside the tree, a
+    // directory of the image, or nothing.
+    let outside = tmp.join("outside");
+    std::fs::write(&outside, b"host").unwrap();
+    std::fs::create_dir_all(rootfs.join("usr/share/zones")).unwrap();
+    std::fs::write(rootfs.join("usr/share/zones/UTC"), b"zone").unwrap();
+    for (link, target) in [
+        ("etc/resolv.conf", outside.to_str().unwrap()),
+        ("etc/hosts", "/run/absent/hosts"),
+        ("usr/share/zoneinfo", "zones"),
+    ] {
+        std::os::unix::fs::symlink(target, rootfs.join(link)).unwrap();
+    }
 
     crate::sandbox::binds::create_distro_mountpoints(&rootfs).unwrap();
 
     assert!(rootfs.join("nix").is_dir());
     assert!(rootfs.join("etc/machine-id").is_file());
     assert!(rootfs.join("var/lib/dbus/machine-id").is_file());
+    let meta = |rel: &str| std::fs::symlink_metadata(rootfs.join(rel)).unwrap();
+    for rel in ["etc/resolv.conf", "etc/hosts"] {
+        assert!(meta(rel).is_file(), "`{rel}` is an empty file, not a link");
+        assert_eq!(meta(rel).len(), 0, "`{rel}`");
+    }
+    assert!(meta("usr/share/zoneinfo").is_dir());
     assert_eq!(
-        std::fs::read_link(rootfs.join("etc/resolv.conf")).unwrap(),
-        Path::new("/run/resolv.conf"),
-        "a path the image carries is left exactly as the image left it"
+        std::fs::read(&outside).unwrap(),
+        b"host",
+        "the target is left alone"
     );
+    assert!(rootfs.join("usr/share/zones/UTC").is_file());
     assert_eq!(
         std::fs::read(rootfs.join("etc/passwd")).unwrap(),
         b"root:x:0:0::/root:/bin/sh\n",
-        "and so is its content"
+        "a file the image carries is left exactly as the image left it"
     );
-    // Idempotent: a tree an earlier version unpacked gains what that version did not know to need.
+    // Idempotent: over a tree that has them all, each mountpoint stays the one it is, which a
+    // running cage may stand on.
+    let inodes = || {
+        use std::os::unix::fs::MetadataExt as _;
+        crate::sandbox::binds::DISTRO_MOUNTPOINTS
+            .iter()
+            .map(|(path, _)| meta(path.trim_start_matches('/')).ino())
+            .collect::<Vec<_>>()
+    };
+    let before = inodes();
     crate::sandbox::binds::create_distro_mountpoints(&rootfs).unwrap();
+    assert_eq!(inodes(), before);
+}
+
+/// What the launcher mounts directly in `/etc` or `/run`, which an image populates, lands on a
+/// mountpoint of the tree, and nothing the image carries there is covered for it.
+#[test]
+fn the_launchers_mounts_in_a_populated_directory_land_in_an_image() {
+    let tmp = crate::testutil::TmpDir::new();
+    let rootfs = image_like(tmp.path());
+    std::fs::create_dir_all(rootfs.join("run/lock")).unwrap();
+    crate::sandbox::binds::create_distro_mountpoints(&rootfs).unwrap();
+    let binds = [
+        super::super::audio::ASOUND_CONF_INCAGE,
+        super::super::audio::CAGE_SOCK,
+        super::super::portal::CAGE_DIR,
+        "/run/sbx-nvidia/lib",
+    ]
+    .map(|dest| ExtraBind {
+        src: PathBuf::from("/host/source"),
+        dest: PathBuf::from(dest),
+        writable: false,
+    });
+    assert_eq!(
+        distro_writable(&rootfs, Path::new("/home/u/proj"), &binds).unwrap(),
+        ["/home", "/opt", "/run/sbx-nvidia"].map(PathBuf::from)
+    );
+}
+
+/// The mountpoints sbx has in `/run` do not make it a directory the image populated: a bind of any
+/// name goes there on an image that has none, or an empty one, and is refused only where the image
+/// put something.
+#[test]
+fn an_empty_run_takes_a_bind_beside_the_launchers_mountpoints() {
+    for (made, covered) in [(None, true), (Some("run"), true), (Some("run/lock"), false)] {
+        let tmp = crate::testutil::TmpDir::new();
+        let rootfs = image_like(tmp.path());
+        if let Some(dir) = made {
+            std::fs::create_dir_all(rootfs.join(dir)).unwrap();
+        }
+        crate::sandbox::binds::create_distro_mountpoints(&rootfs).unwrap();
+        let binds = ["/run/docker.sock", super::super::audio::CAGE_SOCK].map(|dest| ExtraBind {
+            src: PathBuf::from("/host/source"),
+            dest: PathBuf::from(dest),
+            writable: false,
+        });
+        let writable = distro_writable(&rootfs, Path::new("/home/u/proj"), &binds);
+        if covered {
+            assert!(
+                writable.unwrap().contains(&PathBuf::from("/run")),
+                "{made:?}"
+            );
+        } else {
+            let said = writable
+                .expect_err("the image's `/run` is its own")
+                .to_string();
+            assert!(said.contains("will not cover `/run`"), "{said}");
+        }
+    }
+}
+
+/// A destination the image carries as a link is refused by its name, whether the link leads to
+/// something or not: bubblewrap would refuse it, or follow it, according to its version.
+#[test]
+fn a_mount_on_a_link_of_the_image_is_refused_by_name() {
+    let tmp = crate::testutil::TmpDir::new();
+    let rootfs = image_like(tmp.path());
+    std::os::unix::fs::symlink("passwd", rootfs.join("etc/people")).unwrap();
+    std::os::unix::fs::symlink("/absent", rootfs.join("etc/gone")).unwrap();
+    for dest in ["/etc/people", "/etc/gone"] {
+        let bind = ExtraBind {
+            src: PathBuf::from("/host/people"),
+            dest: PathBuf::from(dest),
+            writable: false,
+        };
+        let said = distro_writable(&rootfs, Path::new("/home/u/proj"), &[bind])
+            .expect_err("a mount cannot stand on a link")
+            .to_string();
+        assert!(said.contains(&format!("`{dest}` as a link")), "{said}");
+    }
 }
 
 #[test]
@@ -4273,7 +4378,7 @@ fn an_image_link_is_read_inside_the_image_not_followed_onto_the_host() {
     std::os::unix::fs::symlink(&outside, rootfs.join("link")).unwrap();
 
     assert!(
-        !in_image(&rootfs, Path::new("/link/carried/file")),
+        kind_in_image(&rootfs, Path::new("/link/carried/file")).is_none(),
         "the image lacks what its link names; the host's file says nothing about it"
     );
     let refused = |dest: &str| {
@@ -4292,8 +4397,9 @@ fn an_image_link_is_read_inside_the_image_not_followed_onto_the_host() {
     assert!(said.contains("`/file` is not a directory"), "{said}");
     // What the image does carry is still read as carried, the link itself included.
     std::fs::create_dir_all(rootfs.join("srv/data")).unwrap();
-    assert!(in_image(&rootfs, Path::new("/srv/data")));
-    assert!(in_image(&rootfs, Path::new("/link")));
+    let kind = |dest: &str| kind_in_image(&rootfs, Path::new(dest));
+    assert_eq!(kind("/srv/data"), Some(libc::S_IFDIR));
+    assert_eq!(kind("/link"), Some(libc::S_IFLNK));
 
     // An empty directory the image carries is covered itself.
     std::fs::create_dir_all(rootfs.join("srv/empty")).unwrap();

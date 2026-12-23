@@ -105,12 +105,8 @@ fn an_image_missing_what_a_userland_supplies_is_refused_by_name() {
     );
 }
 
-#[test]
-fn a_dangling_symlink_counts_as_supplied() {
-    // What an image puts at one of these paths is the image's business: Debian's `/etc/localtime`
-    // is a link, and a link whose target only appears under a later mount is not a missing file.
-    let tmp = crate::testutil::TmpDir::new();
-    let rootfs = tmp.join("rootfs");
+/// Put at `rootfs` the paths a distribution has to supply, each a link to nothing.
+fn supply_dangling(rootfs: &Path) {
     for dir in ["bin", "usr/bin", loader().0, "etc"] {
         std::fs::create_dir_all(rootfs.join(dir)).unwrap();
     }
@@ -124,7 +120,59 @@ fn a_dangling_symlink_counts_as_supplied() {
     ] {
         std::os::unix::fs::symlink(target, rootfs.join(link)).unwrap();
     }
+}
+
+#[test]
+fn a_dangling_symlink_counts_as_supplied() {
+    // What an image puts at one of these paths is the image's business: Debian's `/etc/localtime`
+    // is a link, and a link whose target only appears under a later mount is not a missing file.
+    let tmp = crate::testutil::TmpDir::new();
+    let rootfs = tmp.join("rootfs");
+    supply_dangling(&rootfs);
     check_supplied(&rootfs, "oci:example.com/x/y:1").expect("every path is carried");
+}
+
+/// A tree that is already there is given the mountpoints it lacks by the launch that finds it, a
+/// link in the place of one replaced, and is not unpacked again.
+#[test]
+fn a_tree_already_unpacked_is_given_the_mountpoints_it_lacks() {
+    let tmp = crate::testutil::TmpDir::new();
+    let layout = layout_under(&tmp.join("data"));
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let rootfs = image_dir(&layout, &digest).join("rootfs");
+    supply_dangling(&rootfs);
+    std::fs::create_dir_all(rootfs.join("run/lock")).unwrap();
+    std::fs::create_dir_all(rootfs.join("var/lib/dbus")).unwrap();
+    let machine_id = rootfs.join("var/lib/dbus/machine-id");
+    std::os::unix::fs::symlink("/etc/machine-id", &machine_id).unwrap();
+
+    // One that is not there is not begun: a launch unpacks it whole.
+    let absent = image_dir(&layout, "sha256:absent");
+    assert!(!already_unpacked(&layout, &absent.join("rootfs")).unwrap());
+    assert!(!absent.exists());
+
+    let locator = format!("oci:registry.example.test/base@{digest}");
+    let lock = tmp.join("distro.lock");
+    let found = provision(
+        &layout,
+        Path::new("bwrap"),
+        &locator,
+        &lock,
+        "proj0001",
+        None,
+        None,
+    )
+    .expect("the tree is there, and nothing is fetched");
+    assert_eq!(found, rootfs);
+    for (path, kind) in crate::sandbox::binds::DISTRO_MOUNTPOINTS {
+        let meta = std::fs::symlink_metadata(rootfs.join(path.trim_start_matches('/')))
+            .unwrap_or_else(|e| panic!("`{path}` is not in the tree: {e}"));
+        let as_listed = match kind {
+            crate::sandbox::binds::Mountpoint::Dir => meta.is_dir(),
+            crate::sandbox::binds::Mountpoint::File => meta.is_file(),
+        };
+        assert!(as_listed, "`{path}` is not the mountpoint it is listed as");
+    }
 }
 
 #[test]

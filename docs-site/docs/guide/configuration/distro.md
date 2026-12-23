@@ -245,13 +245,15 @@ that adds what is missing is the answer there, and the refusal names exactly wha
 
 The tree a cage runs on is the image's layers, applied in order, plus the **empty**
 directories and files `sbx`'s own mounts need somewhere to land: `/nix`, `/etc/machine-id`,
-`/etc/resolv.conf`, `/usr/bin/xdg-open`, `/etc/ssh/ssh_config` and a few more. A
-distribution carries the paths it needs, which is not the same set, and a read-only root
-cannot be given a mountpoint at launch.
+`/etc/resolv.conf`, `/usr/bin/xdg-open`, `/etc/ssh/ssh_config`, `/etc/asound.conf` and a few
+more. A distribution carries the paths it needs, which is not the same set, and a read-only
+root cannot be given a mountpoint once the cage runs on it.
 
-Nothing is read from them: each is a name to mount over, and what the cage sees at every one
-of those paths is the mount `sbx` puts there. A path the image already carries is left
-exactly as the image left it, symlinks included.
+Each is a name to mount over, and what the cage sees there is the mount `sbx` puts there. A
+few are mounted only by a launch that needs them, for [`audio`](audio), the desktop portal or
+an ssh destination, and read as empty in the others. A file or a directory the image already
+carries at one of those paths is left exactly as the image left it. A symlink there is
+replaced by an empty file or directory, since a mount cannot stand on a link.
 
 A symlink *above* one of those paths is a different matter, and the unpack stops on it. An
 image whose `/etc` is a link, or that a `[distro] run` step leaves as one, would have every
@@ -377,8 +379,9 @@ tmpfs. The image keeps its own `/run`, and learns one directory name, never your
 
 What is refused, by name, is a mount whose destination sits **directly** inside a
 directory the distribution populated: covering `/etc` to make room for a `[[binds]]` entry
-at `/etc/myapp.conf` would empty the distribution's own `/etc`. Bind such a file somewhere
-the image leaves free, or build an image that carries it.
+at `/etc/myapp.conf` would empty the distribution's own `/etc`. So is one whose destination
+is a symlink in the image. Bind such a file somewhere the image leaves free, or build an image
+that carries it.
 
 ## The userland is read-only
 
