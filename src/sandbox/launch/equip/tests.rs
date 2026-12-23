@@ -1273,6 +1273,65 @@ fn wrap_flake_equip_falls_back_to_the_last_good_build_when_a_pinned_build_fails(
         1,
         "the marker must stop a second attempt at the same failing revision"
     );
+    let marker = format!("removing {}.failed in the cage", target.display());
+    let said = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        said.contains(&marker),
+        "the way to try again is named: {said}"
+    );
+}
+
+/// A build that failed with nothing to fall back to is tried again at the next launch, whose
+/// network or allowlist may be the one it needed, and a marker left beside it changes nothing.
+#[test]
+fn wrap_flake_equip_builds_again_after_a_failure_with_no_good_build() {
+    let tmp = crate::testutil::TmpDir::new();
+    let flake = tmp.path().join("flake");
+    std::fs::create_dir_all(&flake).unwrap();
+    std::fs::create_dir_all(tmp.path().join("built/bin")).unwrap();
+    // Fails until `online` exists, then leaves the out-link a build does.
+    let fake_nix = tmp.path().join("nix");
+    write_exec(
+        &fake_nix,
+        "#!/bin/sh\n[ -e online ] || exit 1\nfor last; do :; done\nln -s \"$PWD/built\" \"$last\"\n",
+    );
+    let target = Path::new("flake/tool-deadbeef");
+    let quads = vec![(
+        "path:/x".to_string(),
+        target.to_path_buf(),
+        PathBuf::from("flake/tool"),
+        "tool".to_string(),
+    )];
+    let argv = wrap_flake_equip(
+        Path::new("./nix"),
+        &PathBuf::from("bash"),
+        &host_env_bin(),
+        Path::new("flake"),
+        &quads,
+        vec![OsString::from("echo"), OsString::from("RAN")],
+    );
+    let run = || {
+        let out = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .current_dir(tmp.path())
+            .output()
+            .expect("run the flake-equip script");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (out, err) = run();
+    assert_eq!(out, "", "nothing runs without a build: {err}");
+    assert!(err.contains("the next launch tries again"), "{err}");
+    let marker = tmp.path().join("flake/tool-deadbeef.failed");
+    assert!(!marker.exists(), "nothing marks a build with no fallback");
+    // One an earlier launch left while it had a good build, since collected.
+    std::fs::write(&marker, "").unwrap();
+    std::fs::write(tmp.path().join("online"), "").unwrap();
+    let (out, err) = run();
+    assert_eq!(out, "RAN\n", "{err}");
+    assert!(!marker.exists(), "a build that succeeds clears the marker");
 }
 
 #[test]

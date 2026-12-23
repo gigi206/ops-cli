@@ -509,15 +509,15 @@ pub(super) fn wrap_mise_equip(
 }
 
 /// Wrap `cmd` so the cage builds a set of flake packages before running it: a static bash
-/// that, for each `(ref, out-link, key)` triple, runs `nix build <ref> --no-write-lock-file
-/// --out-link <out-link>` unless the out-link is already realised, registers a host-resolvable gc
-/// root for the build,
+/// that, for each `(ref, target, good, key)` quadruple, runs `nix build <ref> --no-write-lock-file
+/// --out-link <target>` unless the target is already realised, points the `good` out-link, the one
+/// `PATH` resolves through, at the build, registers a host-resolvable gc root for it,
 /// then `exec`s the real command (which stays the cage's main process, leaving an interactive `sbx run`'s pty
 /// job control unchanged). Only the absolute `nix` path, the coreutils paths, the out-link parent
-/// directory, and the integer triple count are interpolated into the script, each path through
+/// directory, and the integer count of quadruples are interpolated into the script, each path through
 /// [`shell_quote`] — the refs, out-links, and keys ride `"$@"` positionally, so a value from config
 /// can never inject shell. The short-circuit
-/// `[ -e "$out/bin" ]` dereferences the out-link symlink into the cage's `/nix` (the per-project
+/// `[ -e "$target/bin" ]` dereferences the out-link symlink into the cage's `/nix` (the per-project
 /// store): a path already present skips the build (a warm no-op that also works offline), while a
 /// dangling cross-project out-link (the `home_scope = "global"` residual) rebuilds.
 ///
@@ -528,9 +528,12 @@ pub(super) fn wrap_mise_equip(
 /// **package name** and overwritten (`ln -sfn`) every launch: a roll re-points the one root to the
 /// new build, dropping the old store path, so a host-side `sbx gc` keeps the current build and
 /// collects the rolled-away one with no per-home enumeration. Written unconditionally (warm or
-/// fresh) so an older store missing the root self-heals. Best-effort: a failed build leaves no
-/// out-link, so the `readlink` yields nothing and no root is written (the missing tool surfaces
-/// when it is used), matching the in-cage self-equip posture. `mkdir`/`ln`/`readlink`/`touch`/`rm`
+/// fresh) so an older store missing the root self-heals.
+///
+/// A build that fails falls back to the last good one, and is not attempted again until its target
+/// changes: a `<target>.failed` marker says so. With no good build the command does not run, and
+/// the marker is neither written nor heeded, so the next launch tries again: the failure may have
+/// been a host the allowlist lacked, or no network, and nothing is saved by not trying. `mkdir`/`ln`/`readlink`/`touch`/`rm`
 /// are invoked by absolute store path like `nix` itself, not by name: this preamble is the cage's
 /// first process and runs before the `[proc]` shim installs its filter, while the cage's PATH leads
 /// through directories the cage can write (its own store, its mise shims) — a bare name there would
@@ -551,9 +554,9 @@ pub(super) fn wrap_flake_equip(
     let readlink = env_bin.with_file_name("readlink");
     let ln = env_bin.with_file_name("ln");
     // Per package (`$1` ref, `$2` build target, `$3` good out-link, `$4` key): build the target if
-    // it is neither warm nor already known-failed (a `<target>.failed` marker, so a broken pin is
-    // retried once per build target, not on every launch, and an edited flake — a new
-    // content-keyed target — is attempted afresh). On success the good out-link (what PATH resolves
+    // it is neither warm nor already known-failed (a `<target>.failed` marker, so a broken pin that
+    // has a good build to run on is tried once per build target, not on every launch, and an edited
+    // flake — a new content-keyed target — is attempted afresh). On success the good out-link (what PATH resolves
     // through) is promoted to the
     // fresh build and any marker cleared; on failure it is left at the last good build so the app
     // still runs, with a loud notice. Only the target/good pair is marked (never a package whose
@@ -564,9 +567,9 @@ pub(super) fn wrap_flake_equip(
          n={n}\n\
          while [ \"$n\" -gt 0 ]; do\n\
          ref=\"$1\"; target=\"$2\"; good=\"$3\"; key=\"$4\"\n\
-         if [ ! -e \"$target/bin\" ] && [ ! -e \"$target.failed\" ]; then\n\
+         if [ ! -e \"$target/bin\" ] && {{ [ ! -e \"$target.failed\" ] || [ ! -e \"$good/bin\" ]; }}; then\n\
          {nix} build \"$ref\" --no-write-lock-file --out-link \"$target\" 1>&2\n\
-         [ -e \"$target/bin\" ] || [ \"$target\" = \"$good\" ] || {touch} \"$target.failed\"\n\
+         [ -e \"$target/bin\" ] || [ \"$target\" = \"$good\" ] || [ ! -e \"$good/bin\" ] || {touch} \"$target.failed\"\n\
          fi\n\
          if [ -e \"$target/bin\" ]; then\n\
          {rm} -f \"$target.failed\"\n\
@@ -574,9 +577,9 @@ pub(super) fn wrap_flake_equip(
          [ \"$target\" != \"$good\" ] && {ln} -sfn \"$sp\" \"$good\"\n\
          elif [ -e \"$good/bin\" ]; then\n\
          sp=$({readlink} -f \"$good\")\n\
-         echo \"sbx: flake '$key': build failed — falling back to the last good build; a new revision (or, for an inline flake, an edit) triggers a fresh build\" 1>&2\n\
+         echo \"sbx: flake '$key': build failed — falling back to the last good build; a new revision (or, for an inline flake, an edit) triggers a fresh build, and so does removing $target.failed in the cage\" 1>&2\n\
          else\n\
-         echo \"sbx: flake '$key': the build failed and there is no prior build to fall back to\" 1>&2\n\
+         echo \"sbx: flake '$key': the build failed and there is no prior build to fall back to; the next launch tries again\" 1>&2\n\
          exit 1\n\
          fi\n\
          [ -n \"$sp\" ] && {mkdir} -p /nix/var/nix/gcroots \

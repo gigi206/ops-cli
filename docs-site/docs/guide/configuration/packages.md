@@ -382,7 +382,10 @@ string, and TOML forbids adding scalar keys to `[packages]` once one of its subt
 
 An inline flake **floats**: it has no persisted lock and no `sbx upgrade` path, so **pin the inputs
 inside the `flake.nix`** (e.g. `nixpkgs.url = "github:NixOS/nixpkgs/<rev>"`) for a reproducible
-build. Because it builds **in-cage** (unlike a host-side `flake:` ref), the first build needs network
+build. When an edited flake fails to build, the launch says so and runs the last good build; that
+version is not tried again until you edit the flake, or remove the `.failed` file the message names
+from inside the cage. With no earlier build the command does not run, and the next launch tries
+again. Because it builds **in-cage** (unlike a host-side `flake:` ref), the first build needs network
 **and** the build's own fetch hosts in the [egress allowlist](../networking/rules): a flake whose
 build self-fetches with its own HTTP client is blocked under a filtering posture, so prefer a remote
 `flake:<ref>` (host-side build) for those. A security field, honored only from a trusted source.
