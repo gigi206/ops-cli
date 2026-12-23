@@ -893,6 +893,29 @@ pub(super) fn offer_reuse_in_head(head: &[u8], idle: Duration) -> Vec<u8> {
 /// rebuild already dropped it (`forbidden_response_header`), and this was the one header where the
 /// two versions of "strip what is hop-by-hop" disagreed.
 fn rewrite_client_connection(head: &[u8], replacement: &[u8]) -> Vec<u8> {
+    drop_headers(head, replacement, |name| {
+        [&b"connection"[..], b"keep-alive", b"proxy-connection"]
+            .iter()
+            .any(|hop| name.eq_ignore_ascii_case(hop))
+    })
+}
+
+/// The header sbx names its own refusals by, in the spelling a comparison without case needs.
+pub(super) const REFUSAL_REASON: &str = "x-sbx-egress-reason";
+
+/// Drop [`REFUSAL_REASON`] from a response head an upstream sent. The header tells the agent that
+/// the answer is sbx's own, so an upstream that sets it would have its answer read as a refusal of
+/// the policy, and an agent told of one asks for the policy to be widened.
+pub(super) fn without_refusal_reason(head: &[u8]) -> Vec<u8> {
+    drop_headers(head, b"", |name| {
+        name.eq_ignore_ascii_case(REFUSAL_REASON.as_bytes())
+    })
+}
+
+/// `head` without the headers whose name `dropped` picks, their continuation lines included, and
+/// with `replacement` written before the blank line that ends it. A head no blank line ends is
+/// returned as it came.
+fn drop_headers(head: &[u8], replacement: &[u8], dropped: impl Fn(&[u8]) -> bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(head.len() + replacement.len());
     let mut lines = head.split_inclusive(|&b| b == b'\n');
     match lines.next() {
@@ -922,9 +945,7 @@ fn rewrite_client_connection(head: &[u8], replacement: &[u8]) -> Vec<u8> {
                 .next()
                 .unwrap_or(&[])
                 .trim_ascii();
-            dropping = name.eq_ignore_ascii_case(b"connection")
-                || name.eq_ignore_ascii_case(b"keep-alive")
-                || name.eq_ignore_ascii_case(b"proxy-connection");
+            dropping = dropped(name);
             if dropping {
                 continue;
             }
@@ -1291,6 +1312,32 @@ mod tests {
             !body.ended_as_framed(),
             "a body still mid-message is not framed-complete"
         );
+    }
+
+    /// The header sbx names its own refusals by is dropped from a head an upstream sent, in any
+    /// case and folded over several lines too, and nothing else of the head changes.
+    #[test]
+    fn an_upstreams_own_refusal_reason_is_dropped_from_its_head() {
+        for (sent, kept) in [
+            (
+                "HTTP/1.1 403 Forbidden\r\nX-Sbx-Egress-Reason: denied-default\r\n\
+                 Connection: close\r\n\r\n",
+                "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nEtag: x\r\nx-sbx-egress-reason: denied-\r\n default\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nEtag: x\r\n\r\n",
+            ),
+            (
+                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\r\n",
+                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\r\n",
+            ),
+        ] {
+            assert_eq!(
+                String::from_utf8(without_refusal_reason(sent.as_bytes())).unwrap(),
+                kept
+            );
+        }
     }
 
     #[test]

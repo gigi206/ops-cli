@@ -1269,6 +1269,65 @@ fn an_interim_head_before_the_101_does_not_decline_the_upgrade() {
     );
 }
 
+/// No head an upstream sends carries the header sbx names its own refusals by: not its final one,
+/// not an interim `1xx`, not the `101` of a WebSocket. Relayed, it would pass the upstream's answer
+/// off as a refusal of the policy, which an agent reads as a reason to ask for a wider one.
+#[test]
+fn an_upstream_cannot_pass_its_answer_off_as_a_refusal_of_sbx() {
+    let ctx_for = |upstream_ca, rule: &str| {
+        let mut roots = RootCertStore::empty();
+        roots.add(upstream_ca).unwrap();
+        let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
+        let proxy_ca_der = proxy_ca.ca_cert_der();
+        let ctx = ProxyCtx::new(proxy_ca, policy(&[rule]))
+            .unwrap()
+            .with_upstream(Arc::new(client_tls(roots)))
+            .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])])));
+        (Arc::new(ctx), proxy_ca_der)
+    };
+    const EARLY: &str =
+        "HTTP/1.1 103 Early Hints\r\nX-Early: 1\r\nX-Sbx-Egress-Reason: denied-default\r\n\r\n";
+
+    let (addr, upstream_ca, up) = spawn_upstream(
+        "upstream.test",
+        b"HTTP/1.1 103 Early Hints\r\nX-Early: 1\r\nX-Sbx-Egress-Reason: denied-default\r\n\r\n\
+          HTTP/1.1 403 Forbidden\r\nX-Final: 1\r\nx-sbx-egress-reason: denied-default\r\n\
+          Content-Length: 4\r\n\r\nmine",
+    );
+    let (ctx, proxy_ca) = ctx_for(upstream_ca, "upstream.test:*");
+    let request = through_proxy(
+        ctx,
+        proxy_ca,
+        "upstream.test",
+        "upstream.test",
+        addr.port(),
+        b"GET / HTTP/1.1\r\nHost: upstream.test\r\n\r\n",
+    )
+    .unwrap();
+    up.join().unwrap();
+
+    let (addr, upstream_ca, up) = spawn_ws_upstream_answering(
+        EARLY.as_bytes(),
+        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+          X-Sbx-Egress-Reason: denied-default\r\nX-Final: 1\r\n\
+          Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+    );
+    let (ctx, proxy_ca) = ctx_for(upstream_ca, "{WS} upstream.test:*");
+    let upgrade = through_proxy_websocket(ctx, proxy_ca, "upstream.test", addr.port()).unwrap();
+    up.join().unwrap();
+
+    for (what, got, end) in [("request", request, "mine"), ("upgrade", upgrade, "ECHO:")] {
+        assert!(
+            got.contains("X-Early: 1") && got.contains("X-Final: 1") && got.contains(end),
+            "{what}: both heads and what follows them are relayed: {got:?}"
+        );
+        assert!(
+            !got.to_ascii_lowercase().contains("x-sbx-egress-reason"),
+            "{what}: {got:?}"
+        );
+    }
+}
+
 /// The WebSocket plane answers an upgrade the upstream never resolved, like the other three.
 ///
 /// Three shapes, each answered with a `502` naming its own cause, as the request planes name it. An

@@ -711,7 +711,9 @@ concurrent raw `tcp://` tunnel ceiling),
 `injected-header-invalid`, and the transport-side `dns-failure`, `upstream-unreachable`,
 `upstream-cert-rejected`, `upstream-http2-unsupported`, `upstream-closed`,
 `interim-head-cap`, `upstream-head-too-large`, and `upstream-not-websocket`. A genuine
-upstream status (a real `404`) is relayed verbatim with no such header.
+upstream status (a real `404`) is relayed as it came, with no such header: one the server
+sets itself is dropped, so a response head that carries it is sbx's. Only the trailers of a
+chunked HTTP/1.1 body cross as they were sent, and the header means nothing there.
 
 One reason in the log comes from somewhere else: `dns-bypassed` is written by the
 [transparent-capture tap](../configuration/network#clients-that-ignore-the-proxy-variables)

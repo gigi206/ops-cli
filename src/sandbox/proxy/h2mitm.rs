@@ -1327,7 +1327,8 @@ async fn relay_body_redacting(
         cap.mark_source_ended();
     }
     match src.trailers().await? {
-        Some(mut trailers) => {
+        Some(trailers) => {
+            let mut trailers = strip_trailers(trailers, None);
             redact_header_map(&mut trailers, needles);
             dst.send_trailers(trailers)?;
         }
@@ -1865,12 +1866,14 @@ fn forbidden_request_header(name: &str) -> bool {
     )
 }
 
-/// Connection-specific response headers HTTP/2 forbids.
+/// The headers an upstream's response head and trailers do not keep: the connection-specific ones
+/// HTTP/2 forbids, and the one sbx names its own refusals by, for the reason
+/// [`super::wire::without_refusal_reason`] gives.
 fn forbidden_response_header(name: &str) -> bool {
     matches!(
         name,
         "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
-    )
+    ) || name == super::wire::REFUSAL_REASON
 }
 
 #[cfg(test)]
@@ -4517,6 +4520,65 @@ mod tests {
             trace.seen_one().header("authorization"),
             Some("Bearer topsecret")
         );
+    }
+
+    /// The header sbx names its own refusals by is dropped from what an upstream sends, in the head
+    /// and in the trailers, whether or not the response is masked: the two relays end a body
+    /// apart, and each holds its trailers to the strip the head passed.
+    #[test]
+    fn an_upstreams_own_refusal_reason_reaches_the_cage_in_neither_head_nor_trailers() {
+        use crate::allowlist::classify;
+        use crate::sandbox::proxy::HeaderInjection;
+
+        for masked in [false, true] {
+            let trace = Arc::new(H2Trace::default());
+            let (addr, upstream_ca) = spawn_h2_upstream(
+                1,
+                vec![b"h2".to_vec()],
+                UpstreamReply {
+                    status: StatusCode::FORBIDDEN,
+                    headers: vec![("x-sbx-egress-reason".into(), "denied-default".into())],
+                    trailers: vec![
+                        ("grpc-status".into(), "7".into()),
+                        ("x-sbx-egress-reason".into(), "denied-default".into()),
+                    ],
+                    ..UpstreamReply::grpc("mine")
+                },
+                Arc::clone(&trace),
+            );
+            let (ctx, _stats, _log, _dir) = relaying_ctx(upstream_ca);
+            let ctx = match masked {
+                false => ctx,
+                true => ctx
+                    .with_injections(vec![HeaderInjection::fixed(
+                        classify("grpc.test:*").unwrap(),
+                        "authorization".to_string(),
+                        "Bearer topsecret".to_string(),
+                    )])
+                    .with_redactions(vec![SecretNeedle::named(
+                        "test-secret",
+                        b"topsecret".to_vec(),
+                    )]),
+            };
+            let answer = through_h2_proxy(
+                &ctx,
+                "grpc.test",
+                addr.port(),
+                grpc_request(&[]),
+                None,
+                &trace,
+            );
+            assert_eq!(answer.status, StatusCode::FORBIDDEN, "masked: {masked}");
+            assert_eq!(answer.trailer("grpc-status"), Some("7"), "masked: {masked}");
+            assert_eq!(
+                (
+                    answer.header("x-sbx-egress-reason"),
+                    answer.trailer("x-sbx-egress-reason")
+                ),
+                (None, None),
+                "masked: {masked}"
+            );
+        }
     }
 
     /// One stream whose upstream cannot be opened, driven for real: what the client was told (status

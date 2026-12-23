@@ -129,8 +129,11 @@
 //! | `502` | `injected-header-invalid` | a header sbx was adding could not be one (HTTP/2 plane). A backstop, not a live path: a resolved credential and a signer's value are refused where they are admitted if they carry a control byte, by the rule [`carries_control_byte`] states for every plane. Named for its cause rather than folded into `bad-request`, which would blame the caller for a header the caller never sent |
 //!
 //! A genuine upstream status (e.g. a `404`) is streamed back unchanged and carries no such
-//! header — save that a reflected secret is masked out of it on the way back (see *Credential
-//! injection* below), which never changes the status or the framing. Raw transport breakage — a
+//! header: one an upstream sets itself is dropped from every head it sends and from HTTP/2
+//! trailers, so a head that carries it is sbx's. The trailers of a chunked HTTP/1.1 body cross as
+//! they were sent, and the header means nothing there. A reflected secret is masked out of the
+//! response on the way back (see *Credential injection* below), which never changes the status or
+//! the framing. Raw transport breakage — a
 //! peer that closed early, an unparseable CONNECT, or a failure mid-response — closes the
 //! connection with no status, there being no well-formed HTTP peer to answer. The category and body echo only what the agent already sent (its own host /
 //! port) or a fixed token; they never disclose the injected credential, a host-side secret, or
@@ -2025,7 +2028,8 @@ fn relay_response_head<R: BufRead, W: Write>(
     }
 }
 
-/// Write one response head to the client leg: masked on the way out, and counted as it crosses.
+/// Write one response head to the client leg: without the header sbx names its own refusals by,
+/// masked on the way out, and counted as it crosses.
 ///
 /// `wire` is the head **as the client should see it**, and shaping it is the caller's because the
 /// answer is not the same for every head. A final head carries sbx's own statement about this leg
@@ -2033,16 +2037,17 @@ fn relay_response_head<R: BufRead, W: Write>(
 /// because neither is a head sbx speaks about — rewriting a `101` would undo the very upgrade the
 /// two peers just agreed.
 ///
-/// What is *not* the caller's is the pair below it. A head that reaches the cage unmasked is a
-/// reflected credential re-entering it, and the counter has to measure what was written rather than
-/// what arrived, since the two differ by exactly the rewrite. Both were spelled out again by the
-/// upgrade relay, which had quietly lost them; they belong to every head this proxy relays.
+/// What is *not* the caller's is what is done here, because it belongs to every head this proxy
+/// relays. A head that names a refusal of sbx's passes an upstream's answer off as one
+/// ([`without_refusal_reason`]), a head that reaches the cage unmasked is a reflected credential
+/// re-entering it, and the counter has to measure what was written rather than what arrived.
 fn write_head_to_client<W: Write>(
-    mut wire: Vec<u8>,
+    wire: Vec<u8>,
     client: &mut W,
     down: &AtomicU64,
     redactions: &[SecretNeedle],
 ) -> io::Result<()> {
+    let mut wire = without_refusal_reason(&wire);
     if !redactions.is_empty() {
         redact_in_place(&mut wire, redactions);
     }
