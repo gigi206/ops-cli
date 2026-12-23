@@ -1117,6 +1117,25 @@ struct Carried {
     looked: usize,
 }
 
+/// Hold what the configuration the host's git reads for `repo` names in a path: the directories git
+/// runs hooks from ([`git_hook_dirs`]) and the files it includes ([`git_include_files`]). A
+/// refusal over the hooks is the one said when both earn one.
+fn git_configured_paths(
+    reach: &Reach,
+    repo: &GitRepo,
+    masks: &mut Vec<Masked>,
+    warnings: &mut Vec<String>,
+    refused: &mut Option<String>,
+) {
+    let mut unread = None;
+    let (includes, hooks) = git_include_files(reach, repo, &mut unread);
+    masks.extend(git_hook_dirs(reach, repo, &hooks, warnings, refused));
+    masks.extend(includes);
+    if let Some(reason) = unread {
+        refused.get_or_insert(reason);
+    }
+}
+
 /// The carrier of `repo`, a repository the host's git reads for the project or a submodule, and of
 /// its other work trees, as read-only masks added to `masks`, with what it found beyond `repo`.
 ///
@@ -1144,8 +1163,7 @@ fn repo_carrier(
     if let Some(reason) = absent_config_refusal(reach, repo) {
         refused.get_or_insert(reason);
     }
-    masks.extend(git_hook_dirs(reach, repo, warnings, refused));
-    masks.extend(git_include_files(reach, repo, refused));
+    git_configured_paths(reach, repo, masks, warnings, refused);
     let found = worktree_dirs(reach, &repo.common);
     masks.extend(git_worktree_files(reach, repo, &found, refused));
     let trees = other_work_trees(reach, repo, &found, masks, refused);
@@ -1163,8 +1181,7 @@ fn repo_carrier(
         if let Some(reason) = unread_repository_refusal(reach, tree) {
             refused.get_or_insert(reason);
         }
-        masks.extend(git_hook_dirs(reach, tree, warnings, refused));
-        masks.extend(git_include_files(reach, tree, refused));
+        git_configured_paths(reach, tree, masks, warnings, refused);
         submodule_carrier(reach, tree, depth, masks, &mut carried, warnings, refused);
     }
     for tree in std::iter::once(repo).chain(&trees) {
@@ -1646,9 +1663,14 @@ fn git_repo_refusal(reach: &Reach, repo: &GitRepo) -> Option<String> {
 /// writes ([`git_value_climb`]): nothing holds that directory in place. A `..` after a name that
 /// does not exist is resolved before the reach is asked about the path ([`git_absent_target`]), so
 /// the directory masked and made is the one git resolves.
+///
+/// **And so does an absent directory marked `:(optional)` while the repository's own `hooks` holds
+/// a hook** ([`holds_a_hook`]). git runs that one as long as the marked directory is absent, and
+/// making it to hold it would have git run nothing instead, without a word.
 fn git_hook_dirs(
     reach: &Reach,
     repo: &GitRepo,
+    settings: &[Vec<u8>],
     warnings: &mut Vec<String>,
     refused: &mut Option<String>,
 ) -> Vec<Masked> {
@@ -1657,30 +1679,38 @@ fn git_hook_dirs(
         format!("{}/", repo.shown(reach.project(), "hooks")),
         "Replace it with the directory it names, or remove it and point `core.hooksPath` at that \
          directory (`git config core.hooksPath <dir>`), which sbx protects in place",
+        false,
     )];
-    match git_hooks_path(reach, repo) {
-        Ok(Some(named)) => {
-            let shown = format!("core.hooksPath = {}", named.display());
-            dirs.push((
-                named,
-                shown,
-                "Point `core.hooksPath` at the directory by a path with no link in it",
-            ));
-        }
-        Ok(None) => {}
-        Err(reason) => {
-            refused.get_or_insert(reason);
+    for value in settings {
+        match git_hooks_path(reach, repo, value) {
+            Ok(Some((named, optional))) => {
+                let shown = format!("core.hooksPath = {}", named.display());
+                dirs.push((
+                    named,
+                    shown,
+                    "Point `core.hooksPath` at the directory by a path with no link in it",
+                    optional,
+                ));
+            }
+            Ok(None) => {}
+            Err(reason) => {
+                refused.get_or_insert(reason);
+            }
         }
     }
     let mut out: Vec<Masked> = Vec::new();
-    for (path, pattern, instead) in dirs {
+    for (path, pattern, instead, optional) in dirs {
         let what = format!("the directory your git runs hooks from ({pattern})");
         if let Some(reason) = git_link_on_the_way(reach, &path, &what, instead) {
             refused.get_or_insert(reason);
             continue;
         }
+        let mut absent = false;
         let canon = match std::fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => git_absent_target(&path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                absent = true;
+                git_absent_target(&path)
+            }
             Err(e) => {
                 refused.get_or_insert_with(|| {
                     visible(&format!(
@@ -1744,6 +1774,20 @@ fn git_hook_dirs(
             if !warnings.contains(&warning) {
                 warnings.push(warning);
             }
+            continue;
+        }
+        let own = repo.common.join("hooks");
+        if optional && absent && holds_a_hook(&own) {
+            refused.get_or_insert_with(|| {
+                visible(&format!(
+                    "{pattern} is marked `:(optional)` and does not exist, so your git runs the \
+                     hooks in `{}`. The cage could create it and have your git run hooks from it \
+                     instead, and sbx does not create it to hold it, since your git would then \
+                     stop running yours. Create it with the hooks you want, or remove the \
+                     setting, then launch again. {GIT_WRITABLE_HINT}",
+                    own.display()
+                ))
+            });
             continue;
         }
         if !out.iter().any(|m| m.path == canon) {
@@ -2063,24 +2107,30 @@ impl GitWaited {
 thread_local! {
     /// What the questions of the span open on this thread have waited ([`GitAsking`]).
     static GIT_WAITED: std::cell::Cell<Option<GitWaited>> = const { std::cell::Cell::new(None) };
-    /// The includes each configuration file names, as `git config --file` answered them in the
+    /// The paths each configuration file sets, as `git config --file` answered them in the
     /// span open on this thread ([`git_include_files`]). The answer depends on the file alone, so
     /// the files every repository includes, the global configuration's among them, are asked once
     /// per span rather than once per repository. Emptied when that span opens and when it ends, so
     /// a launch and the end of its session each read the files afresh.
-    static GIT_FILE_INCLUDES: std::cell::RefCell<Vec<(PathBuf, Option<Vec<u8>>)>> = const {
+    static GIT_FILE_SETTINGS: std::cell::RefCell<Vec<(PathBuf, Option<Vec<u8>>)>> = const {
         std::cell::RefCell::new(Vec::new())
     };
     /// Every file the configuration includes, whichever repository or file names it, found in the
     /// span open on this thread: what [`git_include_files`] counts. Emptied with the one above.
     static GIT_INCLUDED: std::cell::RefCell<HashSet<PathBuf>> =
         std::cell::RefCell::new(HashSet::new());
+    /// What git made of each value it was asked to read as a path in the span open on this thread
+    /// ([`git_expands`]). Emptied with the ones above.
+    static GIT_EXPANDED: std::cell::RefCell<Vec<(Vec<u8>, Option<PathBuf>)>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
 }
 
-/// Forget what a span kept of the files git includes.
+/// Forget what a span kept of git's answers.
 fn forget_git_includes() {
-    GIT_FILE_INCLUDES.with_borrow_mut(Vec::clear);
+    GIT_FILE_SETTINGS.with_borrow_mut(Vec::clear);
     GIT_INCLUDED.with_borrow_mut(HashSet::clear);
+    GIT_EXPANDED.with_borrow_mut(Vec::clear);
 }
 
 /// The span of one expansion's, or one watch's, questions to the host's git ([`host_git_config`]).
@@ -2124,8 +2174,8 @@ impl Drop for GitAsking {
     }
 }
 
-/// A path from git's configuration, as git answered it with `--type=path`, which has already
-/// expanded `~/`, `~user/` and `%(prefix)/`: a relative one against `base`, or `None` when it is
+/// A path from git's configuration, its `~/`, `~user/` or `%(prefix)/` already expanded
+/// ([`git_path_value`]): a relative one against `base`, or `None` when it is
 /// relative and there is no base to read it against. `Err` names a directory the value climbs out
 /// of with `..` where the cage could replace it ([`git_value_climb`]).
 fn git_config_path(
@@ -2202,35 +2252,146 @@ fn git_absent_target(path: &Path) -> PathBuf {
         .unwrap_or_else(|| crate::trust::canonicalize_existing_prefix(path))
 }
 
-/// The host git's `core.hooksPath` for `repo`, resolved the way git resolves it for a working tree
-/// (a relative value against the top of the tree), or `None` when it is unset or cannot be asked
-/// ([`host_git_config`]).
+/// Where git runs hooks from for `repo` when `value` is its `core.hooksPath`, as the configuration
+/// spells it: resolved the way git resolves it for a working tree, a relative value against the
+/// top of the tree. `None` for an empty value, which names nothing. With it, whether git passes
+/// over the value while that directory is absent.
 ///
 /// The value is a path, taken as the bytes git answered. Read as text, a value that is not UTF-8
 /// was taken for an unset one, so the directory git runs hooks from was neither held nor refused.
-fn git_hooks_path(reach: &Reach, repo: &GitRepo) -> Result<Option<PathBuf>, String> {
+///
+/// One that opens with `:(optional)` counts for nothing while what it names is absent, and names
+/// the directory as soon as it is there, which the cage could make it: it is read as if it were.
+/// A git older than that prefix takes it for a part of the name, and is asked which it is.
+fn git_hooks_path(
+    reach: &Reach,
+    repo: &GitRepo,
+    value: &[u8],
+) -> Result<Option<(PathBuf, bool)>, String> {
     use std::os::unix::ffi::OsStrExt as _;
-    let Some(out) = host_git_config(repo, &["--type=path", "--get", "core.hooksPath"])? else {
-        return Ok(None);
-    };
-    let mut value = &out[..];
-    while let Some(rest) = value.strip_suffix(b"\n") {
-        value = rest;
-    }
     if value.is_empty() {
         return Ok(None);
     }
-    let value = Path::new(std::ffi::OsStr::from_bytes(value));
-    git_config_path(reach, value, Some(&repo.work_tree)).map_err(|climbed| {
+    let (named, optional) = match value.strip_prefix(b":(optional)") {
+        Some(rest) => match git_expands(repo, value)? {
+            Some(named) => {
+                let read = named.as_os_str().as_bytes() != value;
+                (named, read)
+            }
+            None => (git_path_value(repo, rest)?, true),
+        },
+        None => (git_path_value(repo, value)?, false),
+    };
+    let path = git_config_path(reach, &named, Some(&repo.work_tree)).map_err(|climbed| {
         git_climb_refusal(
             &climbed,
             &format!(
                 "the directory your git runs hooks from (core.hooksPath = {})",
-                value.display()
+                named.display()
             ),
         )
-    })
+    })?;
+    Ok(path.map(|path| (path, optional)))
 }
+
+/// Whether the hooks directory `dir` holds a hook: anything but the samples `git init` puts there.
+/// One that cannot be listed counts as holding some.
+fn holds_a_hook(dir: &Path) -> bool {
+    match std::fs::read_dir(dir) {
+        Ok(mut entries) => entries.any(|entry| {
+            entry.map_or(true, |entry| {
+                !entry.file_name().as_encoded_bytes().ends_with(b".sample")
+            })
+        }),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// The path `value` of a setting names once git has put a directory in place of the `~/`, `~user/`
+/// or `%(prefix)/` it opens with; `value` itself when it opens with none, and git is not asked.
+fn git_path_value(repo: &GitRepo, value: &[u8]) -> Result<PathBuf, String> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let as_spelled = PathBuf::from(std::ffi::OsStr::from_bytes(value));
+    if !value.starts_with(b"~") && !value.starts_with(b"%(prefix)/") {
+        return Ok(as_spelled);
+    }
+    Ok(git_expands(repo, value)?.unwrap_or(as_spelled))
+}
+
+/// What the host's git makes of `value` as a path, or `None` when it makes nothing of it: an
+/// `:(optional)` one that is not there, or no trusted git to ask. `Err` with the refusal when git
+/// cannot say, a `~user/` naming no user. Asked of git rather than expanded here, since which home
+/// and which prefix is git's to know, once per value and span.
+fn git_expands(repo: &GitRepo, value: &[u8]) -> Result<Option<PathBuf>, String> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let known = GIT_EXPANDED.with_borrow(|known| {
+        known
+            .iter()
+            .find(|(asked, _)| asked == value)
+            .map(|(_, path)| path.clone())
+    });
+    if let Some(path) = known {
+        return Ok(path);
+    }
+    let Some(git) = crate::store::resolve_git() else {
+        return Ok(None);
+    };
+    let value_shown = String::from_utf8_lossy(value);
+    let question = format!("git config --type=path --default {value_shown}");
+    let mut command = std::process::Command::new(&git);
+    // The setting is one no file names, so git answers with the default, read as a path.
+    command
+        .args(["config", "--file", "/dev/null", "-z", "--type=path"])
+        .arg("--default")
+        .arg(std::ffi::OsStr::from_bytes(value))
+        .args(["--get", "sbx.path"]);
+    let (status, answer) = ask_host_git(command, repo, &question)?;
+    let path = match status.code() {
+        Some(0) => {
+            let answer = whole_answer(answer, repo, &question)?;
+            let path = answer.strip_suffix(b"\0").unwrap_or(&answer);
+            Some(PathBuf::from(std::ffi::OsStr::from_bytes(path)))
+        }
+        Some(1) => None,
+        _ => {
+            return Err(visible(&format!(
+                "the host's git could not read `{value_shown}`, a path its configuration names, \
+                 as one ({status}): it names a home git cannot find (`~user/`), or this git is \
+                 older than the options sbx asks with (`--type`, git 2.18). Fix it, then launch \
+                 again. {GIT_WRITABLE_HINT}"
+            )));
+        }
+    };
+    GIT_EXPANDED.with_borrow_mut(|known| known.push((value.to_vec(), path.clone())));
+    Ok(path)
+}
+
+/// The `core.hooksPath` entries among the `out` of [`GIT_PATH_SETTINGS`], in the order git reads
+/// them, each with the origin that sets it.
+fn hooks_settings(out: &[u8]) -> Vec<(&[u8], &[u8])> {
+    let mut fields = out.split(|&b| b == b'\0');
+    let mut set = Vec::new();
+    while let (Some(origin), Some(entry)) = (fields.next(), fields.next()) {
+        if let Some(value) = entry.strip_prefix(b"core.hookspath\n") {
+            set.push((origin, value));
+        }
+    }
+    set
+}
+
+/// The question that lists the settings naming a file git reads as configuration or a directory it
+/// runs hooks from, each with the file that sets it.
+///
+/// The values are asked as they are spelled. With `--type=path` git leaves out of the list each one
+/// that opens with `:(optional)` and is not there, though it reads an `include.path` spelled so as
+/// a plain name, and a `core.hooksPath` as soon as the directory appears: the cage could make
+/// either, and nothing would have said so.
+const GIT_PATH_SETTINGS: [&str; 4] = [
+    "-z",
+    "--show-origin",
+    "--get-regexp",
+    r"^(include(if\..*)?\.path|core\.hookspath)$",
+];
 
 /// The files the cage writes ([`Reach`]) that an `include.path` or `includeIf.<condition>.path`
 /// makes part of the configuration the host's git reads, as read-only masks.
@@ -2243,8 +2404,13 @@ fn git_hooks_path(reach: &Reach, repo: &GitRepo) -> Result<Option<PathBuf>, Stri
 /// it includes in turn, to git's own depth of [`GIT_INCLUDE_DEPTH`]: git lists only the files it
 /// reads, so the includes of a file behind a condition that does not hold are asked of that file
 /// itself (`git config --file`). The cage decides some conditions, `onbranch:` by writing `HEAD`,
-/// and a later move of the repository changes `gitdir:` ones. Paths are asked with `--type=path`,
-/// so `~user/` and `%(prefix)/` are read where git reads them.
+/// and a later move of the repository changes `gitdir:` ones. A `~user/` or a `%(prefix)/` is read
+/// where git reads it ([`git_path_value`]).
+///
+/// The same questions list each `core.hooksPath`, returned beside the masks as the configuration
+/// spells it: the last one set outside any included file, and every one an included file sets,
+/// since the conditions decide which of them git reads. The one in force today alone would leave
+/// the cage the directory another branch has git run hooks from.
 ///
 /// An include naming a file where the cage writes that does not exist refuses the launch rather
 /// than being created: the cage could create it and git would read it, and a configuration file is
@@ -2261,16 +2427,18 @@ fn git_hooks_path(reach: &Reach, repo: &GitRepo) -> Result<Option<PathBuf>, Stri
 /// with the project can name any number: the mount budget would refuse the ones the cage writes
 /// only once all had been asked, and the others never. No mask is returned then, so that the
 /// budget does not refuse in words of its own what was refused for this.
-fn git_include_files(reach: &Reach, repo: &GitRepo, refused: &mut Option<String>) -> Vec<Masked> {
-    const INCLUDES: [&str; 5] = [
-        "-z",
-        "--type=path",
-        "--show-origin",
-        "--get-regexp",
-        r"^include(if\..*)?\.path$",
-    ];
+fn git_include_files(
+    reach: &Reach,
+    repo: &GitRepo,
+    refused: &mut Option<String>,
+) -> (Vec<Masked>, Vec<Vec<u8>>) {
+    use std::os::unix::ffi::OsStrExt as _;
     let _asking = GitAsking::open();
     let mut masks: Vec<Masked> = Vec::new();
+    // Each `core.hooksPath` git reads today, with the file that sets it, then those each included
+    // file sets itself.
+    let mut in_force: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut hooks: Vec<Vec<u8>> = Vec::new();
     // The files whose own includes are still to be asked, each with its depth, and every file
     // asked or queued, so a cycle of includes is asked once.
     let mut pending: Vec<(PathBuf, usize)> = Vec::new();
@@ -2278,8 +2446,8 @@ fn git_include_files(reach: &Reach, repo: &GitRepo, refused: &mut Option<String>
     let mut from: Option<(PathBuf, usize)> = None;
     loop {
         let answer = match &from {
-            None => host_git_config(repo, &INCLUDES),
-            Some((file, _)) => GIT_FILE_INCLUDES
+            None => host_git_config(repo, &GIT_PATH_SETTINGS),
+            Some((file, _)) => GIT_FILE_SETTINGS
                 .with_borrow(|known| {
                     known
                         .iter()
@@ -2288,9 +2456,9 @@ fn git_include_files(reach: &Reach, repo: &GitRepo, refused: &mut Option<String>
                 })
                 .map_or_else(
                     || {
-                        let answer = file_includes(repo, file, &INCLUDES);
+                        let answer = file_settings(repo, file);
                         if let Ok(out) = &answer {
-                            GIT_FILE_INCLUDES.with_borrow_mut(|known| {
+                            GIT_FILE_SETTINGS.with_borrow_mut(|known| {
                                 known.push((file.clone(), out.clone()));
                             });
                         }
@@ -2302,7 +2470,19 @@ fn git_include_files(reach: &Reach, repo: &GitRepo, refused: &mut Option<String>
         let depth = from.as_ref().map_or(0, |(_, depth)| *depth);
         match answer {
             Ok(Some(out)) => {
-                for file in include_masks(reach, &out, &mut masks, refused) {
+                for (origin, value) in hooks_settings(&out) {
+                    if from.is_some() {
+                        hooks.push(value.to_vec());
+                    } else {
+                        let origin = origin.strip_prefix(b"file:").unwrap_or(origin);
+                        let origin = Path::new(std::ffi::OsStr::from_bytes(origin));
+                        in_force.push((
+                            crate::trust::canonicalize_existing_prefix(origin),
+                            value.to_vec(),
+                        ));
+                    }
+                }
+                for file in include_masks(reach, repo, &out, &mut masks, refused) {
                     let followed = GIT_INCLUDED.with_borrow_mut(|included| {
                         included.insert(file.clone());
                         included.len()
@@ -2320,7 +2500,7 @@ fn git_include_files(reach: &Reach, repo: &GitRepo, refused: &mut Option<String>
                                 file.display()
                             ))
                         });
-                        return Vec::new();
+                        return (Vec::new(), Vec::new());
                     }
                     if depth + 1 < GIT_INCLUDE_DEPTH && !asked.contains(&file) {
                         asked.push(file.clone());
@@ -2335,37 +2515,46 @@ fn git_include_files(reach: &Reach, repo: &GitRepo, refused: &mut Option<String>
         }
         match pending.pop() {
             Some(next) => from = Some(next),
-            None => return masks,
+            None => break,
         }
     }
+    // Set outside any included file, the last one hides those before it whatever the conditions.
+    let own = in_force
+        .into_iter()
+        .rev()
+        .find(|(origin, _)| !asked.contains(origin));
+    hooks.extend(own.map(|(_, value)| value));
+    (masks, hooks)
 }
 
-/// The include entries the configuration file `file` names itself, asked with `git config --file`
-/// and `args`: its standard output, `None` when it names none (exit status 1) or there is no
+/// The [`GIT_PATH_SETTINGS`] the configuration file `file` sets itself, asked with `git config
+/// --file`: its standard output, `None` when it sets none (exit status 1) or there is no
 /// trusted git, the refusal otherwise. Asked of the file alone, not of a repository, so the answer
-/// is the file's whichever repository included it ([`GIT_FILE_INCLUDES`]); `repo` only names, in a
+/// is the file's whichever repository included it ([`GIT_FILE_SETTINGS`]); `repo` only names, in a
 /// refusal, the repository the question was asked for. The file is handed to git as the path it
 /// is, so one whose name is not UTF-8 is asked like any other.
-fn file_includes(repo: &GitRepo, file: &Path, args: &[&str]) -> Result<Option<Vec<u8>>, String> {
+fn file_settings(repo: &GitRepo, file: &Path) -> Result<Option<Vec<u8>>, String> {
     let Some(git) = crate::store::resolve_git() else {
         return Ok(None);
     };
-    let question = format!("git config --file {} {}", file.display(), args.join(" "));
+    let question = format!(
+        "git config --file {} {}",
+        file.display(),
+        GIT_PATH_SETTINGS.join(" ")
+    );
     let mut command = std::process::Command::new(&git);
     command
         .args(["config", "--file"])
         .arg(file)
         .arg("--no-includes")
-        .args(args);
+        .args(GIT_PATH_SETTINGS);
     let (status, answer) = ask_host_git(command, repo, &question)?;
     match status.code() {
         Some(0) => whole_answer(answer, repo, &question).map(Some),
         Some(1) => Ok(None),
         _ => Err(visible(&format!(
-            "the host's git could not answer `{question}` ({status}): the file cannot be parsed, \
-             or a path in it names a home git cannot find (`~user/`), or this git is older than \
-             the options sbx asks with (`--type`, git 2.18). Fix it, then launch again. \
-             {GIT_WRITABLE_HINT}"
+            "the host's git could not answer `{question}` ({status}): the file cannot be read or \
+             parsed. Fix it, then launch again. {GIT_WRITABLE_HINT}"
         ))),
     }
 }
@@ -2380,6 +2569,7 @@ const GIT_INCLUDE_DEPTH: usize = 10;
 /// most, the entries after it left unread, since that many refuse the launch.
 fn include_masks(
     reach: &Reach,
+    repo: &GitRepo,
     out: &[u8],
     masks: &mut Vec<Masked>,
     refused: &mut Option<String>,
@@ -2399,6 +2589,10 @@ fn include_masks(
     let mut fields = out.split(|&b| b == b'\0');
     let mut found: Vec<PathBuf> = Vec::new();
     while let (Some(origin), Some(entry)) = (fields.next(), fields.next()) {
+        // Listed by the same question, and read by [`hooks_settings`].
+        if entry.starts_with(b"core.hookspath") {
+            continue;
+        }
         let Ok(entry) = std::str::from_utf8(entry) else {
             refused.get_or_insert_with(|| unread("by a name that is not UTF-8"));
             return Vec::new();
@@ -2413,7 +2607,14 @@ fn include_masks(
             .map(Path::to_path_buf);
         let pattern = format!("{key} = {value}");
         let what = format!("{GIT_CONFIG_READ} ({pattern})");
-        let path = match git_config_path(reach, Path::new(value), base.as_deref()) {
+        let value = match git_path_value(repo, value.as_bytes()) {
+            Ok(value) => value,
+            Err(reason) => {
+                refused.get_or_insert(reason);
+                continue;
+            }
+        };
+        let path = match git_config_path(reach, &value, base.as_deref()) {
             Ok(Some(path)) => path,
             Ok(None) => continue,
             Err(climbed) => {
@@ -6678,6 +6879,102 @@ mod tests {
         assert!(why.contains("f3.cfg"), "{why}");
     }
 
+    /// Each directory a `core.hooksPath` may have git run hooks from is held, whichever is in force
+    /// at launch: the cage writes `HEAD`, which decides an `onbranch:` condition, and could check
+    /// out the branch that has git read another one. The last value set outside an included file
+    /// counts too when an include hides it today, and the ones it hides itself never do.
+    #[test]
+    fn a_hooks_path_an_included_file_sets_is_held_whatever_its_condition() {
+        let tmp = TmpDir::new();
+        let Some((root, git)) = git_project(&tmp) else {
+            skip_incapable!("skipping a conditional hooks path: no git on this host");
+            return;
+        };
+        let root = root.canonicalize().unwrap();
+        let sets = |name: &str, dir: &str| {
+            std::fs::write(root.join(name), format!("[core]\n\thooksPath = {dir}\n")).unwrap();
+        };
+        sets("release.cfg", ".hooks-release");
+        sets("always.cfg", ".hooks-always");
+        for dir in [".hooks-hidden", ".hooks-own"] {
+            assert!(git(&git_args!["config", "--add", "core.hooksPath", dir]));
+        }
+        for (key, file) in [
+            ("includeIf.onbranch:release/**.path", "../release.cfg"),
+            ("include.path", "../always.cfg"),
+        ] {
+            assert!(git(&git_args!["config", key, file]));
+        }
+        let e = expand(&root, &FsPolicy::default(), &[], None);
+        assert!(e.refused.is_none(), "{:?}", e.refused);
+        let held = |dir: &str| {
+            e.readonly
+                .iter()
+                .any(|m| m.path == root.join(dir) && m.is_dir)
+        };
+        for dir in [".hooks-release", ".hooks-always", ".hooks-own"] {
+            assert!(held(dir), "{dir}: {:?}", e.readonly);
+        }
+        assert!(!held(".hooks-hidden"), "{:?}", e.readonly);
+    }
+
+    /// git leaves a value that opens with `:(optional)` out of a list asked as paths while what it
+    /// names is absent. A `core.hooksPath` spelled so names the directory once it is there, so it
+    /// is held like any other absent one, and an `include.path` spelled so is a plain name to git,
+    /// which the cage could create: it refuses the launch.
+    #[test]
+    fn a_path_marked_optional_is_held_or_refused_while_it_is_absent() {
+        let tmp = TmpDir::new();
+        let Some((root, git)) = git_project(&tmp) else {
+            skip_incapable!("skipping an optional path: no git on this host");
+            return;
+        };
+        let root = root.canonicalize().unwrap();
+        assert!(git(&git_args![
+            "config",
+            "core.hooksPath",
+            ":(optional).opt/hooks"
+        ]));
+        let e = expand(&root, &FsPolicy::default(), &[], None);
+        assert!(e.refused.is_none(), "{:?}", e.refused);
+        let held = |e: &Expanded, dir: &str| e.readonly.iter().any(|m| m.path == root.join(dir));
+        // A git older than the prefix takes it for a part of the name.
+        let older = held(&e, ":(optional).opt/hooks");
+        assert!(older || held(&e, ".opt/hooks"), "{:?}", e.readonly);
+
+        // git runs the repository's own hooks while the marked directory is absent, and a launch
+        // that made it would silence them. A sample is not a hook.
+        let own = root.join(".git/hooks");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("pre-push.sample"), "").unwrap();
+        let refused = || expand(&root, &FsPolicy::default(), &[], None).refused;
+        assert_eq!(refused(), None);
+        std::fs::write(own.join("pre-push"), "#!/bin/sh\n").unwrap();
+        if !older {
+            let why = refused().expect("hooks git would stop running");
+            assert!(why.contains("marked `:(optional)`"), "{why}");
+            std::fs::create_dir_all(root.join(".opt/hooks")).unwrap();
+            let e = expand(&root, &FsPolicy::default(), &[], None);
+            assert!(e.refused.is_none(), "{:?}", e.refused);
+            assert!(held(&e, ".opt/hooks"), "{:?}", e.readonly);
+        }
+        // Without the mark git runs nothing while the directory is absent, so making it silences
+        // no hook.
+        assert!(git(&git_args!["config", "core.hooksPath", ".plain/hooks"]));
+        let e = expand(&root, &FsPolicy::default(), &[], None);
+        assert!(e.refused.is_none(), "{:?}", e.refused);
+        assert!(held(&e, ".plain/hooks"), "{:?}", e.readonly);
+        assert!(git(&git_args![
+            "config",
+            "include.path",
+            ":(optional)../planted.cfg"
+        ]));
+        let why = expand(&root, &FsPolicy::default(), &[], None)
+            .refused
+            .expect("an include the cage could create");
+        assert!(why.contains("planted.cfg"), "{why}");
+    }
+
     /// Configuration that includes more files than sbx follows refuses the launch, and before git
     /// is asked for what any of them includes: each question starts a process, so a project handed
     /// over with thousands of includes would hold the launch for as long as git may be waited on.
@@ -6706,7 +7003,13 @@ mod tests {
             }
             append_in_place(&root.join(".git/config"), &config);
             let reach = Reach::of(&root, &[], None);
-            let read = include_masks(&reach, listed.as_bytes(), &mut Vec::new(), &mut None);
+            let read = include_masks(
+                &reach,
+                &GitRepo::main(&root),
+                listed.as_bytes(),
+                &mut Vec::new(),
+                &mut None,
+            );
             assert_eq!(
                 read.len(),
                 MASK_MAX + 1,
@@ -6722,7 +7025,7 @@ mod tests {
                 "inside {inside}: {why}"
             );
             assert_eq!(
-                GIT_FILE_INCLUDES.with_borrow(Vec::len),
+                GIT_FILE_SETTINGS.with_borrow(Vec::len),
                 0,
                 "inside {inside}: git was asked for what an included file includes"
             );
@@ -10313,7 +10616,7 @@ mod tests {
         let reach = Reach::of(&root, &[], None);
         let refusal = |out: &[u8]| {
             let (mut masks, mut refused) = (Vec::new(), None);
-            include_masks(&reach, out, &mut masks, &mut refused);
+            include_masks(&reach, &GitRepo::main(&root), out, &mut masks, &mut refused);
             refused
         };
         let root_bytes = {
@@ -10344,7 +10647,7 @@ mod tests {
         let reach = Reach::of(&root, &[], None);
         let refusal = |out: &[u8]| {
             let (mut masks, mut refused) = (Vec::new(), None);
-            include_masks(&reach, out, &mut masks, &mut refused);
+            include_masks(&reach, &GitRepo::main(&root), out, &mut masks, &mut refused);
             refused
         };
         let origin = b"file:/nowhere/pr\xffoj/.git/config";
@@ -10375,6 +10678,7 @@ mod tests {
         let (mut masks, mut refused) = (Vec::new(), None);
         include_masks(
             &reach,
+            &GitRepo::main(&project),
             &[&origin[..], b"\0include.path\n../inc.cfg\0"].concat(),
             &mut masks,
             &mut refused,

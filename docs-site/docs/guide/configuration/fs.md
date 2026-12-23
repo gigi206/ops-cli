@@ -128,7 +128,13 @@ repository has its own, and each one the cage writes is held ([other work
 trees](#where-the-cage-writes)). The value
 is read from your host's own `git` at launch, so an include file or your global config counts;
 a directory the cage does not write is left alone, and with no `git` on the host there is
-nothing to ask and no hook to run. A launch asks your `git` a few questions about each
+nothing to ask and no hook to run. Each value an included file sets is held beside the one in
+force, whether or not the condition of its `includeIf` holds today, since the cage could check
+out the branch that has your `git` run hooks from there; and so is a value marked
+`:(optional)`, which counts for `git` as soon as the directory exists. While that directory is
+absent your `git` runs the hooks in `.git/hooks`, and creating it to hold it would silence them, so
+a launch that finds one there **refuses** instead: create the directory with the hooks you want, or
+remove the setting. A launch asks your `git` a few questions about each
 repository it protects, the project's and each submodule's. One left without an answer for
 10 seconds stops git and **refuses** the launch, naming the question, since a FIFO among the
 files the configuration includes, which the cage can plant in a repository it made, would hold
@@ -137,7 +143,7 @@ on, waiting 60 seconds at most for all the answers together: past that it **refu
 saying that git was slow rather than held. A question your `git`
 cannot answer **refuses** the launch as well, naming it: a configuration file it cannot
 parse, a `~user/` path naming no user, or a `git` older than 2.18, which lacks the `--type`
-option the questions use. A hooks directory that does not exist yet is **created
+option some of the questions use. A hooks directory that does not exist yet is **created
 empty at launch** and then protected, which is what `git init` makes: otherwise the cage could
 create it and fill it. It is made one component at a time, and a symbolic link found on the
 way refuses the launch rather than being followed. A `core.hooksPath` that names a **file**
@@ -149,7 +155,8 @@ A file the configuration **includes** is configuration too: an `include.path` or
 global config, or from an included file) makes that file read-only as well, whether or not the
 condition holds today, and so are the files it includes in turn, at every level git follows:
 the cage writes `HEAD`, so it decides an `onbranch:` condition. The list is the one your host's
-`git` reports, paths read as it reads them (`~/`, `~user/`, `%(prefix)/`). An include that names
+`git` reports, paths read as it reads them (`~/`, `~user/`, `%(prefix)/`; it takes an
+`:(optional)` there for a part of the name). An include that names
 such a file that does not exist **refuses the launch**, naming the file: the cage could create
 it and git would read it, and sbx does not write a configuration file into your tree. Create
 it (empty is enough), remove the include, or set `git_writable`. sbx follows no more than 256
