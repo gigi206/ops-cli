@@ -234,21 +234,33 @@ launch `PATH` and resolve, but a tool the agent activated purely at runtime may 
 
 `attach` provisions nothing and reads no config: it enters namespaces the cage already built.
 The joined shell or command **re-applies the cage's confinement**: the same seccomp denylist,
-`no_new_privs`, and dropped capabilities (none of that is inherited across `setns`): so
-attaching never opens a wider hole than the agent already has. The process that enters is also
+`no_new_privs`, and dropped capabilities (none of that is inherited across `setns`). It enters
+the cage's mounts and network too, so `[fs] deny` and the egress rules hold for it. The process that
+enters is also
 made non-dumpable before it joins: until the command starts it is still `sbx`, holding your
 environment and its own descriptors, and the cage's processes cannot read either through
-`/proc`. The one thing it does **not**
-share is the cage's cgroup resource limits (memory/task caps): an inspection shell runs in
-its own scope, so it is not bounded by the agent's OOM ceiling. It needs a live session; if
+`/proc`. Two things it does **not** share:
+
+- the session's [`[proc]`](../configuration/proc) and
+  [`[fs] scan`](../configuration/fs#scan-closing-a-file-by-what-it-holds) rules. They are a filter
+  around the command the session runs, which a joined process is not under: what you run here is
+  neither refused, asked about nor logged by them, and a program the agent left on its `PATH` runs
+  outside them if you call it. `attach` warns when the session has such rules;
+- the cage's cgroup resource limits (memory/task caps): an inspection shell runs in
+  its own scope, so it is not bounded by the agent's OOM ceiling.
+
+It needs a live session; if
 the session has exited, `attach` says so (run `sbx session ls` to list live ones). Type
 `exit` to leave a bare shell: the agent keeps running. `attach` returns as soon as the shell
 or command has exited, even when a job started from it in the background is still running
-in the cage; that job stays there, and loses its terminal.
+in the cage; that job stays there, and loses its terminal. A `-- command` run without a terminal
+ends with `attach`: interrupted, or stopped by `timeout` or a scheduler, it takes the command with
+it, though not what that command had started itself.
 
 The status `attach` returns is the joined command's own, and `128 + N` for one a signal
 ended. Two codes are the join itself failing rather than the command: `125` nothing was
-started (the cage could not be joined or its confinement could not be re-applied), `127` the
+started (the cage could not be joined or its confinement could not be re-applied; `attach` says
+which step failed and why, which tells it from a command that exits `125` itself), `127` the
 cage has no such program. A session with no live process left to enter, or a shell that could
 not be reaped, exits `1`. See [Exit codes](../reference/exit-codes#sbx-session-attach-has-two-failures-of-its-own).
 

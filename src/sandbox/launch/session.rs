@@ -185,6 +185,10 @@ pub(crate) fn attach(id: &str, cmd: &[OsString]) -> ExitCode {
         }
     };
 
+    if crate::sandbox::attach::under_a_filter(cage_pid) {
+        crate::diag::warn(OUTSIDE_THE_FILTER);
+    }
+
     // Only the interactive shell announces itself ("type `exit` to leave"); a command is silent
     // like `sbx run`, so its stdout/stderr are exactly the command's.
     if cmd.is_empty() {
@@ -195,11 +199,23 @@ pub(crate) fn attach(id: &str, cmd: &[OsString]) -> ExitCode {
     // A terminal on stdin drives the command through a pty (interactive, job control); a pipe or
     // script through inherited stdio (clean bytes). A bare shell always takes the pty path — it is
     // gated to a terminal above, so `stdin_tty` holds here.
-    let result = if stdin_tty {
-        supervise_attach(cage, &environ, &argv_owned)
-    } else {
-        run_attach_direct(cage, &environ, &argv_owned)
+    let report = match crate::sandbox::attach::JoinReport::new() {
+        Ok(report) => report,
+        Err(e) => {
+            crate::diag::error(&format!("sbx: cannot prepare the attach session: {e}"));
+            return ExitCode::FAILURE;
+        }
     };
+    let result = if stdin_tty {
+        supervise_attach(cage, &environ, &argv_owned, report.write_end())
+    } else {
+        run_attach_direct(cage, &environ, &argv_owned, report.write_end())
+    };
+    if let Some(why) = report.failure() {
+        crate::diag::error(&format!(
+            "sbx session attach: nothing was run in session '{id}': {why}"
+        ));
+    }
     match result {
         Ok(code) => ExitCode::from(code as u8),
         Err(e) => {
@@ -208,6 +224,12 @@ pub(crate) fn attach(id: &str, cmd: &[OsString]) -> ExitCode {
         }
     }
 }
+
+/// Said by an attach to a session whose own programs run under a filter the joined command is not
+/// in ([`crate::sandbox::attach::under_a_filter`]).
+const OUTSIDE_THE_FILTER: &str = "sbx session attach: this session's `[proc]` and `[fs] scan` rules \
+     cover the programs it runs, not what you run here: nothing in this attach is refused, asked \
+     about or logged by them, including a program the agent left on its `PATH`";
 
 /// Build the in-cage argv for an attach. With no command this is the interactive shell reading the
 /// in-cage rc (mise activation + the `(sbx-<slug>)` prompt), exactly like an interactive `sbx run`. With a
@@ -247,7 +269,9 @@ fn supervise_attach(
     cage: crate::sandbox::attach::CageHandle,
     environ: &[u8],
     argv_owned: &[CString],
+    report: libc::c_int,
 ) -> io::Result<i32> {
+    let client = std::process::id() as libc::pid_t;
     // The baseline mandatory denylist — never a project's `[seccomp] allow` relaxation — so the
     // joined process is confined at least as tightly as the agent. Compiled before the fork.
     let filters =
@@ -281,6 +305,8 @@ fn supervise_attach(
                 crate::sandbox::attach::TtyMode::Pty(slave),
                 argv.as_ptr(),
                 envp.as_ptr(),
+                report,
+                client,
             )
         }
     };
@@ -300,7 +326,9 @@ fn run_attach_direct(
     cage: crate::sandbox::attach::CageHandle,
     environ: &[u8],
     argv_owned: &[CString],
+    report: libc::c_int,
 ) -> io::Result<i32> {
+    let client = std::process::id() as libc::pid_t;
     // The same baseline denylist the pty path installs — the command is confined at least as
     // tightly as the agent, never a project's `[seccomp] allow` relaxation. Compiled before the fork.
     let filters =
@@ -334,6 +362,8 @@ fn run_attach_direct(
                 crate::sandbox::attach::TtyMode::Inherit,
                 argv.as_ptr(),
                 envp.as_ptr(),
+                report,
+                client,
             );
         }
     }
@@ -341,8 +371,9 @@ fn run_attach_direct(
     // Parent: the child holds its own copy of the cage handle across the fork, so drop ours.
     drop(cage);
     // Reap the child (the `enter_and_exec` intermediary), which has already normalized its
-    // grandchild's exit into a plain status (`128 + signo` for a signal death, `126`/`127` on a
-    // setup failure), so `WEXITSTATUS` alone carries the command's exit code.
+    // grandchild's exit into a plain status (`128 + signo` for a signal death, `125` for a step of
+    // the join that failed, `127` for a program the cage does not have), so `WEXITSTATUS` alone
+    // carries the command's exit code.
     let mut status: libc::c_int = 0;
     loop {
         // SAFETY: `child` is the pid `fork` returned and this loop is its only reaper, so the

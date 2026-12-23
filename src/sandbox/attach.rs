@@ -42,7 +42,14 @@
 //!   owns leaves the flag as it was. [`enter_and_exec`] clears it before the join, the fork hands
 //!   it on, and the `execve` sets it again for the command, which holds nothing of the host's.
 //!
-//! Three residuals, all named and accepted:
+//! Four residuals, all named and accepted:
+//! - **the session's own filter is not entered.** `[proc] mode = "enforce"`/`"ask"` and `[fs] scan`
+//!   are one seccomp user-notification filter, which the shim installs around the agent's command
+//!   and which only `fork` and `exec` hand on. The process entering is born outside that tree, and
+//!   the filter's listener belongs to the supervisor of the session, so what the joined command runs
+//!   and opens is neither decided nor recorded there. The join says so where the session has one
+//!   ([`under_a_filter`]). The mounts `[fs] deny` and `readonly` are made of hold, since the join is
+//!   into the cage's mount namespace.
 //! - **cgroup resource limits are not shared.** `setns(CLONE_NEWCGROUP)` joins the cgroup
 //!   *namespace* (the `/proc/self/cgroup` view) but not the cage's cgroup *membership*, so the
 //!   attached process runs in `sbx session attach`'s own scope, outside the cage's `MemoryMax`/`TasksMax`.
@@ -319,17 +326,37 @@ fn in_session_cage(pid: u32, project: &Path) -> bool {
     project_inside(pid, project).is_some_and(|inside| inside == (host.dev(), host.ino()))
 }
 
-/// The device and inode of the directory at `project` inside `pid`'s own root, resolved without
+/// Whether the session `pid` belongs to runs its command under the filter of `[proc]` or `[fs]
+/// scan`, which a joined command does not enter (module header). The mark is the shim the launch
+/// mounts for that filter and for nothing else, read-only and in a directory of sbx's own, so the
+/// cage can neither add it nor take it away.
+pub(super) fn under_a_filter(pid: u32) -> bool {
+    let shim = Path::new(super::proc_enforce::SHIM_CAGE_PATH);
+    let (Some(dir), Some(name)) = (shim.parent(), shim.file_name()) else {
+        return false;
+    };
+    dir_inside(pid, dir).is_some_and(|dir| lstat_at(&dir, name).is_ok())
+}
+
+/// The device and inode of the directory at `project` inside `pid`'s own root ([`dir_inside`]).
+fn project_inside(pid: u32, project: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::File::from(dir_inside(pid, project)?)
+        .metadata()
+        .ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+/// The directory at `path` inside `pid`'s own root, resolved without
 /// leaving that root: `openat2` with `RESOLVE_IN_ROOT` reads `..` and an absolute link as that
 /// root's, which is how the process itself would read them, and refuses the `/proc` links that
 /// jump elsewhere. A kernel without `openat2` (before 5.6) has the path walked one component at a
 /// time instead, and any link on it refused. `None` when the path is not there, not a directory,
 /// or cannot be read.
-fn project_inside(pid: u32, project: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt as _;
+fn dir_inside(pid: u32, path: &Path) -> Option<OwnedFd> {
     const DIR: libc::c_int = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
     let root = open_dir_path(Path::new(&format!("/proc/{pid}/root"))).ok()?;
-    let components: Vec<&std::ffi::OsStr> = project
+    let components: Vec<&std::ffi::OsStr> = path
         .components()
         .filter_map(|c| match c {
             Component::Normal(name) => Some(name),
@@ -340,13 +367,11 @@ fn project_inside(pid: u32, project: &Path) -> Option<(u64, u64)> {
         true => PathBuf::from("."),
         false => components.iter().collect(),
     };
-    let dir = match open_in_root(&root, &relative, DIR) {
-        Ok(dir) => dir,
-        Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => walk_without_links(root, &components)?,
-        Err(_) => return None,
-    };
-    let meta = std::fs::File::from(dir).metadata().ok()?;
-    Some((meta.dev(), meta.ino()))
+    match open_in_root(&root, &relative, DIR) {
+        Ok(dir) => Some(dir),
+        Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => walk_without_links(root, &components),
+        Err(_) => None,
+    }
 }
 
 /// The directory at `path`, opened `O_PATH` as a root to resolve beneath ([`open_in_root`]).
@@ -610,6 +635,134 @@ fn descendants(root: u32, parents: &BTreeMap<u32, u32>) -> Vec<u32> {
     out
 }
 
+/// A step of the join. One that fails ends the attach with `125` before anything of the cage's has
+/// run, and is what the process that failed reports ([`refuse`]), since that code can also be the
+/// joined command's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Step {
+    Undumpable,
+    Join,
+    Tie,
+    Fork,
+    Terminal,
+    Session,
+    Privileges,
+    Capabilities,
+    Seccomp,
+}
+
+impl Step {
+    const ALL: [Step; 9] = [
+        Step::Undumpable,
+        Step::Join,
+        Step::Tie,
+        Step::Fork,
+        Step::Terminal,
+        Step::Session,
+        Step::Privileges,
+        Step::Capabilities,
+        Step::Seccomp,
+    ];
+
+    /// What could not be done, to follow "cannot".
+    fn attempted(self) -> &'static str {
+        match self {
+            Step::Undumpable => "hide the joining process from the cage",
+            Step::Join => "join the cage's namespaces",
+            Step::Tie => "tie the command to this process",
+            Step::Fork => "start a process in the cage",
+            Step::Terminal => "give the command its terminal",
+            Step::Session => "leave this terminal's session",
+            Step::Privileges => "set `no_new_privs`",
+            Step::Capabilities => "drop the capabilities the join gave",
+            Step::Seccomp => "install the cage's seccomp filter",
+        }
+    }
+}
+
+/// The pipe a join that fails says why on. Both ends are close-on-exec, so the command the join ends
+/// in holds neither.
+pub(super) struct JoinReport {
+    read: std::fs::File,
+    write: OwnedFd,
+}
+
+impl JoinReport {
+    pub(super) fn new() -> io::Result<Self> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `pipe2` fills the two-element array. Non-blocking, so reading a pipe a process
+        // still holds open answers "nothing" rather than waiting for it.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the two descriptors `pipe2` just returned, each owned once from here on.
+        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        Ok(Self {
+            read: read.into(),
+            write,
+        })
+    }
+
+    /// The end the joining processes write, for [`enter_and_exec`].
+    pub(super) fn write_end(&self) -> libc::c_int {
+        self.write.as_raw_fd()
+    }
+
+    /// Which step failed and why, once the join has ended; `None` when every step was taken, and the
+    /// exit code is the command's.
+    pub(super) fn failure(mut self) -> Option<String> {
+        use std::io::Read as _;
+        let mut said = [0u8; REPORT_LEN];
+        self.read.read_exact(&mut said).ok()?;
+        failure_text(said)
+    }
+}
+
+/// A report: the step, then the errno, in the byte order of the machine both ends run on.
+const REPORT_LEN: usize = 1 + std::mem::size_of::<libc::c_int>();
+
+/// A report in words, or `None` for one that names no step.
+fn failure_text(said: [u8; REPORT_LEN]) -> Option<String> {
+    let step = Step::ALL.into_iter().find(|step| *step as u8 == said[0])?;
+    let errno = libc::c_int::from_ne_bytes(said[1..].try_into().ok()?);
+    Some(format!(
+        "cannot {}: {}",
+        step.attempted(),
+        io::Error::from_raw_os_error(errno)
+    ))
+}
+
+/// End the join at `step`, saying so on `report` with the errno the failed call left.
+///
+/// # Safety
+///
+/// Async-signal-safe: one `write` of a stack buffer, then `_exit`.
+unsafe fn refuse(report: libc::c_int, step: Step) -> ! {
+    // SAFETY: `errno` is this thread's own; the write reads a live stack buffer of the length given,
+    // and a report that cannot be written leaves the exit code to speak alone.
+    unsafe {
+        let errno = (*libc::__errno_location()).to_ne_bytes();
+        let said = [step as u8, errno[0], errno[1], errno[2], errno[3]];
+        libc::write(report, said.as_ptr().cast(), said.len());
+        libc::_exit(125)
+    }
+}
+
+/// Have the calling process killed when its parent ends, and report whether that parent, whose pid
+/// was `parent`, is still there. Set after the join, whose change of credentials clears it.
+///
+/// # Safety
+///
+/// Async-signal-safe: raw syscalls only.
+unsafe fn dies_with(parent: libc::pid_t) -> bool {
+    // SAFETY: two raw syscalls with integer arguments.
+    unsafe {
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) == 0
+            && libc::getppid() == parent
+    }
+}
+
 /// Enter the cage's namespaces and `exec` the confined shell. Called between `fork` and
 /// `exec` in the pty supervisor's child; **never returns** (execs the shell in a
 /// grandchild, then `_exit`s with its status, or `_exit`s on any failure).
@@ -619,13 +772,16 @@ fn descendants(root: u32, parents: &BTreeMap<u32, u32>) -> Vec<u32> {
 /// Async-signal-safe: after the `fork` inside, only raw syscalls and the prebuilt
 /// `filters`/`argv`/`envp` are touched — no allocation, no locks. `tty` selects the
 /// controlling-terminal setup ([`TtyMode`]); `argv`/`envp` are NUL-terminated C string
-/// arrays that outlive the call.
+/// arrays that outlive the call. `report` is [`JoinReport::write_end`], and `client` the pid of the
+/// process that forked this one.
 pub(super) unsafe fn enter_and_exec(
     cage: &CageHandle,
     filters: &[Vec<u8>],
     tty: TtyMode,
     argv: *const *const libc::c_char,
     envp: *const *const libc::c_char,
+    report: libc::c_int,
+    client: libc::pid_t,
 ) -> ! {
     // SAFETY: the caller upholds this function's own contract above — it runs in a freshly forked
     // child that will `exec` — so every call below is a raw syscall on state prepared before the
@@ -637,7 +793,7 @@ pub(super) unsafe fn enter_and_exec(
         // name in the cage's pid namespace; the `execve` at the end sets the flag again for the
         // command alone.
         if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
-            libc::_exit(125);
+            refuse(report, Step::Undumpable);
         }
         // One atomic join of every cage namespace we do not already share — *including* the
         // user namespace — through the pidfd. The kernel orders the user-namespace entry
@@ -650,8 +806,21 @@ pub(super) unsafe fn enter_and_exec(
             // refuses that single join) would fail the whole call; retry without it — the
             // cgroup namespace only changes a cosmetic `/proc/self/cgroup` view.
             if libc::setns(pidfd, mask & !libc::CLONE_NEWCGROUP) != 0 {
-                libc::_exit(125);
+                refuse(report, Step::Join);
             }
+        }
+        // A command with no terminal of its own ends with the `sbx session attach` that ran it. On a
+        // pty the hangup does that, and leaves the shell the time to end as it wants; with inherited
+        // stdio the command is in a session of its own, where neither a Ctrl+C in the terminal nor a
+        // signal sent to sbx reaches it, so each of the two processes is tied to the one above it.
+        // `alive` is how the second knows the first is still there: it is in another pid namespace,
+        // where `getppid` answers 0 whatever became of it. Its write end is held by this process
+        // alone, so the read end hangs up when this process is gone.
+        let mut alive = [-1 as libc::c_int; 2];
+        if matches!(tty, TtyMode::Inherit)
+            && (!dies_with(client) || libc::pipe2(alive.as_mut_ptr(), libc::O_CLOEXEC) != 0)
+        {
+            refuse(report, Step::Tie);
         }
         // Fork so the shell runs *in* the cage's pid namespace (a `setns` into a pid
         // namespace only moves the caller's future children into it).
@@ -661,10 +830,10 @@ pub(super) unsafe fn enter_and_exec(
         // different case and take a different answer.
         let child = libc::fork();
         if child < 0 {
-            libc::_exit(125);
+            refuse(report, Step::Fork);
         }
         if child == 0 {
-            confine_and_exec(filters, tty, argv, envp);
+            confine_and_exec(filters, tty, argv, envp, report, alive);
         }
         // The shell's parent stays inside the cage's mount/net/ipc/uts namespaces, holding
         // everything the `setns` granted, for as long as the attach lasts — so empty its
@@ -674,7 +843,7 @@ pub(super) unsafe fn enter_and_exec(
         // that exits would orphan a live shell inside the cage.
         if !drop_all_capabilities() {
             libc::kill(child, libc::SIGKILL);
-            libc::_exit(125);
+            refuse(report, Step::Capabilities);
         }
         // Parent of the shell: reap it and mirror its exit status up to the pty supervisor.
         //
@@ -711,6 +880,8 @@ unsafe fn confine_and_exec(
     tty: TtyMode,
     argv: *const *const libc::c_char,
     envp: *const *const libc::c_char,
+    report: libc::c_int,
+    alive: [libc::c_int; 2],
 ) -> ! {
     // SAFETY: the caller upholds this function's contract above — this is the process that will
     // `exec`, after the pid-namespace fork — so only raw syscalls run here. `argv` and `envp` are
@@ -731,7 +902,7 @@ unsafe fn confine_and_exec(
             // same `login_tty` the an interactive `sbx run` supervisor uses, so job control works inside.
             TtyMode::Pty(slave) => {
                 if libc::login_tty(slave) != 0 {
-                    libc::_exit(125);
+                    refuse(report, Step::Terminal);
                 }
             }
             // A non-interactive command: keep sbx's own stdin/stdout/stderr so bytes pass through
@@ -753,7 +924,7 @@ unsafe fn confine_and_exec(
             // this respect.
             TtyMode::Inherit => {
                 if libc::setsid() < 0 {
-                    libc::_exit(125);
+                    refuse(report, Step::Session);
                 }
             }
         }
@@ -763,7 +934,7 @@ unsafe fn confine_and_exec(
         // Re-apply the cage confinement — NONE of it survived `setns`. `no_new_privs`
         // before seccomp: an unprivileged filter install requires it.
         if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-            libc::_exit(125);
+            refuse(report, Step::Privileges);
         }
         // Empty every capability set. The `setns` into the cage's user namespace granted this
         // process a full permitted, effective and bounding set there, and `no_new_privs` does not
@@ -780,7 +951,7 @@ unsafe fn confine_and_exec(
             if libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0) != 0
                 && *libc::__errno_location() != libc::EINVAL
             {
-                libc::_exit(125);
+                refuse(report, Step::Capabilities);
             }
             cap += 1;
         }
@@ -792,15 +963,31 @@ unsafe fn confine_and_exec(
             0,
         ) != 0
         {
-            libc::_exit(125);
+            refuse(report, Step::Capabilities);
         }
         if !drop_all_capabilities() {
-            libc::_exit(125);
+            refuse(report, Step::Capabilities);
+        }
+        // Tied to the process above ([`enter_and_exec`]), after the last change of credentials. The
+        // order closes the gap: a parent that ended before the call sends nothing, and has already
+        // hung up `alive`.
+        if matches!(tty, TtyMode::Inherit) {
+            libc::close(alive[1]);
+            let mut parent = libc::pollfd {
+                fd: alive[0],
+                events: 0,
+                revents: 0,
+            };
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0
+                || libc::poll(&mut parent, 1, 0) != 0
+            {
+                refuse(report, Step::Tie);
+            }
         }
         // The seccomp denylist — the other re-application the confinement rests on: this refuses
         // the mount/namespace/ptrace family the confined agent cannot call.
         if !super::seccomp::install_filters(filters) {
-            libc::_exit(125);
+            refuse(report, Step::Seccomp);
         }
         libc::execve(*argv, argv, envp);
         // Only reached if execve failed (e.g. the cage's /bin/bash is gone).
@@ -1358,6 +1545,47 @@ mod tests {
             source.contains("libc::login_tty(slave)"),
             "and the pty arm still takes its own controlling terminal"
         );
+    }
+
+    /// What a failed step reports is said with its cause, and a report that names no step says
+    /// nothing. The step travels as its number, so each number is one step's alone.
+    #[test]
+    fn a_failed_step_is_named_with_its_cause() {
+        let said = |step: u8, errno: libc::c_int| {
+            let mut said = [step; REPORT_LEN];
+            said[1..].copy_from_slice(&errno.to_ne_bytes());
+            failure_text(said)
+        };
+        let join = said(Step::Join as u8, libc::EPERM).expect("a step");
+        assert!(
+            join.starts_with("cannot join the cage's namespaces: ") && join.contains("os error 1"),
+            "{join}"
+        );
+        let all: std::collections::BTreeSet<_> = Step::ALL
+            .into_iter()
+            .map(|step| said(step as u8, libc::EPERM).expect("every step has its text"))
+            .collect();
+        assert_eq!(all.len(), Step::ALL.len());
+        assert_eq!(said(u8::MAX, libc::EPERM), None);
+
+        let report = JoinReport::new().expect("a pipe");
+        assert_eq!(report.failure(), None, "a join that took every step");
+        let report = JoinReport::new().expect("a pipe");
+        // SAFETY: a child that only writes the report and exits, reaped below.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            // SAFETY: the forked child: one failed call to set `errno`, then the report.
+            unsafe {
+                libc::close(-1);
+                refuse(report.write_end(), Step::Seccomp)
+            }
+        }
+        let mut status = 0;
+        // SAFETY: this process's own child, reaped once.
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        assert_eq!(libc::WEXITSTATUS(status), 125);
+        let why = report.failure().expect("what the child reported");
+        assert!(why.contains("seccomp filter: Bad file descriptor"), "{why}");
     }
 
     /// The process the join puts in the cage is not dumpable before the join, so the cage cannot

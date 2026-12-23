@@ -262,6 +262,78 @@ fn attach_to_a_running_app_lands_in_the_apps_isolated_home() {
     }
 }
 
+/// A command attached without a terminal ends with the `sbx session attach` that ran it, however
+/// that one is stopped: it is in a session of its own, which no signal sent to sbx reaches. And a
+/// session with `[proc]` rules has its attach say that they do not cover what it runs.
+#[test]
+fn an_attached_command_ends_with_its_client_and_is_told_what_does_not_cover_it() {
+    let (project, data) = (TmpDir::prefixed("a", "tie"), TmpDir::prefixed("a", "data"));
+    probe_or_skip!(
+        "attach without a terminal",
+        sandbox_probe(project.path(), data.path())
+    );
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let agent = |config: &str, secs: &str| {
+        let child = sbx()
+            .args(["run", "--config", config, "--", "sleep", secs])
+            .current_dir(project.path())
+            .env("XDG_DATA_HOME", data.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the session");
+        let child = Reaped(child);
+        wait_for_session(data.path(), child.0.id(), deadline).expect("the session registers");
+        assert!(
+            common::procs::wait_until(deadline, || common::procs::any_sleeping_for(secs)),
+            "the agent runs"
+        );
+        child
+    };
+    let attach = |pid: u32, command: &[&str]| {
+        let mut sbx = sbx();
+        sbx.args(["session", "attach", &pid.to_string(), "--"])
+            .args(command)
+            .env("XDG_DATA_HOME", data.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        sbx
+    };
+
+    let plain = agent("network = \"none\"", "31617");
+    let mut client = attach(plain.0.id(), &["sleep", "31618"])
+        .spawn()
+        .expect("spawn the attach");
+    let started = common::procs::wait_until(deadline, || common::procs::any_sleeping_for("31618"));
+    // SAFETY: the client this test spawned and has not reaped.
+    unsafe { libc::kill(client.id() as libc::pid_t, libc::SIGTERM) };
+    let _ = client.wait();
+    let soon = Instant::now() + Duration::from_secs(10);
+    let ended = common::procs::wait_until(soon, || !common::procs::any_sleeping_for("31618"));
+    common::procs::kill_sleeping_for("31618");
+    assert!(started && ended, "started {started}, ended {ended}");
+    let said = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
+    let quiet = attach(plain.0.id(), &["true"]).output().expect("attach");
+    assert!(
+        quiet.status.success() && !said(&quiet).contains("[proc]"),
+        "no rule to be outside of: {}",
+        said(&quiet)
+    );
+
+    let filtered = agent(
+        "network = \"none\"\nproc = { mode = \"enforce\", deny = [\"uname\"] }",
+        "31619",
+    );
+    let warned = attach(filtered.0.id(), &["true"]).output().expect("attach");
+    assert!(
+        warned.status.success() && said(&warned).contains("not what you run here"),
+        "the rules it is outside of are named: {}",
+        said(&warned)
+    );
+}
+
 /// The prompt a cage whose user is root prints counts as a prompt.
 ///
 /// The two transcripts are real: the first is what a hosted runner produced when this suite's

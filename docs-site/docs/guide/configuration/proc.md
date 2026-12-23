@@ -46,7 +46,9 @@ gap), and `sbx proc logs` shows each spawn with its verdict.
 The gate covers the whole process **tree**, not just the command sbx starts: the filter is inherited
 across `fork` **and** `exec`, so a program an allowed one runs, and one *that* runs in turn, traps
 the same supervisor. A rule therefore reads as *"this may run in this cage"*, at any depth, rather
-than *"the agent may run this"*.
+than *"the agent may run this"*. What you run yourself with
+[`sbx session attach`](../cli/session#attach) is born outside that tree and is not under the gate;
+`attach` says so.
 
 ## Rule grammar
 
