@@ -100,6 +100,13 @@ const SYS_KEXEC_FILE_LOAD: i64 = 294;
 #[cfg(target_arch = "x86_64")]
 const SYS_KEXEC_FILE_LOAD: i64 = libc::SYS_kexec_file_load;
 
+/// `open_tree_attr`, whose number this has to spell out: the `libc` crate defines the constant for
+/// neither architecture sbx builds for. It is the same on both, the call being one of those numbered
+/// alike everywhere.
+///
+/// It does in one call what `open_tree` and `mount_setattr` do in two, so it belongs with them.
+const SYS_OPEN_TREE_ATTR: i64 = 467;
+
 /// `clone`/`unshare` flag for a new user namespace.
 const CLONE_NEWUSER: u64 = 0x1000_0000;
 /// `clone`/`unshare` flag for a new mount namespace.
@@ -251,6 +258,7 @@ fn enosys_named() -> Vec<(&'static str, i64)> {
     vec![
         ("clone3", libc::SYS_clone3),
         ("open_tree", libc::SYS_open_tree),
+        ("open_tree_attr", SYS_OPEN_TREE_ATTR),
         ("move_mount", libc::SYS_move_mount),
         ("fsopen", libc::SYS_fsopen),
         ("fsconfig", libc::SYS_fsconfig),
@@ -1089,6 +1097,7 @@ mod tests {
             libc::SYS_move_mount,
             libc::SYS_open_tree,
             libc::SYS_mount_setattr,
+            467, // `open_tree_attr`, on x86_64 and on aarch64
         ] {
             assert!(m.contains_key(&nr), "ENOSYS set is missing syscall {nr}");
         }

@@ -166,8 +166,8 @@ A second filter returns `ENOSYS` (rather than `EPERM`) for:
   `EPERM` it would not, and **all process creation would break**. Returning
   `ENOSYS` both closes the arg-filter bypass (`clone3` could set the namespace flags
   the `clone` filter watches) and preserves `fork`.
-- **the new mount API**: `open_tree`, `move_mount`, `fsopen`, `fsconfig`,
-  `fsmount`, `fspick`, `mount_setattr`.
+- **the new mount API**: `open_tree`, `open_tree_attr`, `move_mount`, `fsopen`,
+  `fsconfig`, `fsmount`, `fspick`, `mount_setattr`.
 
 ### Why the mount / namespace block matters
 
