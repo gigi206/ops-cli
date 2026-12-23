@@ -168,8 +168,16 @@ fn detached_child(
         crate::diag::error("sbx: cannot hand the detached session's output to its log file.");
         fail_detached(write_fd, guard);
     }
-    // Ready: tell the parent, and drop the pipe.
-    signal_detach_ready(write_fd, recorded);
+    // Ready: tell the parent, and drop the pipe. A parent that is gone was interrupted while the
+    // launch was being prepared, which this daemon, in a session of its own since the start, was
+    // not: the command is not run, as it would not be in the foreground. Said in the session log,
+    // which is where the streams now go.
+    if !signal_detach_ready(write_fd, recorded) {
+        crate::diag::error(
+            "sbx: the launch was interrupted before its session started, so its command was not run.",
+        );
+        fail_detached(write_fd, guard);
+    }
     // SAFETY: the readiness byte has been written and this daemon has been the write end's only
     // owner since the fork, so this is its single close.
     unsafe { libc::close(write_fd) };
@@ -238,13 +246,15 @@ fn detach_parent(
     data_dir: &Path,
     label: &str,
 ) -> ExitCode {
-    // A `File` over the owned read end: its `read` retries `EINTR`, and dropping it closes the fd.
+    // A `File` over the owned read end: dropping it closes the fd.
     // SAFETY: `read_fd` is a fresh fd we own and do not use elsewhere.
     let mut pipe = unsafe { File::from_raw_fd(read_fd) };
     let mut byte = [0u8; 1];
     use std::io::Read;
-    let read = pipe.read(&mut byte);
-    if let Some(recorded) = readiness(matches!(read, Ok(1)).then_some(byte[0])) {
+    // `read_exact`, which goes on after `EINTR` where `read` returns it: an interrupted read taken
+    // for a failed start would wait below for a daemon that is running.
+    let read = pipe.read_exact(&mut byte);
+    if let Some(recorded) = readiness(read.is_ok().then_some(byte[0])) {
         let log = detach_log_path(data_dir, child as u32);
         crate::diag::error(&started_announcement(label, child, &log));
         crate::diag::hint(&started_hint(child, recorded));
@@ -598,16 +608,19 @@ fn fail_detached(write_fd: libc::c_int, guard: Option<LaunchGuard>) -> ! {
 }
 
 /// Write the readiness byte to the pipe ([`ready_byte`], which tells the parent whether the session
-/// was `recorded`). A failed write does not stop this daemon, so the session runs whatever the
-/// parent concludes. One byte into a fresh pipe nothing else writes fails only when the reading end
-/// is gone (`EPIPE`), that is when the parent is no longer there to conclude anything; a parent
-/// that were still reading would take the closed pipe for a failure to start, say so, and wait for
-/// this daemon, which is to say for the session to end.
-fn signal_detach_ready(write_fd: libc::c_int, recorded: bool) {
+/// was `recorded`), and answer whether it was. One byte into a fresh pipe nothing else writes fails
+/// only when the reading end is gone (`EPIPE`), that is when the parent is no longer there: a
+/// parent that were still reading would take the closed pipe for a failure to start and wait for
+/// this daemon, so a daemon the byte did not leave must end rather than run on.
+fn signal_detach_ready(write_fd: libc::c_int, recorded: bool) -> bool {
     let byte = [ready_byte(recorded)];
-    // SAFETY: writing one byte to a pipe end we own.
-    unsafe {
-        libc::write(write_fd, byte.as_ptr() as *const libc::c_void, 1);
+    loop {
+        // SAFETY: writing one byte to a pipe end we own.
+        let written = unsafe { libc::write(write_fd, byte.as_ptr() as *const libc::c_void, 1) };
+        if written < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return written == 1;
     }
 }
 

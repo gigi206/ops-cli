@@ -69,6 +69,9 @@ With no command, `sbx run` opens the project shell:
 
 `sbx run --detach` with no command is refused: a detached shell has no terminal.
 
+Interrupting a `--detach` launch (`Ctrl-C`) before it has announced its session cancels it: what it
+was preparing is finished, and the command is not run.
+
 ### Launch mode follows stdin
 
 - A **real terminal** on stdin (and not `--detach`) runs under a private controlling

@@ -442,13 +442,23 @@ fn the_daemon_writes_the_readiness_its_parent_reads() {
     use std::os::fd::AsRawFd as _;
     for recorded in [true, false] {
         let (mut read, write) = std::io::pipe().unwrap();
-        signal_detach_ready(write.as_raw_fd(), recorded);
+        assert!(signal_detach_ready(write.as_raw_fd(), recorded));
         drop(write);
         let mut written = Vec::new();
         read.read_to_end(&mut written).unwrap();
         assert_eq!(written.len(), 1, "one byte, for recorded = {recorded}");
         assert_eq!(readiness(written.first().copied()), Some(recorded));
     }
+}
+
+/// A daemon whose parent is gone learns it from the byte it cannot deliver, which is what stops it
+/// from running the command of a launch interrupted while it was being prepared.
+#[test]
+fn a_daemon_whose_parent_is_gone_is_not_ready() {
+    use std::os::fd::AsRawFd as _;
+    let (read, write) = std::io::pipe().unwrap();
+    drop(read);
+    assert!(!signal_detach_ready(write.as_raw_fd(), true));
 }
 
 /// What a detached launch says of its session log names the log's path, which is under the data
