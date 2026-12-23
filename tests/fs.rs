@@ -1082,6 +1082,59 @@ fn a_directory_above_a_bind_stays_in_place_in_a_real_cage() {
     assert_eq!(std::fs::read_to_string(inner.join("k")).unwrap(), "HOST");
 }
 
+/// A read-only bind inside a repository whose directories the launch holds, a linked worktree's
+/// main one, stays read-only in a real cage, as the files git reads there do.
+#[test]
+fn a_read_only_bind_in_a_held_repository_is_read_only_in_a_real_cage() {
+    let tree = BoundTree::new();
+    probe_or_skip!(
+        "a read-only bind in a held repository, in a real cage",
+        sandbox_probe(tree.project.path(), tree.data.path())
+    );
+    let Some(shared) = tree.shared() else {
+        skip_incapable!("the fixture root is under /tmp, which a bind cannot reach in the cage");
+        return;
+    };
+    let main = shared.join("main");
+    let root = tree.project.path().canonicalize().unwrap().join("feat");
+    std::fs::create_dir_all(main.join("ref")).unwrap();
+    std::fs::write(main.join("ref/k"), "HOST").unwrap();
+    let git = |args: &[&str]| {
+        common::git()
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(&main)
+            .output()
+    };
+    if git(&["init", "-q"]).is_err() {
+        skip_incapable!("git is not installed on this host");
+        return;
+    }
+    let add = ["worktree", "add", "-q", "--detach", root.to_str().unwrap()];
+    for args in [
+        &["commit", "-q", "--no-verify", "--allow-empty", "-m", "i"][..],
+        &add,
+    ] {
+        let out = git(args).unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+    let script = format!(
+        "cd {} || exit 1; \
+         (echo x > ref/k) 2>/dev/null && echo WROTE-BIND || echo REFUSED-BIND; \
+         (echo x > .git/config) 2>/dev/null && echo WROTE-CONFIG || echo REFUSED-CONFIG; \
+         mv .git .git.moved 2>/dev/null && echo MOVED || echo HELD; \
+         touch beside .git/beside && echo WROTE",
+        common::sh(&main)
+    );
+    let inner = main.join("ref");
+    let binds = [(shared.as_path(), true), (inner.as_path(), false)];
+    let out = tree.run(&root, &binds, &script);
+    for word in ["REFUSED-BIND", "REFUSED-CONFIG", "HELD", "WROTE\n"] {
+        assert!(out.contains(word), "expected {word}\n{out}");
+    }
+    assert_eq!(std::fs::read_to_string(inner.join("k")).unwrap(), "HOST");
+}
+
 /// A linked worktree's repository is carried like a `.git` directory inside a real cage. Without
 /// a bind, the directory a relative `core.hooksPath` names in the worktree refuses a write. With
 /// the main repository in a read-write bind, its hooks, its configuration and the worktree's

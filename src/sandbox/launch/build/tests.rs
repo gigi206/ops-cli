@@ -470,8 +470,27 @@ fn found_at<'m>(
     mounts.iter().rev().find(|m| path.starts_with(m.dest()))
 }
 
-/// The plan a launch lays for `fs_binds` and `pins` under a project at `home`: the project, the
-/// `[fs]` binds after it, and the pins that clear the masks laid in by [`binds::lay_pins`].
+/// Lay into `mounts`, in the order a launch does, the binds that close the `[fs]` `masks`, the
+/// control-plane `pins`, and the directories held in place: those above a mask, and the `parents`
+/// above the project and the config binds.
+fn lay_like_a_launch(
+    mounts: &mut Vec<crate::sandbox::spec::Mount>,
+    masks: &crate::sandbox::fsmask::Expanded,
+    fs_binds: &[binds::ExtraBind],
+    pins: Vec<binds::ExtraBind>,
+    parents: &[crate::config::Bind],
+) {
+    let closing = fs_binds.iter().filter(|b| !holds_above_a_mask(masks, b));
+    mounts.extend(closing.map(binds::ExtraBind::mount));
+    let pins = pins_clear_of_masks(pins, masks, fs_binds);
+    let unlaid = binds::lay_pins(mounts, &pins);
+    assert!(unlaid.is_empty(), "every pin has a cover: {unlaid:?}");
+    let _covered = binds::lay_pins(mounts, &parent_holds(parents, &pins, masks, fs_binds));
+}
+
+/// The plan a launch lays for `fs_binds` and `pins` under a project at `home`
+/// ([`lay_like_a_launch`]), the read-write ones among `fs_binds` being directories held above a
+/// mask.
 fn laid_under_home(
     home: &Path,
     fs_binds: &[binds::ExtraBind],
@@ -481,12 +500,12 @@ fn laid_under_home(
         src: home.to_path_buf(),
         dest: home.to_path_buf(),
     }];
-    mounts.extend(fs_binds.iter().map(binds::ExtraBind::mount));
-    let unlaid = binds::lay_pins(
-        &mut mounts,
-        &pins_clear_of_masks(pins, &crate::sandbox::fsmask::Expanded::default(), fs_binds),
-    );
-    assert!(unlaid.is_empty(), "every pin has a cover: {unlaid:?}");
+    let held = fs_binds.iter().filter(|b| b.writable);
+    let masks = crate::sandbox::fsmask::Expanded {
+        pins: held.map(|b| b.dest.clone()).collect(),
+        ..Default::default()
+    };
+    lay_like_a_launch(&mut mounts, &masks, fs_binds, pins, &[]);
     mounts
 }
 
@@ -678,12 +697,7 @@ fn a_control_plane_pin_above_an_fs_bind_leaves_it_in_place_inside_the_cage() {
             dest: home.clone(),
         },
     ];
-    mounts.extend(fs_binds.iter().map(binds::ExtraBind::mount));
-    let unlaid = binds::lay_pins(
-        &mut mounts,
-        &pins_clear_of_masks(pins, &expanded, &fs_binds),
-    );
-    assert!(unlaid.is_empty(), "every pin has a cover: {unlaid:?}");
+    lay_like_a_launch(&mut mounts, &expanded, &fs_binds, pins, &[]);
 
     let script = r#"cd "$1" || exit 9
 for f in .config/gh/hosts.yml .local/share/sbx/sub/secret; do
@@ -831,12 +845,7 @@ fn a_mount_beneath_a_pin_keeps_its_effect_inside_the_cage() {
             dest: home.join(".config/agent.sock"),
         },
     ];
-    mounts.extend(fs_binds.iter().map(binds::ExtraBind::mount));
-    let unlaid = binds::lay_pins(
-        &mut mounts,
-        &pins_clear_of_masks(pins, &expanded, &fs_binds),
-    );
-    assert!(unlaid.is_empty(), "every pin has a cover: {unlaid:?}");
+    lay_like_a_launch(&mut mounts, &expanded, &fs_binds, pins, &[]);
 
     let script = r#"P="$1"; H="$2"; cd /
 if mv "$P/.git" "$P/.git.moved" 2>&1; then echo ".git moved"; mv "$P/.git.moved" "$P/.git"; else echo ".git held"; fi
@@ -878,6 +887,63 @@ echo end"#;
             stdout.lines().any(|l| l == line),
             "expected `{line}`:\n{stdout}\n{stderr}"
         );
+    }
+}
+
+/// Whatever a launch lays, each config bind the cage is told of is what it finds at that path, in
+/// its own mode: a directory held above a mask or above a bind is laid under the binds inside it.
+#[test]
+fn a_config_bind_is_what_the_cage_finds_at_its_path() {
+    let bind = |path: &str, writable: bool| crate::config::Bind {
+        path: path.into(),
+        writable,
+    };
+    let config = [
+        bind("/w", true),
+        bind("/w/main/ref", false),
+        bind("/w/main/.git/info", false),
+        bind("/w/a/b/keys", false),
+        bind("/w/a/b/keys/out", true),
+    ];
+    let project = bind("/p", true);
+    let masks = crate::sandbox::fsmask::Expanded {
+        pins: vec!["/w/main".into(), "/w/main/.git".into()],
+        ..Default::default()
+    };
+    let over_itself = |b: &crate::config::Bind| binds::ExtraBind {
+        src: b.path.clone(),
+        dest: b.path.clone(),
+        writable: b.writable,
+    };
+    let mask = binds::ExtraBind {
+        src: "/w/main/.git/config".into(),
+        dest: "/w/main/.git/config".into(),
+        writable: false,
+    };
+    let fs_binds: Vec<binds::ExtraBind> = masks
+        .pins
+        .iter()
+        .map(|dir| over_itself(&bind(dir.to_str().unwrap(), true)))
+        .chain([mask.clone()])
+        .collect();
+
+    let sources: Vec<crate::config::Bind> = config.iter().chain([&project]).cloned().collect();
+    let parents = crate::config::held_parents(&sources);
+    let mut mounts: Vec<_> = sources.iter().map(|b| over_itself(b).mount()).collect();
+    lay_like_a_launch(&mut mounts, &masks, &fs_binds, Vec::new(), &parents);
+
+    for b in &sources {
+        assert_eq!(
+            found_at(&mounts, &b.path),
+            Some(&over_itself(b).mount()),
+            "{} in {mounts:#?}",
+            b.path.display()
+        );
+    }
+    assert_eq!(found_at(&mounts, &mask.dest), Some(&mask.mount()));
+    for dir in ["/w/main", "/w/main/.git", "/w/a", "/w/a/b"] {
+        let held = over_itself(&bind(dir, true)).mount();
+        assert_eq!(found_at(&mounts, Path::new(dir)), Some(&held), "{dir}");
     }
 }
 

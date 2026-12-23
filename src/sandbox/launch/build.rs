@@ -149,9 +149,21 @@ fn pins_clear_of_masks(
         .collect()
 }
 
-/// The directories held above the project and the config binds ([`crate::config::held_parents`]), as
-/// binds to lay into the plan: those neither the `[fs]` masks nor the control-plane `pins` answer
-/// for already ([`pins_clear_of_masks`]).
+/// Whether `bind`, one of those that realise the `[fs]` `masks`, holds a directory above a mask in
+/// place rather than closing a path or reopening one.
+///
+/// Those are laid with the directories held above the project and the config binds
+/// ([`parent_holds`]), each right after the mount that covers it, and not with the masks at the end
+/// of the plan: read-write, one laid there would cover a config bind mounted inside it, and a
+/// read-only bind in the repository the masks hold would take writes.
+fn holds_above_a_mask(masks: &crate::sandbox::fsmask::Expanded, bind: &binds::ExtraBind) -> bool {
+    bind.writable && masks.pins.contains(&bind.dest)
+}
+
+/// The directories held in place, as binds to lay into the plan: those above the `[fs]` masks
+/// ([`holds_above_a_mask`]), then those above the project and the config binds
+/// ([`crate::config::held_parents`]) that neither the masks nor the control-plane `pins` answer for
+/// already ([`pins_clear_of_masks`]).
 fn parent_holds(
     parents: &[crate::config::Bind],
     pins: &[binds::ExtraBind],
@@ -165,7 +177,8 @@ fn parent_holds(
     });
     let mut holds = pins_clear_of_masks(over_itself.collect(), masks, fs_binds);
     holds.retain(|hold| !pins.contains(hold));
-    holds
+    let above_masks = fs_binds.iter().filter(|b| holds_above_a_mask(masks, b));
+    above_masks.cloned().chain(holds).collect()
 }
 
 /// Establish the mountpoint-chain pins that protect sbx's control plane: create each pin's host
@@ -2404,7 +2417,10 @@ fn stage_fs_masks(
             Ok(decoys) => {
                 fs_binds =
                     crate::sandbox::fsmask::agent_binds(&fs_masks, &decoys, project_writable);
-                extra_binds.extend(fs_binds.iter().cloned());
+                let masks = fs_binds
+                    .iter()
+                    .filter(|b| !holds_above_a_mask(&fs_masks, b));
+                extra_binds.extend(masks.cloned());
                 Some(decoys)
             }
             Err(e) => {

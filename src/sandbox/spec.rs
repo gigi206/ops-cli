@@ -415,7 +415,7 @@ impl SandboxSpec {
         }
     }
 
-    /// Hold in place the directories above the project and the config binds
+    /// Hold in place the directories above the `[fs]` masks, the project and the config binds
     /// ([`crate::config::held_parents`]), each laid after the mount that covers it
     /// ([`super::binds::lay_pins`]).
     ///
