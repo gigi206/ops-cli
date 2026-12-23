@@ -481,7 +481,9 @@ fn limits_section(limits: &[String]) -> String {
     for prop in limits {
         out.push_str(&format!("- {}{}\n", code(prop), limit_gloss(prop)));
     }
-    out.push_str(LIMITS_NOTE);
+    if limits.iter().any(|prop| prop.starts_with("Memory")) {
+        out.push_str(LIMITS_NOTE);
+    }
     out
 }
 
@@ -982,12 +984,25 @@ fn summary_paths(masks: &Expanded, binds: &[Bind], project: Option<&Path>) -> St
     if named.is_empty() && bound.is_empty() && others == 0 {
         return String::new();
     }
+    let reopened = masks.reopened.len();
     let mut out = String::from(SUMMARY_PATHS_HEAD);
     if !named.is_empty() {
         named.sort();
         out.push_str(&format!(
             "- read-only, relative to the project root: {}\n",
             named.join(", ")
+        ));
+    }
+    // Counted, since a submodule's name is the project's. Without it `.git/modules`, named above,
+    // reads as a submodule nothing can be committed in.
+    if reopened > 0 {
+        out.push_str(&format!(
+            "- writable again inside `.git/modules`: {}, so a commit in a submodule works\n",
+            counted(
+                reopened,
+                "submodule's repository",
+                "submodules' repositories"
+            )
         ));
     }
     if !bound.is_empty() {
@@ -1245,7 +1260,7 @@ const LIMITS_HEAD: &str = "\
 This cage runs inside a scope carrying these ceilings:\n\
 \n";
 
-/// The note that makes the listing usable, and the reason the section exists at all: the kernel
+/// The note that makes a memory ceiling usable, and the reason the section exists at all: the kernel
 /// interfaces a cage can read answer for the host, so the numbers a process would otherwise size
 /// its work on are the wrong ones.
 const LIMITS_NOTE: &str = "\
@@ -2609,6 +2624,35 @@ mod tests {
         assert!(
             summary.contains("read the full contract"),
             "the count carries its instruction:\n{summary}"
+        );
+    }
+
+    // A submodule's repository is writable inside the `.git/modules` the summary names, and a
+    // reader told only of the second would take a commit there for refused.
+    #[test]
+    fn the_summary_counts_the_repositories_reopened_in_a_read_only_directory() {
+        let (_tmp, root, mut masks) = hostile_project();
+        assert!(!summary_paths(&masks, &[], Some(&root)).contains("writable again"));
+        masks.reopened = vec![root.join(".git/modules/TICK")];
+        let one = summary_paths(&masks, &[], Some(&root));
+        assert!(
+            one.contains("writable again inside `.git/modules`: 1 submodule's repository,"),
+            "{one}"
+        );
+        assert!(!one.contains("TICK"), "the name is the project's:\n{one}");
+    }
+
+    // The note is about the memory ceiling, which a host may refuse while it takes the others.
+    #[test]
+    fn the_memory_note_goes_with_a_memory_ceiling() {
+        let section = |props: &[&str]| {
+            limits_section(&props.iter().map(|p| p.to_string()).collect::<Vec<_>>())
+        };
+        assert!(section(&["MemoryMax=90%"]).contains("/proc/meminfo"));
+        let tasks = section(&["TasksMax=16384"]);
+        assert!(
+            tasks.contains("TasksMax") && !tasks.contains("memory"),
+            "{tasks}"
         );
     }
 
