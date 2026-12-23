@@ -51,6 +51,7 @@
 //! invokes it never can.
 
 use super::binds::ExtraBind;
+use super::locks::locked;
 use super::spec::Mount;
 use crate::config::fspolicy::{FsPolicy, has_wildcard, matches_component};
 use crate::diag::{visible, visible_path};
@@ -3692,6 +3693,12 @@ impl NestedFound {
 }
 
 /// A look under way, shared by the threads that carry it.
+///
+/// Its lock is taken through [`locked`], which recovers from a panic that poisoned it, though what
+/// it guards shares the directories out rather than being kept for a reader. At worst a panic
+/// leaves a look that stops short and says so, [`NestedWalk::listed`] letting go last of what holds
+/// the look open. A lock that refused itself would panic the thread that waits for the look, which
+/// is the launch, or the report at the end of the session.
 struct NestedWalk {
     bound: NestedBound,
     ends: Instant,
@@ -3784,27 +3791,18 @@ impl NestedWalk {
     }
 
     /// Take in what listing `dir` gave.
+    ///
+    /// The count that holds the look open for `dir` goes down last: until then, the look is one
+    /// that has not finished, and stopping it says so.
     fn listed(&mut self, dir: PathBuf, cache: Option<usize>, listed: NestedDir) {
-        match cache {
-            Some(at) => {
-                self.caches[at].left += listed.below.len();
-                self.caches[at].left -= 1;
-                self.cached
-                    .extend(listed.below.into_iter().map(|below| (below, at)));
-            }
-            None => {
-                self.busy -= 1;
-                self.dirs.extend(listed.below);
-            }
-        }
         if let Some(id) = listed.cache {
             self.found.caches.insert(dir.clone(), id);
-            self.cached.push_back((dir.clone(), self.caches.len()));
             self.caches.push(NestedCache {
                 dir: dir.clone(),
                 id,
                 left: 1,
             });
+            self.cached.push_back((dir.clone(), self.caches.len() - 1));
         }
         if let Some(id) = listed.skipped {
             self.found.skipped.insert(dir.clone(), id);
@@ -3813,6 +3811,18 @@ impl NestedWalk {
             self.found.repos.insert(dir, repo);
         } else if listed.unlisted {
             self.found.unlisted.push(dir);
+        }
+        match cache {
+            Some(at) => {
+                self.caches[at].left += listed.below.len();
+                self.cached
+                    .extend(listed.below.into_iter().map(|below| (below, at)));
+                self.caches[at].left -= 1;
+            }
+            None => {
+                self.dirs.extend(listed.below);
+                self.busy -= 1;
+            }
         }
     }
 
@@ -4069,7 +4079,7 @@ impl NestedLook {
             self.list(&walk, launch.map(Arc::as_ref));
         }
         let (state, wake) = &*walk;
-        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = locked(state);
         while !state.over {
             let left = state.deadline().saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -4088,7 +4098,7 @@ impl NestedLook {
     /// List the directories of `walk` one after another, until none is left or its bound is met.
     fn list(&self, walk: &(Mutex<NestedWalk>, Condvar), launch: Option<&NestedFound>) {
         let (state, wake) = walk;
-        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = locked(state);
         while !state.over {
             let deadline = state.deadline();
             let step = state.next();
@@ -4106,7 +4116,7 @@ impl NestedLook {
             };
             drop(state);
             let listed = self.look_in(&dir, cache.is_some(), launch);
-            state = walk.0.lock().unwrap_or_else(PoisonError::into_inner);
+            state = locked(&walk.0);
             if state.over {
                 return;
             }
@@ -10368,6 +10378,44 @@ mod tests {
         let walk = walk.0.into_inner().unwrap();
         assert!(walk.over);
         walk.found
+    }
+
+    /// A panic under the lock of a look does not keep the other threads from finishing it, and one
+    /// that kept a directory from being taken in leaves a look that says it stopped.
+    #[test]
+    fn a_look_outlives_a_panic_under_its_lock() {
+        let tmp = TmpDir::new();
+        let root = project(&tmp).canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src/lib")).unwrap();
+        let watch = NestedWatch::start(root.clone(), Reach::of(&root, &[], None), false);
+        let after_a_panic = |under_the_lock: fn(&mut NestedWalk)| {
+            let walk = NestedWalk::at(&root, NESTED_AT_END);
+            let walk = (Mutex::new(walk), Condvar::new());
+            let panicked = std::thread::scope(|threads| {
+                let thread = threads.spawn(|| under_the_lock(&mut walk.0.lock().unwrap()));
+                thread.join().is_err()
+            });
+            assert!(panicked && walk.0.is_poisoned());
+            walk
+        };
+
+        let walk = after_a_panic(|_| panic!("a thread gives up before it takes a directory"));
+        watch.look.list(&walk, None);
+        let state = locked(&walk.0);
+        assert!(state.over && !state.found.stopped);
+        assert_eq!(state.found.walked, watch.launch.walked);
+
+        let walk = after_a_panic(|state| {
+            let NestedStep::List(dir, None) = state.next() else {
+                return;
+            };
+            // There is no cache at this place: taking the directory in panics on the way.
+            state.listed(dir, Some(0), NestedDir::default());
+        });
+        let mut state = locked(&walk.0);
+        assert!(matches!(state.next(), NestedStep::Wait));
+        state.stop();
+        assert!(state.found.stopped);
     }
 
     /// The directories tagged as a cache are looked through after all the others, so that one too

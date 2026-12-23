@@ -23,7 +23,7 @@
 //! rather than these helpers, and keep it: `proxy/pool.rs` and the resolution cache in `proxy/dns.rs`. Named rather than
 //! linked because both are private to the proxy, so a doc link from here would resolve to nothing.
 //!
-//! Seven sites recover on neither argument, and each says so where it lives, because a lock that
+//! Eight sites recover on neither argument, and each says so where it lives, because a lock that
 //! guards a decision rather than data owes that argument in full at its own definition and does not
 //! inherit one from here. `ProcOverlay` in `sandbox/proc_enforce/overlay.rs` and `ManualRules` in
 //! `sandbox/control` are the live `--session` exec and egress rule overlays: **live policy**, which
@@ -45,7 +45,10 @@
 //! panic would stop every later report and flush, panicking each connection thread that reports a
 //! request. The seventh is the set of launch directories in `launchdir.rs` (`LIVE_DIRS`): it
 //! decides whether a launch may take its directory, each mutation an insert or a remove, and a set
-//! that refused itself after a panic would panic every later launch of the process.
+//! that refused itself after a panic would panic every later launch of the process. The eighth is
+//! the look for nested repositories under way in `fsmask.rs` (`NestedWalk`): it shares out the
+//! directories still to list, a panic leaves it at worst short of its end, which it reports, and a
+//! look that refused itself would panic the launch waiting for it.
 //!
 //! The line between the two cases above is what the data is *for*, not what type it has. A record whose reader
 //! would act on it as if nothing had happened is the case to look at twice: recovery must not turn
