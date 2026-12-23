@@ -83,6 +83,104 @@ pub(crate) fn plugins_cmd(args: &[OsString]) -> ExitCode {
     }
 }
 
+/// What a caller of [`plugin_args`] asks of a plugin verb.
+#[derive(Clone, Copy)]
+pub(crate) enum Ask<'a> {
+    /// Install the plugin in a directory.
+    Install(&'a str),
+    /// Install a plugin a store lists.
+    Take {
+        store: &'a str,
+        plugin: &'a str,
+    },
+    Remove(&'a str),
+    /// Bring one plugin, or each, to the build its store lists.
+    Upgrade(Option<&'a str>),
+    /// Configure a store, or tell the key it ships when it is given nothing to trust it by.
+    AddStore {
+        name: &'a str,
+        url: &'a str,
+        trust: Anchor<'a>,
+    },
+    /// Fetch one store, or each, again.
+    UpdateStore(Option<&'a str>),
+    /// Confirm the key pinned for a store with one obtained elsewhere.
+    ConfirmKey {
+        store: &'a str,
+        key: &'a str,
+    },
+    RemoveStore(&'a str),
+}
+
+/// What a store is to be trusted by when it is added.
+#[derive(Clone, Copy)]
+pub(crate) enum Anchor<'a> {
+    /// Nothing yet: the key it ships is shown, and nothing is configured.
+    None,
+    /// The key it ships.
+    Shipped,
+    /// A key obtained elsewhere.
+    Key(&'a str),
+}
+
+/// The arguments of `sbx` that do what is asked, or what is wrong with a name, a path or a key in
+/// it.
+///
+/// A name is held to the rule of an install name and a key is written out, never read from a file:
+/// neither can be taken for an option or for a path. The verbs still judge what they are given.
+pub(crate) fn plugin_args(ask: Ask<'_>) -> Result<Vec<OsString>, String> {
+    let named = |name: &'_ str| plugins::validate_install_name(name).map(|()| name.to_string());
+    let written = |key: &str| {
+        let key = key.trim();
+        if key.starts_with('@') {
+            return Err("a key is given as its 64 hexadecimal characters".to_string());
+        }
+        stores::parse_pubkey_arg(key).map(|key| catalogue::to_hex(&key))
+    };
+    let mut line: Vec<String> = Vec::new();
+    match ask {
+        Ask::Install(dir) => {
+            if !Path::new(dir).is_absolute() {
+                return Err("the directory of a plugin is named by its full path".to_string());
+            }
+            line.extend(["install".into(), dir.into()]);
+        }
+        Ask::Take { store, plugin } => {
+            line.extend(["store".into(), "install".into()]);
+            line.extend([named(store)?, named(plugin)?]);
+        }
+        Ask::Remove(plugin) => line.extend(["rm".into(), named(plugin)?]),
+        Ask::Upgrade(plugin) => {
+            line.push("upgrade".into());
+            line.extend(plugin.map(named).transpose()?);
+        }
+        Ask::AddStore { name, url, trust } => {
+            stores::validate_url(url)?;
+            if url.starts_with('-') {
+                return Err("the store URL begins with a dash".to_string());
+            }
+            line.extend(["store".into(), "add".into(), "--name".into(), named(name)?]);
+            line.extend(["--url".into(), url.into()]);
+            match trust {
+                Anchor::None => {}
+                Anchor::Shipped => line.push("--trust".into()),
+                Anchor::Key(key) => line.extend(["--key".into(), written(key)?]),
+            }
+        }
+        Ask::UpdateStore(store) => {
+            line.extend(["store".into(), "update".into()]);
+            line.extend(store.map(named).transpose()?);
+        }
+        Ask::ConfirmKey { store, key } => {
+            line.extend(["store".into(), "verify".into(), named(store)?]);
+            line.extend(["--key".into(), written(key)?]);
+        }
+        Ask::RemoveStore(store) => line.extend(["store".into(), "rm".into(), named(store)?]),
+    }
+    let line = std::iter::once("plugins".into()).chain(line);
+    Ok(line.map(OsString::from).collect())
+}
+
 /// Resolve the registry of installed resolver plugins from the data directory, or report why it
 /// could not be located. Shared by `list` and `info`; the layout is returned alongside so a caller
 /// can also read each plugin's recorded origin, and the validation warnings so it can surface them
@@ -1053,15 +1151,18 @@ fn flag_value<'a>(
     })
 }
 
-/// `sbx plugins store add --name <n> --url <git-url> (--key <hex|@file> | --trust)`: configure a
-/// remote signed plugin store and fetch it for the first time. The repository is cloned, its
-/// catalogue verified, and the verified result cached under the data directory. A deliberate user
-/// act (an agent in the cage cannot run it). The store's trust anchor comes from exactly one of two
-/// mutually exclusive flags: `--key` pins a public key the user obtained out of band (the strong
-/// form), while `--trust` accepts the key the store ships on first use (weaker — no first-fetch
-/// authenticity; the pinned key's fingerprint is printed for out-of-band verification). One of the
-/// two is required: a store with no verifying key would be unsigned, refused fail-closed.
-fn plugins_store_add(args: &[OsString]) -> ExitCode {
+/// What `sbx plugins store add` is asked to configure. Neither a `key` nor `trust` asks for the key
+/// the store ships, and configures nothing.
+#[derive(Debug, PartialEq, Eq)]
+struct StoreAdd<'a> {
+    name: &'a str,
+    url: &'a str,
+    key: Option<&'a str>,
+    trust: bool,
+}
+
+/// What the arguments of `store add` ask for, or the usage exit having said what they do not.
+fn parse_store_add_args(args: &[OsString]) -> Result<StoreAdd<'_>, ExitCode> {
     const VERB: &str = "plugins store add";
     let usage = format!(
         "sbx: usage: {}",
@@ -1072,21 +1173,14 @@ fn plugins_store_add(args: &[OsString]) -> ExitCode {
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         match flag.to_str() {
-            Some("--name") => match flag_value(&mut it, VERB, "--name", "a store name", &usage) {
-                Ok(v) => name = Some(v),
-                Err(code) => return code,
-            },
-            Some("--url") => match flag_value(&mut it, VERB, "--url", "a URL", &usage) {
-                Ok(v) => url = Some(v),
-                Err(code) => return code,
-            },
+            Some("--name") => {
+                name = Some(flag_value(&mut it, VERB, "--name", "a store name", &usage)?)
+            }
+            Some("--url") => url = Some(flag_value(&mut it, VERB, "--url", "a URL", &usage)?),
             // A `--key` with nothing usable after it is a usage error, not the absence of the flag:
             // folded into `None` it would read as "no trust anchor given" and send the verb down the
             // staging-clone path, which fetches the store over the network before refusing.
-            Some("--key") => match flag_value(&mut it, VERB, "--key", KEY_VALUE, &usage) {
-                Ok(v) => key = Some(v),
-                Err(code) => return code,
-            },
+            Some("--key") => key = Some(flag_value(&mut it, VERB, "--key", KEY_VALUE, &usage)?),
             Some("--trust") => trust = true,
             other => {
                 diag::error(&format!(
@@ -1094,13 +1188,13 @@ fn plugins_store_add(args: &[OsString]) -> ExitCode {
                     diag::visible(other.unwrap_or("(non-UTF-8)"))
                 ));
                 errln!("{usage}");
-                return ExitCode::from(2);
+                return Err(ExitCode::from(2));
             }
         }
     }
     let (Some(name), Some(url)) = (name, url) else {
         errln!("{usage}");
-        return ExitCode::from(2);
+        return Err(ExitCode::from(2));
     };
 
     // The trust anchor is exactly one of --key (pin a known key) or --trust (accept the shipped one).
@@ -1109,8 +1203,34 @@ fn plugins_store_add(args: &[OsString]) -> ExitCode {
             "sbx: --key and --trust are mutually exclusive: --key pins a key you supply, \
              --trust accepts the key the store ships",
         );
-        return ExitCode::from(2);
+        return Err(ExitCode::from(2));
     }
+    Ok(StoreAdd {
+        name,
+        url,
+        key,
+        trust,
+    })
+}
+
+/// `sbx plugins store add --name <n> --url <git-url> (--key <hex|@file> | --trust)`: configure a
+/// remote signed plugin store and fetch it for the first time. The repository is cloned, its
+/// catalogue verified, and the verified result cached under the data directory. A deliberate user
+/// act (an agent in the cage cannot run it). The store's trust anchor comes from exactly one of two
+/// mutually exclusive flags: `--key` pins a public key the user obtained out of band (the strong
+/// form), while `--trust` accepts the key the store ships on first use (weaker — no first-fetch
+/// authenticity; the pinned key's fingerprint is printed for out-of-band verification). One of the
+/// two is required: a store with no verifying key would be unsigned, refused fail-closed.
+fn plugins_store_add(args: &[OsString]) -> ExitCode {
+    let StoreAdd {
+        name,
+        url,
+        key,
+        trust,
+    } = match parse_store_add_args(args) {
+        Ok(asked) => asked,
+        Err(code) => return code,
+    };
     let layout = match layout_or_fail() {
         Ok(l) => l,
         Err(code) => return code,
@@ -1661,15 +1781,9 @@ fn plugins_store_info(name: Option<&str>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `sbx plugins store verify <name> --key <hex|@file>`: confirm a configured store's pinned key
-/// against one obtained from a source the store does not control. It is the way out of the
-/// trust-on-first-use caution, which otherwise stands forever — a warning that can never be
-/// resolved is one a user stops reading.
-///
-/// It changes no enforcement: the pinned key is untouched, and a fetch verifies the catalogue
-/// against it either way. A mismatch is refused and changes nothing, and exits 1; a name that is
-/// not a configured store's exits 2, as an unknown name does everywhere. No fetch, no network.
-fn plugins_store_verify(args: &[OsString]) -> ExitCode {
+/// The store and the key the arguments of `store verify` name, or the usage exit having said what
+/// they do not.
+fn parse_store_verify_args(args: &[OsString]) -> Result<(&str, &str), ExitCode> {
     let usage = format!(
         "sbx: usage: {}",
         help::synopsis_of(&["plugins", "store", "verify"])
@@ -1679,10 +1793,13 @@ fn plugins_store_verify(args: &[OsString]) -> ExitCode {
     while let Some(tok) = it.next() {
         match tok.to_str() {
             Some("--key") => {
-                match flag_value(&mut it, "plugins store verify", "--key", KEY_VALUE, &usage) {
-                    Ok(v) => key = Some(v),
-                    Err(code) => return code,
-                }
+                key = Some(flag_value(
+                    &mut it,
+                    "plugins store verify",
+                    "--key",
+                    KEY_VALUE,
+                    &usage,
+                )?)
             }
             Some(other) if !other.starts_with('-') && name.is_none() => name = Some(other),
             other => {
@@ -1691,13 +1808,29 @@ fn plugins_store_verify(args: &[OsString]) -> ExitCode {
                     diag::visible(other.unwrap_or("(non-UTF-8)"))
                 ));
                 errln!("{usage}");
-                return ExitCode::from(2);
+                return Err(ExitCode::from(2));
             }
         }
     }
     let (Some(name), Some(key)) = (name, key) else {
         errln!("{usage}");
-        return ExitCode::from(2);
+        return Err(ExitCode::from(2));
+    };
+    Ok((name, key))
+}
+
+/// `sbx plugins store verify <name> --key <hex|@file>`: confirm a configured store's pinned key
+/// against one obtained from a source the store does not control. It is the way out of the
+/// trust-on-first-use caution, which otherwise stands forever — a warning that can never be
+/// resolved is one a user stops reading.
+///
+/// It changes no enforcement: the pinned key is untouched, and a fetch verifies the catalogue
+/// against it either way. A mismatch is refused and changes nothing, and exits 1; a name that is
+/// not a configured store's exits 2, as an unknown name does everywhere. No fetch, no network.
+fn plugins_store_verify(args: &[OsString]) -> ExitCode {
+    let (name, key) = match parse_store_verify_args(args) {
+        Ok(asked) => asked,
+        Err(code) => return code,
     };
     let layout = match layout_or_fail() {
         Ok(l) => l,
@@ -2216,17 +2349,9 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
     ExitCode::SUCCESS
 }
 
-/// `sbx plugins rm <name>...`: remove installed plugins by the name of their directory, which
-/// `list` shows as the plugin's own name, and names under the plugin where a tree placed by hand
-/// carries another ([`plugins::listed_removal`]). Host-level, like `install`; refuses an unsafe
-/// name or a directory that is not a plugin.
-///
-/// Several names may be given in one call, like `sbx app rm`. Each is removed independently, so one
-/// name failing (not installed, or a directory carrying no `plugin.toml`) leaves the others removed
-/// and only colours the exit code. Every name is validated *before* the first removal — a removal is
-/// destructive, so a typo at the end of the list must not cost the plugins before it — which is also
-/// what keeps an unsafe name away from the data directory it would be joined to.
-fn plugins_remove(args: &[OsString]) -> ExitCode {
+/// The plugins the arguments of `rm` name, each once, or the usage exit having said what they do
+/// not.
+fn parse_remove_args(args: &[OsString]) -> Result<Vec<&str>, ExitCode> {
     let mut names: Vec<&str> = Vec::new();
     for arg in args {
         match arg.to_str() {
@@ -2239,12 +2364,12 @@ fn plugins_remove(args: &[OsString]) -> ExitCode {
                     "sbx: usage: {}",
                     help::synopsis_of(&["plugins", "rm"])
                 ));
-                return ExitCode::from(2);
+                return Err(ExitCode::from(2));
             }
             Some(tok) => names.push(tok),
             None => {
                 diag::error("sbx: plugins rm: argument is not valid UTF-8");
-                return ExitCode::from(2);
+                return Err(ExitCode::from(2));
             }
         }
     }
@@ -2253,15 +2378,33 @@ fn plugins_remove(args: &[OsString]) -> ExitCode {
             "sbx: usage: {}",
             help::synopsis_of(&["plugins", "rm"])
         ));
-        return ExitCode::from(2);
+        return Err(ExitCode::from(2));
     }
     for name in &names {
         if let Err(why) = plugins::validate_install_name(name) {
             diag::error(&format!("sbx: cannot remove plugin: {why}"));
-            return ExitCode::from(2);
+            return Err(ExitCode::from(2));
         }
     }
     crate::cli::dedupe_names(&mut names);
+    Ok(names)
+}
+
+/// `sbx plugins rm <name>...`: remove installed plugins by the name of their directory, which
+/// `list` shows as the plugin's own name, and names under the plugin where a tree placed by hand
+/// carries another ([`plugins::listed_removal`]). Host-level, like `install`; refuses an unsafe
+/// name or a directory that is not a plugin.
+///
+/// Several names may be given in one call, like `sbx app rm`. Each is removed independently, so one
+/// name failing (not installed, or a directory carrying no `plugin.toml`) leaves the others removed
+/// and only colours the exit code. Every name is validated *before* the first removal — a removal is
+/// destructive, so a typo at the end of the list must not cost the plugins before it — which is also
+/// what keeps an unsafe name away from the data directory it would be joined to.
+fn plugins_remove(args: &[OsString]) -> ExitCode {
+    let names = match parse_remove_args(args) {
+        Ok(names) => names,
+        Err(code) => return code,
+    };
     let layout = match layout_or_fail() {
         Ok(l) => l,
         Err(code) => return code,
@@ -2362,18 +2505,9 @@ fn store_verdict(
     })
 }
 
-/// `sbx plugins upgrade [<name>] [--dry-run]`: replace installed plugins with what their store
-/// lists now. Bare, it considers every plugin installed from a store, like `store update`.
-///
-/// The decision is the **digest**, not the version string: the catalogue pins the tree it offers
-/// and the install recorded the tree it placed, so "you already have this" is a fact rather than a
-/// version comparison's guess — and a republish under an unchanged version is still seen.
-///
-/// The replacement keeps the installed plugin until the new tree is in place, so an upgrade that
-/// fails leaves what was there. That is the whole reason this is a verb and not documentation
-/// telling a user to `rm` and install again: `rm` deletes first, and a failure after it leaves
-/// nothing installed.
-fn plugins_upgrade(args: &[OsString]) -> ExitCode {
+/// The plugin the arguments of `upgrade` name and whether they ask for a dry run, or the usage exit
+/// having said what they do not.
+fn parse_upgrade_args(args: &[OsString]) -> Result<(Option<&str>, bool), ExitCode> {
     let mut name: Option<&str> = None;
     let mut dry_run = false;
     for a in args {
@@ -2389,10 +2523,29 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
                     "usage: {}",
                     help::synopsis_of(&["plugins", "upgrade"])
                 ));
-                return ExitCode::from(2);
+                return Err(ExitCode::from(2));
             }
         }
     }
+    Ok((name, dry_run))
+}
+
+/// `sbx plugins upgrade [<name>] [--dry-run]`: replace installed plugins with what their store
+/// lists now. Bare, it considers every plugin installed from a store, like `store update`.
+///
+/// The decision is the **digest**, not the version string: the catalogue pins the tree it offers
+/// and the install recorded the tree it placed, so "you already have this" is a fact rather than a
+/// version comparison's guess — and a republish under an unchanged version is still seen.
+///
+/// The replacement keeps the installed plugin until the new tree is in place, so an upgrade that
+/// fails leaves what was there. That is the whole reason this is a verb and not documentation
+/// telling a user to `rm` and install again: `rm` deletes first, and a failure after it leaves
+/// nothing installed.
+fn plugins_upgrade(args: &[OsString]) -> ExitCode {
+    let (name, dry_run) = match parse_upgrade_args(args) {
+        Ok(asked) => asked,
+        Err(code) => return code,
+    };
     let layout = match layout_or_fail() {
         Ok(l) => l,
         Err(code) => return code,
@@ -3683,6 +3836,117 @@ mod tests {
                 .marker(&plain()),
             "  [installed, disabled: scheme kp:// in conflict]"
         );
+    }
+
+    /// What is built for a verb, without the words that name it, once those are what is expected.
+    fn built(ask: Ask<'_>, verb: &[&str]) -> Vec<OsString> {
+        let line = plugin_args(ask).unwrap();
+        let (named, rest) = line.split_at(verb.len());
+        assert_eq!(named, verb);
+        rest.to_vec()
+    }
+
+    /// Each verb reads back from its own parser what was asked, so that nothing given can be taken
+    /// for something else.
+    #[test]
+    fn what_is_built_for_a_verb_is_what_its_parser_reads() {
+        const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let took = built(
+            Ask::Take {
+                store: "mine",
+                plugin: "kp",
+            },
+            &["plugins", "store", "install"],
+        );
+        assert_eq!(parse_store_install_args(&took), Ok(Some(("mine", "kp"))));
+        let removed = built(Ask::Remove("kp"), &["plugins", "rm"]);
+        assert_eq!(parse_remove_args(&removed), Ok(vec!["kp"]));
+        for plugin in [None, Some("kp")] {
+            let line = built(Ask::Upgrade(plugin), &["plugins", "upgrade"]);
+            assert_eq!(parse_upgrade_args(&line), Ok((plugin, false)));
+            let line = built(Ask::UpdateStore(plugin), &["plugins", "store", "update"]);
+            assert_eq!(parse_store_update_args(&line), Ok(plugin));
+        }
+        let (name, url) = ("mine", "https://example.org/x");
+        for (trust, key, shipped) in [
+            (Anchor::None, None, false),
+            (Anchor::Shipped, None, true),
+            (Anchor::Key(KEY), Some(KEY), false),
+            (Anchor::Key(&format!(" {KEY}\n")), Some(KEY), false),
+        ] {
+            let ask = Ask::AddStore { name, url, trust };
+            let line = built(ask, &["plugins", "store", "add"]);
+            let asked = StoreAdd {
+                name,
+                url,
+                key,
+                trust: shipped,
+            };
+            assert_eq!(parse_store_add_args(&line), Ok(asked));
+        }
+        let confirmed = built(
+            Ask::ConfirmKey {
+                store: "mine",
+                key: KEY,
+            },
+            &["plugins", "store", "verify"],
+        );
+        assert_eq!(parse_store_verify_args(&confirmed), Ok(("mine", KEY)));
+        assert_eq!(
+            built(Ask::RemoveStore("mine"), &["plugins", "store", "rm"]),
+            ["mine"]
+        );
+        assert_eq!(
+            built(Ask::Install("/work/kp"), &["plugins", "install"]),
+            ["/work/kp"]
+        );
+    }
+
+    #[test]
+    fn what_could_be_taken_for_an_option_or_a_file_builds_nothing() {
+        // A file that holds a key: were it read, the key would be taken.
+        let held = crate::testutil::TmpDir::new();
+        let file = held.join("key");
+        std::fs::write(&file, "00".repeat(32)).unwrap();
+        let named = format!("@{}", file.display());
+        assert!(stores::parse_pubkey_arg(&named).is_ok());
+        let add = |name, url, trust| plugin_args(Ask::AddStore { name, url, trust });
+        let url = "https://example.org/x";
+        let refused = [
+            plugin_args(Ask::Install("kp")),
+            plugin_args(Ask::Install("--json")),
+            plugin_args(Ask::Install("")),
+            plugin_args(Ask::Take {
+                store: "--mine",
+                plugin: "kp",
+            }),
+            plugin_args(Ask::Take {
+                store: "mine",
+                plugin: "-kp",
+            }),
+            plugin_args(Ask::Remove("--all")),
+            plugin_args(Ask::Remove("../kp")),
+            plugin_args(Ask::Remove("")),
+            plugin_args(Ask::Upgrade(Some("--dry-run"))),
+            plugin_args(Ask::UpdateStore(Some("-x"))),
+            plugin_args(Ask::RemoveStore("-x")),
+            add("--trust", url, Anchor::None),
+            add("mine", "--upload-pack=x", Anchor::None),
+            add("mine", "", Anchor::None),
+            add("mine", "https://x\ny", Anchor::None),
+            add("mine", url, Anchor::Key(&named)),
+            add("mine", url, Anchor::Key(&format!(" {named}"))),
+            add("mine", url, Anchor::Key("--trust")),
+            add("mine", url, Anchor::Key("abcd")),
+            add("mine", url, Anchor::Key("")),
+            plugin_args(Ask::ConfirmKey {
+                store: "mine",
+                key: &named,
+            }),
+        ];
+        for (at, built) in refused.iter().enumerate() {
+            assert!(built.is_err(), "{at}: {built:?}");
+        }
     }
 
     /// A consumer of the JSON listing goes by the word, and the person by what stands beside it.

@@ -19,7 +19,7 @@ use serde_json::{Value as Json, json};
 use super::http::Response;
 use super::runs::{Kind, Runs};
 use super::storage::Reports;
-use super::{clean, roll, start, storage};
+use super::{clean, plugins, roll, start, storage};
 use super::{journal, live, output, reconcile, rules};
 use crate::cli::config::LaunchRefusals;
 use crate::cli::trust::{Review, Shown, line_diff};
@@ -347,6 +347,8 @@ struct Effective {
 pub(super) struct State {
     /// The data directory, for the projects sbx has launched and the sessions that run.
     data_dir: Option<PathBuf>,
+    /// The `sbx` that is asked and run.
+    exe: PathBuf,
     runs: Runs,
     reports: Reports,
 }
@@ -362,7 +364,8 @@ impl State {
         State {
             data_dir,
             runs: Runs::with(exe.clone()),
-            reports: Reports::with(exe),
+            reports: Reports::with(exe.clone()),
+            exe,
         }
     }
 }
@@ -386,6 +389,7 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
             now["starting"] = start::last(runs);
             now["rolling"] = runs.in_a_word(Kind::Roll);
             now["cleaning"] = runs.in_a_word(Kind::Clean);
+            now["acting"] = runs.in_a_word(Kind::Plugins);
             now
         }),
         "inside" => on_data(body, data_dir, live::inside),
@@ -404,6 +408,12 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
         "unmeasure" => Ok(reports.stop()),
         "clean" => on_data(body, data_dir, |at, args| clean::clean(at, runs, args)),
         "cleaning" => read(body).and_then(|args| runs.follow(Kind::Clean, &args)),
+        "plugins" => on_data(body, data_dir, |at, args| {
+            plugins::known(at, &state.exe, args)
+        }),
+        "plugin" => read(body).and_then(|args| plugins::detail(&state.exe, &args)),
+        "act" => read(body).and_then(|args| plugins::act(runs, &args)),
+        "acting" => read(body).and_then(|args| runs.follow(Kind::Plugins, &args)),
         "interrupt" => read(body).and_then(|args| runs.stop(&args)),
         "leave" => read(body).and_then(|args| runs.leave(&args)),
         _ => return None,

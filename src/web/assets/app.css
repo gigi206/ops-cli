@@ -410,6 +410,14 @@ a.trust { text-decoration: none; }
 .entry > summary .size { min-width: 5.5rem; }
 .section-title + .help, .help + .entries { margin-top: 0.4rem; }
 .entry > summary b { overflow-wrap: anywhere; }
+.entry > summary .about.bad, .hint.bad { color: var(--deny); }
+.facts.reach { grid-template-columns: 9.5rem 1fr; margin: 0.7rem 0 1.2rem; }
+.notice .fields { margin-top: 0.8rem; gap: 0.9rem; }
+.section-title + .entries, .notice + .entries { margin-top: 0.7rem; }
+.offers { list-style: none; margin: 1rem 0 0; padding: 0; }
+.offers li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.3rem 1rem; align-items: center; padding: 0.6rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.offers small { color: var(--muted); }
+.offers p { margin: 0.1rem 0 0; }
 .row.more-of { margin-top: 0.8rem; }
 
 /* What a session does or prints, line by line: the page is as tall as the window, and the lines

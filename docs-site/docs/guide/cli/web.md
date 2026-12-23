@@ -1,5 +1,5 @@
 ---
-description: "The configuration, the upgrades, the storage, the sessions and the requests that wait for an answer, from a browser on this machine."
+description: "The configuration, the upgrades, the storage, the plugins, the sessions and the requests that wait for an answer, from a browser on this machine."
 ---
 
 # `sbx web`
@@ -214,9 +214,9 @@ did not start.
   full-screen interface, is started from a terminal, without `--detach`.
 - It gets the environment `sbx web` was run in, which is where a credential such as
   `env://GITHUB_TOKEN` is looked for.
-- The console starts one session at a time, and none while an [upgrade](#upgrades) or a
-  [cleaning](#free-room) is under way. A start under way cannot be cancelled. If one never ends, run
-  `sbx web` again to start another.
+- The console starts one session at a time, and none while an [upgrade](#upgrades), a
+  [cleaning](#free-room) or a change to a [plugin](#plugins) or its store is under way. A start under
+  way cannot be cancelled. If one never ends, run `sbx web` again to start another.
 - One-shot [overrides](../configuration/overrides) and the learning options are used from the terminal.
 
 ### Activity
@@ -275,8 +275,9 @@ install step that is cut short leaves what it had written: upgrade that app agai
 
 - Upgrading one app runs its [install step](../configuration/bundles#the-install-step) whatever its
   guard says, which downloads the app again.
-- The console runs one upgrade at a time, and none while a session is being started or room is being
-  [freed](#free-room). An upgrade goes on when the console stops, and the report is then lost.
+- The console runs one upgrade at a time, and none while a session is being started, room is being
+  [freed](#free-room) or a [plugin](#plugins) or its store is being changed. An upgrade goes on when
+  the console stops, and the report is then lost.
 - `sbx` itself is upgraded from a terminal, with [`sbx upgrade self`](upgrade#upgrading-sbx-itself).
 
 ## Storage
@@ -320,12 +321,58 @@ but a removal goes on to its end.
 - A tool is unused when neither the project of the top bar nor the global settings ask for it. One
   that another project alone asks for counts as unused, and is installed again there when needed.
 - **Check what can go** gets the project ready first, as a launch does, which can download.
-- The console frees room for one thing at a time, and not while a session is being started or an
-  upgrade is under way.
+- The console frees room for one thing at a time, and not while a session is being started, an
+  upgrade is under way or a [plugin](#plugins) or its store is being changed.
 
 What stays in the terminal: [`sbx storage`](storage), which moves the data and its volume,
 [`sbx app prune --drop`](app#taking-a-named-entry), [`sbx app rm --purge`](app#removing-an-app), and
 the sizes each part [holds alone](store#what-each-subtree-holds-alone---shared).
+
+## Plugins
+
+**Plugins** shows the [plugins](../plugins/) of this machine and the [signed
+stores](../plugins/stores) they come from. They are kept for all your projects, in the directory the
+page names.
+
+**Installed** has a card for each. It says when its files changed since they were installed, when it
+cannot run, and when its store lists another version. Opened, it tells where the plugin comes from
+and all it may reach: the network, the programs it runs, the files and the variables it reads, and,
+for a [broker](../plugins/broker) or a [signer](../plugins/signer), what it sees and whether it is
+handed a credential. Installing a plugin does not put it to use: a setting has to name it.
+**Plugin settings** in the menu gives it the [values and the programs](../plugins/configuring) it
+asks for.
+
+| Button | What it runs |
+|---|---|
+| **Install**, on an entry of a store | [`sbx plugins store install`](plugins#stores) |
+| **Install it**, under **A plugin in a folder** | [`sbx plugins install`](plugins#plugins) |
+| **Take v…** | [`sbx plugins upgrade`](plugins#keep-them-current), for that plugin or for all that differ |
+| **Remove** | [`sbx plugins rm`](plugins#plugins) |
+| **Look for new versions**, on a store | [`sbx plugins store update`](plugins#stores) |
+| **Remove the store** | [`sbx plugins store rm`](plugins#stores) |
+
+- A store is asked for its versions when you press the button, and not when the page opens.
+- A plugin becomes the version its store lists, which can be an earlier one than yours.
+- Removing a plugin also removes what it kept, such as the login of one that signs in to a service.
+  Removing a store leaves the plugins installed from it.
+- When two plugins claim the same scheme or the same name, none of them is used. The page names
+  them, and you remove the one you do not want.
+- The console does one of these at a time, and not while a session is being started, an upgrade is
+  under way or room is being freed. Each goes on to its end, and a store that does not answer is
+  given up after five minutes.
+
+### The key of a store
+
+A store is trusted by a key, and what counts is that you got it from somewhere the store does not
+control. Give it with the address, and the store is added if it is signed by that key.
+
+With no key, nothing is added: the page shows the key the store ships, for you to compare with the
+one its author gives elsewhere. **Trust the key it ships** adds the store without that comparison. Its
+card then says that the key is not confirmed, and has a field for the one you obtain later, which
+[`sbx plugins store verify`](plugins#stores) compares.
+
+What stays in the terminal: `sbx plugins store rekey`, for a store that changed its key, and
+`sbx plugins store publish`, which signs one of your own.
 
 ## Who can reach it
 
@@ -338,8 +385,8 @@ A loopback port is open to every program of the machine, so the console checks e
   open in the same browser cannot use it.
 
 Whoever has that session can change your configuration, approve a project, start a command in a
-sandbox, run an upgrade and remove what `sbx` keeps, app logins included, as you can from a
-terminal.
+sandbox, run an upgrade, install a plugin and remove what `sbx` keeps, logins included, as you can
+from a terminal.
 
 The page loads nothing from the network. A program that already runs as you, outside a sandbox, can
 write your configuration or answer a request without the console, and the console does not protect
@@ -357,5 +404,6 @@ user, root included, is refused.
 - [`sbx logs`](logs): what a session does, live or after it ended, from the terminal.
 - [Upgrading toolchains](../housekeeping/upgrade): what each kind of package does on an upgrade.
 - [Garbage collection](../housekeeping/gc): what takes room, and which command frees it.
+- [`sbx plugins`](plugins): the same plugins and stores, from the terminal.
 - [`sbx trust`](trust) and [the trust gate](../concepts/trust): what approving a project means.
 - [Configuration overview](../configuration/): the layers, and every field.

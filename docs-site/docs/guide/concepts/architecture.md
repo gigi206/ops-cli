@@ -511,7 +511,7 @@ Of the secret sources in the project, a `sops` file is decrypted only as the byt
 |---|---|---|
 | `src/sandbox/attach.rs` | the environment and `/proc` entries of the process it joins | `sbx session attach` |
 | `src/cli/session.rs`, `src/sandbox/launch/detach.rs`, `src/web/output.rs` | a detached session's log, for the lines that head each run, and in the console for the escape sequences it takes out | `sbx session logs`, `sbx web` |
-| `src/web/runs.rs`, `src/web/output.rs` | what a launch, an upgrade or a cleaning run from the console says, the output of the steps it runs in a cage included, shown as text and, for a launch, searched for the session it announces | `sbx web` |
+| `src/web/runs.rs`, `src/web/output.rs`, `src/web/told.rs` | what the `sbx` commands run from the console say, the output of the steps they run in a cage included, shown as text and, for a launch, searched for the session it announces | `sbx web` |
 | `src/cli/proc.rs`, `src/observe.rs` | the command lines of the cage's processes | `sbx proc ls`, `sbx proc live` |
 | `src/sandbox/inspect.rs`, `src/cli/app.rs`, `src/sandbox/projects.rs` | the app homes and install pools, their tools and their entries | `sbx app show`, `sbx app list`, `sbx projects show`, `sbx web` |
 | `src/web/http.rs`, `auth.rs`, `src/sandbox/proxy/wire.rs` | the requests that reach its loopback port, which a cage on `network = "shared"` can make too: past the head and the size of the body, nothing is read of one that carries no session | `sbx web` |

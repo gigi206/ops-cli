@@ -1578,7 +1578,7 @@ pub(super) const PAGES: &[Page] = &[
     Page {
         path: &["web"],
         synopsis: "sbx web [--port <port>] [--no-open]",
-        summary: "configure sandboxes, start them, upgrade them, free the room they take and answer what they ask, from a browser on this machine",
+        summary: "configure sandboxes, start them, upgrade them, free the room they take, install plugins and answer what they ask, from a browser on this machine",
         options: &[
             (
                 "--port <port>",
@@ -1607,6 +1607,10 @@ pub(super) const PAGES: &[Page] = &[
             nothing uses any more is looked for, then removed when you agree, as `sbx gc`,\n\
             `sbx projects rm` and `sbx app prune` do it. Moving the data or its volume is left\n\
             to `sbx storage`.\n\n\
+            The plugins are listed with what each may reach, installed from a signed store or\n\
+            from a directory, brought to the version their store lists, and removed, as\n\
+            `sbx plugins` does it. A new key for a store, and publishing one, are left to the\n\
+            terminal.\n\n\
             What a session waits for you to decide, a network request or a program under\n\
             `mode = \"ask\"`, is allowed or denied for once, for the session or for good. The last\n\
             answers for the session at once, then shows the rule that does so for later launches\n\

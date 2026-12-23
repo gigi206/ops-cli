@@ -66,6 +66,8 @@ pub(super) enum Kind {
     Roll,
     /// To free room, or to tell what would be freed.
     Clean,
+    /// To install, change or remove a plugin or a store.
+    Plugins,
 }
 
 /// What this console has run, of which it holds the last of each kind.
@@ -164,7 +166,7 @@ impl Runs {
         if let Some(last) = held.last.values().find(|last| last.ended().is_none()) {
             let still = match last.kind {
                 Kind::Launch => "still being started",
-                Kind::Roll | Kind::Clean => "still under way",
+                Kind::Roll | Kind::Clean | Kind::Plugins => "still under way",
             };
             return Err(Response::refusal(
                 409,
@@ -394,7 +396,9 @@ pub(super) mod tests {
         pub(in crate::web) fn new(script: &str) -> Self {
             let tmp = TmpDir::new();
             std::fs::create_dir_all(tmp.path().join("shop")).unwrap();
-            for verb in ["run", "app", "upgrade", "gc", "projects", "store"] {
+            for verb in [
+                "run", "app", "upgrade", "gc", "projects", "store", "plugins",
+            ] {
                 std::fs::write(tmp.path().join("shop").join(verb), script).unwrap();
             }
             let state = State::starting_with(Some(tmp.path().join("data")), "/bin/sh".into());

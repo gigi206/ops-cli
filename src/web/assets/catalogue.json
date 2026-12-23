@@ -12,7 +12,7 @@
     {"id": "tasks", "title": "Tasks", "group": "Contents", "summary": "Commands the agent may ask for, with rights of their own.", "fields": ["task"]},
     {"id": "alerts", "title": "Alerts", "group": "Follow-up", "summary": "What sbx tells you, and what it keeps.", "fields": ["notify", "observe"]},
     {"id": "shared", "title": "Shared by apps", "group": "Follow-up", "summary": "What every app launched from this project gets.", "fields": ["apps"]},
-    {"id": "plugins", "title": "Plugins", "group": "Follow-up", "summary": "What installed plugins are given.", "fields": ["plugin", "broker"]}
+    {"id": "plugins", "title": "Plugin settings", "group": "Follow-up", "summary": "What installed plugins are given.", "fields": ["plugin", "broker"]}
   ],
   "types": {
     "RawConfig": { "fields": [

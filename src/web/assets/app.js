@@ -963,7 +963,8 @@ function drawMap() {
     h("section", {}, h("h2", {}, "Library"),
       link("#/apps", "Apps", route.page === "apps", number(overview.apps.length)),
       link("#/bundles", "Bundles", route.page === "bundles", number(overview.bundles.length)),
-      link("#/groups", "Network groups", route.page === "groups", number(overview.groups.length))),
+      link("#/groups", "Network groups", route.page === "groups", number(overview.groups.length)),
+      link("#/plugins", "Plugins", route.page === "plugins", h("span", { class: "count", "data-live": "acting" }))),
     h("section", { class: "in-map" }, themeButton()));
   $(".map").classList.remove("open");
   drawWaiting();
@@ -1000,7 +1001,7 @@ async function drawPage() {
   marks = [];
   const page = $(".page");
   if (!page) return;
-  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, start: drawStart, upgrade: drawUpgrade, storage: drawStorage, activity: () => (route.view === "output" ? drawOutput() : drawActivity()), requests: drawRequests, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
+  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, start: drawStart, upgrade: drawUpgrade, storage: drawStorage, plugins: drawPlugins, activity: () => (route.view === "output" ? drawOutput() : drawActivity()), requests: drawRequests, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
   const turn = drawing;
   const content = await draw();
   // The person has gone to another page since, which this one must not take the place of.
@@ -1051,6 +1052,7 @@ function drawSection() {
     drawScope(),
     h("h1", {}, section.title),
     h("p", { class: "lead" }, section.summary),
+    section.id === "plugins" && h("p", { class: "hint" }, "To install one or remove one, go to ", h("a", { href: "#/plugins" }, "Plugins"), "."),
     waits && h("div", { class: "notice waits" }, h("p", {}, draft.file.trust === "changed" ? "This project changed since you approved it: a launch stops until you approve it again." : "sbx sets aside most of what this project's file asks for until you approve it."), h("a", { class: "button", href: "#/trust" }, "Review it")),
     draft.asText !== undefined
       ? h("div", { class: "notice" }, h("p", {}, draft.file.value === null ? "The file does not read as TOML, so its settings cannot be shown. Correct its text on the right." : "You are editing the file as text."), draft.file.value !== null && h("button", { class: "button", type: "button", onclick: () => { if (leaveText(draft)) drawFile(); } }, "Back to the forms"))
@@ -1232,7 +1234,7 @@ function drawWaiting() {
   const silent = live?.unread.length ?? 0;
   const number = (name, n) => { const at = $(`[data-live="${name}"]`); if (at) at.replaceChildren(n ? String(n) : ""); };
   number("sessions", live?.sessions.length);
-  for (const run of ["rolling", "cleaning"]) number(run, live?.[run] && (live[run].ended ? "ended" : "under way"));
+  for (const run of ["rolling", "cleaning", "acting"]) number(run, live?.[run] && (live[run].ended ? "ended" : "under way"));
   number("requests", waiting || (silent && "?"));
   $('[data-live="requests"]')?.classList.toggle("waits", waiting + silent > 0);
   const chip = $(".asks");
@@ -2506,6 +2508,242 @@ function drawCleaning(cleaning) {
     return ["A part was left as it was", () => over("bad", [`What it said tells which, and why (${why}).`], done)];
   };
   return drawRun("cleaning", cleaning, goes);
+}
+
+// ---------------------------------------------------------------- plugins, and the stores they come from
+
+/** What a plugin of each kind is for, in a few words. */
+const PLUGIN_KINDS = { resolver: ({ scheme }) => `reads ${scheme}:// credentials`, broker: () => "stands in front of a service", signer: () => "signs requests" };
+/** What is wrong with a plugin whose files are not as they were installed. */
+const PLUGIN_CHANGED = { modified: "changed since it was installed", unreadable: "its files cannot be read" };
+/** What was last typed to add a store or a plugin, kept so that what failed is corrected and not typed again. */
+const adding = { from: "store", name: "", url: "", key: "", dir: "" };
+
+/** Run the plugin verb `of` from the project `at`, and turn the page to how it goes. */
+async function act(at, of) {
+  await call("act", { project: at, of });
+  history.replaceState(null, "", "#/plugins");
+  route = readRoute();
+  await drawPage();
+  listen();
+}
+
+/** A button that runs the plugin verb `of`, once the person agrees when there is something to `lose`. */
+function acts(label, of, lose, kind = "") {
+  return h("button", { class: `button ${kind}`, type: "button", onclick: async (e) => {
+    const button = e.currentTarget;
+    if (lose && !(await ask(lose.title, lose.text, lose.yes))) return;
+    button.disabled = true;
+    try {
+      await act(project, of);
+    } catch (error) {
+      button.disabled = false;
+      inform("Nothing was done", [coded(error.message)]);
+    }
+  } }, label);
+}
+
+const removes = (plugin) => acts("Remove…", { what: "remove", plugin }, { title: `Remove ${plugin}?`, text: "Its files go for good, with all it kept: a login it holds is lost. A setting that names it stops working.", yes: "Remove it" }, "danger");
+
+async function drawPlugins() {
+  const { run } = await call("acting", {});
+  if (run) return drawAct(run);
+  const { dir, installed, stores } = await call("plugins", { project });
+  const said = [...new Set([...(installed.told?.warnings ?? []), ...(installed.told ? installed.said : []), ...(stores.told ? stores.said : [])])];
+  const settings = h("a", { href: linkTo({ kind: "global" }, "plugins") }, "Plugin settings");
+  return [
+    h("h1", {}, "Plugins"),
+    h("p", { class: "lead" }, "Programs that work beside sbx, outside the sandboxes: they read a credential where you keep it, stand in front of a service of this machine, or sign requests."),
+    h("dl", { class: "facts wide" }, h("dt", {}, "Kept in"), h("dd", { class: "mono" }, dir)),
+    said.length > 0 && h("div", { class: "notice waits" }, said.map((line) => h("p", {}, coded(line)))),
+    unread(installed.unread),
+    installed.told && drawInstalled(installed.told, stores.told?.stores ?? []),
+    h("p", { class: "hint" }, "A plugin runs only once a setting names it. What each is given is in ", settings, "."),
+    h("h2", { class: "section-title" }, "Stores"),
+    h("p", { class: "help" }, "A store lists plugins and signs what it lists. sbx installs from it only what that signature covers."),
+    unread(stores.unread),
+    stores.told && drawStores(stores.told.stores),
+    drawAdding(),
+  ];
+}
+
+function drawInstalled({ resolvers, brokers, signers, conflicts, name_conflicts: names }, stores) {
+  const listed = (plugin) => plugin.origin.kind === "store" && stores.find(({ name }) => name === plugin.origin.store)?.plugins.find(({ name }) => name === plugin.dir);
+  const other = (plugin) => { const entry = listed(plugin); return entry && entry.state === "other-build" && entry; };
+  const all = [["resolver", resolvers], ["broker", brokers], ["signer", signers]].flatMap(([kind, plugins]) => plugins.map((plugin) => ({ kind, ...plugin })));
+  const moved = all.filter(other);
+  const card = (plugin) => {
+    const entry = other(plugin);
+    const wrong = [!plugin.healthy && "cannot run", PLUGIN_CHANGED[plugin.integrity]].filter(Boolean);
+    const inside = h("div", { class: "inside" });
+    const read = async (e) => {
+      if (!e.currentTarget.open || inside.childElementCount) return;
+      inside.append(h("p", { class: "help" }, "Reading what it may reach."));
+      try {
+        const { told: about, unread: why, said } = await call("plugin", { project, key: plugin.scheme ?? plugin.name });
+        inside.replaceChildren(...[why ? unread(why) : drawDetail(plugin, about, said), h("div", { class: "row end" }, entry && takes(entry, { what: "upgrade", plugin: plugin.dir }), removes(plugin.dir))].flat(Infinity).filter(Boolean));
+      } catch (error) {
+        inside.replaceChildren(unread(error.message));
+      }
+    };
+    return h("details", { class: "entry", ontoggle: read },
+      h("summary", {}, h("b", {}, plugin.name), h("span", { class: `about${wrong.length ? " bad" : ""}` }, wrong.join(", ") || entry?.why || PLUGIN_KINDS[plugin.kind](plugin))), inside);
+  };
+  const contested = (what, plugins) => h("div", { class: "notice bad" },
+    h("p", {}, `${plugins.length} plugins claim `, h("code", {}, what), ". None of them is used until one is left."),
+    h("ul", { class: "offers" }, plugins.map((plugin) => h("li", {}, h("b", {}, plugin), removes(plugin)))));
+  return [
+    h("h2", { class: "section-title" }, "Installed"),
+    ...conflicts.map(({ scheme, plugins }) => contested(`${scheme}://`, plugins)),
+    ...names.map(({ name, plugins }) => contested(name, plugins)),
+    all.length ? h("div", { class: "entries" }, all.map(card)) : h("p", { class: "lead" }, `No plugin is installed yet. ${stores.length ? "Install one a store below lists." : "Add a store below, then install one it lists."}`),
+    moved.length > 1 && h("div", { class: "row more-of" }, acts(`Take the version the store lists for all ${moved.length}`, { what: "upgrade", plugin: null }, { title: `Change ${moved.length} plugins?`, text: "Each becomes the version its store lists, which can be an earlier one. What it kept stays.", yes: "Change them" })),
+  ];
+}
+
+const takes = ({ version }, of) => acts(version ? `Take v${version}` : "Take the store's version", of, undefined, "primary");
+
+/** All that a plugin declares, in the words of the person who lets it in. */
+function drawDetail(plugin, about, said) {
+  const { grant, broker, signer } = about;
+  const names = (words) => words.map((word, i) => [i > 0 && ", ", h("code", {}, word)]);
+  const row = (label, value) => value && [h("dt", {}, label), h("dd", {}, value)];
+  const some = (label, words) => words.length > 0 && row(label, names(words));
+  const from = { local: () => (about.origin.path ? h("code", {}, about.origin.path) : "A folder of this machine"), store: () => ["The store ", h("b", {}, about.origin.store), about.origin.url && [", ", h("code", {}, about.origin.url)]], unknown: () => "Not known: it was put there by hand" }[about.origin.kind]();
+  return [
+    about.description && h("p", {}, about.description),
+    PLUGIN_CHANGED[about.integrity] && h("div", { class: "notice bad" }, h("p", {}, about.integrity === "modified" ? "Its files are not the ones that were installed. Unless you changed them yourself, remove it and install it again." : "Its files cannot all be read, so nothing tells whether they are the ones that were installed.")),
+    !about.healthy && h("div", { class: "notice bad" }, h("p", {}, "Its program cannot run as it is. ", h("code", {}, `sbx plugins info ${quoted(plugin.scheme ?? plugin.name)}`), " tells why.")),
+    said.length > 0 && h("div", { class: "notice waits" }, said.map((line) => h("p", {}, coded(line)))),
+    h("dl", { class: "facts reach" },
+      row("Version", about.version), row("From", from),
+      plugin.dir !== plugin.name && row("Folder", h("code", {}, plugin.dir)),
+      about.integrity === "unrecorded" && row("Files", "Nothing was kept to compare them with")),
+    h("h3", {}, "What it may reach"),
+    h("dl", { class: "facts reach" },
+      row("Network", grant.network ? "Yes" : "No"),
+      some("Programs it runs", grant.programs), some("Files it reads", grant.allow_paths), some("Hidden in them", grant.mask_paths),
+      some("Variables it reads", grant.allow_env), some("Files named by", grant.allow_env_paths), some("Goes through", grant.brokers),
+      grant.state && row("Keeps files in", grant.state_dir ? h("code", {}, grant.state_dir) : "No place could be given to it")),
+    broker && [h("h3", {}, "The service it stands in front of"), h("dl", { class: "facts reach" },
+      row("Service", broker.bound ? h("code", {}, broker.bound.socket) : broker.bound_known ? "None: no setting names it, so it is not in use" : "Not known: the settings could not be read"),
+      broker.bound && row("Allows", broker.bound.allow.length ? names(broker.bound.allow) : "What it decides with an empty list"),
+      row("Answers", broker.inspect_replies ? "It rules on them too" : "They pass without it seeing them"),
+      row("Credential", broker.uses_secret ? "It may be handed a stand-in for one, never the credential" : "It is never handed one"))],
+    signer && [h("h3", {}, "What it signs"), h("dl", { class: "facts reach" },
+      row("Sets", names(signer.sets_headers)),
+      row("Sees", ["The method, the host and the address of a request", signer.sees_headers.length > 0 && [", and ", names(signer.sees_headers)], signer.body_digest && `, and the ${signer.body_digest} digest of its body`]),
+      row("Credential", signer.reads_secret ? "It is handed the credential itself" : "It is handed a stand-in, never the credential"))],
+  ];
+}
+
+function drawStores(stores) {
+  if (!stores.length) return h("p", { class: "lead" }, "No store is configured.");
+  const offer = (store) => (entry) => h("li", {},
+    h("div", {}, h("b", {}, entry.name), " ", h("small", {}, [PLUGIN_KINDS[entry.kind](entry), entry.version && `v${entry.version}`].filter(Boolean).join(", ")), entry.description && h("p", { class: "help" }, entry.description),
+      entry.why && h("p", { class: `hint${["disabled", "contested"].includes(entry.state) ? " bad" : ""}` }, entry.state === "disabled" ? `Installed and not used: ${entry.why}` : entry.why)),
+    entry.state === "free" ? acts("Install", { what: "take", store: store.name, plugin: entry.name })
+      : entry.state === "other-build" ? takes(entry, { what: "upgrade", plugin: entry.name })
+        : entry.state === "installed" && h("span", { class: "hint" }, "Installed"));
+  const card = (store) => h("details", { class: "entry", open: stores.length === 1 },
+    h("summary", {}, h("b", {}, store.name), h("span", { class: "about" }, [count(store.plugins.length, "plugin"), store.key_unconfirmed && "key not confirmed"].filter(Boolean).join(", "))),
+    h("div", { class: "inside" },
+      h("dl", { class: "facts" }, h("dt", {}, "Address"), h("dd", { class: "mono" }, store.url), store.locked_rev !== null && [h("dt", {}, "Revision"), h("dd", {}, store.locked_rev)], h("dt", {}, "Key"), h("dd", { class: "mono" }, store.key)),
+      store.key_unconfirmed && drawConfirm(store),
+      store.catalogue_readable ? h("ul", { class: "offers" }, store.plugins.map(offer(store))) : unread("What it lists could not be read. Look for new versions to fetch it again."),
+      h("div", { class: "row end" }, acts("Look for new versions", { what: "update-store", store: store.name }),
+        acts("Remove the store…", { what: "remove-store", store: store.name }, { title: `Remove the store ${store.name}?`, text: "What was installed from it stays, and has no new versions until the store is added again.", yes: "Remove it" }, "danger"))));
+  return h("div", { class: "entries" }, stores.map(card));
+}
+
+/** A text field of a form, with what is typed in it kept in `at`. */
+function typed(at, name, label, help, props) {
+  const id = freshId();
+  return h("div", { class: "field" }, h("div", { class: "field-head" }, h("label", { for: id }, label)), h("p", { class: "help" }, help),
+    h("input", { id, class: "mono", type: "text", autocomplete: "off", autocapitalize: "off", spellcheck: "false", value: at[name], ...props, oninput: (e) => { at[name] = e.target.value; props?.oninput?.(); } }));
+}
+
+/** A form that runs the plugin verb `of()` gives, and says beside itself why it could not. */
+function actForm(fields, go, of) {
+  const failed = h("div", { role: "status" });
+  return h("form", { class: "fields", onsubmit: async (e) => {
+    e.preventDefault();
+    go.disabled = true;
+    try {
+      await act(project, of());
+    } catch (error) {
+      go.disabled = false;
+      failed.replaceChildren(unread(error.message));
+    }
+  } }, fields, failed, h("div", { class: "row" }, go));
+}
+
+/** Where the key of a store trusted by the one it ships is confirmed: that key is not offered as the answer. */
+function drawConfirm(store) {
+  const given = { key: "" };
+  return h("div", { class: "notice waits" }, h("p", {}, "Nothing outside this store confirms its key. Get it from its author, or from a page the store does not control, and enter it here to compare the two."),
+    actForm([typed(given, "key", "The key you obtained", "64 characters, from anywhere but this page.")], h("button", { class: "button" }, "Compare"), () => ({ what: "confirm-key", store: store.name, key: given.key })));
+}
+
+function drawAdding() {
+  const box = h("div", {});
+  const segment = (label, from) => h("button", { type: "button", "aria-pressed": String(adding.from === from), onclick: () => { adding.from = from; draw(); $(`[aria-pressed="true"]`, box).focus(); } }, label);
+  const draw = () => {
+    const store = adding.from === "store";
+    const go = h("button", { class: "button primary" }, store ? "" : "Install it");
+    const word = () => { go.textContent = adding.key.trim() ? "Add the store" : "Look at its key"; };
+    if (store) word();
+    box.replaceChildren(
+      h("div", { class: "segments choice", role: "group", "aria-label": "Where from" }, segment("A store", "store"), segment("A plugin in a folder", "folder")),
+      store
+        ? actForm([
+          typed(adding, "name", "Name", "What you call it here: letters, digits, dots, dashes.", { placeholder: "team" }),
+          typed(adding, "url", "Address", "The git repository it is published in.", { placeholder: "https://example.org/plugins.git" }),
+          typed(adding, "key", "Key", "64 characters, given by its author. Leave it empty to see the key the store ships, and decide then.", { oninput: word }),
+        ], go, () => ({ what: "add-store", name: adding.name.trim(), url: adding.url.trim(), key: adding.key.trim() || null, shipped: false }))
+        : actForm([
+          typed(adding, "dir", "Folder", "Its full path. It holds a plugin.toml. No signature covers it: install what you wrote, or read.", { placeholder: "/path/to/the/plugin" }),
+        ], go, () => ({ what: "install", dir: adding.dir.trim() })));
+  };
+  draw();
+  return [h("h2", { class: "section-title" }, "Add"), box];
+}
+
+/** What is said of each plugin verb: while it runs, once it is done, and when it did not end well. */
+const ACTS = {
+  install: { goes: "Installing it", done: "It is installed", then: "Open it below to read what it may reach. It runs once a setting names it.", failed: "It did not all go through", why: "What it said tells why. One installed without a program it needs is listed all the same." },
+  remove: { goes: "Removing it", done: "It is removed", failed: "It was not removed" },
+  upgrade: { goes: "Taking the version its store lists", done: "It is done", then: "The next session you start uses what changed.", failed: "A part was left as it was" },
+  "add-store": { goes: "Fetching the store", done: "The store is added", then: "Install what it lists from its card.", failed: "The store was not added" },
+  "update-store": { goes: "Looking for new versions", done: "The store is up to date", then: "What it lists now is on its card, beside what is installed.", failed: "The store was not updated", why: "What it said tells why. What was known of it is kept." },
+  "confirm-key": { goes: "Comparing the keys", done: "The key is confirmed", failed: "The key is not confirmed", why: "What it said tells why. When the two keys differ, one of them is not the author's: find out which before you install anything more." },
+  "remove-store": { goes: "Removing the store", done: "The store is removed", failed: "The store was not removed" },
+};
+ACTS.take = ACTS.install;
+
+/** How a plugin verb goes. */
+function drawAct(acting) {
+  const { id, project: at, of } = acting;
+  const say = ACTS[of.what];
+  const looks = of.what === "add-store" && !of.key && !of.shipped;
+  const goes = ({ state: how, code, why }, run, { button, over, going }) => {
+    const done = button(code === 0 ? "Done" : "Back", async () => {
+      if (code === 0 && of.what === "add-store") Object.assign(adding, { name: "", url: "", key: "" });
+      if (code === 0 && of.what === "install") adding.dir = "";
+      await leaveRun(id, "#/plugins");
+    });
+    if (how === "under way") return [looks ? "Asking the store for its key" : say.goes, () => going(false)];
+    if (looks) {
+      // The command shows the key and configures nothing, which is a refusal, as is a store it cannot reach.
+      const trust = button("Trust the key it ships…", async () => {
+        if (await ask("Trust the key this store ships?", "Nothing outside the store confirms it: whoever holds that address could have you install their plugins. Once it is trusted, a store that comes with another key is refused, and you can still confirm it later.", "Trust it")) await act(at, { ...of, shipped: true });
+      }, "danger");
+      return ["The store is not added yet", () => over("", ["What it said tells the key the store ships, or why it could not be read. Compare that key with the one its author gives elsewhere, then go back and enter the one you obtained."], done, trust)];
+    }
+    if (code === 0) return [say.done, () => over(run.warned.length ? "waits" : "", say.then ? [say.then] : [], done)];
+    return [say.failed, () => over("bad", [`${say.why ?? "What it said tells why."} (${why})`], done)];
+  };
+  return drawRun("acting", acting, goes, ["add-store", "update-store"].includes(of.what) && "A store that does not answer is given up after five minutes.");
 }
 
 // ---------------------------------------------------------------- finding, choosing, telling

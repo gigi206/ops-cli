@@ -1531,7 +1531,7 @@ fn read_file(path: &Path) -> Result<Vec<u8>, String> {
 /// (a newline produces a file that fails to parse on the next read), and each kind rewrites
 /// what names the store: `plugins store info`, and the message that asks for its trust anchor,
 /// where an override lays the URL out as another one.
-fn validate_url(url: &str) -> Result<(), String> {
+pub(crate) fn validate_url(url: &str) -> Result<(), String> {
     if url.is_empty() {
         return Err("the store URL is empty".to_string());
     }

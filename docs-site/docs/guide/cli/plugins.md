@@ -15,6 +15,8 @@ Host-level: reads the data directory, not a project's config. A
 [`from`](../configuration/secret) reference to; a [broker](../plugins/broker) and a
 [signer](../plugins/signer) are reached by name instead.
 
+The [web console](web#plugins) lists the same plugins and stores, and runs most of these verbs.
+
 See also: [Plugins](../plugins/) · [Signed plugin stores](../plugins/stores) · [Resolvers](../secrets/resolvers) · [Secrets architecture](../secrets/).
 
 ## Plugins

@@ -10,10 +10,8 @@
 //! session.
 
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{Read as _, Seek as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -22,8 +20,8 @@ use serde_json::{Value as Json, json};
 
 use super::api::{Answer, OnProject, project_dir, shown};
 use super::http::Response;
+use super::told::{Told, told_by};
 use crate::sandbox::locks::locked;
-use crate::sandbox::memfd;
 use crate::{cli, diag, storage, store};
 
 /// The measures, each with the command that makes it. The quickest comes first, and each is told as
@@ -33,9 +31,6 @@ const MEASURES: [(&str, &[&str]); 3] = [
     ("apps", &["app", "list", "--json"]),
     ("whole", &["store", "--json"]),
 ];
-
-/// How often a measure under way is looked at, for its end or for the person who stops it.
-const LOOKED_AT_EVERY: Duration = Duration::from_millis(50);
 
 /// The last measures this console made.
 pub(super) struct Reports {
@@ -65,10 +60,7 @@ struct UnderWay {
 struct Made {
     began: Instant,
     took: Duration,
-    /// What the command answered, or why it did not.
-    told: Result<Json, String>,
-    /// What it said beside its answer, which can be that a part of it is not known.
-    said: Vec<String>,
+    told: Told,
 }
 
 impl Reports {
@@ -96,10 +88,12 @@ impl Reports {
                     under_way.at.store(at, Ordering::SeqCst);
                     let mut command = Command::new(&exe);
                     command.args(*args).current_dir(&project);
-                    let Some(made) = made_by(command, &under_way.stopped) else {
+                    let began = Instant::now();
+                    let Some(told) = told_by(command, &under_way.stopped) else {
                         return;
                     };
-                    locked(&known).made.insert(name, made);
+                    let took = began.elapsed();
+                    locked(&known).made.insert(name, Made { began, took, told });
                 }
             })
             .map_err(|e| Response::refusal(500, &format!("nothing can be measured: {e}")))?;
@@ -123,96 +117,14 @@ impl Reports {
             .made
             .iter()
             .map(|(name, made)| {
-                let told = json!({
-                    "age": made.began.elapsed().as_secs(),
-                    "took": made.took.as_secs(),
-                    "told": made.told.as_ref().ok(),
-                    "unread": made.told.as_ref().err(),
-                    "said": made.said,
-                });
+                let mut told = made.told.document();
+                told["age"] = made.began.elapsed().as_secs().into();
+                told["took"] = made.took.as_secs().into();
                 (name, told)
             })
             .collect();
         json!({ "measuring": measuring, "made": made })
     }
-}
-
-/// What `command` answers, once it has, or `None` when it was `stopped` before.
-///
-/// It is left in the group of the terminal the console runs in, so that Ctrl-C there ends it too:
-/// nobody is left to read it.
-fn made_by(mut command: Command, stopped: &AtomicBool) -> Option<Made> {
-    let began = Instant::now();
-    let (told, said) = match answer_of(&mut command, stopped) {
-        Ok(None) => return None,
-        Ok(Some((status, answer, said))) => {
-            let said = lines_of(&said);
-            let told = if status.success() {
-                serde_json::from_slice(&answer)
-                    .map_err(|e| format!("its answer does not read: {e}"))
-            } else if said.is_empty() {
-                Err(status.to_string())
-            } else {
-                Err(said.join("\n"))
-            };
-            (told, said)
-        }
-        Err(e) => (
-            Err(diag::visible(&format!("sbx could not be run: {e}"))),
-            vec![],
-        ),
-    };
-    Some(Made {
-        began,
-        took: began.elapsed(),
-        told,
-        said,
-    })
-}
-
-/// How a command ended, what it answered, and what it said beside.
-type Ended = (std::process::ExitStatus, Vec<u8>, Vec<u8>);
-
-/// Run `command` to its end, or to the moment it is `stopped`, which is `None`.
-///
-/// Both of its outputs are files: neither fills up and holds it while the other is waited for.
-fn answer_of(command: &mut Command, stopped: &AtomicBool) -> std::io::Result<Option<Ended>> {
-    let answer = memfd::empty(c"sbx-measure")?;
-    let said = memfd::empty(c"sbx-measure-said")?;
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(answer.try_clone()?)
-        .stderr(said.try_clone()?)
-        .spawn()?;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(Some((status, whole(answer)?, whole(said)?)));
-        }
-        if stopped.load(Ordering::SeqCst) {
-            child.kill()?;
-            child.wait()?;
-            return Ok(None);
-        }
-        std::thread::sleep(LOOKED_AT_EVERY);
-    }
-}
-
-/// All that `file` holds.
-fn whole(mut file: File) -> std::io::Result<Vec<u8>> {
-    let mut held = Vec::new();
-    file.rewind()?;
-    file.read_to_end(&mut held)?;
-    Ok(held)
-}
-
-/// The lines of what a command `said`, as a person is to read them, but for its notes: they tell of
-/// what sbx tidied on the way, and nothing about the answer.
-fn lines_of(said: &[u8]) -> Vec<String> {
-    let said = String::from_utf8_lossy(said);
-    said.lines()
-        .filter(|line| diag::note_in(line).is_none())
-        .map(diag::visible)
-        .collect()
 }
 
 /// Where the data is kept, and what the disk that holds it has left.
