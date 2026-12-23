@@ -249,6 +249,9 @@ pub(crate) use wire::header_name_eq;
 // Re-exported for the same reason: a credential and a signer's answer are admitted by the rule a
 // request head is read by, so what one plane would refuse is refused before any plane writes it.
 pub(crate) use wire::carries_control_byte;
+// Re-exported for the console `sbx web` serves, whose requests are read by the proxy's own parser
+// rather than by a second one.
+pub(crate) use wire::{ServedRequest, served_request};
 
 /// Serve the egress proxy on `listener` (the host end of the cage's bound socket), one thread per
 /// connection. Each accepted stream gets the per-socket timeouts before it is handled, so a slow

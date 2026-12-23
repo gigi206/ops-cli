@@ -513,6 +513,7 @@ Of the secret sources in the project, a `sops` file is decrypted only as the byt
 | `src/cli/session.rs`, `src/sandbox/launch/detach.rs` | a detached session's log, for the lines that head each run | `sbx session logs` |
 | `src/cli/proc.rs`, `src/observe.rs` | the command lines of the cage's processes | `sbx proc ls`, `sbx proc live` |
 | `src/sandbox/inspect.rs`, `src/cli/app.rs`, `src/sandbox/projects.rs` | the app homes and install pools, their tools and their entries | `sbx app show`, `sbx app list`, `sbx projects show` |
+| `src/web/http.rs`, `auth.rs`, `src/sandbox/proxy/wire.rs` | the requests that reach its loopback port, which a cage on `network = "shared"` can make too: past the head and the size of the body, nothing is read of one that carries no session | `sbx web` |
 
 ### In what reads an earlier session's work
 
@@ -521,7 +522,8 @@ A cage writes the project, its store, its home and its pools, and a later comman
 | Module | What it reads | When |
 |---|---|---|
 | `src/config/load.rs`, `src/config/safety.rs`, `src/trust.rs` | the project's `.sbx.toml`, the mise files beside it, and the `sops` files it names | every command that loads the configuration |
-| `src/cli/trust.rs` | the same files, shown for approval | `sbx trust` |
+| `src/cli/trust.rs` | the same files, shown for approval | `sbx trust`, `sbx web` |
+| `src/web/api.rs`, `src/web/reconcile.rs` | the project's `.sbx.toml`, edited as text and as values | `sbx web` |
 | `src/sandbox/mise.rs` | what mise answers for the project's environment, from a cage of its own, over the approved bytes | a launch of a trusted project that has a mise file |
 | `src/sandbox/fsmask.rs` | the git configuration of the project and of its submodules, through the host's `git`, their git indexes, and the `.git` files that point at their repositories, at launch and again when a session that protects `.git` ends | a launch in a git repository, or with `[fs]` entries |
 | `src/sandbox/contract.rs` | the names of project files a mask matched, written into the in-cage contract | a launch with masks |

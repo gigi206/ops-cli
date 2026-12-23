@@ -2169,6 +2169,33 @@ const GROUP_FILES: FileKind = FileKind {
     name_ok: super::is_valid_group_name,
 };
 
+/// The names the files of the config directory carry, each family in name order, for a caller that
+/// lists what there is to edit: a file is named whether or not it reads.
+#[derive(Debug, Default)]
+pub(crate) struct ConfigFileNames {
+    pub(crate) apps: Vec<String>,
+    pub(crate) bundles: Vec<String>,
+    pub(crate) groups: Vec<String>,
+}
+
+/// [`ConfigFileNames`] as the directory stands, and what the listing had to leave out.
+pub(crate) fn config_file_names() -> (ConfigFileNames, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut names = |dir: Option<PathBuf>, kind: &FileKind| -> Vec<String> {
+        dir.map(|dir| named_toml_files(&dir, kind, &mut warnings))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    };
+    let found = ConfigFileNames {
+        apps: names(profiles_dir(), &APP_FILES),
+        bundles: names(bundles_dir(), &BUNDLE_FILES),
+        groups: names(net_groups_dir(), &GROUP_FILES),
+    };
+    (found, warnings)
+}
+
 /// Every `<name>.toml` under `dir` whose stem is a usable name for `kind`, paired with its path and
 /// returned in sorted order so warnings are deterministic.
 ///
@@ -5394,5 +5421,32 @@ mod tests {
         }
         let app = settle_under("network = \"shared\"\n", &reserving_bundle("git"), None);
         assert!(app.refusals.is_empty(), "{:?}", app.refusals);
+    }
+
+    #[test]
+    fn the_files_of_the_config_directory_are_named_by_family() {
+        let _lock = crate::testutil::env_lock();
+        let tmp = crate::testutil::TmpDir::new();
+        let _config = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", tmp.path());
+        assert!(
+            config_file_names().0.apps.is_empty(),
+            "nothing is there yet"
+        );
+        for (dir, file) in [
+            ("apps", "zed.toml"),
+            ("apps", "aider.toml"),
+            ("apps", "notes.md"),
+            ("bundles", "rust.toml"),
+            ("net-groups", "npm.toml"),
+        ] {
+            let dir = tmp.join("sbx").join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        let (names, warnings) = config_file_names();
+        assert_eq!(names.apps, ["aider", "zed"]);
+        assert_eq!(names.bundles, ["rust"]);
+        assert_eq!(names.groups, ["npm"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 }

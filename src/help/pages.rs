@@ -1576,6 +1576,29 @@ pub(super) const PAGES: &[Page] = &[
             `sbx trust`), has none to revoke, and the answer says so.",
     },
     Page {
+        path: &["web"],
+        synopsis: "sbx web [--port <port>] [--no-open]",
+        summary: "edit the configuration from a browser on this machine",
+        options: &[
+            (
+                "--port <port>",
+                "the port to listen on, 1 to 65535 (default: one that is free)",
+            ),
+            ("--no-open", "print the link without opening a browser"),
+        ],
+        details: "Serves a page on 127.0.0.1 for as long as the command runs, prints the link to it\n\
+            and opens it in the desktop's browser; Ctrl-C stops it, and nothing listens\n\
+            otherwise. It opens on the project of the current directory.\n\n\
+            Every setting of the project, of the global config, of the apps, the bundles and\n\
+            the egress groups has its form there. The file is shown beside it as it would be\n\
+            written, comments kept, with what is refused and what the change grants, and it is\n\
+            written when you save. A project's config is trusted as `sbx trust` does it: over\n\
+            contents the page showed, and no others. A credential is written as the reference\n\
+            that finds it, and its value is never read.\n\n\
+            The link opens one session, once, within two minutes; Enter in the terminal prints\n\
+            another. The page answers the user who started it alone, at that address alone.",
+    },
+    Page {
         path: &["config"],
         synopsis: "sbx config <subcommand>",
         summary: "inspect and edit the project configuration",

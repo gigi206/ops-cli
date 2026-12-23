@@ -1,0 +1,1213 @@
+// The console's page. It draws a form from the catalogue of settings, keeps what was changed as
+// plain values, and asks the server what writing them would do. Whatever comes from a file is put
+// in the page as text, never as markup.
+
+const $ = (selector, within = document) => within.querySelector(selector);
+
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  for (const [name, value] of Object.entries(props ?? {})) {
+    if (value === undefined || value === null || value === false) continue;
+    if (name.startsWith("on")) el.addEventListener(name.slice(2), value);
+    else if (name === "class") el.className = value;
+    else if (name === "value") el.value = value;
+    else if (name === "checked" || name === "open") el[name] = value;
+    else el.setAttribute(name, value === true ? "" : value);
+  }
+  el.append(...kids.flat(Infinity).filter((kid) => kid !== undefined && kid !== null && kid !== false)
+    .map((kid) => (kid instanceof Node ? kid : visible(String(kid)))));
+  return el;
+}
+
+/** Text as a person is to read it: a character that would hide, or reorder what is around it, is
+ * written out. A field holds the text as it is, since it is edited there. */
+function visible(text) {
+  return text.replace(/[^\P{Cc}\t\n]|[\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu, (c) => `\\u{${c.codePointAt(0).toString(16).padStart(4, "0")}}`);
+}
+
+const isTable = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+const same = (a, b) => {
+  if (a === b) return true;
+  if (Array.isArray(a)) return Array.isArray(b) && a.length === b.length && a.every((v, i) => same(v, b[i]));
+  if (!isTable(a) || !isTable(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((key) => key in b && same(a[key], b[key]));
+};
+const count = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+let serial = 0;
+const freshId = () => `c${++serial}`;
+
+// ---------------------------------------------------------------- the server
+
+let token = sessionStorage.getItem("sbx-session");
+
+async function call(name, body) {
+  let answer;
+  try {
+    answer = await fetch(`/api/${name}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new Error("The console has stopped. Run `sbx web` again and open its link.");
+  }
+  const data = await answer.json();
+  if (answer.status === 401) showSignIn(data.error);
+  if (!answer.ok) throw Object.assign(new Error(data.error), { status: answer.status });
+  return data;
+}
+
+function showSignIn(why) {
+  sessionStorage.removeItem("sbx-session");
+  token = null;
+  drafts.clear();
+  document.body.replaceChildren(
+    h("main", { class: "signin" },
+      h("img", { src: "/mark.svg", alt: "" }),
+      h("h1", {}, "Open the console from your terminal"),
+      h("p", {}, why ?? "The console is opened by the link `sbx web` prints."),
+      h("p", { class: "help" }, "In the terminal where ", h("code", {}, "sbx web"), " runs, press Enter to print a new link, then open it here."),
+    ),
+  );
+}
+
+// ---------------------------------------------------------------- what is being edited
+
+let catalogue;
+let overview;
+let project = sessionStorage.getItem("sbx-project");
+let route = { page: "home" };
+
+/** The files with something unsaved or already read, by target. */
+const drafts = new Map();
+const keyOf = (target) => `${target.kind}/${target.name ?? ""}`;
+
+/** One config file: what the server read of it, and what the page would write. */
+class Draft {
+  constructor(target) {
+    this.target = target;
+  }
+
+  async load() {
+    this.file = await call("document", { project, target: this.target });
+    this.value = this.file.value ?? {};
+    this.laidOn = undefined;
+    this.asText = this.file.value === null ? this.file.text : undefined;
+    this.outcome = undefined;
+    this.problem = undefined;
+    return this;
+  }
+
+  get touched() {
+    return this.asText !== undefined
+      ? this.asText !== this.file.text
+      : this.laidOn !== undefined || !same(this.value, this.file.value ?? {});
+  }
+
+  set(value) {
+    this.value = value;
+    this.changed();
+  }
+
+  changed() {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.preview(), 180);
+    drawMarks();
+  }
+
+  async preview() {
+    clearTimeout(this.timer);
+    const turn = (this.turn = (this.turn ?? 0) + 1);
+    if (!this.touched) {
+      this.outcome = this.problem = undefined;
+      return drawFile();
+    }
+    const edit = { project, target: this.target, base: this.file.base };
+    if (this.asText !== undefined) edit.text = this.asText;
+    else Object.assign(edit, { value: this.value, text: this.laidOn });
+    try {
+      const outcome = await call("preview", edit);
+      if (turn !== this.turn) return;
+      this.outcome = outcome;
+      this.problem = undefined;
+    } catch (e) {
+      if (turn !== this.turn) return;
+      this.outcome = undefined;
+      this.problem = e;
+    }
+    drawFile();
+  }
+}
+
+async function draftOf(target) {
+  const key = keyOf(target);
+  if (!drafts.has(key)) drafts.set(key, await new Draft(target).load());
+  return drafts.get(key);
+}
+
+/** Where the settings of a scope live: a file, a place in it, and the kind of table found there. */
+function placeOf(scope) {
+  switch (scope.kind) {
+    case "global": return { target: { kind: "global" }, path: [], type: "RawConfig" };
+    case "app": return { target: { kind: "app", name: scope.name }, path: [], type: "RawApp" };
+    case "bundle": return { target: { kind: "bundle", name: scope.name }, path: [], type: "RawBundle" };
+    case "group": return { target: { kind: "group", name: scope.name }, path: [], type: "RawGroupFile" };
+    case "here": return { target: { kind: "project" }, path: ["app", scope.name], type: "RawApp" };
+    default: return { target: { kind: "project" }, path: [], type: "RawConfig" };
+  }
+}
+
+/** A place in a draft: what it holds, what the file holds there, and how to change it. */
+function rootSlot(draft) {
+  return {
+    get: () => draft.value,
+    was: () => draft.file.value ?? {},
+    set: (value) => draft.set(value ?? {}),
+  };
+}
+function childSlot(slot, key, keep = false) {
+  const at = (value) => (isTable(value) ? value[key] : undefined);
+  return {
+    get: () => at(slot.get()),
+    was: () => at(slot.was()),
+    set(value) {
+      const held = isTable(slot.get()) ? { ...slot.get() } : {};
+      if (value === undefined && !keep) delete held[key];
+      else held[key] = value ?? {};
+      slot.set(Object.keys(held).length ? held : undefined);
+    },
+  };
+}
+/** A table that may be written as its main setting alone: `network = "deny"`. */
+function openSlot(slot, shorthand) {
+  if (!shorthand) return slot;
+  const open = (value) => (value === undefined || isTable(value) ? value : { [shorthand]: value });
+  return {
+    get: () => open(slot.get()),
+    was: () => open(slot.was()),
+    set(value) {
+      const alone = value && Object.keys(value).length === 1 && shorthand in value;
+      slot.set(alone && !isTable(slot.get()) ? value[shorthand] : value);
+    },
+  };
+}
+function itemSlot(list, index) {
+  return {
+    get: () => list.get()[index],
+    was: () => undefined,
+    set: (value) => list.set(list.get().map((held, i) => (i === index ? value ?? {} : held))),
+  };
+}
+
+// ---------------------------------------------------------------- one setting
+
+/** The settings on screen, to mark the ones whose change is not saved. */
+let marks = [];
+/** What a launch resolves where nothing is set here, for the scope on screen. */
+let resolved;
+
+function drawMarks() {
+  marks = marks.filter(({ dot }) => dot.isConnected);
+  for (const { dot, reset, slot } of marks) {
+    dot.hidden = same(slot.get(), slot.was());
+    if (reset) reset.hidden = slot.get() === undefined;
+  }
+  drawCounts();
+}
+
+const ORIGINS = { Default: "default", Global: "set for every project", Project: "set by the project", Inherited: "set for every app" };
+
+/** The value a launch takes for `path` when it is not set here, and who set it. */
+function inherited(field, path) {
+  const view = resolved;
+  const known = view && {
+    "network.mode": () => [networkMode(view.network), view.network_origin],
+    "proc.mode": () => [view.proc.mode, view.proc_origin],
+    "limits.memory_high": () => [view.limits.memory_high.value, view.limits.memory_high.origin],
+    "limits.memory_max": () => [view.limits.memory_max.value, view.limits.memory_max.origin],
+    "limits.tasks_max": () => [view.limits.tasks_max.value, view.limits.tasks_max.origin],
+    "redact.min_len": () => [view.redact_min_len, view.redact_min_len_origin],
+    "observe.record": () => [view.observe_record, view.observe_record_origin],
+    "nixpkgs": () => [view.nixpkgs.source, view.nixpkgs.origin === "default" ? "Default" : "Global"],
+    "gui": () => [String(view.gui).toLowerCase(), view.gui_origin],
+  }[path.join(".")];
+  const [value, origin] = known?.() ??
+    (view && path.length === 1 && `${path[0]}_origin` in view ? [view[path[0]], view[`${path[0]}_origin`]] : []);
+  if (value === undefined || value === null || typeof value === "object") {
+    return { value: field.default, from: field.default === undefined ? "" : "default" };
+  }
+  // What an app takes from its own side is resolved as one, whichever of its files says it.
+  const ofTheApp = origin === "Global" && route.scope.kind !== "project";
+  return { value, from: ofTheApp ? "set by the app or a bundle it uses" : ORIGINS[origin] ?? "set elsewhere" };
+}
+function networkMode(view) {
+  if (typeof view === "string") return view.toLowerCase();
+  return String(view?.Allowlist?.default_action ?? "deny").toLowerCase();
+}
+
+function drawField(field, slot, path) {
+  const id = freshId();
+  const dot = h("span", { class: "dot", title: "Not saved yet", hidden: true });
+  const own = childSlot(slot, field.key);
+  const titled = field.kind === "table" || field.kind === "tables";
+  const holder = h("div", {});
+  const draw = () => holder.replaceChildren(CONTROLS[field.kind](field, own, path, id));
+  const reset = titled ? null : h("button", {
+    class: "quiet", type: "button", hidden: true, title: "Take this setting out of the file",
+    onclick: () => { own.set(undefined); draw(); drawMarks(); },
+  }, "Unset");
+  marks.push({ dot, reset, slot: own });
+  draw();
+  const text = field.help;
+  return h("div", { class: `field${titled ? " block" : ""}`, id: `s-${path.join(".")}`, role: titled ? "group" : null },
+    h("div", { class: "field-head" },
+      titled ? h("h2", { class: "name" }, field.label) : h("label", { for: id }, field.label),
+      dot, reset, h("code", { class: "key" }, field.key)),
+    text && h("p", { class: "help" }, text),
+    holder);
+}
+
+/** The settings of one table. The ones few people need stand apart, closed until one is set. */
+function drawFields(type, slot, path, only) {
+  const inApp = route.scope && ["app", "here"].includes(route.scope.kind);
+  const shown = catalogue.types[type].fields.filter((field) =>
+    (!only || only.includes(field.key)) &&
+    (!field.only || field.only === route.scope.kind || (field.only === "project" && route.scope.kind === "here")) &&
+    (field.in !== "app" || inApp));
+  const drawn = (field) => field.key === "*"
+    ? drawNamed(field, slot, path)
+    : drawField(field, slot, [...path, field.key]);
+  const groups = new Map();
+  for (const field of shown) {
+    const group = field.group ?? (field.advanced ? "More settings" : "");
+    groups.set(group, [...(groups.get(group) ?? []), field]);
+  }
+  const plain = groups.get("") ?? [];
+  groups.delete("");
+  return h("div", { class: "fields" },
+    plain.map((field, i) => (only && i === 0 && field.kind === "table"
+      ? h("div", { id: `s-${field.key}` }, CONTROLS.table(field, childSlot(slot, field.key), [field.key]))
+      : drawn(field))),
+    groups.size > 0 && h("div", {}, [...groups].map(([title, fields]) => {
+      const set = fields.some((field) => slot.get()?.[field.key] !== undefined);
+      return h("details", { class: "more", open: set }, h("summary", {}, title), h("div", { class: "fields" }, fields.map(drawn)));
+    })),
+    unknownKeys(type, slot, only));
+}
+function unknownKeys(type, slot, only) {
+  const fields = catalogue.types[type].fields;
+  if (only || fields.some((field) => field.key === "*") || !isTable(slot.get())) return null;
+  const strange = Object.keys(slot.get()).filter((key) => !fields.some((field) => field.key === key));
+  return strange.length > 0 && h("p", { class: "hint" },
+    "Also in the file, and not something this page knows: ", h("code", {}, strange.join(", ")), ". It is kept as it is.");
+}
+
+// ---------------------------------------------------------------- controls
+
+const parseLimit = (text) => (/^\d+$/.test(text) ? Number(text) : text);
+
+function lineInput(props, get, set) {
+  return h("input", { type: "text", autocomplete: "off", spellcheck: "false", ...props, value: get() ?? "", oninput: (e) => set(e.target.value) });
+}
+
+const CONTROLS = {
+  text(field, slot, path, id) {
+    if (slot.get() !== undefined && typeof slot.get() === "object") return elsewhere();
+    const rest = inherited(field, path);
+    return h("div", {},
+      lineInput({ id, class: "mono", placeholder: field.placeholder }, () => slot.get(), (text) => slot.set(text === "" ? undefined : text)),
+      rest.value !== undefined && h("p", { class: "hint" }, `Unset: ${rest.value} (${rest.from})`));
+  },
+  limit(field, slot, path, id) {
+    const rest = inherited(field, path);
+    return h("div", {},
+      lineInput({ id, class: "mono", placeholder: field.placeholder }, () => slot.get(), (text) => slot.set(text === "" ? undefined : parseLimit(text.trim()))),
+      rest.value !== undefined && h("p", { class: "hint" }, `Unset: ${rest.value} (${rest.from})`));
+  },
+  number(field, slot, path, id) {
+    const rest = inherited(field, path);
+    return h("div", {},
+      h("input", {
+        id, type: "number", class: "mono", min: field.min, max: field.max, step: 1, placeholder: field.placeholder ?? rest.value, value: slot.get() ?? "",
+        oninput: (e) => slot.set(e.target.value === "" ? undefined : Math.trunc(Number(e.target.value))),
+      }),
+      rest.value !== undefined && h("p", { class: "hint" }, `Unset: ${rest.value} (${rest.from})`));
+  },
+  code(field, slot, path, id) {
+    return h("textarea", { id, class: "mono", spellcheck: "false", value: slot.get() ?? "", oninput: (e) => slot.set(e.target.value === "" ? undefined : e.target.value) });
+  },
+  switch(field, slot, path, id) {
+    const rest = inherited(field, path);
+    const box = h("div", {});
+    const draw = () => {
+      const held = slot.get();
+      const on = held ?? rest.value ?? false;
+      box.replaceChildren(h("label", { class: `switch${held === undefined ? " unset" : ""}` },
+        h("input", { id, type: "checkbox", role: "switch", checked: on === true, onchange: (e) => { slot.set(e.target.checked); draw(); $("input", box).focus(); } }),
+        h("span", {}, on ? "On" : "Off", held === undefined && rest.from && h("span", { class: "hint" }, ` (${rest.from})`))));
+    };
+    draw();
+    return box;
+  },
+  choice(field, slot, path, id) {
+    const rest = inherited(field, path);
+    const wordy = field.options.some((option) => option.help);
+    const box = h("div", {});
+    const pick = (value) => { slot.set(value); draw(); };
+    const draw = () => {
+      const held = slot.get();
+      const from = (option) => held === undefined && option.value === rest.value;
+      const known = held === undefined || field.options.some((option) => option.value === held);
+      box.replaceChildren(
+        wordy
+          ? h("div", { class: "options", role: "radiogroup" }, field.options.map((option, i) =>
+              h("label", { class: `option${option.value === held ? " chosen" : ""}` },
+                h("input", { id: i === 0 ? id : null, type: "radio", name: id, checked: option.value === held, onchange: () => { pick(option.value); $("input:checked", box).focus(); } }),
+                h("b", {}, option.label),
+                h("span", { class: "from" }, from(option) && `In effect, ${rest.from}`),
+                option.help && h("small", {}, option.help))))
+          : h("div", { class: "segments", id }, field.options.map((option) =>
+              h("button", {
+                type: "button", "aria-pressed": String(option.value === held), "data-inherited": from(option), title: from(option) ? `In effect, ${rest.from}` : null,
+                onclick: () => pick(option.value),
+              }, option.label))),
+        known ? "" : h("p", { class: "hint" }, "The file holds ", h("code", {}, String(held)), ", which is none of these."));
+    };
+    draw();
+    return box;
+  },
+  words(field, slot, path, id) {
+    return wordList(field, id, () => slot.get(), (list) => slot.set(list.length ? list : undefined));
+  },
+  argv(field, slot, path, id) {
+    const held = () => (typeof slot.get() === "string" ? [slot.get()] : slot.get());
+    return wordList({ ...field, ordered: true, long: true }, id, held, (list) =>
+      slot.set(!list.length ? undefined : list.length === 1 && !Array.isArray(slot.get()) && !field.listOnly ? list[0] : list));
+  },
+  oneormany(field, slot, path, id) {
+    const held = () => (typeof slot.get() === "string" ? [slot.get()] : slot.get());
+    return wordList({ ...field, ordered: true }, id, held, (list) =>
+      slot.set(!list.length ? undefined : list.length === 1 && !Array.isArray(slot.get()) ? list[0] : list));
+  },
+  ports(field, slot, path, id) {
+    return wordList(field, id, () => slot.get()?.map(String), (list) => slot.set(list.length ? list.map(parseLimit) : undefined));
+  },
+  programs(field, slot, path, id) {
+    const box = h("div", {});
+    const draw = () => {
+      const held = slot.get();
+      if (held !== undefined && typeof held !== "string" && !(Array.isArray(held) && held.every((v) => typeof v === "string"))) return box.replaceChildren(elsewhere());
+      box.replaceChildren(
+        h("label", { class: "switch" },
+          h("input", { type: "checkbox", role: "switch", checked: held !== undefined, onchange: (e) => { slot.set(e.target.checked ? [] : undefined); draw(); } }),
+          h("span", {}, "Only the programs listed here")),
+        held !== undefined && h("div", { class: "end" }, wordList(field, id, () => (typeof held === "string" ? [slot.get()].flat() : slot.get()), (list) => slot.set(list))));
+    };
+    draw();
+    return box;
+  },
+  groups(field, slot, path, id) {
+    const box = h("div", { class: "entries" });
+    const draw = () => box.replaceChildren(
+      ...(slot.get() ?? []).map((_, i) => wordList(field, null, () => slot.get()[i], (list) => {
+        const groups = slot.get().map((group, at) => (at === i ? list : group)).filter((group) => group.length);
+        const gone = groups.length !== slot.get().length;
+        slot.set(groups.length ? groups : undefined);
+        if (gone) draw();
+      })),
+      h("div", {}, h("button", { class: "button", id, type: "button", onclick: () => { slot.set([...(slot.get() ?? []), [""]]); draw(); } }, "Add a group")));
+    draw();
+    return box;
+  },
+  pairs(field, slot, path, id) {
+    const box = h("div", { class: "list pairs" });
+    const write = (pairs) => slot.set(pairs.length ? Object.fromEntries(pairs) : undefined);
+    const draw = (focus) => {
+      const pairs = () => Object.entries(slot.get() ?? {});
+      const key = h("input", { id, class: "mono", "aria-label": field.keyLabel, placeholder: field.keyPlaceholder ?? field.keyLabel, spellcheck: "false" });
+      const value = h("input", { class: "mono", "aria-label": field.valueLabel, placeholder: field.placeholder ?? field.valueLabel, spellcheck: "false" });
+      const add = () => {
+        const name = key.value.trim();
+        if (!name) return key.focus();
+        write([...pairs().filter(([held]) => held !== name), [name, value.value]]);
+        draw(true);
+      };
+      for (const input of [key, value]) input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); add(); } });
+      box.replaceChildren(
+        h("ul", {}, pairs().map(([name, held], i) => h("li", {},
+          h("input", {
+            class: "mono", "aria-label": field.keyLabel, spellcheck: "false", value: name,
+            onchange: (e) => {
+              const renamed = e.target.value.trim();
+              if (renamed && !pairs().some(([other], at) => other === renamed && at !== i)) write(pairs().map((pair, at) => (at === i ? [renamed, pair[1]] : pair)));
+              draw();
+            },
+          }),
+          lineInput({ class: "mono", "aria-label": `${field.valueLabel} of ${name}` }, () => held, (text) => write(pairs().map((pair, at) => (at === i ? [pair[0], text] : pair)))),
+          h("button", { class: "quiet", type: "button", "aria-label": `Remove ${name}`, onclick: () => { write(pairs().filter((_, at) => at !== i)); draw(true); } }, "Remove")))),
+        h("div", { class: "add" }, key, value, h("button", { class: "quiet", type: "button", onclick: add }, "Add")));
+      if (focus) key.focus();
+    };
+    draw();
+    return box;
+  },
+  table(field, slot, path) {
+    const type = catalogue.types[field.type];
+    if (slot.get() !== undefined && !isTable(slot.get()) && !type.shorthand) return elsewhere();
+    return drawFields(field.type, openSlot(slot, type.shorthand), path);
+  },
+  tables(field, slot, path) {
+    return namedEntries(field, slot, path, []);
+  },
+  entries(field, slot, path) {
+    return itemEntries(field, () => slot.get() ?? [], (list) => slot.set(list.length ? list : undefined), path);
+  },
+  onetable(field, slot, path) {
+    const held = () => (isTable(slot.get()) ? [slot.get()] : slot.get() ?? []);
+    return itemEntries(field, held, (list) => slot.set(!list.length ? undefined : list.length === 1 && !Array.isArray(slot.get()) ? list[0] : list), path);
+  },
+  events(field, slot) {
+    const box = h("div", { class: "options" });
+    const modeOf = (event) => {
+      const held = slot.get();
+      if (Array.isArray(held)) return held.includes(event) ? undefined : "off";
+      return held?.[event];
+    };
+    const draw = () => box.replaceChildren(...field.options.map(({ value: event, label }) =>
+      h("label", { class: "option" }, h("span", {}), h("b", {}, label),
+        h("select", {
+          onchange: (e) => {
+            const modes = {};
+            for (const { value } of field.options) if (modeOf(value)) modes[value] = modeOf(value);
+            if (e.target.value) modes[event] = e.target.value;
+            else delete modes[event];
+            slot.set(Object.keys(modes).length ? modes : undefined);
+            draw();
+          },
+        }, h("option", { value: "" }, "As above"), field.modes.map((mode) => h("option", { value: mode.value, selected: modeOf(event) === mode.value }, mode.label))))));
+    draw();
+    return box;
+  },
+};
+
+const elsewhere = () => h("p", { class: "hint" }, "This is written in a form this page does not edit. Change it in the text of the file.");
+
+/** A list of short texts: one per line, a last line to add one, and as many as are pasted. */
+function wordList(field, id, get, set) {
+  const box = h("div", { class: "list" });
+  const list = () => (Array.isArray(get()) ? get() : []);
+  if (get() !== undefined && !Array.isArray(get())) return elsewhere();
+  const names = field.suggest === "bundles" ? overview.bundles : null;
+  const options = names && freshId();
+  const draw = (focus) => {
+    const add = h("input", { id, class: "mono", placeholder: list().length ? "Add another" : field.placeholder ? `Add, for example ${field.placeholder}` : "Add", "aria-label": `Add to ${field.label}`, spellcheck: "false", list: options });
+    const take = () => {
+      const given = field.long ? [add.value].filter(Boolean) : [add.value.trim()].filter(Boolean);
+      if (given.length) { set([...list(), ...given]); draw(true); }
+    };
+    add.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); take(); } });
+    add.addEventListener("change", () => { if (add.isConnected) take(); });
+    add.addEventListener("paste", (e) => {
+      const lines = e.clipboardData.getData("text").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+      if (lines.length > 1 && !add.value) { e.preventDefault(); set([...list(), ...lines]); draw(true); }
+    });
+    box.replaceChildren(
+      list().length > 0 && h("ul", {}, list().map((held, i) => {
+        const change = (text) => set(list().map((word, at) => (at === i ? text : word)));
+        const multiline = typeof held === "string" && held.includes("\n");
+        return h("li", {},
+          multiline
+            ? h("textarea", { class: "mono", spellcheck: "false", "aria-label": `${field.label}, ${i + 1}`, value: held, oninput: (e) => change(e.target.value) })
+            : h("input", { class: "mono", spellcheck: "false", "aria-label": `${field.label}, ${i + 1}`, value: held, oninput: (e) => change(e.target.value), onchange: (e) => { if (e.target.value === "") { set(list().filter((_, at) => at !== i)); draw(); } } }),
+          field.ordered && i > 0 && h("button", { class: "quiet", type: "button", "aria-label": `Move ${held} up`, onclick: () => { const next = list().slice(); [next[i - 1], next[i]] = [next[i], next[i - 1]]; set(next); draw(); } }, "Up"),
+          h("button", { class: "quiet", type: "button", "aria-label": `Remove ${held}`, onclick: () => { set(list().filter((_, at) => at !== i)); draw(true); } }, "Remove"));
+      })) || "",
+      h("div", { class: "add" }, add),
+      names ? h("datalist", { id: options }, names.map((name) => h("option", { value: name }))) : "");
+    if (focus) add.focus();
+  };
+  draw();
+  return box;
+}
+
+/** What an entry holds, in a few words, for its closed line. */
+function about(value) {
+  const held = Array.isArray(value) && value.every(isTable) ? value[0] : value;
+  if (typeof held === "string") return held;
+  if (Array.isArray(held)) return held.join(" ").split("\n")[0];
+  if (!isTable(held)) return "";
+  const main = held.description ?? held.cmd ?? held.from ?? held.path ?? held.key ?? held.by ?? held.match ?? held.use ?? held.socket;
+  return main === undefined ? Object.keys(held).join(", ") : [main].flat().join(" ").split("\n")[0];
+}
+
+/** The entries of a table whose names the writer chooses. */
+function namedEntries(field, slot, path, reserved) {
+  const box = h("div", { class: "entries" });
+  const names = () => Object.keys(slot.get() ?? {}).filter((name) => !reserved.includes(name));
+  const draw = (opened) => {
+    const input = h("input", { class: "mono", "aria-label": field.keyLabel, placeholder: field.keyPlaceholder ?? field.keyLabel, spellcheck: "false" });
+    const add = (e) => {
+      e.preventDefault();
+      const name = input.value.trim();
+      if (!name || reserved.includes(name)) return input.focus();
+      if (!names().includes(name)) slot.set({ ...(slot.get() ?? {}), [name]: {} });
+      draw(name);
+    };
+    box.replaceChildren(
+      ...names().map((name) => {
+        const own = childSlot(slot, name, true);
+        const line = h("span", { class: "about" }, about(own.get()));
+        const inside = h("div", { class: "inside" });
+        const entry = h("details", { class: "entry", open: name === opened, ontoggle: () => {
+          if (entry.open && !inside.firstChild) fill();
+          if (!entry.open) line.textContent = about(own.get());
+        } }, h("summary", {}, h("code", {}, name), line), inside);
+        const fill = () => {
+          inside.replaceChildren(
+            field.type === "RawApp"
+              ? h("p", {}, h("a", { href: linkTo({ kind: "here", name }, "command") }, "Open the settings of this app"))
+              : field.many ? credentials(field, own, [...path, name]) : drawFields(field.type, openSlot(own, catalogue.types[field.type].shorthand), [...path, name]),
+            h("div", { class: "row end" },
+              h("button", { class: "button danger", type: "button", onclick: () => { const { [name]: _, ...rest } = slot.get(); slot.set(Object.keys(rest).length ? rest : undefined); draw(); } }, `Remove ${name}`)));
+          drawMarks();
+        };
+        if (name === opened) fill();
+        return entry;
+      }),
+      h("form", { class: "row", onsubmit: add }, input, h("button", { class: "button" }, field.add ?? "Add")));
+  };
+  draw();
+  return box;
+}
+
+/** The named entries that stand in a table beside its own settings, as hosts do in `[secret]`. */
+function drawNamed(field, slot, path) {
+  return h("div", { class: "field" },
+    h("div", { class: "field-head" }, h("span", { class: "name" }, field.label)),
+    field.help && h("p", { class: "help" }, field.help),
+    namedEntries(field, slot, path, field.reserved ?? []));
+}
+
+/** The credentials of one host: one, or several. */
+function credentials(field, slot, path) {
+  const box = h("div", {});
+  const list = () => (Array.isArray(slot.get()) ? slot.get() : [slot.get() ?? {}]);
+  const items = {
+    get: list,
+    set: (held) => slot.set(held.length === 1 && !Array.isArray(slot.get()) ? held[0] : held),
+  };
+  const draw = () => box.replaceChildren(
+    ...list().map((_, i) => h("div", { class: "credential" },
+      drawFields(field.type, itemSlot(items, i), path),
+      list().length > 1 && h("div", { class: "row end" }, h("button", { class: "button", type: "button", onclick: () => { items.set(list().filter((_, at) => at !== i)); draw(); } }, "Remove this credential")))),
+    h("div", { class: "row end" }, h("button", { class: "button", type: "button", onclick: () => { slot.set([...list(), {}]); draw(); } }, "Add another for this host")));
+  draw();
+  return box;
+}
+
+/** A list of small tables. */
+function itemEntries(field, get, set, path) {
+  const box = h("div", { class: "entries" });
+  const shorthand = catalogue.types[field.type].shorthand;
+  const items = { get, set };
+  const draw = () => {
+    box.replaceChildren(
+      ...get().map((_, i) => h("div", { class: "entry" }, h("div", { class: "inside" },
+        drawFields(field.type, openSlot(itemSlot(items, i), shorthand), path),
+        h("div", { class: "row end" }, h("button", { class: "button danger", type: "button", onclick: () => { set(get().filter((_, at) => at !== i)); draw(); } }, "Remove"))))),
+      h("div", {}, h("button", { class: "button", type: "button", onclick: () => { set([...get(), shorthand ? "" : {}]); draw(); } }, field.add ?? "Add")));
+  };
+  draw();
+  return box;
+}
+
+// ---------------------------------------------------------------- the file beside the form
+
+/** The view of the file the person chose, or none: its changes once there are any. */
+let fileTab;
+
+function tomlLine(text) {
+  const line = h("div", {});
+  if (/^\s*#/.test(text)) line.append(h("span", { class: "comment" }, text));
+  else if (/^\s*\[/.test(text) && /\]\s*(#.*)?$/.test(text)) line.append(h("span", { class: "table" }, text));
+  else {
+    let at = 0;
+    for (const found of text.matchAll(/"(?:\\.|[^"\\])*"|'[^']*'|#.*$/g)) {
+      line.append(text.slice(at, found.index), h("span", { class: found[0][0] === "#" ? "comment" : "string" }, found[0]));
+      at = found.index + found[0].length;
+    }
+    line.append(text.slice(at));
+  }
+  return line;
+}
+
+/** Each run of changed lines, what it takes out before what it puts in. */
+function drawDiff(lines) {
+  const runs = [];
+  for (const line of lines) {
+    if (line.at) runs.push({ at: line.at, removed: [], added: [] });
+    runs.at(-1)[line.added ? "added" : "removed"].push(line.text);
+  }
+  return runs.flatMap(({ at, removed, added }) => [
+    h("div", { class: "at" }, `line ${removed.length ? at[0] : at[1]}`),
+    removed.map((text) => h("div", { class: "removed" }, text)),
+    added.map((text) => h("div", { class: "added" }, text)),
+  ]).flat();
+}
+
+const RISKS = { high: "High", notable: "Notable", info: "Plain" };
+function drawGrants(grants) {
+  return h("ul", { class: "grants" }, grants.map((grant) => h("li", { class: grant.risk },
+    h("span", { class: "risk" }, RISKS[grant.risk]),
+    h("span", { class: "what" }, h("code", {}, grant.field), " ", grant.what, grant.app && ` for ${grant.app}`),
+    grant.why && h("small", {}, grant.why))));
+}
+const told = (title, lines, bad) => lines?.length > 0 && h("div", { class: bad ? "bad" : "" }, h("h3", {}, title), h("ul", {}, lines.map((line) => h("li", {}, line))));
+
+function currentDraft() {
+  return route.scope && drafts.get(keyOf(placeOf(route.scope).target));
+}
+
+function drawCounts() {
+  const draft = currentDraft();
+  const button = $(".sheet-button");
+  if (button) button.textContent = draft?.touched ? "Review and save" : "Show the file";
+}
+
+function drawFile() {
+  const pane = $(".ink-pane");
+  if (!pane) return;
+  const draft = currentDraft();
+  $(".shell").classList.toggle("no-file", !draft);
+  pane.hidden = !draft;
+  $(".sheet-button").hidden = !draft;
+  drawCounts();
+  if (!draft) return;
+  const { file, outcome } = draft;
+  const writing = draft.asText !== undefined;
+  const view = fileTab ?? (draft.touched ? "changes" : "whole");
+  const tab = (id, label) => h("button", { type: "button", "aria-pressed": String(!writing && view === id), onclick: () => { if (!writing || leaveText(draft)) { fileTab = id; drawFile(); } } }, label);
+  const held = $("textarea", pane);
+  if (writing && held?.dataset.of === keyOf(draft.target)) {
+    $(".verdict", pane).replaceWith(drawVerdict(draft));
+    $("footer", pane).replaceWith(drawActions(draft));
+    return;
+  }
+  const text = outcome?.text ?? file.text;
+  pane.replaceChildren(
+    h("header", {},
+      h("h2", {}, file.path.split("/").pop()),
+      h("p", { class: "where" }, file.path, file.link && `, a link to ${file.link}`),
+      h("div", { class: "tabs" },
+        tab("changes", "Changes"), tab("whole", "Whole file"),
+        h("button", { type: "button", "aria-pressed": String(writing), onclick: () => { if (!writing) { draft.asText = outcome?.text ?? file.text; drawFile(); drawPage(); $("textarea", pane)?.focus(); } } }, "Edit as text"))),
+    writing
+      ? h("textarea", { "data-of": keyOf(draft.target), "aria-label": "Text of the file", spellcheck: "false", value: draft.asText, oninput: (e) => { draft.asText = e.target.value; draft.changed(); } })
+      : view === "whole"
+        ? (text ? h("pre", { class: "toml" }, text.replace(/\n$/, "").split("\n").map(tomlLine)) : h("p", { class: "toml empty" }, "The file does not exist yet."))
+        : outcome?.diff.length
+          ? h("pre", { class: "toml" }, drawDiff(outcome.diff))
+          : h("p", { class: "toml empty" }, draft.touched ? "Working out the change…" : "Nothing changed yet. What you change on the left shows here as it will be written."),
+    drawVerdict(draft),
+    drawActions(draft));
+}
+
+function drawVerdict(draft) {
+  const { outcome, problem, file } = draft;
+  if (problem) {
+    return h("div", { class: "verdict" }, told("This cannot be written", [problem.message], true),
+      problem.status === 409 && h("div", {}, h("button", { class: "button", type: "button", onclick: () => reload(draft) }, "Load the file again")));
+  }
+  return h("div", { class: "verdict" },
+    !outcome && file.unreadable && told("The file does not read as TOML", [file.unreadable], true),
+    outcome && [
+      told("This cannot be saved", outcome.refused, true),
+      told("A launch would stop", outcome.stops, true),
+      told("Wrong before this change too", outcome.faults),
+      told("Note", outcome.notes),
+      !outcome.refused.length && outcome.grants?.length > 0 && (outcome.may_trust
+        ? h("div", {}, h("h3", {}, "What this change grants"), drawGrants(outcome.grants))
+        : h("details", { class: "more" }, h("summary", {}, `What the file grants once approved: ${count(outcome.grants.length, "item")}`), drawGrants(outcome.grants))),
+    ]);
+}
+
+function drawActions(draft) {
+  const { outcome, file } = draft;
+  const ready = draft.touched && outcome && !outcome.refused.length;
+  const save = (label, trust, primary) => h("button", { class: `button${primary ? " primary" : ""}`, type: "button", disabled: !ready, onclick: (e) => write(draft, trust, e.target) }, label);
+  const others = [...drafts.values()].filter((other) => other !== draft && other.touched);
+  return h("footer", {},
+    file.gated && outcome?.may_trust ? [save("Save and trust", true, true), save("Save only", false)] : save("Save", false, true),
+    draft.touched && h("button", { class: "button", type: "button", onclick: () => { draft.value = draft.file.value ?? {}; draft.laidOn = undefined; draft.asText = undefined; if (draft.file.value === null) draft.asText = draft.file.text; $("textarea", $(".ink-pane"))?.remove(); draft.preview(); drawPage(); } }, "Discard"),
+    file.gated && draft.touched && outcome && !outcome.may_trust && h("p", { class: "others" }, `Saved without trust: ${outcome.why_untrusted}. You can review and trust it after.`),
+    others.length > 0 && h("p", { class: "others" }, "Also changed and not saved: ", others.flatMap((other, i) => [i > 0 && ", ", h("a", { href: linkTo(scopeOf(other.target), null) }, other.target.name ?? other.file.path.split("/").pop())])));
+}
+const scopeOf = (target) => (target.kind === "project" ? { kind: "project" } : target);
+
+/** Go back to the forms: they are laid on the text as it was edited. */
+function leaveText(draft) {
+  if (draft.asText === draft.file.text && draft.file.value !== null) {
+    draft.asText = undefined;
+  } else {
+    if (!draft.outcome?.value || draft.outcome.text !== draft.asText) {
+      toast("The forms come back once the text reads as TOML.");
+      return false;
+    }
+    draft.value = draft.outcome.value;
+    draft.laidOn = draft.asText;
+    draft.asText = undefined;
+  }
+  $("textarea", $(".ink-pane"))?.remove();
+  draft.preview();
+  drawPage();
+  return true;
+}
+
+async function reload(draft) {
+  await draft.load();
+  $("textarea", $(".ink-pane"))?.remove();
+  drawFile();
+  drawPage();
+}
+
+async function write(draft, trust, button) {
+  button.disabled = true;
+  try {
+    const done = await call("apply", { project, target: draft.target, base: draft.file.base, text: draft.outcome.text, trust });
+    await draft.load();
+    $("textarea", $(".ink-pane"))?.remove();
+    overview = await call("overview", { project });
+    resolved = undefined;
+    drawFrame();
+    await drawRoute();
+    const said = [...done.stops.map((stop) => `A launch now stops: ${stop}`), ...done.notes];
+    if (said.length) inform(done.trusted ? "Saved and trusted" : "Saved", said);
+    else toast(done.trusted ? "Saved and trusted" : overview.trust === "changed" && draft.file.gated ? "Saved. A launch stops until you approve it." : draft.file.gated ? "Saved. Review it to trust it." : "Saved");
+  } catch (e) {
+    draft.problem = e;
+    drawFile();
+  }
+}
+
+// ---------------------------------------------------------------- pages
+
+const enc = encodeURIComponent;
+const linkTo = (scope, section) => `#/edit/${scope.kind}/${enc(scope.name ?? "-")}/${section ?? ""}`;
+
+function readRoute() {
+  const [, page, kind, name, section, field] = location.hash.split("/").map(decodeURIComponent);
+  if (page !== "edit") return { page: page || "home" };
+  const scope = name === "-" ? { kind } : { kind, name };
+  return { page, scope, section: section || sectionsOf(scope)[0].id, field };
+}
+function sectionsOf(scope) {
+  const fields = catalogue.types[placeOf(scope).type].fields;
+  return catalogue.sections.filter((section) => fields.some((field) =>
+    section.fields.includes(field.key) && (!field.only || field.only === scope.kind)));
+}
+
+function drawFrame() {
+  const trust = { untrusted: "Settings not approved", changed: "Changed since you approved it", trusted: "Trusted" }[overview.trust];
+  const pane = h("aside", { class: "ink-pane", "aria-label": "The file" });
+  document.body.replaceChildren(h("div", { class: "shell no-file" },
+    h("header", { class: "bar" },
+      h("button", { class: "button menu-button", type: "button", onclick: () => $(".map").classList.toggle("open") }, "Menu"),
+      h("a", { class: "brand", href: "#/" }, h("img", { src: "/mark.svg", alt: "" }), h("span", {}, "sbx")),
+      h("button", { class: "button project", type: "button", title: `Project: ${project}`, onclick: chooseProject }, h("span", {}, h("bdi", { dir: "ltr" }, project))),
+      trust && h("button", { class: `trust${overview.trust === "trusted" ? "" : " waits"}`, type: "button", onclick: () => (location.hash = "#/trust") }, h("span", {}, trust), h("b", { "aria-hidden": "true" }, "Review")),
+      h("div", { class: "spacer" }),
+      h("button", { class: "button finder", type: "button", onclick: find, "aria-label": "Find a setting" }, h("b", { "aria-hidden": "true" }, "Find"), h("span", {}, "Find a setting"), h("kbd", {}, "Ctrl K")),
+      themeButton()),
+    h("nav", { class: "map", "aria-label": "Settings" }),
+    h("main", { class: "page", tabindex: "-1" }),
+    pane),
+    h("button", { class: "button primary sheet-button", type: "button", hidden: true, onclick: () => pane.classList.toggle("open") }));
+}
+
+const themeButton = () => h("button", { class: "quiet theme", type: "button", onclick: switchTheme, "aria-label": "Switch between light and dark" }, "Theme");
+
+function drawMap() {
+  const scope = route.scope ?? { kind: "project" };
+  const link = (href, label, here, extra) => h("a", { href, "aria-current": here ? "page" : null }, label, extra);
+  const groups = Map.groupBy(sectionsOf(scope), (section) => section.group);
+  const number = (n) => h("span", { class: "count" }, n);
+  $(".map").replaceChildren(
+    h("section", {},
+      link("#/", "Overview", route.page === "home"),
+      link("#/trust", "Trust", route.page === "trust", overview.trust && overview.trust !== "trusted" && h("span", { class: "dot", title: "Waits for you" }))),
+    ...[...groups].map(([group, sections]) => h("section", {}, h("h2", {}, group),
+      sections.map((section) => link(linkTo(scope, section.id), section.title, route.page === "edit" && route.section === section.id)))),
+    h("section", {}, h("h2", {}, "Library"),
+      link("#/apps", "Apps", route.page === "apps", number(overview.apps.length)),
+      link("#/bundles", "Bundles", route.page === "bundles", number(overview.bundles.length)),
+      link("#/groups", "Network groups", route.page === "groups", number(overview.groups.length))),
+    h("section", { class: "in-map" }, themeButton()));
+  $(".map").classList.remove("open");
+}
+
+let drawing = 0;
+async function drawRoute() {
+  route = readRoute();
+  const turn = ++drawing;
+  drawMap();
+  resolved = undefined;
+  try {
+    if (route.page === "edit") {
+      const { scope } = route;
+      const draft = await draftOf(placeOf(scope).target);
+      const known = overview.apps.includes(scope.name) || (scope.kind === "here" && draft.file.value?.app?.[scope.name]);
+      const seen = scope.kind === "project" ? {} : known && ["app", "here"].includes(scope.kind) ? { app: scope.name } : undefined;
+      const view = seen && (await call("effective", { project, ...seen }).catch(() => undefined));
+      if (turn !== drawing) return;
+      resolved = view;
+    }
+    await drawPage();
+    if (turn !== drawing) return;
+    drawFile();
+  } catch (e) {
+    if (token) $(".page")?.replaceChildren(h("div", { class: "notice bad" }, h("h2", {}, "This page could not be read"), h("p", {}, e.message)));
+  }
+}
+
+async function drawPage() {
+  marks = [];
+  const page = $(".page");
+  if (!page) return;
+  const draw = { edit: drawSection, trust: drawTrust, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
+  const content = await draw();
+  page.replaceChildren(...[content].flat(Infinity).filter(Boolean));
+  drawMarks();
+  if (route.field) {
+    const found = document.getElementById(`s-${route.field}`);
+    for (let up = found; up; up = up.parentElement) if (up.tagName === "DETAILS") up.open = true;
+    found?.scrollIntoView({ block: "center" });
+    found?.classList.add("found");
+  } else page.scrollTop = 0;
+}
+
+function drawScope() {
+  const { scope, section } = route;
+  const kept = (to) => linkTo(to, sectionsOf(to).some(({ id }) => id === section) ? section : null);
+  const option = (to, label) => h("a", { href: kept(to), "aria-current": scope.kind === to.kind ? "true" : null }, label);
+  const inline = Object.keys(drafts.get("project/")?.value.app ?? {});
+  const apps = [...new Set([...overview.apps, ...inline])].sort();
+  if (scope.kind === "bundle" || scope.kind === "group") {
+    return h("div", { class: "scope" }, h("a", { href: `#/${scope.kind}s` }, scope.kind === "bundle" ? "Bundles" : "Network groups"), h("strong", { class: "mono" }, scope.name), h("button", { class: "quiet", type: "button", onclick: () => removeEntry(scope) }, "Delete"));
+  }
+  const isApp = scope.kind === "app" || scope.kind === "here";
+  return h("div", { class: "scope" },
+    h("div", { class: "segments", role: "group", "aria-label": "Whose settings" },
+      option({ kind: "project" }, "This project"), option({ kind: "global" }, "Every project"),
+      h("a", { href: isApp ? null : "#/apps", "aria-current": isApp ? "true" : null }, "One app")),
+    isApp && [
+      h("select", { "aria-label": "App", onchange: (e) => (location.hash = kept({ kind: overview.apps.includes(e.target.value) ? "app" : "here", name: e.target.value })) },
+        [...new Set([scope.name, ...apps])].sort().map((name) => h("option", { value: name, selected: name === scope.name }, name))),
+      h("div", { class: "segments", role: "group", "aria-label": "Where" }, option({ kind: "app", name: scope.name }, "Everywhere"), option({ kind: "here", name: scope.name }, "In this project")),
+      scope.kind === "app" && drafts.get(keyOf(scope))?.file.exists && h("button", { class: "quiet", type: "button", onclick: () => removeEntry(scope) }, "Delete"),
+    ]);
+}
+
+function drawSection() {
+  const section = catalogue.sections.find(({ id }) => id === route.section);
+  const { target, path, type } = placeOf(route.scope);
+  const draft = drafts.get(keyOf(target));
+  const slot = path.reduce((at, key) => childSlot(at, key), rootSlot(draft));
+  const listed = section.id === "command" && type === "RawConfig" ? [] : section.fields;
+  const waits = draft.file.gated && draft.file.trust && draft.file.trust !== "trusted";
+  return [
+    drawScope(),
+    h("h1", {}, section.title),
+    h("p", { class: "lead" }, section.summary),
+    waits && h("div", { class: "notice waits" }, h("p", {}, draft.file.trust === "changed" ? "This project changed since you approved it: a launch stops until you approve it again." : "sbx sets aside most of what this project's file asks for until you approve it."), h("a", { class: "button", href: "#/trust" }, "Review it")),
+    draft.asText !== undefined
+      ? h("div", { class: "notice" }, h("p", {}, draft.file.value === null ? "The file does not read as TOML, so its settings cannot be shown. Correct its text on the right." : "You are editing the file as text."), draft.file.value !== null && h("button", { class: "button", type: "button", onclick: () => { if (leaveText(draft)) drawFile(); } }, "Back to the forms"))
+      : drawFields(type, slot, [], listed),
+  ];
+}
+
+async function drawHome() {
+  const view = await call("effective", { project });
+  const at = (section) => linkTo({ kind: "project" }, section);
+  const rules = view.network?.Allowlist;
+  const mode = networkMode(view.network);
+  const say = {
+    none: "No network", shared: "This machine's network, unfiltered",
+    deny: `Only what is allowed: ${count(rules?.allow.length ?? 0, "rule")}`,
+    ask: `Asks you, past ${count(rules?.allow.length ?? 0, "allowed rule")}`,
+    allow: `Everything but ${count(rules?.deny.length ?? 0, "refused rule")}`,
+  }[mode];
+  const closed = view.fs_deny.length + view.fs_scan.length;
+  const desktop = [{ None: null, Offscreen: "hidden display", Wayland: "windows on your desktop" }[view.gui], view.gpu && "graphics card", view.audio && "sound and microphone", view.dbus && "desktop services"].filter(Boolean);
+  const sums = [
+    ["Network", "network", say + (view.forward.length ? `, ${count(view.forward.length, "port")} opened to this machine` : "")],
+    ["Files", "files", `The project, ${view.binds.length ? `${count(view.binds.length, "shared path")}` : "nothing else of this machine"}${closed ? `, ${count(closed, "closed path")}` : ""}`],
+    ["Programs", "programs", { off: "Any program may run", observe: "Any program may run, and is listed", enforce: `Any but ${count(view.proc.deny.length, "refused program")}`, ask: "Asks you before a new program runs" }[view.proc.mode] ?? view.proc.mode],
+    ["Credentials", "credentials", [view.secrets.length && count(view.secrets.length, "credential") + " added to requests", view.ssh_agent.length && count(view.ssh_agent.length, "SSH key")].filter(Boolean).join(", ") || "None"],
+    ["Packages", "packages", view.packages.length ? count(view.packages.length, "package") : "None of its own"],
+    ["Desktop", "desktop", desktop.length ? desktop.join(", ").replace(/^./, (c) => c.toUpperCase()) : "None"],
+    ["Tasks", "tasks", view.tasks.length ? count(view.tasks.length, "task") : "None"],
+  ];
+  const warnings = [...new Set([...overview.warnings, ...view.warnings])];
+  return [
+    h("h1", {}, project.split("/").pop() || "/"),
+    h("p", { class: "lead" }, "What a sandbox started from this folder gets, once the settings of this project and of every project are put together."),
+    overview.trust && overview.trust !== "trusted" && h("div", { class: "notice waits" },
+      h("h2", {}, overview.trust === "changed" ? "This project's settings changed since you approved them" : "This project's settings wait for your approval"),
+      h("p", {}, overview.trust === "changed" ? "A launch stops until you approve them again. Below is what applies without them." : "Until then sbx sets aside what they ask for. Below is what applies without them."),
+      h("a", { class: "button", href: "#/trust" }, "Review them")),
+    h("div", { class: "sums" }, sums.map(([label, section, text]) => h("a", { href: at(section) }, h("b", {}, label), h("span", {}, text)))),
+    warnings.length > 0 && h("details", { class: "more section-title" }, h("summary", {}, count(warnings.length, "warning")), h("ul", { class: "notice" }, warnings.map((line) => h("li", {}, line)))),
+    h("h2", { class: "section-title" }, "Apps"),
+    overview.apps.length
+      ? h("div", { class: "names" }, overview.apps.map((name) => h("a", { href: linkTo({ kind: "app", name }, null) }, name)))
+      : h("p", { class: "lead" }, "No app is installed yet. ", h("a", { href: "#/apps" }, "Add the first one")),
+  ];
+}
+
+const LIBRARY = {
+  app: { title: "Apps", lead: "A program sbx starts by its name, in a sandbox of its own: sbx run --app name.", names: () => overview.apps, one: "app", placeholder: "my-app" },
+  bundle: { title: "Bundles", lead: "Packages, network rules and settings that several apps share. An app names the ones it uses.", names: () => overview.bundles, one: "bundle", placeholder: "my-tool" },
+  group: { title: "Network groups", lead: "Destinations under one name. A rule reaches them all as @name.", names: () => overview.groups, one: "network group", placeholder: "my-hosts" },
+};
+function drawLibrary(kind) {
+  const { title, lead, names, one, placeholder } = LIBRARY[kind];
+  const list = h("div", { class: "names" });
+  const input = h("input", { class: "mono", "aria-label": `Filter, or name a new ${one}`, placeholder: names().length ? `Filter, or name a new ${one}` : placeholder, spellcheck: "false", oninput: () => draw() });
+  const create = h("button", { class: "button" }, "Create");
+  const draw = () => {
+    const wanted = input.value.trim().toLowerCase();
+    list.replaceChildren(...names().filter((name) => name.toLowerCase().includes(wanted)).map((name) => h("a", { href: linkTo({ kind, name }, null) }, name)));
+    create.disabled = !wanted || names().includes(input.value.trim());
+  };
+  draw();
+  return [
+    h("h1", {}, title), h("p", { class: "lead" }, lead),
+    h("form", { class: "row section-title", onsubmit: (e) => { e.preventDefault(); const name = input.value.trim(); if (name) location.hash = linkTo({ kind, name }, null); } }, input, create),
+    list,
+  ];
+}
+
+async function removeEntry(scope) {
+  const draft = drafts.get(keyOf(placeOf(scope).target));
+  const { one } = LIBRARY[scope.kind];
+  if (draft.file.exists && !(await ask(`Delete the ${one} ${scope.name}?`, `This deletes ${draft.file.path}. It cannot be undone.`, "Delete"))) return;
+  try {
+    const done = draft.file.exists ? await call("remove", { project, target: draft.target, base: draft.file.base }) : { notes: [] };
+    drafts.delete(keyOf(draft.target));
+    overview = await call("overview", { project });
+    location.hash = `#/${scope.kind}s`;
+    if (done.notes.length) inform("Deleted", done.notes);
+    else toast("Deleted");
+  } catch (e) {
+    inform("Nothing was deleted", [e.message]);
+  }
+}
+
+async function drawTrust() {
+  let review;
+  if (overview.trust) review = await call("review", { project });
+  if (!review) {
+    return [h("h1", {}, "Trust"), h("p", { class: "lead" }, "This project has no settings file, so there is nothing to approve. What you save from here is approved as you save it.")];
+  }
+  const unsaved = drafts.get("project/")?.touched;
+  const approve = async (e) => {
+    e.target.disabled = true;
+    try {
+      await call("approve", { project, digest: review.digest });
+      await refreshTrust();
+      toast("Trusted");
+    } catch (error) {
+      inform("Nothing was trusted", [error.message]);
+      drawPage();
+    }
+  };
+  const revoke = async () => {
+    if (!(await ask("Take back your approval?", "sbx will set this project's settings aside again until you approve them.", "Take it back"))) return;
+    await call("revoke", { project }).then(refreshTrust, (error) => inform("Nothing changed", [error.message]));
+  };
+  if (review.state === "trusted") {
+    return [
+      h("h1", {}, "Trust"),
+      h("p", { class: "lead" }, "You approved the settings of this project as they are. After a change made outside this page, a launch stops until you approve them again."),
+      h("ul", { class: "notice" }, review.files.map(({ name }) => h("li", {}, h("code", {}, name)))),
+      h("div", { class: "row end" }, h("button", { class: "button", type: "button", onclick: revoke }, "Take back your approval")),
+    ];
+  }
+  return [
+    h("h1", {}, review.approved_before ? "Changed since you approved it" : "Approve this project's settings"),
+    h("p", { class: "lead" }, review.approved_before ? "A launch stops until you approve these files again. Approving lets a sandbox started from this project have what is below." : "Whoever wrote these files chose what is below. Approving lets a sandbox started from this project have it."),
+    review.fault && h("div", { class: "notice bad" }, h("h2", {}, "What it grants cannot be told"), h("p", {}, review.fault)),
+    review.stops.length > 0 && h("div", { class: "notice bad" }, h("h2", {}, "Once approved, a launch would stop"), h("ul", {}, review.stops.map((stop) => h("li", {}, stop)))),
+    h("h2", { class: "section-title" }, "What it grants"),
+    review.grants?.length ? drawGrants(review.grants) : h("p", { class: "lead" }, review.fault ? "Read the text below." : "Nothing more than what applies today."),
+    h("h2", { class: "section-title" }, review.approved_before ? "What changed" : "What is in the files"),
+    review.files.map((file) => h("div", { class: "end" }, h("h3", { class: "mono" }, file.name),
+      file.diff.length
+        ? h("pre", { class: "toml diff" }, file.known ? drawDiff(file.diff) : file.text.replace(/\n$/, "").split("\n").map(tomlLine))
+        : h("p", { class: "help" }, "The same as when you approved it."))),
+    unsaved && h("p", { class: "hint end" }, "The changes you have not saved are not part of this."),
+    h("div", { class: "row end" }, h("button", { class: "button primary", type: "button", onclick: approve }, "Trust these contents")),
+  ];
+}
+async function refreshTrust() {
+  overview = await call("overview", { project });
+  const draft = drafts.get("project/");
+  if (draft && !draft.touched) await draft.load();
+  drawFrame();
+  await drawRoute();
+}
+
+// ---------------------------------------------------------------- finding, choosing, telling
+
+let index;
+function settingsIndex() {
+  if (index) return index;
+  index = [];
+  const seen = new Set();
+  const walk = (type, path, section, home) => {
+    for (const field of catalogue.types[type].fields) {
+      const at = [...path, field.key];
+      const where = path.length ? section : catalogue.sections.find((candidate) => candidate.fields.includes(field.key));
+      const key = at.join(".");
+      if (field.key === "*" || !where || seen.has(`${home}${key}`)) continue;
+      seen.add(`${home}${key}`);
+      index.push({ label: field.label, path: key, section: where, home, only: field.only, words: `${field.label} ${field.help ?? ""} ${key} ${where.title} ${(field.options ?? []).map((option) => option.label).join(" ")}`.toLowerCase() });
+      if (field.kind === "table") walk(field.type, at, where, home);
+    }
+  };
+  walk("RawConfig", [], null, "RawConfig");
+  walk("RawApp", [], null, "RawApp");
+  walk("RawBundle", [], null, "RawBundle");
+  return index;
+}
+
+function find() {
+  const scope = route.scope ?? { kind: "project" };
+  const type = placeOf(scope).type;
+  const home = type === "RawGroupFile" ? "RawConfig" : type;
+  const input = h("input", { type: "search", "aria-label": "Find a setting, an app or a bundle", placeholder: "Find a setting, an app or a bundle", role: "combobox", "aria-expanded": "true" });
+  const results = h("div", { class: "results", role: "listbox" });
+  const box = h("dialog", { class: "finder-box", onclose: () => box.remove(), onclick: (e) => { if (e.target === box) box.close(); } }, input, results);
+  const go = (href) => { box.close(); if (location.hash === href) drawPage(); else location.hash = href; };
+  const target = type === "RawGroupFile" ? { kind: "project" } : scope;
+  let at = 0;
+  const draw = () => {
+    const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
+    const fits = (text) => words.every((word) => text.includes(word));
+    const settings = settingsIndex().filter((entry) => entry.home === home && fits(entry.words) && (!entry.only || entry.only === target.kind));
+    const near = (entry) => entry.label.toLowerCase().startsWith(words[0]) || entry.path.split(".").pop().split("_").includes(words[0]);
+    const first = (entry) => (words.length && near(entry) ? 0 : 1);
+    settings.sort((a, b) => first(a) - first(b));
+    const named = words.length ? Object.entries(LIBRARY).flatMap(([kind, library]) => library.names().filter((name) => fits(`${name} ${library.one}`)).map((name) => ({ label: name, about: library.one, href: linkTo({ kind, name }, null) }))) : [];
+    const all = [...named.slice(0, 6), ...settings.map((entry) => ({ label: entry.label, about: entry.section.title, href: `${linkTo(target, entry.section.id)}/${enc(entry.path)}` })), ...named.slice(6)].slice(0, 40);
+    at = Math.min(at, Math.max(all.length - 1, 0));
+    results.replaceChildren(...(all.length ? all.map((entry, i) => h("button", { type: "button", role: "option", "aria-selected": String(i === at), onclick: () => go(entry.href) }, h("span", {}, entry.label), h("small", {}, entry.about))) : [h("p", { class: "ask" }, "Nothing by that name.")]));
+    results.children[at]?.scrollIntoView({ block: "nearest" });
+  };
+  input.addEventListener("input", () => { at = 0; draw(); });
+  input.addEventListener("keydown", (e) => {
+    const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+    if (step) { e.preventDefault(); at = Math.max(0, Math.min(results.children.length - 1, at + step)); draw(); }
+    if (e.key === "Enter") { e.preventDefault(); results.children[at]?.click(); }
+  });
+  document.body.append(box);
+  draw();
+  box.showModal();
+}
+
+function chooseProject() {
+  const input = h("input", { class: "mono", "aria-label": "Folder of the project", placeholder: "/path/to/a/project", spellcheck: "false", value: "" });
+  const results = h("div", { class: "results" });
+  const said = h("p", { class: "hint", hidden: true });
+  const box = h("dialog", { class: "finder-box", onclose: () => box.remove(), onclick: (e) => { if (e.target === box) box.close(); } },
+    h("form", { onsubmit: (e) => { e.preventDefault(); go(input.value.trim() || results.firstChild?.dataset.path); } }, input), results, h("div", { class: "ask" }, said, h("p", { class: "help" }, "A folder not listed is opened by its full path.")));
+  const go = async (path) => {
+    if (!path) return;
+    const waiting = [...drafts.values()].filter((draft) => draft.touched && draft.target.kind === "project");
+    if (waiting.length && !(await ask("Leave without saving?", "The changes to this project's file are not saved.", "Leave"))) return;
+    try {
+      const next = await call("overview", { project: path });
+      overview = next;
+      project = next.project;
+      sessionStorage.setItem("sbx-project", project);
+      drafts.delete("project/");
+      box.close();
+      drawFrame();
+      await drawRoute();
+    } catch (e) {
+      said.textContent = e.message;
+      said.hidden = false;
+    }
+  };
+  const draw = () => results.replaceChildren(...overview.projects.filter((path) => path.toLowerCase().includes(input.value.trim().toLowerCase())).map((path) =>
+    h("button", { type: "button", "data-path": path, "aria-selected": String(path === project), onclick: () => go(path) }, h("span", { class: "mono" }, path), path === project && h("small", {}, "open"))));
+  input.addEventListener("input", draw);
+  document.body.append(box);
+  draw();
+  box.showModal();
+}
+
+function ask(title, text, yes) {
+  return new Promise((answer) => {
+    const box = h("dialog", { onclose: () => { box.remove(); answer(box.returnValue === "yes"); } },
+      h("form", { class: "ask", method: "dialog" }, h("h2", {}, title), h("p", {}, text),
+        h("div", { class: "row" }, h("button", { class: "button", value: "no", autofocus: true }, "Cancel"), h("button", { class: "button danger", value: "yes" }, yes))));
+    document.body.append(box);
+    box.showModal();
+  });
+}
+function inform(title, lines) {
+  const box = h("dialog", { onclose: () => box.remove() },
+    h("form", { class: "ask", method: "dialog" }, h("h2", {}, title), h("ul", {}, lines.map((line) => h("li", {}, line))), h("div", { class: "row" }, h("button", { class: "button" }, "Close"))));
+  document.body.append(box);
+  box.showModal();
+}
+function toast(text) {
+  $(".toast")?.remove();
+  const box = h("div", { class: "toast", role: "status" }, text);
+  document.body.append(box);
+  setTimeout(() => box.remove(), 3200);
+}
+
+// ---------------------------------------------------------------- start
+
+const dark = matchMedia("(prefers-color-scheme: dark)");
+function setTheme() {
+  document.documentElement.dataset.theme = localStorage.getItem("sbx-theme") ?? (dark.matches ? "dark" : "light");
+}
+function switchTheme() {
+  localStorage.setItem("sbx-theme", document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+  setTheme();
+}
+
+async function start() {
+  setTheme();
+  dark.addEventListener("change", setTheme);
+  const ticket = location.hash.match(/^#ticket=(\w+)$/)?.[1];
+  if (ticket) {
+    history.replaceState(null, "", "/");
+    const answer = await fetch("/api/session", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ticket }) });
+    const data = await answer.json();
+    if (!answer.ok) return showSignIn(data.error);
+    token = data.token;
+    project = data.project;
+    sessionStorage.setItem("sbx-session", token);
+    sessionStorage.setItem("sbx-project", project);
+  }
+  if (!token || !project) return showSignIn();
+  catalogue = await (await fetch("/catalogue.json")).json();
+  overview = await call("overview", { project });
+  project = overview.project;
+  drawFrame();
+  await drawRoute();
+  addEventListener("hashchange", drawRoute);
+  addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k" && token) { e.preventDefault(); if (!$("dialog[open]")) find(); }
+    if (e.key === "Escape") $(".ink-pane.open")?.classList.remove("open");
+  });
+  addEventListener("beforeunload", (e) => { if ([...drafts.values()].some((draft) => draft.touched)) e.preventDefault(); });
+}
+// A link pasted over an open console changes the fragment alone, which loads nothing.
+addEventListener("hashchange", () => { if (location.hash.startsWith("#ticket=")) location.reload(); });
+start().catch((e) => { if (token) document.body.replaceChildren(h("main", { class: "signin" }, h("h1", {}, "The console did not open"), h("p", {}, e.message))); });

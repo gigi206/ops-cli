@@ -250,6 +250,7 @@ const sidebars: SidebarsConfig = {
         'cli/untrust',
         'cli/upgrade',
         'cli/version',
+        'cli/web',
       ],
     },
     {

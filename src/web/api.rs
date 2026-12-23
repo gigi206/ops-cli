@@ -1,0 +1,979 @@
+//! What the console's page asks for and writes.
+//!
+//! A config file is edited here as it is by `sbx config edit`: whole, by a person who sees it. The
+//! page sends back the values it was given, changed; they are laid onto the file as it is written
+//! ([`super::reconcile`]), and the text that gives is shown, with what it breaks and what it
+//! grants, before it is written ([`preview`]). [`apply`] writes that text and no other, over the
+//! contents it was made from and no others.
+//!
+//! Trust keeps the rule every verb keeps. A write re-trusts a project's config only where
+//! `--trust` would ([`crate::local_save_permitted`]): over contents that were approved. Any other
+//! contents are approved through a review ([`review`]), and [`approve`] names the contents that
+//! review showed, so that a file rewritten from inside a cage in between is not approved with them.
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use serde_json::{Value as Json, json};
+
+use super::http::Response;
+use super::reconcile;
+use crate::cli::config::LaunchRefusals;
+use crate::cli::trust::{Review, Shown, line_diff};
+use crate::config::manage::{self, ManageError};
+use crate::trust::{self, ConfigRead, TrustState};
+use crate::{config, diag};
+
+/// What a call answers with: a document for the page, or the refusal it shows.
+type Answer = Result<Json, Response>;
+
+/// The config file a call is about.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum Target {
+    /// The `.sbx.toml` of the project the page is on.
+    Project,
+    /// The global `sbx.toml`.
+    Global,
+    /// A file of `apps/`.
+    App { name: String },
+    /// A file of `bundles/`.
+    Bundle { name: String },
+    /// A file of `net-groups/`.
+    Group { name: String },
+}
+
+/// A [`Target`] found on disk.
+struct Place {
+    /// The entry the target names.
+    entry: PathBuf,
+    /// The file it is written in: the entry, or the file an entry trusted by location links to,
+    /// which is what `-c` names to a verb that refuses the link.
+    file: PathBuf,
+    /// Whether a launch applies it under a trust marker.
+    gated: bool,
+}
+
+impl Target {
+    fn place(&self, project: &Path) -> Result<Place, Response> {
+        let named = |dir: Option<PathBuf>, name: &str| {
+            if !config::is_valid_file_name(name) {
+                return Err(Response::refusal(
+                    422,
+                    &format!(
+                        "`{}` cannot name a file: {}",
+                        diag::visible(name),
+                        config::FILE_NAME_RULE
+                    ),
+                ));
+            }
+            Ok(dir.map(|dir| dir.join(format!("{name}.toml"))))
+        };
+        let entry = match self {
+            Target::Project => Some(project.join(config::PROJECT_CONFIG)),
+            Target::Global => manage::scope_path(&manage::Scope::Global, project).ok(),
+            Target::App { name } => named(config::profiles_dir(), name)?,
+            Target::Bundle { name } => named(config::bundles_dir(), name)?,
+            Target::Group { name } => named(config::net_groups_dir(), name)?,
+        }
+        .ok_or_else(|| Response::refusal(500, &ManageError::NoGlobalDir.to_string()))?;
+        let gated = matches!(self, Target::Project);
+        let file = match manage::link_at(&entry) {
+            Some(target) if !gated => target,
+            _ => entry.clone(),
+        };
+        Ok(Place { entry, file, gated })
+    }
+}
+
+/// The hash a set of contents goes by between two calls. A file that is not there has one of its
+/// own, which no contents hash to.
+fn base_of(read: &ConfigRead) -> Option<String> {
+    match read {
+        ConfigRead::Absent => Some("absent".into()),
+        ConfigRead::Bytes(bytes) => Some(trust::hash_bytes(bytes)),
+        ConfigRead::Unreadable => None,
+    }
+}
+
+/// A target as one read found it, and what its trust says.
+struct Found {
+    place: Place,
+    read: ConfigRead,
+    /// The text read, empty where there is no file.
+    text: String,
+    base: String,
+    /// The verdict and the files it covers, for a project's config.
+    trust: Option<(TrustState, trust::TrustInputs)>,
+    /// Why a write to a project's config cannot be trusted along with it, when it cannot.
+    untrusted_write: Option<String>,
+}
+
+impl Found {
+    /// Why `text`, written here, cannot be trusted as it is written, or `None` when it can. A trust
+    /// covers the mise and sops files a config names besides the config: an edit that names one, or
+    /// no longer does, changes what is approved to files this page did not show.
+    fn untrusted_with(&self, text: &str) -> Option<String> {
+        if self.untrusted_write.is_some() {
+            return self.untrusted_write.clone();
+        }
+        let (_, approved) = self.trust.as_ref()?;
+        match trust::trust_inputs_for(&self.place.file, text.as_bytes()) {
+            Ok(covered) if covered == *approved => None,
+            Ok(_) => Some("it changes which mise or sops files the approval covers".into()),
+            Err(e) => Some(format!("cannot trust {e}")),
+        }
+    }
+}
+
+/// Read the target of a call, once.
+fn find(target: &Target, project: &Path) -> Result<Found, Response> {
+    let place = target.place(project)?;
+    if place.gated
+        && let Some(link) = manage::link_at(&place.entry)
+    {
+        return Err(Response::refusal(
+            422,
+            &ManageError::Link(place.entry, link).to_string(),
+        ));
+    }
+    let store = trust::default_store_dir().filter(|_| place.gated);
+    let (read, trust, untrusted_write) = match &store {
+        Some(store) => {
+            let judged = trust::admission(store, &place.file);
+            let has_mise = !trust::mise_files_for(&place.file, judged.read.bytes()).is_empty();
+            let why = if !trust::records_trust_for(&place.file) {
+                Some(trust::NO_TRUST_FOR_PATH.to_string())
+            } else if let Some(why) = judged.untrustable {
+                Some(format!("cannot trust {why}"))
+            } else if crate::local_save_permitted(judged.read.exists(), judged.state, has_mise) {
+                None
+            } else if judged.read.exists() {
+                Some("the file holds contents you have not approved".into())
+            } else {
+                Some("the mise files beside it have not been approved".into())
+            };
+            (judged.read, Some((judged.state, judged.inputs)), why)
+        }
+        None => {
+            let read = match config::safety::read_safe_bytes(&place.file) {
+                Ok(bytes) => ConfigRead::Bytes(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => ConfigRead::Absent,
+                Err(_) => ConfigRead::Unreadable,
+            };
+            let why = place
+                .gated
+                .then(|| "no directory was found to keep trust in".to_string());
+            (read, None, why)
+        }
+    };
+    let Some(base) = base_of(&read) else {
+        let why = config::safety::read_safe_bytes(&place.file).err();
+        return Err(Response::refusal(
+            422,
+            &why.map_or_else(
+                || "the file could not be read; load it again".into(),
+                |e| e.to_string(),
+            ),
+        ));
+    };
+    let text = String::from_utf8(read.bytes().to_vec()).map_err(|_| {
+        Response::refusal(
+            422,
+            &ManageError::Parse(place.file.clone(), "not UTF-8 text".into()).to_string(),
+        )
+    })?;
+    Ok(Found {
+        place,
+        read,
+        text,
+        base,
+        trust,
+        untrusted_write,
+    })
+}
+
+/// The refusal of a call made from contents the file no longer holds.
+fn changed_since() -> Response {
+    Response::refusal(
+        409,
+        "the file changed since this page read it: load it again and redo the change",
+    )
+}
+
+/// The word the page knows a trust verdict by.
+fn state_word(state: TrustState) -> &'static str {
+    match state {
+        TrustState::Trusted => "trusted",
+        TrustState::Untrusted => "untrusted",
+        TrustState::Changed => "changed",
+    }
+}
+
+/// `path` as the page shows it.
+fn shown(path: &Path) -> String {
+    diag::visible_path(path)
+}
+
+/// `lines` as a person is to read them ([`diag::visible`]).
+fn visible(lines: &[String]) -> Vec<String> {
+    lines.iter().map(|line| diag::visible(line)).collect()
+}
+
+/// The lines `new` changes of `old`, for the page to draw. They are shown for approval, so a
+/// character that would make one read as something else is written out, as the terminal does.
+fn diff_json(old: &str, new: &str) -> Json {
+    line_diff(old, new)
+        .iter()
+        .map(|line| {
+            json!({
+                "at": line.opens.map(|(was, now)| [was, now]),
+                "added": line.added,
+                "text": diag::visible(line.text),
+            })
+        })
+        .collect()
+}
+
+/// What an approval grants, for the page to list.
+fn grants_json(grants: &[config::Grant]) -> Json {
+    grants
+        .iter()
+        .map(|grant| {
+            json!({
+                "app": grant.app.as_deref().map(diag::visible),
+                "field": grant.field,
+                "what": diag::visible(&grant.what),
+                "risk": match grant.risk {
+                    config::Risk::High => "high",
+                    config::Risk::Notable => "notable",
+                    config::Risk::Info => "info",
+                },
+                "why": diag::visible(&grant.why),
+            })
+        })
+        .collect()
+}
+
+/// A project directory a call names: an absolute path to a directory that is there.
+fn project_dir(given: &str) -> Result<PathBuf, Response> {
+    let path = Path::new(given);
+    if !path.is_absolute() {
+        return Err(Response::refusal(
+            422,
+            "a project is named by its full path",
+        ));
+    }
+    match path.canonicalize() {
+        Ok(dir) if dir.is_dir() => Ok(dir),
+        Ok(dir) => Err(Response::refusal(
+            422,
+            &format!("{} is not a directory", shown(&dir)),
+        )),
+        Err(e) => Err(Response::refusal(422, &format!("{}: {e}", shown(path)))),
+    }
+}
+
+/// The arguments of a call, read off its body.
+fn read<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, Response> {
+    serde_json::from_slice(body)
+        .map_err(|e| Response::refusal(400, &format!("the call does not read: {e}")))
+}
+
+/// A call on a project.
+#[derive(Deserialize)]
+struct OnProject {
+    project: String,
+}
+
+/// A call on a config file.
+#[derive(Deserialize)]
+struct OnTarget {
+    project: String,
+    target: Target,
+}
+
+/// An edit to preview.
+#[derive(Deserialize)]
+struct Edit {
+    project: String,
+    target: Target,
+    /// The contents the edit was made from, as [`base_of`] names them.
+    base: String,
+    /// The whole document as text, when it was edited as such.
+    text: Option<String>,
+    /// The whole document as values, for the forms: laid onto the text given, or onto the file.
+    value: Option<serde_json::Map<String, Json>>,
+}
+
+/// A text to write, over the contents it was made from.
+#[derive(Deserialize)]
+struct Write {
+    project: String,
+    target: Target,
+    base: String,
+    text: String,
+    /// Whether the person asked for what they saw to be trusted as it is written.
+    #[serde(default)]
+    trust: bool,
+}
+
+/// A file to remove, while it holds the contents read.
+#[derive(Deserialize)]
+struct Removal {
+    project: String,
+    target: Target,
+    base: String,
+}
+
+/// The approval of the contents one review showed.
+#[derive(Deserialize)]
+struct Approve {
+    project: String,
+    digest: String,
+}
+
+/// What to resolve: the project, or one app from it.
+#[derive(Deserialize)]
+struct Effective {
+    project: String,
+    app: Option<String>,
+}
+
+/// Answer the call `name`, or `None` when there is none by that name.
+pub(super) fn call(name: &str, body: &[u8], data_dir: Option<&Path>) -> Option<Response> {
+    let answer = match name {
+        "overview" => read(body).and_then(|args| overview(&args, data_dir)),
+        "document" => read(body).and_then(|args| document(&args)),
+        "preview" => read(body).and_then(|args| preview(&args)),
+        "apply" => read(body).and_then(|args| apply(&args)),
+        "remove" => read(body).and_then(|args| remove(&args)),
+        "review" => read(body).and_then(|args| review(&args)),
+        "approve" => read(body).and_then(|args| approve(&args)),
+        "revoke" => read(body).and_then(|args| revoke(&args)),
+        "effective" => read(body).and_then(|args| effective(&args)),
+        _ => return None,
+    };
+    Some(answer.map_or_else(|refused| refused, |value| Response::json(200, &value)))
+}
+
+/// Where the page starts: the project it is on, the ones sbx has launched, and what the global
+/// config directory holds.
+fn overview(args: &OnProject, data_dir: Option<&Path>) -> Answer {
+    let project = project_dir(&args.project)?;
+    let (names, warnings) = config::config_file_names();
+    let entry = project.join(config::PROJECT_CONFIG);
+    Ok(json!({
+        "version": crate::release::version_line(),
+        "project": project,
+        "trust": trust::default_store_dir()
+            .filter(|_| entry.exists())
+            .map(|store| state_word(trust::state(&store, &entry))),
+        "projects": launched_projects(data_dir, &project),
+        "apps": names.apps,
+        "bundles": names.bundles,
+        "groups": names.groups,
+        "warnings": visible(&warnings),
+    }))
+}
+
+/// The projects sbx has launched whose directory is still there, and `current`, in path order. A
+/// tree that names none, or one that is not text, is left out: the page could not ask for it.
+fn launched_projects(data_dir: Option<&Path>, current: &Path) -> Vec<String> {
+    let trees = data_dir
+        .and_then(|dir| std::fs::read_dir(dir.join("projects")).ok())
+        .into_iter()
+        .flatten()
+        .flatten();
+    let mut projects: std::collections::BTreeSet<String> = trees
+        .filter_map(|tree| crate::sandbox::read_marker(&tree.path()).ok().flatten())
+        .filter(|dir| dir.is_dir())
+        .filter_map(|dir| dir.into_os_string().into_string().ok())
+        .collect();
+    projects.extend(current.to_str().map(str::to_string));
+    projects.into_iter().collect()
+}
+
+/// One config file: its text, and its values for the forms.
+fn document(args: &OnTarget) -> Answer {
+    let found = find(&args.target, &project_dir(&args.project)?)?;
+    let parsed = found.text.parse::<toml_edit::DocumentMut>();
+    Ok(json!({
+        "path": shown(&found.place.entry),
+        "link": (found.place.file != found.place.entry).then(|| shown(&found.place.file)),
+        "exists": found.read.exists(),
+        "base": found.base,
+        "text": found.text,
+        "value": parsed.as_ref().ok().map(reconcile::to_json),
+        "unreadable": parsed.err().map(|e| diag::visible_lines(&e.to_string())),
+        "gated": found.place.gated,
+        "trust": found
+            .trust
+            .filter(|_| found.read.exists())
+            .map(|(state, _)| state_word(state)),
+    }))
+}
+
+/// What writing an edit would do, and the text it would write.
+fn preview(args: &Edit) -> Answer {
+    let project = project_dir(&args.project)?;
+    let found = find(&args.target, &project)?;
+    if found.base != args.base {
+        return Err(changed_since());
+    }
+    let laid_on = args.text.as_ref().unwrap_or(&found.text);
+    let text = match &args.value {
+        Some(value) => {
+            reconcile::reconcile(laid_on, value).map_err(|why| Response::refusal(422, &why))?
+        }
+        None => laid_on.clone(),
+    };
+    let verdict = manage::judge_document(&found.place.file, &found.text, &text);
+    let mut grants = Json::Null;
+    let mut stops = Vec::new();
+    if let Some((state, _)) = &found.trust {
+        // What a launch reads today, against what it reads once the edit is approved.
+        let before = config::load_as(&project, found.text.as_bytes(), *state);
+        let after = config::load_as(&project, text.as_bytes(), TrustState::Trusted);
+        if let (Ok(before), Ok(after)) = (before, after) {
+            let mut given = config::grants(&before, &after);
+            config::sort_grants(&mut given);
+            grants = grants_json(&given);
+            stops = config::refusals_introduced(&before, &after);
+        }
+    }
+    let parsed = text.parse::<toml_edit::DocumentMut>().ok();
+    let why_untrusted = found.untrusted_with(&text);
+    Ok(json!({
+        "text": text,
+        "value": parsed.as_ref().map(reconcile::to_json),
+        "diff": diff_json(&found.text, &text),
+        "changed": text != found.text,
+        "refused": verdict.brought,
+        "faults": verdict.held,
+        "notes": visible(&verdict.notes),
+        "stops": visible(&stops),
+        "grants": grants,
+        "gated": found.place.gated,
+        "may_trust": found.place.gated && why_untrusted.is_none(),
+        "why_untrusted": why_untrusted,
+    }))
+}
+
+/// Write an edit, and trust it where the person asked for it and the contents it was made from
+/// were approved.
+fn apply(args: &Write) -> Answer {
+    let project = project_dir(&args.project)?;
+    let found = find(&args.target, &project)?;
+    if found.base != args.base {
+        return Err(changed_since());
+    }
+    if args.trust
+        && let Some(why) = found.untrusted_with(&args.text)
+    {
+        return Err(Response::refusal(
+            409,
+            &format!("nothing was written: {why}, so the edit cannot be trusted with it"),
+        ));
+    }
+    let file = found.place.file;
+    let was = match &found.read {
+        ConfigRead::Absent => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        read => Ok(read.bytes().to_vec()),
+    };
+    let launch = LaunchRefusals::over(&project, &file, Some(&was));
+    let written = manage::replace_document(&file, found.read, &args.text).map_err(|e| match e {
+        ManageError::ChangedSinceChecked(_) => changed_since(),
+        e => Response::refusal(422, &e.to_string()),
+    })?;
+    let mut notes = written.notes.clone();
+    let mut trusted = false;
+    if let (true, Some((_, inputs)), Some(store)) =
+        (args.trust, &found.trust, trust::default_store_dir())
+    {
+        match trust::trust_written(&store, &file, written.text.as_bytes(), inputs) {
+            Ok(()) => trusted = true,
+            Err(e) => notes.push(format!(
+                "the edit was written, and could not be trusted: {e}"
+            )),
+        }
+    }
+    let (stops, more) = launch.notes_introduced(&written.text, &notes);
+    notes.extend(more);
+    Ok(json!({ "trusted": trusted, "stops": visible(&stops), "notes": visible(&notes) }))
+}
+
+/// Remove an app, a bundle or an egress group, by its file.
+fn remove(args: &Removal) -> Answer {
+    let project = project_dir(&args.project)?;
+    if matches!(args.target, Target::Project | Target::Global) {
+        return Err(Response::refusal(
+            422,
+            "only an app, a bundle or a network group can be removed",
+        ));
+    }
+    let found = find(&args.target, &project)?;
+    if found.base != args.base {
+        return Err(changed_since());
+    }
+    let (users, unread) = match &args.target {
+        Target::Bundle { name } => config::apps_using_bundle(name),
+        _ => Default::default(),
+    };
+    manage::remove_document(&found.place.entry, found.read).map_err(|e| match e {
+        ManageError::ChangedSinceChecked(_) => changed_since(),
+        e => Response::refusal(422, &e.to_string()),
+    })?;
+    let mut notes = unread;
+    if !users.is_empty() {
+        notes.push(format!(
+            "these apps still use it, and none of them starts until it is back or dropped from \
+             their `use`: {}",
+            users.join(", ")
+        ));
+    }
+    Ok(json!({ "notes": notes }))
+}
+
+/// The project config a review is about, and the trust store its answer is kept in.
+fn reviewed(project: &str) -> Result<(PathBuf, PathBuf), Response> {
+    let entry = project_dir(project)?.join(config::PROJECT_CONFIG);
+    let store = trust::default_store_dir()
+        .ok_or_else(|| Response::refusal(500, "no directory was found to keep trust in"))?;
+    if !trust::records_trust_for(&entry) {
+        return Err(Response::refusal(422, trust::NO_TRUST_FOR_PATH));
+    }
+    Ok((entry, store))
+}
+
+/// What trusting the project's config covers and grants, as it stands.
+fn review(args: &OnProject) -> Answer {
+    let (entry, store) = reviewed(&args.project)?;
+    let review = Review::of(&store, &entry).map_err(|e| Response::refusal(422, &e.to_string()))?;
+    let was = |name: &str| {
+        let text = |files: &Vec<Shown>| {
+            files
+                .iter()
+                .find(|(held, _)| held == name)
+                .map(|(_, text)| text.clone())
+        };
+        review.was.as_ref().and_then(text)
+    };
+    let mut files: Vec<Json> = review
+        .now
+        .iter()
+        .map(|(name, text)| {
+            let before = was(name);
+            json!({
+                "name": diag::visible(name),
+                "text": diag::visible_lines(text),
+                "known": before.is_some(),
+                "diff": diff_json(before.as_deref().unwrap_or_default(), text),
+            })
+        })
+        .collect();
+    // A file the approval covered and the project no longer has is a change like another.
+    let gone = review
+        .was
+        .iter()
+        .flatten()
+        .filter(|(name, _)| !review.now.iter().any(|(now, _)| now == name));
+    files.extend(gone.map(|(name, text)| {
+        json!({
+            "name": diag::visible(name), "text": "", "known": true, "diff": diff_json(text, ""),
+        })
+    }));
+    let (grants, stops, fault) = match &review.approval {
+        Some(Ok(approval)) => (
+            grants_json(&approval.grants),
+            visible(&approval.stops),
+            None,
+        ),
+        Some(Err(why)) => (Json::Null, Vec::new(), Some(diag::visible_lines(why))),
+        None => (Json::Null, Vec::new(), None),
+    };
+    Ok(json!({
+        "path": shown(&entry),
+        "state": state_word(review.state),
+        "digest": review.digest,
+        "approved_before": review.was.is_some(),
+        "files": files,
+        "grants": grants,
+        "stops": stops,
+        "fault": fault,
+    }))
+}
+
+/// Trust the project's config, holding what the review `digest` names showed.
+fn approve(args: &Approve) -> Answer {
+    let (entry, store) = reviewed(&args.project)?;
+    let review = Review::of(&store, &entry).map_err(|e| Response::refusal(422, &e.to_string()))?;
+    if review.digest != args.digest {
+        return Err(Response::refusal(
+            409,
+            "the files changed since this page showed them: nothing was trusted, review them again",
+        ));
+    }
+    review
+        .record(&store, &entry)
+        .map_err(|e| Response::refusal(500, &e.to_string()))?;
+    Ok(json!({ "state": "trusted" }))
+}
+
+/// Take back the trust of the project's config.
+fn revoke(args: &OnProject) -> Answer {
+    let (entry, store) = reviewed(&args.project)?;
+    let had = trust::untrust(&store, &entry).map_err(|e| Response::refusal(500, &e.to_string()))?;
+    Ok(json!({ "had": had }))
+}
+
+/// The configuration a launch resolves, for the project or for one app from it.
+fn effective(args: &Effective) -> Answer {
+    let project = project_dir(&args.project)?;
+    let view = match &args.app {
+        None => serde_json::to_value(config::view::build(&project)),
+        Some(name) => match config::view::build_app_detail(&project, name) {
+            Some(app) => serde_json::to_value(app),
+            None => {
+                return Err(Response::refusal(
+                    404,
+                    &format!("no app is named `{}`", diag::visible(name)),
+                ));
+            }
+        },
+    };
+    view.map_err(|e| Response::refusal(500, &e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{EnvLock, EnvVar, TmpDir, env_lock};
+
+    /// A project and the directories of a user, every one of them the test's own.
+    struct Desk {
+        tmp: TmpDir,
+        _env: [EnvVar; 3],
+        _lock: EnvLock,
+    }
+
+    impl Desk {
+        fn new() -> Self {
+            let lock = env_lock();
+            let tmp = TmpDir::new();
+            for dir in ["config/sbx", "state", "data", "shop"] {
+                std::fs::create_dir_all(tmp.path().join(dir)).unwrap();
+            }
+            let env = [
+                EnvVar::set("XDG_CONFIG_HOME", tmp.join("config")),
+                EnvVar::set("XDG_STATE_HOME", tmp.join("state")),
+                EnvVar::set("XDG_DATA_HOME", tmp.join("data")),
+            ];
+            Desk {
+                tmp,
+                _env: env,
+                _lock: lock,
+            }
+        }
+
+        fn project(&self) -> PathBuf {
+            self.tmp.path().join("shop").canonicalize().unwrap()
+        }
+
+        fn config(&self) -> PathBuf {
+            self.project().join(config::PROJECT_CONFIG)
+        }
+
+        /// The status and the answer of a call on the project.
+        fn call(&self, name: &str, mut args: Json) -> (u16, Json) {
+            args["project"] = json!(self.project());
+            let answer = call(name, args.to_string().as_bytes(), None).expect("the call exists");
+            let body = serde_json::from_slice(answer.body()).expect("an answer is JSON");
+            (answer.status(), body)
+        }
+
+        /// The answer of a call that is let through.
+        fn get(&self, name: &str, args: Json) -> Json {
+            let (status, answer) = self.call(name, args);
+            assert_eq!(status, 200, "{name}: {answer}");
+            answer
+        }
+
+        fn trust_word(&self) -> Json {
+            self.get("overview", json!({}))["trust"].clone()
+        }
+    }
+
+    fn project_file() -> Json {
+        json!({ "kind": "project" })
+    }
+
+    #[test]
+    fn an_edit_made_in_the_forms_is_shown_then_written_as_shown() {
+        let desk = Desk::new();
+        let doc = desk.get("document", json!({ "target": project_file() }));
+        assert_eq!(doc["exists"], false);
+        assert_eq!(doc["value"], json!({}));
+
+        let edit = json!({
+            "target": project_file(), "base": doc["base"],
+            "value": { "network": { "mode": "deny", "allow": ["example.com"] } },
+        });
+        let seen = desk.get("preview", edit);
+        assert_eq!(seen["refused"], json!([]));
+        assert_eq!(seen["may_trust"], true, "{seen}");
+        assert!(!desk.config().exists(), "a preview writes nothing");
+        let grants = seen["grants"].as_array().unwrap();
+        assert!(
+            grants
+                .iter()
+                .any(|g| g["what"].as_str().unwrap().contains("example.com")),
+            "{grants:?}"
+        );
+
+        let write = json!({
+            "target": project_file(), "base": doc["base"], "text": seen["text"], "trust": true,
+        });
+        let done = desk.get("apply", write);
+        assert_eq!(done["trusted"], true);
+        let written = std::fs::read_to_string(desk.config()).unwrap();
+        assert_eq!(json!(written), seen["text"]);
+        assert_eq!(desk.trust_word(), "trusted");
+        let view = desk.get("effective", json!({}));
+        assert!(
+            view["network"].to_string().contains("example.com"),
+            "{}",
+            view["network"]
+        );
+    }
+
+    #[test]
+    fn an_edit_of_contents_nobody_approved_is_not_trusted_with_them() {
+        let desk = Desk::new();
+        std::fs::write(desk.config(), "gpu = true\n").unwrap();
+        let doc = desk.get("document", json!({ "target": project_file() }));
+        assert_eq!(doc["trust"], "untrusted");
+        let edit =
+            |value: Json| json!({ "target": project_file(), "base": doc["base"], "value": value });
+        let seen = desk.get("preview", edit(json!({ "gpu": true, "audio": true })));
+        assert_eq!(seen["may_trust"], false);
+
+        let write = |trust: bool| {
+            json!({
+                "target": project_file(), "base": doc["base"], "text": seen["text"], "trust": trust,
+            })
+        };
+        let (status, why) = desk.call("apply", write(true));
+        assert_eq!(status, 409, "{why}");
+        assert_eq!(
+            std::fs::read_to_string(desk.config()).unwrap(),
+            "gpu = true\n"
+        );
+        assert_eq!(desk.get("apply", write(false))["trusted"], false);
+        assert_eq!(desk.trust_word(), "untrusted");
+    }
+
+    #[test]
+    fn a_file_that_changed_since_it_was_read_is_neither_written_nor_removed() {
+        let desk = Desk::new();
+        let app = json!({ "kind": "app", "name": "tool" });
+        let missing = desk.get("document", json!({ "target": app }));
+        let write = json!({
+            "target": app, "base": missing["base"], "text": "cmd = \"tool\"\n", "trust": false,
+        });
+        desk.get("apply", write.clone());
+        let file = desk.tmp.path().join("config/sbx/apps/tool.toml");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "cmd = \"tool\"\n");
+        assert_eq!(desk.get("overview", json!({}))["apps"], json!(["tool"]));
+
+        for (name, args) in [
+            ("apply", write),
+            (
+                "preview",
+                json!({ "target": app, "base": missing["base"], "value": {} }),
+            ),
+            ("remove", json!({ "target": app, "base": missing["base"] })),
+        ] {
+            assert_eq!(desk.call(name, args).0, 409, "{name}");
+        }
+        assert!(file.exists());
+
+        let now = desk.get("document", json!({ "target": app }));
+        desk.get("remove", json!({ "target": app, "base": now["base"] }));
+        assert!(!file.exists());
+        for kept in [project_file(), json!({ "kind": "global" })] {
+            let doc = desk.get("document", json!({ "target": kept }));
+            let args = json!({ "target": kept, "base": doc["base"] });
+            assert_eq!(desk.call("remove", args).0, 422, "{kept}");
+        }
+    }
+
+    #[test]
+    fn a_review_approves_what_it_showed_and_nothing_else() {
+        let desk = Desk::new();
+        std::fs::write(desk.config(), "network = \"none\"\n").unwrap();
+        let shown = desk.get("review", json!({}));
+        assert_eq!(shown["state"], "untrusted");
+        assert_eq!(shown["approved_before"], false);
+
+        std::fs::write(desk.config(), "network = \"shared\"\n").unwrap();
+        let stale = json!({ "digest": shown["digest"] });
+        assert_eq!(desk.call("approve", stale).0, 409);
+        assert_eq!(desk.trust_word(), "untrusted");
+
+        let shown = desk.get("review", json!({}));
+        let grants = shown["grants"].as_array().unwrap();
+        assert!(grants.iter().any(|g| g["risk"] == "high"), "{grants:?}");
+        desk.get("approve", json!({ "digest": shown["digest"] }));
+        assert_eq!(desk.trust_word(), "trusted");
+
+        std::fs::write(desk.config(), "network = \"shared\"\ngpu = true\n").unwrap();
+        let again = desk.get("review", json!({}));
+        assert_eq!(
+            (&again["state"], &again["approved_before"]),
+            (&json!("changed"), &json!(true))
+        );
+        let added: Vec<&Json> = again["files"][0]["diff"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .collect();
+        assert_eq!(
+            added.len(),
+            1,
+            "the review shows the change alone: {added:?}"
+        );
+        assert_eq!(added[0]["text"], "gpu = true");
+
+        assert_eq!(desk.get("revoke", json!({}))["had"], true);
+        assert_eq!(desk.trust_word(), "untrusted");
+    }
+
+    #[test]
+    fn a_project_config_that_is_a_link_is_not_edited_through_it() {
+        let desk = Desk::new();
+        let elsewhere = desk.tmp.path().join("elsewhere.toml");
+        std::fs::write(&elsewhere, "gpu = true\n").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, desk.config()).unwrap();
+        assert_eq!(
+            desk.call("document", json!({ "target": project_file() })).0,
+            422
+        );
+    }
+
+    #[test]
+    fn a_name_that_leaves_the_config_directory_is_refused() {
+        let desk = Desk::new();
+        for name in ["../sbx", "a/b", "", ".."] {
+            let target = json!({ "kind": "bundle", "name": name });
+            assert_eq!(
+                desk.call("document", json!({ "target": target })).0,
+                422,
+                "{name:?}"
+            );
+        }
+        let relative = call("overview", br#"{"project":"shop"}"#, None).unwrap();
+        assert_eq!(relative.status(), 422);
+    }
+
+    #[test]
+    fn a_document_that_does_not_read_is_given_as_text_to_repair() {
+        let desk = Desk::new();
+        let file = desk.tmp.path().join("config/sbx/sbx.toml");
+        std::fs::write(&file, "gpu = [\n").unwrap();
+        let target = json!({ "kind": "global" });
+        let doc = desk.get("document", json!({ "target": target }));
+        assert_eq!(doc["value"], Json::Null);
+        assert!(doc["unreadable"].is_string());
+        let edit = json!({ "target": target, "base": doc["base"], "text": "gpu = true\n" });
+        let seen = desk.get("preview", edit);
+        assert_eq!(seen["value"], json!({ "gpu": true }));
+        let write = json!({ "target": target, "base": doc["base"], "text": seen["text"] });
+        desk.get("apply", write);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "gpu = true\n");
+    }
+
+    #[test]
+    fn an_edit_that_takes_in_a_file_nobody_was_shown_is_not_trusted_with_it() {
+        let desk = Desk::new();
+        let planted = desk.project().join("extra.toml");
+        std::fs::write(&planted, "[tools]\n\"nix:hello\" = \"latest\"\n").unwrap();
+        // A first config, then an approved one that starts to name the file.
+        for before in [None, Some("gpu = true\n")] {
+            if let Some(text) = before {
+                std::fs::write(desk.config(), text).unwrap();
+                let shown = desk.get("review", json!({}));
+                desk.get("approve", json!({ "digest": shown["digest"] }));
+                assert_eq!(desk.trust_word(), "trusted");
+            }
+            let doc = desk.get("document", json!({ "target": project_file() }));
+            let mut edit = json!({
+                "target": project_file(), "base": doc["base"],
+                "value": { "gpu": true, "mise_files": ["extra.toml"] },
+            });
+            let seen = desk.get("preview", edit.clone());
+            assert_eq!(seen["may_trust"], false, "{before:?}: {seen}");
+            edit["text"] = seen["text"].clone();
+            edit["trust"] = json!(true);
+            assert_eq!(desk.call("apply", edit).0, 409, "{before:?}");
+            assert_eq!(
+                std::fs::read_to_string(desk.config()).ok().as_deref(),
+                before
+            );
+        }
+        // One of a name mise reads by itself, planted beside an approved config, ends its trust.
+        std::fs::rename(&planted, desk.project().join("mise.toml")).unwrap();
+        let doc = desk.get("document", json!({ "target": project_file() }));
+        assert_eq!(doc["trust"], "changed");
+        let edit =
+            json!({ "target": project_file(), "base": doc["base"], "value": { "gpu": false } });
+        assert_eq!(desk.get("preview", edit)["may_trust"], false);
+    }
+
+    #[test]
+    fn what_is_shown_for_approval_writes_out_what_would_misread() {
+        let desk = Desk::new();
+        let text = "# \u{202e}elbmesnu\u{2028}[network]\r\nnetwork = \"shared\"\n";
+        std::fs::write(desk.config(), text).unwrap();
+        let shown = desk.get("review", json!({}));
+        let doc = desk.get("document", json!({ "target": project_file() }));
+        assert_eq!(doc["text"], text, "what is edited is the file as it is");
+        let edit = json!({ "target": project_file(), "base": doc["base"], "text": "gpu = true\n" });
+        let seen = desk.get("preview", edit);
+        for (what, given) in [
+            ("text", &shown["files"][0]["text"]),
+            ("diff", &shown["files"][0]["diff"]),
+            ("edit", &seen["diff"]),
+        ] {
+            let given = given.to_string();
+            assert!(!given.contains(['\u{202e}', '\u{2028}']), "{what}: {given}");
+            assert!(given.contains("u{202e}elbmesnu"), "{what}: {given}");
+        }
+    }
+
+    #[test]
+    fn an_app_that_is_a_link_is_edited_through_it_and_removed_without_its_target() {
+        let desk = Desk::new();
+        let apps = desk.tmp.path().join("config/sbx/apps");
+        std::fs::create_dir_all(&apps).unwrap();
+        let kept = desk.tmp.path().join("dotfiles.toml");
+        std::fs::write(&kept, "cmd = \"old\"\n").unwrap();
+        let link = apps.join("tool.toml");
+        std::os::unix::fs::symlink(&kept, &link).unwrap();
+
+        let app = json!({ "kind": "app", "name": "tool" });
+        let doc = desk.get("document", json!({ "target": app }));
+        assert!(
+            doc["link"].is_string(),
+            "the page says where it leads: {doc}"
+        );
+        let edit = json!({ "target": app, "base": doc["base"], "text": "cmd = \"new\"\n" });
+        desk.get("apply", edit);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "cmd = \"new\"\n");
+        assert!(link.is_symlink(), "the link stays one");
+
+        let doc = desk.get("document", json!({ "target": app }));
+        desk.get("remove", json!({ "target": app, "base": doc["base"] }));
+        assert!(!link.is_symlink() && kept.exists());
+    }
+}

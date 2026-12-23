@@ -335,6 +335,9 @@ pub(crate) enum ManageError {
     /// The `proc` field is neither a mode string nor a table (a malformed config) — refuse rather
     /// than guess.
     MalformedProc(String),
+    /// A whole document put forward for a file ([`replace_document`]) brings these faults, which
+    /// the file did not hold: nothing was written.
+    DocumentFaults(Vec<String>),
     /// The `fs` field is not a table (a malformed config) — refuse rather than guess.
     ///
     /// It has no bare-string sibling to promote, unlike [`ManageError::MalformedProc`]: `[fs]`
@@ -663,6 +666,7 @@ impl std::fmt::Display for ManageError {
                 p = crate::diag::visible_path(p),
                 word = path_word(p)
             ),
+            ManageError::DocumentFaults(faults) => f.write_str(&faults.join("; ")),
             ManageError::Link(link, target) => f.write_str(&link_refusal(
                 link,
                 target,
@@ -1752,6 +1756,17 @@ fn rule_list_verb(key: &str) -> Option<String> {
 /// `forward`, an inline table in `binds`) by the text the user would type.
 fn render_value(v: &Value) -> String {
     v.to_string().trim().to_string()
+}
+
+/// [`append_entry`], for a writer of whole documents, whose lists keep their shape and comments by
+/// the same rule as those a key-writing verb edits.
+pub(crate) fn push_into(list: &mut Array, entry: Value) {
+    append_entry(list, entry);
+}
+
+/// [`remove_entry`], for the same writer as [`push_into`].
+pub(crate) fn take_out(list: &mut Array, idx: usize) {
+    remove_entry(list, idx);
 }
 
 /// Append `entry` to `list`, keeping the shape the list already has.
@@ -5663,6 +5678,102 @@ fn create_restricted(path: &Path, mode: Option<u32>) -> std::io::Result<std::fs:
         opts.mode(0o600);
     }
     opts.open(path)
+}
+
+/// What the write gate says of a whole document put forward for a config file ([`judge_document`]).
+#[derive(Debug, Default)]
+pub(crate) struct DocumentVerdict {
+    /// The faults the document has and the file did not: each refuses the write.
+    pub(crate) brought: Vec<String>,
+    /// The faults the document keeps of those the file held. They refuse no write that leaves them
+    /// as they are: the document may be repairing one of several, and it was shown whole.
+    pub(crate) held: Vec<String>,
+    /// What the load ignores or drops of the document that it did not of the file.
+    pub(crate) notes: Vec<String>,
+}
+
+/// Judge `text` as the whole new content of the config file at `path`, which holds `before`: the
+/// gate the key-writing verbs put an edit through ([`admit_edit`]), over a document rather than
+/// over a key.
+pub(crate) fn judge_document(path: &Path, before: &str, text: &str) -> DocumentVerdict {
+    let shape = super::load::config_shape(path);
+    let doc = match text.parse::<DocumentMut>() {
+        Ok(doc) => doc,
+        Err(e) => {
+            return DocumentVerdict {
+                brought: vec![crate::diag::visible_lines(&e.to_string())],
+                ..DocumentVerdict::default()
+            };
+        }
+    };
+    let faults = layer_faults(before, &doc, shape);
+    let was = before.parse::<DocumentMut>().unwrap_or_default();
+    let brought = faults_beyond(&faults, &layer_faults(before, &was, shape));
+    let held = faults_beyond(&faults, &brought);
+    let mut notes = Vec::new();
+    if faults.is_empty() {
+        notes = introduced_notes(path, before, &doc, shape);
+        notes.extend(introduced_drops(path, before, &doc, shape));
+    }
+    DocumentVerdict {
+        brought,
+        held,
+        notes,
+    }
+}
+
+/// Write `text` as the whole new content of the config file at `path`, over the content `judged`
+/// read of it, and only over that: a file that changed since is left as it is
+/// ([`ManageError::ChangedSinceChecked`]). A document [`judge_document`] finds bringing a fault is
+/// refused before anything is written.
+///
+/// The document is a person's edit of the whole file, so what it holds is not weighed key by key,
+/// and a file that does not parse can be repaired through it.
+pub(crate) fn replace_document(
+    path: &Path,
+    judged: crate::trust::ConfigRead,
+    text: &str,
+) -> Result<Written<()>, ManageError> {
+    use crate::trust::ConfigRead;
+    let writing = hold_for_write(path)?;
+    let before = match &judged {
+        ConfigRead::Absent => String::new(),
+        ConfigRead::Bytes(bytes) => String::from_utf8(bytes.clone())
+            .map_err(|_| ManageError::Parse(path.to_path_buf(), "not UTF-8 text".into()))?,
+        ConfigRead::Unreadable => {
+            let why = super::safety::read_safe_bytes(path).err();
+            let why = why.map_or_else(|| "it could not be read".to_string(), |e| e.to_string());
+            return Err(ManageError::Read(why));
+        }
+    };
+    let verdict = judge_document(path, &before, text);
+    if !verdict.brought.is_empty() {
+        return Err(ManageError::DocumentFaults(verdict.brought));
+    }
+    let _admission = admit_write(path, judged);
+    held_to_admission(path, &super::safety::read_safe_bytes(path))?;
+    write_text(path, text, Some(0o600))?;
+    Ok(Written {
+        writing,
+        outcome: (),
+        text: text.to_string(),
+        notes: verdict.notes,
+        ignored: false,
+    })
+}
+
+/// Remove the config file at `path`, which `judged` read, while it is still what was read: the
+/// guard and the check of [`replace_document`], for a file taken away whole. Where `path` is a
+/// link, the link goes and the file it leads to stays.
+pub(crate) fn remove_document(
+    path: &Path,
+    judged: crate::trust::ConfigRead,
+) -> Result<(), ManageError> {
+    let _writing = hold_for_write(path)?;
+    let _admission = admit_write(path, judged);
+    held_to_admission(path, &super::safety::read_safe_bytes(path))?;
+    std::fs::remove_file(path)
+        .map_err(|e| ManageError::Write(path.to_path_buf(), format!("cannot remove it: {e}")))
 }
 
 #[cfg(test)]
@@ -15530,5 +15641,67 @@ mod tests {
             .filter(|text| text.lines().any(|line| line.starts_with(forged)))
             .collect();
         assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    #[test]
+    fn a_document_is_judged_by_what_it_brings_and_what_it_already_held() {
+        let tmp = crate::testutil::TmpDir::new();
+        let path = tmp.join(".sbx.toml");
+        let before = "[network]\nallow = [\"not a host!!\"]\n";
+        let both = "[network]\nallow = [\"not a host!!\"]\ndeny = [\"nor this!!\"]\n";
+        let verdict = judge_document(&path, before, both);
+        assert!(!verdict.brought.is_empty(), "{verdict:?}");
+        assert!(
+            verdict.brought.iter().all(|f| f.contains("nor this!!")),
+            "{verdict:?}"
+        );
+        assert_eq!(verdict.held.len(), 1, "{verdict:?}");
+        assert!(verdict.held[0].contains("not a host!!"), "{verdict:?}");
+
+        let verdict = judge_document(&path, before, "gpu = true\n");
+        assert!(
+            verdict.brought.is_empty() && verdict.held.is_empty(),
+            "{verdict:?}"
+        );
+        assert_eq!(judge_document(&path, before, "gpu = [").brought.len(), 1);
+    }
+
+    #[test]
+    fn a_document_is_written_over_the_contents_it_was_judged_on_and_no_others() {
+        use crate::trust::ConfigRead;
+        let tmp = crate::testutil::TmpDir::new();
+        let path = tmp.join(".sbx.toml");
+        let read = |text: &str| ConfigRead::Bytes(text.as_bytes().to_vec());
+
+        replace_document(&path, ConfigRead::Absent, "gpu = true\n").expect("a new file is written");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "gpu = true\n");
+        let mode = std::os::unix::fs::PermissionsExt::mode(&path.metadata().unwrap().permissions());
+        assert_eq!(mode & 0o777, 0o600);
+
+        for judged in [ConfigRead::Absent, read("gpu = false\n")] {
+            let refused = replace_document(&path, judged, "audio = true\n");
+            assert!(
+                matches!(refused, Err(ManageError::ChangedSinceChecked(_))),
+                "stale"
+            );
+        }
+        let refused = replace_document(&path, read("gpu = true\n"), "gpu = \"yes\"\n");
+        assert!(
+            matches!(refused, Err(ManageError::DocumentFaults(_))),
+            "a fault it brings"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "gpu = true\n",
+            "left as it was"
+        );
+
+        assert!(matches!(
+            remove_document(&path, read("gpu = false\n")),
+            Err(ManageError::ChangedSinceChecked(_))
+        ));
+        assert!(path.exists());
+        remove_document(&path, read("gpu = true\n")).expect("what was read is removed");
+        assert!(!path.exists());
     }
 }

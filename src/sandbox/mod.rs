@@ -203,6 +203,8 @@ pub(crate) use packages::flake_packages;
 /// upgrade --app` can ask the same question the roll asks rather than a lookalike of its own.
 pub(crate) use packages::mise_packages;
 
+/// Who holds the client's end of a loopback connection, for the server that has to ask.
+pub(crate) use caller::uid_of_client;
 pub(crate) use mise::FILE_ENV_KEYS as MISE_FILE_ENV_KEYS;
 pub(crate) use prebuilt::prefetch_file;
 /// The one outcome type the three prebuilt backends share. `DebUpgrade` and its siblings are
@@ -227,8 +229,8 @@ pub(crate) use projectstore::reflink_verdict;
 pub(crate) use projectstore::{ProjectStoreLock, hold_store_of_lock};
 pub(crate) use proxy::child::main as run_proxy;
 pub(crate) use proxy::{
-    AddrRefusal, builtin_allow_rules, header_name_eq, ip_refusal, names_exact_host,
-    union_with_builtin,
+    AddrRefusal, ServedRequest, builtin_allow_rules, header_name_eq, ip_refusal, names_exact_host,
+    served_request, union_with_builtin,
 };
 pub(crate) use search::run as search;
 /// The running build's path as the kernel resolves it for the process that asks. Re-exported so

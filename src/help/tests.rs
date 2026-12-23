@@ -978,6 +978,7 @@ const NETWORK: &str = "asks the network";
 const ANSWERS: &str = "acts on a running session: answers a parked request, or stops what runs";
 const GROUP: &str = "dispatches to its subcommand pages";
 const MOUNTS: &str = "mounts or unmounts a volume";
+const SERVES: &str = "serves a page until it is interrupted";
 
 /// The pages the sweeps of `tests/argv.rs` leave out, each with the reason. A sweep runs its verb
 /// with a token it cannot mean and counts on the verb refusing it, so a verb that writes, launches
@@ -1055,6 +1056,7 @@ const NOT_SWEPT: &[(&str, &str)] = &[
     ("task stop", ANSWERS),
     ("test", GROUP),
     ("upgrade", NETWORK),
+    ("web", SERVES),
 ];
 
 /// The rows of the `&[&[&str]]` const `name` that `source` declares, each as its words. A row's

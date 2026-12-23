@@ -1,0 +1,261 @@
+//! Who the console answers.
+//!
+//! It listens on a loopback port, which is not a boundary: every user of the machine reaches it,
+//! so does a cage launched with `network = "shared"`, and so does any page open in the browser. Yet
+//! what it serves writes the configuration every cage runs under, and approves a project's. So a
+//! request is answered only when all of these hold:
+//!
+//! * its connection was opened by a process of the user running sbx ([`Gate::is_same_user`]);
+//! * it names the console by the one address it was opened at ([`Gate::is_addressed`]), so a page
+//!   whose name was made to resolve to this machine is refused;
+//! * a call to the API comes from the console's own page ([`Gate::is_own_page`]), and carries the
+//!   session token.
+//!
+//! The token is handed out once, for a ticket printed in the terminal ([`Gate::ticket`]), and the
+//! page keeps it in its own storage. It is never a cookie: a browser sends a cookie to every port
+//! of a host, and `forward` puts a cage's own server on another port of this one.
+
+use std::net::TcpStream;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use ring::rand::SecureRandom as _;
+
+use crate::sandbox::ServedRequest;
+use crate::trust::hash_bytes;
+
+/// How long a ticket may be exchanged for. A person clicks the link as it is printed; the terminal
+/// prints another on demand.
+const TICKET_LIVES: Duration = Duration::from_secs(120);
+
+/// A secret as the console keeps it: its hash, so that comparing one takes the same time whatever
+/// it is given, and nothing in memory answers for it.
+type Hashed = String;
+
+/// The tickets and the sessions of one run of the console, bound to the port it listens on.
+pub(super) struct Gate {
+    port: u16,
+    tickets: Mutex<Vec<(Hashed, Instant)>>,
+    sessions: Mutex<Vec<Hashed>>,
+}
+
+/// A secret nobody can guess, in hexadecimal, or `None` when the system has no randomness to give.
+fn secret() -> Option<String> {
+    let mut bytes = [0u8; 32];
+    ring::rand::SystemRandom::new().fill(&mut bytes).ok()?;
+    Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+impl Gate {
+    pub(super) fn new(port: u16) -> Self {
+        Gate {
+            port,
+            tickets: Mutex::default(),
+            sessions: Mutex::default(),
+        }
+    }
+
+    /// The address the console is reached at, and the only one it answers to.
+    pub(super) fn origin(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// A ticket for one session, good once and for [`TICKET_LIVES`].
+    pub(super) fn ticket(&self) -> Option<String> {
+        let ticket = secret()?;
+        let mut held = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
+        held.retain(|(_, until)| *until > Instant::now());
+        held.push((hash_bytes(ticket.as_bytes()), Instant::now() + TICKET_LIVES));
+        Some(ticket)
+    }
+
+    /// The session token `ticket` buys, which spends it, or `None` when it buys none.
+    pub(super) fn exchange(&self, ticket: &str) -> Option<String> {
+        let given = hash_bytes(ticket.as_bytes());
+        {
+            let mut held = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
+            let at = held.iter().position(|(hash, _)| *hash == given)?;
+            let (_, until) = held.swap_remove(at);
+            if until <= Instant::now() {
+                return None;
+            }
+        }
+        let token = secret()?;
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(hash_bytes(token.as_bytes()));
+        Some(token)
+    }
+
+    /// Whether `request` carries the token of a session this run opened.
+    pub(super) fn is_signed_in(&self, request: &ServedRequest) -> bool {
+        let Some(token) = request
+            .header("authorization")
+            .and_then(|value| value.strip_prefix("Bearer "))
+        else {
+            return false;
+        };
+        let given = hash_bytes(token.as_bytes());
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&given)
+    }
+
+    /// Whether `request` names the console by its own address. A name that resolves to this machine
+    /// is another origin to the browser that followed it, whoever owns the name.
+    pub(super) fn is_addressed(&self, request: &ServedRequest) -> bool {
+        request
+            .header("host")
+            .is_some_and(|host| host == format!("127.0.0.1:{}", self.port))
+    }
+
+    /// Whether a call to the API was made by the console's own page: a browser names the page a
+    /// call was made from, and one that names none, or another, is refused.
+    pub(super) fn is_own_page(&self, request: &ServedRequest) -> bool {
+        request
+            .header("origin")
+            .is_some_and(|origin| origin == self.origin())
+    }
+
+    /// Whether the process at the other end of `stream` runs as the user this one runs as.
+    ///
+    /// Root is not taken for it, though it could do as much without the console: the kernel shows
+    /// uid 0 for the socket of any client that has closed its end, so accepting it would accept
+    /// every user who sends a request and leaves. A console that root itself runs cannot tell them
+    /// apart, and rests on its token alone.
+    pub(super) fn is_same_user(stream: &TcpStream) -> bool {
+        let (Ok(client), Ok(server)) = (stream.peer_addr(), stream.local_addr()) else {
+            return false;
+        };
+        // SAFETY: `geteuid` takes nothing, writes nothing and cannot fail.
+        let own = unsafe { libc::geteuid() };
+        crate::sandbox::uid_of_client(client, server) == Some(own)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(headers: &[(&str, &str)]) -> ServedRequest {
+        ServedRequest {
+            method: "POST".into(),
+            target: "/api/overview".into(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body_len: 0,
+        }
+    }
+
+    #[test]
+    fn a_ticket_buys_one_session_and_no_second() {
+        let gate = Gate::new(4000);
+        let ticket = gate.ticket().unwrap();
+        let token = gate.exchange(&ticket).expect("a fresh ticket is good");
+        assert!(
+            gate.exchange(&ticket).is_none(),
+            "a spent ticket buys nothing"
+        );
+        let bearer = format!("Bearer {token}");
+        assert!(gate.is_signed_in(&request(&[("Authorization", &bearer)])));
+        let ticket_as_token = format!("Bearer {ticket}");
+        assert!(!gate.is_signed_in(&request(&[("Authorization", &ticket_as_token)])));
+        assert!(!gate.is_signed_in(&request(&[])));
+    }
+
+    #[test]
+    fn a_ticket_past_its_time_buys_nothing() {
+        let gate = Gate::new(4000);
+        let ticket = gate.ticket().unwrap();
+        gate.tickets.lock().unwrap()[0].1 = Instant::now();
+        assert!(gate.exchange(&ticket).is_none());
+        assert!(gate.sessions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_session_of_another_run_is_not_one_of_this_one() {
+        let other = Gate::new(4000);
+        let token = other.exchange(&other.ticket().unwrap()).unwrap();
+        let bearer = format!("Bearer {token}");
+        assert!(!Gate::new(4000).is_signed_in(&request(&[("Authorization", &bearer)])));
+    }
+
+    #[test]
+    fn only_the_address_the_console_was_opened_at_is_answered() {
+        let gate = Gate::new(4000);
+        assert!(gate.is_addressed(&request(&[("Host", "127.0.0.1:4000")])));
+        for host in [
+            "127.0.0.1",
+            "127.0.0.1:4001",
+            "localhost:4000",
+            "rebound.example.com:4000",
+            "127.0.0.1:4000.example.com",
+        ] {
+            assert!(!gate.is_addressed(&request(&[("Host", host)])), "{host}");
+        }
+        assert!(!gate.is_addressed(&request(&[])));
+        assert!(
+            !gate.is_addressed(&request(&[
+                ("Host", "127.0.0.1:4000"),
+                ("Host", "127.0.0.1:4000")
+            ])),
+            "a header sent twice names nothing"
+        );
+    }
+
+    #[test]
+    fn only_the_consoles_own_page_may_call_the_api() {
+        let gate = Gate::new(4000);
+        assert!(gate.is_own_page(&request(&[("Origin", "http://127.0.0.1:4000")])));
+        // Another port of this host is another cage's server, and `null` a sandboxed frame.
+        for origin in [
+            "http://127.0.0.1:4001",
+            "http://localhost:4000",
+            "https://127.0.0.1:4000",
+            "null",
+        ] {
+            assert!(
+                !gate.is_own_page(&request(&[("Origin", origin)])),
+                "{origin}"
+            );
+        }
+        assert!(!gate.is_own_page(&request(&[])));
+    }
+
+    #[test]
+    fn a_connection_this_process_opened_is_its_users() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (served, _) = listener.accept().unwrap();
+        assert!(Gate::is_same_user(&served));
+        // The same question about a connection no socket holds the other end of.
+        let (client_at, server_at) = (served.peer_addr().unwrap(), served.local_addr().unwrap());
+        drop((client, served));
+        let nobody = std::net::SocketAddr::new(client_at.ip(), 1);
+        assert_eq!(crate::sandbox::uid_of_client(nobody, server_at), None);
+    }
+
+    #[test]
+    fn a_client_that_has_gone_is_not_known_for_the_user() {
+        // SAFETY: `geteuid` takes nothing, writes nothing and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // Root is the one user such a client is shown as.
+        }
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (served, _) = listener.accept().unwrap();
+        drop(client);
+        let by = Instant::now() + Duration::from_secs(5);
+        while Gate::is_same_user(&served) {
+            assert!(
+                Instant::now() < by,
+                "a closed end is still read as this user's"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}

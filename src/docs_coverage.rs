@@ -489,6 +489,112 @@ fn every_bundle_field_is_named_in_the_bundles_field_table() {
     );
 }
 
+/// The web console's forms offer every setting the schema has, and none it does not.
+///
+/// The catalogue its page draws them from is written by hand, for the wording. A field missing from
+/// it cannot be set from the console, which says of it that it does not know the key; a field the
+/// schema dropped is one the page writes for nothing.
+#[test]
+fn the_console_offers_every_setting_the_schema_has() {
+    /// What a table holds that no form offers: keys read to be refused by name, or ignored where
+    /// they stand.
+    const NOT_OFFERED: &[(&str, &str)] = &[
+        ("RawConfig", "bundle"),
+        ("RawTask", "allow"),
+        ("RawTask", "deny"),
+        ("NetworkTable", "groups"),
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = std::fs::read_to_string(root.join("src/config/schema.rs"))
+        .expect("the config schema source is readable");
+    let catalogue = std::fs::read_to_string(root.join("src/web/assets/catalogue.json"))
+        .expect("the console's catalogue is readable");
+    let catalogue: serde_json::Value = serde_json::from_str(&catalogue).expect("it is JSON");
+    let types = catalogue["types"].as_object().expect("it has types");
+    assert!(
+        types.len() > 30,
+        "the catalogue holds {} tables only",
+        types.len()
+    );
+
+    let mut wrong = Vec::new();
+    for (name, table) in types {
+        let offered: BTreeSet<&str> = table["fields"]
+            .as_array()
+            .expect("a table has fields")
+            .iter()
+            .map(|field| field["key"].as_str().expect("a field has a key"))
+            .collect();
+        let declared = struct_fields(&source, name);
+        // Entries under names the writer chooses stand in a field the schema flattens, which the
+        // catalogue writes `*`; any other flattened field holds the keys sbx does not know.
+        let unspelled = unspelled_fields(&source, name);
+        for field in declared.iter().filter(|field| !unspelled.contains(*field)) {
+            if !offered.contains(field.as_str()) && !NOT_OFFERED.contains(&(name, field)) {
+                wrong.push(format!("`{name}.{field}` is not offered"));
+            }
+        }
+        for key in offered
+            .iter()
+            .filter(|key| **key != "*" && !declared.contains(**key))
+        {
+            wrong.push(format!("`{name}.{key}` is no field of the schema"));
+        }
+        // A field that opens another table names one the catalogue has.
+        for field in table["fields"].as_array().into_iter().flatten() {
+            if let Some(opens) = field["type"].as_str()
+                && !types.contains_key(opens)
+            {
+                wrong.push(format!(
+                    "`{name}.{}` opens `{opens}`, which is not there",
+                    field["key"]
+                ));
+            }
+        }
+    }
+    // Each setting of a scope is reached from a section.
+    let sections = catalogue["sections"].as_array().expect("it has sections");
+    let placed: BTreeSet<&str> = sections
+        .iter()
+        .flat_map(|section| section["fields"].as_array().into_iter().flatten())
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    for scope in ["RawConfig", "RawApp", "RawBundle", "RawGroupFile"] {
+        for field in types[scope]["fields"].as_array().into_iter().flatten() {
+            let key = field["key"].as_str().unwrap_or_default();
+            // The apps of a project are edited as a scope of their own.
+            if !placed.contains(key) && (scope, key) != ("RawConfig", "app") {
+                wrong.push(format!("`{scope}.{key}` stands in no section"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "src/web/assets/catalogue.json: {wrong:#?}"
+    );
+}
+
+/// The fields of `struct <name>` that are no key of its table, read out of `source`: the ones serde
+/// flattens, and the ones it skips, which the loader fills.
+fn unspelled_fields(source: &str, name: &str) -> BTreeSet<String> {
+    let body = source
+        .split_once(&format!("struct {name} {{"))
+        .and_then(|(_, rest)| rest.split("\n}").next())
+        .unwrap_or("");
+    let mut unspelled = false;
+    let mut out = BTreeSet::new();
+    for line in body.lines().map(str::trim) {
+        if line.starts_with("#[") {
+            unspelled |= line.contains("flatten") || line == "#[serde(skip)]";
+        } else if let Some((field, _)) = line.strip_prefix("pub(crate) ").and_then(field_decl)
+            && std::mem::take(&mut unspelled)
+        {
+            out.insert(field);
+        }
+    }
+    out
+}
+
 /// A struct the schema does not declare under the name asked for is a failure, not a struct with no
 /// fields.
 #[test]
