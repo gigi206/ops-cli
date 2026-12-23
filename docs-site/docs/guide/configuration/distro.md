@@ -365,8 +365,9 @@ carries instead of rewriting the lines around it.
 
 ## Where the project can live
 
-`/home` and `/opt` are covered with a private tmpfs, which is where the cage's home and, for
-most installations, the project at its real path both land. A project elsewhere is covered
+`/home`, `/opt` and `/tmp` are covered with a private tmpfs, whatever the image has there. The
+first is where the cage's home and, for most installations, the project at its real path both
+land. A project elsewhere is covered
 the same way as long as the image leaves that directory empty (`/srv`, `/mnt`, `/media` in
 a typical base image), and a top-level directory the image does not have at all is created
 empty and covered.

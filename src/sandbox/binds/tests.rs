@@ -204,9 +204,9 @@ fn assembled_on_distro() -> SandboxSpec {
     };
     let mut userland = userland();
     userland.distro = Some(PathBuf::from("/store/distro/rootfs"));
-    // `/home` and `/opt` are what [`DISTRO_TMPFS`] always yields; the project here lives under the
-    // first of them, so this launch needs nothing else.
-    let writable = [PathBuf::from("/home"), PathBuf::from("/opt")];
+    // What [`DISTRO_TMPFS`] always yields; the project here lives under the first of them, so this
+    // launch needs nothing else.
+    let writable = ["/home", "/opt", "/tmp"].map(PathBuf::from);
     assemble(
         &SandboxPaths {
             distro_writable: &writable,
@@ -3370,12 +3370,9 @@ fn the_writable_set_covers_the_project_without_naming_it() {
     let writable =
         crate::sandbox::binds::distro_writable(&rootfs, Path::new("/home/u/proj"), &[]).unwrap();
 
-    // The two sbx always takes, and nothing more: the project is under one of them, so no other
+    // The ones sbx always takes, and nothing more: the project is under one of them, so no other
     // directory is covered and no project-specific name is written into a tree others share.
-    assert_eq!(
-        writable,
-        vec![PathBuf::from("/home"), PathBuf::from("/opt")]
-    );
+    assert_eq!(writable, ["/home", "/opt", "/tmp"].map(PathBuf::from));
     assert!(
         !rootfs.join("home/u").exists(),
         "the shared tree learned nothing about this project"
@@ -3428,10 +3425,27 @@ fn a_mount_that_would_hide_the_distributions_own_directory_is_refused() {
     let writable =
         crate::sandbox::binds::distro_writable(&rootfs, Path::new("/home/u/proj"), &[bind])
             .unwrap();
+    assert_eq!(writable, ["/home", "/opt", "/tmp"].map(PathBuf::from));
+}
+
+/// An image whose own `/tmp` is not empty still takes a socket of sbx's and a declared bind there:
+/// the cage's `/tmp` is a tmpfs whatever the image holds, so nothing of the image is hidden by it
+/// that another cage would show.
+#[test]
+fn an_image_with_something_in_tmp_takes_a_mount_under_tmp() {
+    let tmp = crate::testutil::TmpDir::new();
+    let rootfs = image_like(tmp.path());
+    std::fs::create_dir_all(rootfs.join("tmp/left")).unwrap();
+    let binds = ["/tmp/sbx-egress.sock", "/tmp/declared/deep"].map(|dest| ExtraBind {
+        src: PathBuf::from("/host/source"),
+        dest: PathBuf::from(dest),
+        writable: false,
+    });
     assert_eq!(
-        writable,
-        vec![PathBuf::from("/home"), PathBuf::from("/opt")]
+        distro_writable(&rootfs, Path::new("/home/u/proj"), &binds).unwrap(),
+        ["/home", "/opt", "/tmp"].map(PathBuf::from)
     );
+    assert!(!rootfs.join("tmp/declared").exists());
 }
 
 /// A destination that is not an absolute path from the cage's root, or that climbs with `..`, is
@@ -3590,7 +3604,7 @@ fn the_launchers_mounts_in_a_populated_directory_land_in_an_image() {
     });
     assert_eq!(
         distro_writable(&rootfs, Path::new("/home/u/proj"), &binds).unwrap(),
-        ["/home", "/opt", "/run/sbx-nvidia"].map(PathBuf::from)
+        ["/home", "/opt", "/tmp", "/run/sbx-nvidia"].map(PathBuf::from)
     );
 }
 

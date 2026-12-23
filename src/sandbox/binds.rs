@@ -283,10 +283,10 @@ pub(super) enum Mountpoint {
 /// [`LAUNCHER_DESTS`] that sit directly in `/etc` or in `/run`, which an image populates, so that
 /// [`distro_writable`] has no directory to cover for them.
 ///
-/// Two of them are also tmpfs destinations ([`DISTRO_TMPFS`]), which is what covers everything
+/// Three of them are also tmpfs destinations ([`DISTRO_TMPFS`]), which is what covers everything
 /// *under* them without naming it: `/opt/sbx/…` and `/home/sandbox` need no entry of their own.
 /// `distro_mountpoints_cover_every_structural_destination` fails when a structural mount is added
-/// that this list, [`DISTRO_SUPPLIED`] and those two tmpfs between them do not account for.
+/// that this list, [`DISTRO_SUPPLIED`] and those tmpfs between them do not account for.
 pub(super) const DISTRO_MOUNTPOINTS: &[(&str, Mountpoint)] = &[
     ("/nix", Mountpoint::Dir),
     ("/proc", Mountpoint::Dir),
@@ -327,13 +327,18 @@ pub(super) const DISTRO_BIN_DIRS: &[&str] = &[
     "/bin",
 ];
 
-/// The two cage directories a distribution root filesystem is always given a tmpfs over.
+/// The cage directories a distribution root filesystem is always given a tmpfs over.
 ///
 /// `/opt` is sbx's own tree and is a tmpfs in every cage anyway. `/home` is the one an image leaves
 /// empty and sbx fills: the sandbox home, and — for most installations — the project at its real
 /// path. Covering the directory rather than each path under it is what keeps a shared tree free of
 /// project-specific names: no other project's cage can enumerate what this one mounted.
-pub(super) const DISTRO_TMPFS: &[&str] = &["/home", OPT_DIR];
+///
+/// `/tmp` is a tmpfs in every cage too, but one the plan mounts after the config binds, and covering
+/// a bind declared there. The cover given here comes before them: bubblewrap makes every mount of
+/// the plan, one it covers later included, and on an image whose own `/tmp` is not empty that bind
+/// would have no mountpoint. It is also what lets a socket of sbx's go there on such an image.
+pub(super) const DISTRO_TMPFS: &[&str] = &["/home", OPT_DIR, "/tmp"];
 
 /// The synthetic-FHS mounts a distribution userland supplies itself, and which are therefore not
 /// emitted over one.
