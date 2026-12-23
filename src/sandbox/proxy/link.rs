@@ -237,6 +237,20 @@ impl ToProxy {
         Ok((doc, handed.into_inner()))
     }
 
+    /// What the message `doc` holds comes to when some of its descriptors did not arrive, which is
+    /// this process holding as many as it may. A connection is then one that was not reached, for
+    /// the request that asked: the next may find room, and those being served go on. Nothing else
+    /// that hands over descriptors can be done without them.
+    fn short(doc: &[u8]) -> io::Result<Self> {
+        match serde_json::from_slice::<ToProxy<String, ()>>(doc) {
+            Ok(ToProxy::Connected { id, .. }) => Ok(ToProxy::Refused {
+                id,
+                refusal: ConnectRefusal::Unreachable,
+            }),
+            _ => Err(wire::invalid("a message short of what it hands over")),
+        }
+    }
+
     /// The message `doc` holds, with the descriptors `fds` handed over beside it. Those of a message
     /// that hands over none are closed; a connection handed over without its descriptor does not
     /// read.
@@ -908,8 +922,12 @@ fn read_supervisor(side: &ProxySide, flushes: &Sender<u64>) {
     let Some(socket) = &side.socket else {
         return;
     };
-    while let Ok(Some((doc, fds))) = socket.recv_down() {
-        let Ok(message) = ToProxy::decode(&doc, fds) else {
+    while let Ok(Some(wire::Arrived { doc, fds, short })) = socket.recv_arrived() {
+        let message = match short {
+            true => ToProxy::short(&doc),
+            false => ToProxy::decode(&doc, fds),
+        };
+        let Ok(message) = message else {
             break;
         };
         match message {
@@ -1220,7 +1238,7 @@ fn serve_question(side: &Arc<SupervisorSide>, id: u64, question: Question) {
         if let Err(std::sync::mpsc::SendError((answer, serving))) = answers.send((answer, serving))
         {
             drop(serving);
-            let _ = send(&answering, answer);
+            settle(answer, |message| send(&answering, message));
         }
     });
     if started.is_err() {
@@ -1239,7 +1257,24 @@ fn serve_question(side: &Arc<SupervisorSide>, id: u64, question: Question) {
 fn write_answers(side: &SupervisorSide, queued: &Receiver<(ToProxy, Serving)>) {
     for (answer, serving) in queued {
         drop(serving);
-        let _ = send(side, answer);
+        settle(answer, |message| send(side, message));
+    }
+}
+
+/// Send `answer` to the check or the connection it answers, or a refusal under the same `id` when it
+/// cannot be sent: the kernel refuses to hand over a descriptor when this user has too many between
+/// processes, and a refusal hands over none. The proxy waits for an answer, and nothing else will
+/// send it.
+fn settle(answer: ToProxy, mut send: impl FnMut(ToProxy) -> io::Result<()>) {
+    let id = match &answer {
+        ToProxy::Connected { id, .. } | ToProxy::Checked { id } => Some(*id),
+        _ => None,
+    };
+    if send(answer).is_err()
+        && let Some(id) = id
+    {
+        let refusal = ConnectRefusal::Unreachable;
+        let _ = send(ToProxy::Refused { id, refusal });
     }
 }
 
@@ -2491,6 +2526,121 @@ mod tests {
                 "the connection's place outlived its answer"
             );
         }
+    }
+
+    /// A connection that cannot be handed over is refused to the request that asked for it, which
+    /// would otherwise wait for as long as the link lasts. The send stands in for the kernel
+    /// refusing a message for the descriptor it carries.
+    #[test]
+    fn a_connection_that_cannot_be_handed_over_is_refused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let connected = ToProxy::Connected {
+            id: 7,
+            at: 0,
+            of: 1,
+            stream: stream.into(),
+        };
+        let mut sent = Vec::new();
+        settle(connected, |message| {
+            let (doc, fds) = message.encode()?;
+            if !fds.is_empty() {
+                return Err(io::Error::from_raw_os_error(libc::ETOOMANYREFS));
+            }
+            sent.push(String::from_utf8(doc).unwrap());
+            Ok(())
+        });
+        assert_eq!(
+            sent,
+            ["{\"Refused\":{\"id\":7,\"refusal\":\"Unreachable\"}}"]
+        );
+    }
+
+    /// A connection that reaches a proxy holding as many descriptors as it may is refused to the
+    /// request that asked, and the link goes on: the next question is answered.
+    ///
+    /// Run in a process of its own, since the limit is the whole process's.
+    #[test]
+    fn a_connection_the_proxy_has_no_room_for_refuses_its_request_alone() {
+        let ran = crate::testutil::run_alone(concat!(
+            module_path!(),
+            "::a_connection_arrives_with_no_room_for_it"
+        ));
+        assert!(
+            ran.ended_well(),
+            "the process ended with {}: {}{}",
+            ran.status,
+            ran.stdout,
+            ran.stderr
+        );
+    }
+
+    /// The exchange [`a_connection_the_proxy_has_no_room_for_refuses_its_request_alone`] runs;
+    /// anywhere else it does nothing.
+    #[test]
+    #[ignore = "run alone, since it changes the limit of its process"]
+    fn a_connection_arrives_with_no_room_for_it() {
+        crate::testutil::when_run_alone(|_| {
+            let (link, supervisor) = attended(None);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let connection = || TcpStream::connect(listener.local_addr().unwrap());
+            let (first, second) = (connection()?, connection()?);
+            let ask = || {
+                let link = Arc::clone(&link);
+                let (tx, rx) = channel();
+                std::thread::spawn(move || {
+                    let asked = Asked::splice("api.test", 22);
+                    let _ = tx.send(link.connect(&asked, None, 0).map(|_| ()));
+                });
+                let question = supervisor.recv_up().unwrap().unwrap();
+                match serde_json::from_slice(&question).unwrap() {
+                    ToSupervisor::Connect { id, .. } => (id, rx),
+                    _ => panic!("the proxy asked for a connection"),
+                }
+            };
+            let hand = |id: u64, stream: TcpStream| {
+                let stream = stream.into();
+                let message = ToProxy::Connected {
+                    id,
+                    at: 0,
+                    of: 1,
+                    stream,
+                };
+                let (doc, fds) = message.encode().unwrap();
+                supervisor.send_down(&doc, &fds).unwrap();
+                fds
+            };
+            let limit = |to: Option<libc::rlim_t>| {
+                let mut limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                // SAFETY: `getrlimit` writes the one `rlimit` it is handed, `setrlimit` reads it.
+                unsafe {
+                    assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+                    let was = limit.rlim_cur;
+                    if let Some(to) = to {
+                        limit.rlim_cur = to;
+                        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+                    }
+                    was
+                }
+            };
+            let (id, answer) = ask();
+            // Every number below the first one free is taken, so nothing more can be opened.
+            let free = std::os::fd::AsRawFd::as_raw_fd(&first.try_clone()?);
+            let was = limit(Some(free as libc::rlim_t));
+            let sent = hand(id, first);
+            let refused = answer.recv_timeout(ANSWER_WAIT);
+            // Kept until now: closed sooner, it would leave the proxy the room it must not have.
+            drop(sent);
+            limit(Some(was));
+            assert_eq!(refused, Ok(Err(ConnectRefusal::Unreachable)));
+            let (id, answer) = ask();
+            hand(id, second);
+            assert_eq!(answer.recv_timeout(ANSWER_WAIT), Ok(Ok(())));
+            Ok(())
+        });
     }
 
     /// The bound holds against a proxy that stops reading: an answer waiting for the answer thread

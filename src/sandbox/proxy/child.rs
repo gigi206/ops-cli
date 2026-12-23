@@ -213,12 +213,22 @@ pub(crate) fn main(argv: &[OsString]) -> ExitCode {
     }
 }
 
+/// Raise this process's limit on open descriptors, then put it under the proxy's filters, which
+/// allow no change of a limit.
+///
+/// A tunnel holds several descriptors and a login shell often leaves the limit at 1024, below what
+/// `[network] max_connections` lets in: short of one, the proxy refuses a request it could serve.
+fn settle() -> io::Result<()> {
+    crate::sandbox::memfd::raise_descriptor_limit();
+    crate::sandbox::seccomp::proxy::confine()
+}
+
 /// Serve as the proxy at the other end of `link` until the link ends: go under the proxy's seccomp
 /// filters, read the start, mint the certificate authority, stand everything up, say so, and serve.
 /// Returns once the link has ended, and the process, ending, takes the accepting with it.
 fn run(link: wire::Socket) -> io::Result<()> {
     // First, on the thread every other one of the proxy's is started from, before it reads a byte.
-    crate::sandbox::seccomp::proxy::confine()?;
+    settle()?;
     let (doc, fds) = link.recv_down()?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -885,12 +895,32 @@ mod tests {
             unsafe { libc::execve(argv[0], argv.as_ptr(), envp.as_ptr()) };
             io::Error::last_os_error().raw_os_error().unwrap_or(-1)
         };
+        // `0` once a descriptor may be numbered past the limit the process was started under, or
+        // where that limit was already the most it may have.
+        let mut started = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `getrlimit` writes the one `rlimit` it is handed.
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut started) };
+        let past_the_limit = || {
+            if started.rlim_cur == started.rlim_max {
+                return 0;
+            }
+            // SAFETY: duplicates the standard input, which is open, and touches no memory.
+            let fd = unsafe { libc::fcntl(0, libc::F_DUPFD_CLOEXEC, started.rlim_cur) };
+            match fd {
+                -1 => io::Error::last_os_error().raw_os_error().unwrap_or(-1),
+                _ => 0,
+            }
+        };
         let say = |call: &str, outcome: i32| println!("sbx-probe: {call} {outcome}");
         say("host-file", open(Path::new(&host_file)));
         say("binary", open(Path::new(BINARY)));
         say("inet", inet());
         say("connect", connect());
-        say("confine", errno(crate::sandbox::seccomp::proxy::confine()));
+        say("settle", errno(settle()));
+        say("descriptors", past_the_limit());
         say("binary", open(Path::new(BINARY)));
         say("inet", inet());
         say("unix", unix());
@@ -901,8 +931,9 @@ mod tests {
     }
 
     /// A process in the proxy's cage finds no file of the host and no network, and once under the
-    /// proxy's filters opens no file, makes no socket and runs no program. The process is this
-    /// test's own binary, bound where the proxy's is and run as [`probe_in_the_proxys_cage`].
+    /// proxy's filters opens no file, makes no socket and runs no program, and may hold more
+    /// descriptors than the limit it was started under. The process is this test's own binary, bound
+    /// where the proxy's is and run as [`probe_in_the_proxys_cage`].
     #[test]
     fn the_proxys_cage_and_its_filters_hold_what_runs_in_them() {
         let Some(bwrap) = crate::pathfind::find_on_path("bwrap")
@@ -934,6 +965,17 @@ mod tests {
             .unwrap()
             .into_command();
         command.stdin(Stdio::null());
+        // Started under the limit a login shell leaves, whatever this process was started under.
+        // SAFETY: `getrlimit` and `setrlimit` are async-signal-safe, on a local.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+                let mut limit: libc::rlimit = std::mem::zeroed();
+                libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit);
+                limit.rlim_cur = limit.rlim_max.min(1024);
+                libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+                Ok(())
+            })
+        };
         let ran = crate::testutil::run_within(&mut command, "the probe in the proxy's cage");
         drop(command);
         let stdout = &ran.stdout;
@@ -946,7 +988,8 @@ mod tests {
             "binary 0".to_string(),
             "inet 0".to_string(),
             format!("connect {}", libc::ENETUNREACH),
-            "confine 0".to_string(),
+            "settle 0".to_string(),
+            "descriptors 0".to_string(),
             format!("binary {}", libc::EPERM),
             format!("inet {}", libc::EPERM),
             format!("unix {}", libc::EPERM),

@@ -67,14 +67,15 @@ static STARTED_UNDER: std::sync::OnceLock<Option<libc::rlimit>> = std::sync::Onc
 /// thousand million, which a program that walks every number up to its limit would walk.
 const DESCRIPTORS_WANTED: libc::rlim_t = 65_536;
 
-/// Raise this process's soft limit on open descriptors toward its hard one, for the supervisor of a
-/// cage's calls: short of a descriptor it refuses each call it cannot read, and a login shell often
-/// leaves the soft limit at 1024.
+/// Raise this process's soft limit on open descriptors toward its hard one, for a process that
+/// answers for a whole cage: the supervisor of its calls, which short of a descriptor refuses each
+/// call it cannot read, and the egress proxy, which refuses a connection. A login shell often leaves
+/// the soft limit at 1024.
 ///
-/// Called once the supervised cage has started, and undone in every cage started after it
-/// ([`inherit_across_exec`]): the limit is part of what a program is given, and one written for
-/// `select` misbehaves on a descriptor numbered past 1023. A program of the host this process starts
-/// keeps the raised one.
+/// Called by the supervisor once the supervised cage has started, and undone in every cage started
+/// after it ([`inherit_across_exec`]): the limit is part of what a program is given, and one written
+/// for `select` misbehaves on a descriptor numbered past 1023. A program of the host this process
+/// starts keeps the raised one.
 pub(super) fn raise_descriptor_limit() {
     STARTED_UNDER.get_or_init(|| {
         let mut limit = libc::rlimit {

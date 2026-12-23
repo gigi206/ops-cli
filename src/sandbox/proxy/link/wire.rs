@@ -68,6 +68,17 @@ impl From<Socket> for OwnedFd {
     }
 }
 
+/// A message from the supervisor, as it arrived.
+pub(super) struct Arrived {
+    /// Its document.
+    pub(super) doc: Vec<u8>,
+    /// The descriptors that arrived with it.
+    pub(super) fds: Vec<OwnedFd>,
+    /// Whether some it hands over did not: the kernel opens each in the process that reads it, and
+    /// leaves out those past what that process may hold.
+    pub(super) short: bool,
+}
+
 impl Socket {
     /// A connected pair, both ends close-on-exec.
     pub(in crate::sandbox::proxy) fn pair() -> io::Result<(Socket, Socket)> {
@@ -186,12 +197,28 @@ impl Socket {
     }
 
     /// The next message from the supervisor and the descriptors it handed over, or `None` where the
-    /// link ends.
+    /// link ends. A message some of whose descriptors did not arrive is refused.
     pub(in crate::sandbox::proxy) fn recv_down(
         &self,
     ) -> io::Result<Option<(Vec<u8>, Vec<OwnedFd>)>> {
+        match self.recv_down_with(MAX_FDS)? {
+            Some(Arrived { short: true, .. }) => Err(short_of_descriptors()),
+            arrived => Ok(arrived.map(|m| (m.doc, m.fds))),
+        }
+    }
+
+    /// The next message from the supervisor, as it arrived, or `None` where the link ends: for the
+    /// proxy's reader, which can answer for one kind of message short of its descriptor. One short
+    /// of the file its document is in is refused, since nothing says what it was.
+    pub(super) fn recv_arrived(&self) -> io::Result<Option<Arrived>> {
+        self.recv_down_with(MAX_FDS)
+    }
+
+    /// The next message from the supervisor, with room for `room` descriptors: fewer than it hands
+    /// over is how a test has some not arrive.
+    fn recv_down_with(&self, room: usize) -> io::Result<Option<Arrived>> {
         let mut buf = vec![0u8; 1 + INLINE_MAX];
-        let (mut control, space) = control_room(MAX_FDS);
+        let (mut control, space) = control_room(room);
         let mut iov = libc::iovec {
             iov_base: buf.as_mut_ptr().cast(),
             iov_len: buf.len(),
@@ -208,11 +235,7 @@ impl Socket {
         let received_len = receive(&self.0, &mut msg, libc::MSG_CMSG_CLOEXEC)?;
         // Owned before anything is checked, so a refusal below closes what it refuses.
         let mut fds = received(&msg);
-        if msg.msg_flags & libc::MSG_CTRUNC != 0 {
-            return Err(invalid(
-                "a message handing over more descriptors than it carries",
-            ));
-        }
+        let short = msg.msg_flags & libc::MSG_CTRUNC != 0;
         if msg.msg_flags & libc::MSG_TRUNC != 0 {
             return Err(invalid("a message larger than the link carries"));
         }
@@ -223,12 +246,17 @@ impl Socket {
         match buf[0] {
             INLINE => {
                 buf.remove(0);
-                Ok(Some((buf, fds)))
+                Ok(Some(Arrived {
+                    doc: buf,
+                    fds,
+                    short,
+                }))
             }
+            IN_FILE if short => Err(short_of_descriptors()),
             IN_FILE if !fds.is_empty() => {
                 let mut doc = Vec::new();
                 std::fs::File::from(fds.remove(0)).read_to_end(&mut doc)?;
-                Ok(Some((doc, fds)))
+                Ok(Some(Arrived { doc, fds, short }))
             }
             IN_FILE => Err(invalid("a document in a file that was not handed over")),
             _ => Err(invalid("a message of no known form")),
@@ -447,6 +475,11 @@ fn fds_len(count: usize) -> libc::c_uint {
     libc::c_uint::try_from(count * size_of::<RawFd>()).unwrap_or(libc::c_uint::MAX)
 }
 
+/// The refusal of a message some of whose descriptors did not arrive.
+fn short_of_descriptors() -> io::Error {
+    invalid("a message some of whose descriptors did not arrive")
+}
+
 /// A message this end refuses, saying `what` is wrong with it. A fixed text: a message may hold a
 /// credential set, and a parser's own message can quote the value it stopped at.
 pub(in crate::sandbox::proxy) fn invalid(what: &str) -> io::Error {
@@ -462,6 +495,25 @@ mod tests {
     /// would.
     fn raw(socket: &Socket, bytes: &[u8], fds: &[RawFd]) {
         socket.send(&[bytes], fds).unwrap();
+    }
+
+    /// A message some of whose descriptors do not arrive says so, with its document, when that is in
+    /// the message; it is refused when the document is in a file, and by a reader that has no use
+    /// for part of a message.
+    #[test]
+    fn a_message_short_of_its_descriptors_says_so() {
+        let (down, up) = Socket::pair().unwrap();
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let fds = [file.as_raw_fd(), file.as_raw_fd(), file.as_raw_fd()];
+        raw(&down, b"\0doc", &fds);
+        let arrived = up.recv_down_with(1).unwrap().unwrap();
+        assert!(arrived.short && arrived.fds.len() < fds.len());
+        assert_eq!(arrived.doc, b"doc");
+        raw(&down, b"\0doc", &fds);
+        let whole = up.recv_down_with(MAX_FDS).unwrap().unwrap();
+        assert!(!whole.short && whole.fds.len() == fds.len());
+        raw(&down, &[IN_FILE], &fds);
+        assert!(up.recv_down_with(1).is_err());
     }
 
     /// The raw message waiting on `socket`: its bytes and the descriptors it carried.
