@@ -298,8 +298,7 @@ pub(crate) fn upgrade_project_tools(
                 continue;
             }
         };
-        let (code, out) = run_captured(&prep.bwrap, &spec, &prep.cfg.limits);
-        drop(guard);
+        let (code, out) = run_rolled(&prep, &spec, guard);
         if code != 0 {
             say(format!("{warn}mise upgrade exited {code}{r}"));
             crate::diag::warn(&format!("`{}`: mise upgrade exited {code}", home.label()));

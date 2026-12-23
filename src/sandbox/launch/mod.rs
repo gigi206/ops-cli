@@ -2,9 +2,12 @@
 //! process.
 //!
 //! Two launch models, by terminal policy:
-//! - **non-interactive** (`sbx run` with a piped/non-tty stdin, or `--detach`): it execs
-//!   bwrap and lets it *replace* the sbx process, so the command inherits the real stdio
-//!   and its exit status becomes sbx's. The spec uses [`TerminalPolicy::NewSession`].
+//! - **non-interactive** (`sbx run` with a piped/non-tty stdin, or `--detach`): the command
+//!   inherits the real stdio and its exit status becomes sbx's. sbx stays its parent for as
+//!   long as something of the launch has to outlive the cage: a guard, an observer, or the
+//!   look at the project's git once it has exited. With none of them it execs bwrap and lets
+//!   it *replace* the sbx process ([`may_exec_replace`]). The spec uses
+//!   [`TerminalPolicy::NewSession`].
 //! - **interactive** (`sbx run` on a real terminal — a shell when no command is given, or
 //!   an interactive command): sbx stays alive as a **pty supervisor**. It
 //!   gives the sandbox a private controlling terminal (so job control works
@@ -282,6 +285,18 @@ fn may_exec_replace(proc: &crate::proc_policy::ProcPolicy, observe: bool, git_wa
     !(exec_poll || fs || git_watch)
 }
 
+/// Take what the end of the session compares the project's git against, to hand to
+/// [`report_git_watch`] once the cage has exited. Called last before the cage runs, by every path
+/// that runs one with the project in it.
+fn start_git_watch(prep: &Prepared) -> Option<crate::sandbox::fsmask::GitWatch> {
+    crate::sandbox::fsmask::GitWatch::start(
+        &prep.cwd,
+        prep.cfg.fs.git_writable(),
+        &prep.cfg.binds,
+        Some(prep.layout.data_dir()),
+    )
+}
+
 /// Say what the git watch found once the cage has exited, whatever its exit status: the files git
 /// reads as configuration that appeared during the session, for the user to check before their own
 /// git reads them.
@@ -456,13 +471,7 @@ fn launch_foreground(
     // observer below, so a config-declared `[proc] mode = "observe"` cannot be seen by one and
     // missed by the other.
     let (exec_poll, fs) = observation_flags(&prep.cfg.proc, observe);
-    // Taken now, before the cage runs: what the end of the session compares against.
-    let git_watch = crate::sandbox::fsmask::GitWatch::start(
-        &prep.cwd,
-        prep.cfg.fs.git_writable(),
-        &prep.cfg.binds,
-        Some(prep.layout.data_dir()),
-    );
+    let git_watch = start_git_watch(prep);
 
     match guard {
         // The postures with no guard and nothing to do after the cage: exec-replace, so the
@@ -814,6 +823,7 @@ fn launch_foreground_learning(
     // that unasked, and the run is read as it was before.
     let report = SetupReport::new().ok();
     let status = report.as_ref().map(SetupReport::write_end);
+    let git_watch = start_git_watch(prep);
     let code: i32 = if interactive {
         let gui = matches!(prep.cfg.gui, crate::config::GuiPolicy::Wayland);
         match supervise(&prep.bwrap, &spec, &prep.cfg.limits, gui, status) {
@@ -842,6 +852,7 @@ fn launch_foreground_learning(
         execs: guard.as_ref().and_then(LaunchGuard::learned_execs),
     };
     drop(guard);
+    report_git_watch(git_watch.as_ref());
     let exit = ExitCode::from(code as u8);
     if !reached_its_command(code, setup, prep.learn_exec, run.execs.as_ref()) {
         crate::diag::error(
@@ -999,13 +1010,11 @@ fn launch_pty_supervised(
         store_lock,
     )
     .map(RecordGuard::new);
-    // Hold the guard (egress proxy / forward forwarder threads) for the whole pty session.
-    let _guard = guard;
     // With observation on, populate the exec ring + control socket so `sbx proc logs`/`sbx proc live`
     // can watch this interactive session from another terminal; held for the whole pty session and
     // torn down on exit. Never inline — this terminal belongs to the agent's TUI.
     let (exec_poll, fs) = observation_flags(&prep.cfg.proc, observe);
-    let _observer = (exec_poll || fs).then(|| {
+    let observer = (exec_poll || fs).then(|| {
         super::observe_feed::Observation::start(
             prep.layout.data_dir(),
             &spec.workdir,
@@ -1024,7 +1033,14 @@ fn launch_pty_supervised(
     }
 
     let gui = matches!(prep.cfg.gui, crate::config::GuiPolicy::Wayland);
-    match supervise(&prep.bwrap, &spec, &prep.cfg.limits, gui, None) {
+    let git_watch = start_git_watch(prep);
+    let ended = supervise(&prep.bwrap, &spec, &prep.cfg.limits, gui, None);
+    // The guard (egress proxy / forward forwarder threads) is held for the whole pty session. The
+    // terminal is the user's again here, so what the watch found is not drawn over by a TUI.
+    drop(observer);
+    drop(guard);
+    report_git_watch(git_watch.as_ref());
+    match ended {
         Ok(code) => ExitCode::from(code as u8),
         Err(e) => {
             crate::diag::error(&format!("sbx: sandbox session failed: {e}"));

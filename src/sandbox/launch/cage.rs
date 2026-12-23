@@ -281,8 +281,24 @@ const CAPTURED_TIMEOUT: Duration = Duration::from_secs(1800);
 /// less.
 const CAPTURED_POLL: Duration = Duration::from_millis(250);
 
+/// Run one of `sbx upgrade`'s cages to its end ([`run_captured`]) and let go of its `guard`, whose
+/// proxy and forwarders serve the fetch until then. Its cage writes the project as a session does, so
+/// what appeared in the project's git is said the same way.
+pub(super) fn run_rolled(
+    prep: &Prepared,
+    spec: &SandboxSpec,
+    guard: Option<LaunchGuard>,
+) -> (i32, String) {
+    let git_watch = start_git_watch(prep);
+    let ran = run_captured(&prep.bwrap, spec, &prep.cfg.limits);
+    drop(guard);
+    report_git_watch(git_watch.as_ref());
+    ran
+}
+
 /// Fork-and-wait like [`run_status`], but **capture** the cage's stdout and stderr instead of
-/// inheriting the terminal, returning `(exit code, combined output)`. Reserved for `sbx upgrade`,
+/// inheriting the terminal, returning `(exit code, combined output)`. Reserved for `sbx upgrade`
+/// (through [`run_rolled`]),
 /// where a clean per-app summary is shown on success and the captured output is surfaced only on
 /// failure — never on the interactive/detached launch paths, which need live inherited stdio. The
 /// two streams are concatenated (stdout then stderr) because mise splits its output across both: a

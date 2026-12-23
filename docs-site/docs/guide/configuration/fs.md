@@ -221,9 +221,10 @@ own git reads them; the next launch
 refuses on a `.git/commondir` too. Check what it names and remove it. To be there when the
 cage exits, sbx stays its parent whenever `.git` is protected, and whenever the project's root
 holds no repository or one sbx does not hold (both below), which the default network posture
-already does. A detached session writes the warning
-to its log, and a session whose `sbx` is killed along with its terminal cannot write it at all:
-the next launch is then what catches a `.git/commondir`.
+already does. The cages of `sbx upgrade` are looked at the same way. A detached session writes the
+warning to its log, and a session whose `sbx` is ended first, along with its terminal or by
+`sbx session stop`, cannot write it at all: the next launch is then what catches a
+`.git/commondir`.
 
 A project with **no repository at its root**, a directory of a larger repository or a tree not
 yet under version control, has no git file for sbx to hold, and the cage can make it one: a

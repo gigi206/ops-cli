@@ -330,6 +330,38 @@ fn config_declared_observation_blocks_the_exec_replace_shortcut() {
     );
 }
 
+/// Every path that runs a cage with the project in it looks at the project's git once the cage has
+/// exited, and after letting go of what served the cage: a path that does not leaves a repository
+/// the cage planted for the user's own git to find. Each needs a whole `Prepared` and a real cage,
+/// so it is read in the source, as the test below reads the choice to replace sbx with the cage.
+#[test]
+fn every_path_that_runs_a_cage_reports_what_appeared_in_the_projects_git() {
+    let (launch, cage) = (include_str!("mod.rs"), include_str!("cage.rs"));
+    for (name, production, runs) in [
+        ("launch_foreground", launch, "run_supervised("),
+        ("launch_foreground_learning", launch, "supervise("),
+        ("launch_pty_supervised", launch, "supervise("),
+        ("detached_child", include_str!("detach.rs"), "run_status("),
+        ("run_rolled", cage, "run_captured("),
+    ] {
+        let body = crate::testutil::function_body(production, &format!("fn {name}("))
+            .unwrap_or_else(|| panic!("`{name}` runs a cage"));
+        let at = |what: &str| {
+            body.find(what)
+                .unwrap_or_else(|| panic!("`{name}` no longer has `{what}`"))
+        };
+        let (taken, ran) = (at("start_git_watch("), at(runs));
+        let (released, said) = (
+            body.rfind("guard);").expect("the guard is let go of"),
+            at("report_git_watch(git_watch.as_ref())"),
+        );
+        assert!(
+            taken < ran && ran < released && released < said,
+            "`{name}` takes the watch before the cage runs and reports it once the guard is gone"
+        );
+    }
+}
+
 /// The predicate is half the fix; the other half is that the two guardless launch paths
 /// actually ask it. Both used to decide the `exec`-replace shortcut from the `--observe` flag
 /// alone — `None if !observe` — and that is the shape the defect takes if it returns:

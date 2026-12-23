@@ -11,7 +11,7 @@
 //! a cage that never asked for it.
 
 use super::build::build;
-use super::cage::{echo_cage_output, run_captured};
+use super::cage::{echo_cage_output, run_rolled};
 use super::equip::{MISE_BEFORE_MARKER, MISE_STATE_MARKER, mise_state_cmd, mise_upgrade_cmd};
 use super::startup::provision_only_cmd;
 use super::*;
@@ -398,8 +398,7 @@ pub(crate) fn upgrade_mise_packages(
         // ends (unlinks the sockets and CA). The cage's output is captured (not streamed): on a
         // clean roll only mise's own version-transition summary is surfaced; the install/progress
         // noise is shown only when the roll fails, so its cause is visible.
-        let (code, out) = run_captured(&prep.bwrap, &spec, &prep.cfg.limits);
-        drop(guard);
+        let (code, out) = run_rolled(prep, &spec, guard);
         // A clean exit is not yet a clean roll: see [`not_installed`].
         let absent = match code {
             0 => match not_installed(&out, &tokens) {
@@ -680,8 +679,7 @@ fn check_mise_packages(
                 continue;
             }
         };
-        let (code, out) = run_captured(&prep.bwrap, &spec, &prep.cfg.limits);
-        drop(guard);
+        let (code, out) = run_rolled(&prep, &spec, guard);
         let checks = match (code, parse_mise_state(&out, &tokens, "bump")) {
             (0, Ok(checks)) => checks,
             (code, parsed) => {
@@ -1080,8 +1078,7 @@ pub(crate) fn upgrade_provision_steps(
         // the first place. So the run that asks for the re-install is both the one that most needs
         // the step's account and the only one in which that account exists at all. The price is
         // volume: this command is as loud as the wider `sbx upgrade`, which echoes every step too.
-        let (code, out) = run_captured(&prep.bwrap, &spec, &prep.cfg.limits);
-        drop(guard);
+        let (code, out) = run_rolled(prep, &spec, guard);
         if code == 0 {
             let bundles = step_bundles(&steps);
             // What is KNOWN is the exit status, and the line says no more than that. Under `force`

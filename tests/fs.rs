@@ -1739,6 +1739,42 @@ fn what_appeared_in_the_projects_git_is_named_after_the_session() {
     );
 }
 
+/// A session run from a terminal names what appeared in the project's git as any other does, once
+/// the terminal is given back: that is how an agent is usually run.
+#[test]
+fn what_appeared_in_the_projects_git_is_named_after_a_terminal_session() {
+    let (project, data, config) = (TmpDir::new("f"), TmpDir::new("f"), TmpDir::new("f"));
+    probe_or_skip!(
+        "git watch after a cage on a terminal",
+        sandbox_probe(project.path(), data.path())
+    );
+    let mut pty = common::pty::Pty::open(None);
+    let script = "mkdir -p sub/.git/objects sub/.git/refs && echo ref: refs/heads/main > \
+                  sub/.git/HEAD && echo '[core]' > sub/.git/config && echo WROTE";
+    let _child = common::pty::Reaped(
+        common::pin_host_git(&mut Command::new(env!("CARGO_BIN_EXE_sbx")))
+            .args(["run", "--", "sh", "-c", script])
+            .current_dir(project.path())
+            .env("XDG_DATA_HOME", data.path())
+            .env("XDG_CONFIG_HOME", config.path())
+            .stdin(pty.stdio())
+            .stdout(pty.stdio())
+            .stderr(pty.stdio())
+            .spawn()
+            .expect("run the cage"),
+    );
+    pty.release_slave();
+    let mut out = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    pty.read_until(&mut out, deadline, |_| false);
+    let text = String::from_utf8_lossy(&out);
+    let wrote = text.find("WROTE").expect("the cage wrote the repository");
+    assert!(
+        text[wrote..].contains("sub/.git"),
+        "the repository the cage made is named after it exits:\n{text}"
+    );
+}
+
 /// A repository below the root that the cage moves, by a directory above it or by its `.git`, keeps
 /// its files' times and is named all the same once the cage has exited, as is a directory that
 /// lacked only a `HEAD` and was given one, and one the cage made in a directory tagged as a cache.

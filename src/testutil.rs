@@ -1669,9 +1669,9 @@ mod fixture_root_tests {
             ),
             (
                 "fs.rs",
-                6,
+                7,
                 "four sites, the suite's own `sbx()` among them, run verbs that read neither the \
-                 global config nor the trust store; two set the config, hold the host's git and \
+                 global config nor the trust store; three set the config, hold the host's git and \
                  run where no project config is",
             ),
             (
