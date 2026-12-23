@@ -3613,7 +3613,14 @@ fn the_launchers_mounts_in_a_populated_directory_land_in_an_image() {
 /// put something.
 #[test]
 fn an_empty_run_takes_a_bind_beside_the_launchers_mountpoints() {
-    for (made, covered) in [(None, true), (Some("run"), true), (Some("run/lock"), false)] {
+    let cases = [
+        (None, true),
+        (Some("run"), true),
+        (Some("run/lock"), false),
+        // The image's own, at a name sbx mounts on.
+        (Some("run/sbx-portal/kept"), false),
+    ];
+    for (made, covered) in cases {
         let tmp = crate::testutil::TmpDir::new();
         let rootfs = image_like(tmp.path());
         if let Some(dir) = made {

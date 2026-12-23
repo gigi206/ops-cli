@@ -545,7 +545,8 @@ fn image_entry(root: &std::os::fd::OwnedFd, dest: &Path) -> io::Result<Option<li
 /// Whether the directory at `dest` holds nothing of the image's, read beneath the image's root as
 /// [`image_entry`] reads it. A mountpoint sbx has there ([`DISTRO_MOUNTPOINTS`]) does not count: what
 /// is mounted on it is mounted after the cover, so a `/run` the image leaves empty stays one a
-/// mount of any name can go in.
+/// mount of any name can go in. It is told by its being empty: an `/etc/passwd` with something in it
+/// is the image's, and so is the directory it sits in.
 fn image_dir_is_empty(root: &std::os::fd::OwnedFd, dest: &Path) -> io::Result<bool> {
     use std::os::fd::AsRawFd as _;
     const LISTED: libc::c_int =
@@ -553,8 +554,16 @@ fn image_dir_is_empty(root: &std::os::fd::OwnedFd, dest: &Path) -> io::Result<bo
     let relative = dest.strip_prefix("/").unwrap_or(dest);
     let dir = crate::sandbox::attach::open_in_root(root, relative, LISTED)?;
     for entry in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
-        let at = dest.join(entry?.file_name());
-        if !DISTRO_MOUNTPOINTS.iter().any(|(p, _)| at == Path::new(p)) {
+        let entry = entry?;
+        let at = dest.join(entry.file_name());
+        let listed = DISTRO_MOUNTPOINTS.iter().any(|(p, _)| at == Path::new(p));
+        let meta = entry.metadata()?;
+        let blank = if meta.is_dir() {
+            std::fs::read_dir(entry.path())?.next().is_none()
+        } else {
+            meta.is_file() && meta.len() == 0
+        };
+        if !(listed && blank) {
             return Ok(false);
         }
     }
