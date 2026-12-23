@@ -1055,6 +1055,46 @@ echo "T:$(ls -A "$H/{s}/sbx/trusted" | wc -l)"
     );
 }
 
+/// A project beside the trust store, under a read-write bind of the home, has a directory above it
+/// that is also one of the control plane's pins, and another that is none. Both are held, and
+/// holding them leaves the pins on top: the trust store beneath the shared one stays read-only and
+/// empty in the cage, and the marker in it unchanged on the host.
+#[test]
+fn a_project_below_a_pinned_directory_keeps_the_control_plane_pinned() {
+    let (_home, h) = control_plane_home("cpb");
+    let [data, state, config] = [DATA_REL, STATE_REL, CONFIG_REL].map(|rel| h.join(rel));
+    let project = state.join("team/proj");
+    std::fs::create_dir_all(&project).unwrap();
+    global_binds(&config, &[(&h, "rw")]);
+    let sentinel = trust_marker(&state);
+    probe_or_skip!(
+        "a project below a pinned directory",
+        probe_without_pins(&project, &data)
+    );
+
+    let script = r#"S=$1
+echo "A:$(touch "$S/team/proj/in" "$S/team/beside" 2>/dev/null && echo OK || echo FAIL)"
+echo "B:$(echo x > "$S/sbx/trusted/forged" 2>/dev/null && echo BAD || echo RO)"
+echo "C:$(mv "$S" "$S.bak" 2>/dev/null && echo BAD || echo EBUSY)"
+echo "D:$(mv "$S/sbx/trusted" "$S/stolen" 2>/dev/null && echo BAD || echo EBUSY)"
+echo "P:$(mv "$S/team" "$S/team.bak" 2>/dev/null && echo BAD || echo EBUSY)"
+echo "T:$(ls -A "$S/sbx/trusted" | wc -l)"
+"#;
+    let out = sh_with_roots(&project, [&data, &state, &config], script, &[&state]);
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    let want = ["A:OK", "B:RO", "C:EBUSY", "D:EBUSY", "P:EBUSY", "T:0"];
+    let missing = missing_lines(&stdout, &want);
+    assert!(
+        missing.is_empty(),
+        "missing {missing:?}\n{stdout}\n{stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "REAL");
+}
+
 #[test]
 fn an_fs_mask_under_a_pinned_directory_stays_closed_when_launched_from_home() {
     // A launch from the directory that holds sbx's own roots (`cd ~ && sbx run`) pins those roots

@@ -16,8 +16,8 @@
 //! checks their integrity, never their origin, so the transport is not a trust boundary.
 
 use super::{ensure_owner_only, unique, write_owner_only};
-use ring::rand::SystemRandom;
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -1675,13 +1675,40 @@ impl Drop for Stage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugins::catalogue::{dir_digest, to_hex};
+    use crate::plugins::catalogue::{decode_hex, dir_digest, to_hex};
     use std::os::unix::fs::PermissionsExt;
 
     fn keypair() -> Ed25519KeyPair {
         let rng = SystemRandom::new();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
         Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap()
+    }
+
+    /// A store key written by the `ring` library keeps its identity and its signatures: consumers
+    /// pinned the public half, so a key read as another one would cut every one of them off. The
+    /// key below was made for this test and signs nothing else.
+    #[test]
+    fn a_store_key_written_by_ring_is_read_as_the_same_key() {
+        let pkcs8 = decode_hex(
+            "3051020101300506032b6570042204202f4854dd29203c08ca823e02ef22014c7a8ebfcd\
+             1a8c3eeec892d49e60f63352812100a02f0900759186af77ea962c8aa131e4a3f814b258\
+             0e2cd6f2db369a8048c179",
+        )
+        .unwrap();
+        let dir = crate::testutil::TmpDir::new();
+        let path = dir.path().join("store-key");
+        std::fs::write(&path, &pkcs8).unwrap();
+        let key = load_or_generate_key(&path).unwrap();
+        assert_eq!(
+            to_hex(key.public_key().as_ref()),
+            "a02f0900759186af77ea962c8aa131e4a3f814b2580e2cd6f2db369a8048c179"
+        );
+        assert_eq!(
+            to_hex(key.sign(b"catalogue").as_ref()),
+            "f3506c92bff61267cd063434d7cd2cd8d3b346eb050d3b1c7ca62e5026b643e67c011fc8\
+             d3e014c2f71b0344d749620fa2b3d168161574b1314b2926bee8450b"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), pkcs8);
     }
 
     #[test]

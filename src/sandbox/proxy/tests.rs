@@ -11098,48 +11098,51 @@ fn an_interrupted_upstream_read_neither_ends_the_relay_nor_loses_a_byte() {
     }
 }
 
+/// One of `parts` per read, as a streaming API's events arrive.
+struct Events {
+    parts: Vec<Vec<u8>>,
+    at: usize,
+}
+
+impl Read for Events {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(part) = self.parts.get(self.at) else {
+            return Ok(0);
+        };
+        self.at += 1;
+        buf[..part.len()].copy_from_slice(part);
+        Ok(part.len())
+    }
+}
+
+/// Every `write` a relay makes, kept whole: what the cage's socket sees, and when.
+#[derive(Default)]
+struct PerWrite(Vec<Vec<u8>>);
+
+impl Write for PerWrite {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if !buf.is_empty() {
+            self.0.push(buf.to_vec());
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// A streaming response to a credential-injected host reaches the cage event by event, exactly as it
 /// would with no secret to mask.
 ///
 /// The scan has to hold bytes back or a secret split across two reads escapes it; what it holds is
-/// what could still *become* a secret. A server-sent event ends `\n\n`, which begins no credential,
-/// so nothing is held and no event waits for the next one. This is the response a streaming
-/// completion arrives as, and the host it arrives from is the one with the injected key.
+/// the line still open. A server-sent event ends `\n\n`, which no credential contains, so nothing
+/// is held and no event waits for the next one. This is the response a streaming completion arrives
+/// as, and the host it arrives from is the one with the injected key.
 ///
 /// Teeth: holding a fixed `max_needle_len - 1` bytes instead delivers the first event one byte at a
 /// time as later events arrive, so the writes stop matching the events and stop matching the control.
 #[test]
 fn a_streaming_response_is_not_held_back_by_the_secret_scan() {
-    /// One server-sent event per read, as a streaming API sends them.
-    struct Events {
-        parts: Vec<Vec<u8>>,
-        at: usize,
-    }
-    impl Read for Events {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let Some(part) = self.parts.get(self.at) else {
-                return Ok(0);
-            };
-            self.at += 1;
-            buf[..part.len()].copy_from_slice(part);
-            Ok(part.len())
-        }
-    }
-    /// Every `write` the relay makes, kept whole: what the cage's socket sees, and when.
-    #[derive(Default)]
-    struct PerWrite(Vec<Vec<u8>>);
-    impl Write for PerWrite {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            if !buf.is_empty() {
-                self.0.push(buf.to_vec());
-            }
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
     // A credential of the length an API key actually has, so the fixed-carry behaviour this guards
     // against would hold back 50 bytes: more than a whole event.
     let key = b"sk-proj-0123456789abcdef0123456789abcdef0123456789a".to_vec();
@@ -11211,15 +11214,115 @@ fn a_streaming_response_is_not_held_back_by_the_secret_scan() {
     );
 }
 
-/// The carry decision, checked against the definition it implements rather than against itself.
+/// How a masked response is cut into writes says nothing of the secrets it is masked for.
+///
+/// Each write is a TLS record on the cage's connection, whose length crosses in the clear. A cage
+/// that can have a host return text it chose places a guess at a secret there, and a relay that
+/// held back the bytes spelling the beginning of one would answer it in the lengths, one character
+/// at a time, although the secret itself is in no response.
+///
+/// The same response is relayed for launches whose secrets differ: one whose secret the response
+/// spells part of, one whose secret shares only its public prefix, one whose secret shares nothing,
+/// and one whose secret is another length of the same order. Every read ends on a guess with no
+/// line ending behind it, and the cut must be the same each time.
+#[test]
+fn the_pieces_a_masked_response_arrives_in_say_nothing_of_the_secrets() {
+    let parts: Vec<Vec<u8>> = vec![
+        b"{\"note\":\"ghp_Zk3".to_vec(),
+        b"ghp_Q".to_vec(),
+        b"\"}\r\n{\"note\":\"ghp_Zk3f".to_vec(),
+        [b"x".repeat(200).as_slice(), b"ghp_Zk"].concat(),
+        b"g".to_vec(),
+    ];
+    let cut = |secret: &[u8]| {
+        let mut up = BufReader::new(Events {
+            parts: parts.clone(),
+            at: 0,
+        });
+        let mut out = PerWrite::default();
+        relay_response_body(
+            &mut up,
+            &mut out,
+            &BodyFraming::ToEof,
+            &Arc::new(AtomicU64::new(0)),
+            None,
+            true,
+            &[SecretNeedle::named("token", secret.to_vec())],
+        )
+        .expect("the response is relayed");
+        assert_eq!(
+            out.0.concat(),
+            parts.concat(),
+            "no secret is in this response, so it crosses as it came"
+        );
+        out.0.iter().map(Vec::len).collect::<Vec<_>>()
+    };
+
+    let guessed = cut(b"ghp_Zk3f9wQ2m7Tn5Rb8Yc1Xd6Ve4Ua0Hs3Gj2");
+    for (secret, why) in [
+        (
+            b"ghp_Qk3f9wQ2m7Tn5Rb8Yc1Xd6Ve4Ua0Hs3Gj2".as_slice(),
+            "a secret that shares only its public prefix with the guess",
+        ),
+        (
+            b"0123456789abcdef0123456789abcdef012345",
+            "a secret that shares nothing with it",
+        ),
+        (
+            b"ghp_Zk3f9wQ2m7Tn5Rb8Yc1Xd6Ve4Ua0Hs3Gj2pL9",
+            "a longer secret of the same order of size",
+        ),
+    ] {
+        assert_eq!(cut(secret), guessed, "{why}");
+    }
+}
+
+/// A secret is masked wherever a read cuts it, whether it is one line, as a credential is, or spans
+/// several, which a needle's type allows.
+#[test]
+fn a_secret_is_masked_wherever_a_read_cuts_it() {
+    for secret in [
+        b"tok-0123456789".as_slice(),
+        b"tok-01\n23456789",
+        b"tok-01\r\n3456789",
+    ] {
+        let body = [b"a line\r\nkey=".as_slice(), secret, b" and more\n"].concat();
+        let masked = [
+            b"a line\r\nkey=".as_slice(),
+            &b"*".repeat(secret.len()),
+            b" and more\n",
+        ]
+        .concat();
+        for at in 1..body.len() {
+            let mut out = Vec::new();
+            pump_redacting(
+                &mut Events {
+                    parts: vec![body[..at].to_vec(), body[at..].to_vec()],
+                    at: 0,
+                },
+                &mut out,
+                &[SecretNeedle::named("token", secret.to_vec())],
+            )
+            .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&masked),
+                "cut at byte {at}"
+            );
+        }
+    }
+}
+
+/// The beginning of a needle a tail spells, checked against the definition it implements rather
+/// than against itself.
 ///
 /// [`SecretNeedle::prefix_suffix_len`] walks a failure table where the definition tries every
 /// candidate length; the two agree on every pair below, self-similar needles included, which are
 /// exactly the shapes a table gets wrong when its fallbacks are off by one. The needle's value is
 /// chosen by whoever holds the credential, so a shape that answers wrongly is a shape that either
-/// leaks a secret across a read boundary or holds a stream forever.
+/// leaves the beginning of a secret in a record or masks what is no part of one.
 #[test]
-fn the_carry_decision_agrees_with_its_own_definition() {
+fn the_begun_needle_agrees_with_its_own_definition() {
     /// The definition: the longest proper prefix of `pattern` that ends `window`.
     fn naive(window: &[u8], pattern: &[u8]) -> usize {
         (1..pattern.len())
@@ -11265,15 +11368,15 @@ fn the_carry_decision_agrees_with_its_own_definition() {
     }
 }
 
-/// What a streaming scan must hold back, stated on its own: the tail that spells the start of a
-/// needle, and nothing else.
+/// What a record cut short may still hold of a secret, stated on its own: the tail that spells the
+/// start of a needle, and nothing else.
 #[test]
-fn only_a_tail_that_begins_a_needle_is_held_back() {
+fn only_a_tail_that_begins_a_needle_is_what_a_cut_left_of_it() {
     let needles = vec![
         SecretNeedle::named("a", b"SECRET".to_vec()),
         SecretNeedle::named("b", b"tok-abcdef".to_vec()),
     ];
-    for (window, held, why) in [
+    for (window, begun, why) in [
         (
             b"data: hello\n\n".as_slice(),
             0,
@@ -11282,7 +11385,7 @@ fn only_a_tail_that_begins_a_needle_is_held_back() {
         (
             b"xxSEC",
             3,
-            "a partial needle may be completed by the next read",
+            "a needle the cut went through leaves its beginning",
         ),
         (
             b"xxtok-",
@@ -11292,11 +11395,11 @@ fn only_a_tail_that_begins_a_needle_is_held_back() {
         (
             b"xxSECRET",
             0,
-            "a needle already whole was masked, so nothing is held for it",
+            "a needle already whole was masked, so nothing is left of it",
         ),
         (b"", 0, "an empty window holds nothing"),
     ] {
-        assert_eq!(needle_prefix_suffix(window, &needles), held, "{why}");
+        assert_eq!(needle_prefix_suffix(window, &needles), begun, "{why}");
     }
     assert_eq!(
         needle_prefix_suffix(b"xxSEC", &[]),

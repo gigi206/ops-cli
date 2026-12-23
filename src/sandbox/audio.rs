@@ -278,7 +278,7 @@ fn stage_pyshim(data_dir: &Path) -> io::Result<PathBuf> {
 /// harmless (last writer wins with the same content). Returns the staged file path.
 fn stage_atomically(dir: &Path, name: &str, content: &str) -> io::Result<PathBuf> {
     let file = dir.join(name);
-    super::atomicfile::write_atomic_if_changed(&file, content.as_bytes())?;
+    super::atomicfile::write_atomic_if_changed(&file, content.as_bytes(), None)?;
     Ok(file)
 }
 
@@ -703,6 +703,9 @@ mod tests {
         let libs = tmp.path().join("lib[x]");
         std::fs::create_dir_all(&libs).unwrap();
         std::fs::write(libs.join("libsbxprobe.so.1"), b"").unwrap();
+        // The host's `python3` can be a version manager's shim, which finds its configuration and
+        // what it trusts by the variables other tests pin.
+        let _lock = crate::testutil::env_lock();
         let out = std::process::Command::new(python)
             .args([
                 "-c",

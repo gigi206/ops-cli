@@ -4422,6 +4422,7 @@ fn merge_app_overlays_the_baseline_with_app_precedence() {
         home_scope: AppHomeScope::Global,
         env: vec![("A".into(), "app".into()), ("C".into(), "app".into())],
         binds: vec![],
+        bind_sources: vec![],
         packages: vec![],
         open: Default::default(),
         service: Default::default(),
@@ -4511,6 +4512,7 @@ fn merge_app_clears_secrets_when_the_effective_posture_is_not_an_allowlist() {
         home_scope: AppHomeScope::Global,
         env: vec![],
         binds: vec![],
+        bind_sources: vec![],
         packages: vec![],
         open: Default::default(),
         service: Default::default(),
@@ -4571,6 +4573,7 @@ fn merge_app_keeps_secrets_under_an_allowlist_the_app_declares() {
         home_scope: AppHomeScope::Global,
         env: vec![],
         binds: vec![],
+        bind_sources: vec![],
         packages: vec![],
         open: Default::default(),
         service: Default::default(),
@@ -4629,6 +4632,7 @@ fn merge_app_applies_the_apps_default_methods_to_its_effective_allowlist() {
         home_scope: AppHomeScope::Global,
         env: vec![],
         binds: vec![],
+        bind_sources: vec![],
         packages: vec![],
         open: Default::default(),
         service: Default::default(),
@@ -4795,6 +4799,7 @@ fn merge_app_dedups_a_secret_the_app_redeclares_for_the_same_host_and_header() {
         home_scope: AppHomeScope::Global,
         env: vec![],
         binds: vec![],
+        bind_sources: vec![],
         packages: vec![],
         open: Default::default(),
         service: Default::default(),
@@ -4861,6 +4866,7 @@ fn merge_app_inherits_a_baseline_secret_when_the_app_opens_a_filtering_posture()
         home_scope: AppHomeScope::Global,
         env: vec![],
         binds: vec![],
+        bind_sources: vec![],
         packages: vec![],
         open: Default::default(),
         service: Default::default(),
@@ -5614,13 +5620,88 @@ fn an_app_bind_overrides_a_baseline_binds_mode_by_path() {
     );
 }
 
+/// A bind an app or a `--bind` adds goes ahead of the ones it contains, so a narrower bind of the
+/// baseline keeps its own mode under a broader one that came later.
+#[test]
+fn a_broader_bind_added_later_leaves_a_narrower_one_in_force() {
+    let tmp = TmpDir::new();
+    let work = tmp.path().canonicalize().unwrap().join("work");
+    std::fs::create_dir_all(work.join("ref")).unwrap();
+    let (work, inner) = (work.to_str().unwrap(), work.join("ref"));
+    let inner = inner.to_str().unwrap();
+    let expected = [rw_bind(work), ro_bind(inner)];
+
+    let mut cfg = raw(&[], &[inner]);
+    cfg.app.insert(
+        "demo".into(),
+        RawApp {
+            cmd: Some(schema::RawCmd::Argv(vec!["demo".into()])),
+            binds: vec![RawBind::Detailed(schema::RawBindTable {
+                path: Some(work.into()),
+                mode: Some("rw".into()),
+                rest: BTreeMap::new(),
+            })],
+            ..RawApp::default()
+        },
+    );
+    let mut r = resolve_no_plugins(cfg, None);
+    r.merge_app(r.apps["demo"].clone());
+    assert_eq!(r.binds, expected, "an app's");
+
+    let mut r = resolve_no_plugins(raw(&[], &[inner]), None);
+    let broader = raw_with_binds(vec![RawBind::Detailed(schema::RawBindTable {
+        path: Some(work.into()),
+        mode: Some("rw".into()),
+        rest: BTreeMap::new(),
+    })]);
+    r.apply_override(Override::for_test(broader), None)
+        .expect("the override applies");
+    assert_eq!(r.binds, expected, "an override's");
+}
+
+/// A declared bind path that is not the one mounted is kept as declared, from the baseline, an app
+/// and a `--bind` alike: through a symbolic link, or naming nothing yet. One that is mounted at
+/// itself is not kept.
+#[test]
+fn a_bind_path_through_a_link_is_kept_as_declared() {
+    let _lock = crate::testutil::env_lock();
+    let tmp = TmpDir::new();
+    let root = tmp.path().canonicalize().unwrap();
+    let _config = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", root.join("config"));
+    let _data = crate::testutil::EnvVar::set("XDG_DATA_HOME", root.join("data"));
+    let _state = crate::testutil::EnvVar::set("XDG_STATE_HOME", root.join("state"));
+    for dir in ["config/sbx/apps", "proj", "real"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for link in ["base", "app", "cli"] {
+        std::os::unix::fs::symlink(root.join("real"), root.join(link)).unwrap();
+    }
+    let at = |rel: &str| root.join(rel).to_str().unwrap().to_string();
+    let base = [at("base"), at("real"), at("absent")];
+    std::fs::write(
+        root.join("config/sbx/sbx.toml"),
+        format!("binds = {base:?}\n"),
+    )
+    .unwrap();
+    let app = format!("cmd = \"demo\"\nbinds = {:?}\n", [at("app")]);
+    std::fs::write(root.join("config/sbx/apps/demo.toml"), app).unwrap();
+    let project = root.join("proj");
+    let mut r = load(&project);
+    r.merge_app(r.apps["demo"].clone());
+    r.apply_override(Override::for_test(raw(&[], &[&at("cli")])), Some(&project))
+        .expect("the override applies");
+    let kept = ["base", "absent", "app", "cli"].map(|rel| root.join(rel));
+    assert_eq!(r.bind_sources, kept);
+    assert_eq!(r.binds, [ro_bind(&at("real"))]);
+}
+
 /// Each bind is recorded with the layer that declared it, under the path it is bound at: the one
 /// `~` expands to, and the last layer to name a path both declare. A bind that is dropped is
 /// recorded under none.
 #[test]
 fn a_bind_is_recorded_with_the_layer_that_declared_it() {
     let _lock = crate::testutil::env_lock();
-    let _home = crate::testutil::EnvVar::set("HOME", "/home/u");
+    let home = PathBuf::from(std::env::var_os("HOME").expect("a home `~` expands to"));
     let paths = |of: &[&str]| of.iter().map(|p| RawBind::Path((*p).into())).collect();
     let global = raw_with_binds(paths(&["~/x", "/both", "rel"]));
     let project = raw_with_binds(paths(&["/both", "/own"]));
@@ -5628,7 +5709,7 @@ fn a_bind_is_recorded_with_the_layer_that_declared_it() {
     assert_eq!(
         r.bind_layer,
         BTreeMap::from([
-            (PathBuf::from("/home/u/x"), Provenance::Global),
+            (home.join("x"), Provenance::Global),
             (PathBuf::from("/both"), Provenance::Project),
             (PathBuf::from("/own"), Provenance::Project),
         ])

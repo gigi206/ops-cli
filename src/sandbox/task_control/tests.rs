@@ -1493,6 +1493,31 @@ fn await_unread_request(stream: &UnixStream) {
     }
 }
 
+/// Wait until the client on the other end of `stream` is held up in a write: the bytes unread here
+/// have stopped growing, so the socket has no room for the next ones.
+fn await_held_up_write(stream: &UnixStream) {
+    use std::os::fd::AsRawFd as _;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut before = 0;
+    loop {
+        let mut unread: libc::c_int = 0;
+        // SAFETY: `FIONREAD` writes one `c_int`, into the one this frame owns, about the socket the
+        // caller holds.
+        let rc = unsafe { libc::ioctl(stream.as_raw_fd(), libc::FIONREAD, &mut unread) };
+        assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+        if unread > 0 && unread == before {
+            return;
+        }
+        before = unread;
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the request never stopped arriving"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A plane that answers without reading the request, once the whole of it was written, closes
 /// with it unread, and the client's read ends on a reset after the answer: the answer is what the
 /// client returns, not the reset, which a caller would read as a plane it could not reach.
@@ -1549,8 +1574,10 @@ fn a_reset_with_no_answer_before_it_is_the_error_returned() {
 /// too large for the socket ran nothing, and saying the plane could not be reached is then the
 /// truth. The last holds when that plane stopped reading and took what was queued before it closed,
 /// which leaves the client's read an end of stream rather than a reset: the write that failed is
-/// then what says the request was not read whole. Each error keeps the kind and the words of its
-/// failure, and every case is checked before the test fails.
+/// then what says the request was not read whole. It holds too when the close came during a write
+/// that had sent nothing yet, as one that waits for room: that write fails with the reset, and
+/// leaves the read its end of stream. Each error keeps the kind and the words of its failure, and
+/// every case is checked before the test fails.
 #[test]
 fn an_invocation_error_says_it_may_have_run_once_the_plane_read_the_whole_request() {
     use io::ErrorKind::{ConnectionReset, InvalidData, NotFound, UnexpectedEof};
@@ -1563,6 +1590,9 @@ fn an_invocation_error_says_it_may_have_run_once_the_plane_read_the_whole_reques
         LeavesUnread(&'static [u8]),
         /// Reads the verb line of a request too large for the socket, writes this and closes.
         ReadsTheVerb(&'static [u8]),
+        /// Reads the verb line of a request of more short writes than the socket has room for,
+        /// waits for one of them to be held up, writes this and closes.
+        HoldsAWriteUp(&'static [u8]),
         /// Reads the verb line of a request too large for the socket, stops reading, takes what was
         /// already queued, writes this and closes with nothing left unread.
         StopsReading(&'static [u8]),
@@ -1613,6 +1643,13 @@ fn an_invocation_error_says_it_may_have_run_once_the_plane_read_the_whole_reques
             false,
         ),
         (
+            "a short write held up, part of an answer",
+            Double::HoldsAWriteUp(b"id 3\nexit 0\n"),
+            UnexpectedEof,
+            cut,
+            false,
+        ),
+        (
             "reading stopped after the verb, part of an answer",
             Double::StopsReading(b"id 3\nexit 0\n"),
             UnexpectedEof,
@@ -1624,9 +1661,14 @@ fn an_invocation_error_says_it_may_have_run_once_the_plane_read_the_whole_reques
     let mut wrong = Vec::new();
     for (i, (shape, double, kind, words, may)) in rows.into_iter().enumerate() {
         let socket = dir.path().join(format!("p{i}.sock"));
-        let sql = match double {
-            Double::ReadsTheVerb(_) | Double::StopsReading(_) => "x".repeat(1 << 20),
-            _ => "x".to_string(),
+        let params: BTreeMap<String, String> = match double {
+            Double::ReadsTheVerb(_) | Double::StopsReading(_) => {
+                BTreeMap::from([("sql".to_string(), "x".repeat(1 << 20))])
+            }
+            Double::HoldsAWriteUp(_) => (0..20_000)
+                .map(|n| (format!("p{n}"), "x".to_string()))
+                .collect(),
+            _ => BTreeMap::from([("sql".to_string(), "x".to_string())]),
         };
         let plane = match double {
             Double::Absent => None,
@@ -1656,6 +1698,11 @@ fn an_invocation_error_says_it_may_have_run_once_the_plane_read_the_whole_reques
                             let _ = reader.read_line(&mut line);
                             answer
                         }
+                        Double::HoldsAWriteUp(answer) => {
+                            let _ = reader.read_line(&mut line);
+                            await_held_up_write(&stream);
+                            answer
+                        }
                         Double::StopsReading(answer) => {
                             let _ = reader.read_line(&mut line);
                             stream
@@ -1674,7 +1721,7 @@ fn an_invocation_error_says_it_may_have_run_once_the_plane_read_the_whole_reques
             &socket,
             client::Reach::Host,
             "probe",
-            &BTreeMap::from([("sql".to_string(), sql)]),
+            &params,
             &BTreeMap::new(),
         );
         if let Some(plane) = plane {

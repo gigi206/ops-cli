@@ -352,8 +352,8 @@ pub(crate) struct TaskOutcome {
 /// dependency tree via rustls/rcgen). Short, because it only has to be unpredictable *per
 /// invocation* — it authenticates a placeholder inside one result, it is not a secret.
 fn invocation_nonce() -> io::Result<String> {
-    use ring::rand::SecureRandom;
-    nonce_from(|bytes| ring::rand::SystemRandom::new().fill(bytes).is_ok())
+    use aws_lc_rs::rand::SecureRandom;
+    nonce_from(|bytes| aws_lc_rs::rand::SystemRandom::new().fill(bytes).is_ok())
 }
 
 /// A nonce from the bytes `fill` writes, or an error when it could not write them.
@@ -1919,7 +1919,7 @@ impl TaskEngine {
         // reads as "not a script" for this caller, which leaves the node on the file rather than
         // inventing a path that would match nothing anyway.
         match crate::proc_policy::shebang_interpreter(&head) {
-            crate::proc_policy::ScriptHead::Interpreter(path) => Some(path),
+            crate::proc_policy::ScriptHead::Interpreter { program, .. } => Some(program),
             crate::proc_policy::ScriptHead::NotScript
             | crate::proc_policy::ScriptHead::Unsettled => None,
         }

@@ -140,6 +140,9 @@ handled fail-closed and warned about; see [`binds`](../configuration/binds).)
   `sbx`'s own directories is the same request as a read-write bind over it. It is
   mounted **read-only**, with a warning naming the directory. Launch from somewhere
   else if you need to write there.
+- The **path to the project**, and to a bind, is held the same way when a read-write bind
+  contains it: each directory between the two stays writable and cannot be renamed, so the
+  cage cannot put another project, or another source for the bind, where yours was.
 - What is mounted beneath the pins keeps its effect. Each pin is laid right after the
   mount it sits on, so what lands beneath it stays on top: an
   [`[fs]`](../configuration/fs) mask and the directories it holds, where the pins run
@@ -337,8 +340,8 @@ parse refuses the launch too, wherever the repository lies, since what git reads
 not known). Such a file cannot be held before it exists, so sbx names any
 that appeared once the cage has exited. A repository below the project's root that is no
 submodule, one the cage plants in a subdirectory or an ignored clone already there, is not held
-either: sbx names each whose configuration or hooks changed during the session, once the cage
-has exited ([below the root](../configuration/fs#read-only-without-an-entry-the-project-config-and-git)).
+either: sbx names each whose configuration or hooks changed during the session, or that was
+moved there, once the cage has exited ([below the root](../configuration/fs#read-only-without-an-entry-the-project-config-and-git)).
 A `.git` that is a file, the pointer a linked worktree keeps to its
 repository, is read-only as well, and the repository it names is held like `.git` wherever the
 cage writes it; so are the repositories of the submodules the index names, which a

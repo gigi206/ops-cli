@@ -44,12 +44,12 @@ pub(crate) use grants::{
 };
 pub(crate) use load::{
     FILE_NAME_RULE, SetAside, Source, TrustBy, apps_using_bundle, bundles, bundles_dir,
-    config_file_names, control_plane_pins, control_plane_root_of, export_profile,
+    config_file_names, control_plane_pins, control_plane_root_of, export_profile, held_parents,
     is_project_config_file, is_read_as_the_project_config, is_valid_bundle_name,
     is_valid_file_name, load, load_approved, load_as, load_scoped, net_groups, net_groups_dir,
     nothing_to_export, profile_path, profiles_dir, read_bundle_fragment, read_net_groups_fragment,
-    sbx_control_plane_roots, trust_by, undeclarable_app, undeclarable_apps, undeclared_use,
-    unloaded_profiles, validate_bundle, validate_group_file, validate_profile,
+    repointable_binds, sbx_control_plane_roots, trust_by, undeclarable_app, undeclarable_apps,
+    undeclared_use, unloaded_profiles, validate_bundle, validate_group_file, validate_profile,
 };
 pub(crate) use overrides::{CliOverrides, Override};
 /// The command form a bundle's install step is written in. Named here only where a test
@@ -87,7 +87,7 @@ use tools::{
     is_valid_package_name, parse_backend,
 };
 // Consumed by the resolution engine that stays in this file (and `global_path` by `manage`).
-use load::{canonicalize_binds, global_path, read_global};
+use load::{canonicalize_binds, global_path, place_bind, read_global};
 // The secret source/validation machinery the resolution engine folds into the resolved set.
 use secrets::{
     SecretDefaults, apply_secret_section, count_host_secrets, upsert_secret, validate_by,
@@ -567,6 +567,11 @@ pub(crate) struct Resolved {
     /// lists (re-keyed after canonicalization in [`load()`], so the lookup matches the displayed
     /// path). A display affordance for `sbx config`, recorded only at the baseline.
     pub(crate) bind_layer: BTreeMap<PathBuf, Provenance>,
+    /// The bind paths as the layers declare them, `~` expanded, of those that are not the path the
+    /// bind is mounted at: a symbolic link is on the way, or nothing is there yet. A launch resolves
+    /// each again, so it says which ones the cage could lead elsewhere
+    /// ([`repointable_binds`]). Empty in a review, which resolves no path.
+    pub(crate) bind_sources: Vec<PathBuf>,
     /// Declared tools, in declaration order, each tagged with its source's trust.
     ///
     /// Admission (and the nix work it implies) is the launcher's, not decided here.
@@ -965,12 +970,9 @@ impl Resolved {
         // the baseline has none of its own to fold under it.
         self.provisions = app.provisions;
         for bind in app.binds {
-            if let Some(existing) = self.binds.iter_mut().find(|b| b.path == bind.path) {
-                *existing = bind;
-            } else {
-                self.binds.push(bind);
-            }
+            place_bind(&mut self.binds, bind);
         }
+        self.bind_sources.extend(app.bind_sources);
         if let Some(network) = app.network {
             self.network = network;
         }
@@ -1403,15 +1405,12 @@ impl Resolved {
                 project.as_deref(),
                 self.distro.is_some(),
                 None,
+                &mut self.bind_sources,
                 &mut self.warnings,
             ) {
                 self.bind_layer
                     .insert(bind.path.clone(), Provenance::Override);
-                if let Some(existing) = self.binds.iter_mut().find(|b| b.path == bind.path) {
-                    *existing = bind;
-                } else {
-                    self.binds.push(bind);
-                }
+                place_bind(&mut self.binds, bind);
             }
         }
 
@@ -3346,6 +3345,7 @@ fn resolve(
         env_layer,
         binds,
         bind_layer,
+        bind_sources: Vec::new(),
         packages,
         accepts_fresh_releases,
         plugin: plugin_cfg,

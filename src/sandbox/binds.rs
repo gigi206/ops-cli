@@ -25,10 +25,11 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use self::held::hold_parents;
 pub(crate) use self::held::{held_source_check, hold_bind_sources};
 pub(crate) use self::nesting::{
-    bind_reaches_the_cage, launch_unestablishable_bind_warning, structural_nesting_warning,
-    unestablishable_bind_warning,
+    bind_reaches_the_cage, launch_mount_over, launch_unestablishable_bind_warning,
+    structural_nesting_warning, unestablishable_bind_warning,
 };
 pub(crate) use self::runtime::{
     Runtime, dir_as_entered, home_src, project_id, project_identity, project_lane_pool,
@@ -36,7 +37,9 @@ pub(crate) use self::runtime::{
 };
 use self::runtime::{canonicalize_project, project_runtime};
 pub(super) use self::synthetic::hosts_contents;
-use self::synthetic::{SHELL_RC_CONTENTS, current_identity, machine_id_contents, materialize_etc};
+use self::synthetic::{
+    SHELL_RC_CONTENTS, current_identity, machine_id_contents, materialize_etc, stage,
+};
 
 /// The sandbox's `$HOME` inside the sandbox. Distinct from the host's, and the
 /// passwd entry and the writable home bind all agree on it.
@@ -271,16 +274,19 @@ pub(super) enum Mountpoint {
 /// A distribution image carries the paths *it* needs, which is not the same set: a Debian image has
 /// no `/nix`, an Alpine one no `/usr/share/zoneinfo`, and neither has `/etc/machine-id`. Under a
 /// read-only root bubblewrap cannot create a missing one — it refuses with `Read-only file system`
-/// and the launch stops — so they are created in the tree when it is unpacked, once, for every
-/// project that will ever run on that image.
+/// and the launch stops — so they are created in the tree, for every project that will ever run on
+/// that image.
 ///
-/// Empty directories and empty files: a mountpoint is a name to mount over, and nothing here is
-/// ever read. What the cage sees at each of these paths is the mount sbx puts there.
+/// Empty directories and empty files: a mountpoint is a name to mount over, and what the cage sees
+/// at each of these paths is the mount sbx puts there. The last four are mounted by some launches
+/// only, and read as empty in the others: the ssh client configuration, and three of
+/// [`LAUNCHER_DESTS`] that sit directly in `/etc` or in `/run`, which an image populates, so that
+/// [`distro_writable`] has no directory to cover for them.
 ///
-/// Two of them are also tmpfs destinations ([`DISTRO_TMPFS`]), which is what covers everything
+/// Three of them are also tmpfs destinations ([`DISTRO_TMPFS`]), which is what covers everything
 /// *under* them without naming it: `/opt/sbx/…` and `/home/sandbox` need no entry of their own.
 /// `distro_mountpoints_cover_every_structural_destination` fails when a structural mount is added
-/// that this list, [`DISTRO_SUPPLIED`] and those two tmpfs between them do not account for.
+/// that this list, [`DISTRO_SUPPLIED`] and those tmpfs between them do not account for.
 pub(super) const DISTRO_MOUNTPOINTS: &[(&str, Mountpoint)] = &[
     ("/nix", Mountpoint::Dir),
     ("/proc", Mountpoint::Dir),
@@ -299,6 +305,9 @@ pub(super) const DISTRO_MOUNTPOINTS: &[(&str, Mountpoint)] = &[
     (CAGE_CA_BUNDLE, Mountpoint::File),
     (XDG_OPEN_INCAGE, Mountpoint::File),
     (SSH_CONFIG_INCAGE, Mountpoint::File),
+    (super::audio::ASOUND_CONF_INCAGE, Mountpoint::File),
+    (super::audio::CAGE_SOCK, Mountpoint::File),
+    (super::portal::CAGE_DIR, Mountpoint::Dir),
 ];
 
 /// The binary directories a distribution userland contributes to `PATH`, in the order a
@@ -318,13 +327,18 @@ pub(super) const DISTRO_BIN_DIRS: &[&str] = &[
     "/bin",
 ];
 
-/// The two cage directories a distribution root filesystem is always given a tmpfs over.
+/// The cage directories a distribution root filesystem is always given a tmpfs over.
 ///
 /// `/opt` is sbx's own tree and is a tmpfs in every cage anyway. `/home` is the one an image leaves
 /// empty and sbx fills: the sandbox home, and — for most installations — the project at its real
 /// path. Covering the directory rather than each path under it is what keeps a shared tree free of
 /// project-specific names: no other project's cage can enumerate what this one mounted.
-pub(super) const DISTRO_TMPFS: &[&str] = &["/home", OPT_DIR];
+///
+/// `/tmp` is a tmpfs in every cage too, but one the plan mounts after the config binds, and covering
+/// a bind declared there. The cover given here comes before them: bubblewrap makes every mount of
+/// the plan, one it covers later included, and on an image whose own `/tmp` is not empty that bind
+/// would have no mountpoint. It is also what lets a socket of sbx's go there on such an image.
+pub(super) const DISTRO_TMPFS: &[&str] = &["/home", OPT_DIR, "/tmp"];
 
 /// The synthetic-FHS mounts a distribution userland supplies itself, and which are therefore not
 /// emitted over one.
@@ -348,15 +362,16 @@ pub(super) const DISTRO_SUPPLIED: &[&str] = &[
 
 /// Create in `rootfs` every mountpoint of [`DISTRO_MOUNTPOINTS`] the image does not already carry.
 ///
-/// Called once, when the tree is unpacked, because that is the only moment it can be: a launch
-/// binds the tree read-only, and a read-only root is precisely what cannot be given a mountpoint.
-/// Idempotent, so re-running it over a tree an earlier version of sbx unpacked adds what that
-/// version did not know to need.
+/// Called before the cage exists, since a launch binds the tree read-only and a read-only root is
+/// precisely what cannot be given a mountpoint: when the tree is unpacked, and by each launch on
+/// one already there. Idempotent, so over a tree an earlier version of sbx unpacked it adds what
+/// that version did not know to need, and changes nothing afterwards. The caller keeps two of them
+/// apart ([`crate::sandbox::distro::store::provision`]).
 ///
-/// A path the image already carries is left exactly as it is — including a symlink, which is what a
-/// distribution often makes of `/etc/resolv.conf`. Replacing one would be sbx editing the image
-/// rather than adding to it, and the mount that lands there follows the link the way every other
-/// reader of that image does.
+/// A file or a directory the image already carries is left exactly as it is. A symlink, which is
+/// what a distribution often makes of `/etc/resolv.conf`, is replaced by an empty mountpoint, for a
+/// mount cannot stand on one: bubblewrap 0.12.0 refuses to, and an earlier one follows the link and
+/// makes the mountpoint where it leads, outside the tree for one with an absolute target.
 ///
 /// Above that last component, a symlink is refused rather than followed, and the walk comes first.
 /// The image's layers and its `[distro] run` steps both write this tree, and `layers.rs` refuses
@@ -375,18 +390,22 @@ pub(super) fn create_distro_mountpoints(rootfs: &Path) -> io::Result<()> {
         let (parent_rel, name) = rel.rsplit_once('/').map_or(("", rel), |(p, n)| (p, n));
         let parent =
             crate::sandbox::cagedir::hold_under(rootfs, parent_rel, 0o755).map_err(|e| {
+                let e = put_by_the_image(e);
                 io::Error::new(
                     e.kind(),
                     format!("cannot make the mountpoint `{path}`: {e}"),
                 )
             })?;
         let name = std::ffi::OsStr::new(name);
+        let dest = crate::sandbox::cagedir::entry(&parent, name)?;
         match crate::sandbox::attach::lstat_at(&parent, name) {
+            Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFLNK => {
+                std::fs::remove_file(&dest)?;
+            }
             Ok(_) => continue,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let dest = crate::sandbox::cagedir::entry(&parent, name)?;
         let created = match kind {
             Mountpoint::Dir => {
                 use std::os::unix::fs::DirBuilderExt as _;
@@ -435,8 +454,10 @@ pub(super) fn create_distro_mountpoints(rootfs: &Path) -> io::Result<()> {
 /// creating the file would write a project's mountpoint into a tree other projects share, so the
 /// launch stops and says which directory it will not hide.
 ///
-/// So is a destination that is not an absolute path, or that climbs with `..`: the rules above read
-/// a destination's ancestors and its first component, which for such a path name another one.
+/// So is a destination the image carries as a symlink, which a mount cannot stand on
+/// ([`create_distro_mountpoints`]), and one that is not an absolute path, or that climbs with `..`:
+/// the rules above read a destination's ancestors and its first component, which for such a path
+/// name another one.
 pub(super) fn distro_writable(
     rootfs: &Path,
     project: &Path,
@@ -454,8 +475,18 @@ pub(super) fn distro_writable(
         {
             return Err(not_a_mount_destination(dest));
         }
-        if out.iter().any(|t| dest.starts_with(t)) || in_image(rootfs, dest) {
+        if out.iter().any(|t| dest.starts_with(t)) {
             continue;
+        }
+        match kind_in_image(rootfs, dest) {
+            Some(libc::S_IFLNK) => {
+                return Err(io::Error::other(format!(
+                    "the image carries `{}` as a link, and a mount cannot stand on one",
+                    crate::diag::visible_path(dest)
+                )));
+            }
+            Some(_) => continue,
+            None => {}
         }
         let anchor = writable_anchor(rootfs, dest)?;
         if !out.contains(&anchor) {
@@ -465,14 +496,16 @@ pub(super) fn distro_writable(
     Ok(out)
 }
 
-/// Whether `dest` is a path the image itself carries. The last component is not followed, so a
-/// symlink counts as carried: it is what an image put there, and the mount lands on it rather than
-/// through it. Anything that cannot be read as the image reads it counts as not carried, and
-/// [`writable_anchor`] then says why.
-fn in_image(rootfs: &Path, dest: &Path) -> bool {
+/// The file type (`S_IFMT`) of what the image itself carries at `dest`, or `None` when it carries
+/// nothing there. The last component is not followed, so a symlink is reported as one. Anything that
+/// cannot be read as the image reads it counts as not carried, and [`writable_anchor`] then says
+/// why.
+fn kind_in_image(rootfs: &Path, dest: &Path) -> Option<libc::mode_t> {
     crate::sandbox::attach::open_dir_path(rootfs)
         .and_then(|root| image_entry(&root, dest))
-        .is_ok_and(|entry| entry.is_some())
+        .ok()
+        .flatten()
+        .map(|stat| stat.st_mode & libc::S_IFMT)
 }
 
 /// What the image at `root` carries at `dest`, looked at as the cage will see it: every component
@@ -509,19 +542,32 @@ fn image_entry(root: &std::os::fd::OwnedFd, dest: &Path) -> io::Result<Option<li
     }
 }
 
-/// Whether the directory the image carries at `dest` holds nothing, read beneath the image's root
-/// as [`image_entry`] reads it.
+/// Whether the directory at `dest` holds nothing of the image's, read beneath the image's root as
+/// [`image_entry`] reads it. A mountpoint sbx has there ([`DISTRO_MOUNTPOINTS`]) does not count: what
+/// is mounted on it is mounted after the cover, so a `/run` the image leaves empty stays one a
+/// mount of any name can go in. It is told by its being empty: an `/etc/passwd` with something in it
+/// is the image's, and so is the directory it sits in.
 fn image_dir_is_empty(root: &std::os::fd::OwnedFd, dest: &Path) -> io::Result<bool> {
     use std::os::fd::AsRawFd as _;
     const LISTED: libc::c_int =
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let relative = dest.strip_prefix("/").unwrap_or(dest);
     let dir = crate::sandbox::attach::open_in_root(root, relative, LISTED)?;
-    Ok(
-        std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?
-            .next()
-            .is_none(),
-    )
+    for entry in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
+        let entry = entry?;
+        let at = dest.join(entry.file_name());
+        let listed = DISTRO_MOUNTPOINTS.iter().any(|(p, _)| at == Path::new(p));
+        let meta = entry.metadata()?;
+        let blank = if meta.is_dir() {
+            std::fs::read_dir(entry.path())?.next().is_none()
+        } else {
+            meta.is_file() && meta.len() == 0
+        };
+        if !(listed && blank) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The refusal of a mount destination the rules that place a mount cannot read: one that is not an
@@ -573,7 +619,7 @@ fn writable_anchor(rootfs: &Path, dest: &Path) -> io::Result<PathBuf> {
             let Some(rel) = missing.strip_prefix("/").unwrap_or(missing).to_str() else {
                 return Err(not_creatable_in_the_image(missing));
             };
-            crate::sandbox::cagedir::ensure_under(rootfs, rel, 0o755)?;
+            crate::sandbox::cagedir::ensure_under(rootfs, rel, 0o755).map_err(put_by_the_image)?;
             return Ok(missing.to_path_buf());
         }
         let above = crate::diag::visible_path(ancestor);
@@ -603,8 +649,23 @@ fn writable_anchor(rootfs: &Path, dest: &Path) -> io::Result<PathBuf> {
     let Some(name) = first.as_os_str().to_str() else {
         return Err(not_creatable_in_the_image(&top));
     };
-    crate::sandbox::cagedir::ensure_under(rootfs, name, 0o755)?;
+    crate::sandbox::cagedir::ensure_under(rootfs, name, 0o755).map_err(put_by_the_image)?;
     Ok(top)
+}
+
+/// The refusal `e` of a walk down an image's tree, saying where the entry it met comes from: no cage
+/// writes that tree, so neither the suspicion nor the remedy the walk gives with it applies.
+fn put_by_the_image(e: io::Error) -> io::Error {
+    match crate::sandbox::cagedir::wrong_kind_found(&e) {
+        Some(found) => io::Error::new(
+            e.kind(),
+            format!(
+                "{found}, and it comes from the image: sbx makes a mountpoint there only under a \
+                 real directory"
+            ),
+        ),
+        None => e,
+    }
 }
 
 /// The mounts a cage's **userland** is made of, read off a plan [`cage_mounts`] produced.
@@ -904,9 +965,10 @@ fn assemble(
 /// structural mount below may shadow a colliding one. Nothing here reorders, and the comments at the
 /// individual mounts record which of them depend on that.
 ///
-/// The single mount emitted *before* the config binds is the [`OPT_DIR`] pin, and it is placed there
-/// precisely so it shadows nothing: it exists to make the path a mountpoint, not to own what is
-/// under it.
+/// What is emitted *before* the config binds is placed there precisely so it shadows nothing. With
+/// the hermetic userland it is the [`OPT_DIR`] pin alone, which exists to make the path a
+/// mountpoint, not to own what is under it. Under a declared distribution it is the image's root and
+/// the tmpfs that make room on it ([`distro_writable`]), [`OPT_DIR`] among them.
 fn cage_mounts(
     paths: &SandboxPaths,
     userland: &Userland,
@@ -1401,7 +1463,7 @@ fn cage_env(
         path_dirs.extend(DISTRO_BIN_DIRS.iter().map(PathBuf::from));
     }
     path_dirs.extend(userland.bin_paths.iter().cloned());
-    // The synthetic `/usr/bin` (only `env` and `xdg-open`, both sbx-owned — no host
+    // The synthetic `/usr/bin` (`env`, `ldd` and `xdg-open`, all of them sbx's — no host
     // leak) is on PATH last, so declared tools, mise shims, and the base userland all win on a
     // name collision; `/usr/bin/env` is the same coreutils `env` already on PATH. It is no longer
     // how a bare `xdg-open` resolves — the router directory at the head is — so this entry now
@@ -1483,8 +1545,13 @@ fn cage_env(
     // the interpreter path, and it is what a foreign binary gets — which is the whole point of
     // declaring one. Nothing then reads either variable, so carrying them would leave the cage
     // describing a substitution that is not happening.
+    //
+    // Nor is `/etc/localtime` sbx's there: the image supplies it, and a `TZ` beside it would give
+    // the programs that read the variable another zone than those that read the file. `TZDIR`
+    // stays, naming the database, which is mounted all the same, for a `TZ` a trusted `[env]` sets.
     if userland.distro.is_some() {
-        env.retain(|(key, _)| key != "NIX_LD" && key != "NIX_LD_LIBRARY_PATH");
+        let hermetic_only = ["NIX_LD", "NIX_LD_LIBRARY_PATH", "TZ"];
+        env.retain(|(key, _)| !hermetic_only.contains(&key.as_str()));
     }
     env.extend(mise_env(
         paths.mise_project_src.is_some(),
@@ -1576,7 +1643,7 @@ fn git_config_env(env: &mut Vec<(String, String)>, key: &str, value: &str) {
 /// of these is not reconciled by the exact-destination shadowing `assemble` relies on, so
 /// [`structural_nesting_warning`] surfaces it. Kept in lockstep with `assemble` by
 /// `structural_dests_lists_every_fixed_mount_assemble_emits`, which fails if a new structural mount
-/// is added without being listed here.
+/// is added without being listed here, or in [`LAUNCHER_DESTS`] when only some launches make it.
 pub(super) const STRUCTURAL_DESTS: &[&str] = &[
     "/nix",
     "/proc",
@@ -1603,7 +1670,6 @@ pub(super) const STRUCTURAL_DESTS: &[&str] = &[
     OPEN_ROUTER_INCAGE,
     CAGE_CA_BUNDLE,
     SHELL_RC_INCAGE,
-    SSH_CONFIG_INCAGE,
     super::miseplugin::INCAGE_DIR,
     MISE_PROJECT_INCAGE,
     MISE_SHARED_INCAGE,
@@ -1626,20 +1692,26 @@ pub(super) const STRUCTURAL_SYMLINKS: &[&str] = &[
     CAGE_LOCALTIME,
 ];
 
-/// The destinations the **launcher** binds into a cage, as opposed to the structural mounts
-/// [`assemble`] emits. Kept apart from [`STRUCTURAL_DESTS`] because that list carries a second
+/// The destinations only some launches mount: what the **launcher** binds into a cage, as opposed to
+/// the structural mounts [`assemble`] emits, and the one of those it emits for a launch that needs
+/// it, the ssh client configuration. Kept apart from [`STRUCTURAL_DESTS`] because that list carries a second
 /// contract — every entry has to be a mountpoint a provisioned distribution tree already has
-/// (`distro_mountpoints_cover_every_structural_destination`) — and these are not: a launcher bind's
-/// destination is made writable at launch by `distro_writable`, which walks the extra binds and
-/// puts a tmpfs above whatever the image lacks.
+/// (`distro_mountpoints_cover_every_structural_destination`) — and a launcher bind's destination
+/// need not be: it is made writable at launch by `distro_writable`, which walks the extra binds and
+/// puts a tmpfs above whatever the image lacks. One that sits directly in a directory images
+/// populate is in [`DISTRO_MOUNTPOINTS`] as well, there being no directory to cover for it.
 ///
 /// What they share is the *shadowing*: the launcher's binds are appended after the config's, so a
-/// `[[binds]]` aimed at one of them is replaced without a word. Most of what the launcher binds sits
-/// under `/tmp` or `/opt/sbx`, both structural and therefore already covered; these five are the
-/// ones no covered root contains, and they were silent. The direction is safe either way — the
-/// launcher's mount is the later one and wins — but a bind that quietly does nothing is exactly what
-/// [`nesting::structural_nesting_warning`] exists to name.
+/// `[[binds]]` aimed at one of them is replaced on a launch that mounts it. Most of what the
+/// launcher binds sits under `/tmp` or `/opt/sbx`, both structural and therefore already covered;
+/// these are the ones no covered root contains. The direction is safe either way — the launcher's
+/// mount is the later one and wins — but a bind that quietly does nothing is exactly what
+/// [`nesting::structural_nesting_warning`] exists to name. Whether a given launch makes one is asked
+/// of that launch's own list ([`nesting::launch_mount_over`],
+/// [`nesting::launch_unestablishable_bind_warning`]).
 pub(super) const LAUNCHER_DESTS: &[&str] = &[
+    SSH_CONFIG_INCAGE,
+    super::audio::ASOUND_CONF_INCAGE,
     super::audio::CAGE_SOCK,
     super::portal::CAGE_DIR,
     super::gpu::CAGE_NVIDIA,
@@ -1802,8 +1874,10 @@ pub(crate) fn hold_home_pins(
 
 /// The bind sources a launch holds open for bubblewrap to mount from their descriptors, rather than
 /// by paths a cage could repoint before the mount: the config binds' ([`hold_bind_sources`]), the
-/// project's own mise pool when the plan shares it ([`hold_project_pool`]), and the mountpoint
-/// pins laid over the home ([`hold_home_pins`]), in that order.
+/// `parents` held above them and above the project ([`hold_parents`]), the project's own mise pool
+/// when the plan shares it ([`hold_project_pool`]), and the mountpoint pins laid over the home
+/// ([`hold_home_pins`]), in that order. There are parents to hold only where a config bind contains
+/// the project or another bind.
 ///
 /// `descriptors` answers whether the bubblewrap that runs takes `--bind-fd`, and is asked only when
 /// there is a config bind or a pin to hold. Without it those go by path, and the race a held source
@@ -1814,12 +1888,14 @@ pub(crate) fn held_sources(
     cwd: &Path,
     spec: &super::spec::SandboxSpec,
     config_binds: &[crate::config::Bind],
+    parents: &[crate::config::Bind],
     descriptors: impl FnOnce() -> bool,
 ) -> Result<Vec<super::spec::HeldSource>, String> {
     let by_descriptor = (!config_binds.is_empty() || pins_the_home(spec)) && descriptors();
     let mut held = Vec::new();
     if by_descriptor {
         held.extend(hold_bind_sources(config_binds)?);
+        held.extend(hold_parents(parents)?);
     }
     held.extend(hold_project_pool(data_dir, cwd, spec)?);
     if by_descriptor {
@@ -2026,9 +2102,8 @@ fn mise_env(
     env
 }
 
-/// Where sbx's CA bundle appears in the cage. The cacert tree is bound at `/etc/ssl`
-/// (replacing the host's), so the bundle sits at the path nix and OpenSSL look for by
-/// default.
+/// Where sbx's CA bundle appears in the cage: the path nix and OpenSSL look for by default. The
+/// file alone is mounted, here and at the name Debian gives it beside this one.
 pub(super) const CAGE_CA_BUNDLE: &str = "/etc/ssl/certs/ca-bundle.crt";
 
 /// The CA-bundle environment, naming sbx's own bundle so the cage's toolchains trust it
@@ -2155,17 +2230,15 @@ pub(crate) fn build_spec(
     // (outside every writable mount, so it has no writable alias the agent could use to
     // rewrite it); an interactive `sbx run` binds it read-only and points bash's `--rcfile` at it.
     let shell_rc = rt.etc_dir.join("bashrc");
-    super::atomicfile::write_atomic(&shell_rc, SHELL_RC_CONTENTS.as_bytes())?;
+    stage(&shell_rc, SHELL_RC_CONTENTS)?;
 
     // Materialize the generated in-cage contract beside the rc (same outside-every-writable-
     // mount placement, for the same reason: the agent must not be able to rewrite the
-    // contract it is told to read). Regenerated each launch, so it never goes stale. Written
-    // atomically (temp + rename) because this directory is shared by concurrent cages of the
-    // same project — an in-place write could show a running cage a torn, half-written file.
+    // contract it is told to read). Regenerated each launch, so it never goes stale.
     let contract = rt.etc_dir.join("contract.md");
-    super::atomicfile::write_atomic(&contract, documents.contract.as_bytes())?;
+    stage(&contract, &documents.contract)?;
     let contract_summary = rt.etc_dir.join("contract-summary.md");
-    super::atomicfile::write_atomic(&contract_summary, documents.summary.as_bytes())?;
+    stage(&contract_summary, &documents.summary)?;
 
     // Materialize the URL router beside the other synthetic files (outside every writable mount, so
     // it has no writable alias the agent could rewrite), then make it executable so a tool calling
@@ -2174,7 +2247,7 @@ pub(crate) fn build_spec(
     //
     // In a directory of its own, holding nothing else: that directory is what the cage binds at
     // [`OPEN_ROUTER_DIR`], and it leads the cage's `PATH`, so every name in it is a name the cage
-    // resolves ahead of the project's tools. `write_atomic`'s temp sibling is the one other name
+    // resolves ahead of the project's tools. The temp sibling a write renames is the one other name
     // that appears here, briefly and never as an executable one.
     let open_router = rt.etc_dir.join("open");
     DirBuilder::new()
@@ -2187,8 +2260,8 @@ pub(crate) fn build_spec(
     // it, staged here (outside every writable mount, like the router) and bound read-only at the
     // `$HOME` paths the XDG lookup prefers. Written only when a handler is declared — with none,
     // there is nothing to route and no reason to freeze a directory the cage did not ask for.
-    // Regenerated every launch; a directory left by a previous launch of the same home is emptied
-    // first, so a scheme dropped from the config stops being claimed.
+    // Regenerated every launch: the two files name every scheme there is, so one dropped from the
+    // config stops being claimed. The directory itself stays, for the reason [`stage`] gives.
     let (open_apps, open_mimeapps) = (
         rt.etc_dir.join("applications"),
         rt.etc_dir.join("mimeapps.list"),
@@ -2198,45 +2271,39 @@ pub(crate) fn build_spec(
         let _ = std::fs::remove_file(&open_mimeapps);
         (None, None)
     } else {
-        let _ = std::fs::remove_dir_all(&open_apps);
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&open_apps)?;
-        super::atomicfile::write_atomic(
+        stage(
             &open_apps.join(super::openuri::DESKTOP_FILE),
-            super::openuri::desktop_entry(open, OPEN_ROUTER_INCAGE).as_bytes(),
+            super::openuri::desktop_entry(open, OPEN_ROUTER_INCAGE),
         )?;
         // The index the portal reads to find the claimants of a scheme. Generated because the
         // directory carrying it is read-only in the cage, so `update-desktop-database` cannot
         // produce it there.
-        super::atomicfile::write_atomic(
+        stage(
             &open_apps.join("mimeinfo.cache"),
-            super::openuri::mimeinfo_cache(open).as_bytes(),
+            super::openuri::mimeinfo_cache(open),
         )?;
-        super::atomicfile::write_atomic(&open_mimeapps, super::openuri::mimeapps(open).as_bytes())?;
+        stage(&open_mimeapps, super::openuri::mimeapps(open))?;
         // bwrap creates a missing mountpoint, but it would create it in the *host* home this bind
         // exposes — leaving a stray empty file or directory behind after the cage is gone. Creating
-        // the parents here (owner-only, like the mise pool) keeps that placement sbx's decision
-        // rather than a side effect. They are also the *sources* of the mountpoint pins the cage
+        // the directories here (owner-only, like the mise pool) keeps that placement sbx's decision
+        // rather than a side effect. The parents are also the *sources* of the mountpoint pins the cage
         // lays over them (see `home_mountpoint_pins`), and bwrap fails a bind whose source is
         // missing, so this loop is what makes those pins bindable at all.
         //
-        // Anchored on `rt.home_src` through `cagedir`, not `create_dir_all`, because these parents
-        // sit *below* a bind the cage owns: `.config` and `.local/share` are entries in-cage code
+        // Anchored on `rt.home_src` through `cagedir`, not `create_dir_all`, because they sit
+        // *below* a bind the cage owns: `.config` and `.local/share` are entries in-cage code
         // can replace with a symlink and leave behind for the next launch. `create_dir_all` stats
         // through such a link, finds a directory and reports the parents made; the pin then binds
         // whatever the link named — read-write, since these pins are read-write — into the next
         // cage. `ensure_under` refuses a component that is not a real directory, and the home's
-        // mount point is the one component the cage cannot exchange, so it is the anchor.
-        for rel in [
-            super::openuri::APPLICATIONS_REL,
-            super::openuri::MIMEAPPS_REL,
-        ] {
-            if let Some((parent, _)) = rel.rsplit_once('/') {
-                super::cagedir::ensure_under(&rt.home_src, parent, 0o700)?;
-            }
-        }
+        // mount point is the one component the cage cannot exchange, so it is the anchor. The two
+        // destinations are held to the same rule, a mount not standing on a link either.
+        super::cagedir::ensure_under(&rt.home_src, super::openuri::APPLICATIONS_REL, 0o700)?;
+        super::cagedir::ensure_file_place(&rt.home_src, super::openuri::MIMEAPPS_REL, 0o700)?;
         (Some(open_apps.as_path()), Some(open_mimeapps.as_path()))
     };
 
@@ -2277,9 +2344,9 @@ pub(crate) fn build_spec(
     // relies on). It maps `localhost` and the cage's own `sbx-<slug>` hostname to loopback;
     // the hostname matches the `--hostname` the launch sets, both from this same slug.
     let hosts = rt.etc_dir.join("hosts");
-    super::atomicfile::write_atomic(
+    stage(
         &hosts,
-        hosts_contents(&super::naming::cage_hostname(&slug), &tcp.destinations).as_bytes(),
+        hosts_contents(&super::naming::cage_hostname(&slug), &tcp.destinations),
     )?;
 
     // The synthetic ssh client config, materialized beside the other synthetic `/etc` files (and,
@@ -2291,7 +2358,7 @@ pub(crate) fn build_spec(
     let ssh_config_src =
         match super::egress::ssh_config_contents(&userland.socat_bin, &tcp.connect_only) {
             Some(contents) => {
-                super::atomicfile::write_atomic(&ssh_config, contents.as_bytes())?;
+                stage(&ssh_config, contents)?;
                 Some(ssh_config.as_path())
             }
             None => {
@@ -2306,7 +2373,7 @@ pub(crate) fn build_spec(
     // desktop app's fingerprinting reads a distinct, persistent id instead of hashing an empty
     // string (identical in every hermetic cage).
     let machine_id = rt.etc_dir.join("machine-id");
-    super::atomicfile::write_atomic(&machine_id, machine_id_contents(&rt.home_src).as_bytes())?;
+    stage(&machine_id, machine_id_contents(&rt.home_src))?;
 
     // The resolver the cage is pointed at, when the transparent-capture tap is standing: every
     // query goes to the tap, which answers it itself. Materialized beside the other synthetic
@@ -2315,7 +2382,7 @@ pub(crate) fn build_spec(
     // such file and the mount below stays the host's resolv.conf, exactly as before.
     let tap_resolv = rt.etc_dir.join("resolv.conf");
     let tap_resolv_src = if capture_resolver {
-        super::atomicfile::write_atomic(&tap_resolv, super::nettap::resolv_conf().as_bytes())?;
+        stage(&tap_resolv, super::nettap::resolv_conf())?;
         Some(tap_resolv.as_path())
     } else {
         let _ = std::fs::remove_file(&tap_resolv);
@@ -2416,7 +2483,7 @@ pub(crate) fn build_spec(
             .rev()
             .find(|(key, _)| key == "PATH")
             .map_or("", |(_, value)| value.as_str());
-        super::atomicfile::write_atomic_mode(
+        super::atomicfile::write_atomic_if_changed(
             &xdg_open,
             super::openuri::router(open, path).as_bytes(),
             Some(0o755),

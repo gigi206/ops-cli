@@ -166,8 +166,8 @@ A second filter returns `ENOSYS` (rather than `EPERM`) for:
   `EPERM` it would not, and **all process creation would break**. Returning
   `ENOSYS` both closes the arg-filter bypass (`clone3` could set the namespace flags
   the `clone` filter watches) and preserves `fork`.
-- **the new mount API**: `open_tree`, `move_mount`, `fsopen`, `fsconfig`,
-  `fsmount`, `fspick`, `mount_setattr`.
+- **the new mount API**: `open_tree`, `open_tree_attr`, `move_mount`, `fsopen`,
+  `fsconfig`, `fsmount`, `fspick`, `mount_setattr`.
 
 ### Why the mount / namespace block matters
 
@@ -243,9 +243,9 @@ So `sbx` does **not** pass the cage's environment as bwrap arguments. The flow i
    with that file's descriptor number. The seccomp filters are compiled here too, onto
    memory files of their own, because they are descriptors as well: only a step allowed
    to create one can name it on the argument list.
-3. bwrap reads the descriptor exactly once, at exec, and inherits it: a precise
-   mechanism, `O_CLOEXEC` is deliberately **not** set so the descriptor survives
-   bwrap's own exec.
+3. bwrap inherits the descriptor and reads it exactly once. Every one of these files is
+   created close-on-exec, and the flag is lifted only in the child process that becomes
+   bwrap, so another cage starting at the same moment inherits nothing.
 
 The result: a credential in `[secret]`, in `[env]`, or resolved by a plugin is never
 visible to any other uid, while the cage still gets it on first exec. Failing closed:
@@ -260,7 +260,8 @@ environment is rebuilt from nothing on the descriptor, and the credentials, when
 present, are written first so a credential that took the name of the cage's own
 plumbing (`PATH`, `HOME`) loses to the plumbing. The skeleton bwrap argv is **pure**
 (same `SandboxSpec` in, same argv out, no I/O), and the impure step is exactly the
-memory files: the environment, and the compiled filters. A test rejects any name or
+descriptors: the memory files that carry the environment and the compiled filters, and the
+bind sources held open for bwrap to mount. A test rejects any name or
 value carrying a NUL, and asserts that credentials are spliced in declaration order
 ahead of plain environment entries.
 

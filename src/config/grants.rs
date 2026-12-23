@@ -233,6 +233,7 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
         env_layer: _,
         binds,
         bind_layer: _,
+        bind_sources: _,
         packages,
         accepts_fresh_releases,
         apps_share_install_pools,

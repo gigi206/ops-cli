@@ -90,6 +90,27 @@ fn image_dir(layout: &Layout, key: &str) -> PathBuf {
 /// it. See [`provision`] for why they exist and [`crate::sandbox::gc::sweep_distro_trees`] for what reads them.
 pub(crate) const ROOTS_DIR: &str = "roots";
 
+/// The lock, beside the trees, a launch holds while it gives one the mountpoints it lacks, and
+/// [`crate::sandbox::gc::sweep_distro_trees`] while it removes one. A mountpoint made under a
+/// removal would leave part of the tree at its name, which every later launch would take for the
+/// whole.
+pub(crate) const MOUNTPOINTS_LOCK: &str = "mountpoints.lock";
+
+/// Whether a tree is there at `rootfs`, given the mountpoints it lacks when it is.
+///
+/// The list of mountpoints is sbx's, so a tree unpacked by an earlier version lacks the ones added
+/// since. One launch at a time ([`MOUNTPOINTS_LOCK`]): two that both found a link would both remove
+/// what is there, and the second would remove the mountpoint a cage of the first stands on.
+fn already_unpacked(layout: &Layout, rootfs: &Path) -> io::Result<bool> {
+    let lock = layout.distro_dir().join(MOUNTPOINTS_LOCK);
+    let _alone = crate::sandbox::projectstore::flock_at(&lock, true, None)?;
+    if !rootfs.is_dir() {
+        return Ok(false);
+    }
+    crate::sandbox::binds::create_distro_mountpoints(rootfs)?;
+    Ok(true)
+}
+
 /// Provision the root filesystem `locator` names, and return the directory to bind at `/`.
 ///
 /// `lock_path` is where this launch's pin is recorded — the project's own lock under a project
@@ -151,7 +172,7 @@ pub(crate) fn provision(
     };
     let dir = image_dir(layout, &key);
     let rootfs = dir.join("rootfs");
-    if !rootfs.is_dir() {
+    if !already_unpacked(layout, &rootfs)? {
         unpack_into(
             bwrap,
             &image.pinned(&digest),

@@ -42,7 +42,7 @@ enum Nesting {
 /// were the only one.
 fn structural_nesting_conflict(dest: &Path) -> Option<Nesting> {
     let under = |s: &str| dest != Path::new(s) && dest.starts_with(s);
-    // The launcher's own destinations, mounted after the config binds like the structural ones and
+    // The destinations only some launches mount, after the config binds like the structural ones and
     // shadowing a bind the same way — but with the exact match reported rather than passed over.
     // For a structural mount that collision is the control working (a config bind must not displace
     // `/nix`), and the user who wrote it learns nothing from being told. For one of these it is the
@@ -97,8 +97,9 @@ fn named_mounts(paths: &[&str]) -> String {
 }
 
 /// Whether a config bind at canonical `dest` is what the cage finds at that path, or `false` when a
-/// mount the launch emits after the config binds replaces it: the project, at or under its root,
-/// and a structural or launcher destination, at or under it.
+/// mount every launch emits after the config binds replaces it: the project, at or under its root,
+/// and a structural destination, at or under it. What a launch mounts besides is asked of
+/// [`launch_mount_over`].
 ///
 /// For the in-cage contract, which must not describe a bind the cage never sees. A read-only bind
 /// inside the project is covered by the project's read-write mount, so listing it as refusing a
@@ -108,11 +109,20 @@ fn named_mounts(paths: &[&str]) -> String {
 ///
 /// `project` is the canonical project root, as for the warning.
 pub(crate) fn bind_reaches_the_cage(dest: &Path, project: Option<&Path>) -> bool {
-    project_over(dest, project).is_none()
-        && !STRUCTURAL_DESTS
-            .iter()
-            .chain(LAUNCHER_DESTS)
-            .any(|s| dest.starts_with(s))
+    project_over(dest, project).is_none() && !STRUCTURAL_DESTS.iter().any(|s| dest.starts_with(s))
+}
+
+/// Whether one of the mounts only some launches make ([`LAUNCHER_DESTS`]) replaces the config bind
+/// at `dest` on this one, `mounted` being this launch's own list. The `[fs]` masks and the
+/// directories held above them are in such a list too, over a bind rather than instead of it, and
+/// count for nothing here.
+pub(crate) fn launch_mount_over<'a>(
+    dest: &Path,
+    mounted: impl IntoIterator<Item = &'a Path>,
+) -> bool {
+    mounted
+        .into_iter()
+        .any(|m| dest.starts_with(m) && LAUNCHER_DESTS.iter().any(|s| m.starts_with(s)))
 }
 
 /// A warning when a config bind at canonical `dest` cannot be established, or `None` when it can.
@@ -133,31 +143,34 @@ pub(crate) fn bind_reaches_the_cage(dest: &Path, project: Option<&Path>) -> bool
 /// structural mounts are asked about: the [`LAUNCHER_DESTS`] are conditional, and dropping a bind
 /// over one on a launch that does not make it would refuse something that works.
 ///
-/// A **writable** bind is dropped for a link, which fails in any mode since bwrap refuses to
-/// replace an existing entry, and for a missing mountpoint the host will not let this uid create
-/// ([`Room::Missing`]). One it will is created in the host directory itself (the write-through the
-/// ancestor note of [`structural_nesting_warning`] names), and the bind is kept.
+/// A **writable** bind is dropped for a link, which fails in any mode: one of sbx's own, since
+/// bwrap refuses to replace an existing entry, and one the host has where sbx mounts
+/// ([`Room::Link`]). It is dropped as well for a missing mountpoint the host will not let this uid
+/// create ([`Room::Missing`]). One it will is created in the host directory itself (the
+/// write-through the ancestor note of [`structural_nesting_warning`] names), and the bind is kept.
 pub(crate) fn unestablishable_bind_warning(
     dest: &Path,
     writable: bool,
     distro: bool,
 ) -> Option<String> {
     let blocking = blocking_dest(dest, writable, distro, host_room)?;
-    Some(dropped_note(
-        dest,
-        blocking,
-        STRUCTURAL_SYMLINKS.contains(&blocking),
-    ))
+    let obstacle = if STRUCTURAL_SYMLINKS.contains(&blocking) {
+        Obstacle::OwnLink
+    } else {
+        Obstacle::on_host(Path::new(blocking))
+    };
+    Some(dropped_note(dest, blocking, obstacle))
 }
 
-/// The launch-time counterpart of [`unestablishable_bind_warning`], for the destinations the
-/// launcher adds on this launch only (the audio socket, the desktop portal, the GPU bridge, all
-/// under `/run`). Whether one is mounted is decided by the posture and by the hardware found at the
-/// launch, so it cannot be asked where the configuration is folded: a `/run` bind works on a launch
-/// that mounts none of them and fails on one that mounts any. `mounted` is this launch's own list.
+/// The launch-time counterpart of [`unestablishable_bind_warning`], for the destinations mounted on
+/// this launch only (the audio socket, the desktop portal and the GPU bridge under `/run`, the ALSA
+/// and ssh configurations under `/etc`). Whether one is mounted is decided by the posture and by the
+/// hardware found at the launch, so it cannot be asked where the configuration is folded: a `/run`
+/// bind works on a launch that mounts none of them and fails on one that mounts any. `mounted` is
+/// this launch's own list.
 ///
-/// A missing mountpoint is the one case, read by [`Room`] as for the structural mounts; the
-/// launcher mounts no link. A destination under a structural mount that itself lies inside the bind
+/// Whether the bind has room for one is read by [`Room`] as for the structural mounts; the launcher
+/// lays no link of its own. A destination under a structural mount that itself lies inside the bind
 /// is made in that mount rather than in the bind, so it blocks nothing.
 pub(crate) fn launch_unestablishable_bind_warning<'a>(
     dest: &Path,
@@ -165,7 +178,11 @@ pub(crate) fn launch_unestablishable_bind_warning<'a>(
     mounted: impl IntoIterator<Item = &'a Path>,
 ) -> Option<String> {
     let blocking = blocked_launcher_dest(dest, writable, mounted, host_room)?;
-    Some(dropped_note(dest, &blocking.display().to_string(), false))
+    Some(dropped_note(
+        dest,
+        &blocking.display().to_string(),
+        Obstacle::on_host(blocking),
+    ))
 }
 
 /// The pure core of [`launch_unestablishable_bind_warning`], with the host taken as a closure.
@@ -184,8 +201,11 @@ pub(super) fn blocked_launcher_dest<'a>(
 /// room: bwrap creates a missing mountpoint inside the bound directory, as this uid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Room {
-    /// An entry is already there.
+    /// An entry that is not a link is already there.
     Present,
+    /// A symbolic link is there, which a mount cannot stand on: bubblewrap 0.12.0 refuses to, and an
+    /// earlier one follows the link and makes the mountpoint where it leads.
+    Link,
     /// Nothing is there, and this uid may write the nearest directory that exists above it.
     Creatable,
     /// Nothing is there, and the nearest directory that exists above it refuses this uid a write:
@@ -202,7 +222,7 @@ impl Room {
         match self {
             Room::Present => false,
             Room::Creatable => !writable,
-            Room::Missing => true,
+            Room::Link | Room::Missing => true,
         }
     }
 }
@@ -217,6 +237,7 @@ impl Room {
 /// ends on the nearest one that exists.
 fn host_room(p: &Path) -> Room {
     match p.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_symlink() => return Room::Link,
         Ok(_) => return Room::Present,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Room::Missing,
@@ -237,16 +258,43 @@ fn covered_between(dest: &Path, inner: &Path) -> bool {
         .any(|s| s != dest && s != inner && s.starts_with(dest) && inner.starts_with(s))
 }
 
+/// Why a bind cannot hold one of sbx's own mounts, as [`dropped_note`] words it.
+enum Obstacle {
+    /// What sbx puts there is a link ([`STRUCTURAL_SYMLINKS`]).
+    OwnLink,
+    /// The host has a link there ([`Room::Link`]).
+    HostLink,
+    /// The host has nothing there, and nothing can be made in the bind.
+    NoRoom,
+}
+
+impl Obstacle {
+    /// The one a mount of sbx's at `p` meets on this host.
+    fn on_host(p: &Path) -> Self {
+        match host_room(p) {
+            Room::Link => Obstacle::HostLink,
+            Room::Present | Room::Creatable | Room::Missing => Obstacle::NoRoom,
+        }
+    }
+}
+
 /// The note naming a bind dropped because it holds `blocking`, one of sbx's own mounts it cannot
-/// make room for; `link` says whether that mount is a link rather than a missing path.
-fn dropped_note(dest: &Path, blocking: &str, link: bool) -> String {
+/// make room for, and the `obstacle` it meets there.
+fn dropped_note(dest: &Path, blocking: &str, obstacle: Obstacle) -> String {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let shown = elided(dest, home.as_deref());
-    let why = if link {
-        "a link the sandbox creates there, which cannot be placed inside a bind"
-    } else {
-        "a path the sandbox mounts there, which this host does not have or does not let this \
-         user reach, and which cannot be created inside the bind"
+    let why = match obstacle {
+        Obstacle::OwnLink => {
+            "a link the sandbox creates there, which cannot be placed inside a bind"
+        }
+        Obstacle::HostLink => {
+            "a path the sandbox mounts there, which is a symbolic link on this host, and a mount \
+             cannot stand on one"
+        }
+        Obstacle::NoRoom => {
+            "a path the sandbox mounts there, which this host does not have or does not let this \
+             user reach, and which cannot be created inside the bind"
+        }
     };
     let ca_note = if blocking == CAGE_CA_BUNDLE {
         "; the cage's TLS does not need it, since sbx binds its own CA bundle"
@@ -346,6 +394,11 @@ pub(crate) fn structural_nesting_warning(
     }
     structural_nesting_conflict(dest).map(|nesting| match nesting {
         Nesting::Shadowed(structural) => {
+            let when = if LAUNCHER_DESTS.contains(&structural) {
+                " on a launch that uses that mount"
+            } else {
+                ""
+            };
             // A `/dev/*` path is the common case worth steering: a plain bind of a device node is
             // both shadowed here *and* (were it not) `nodev` — visible but unusable. `[devices]` is
             // the field that actually exposes a host device with device access.
@@ -356,7 +409,7 @@ pub(crate) fn structural_nesting_warning(
             };
             format!(
                 "bind `{shown}` sits at or under the sandbox's own mount `{structural}` — the cage mounts \
-                 over it, so the bind is shadowed and will not appear inside{dev_hint}"
+                 over it{when}, so the bind is shadowed and will not appear inside{dev_hint}"
             )
         }
         Nesting::Contains(inside) => {
@@ -370,17 +423,20 @@ pub(crate) fn structural_nesting_warning(
                     String::new()
                 }
             };
+            let on_some = inside.iter().all(|s| LAUNCHER_DESTS.contains(s));
             match inside.as_slice() {
                 [structural] => format!(
                     "bind `{shown}` contains the sandbox's own mount `{structural}` — the cage \
-                     mounts that path over part of it, so `{structural}` inside the cage is sbx's, \
-                     not your bind's{}",
+                     mounts that path over part of it{}, so `{structural}` inside the cage is \
+                     sbx's, not your bind's{}",
+                    if on_some { " on a launch that uses that mount" } else { "" },
                     around("it"),
                 ),
                 _ => format!(
                     "bind `{shown}` contains the sandbox's own mounts {} — the cage mounts those \
-                     paths over parts of it, so inside the cage they are sbx's, not your bind's{}",
+                     paths over parts of it{}, so inside the cage they are sbx's, not your bind's{}",
                     named_mounts(&inside),
+                    if on_some { " on a launch that uses those mounts" } else { "" },
                     around("them"),
                 ),
             }

@@ -10,7 +10,7 @@
 # of implying the sandbox was exercised.
 #
 # Test selection is change-driven:
-#   - a core change (Cargo.toml/Cargo.lock/build.rs/src/**)  -> full suite
+#   - a core change (Cargo.toml/Cargo.lock/build.rs/src/**, .cargo/**) -> full suite
 #   - only tests/*.rs changed                               -> those files
 #   - install.sh changed                                    -> tests/install.rs
 #   - otherwise                                             -> unit tests only
@@ -172,7 +172,7 @@ jobs:
           if ! git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
             echo "::warning::base '$BASE' is not in this clone — running the full test suite"
             CORE_CHANGED=1
-          elif ! DIFF=$(git diff --name-only "$BASE" HEAD -- '*.rs' 'Cargo.toml' 'Cargo.lock' 'build.rs' 'proc-shim/**'); then
+          elif ! DIFF=$(git diff --name-only "$BASE" HEAD -- '*.rs' 'Cargo.toml' 'Cargo.lock' 'build.rs' '.cargo/**' 'proc-shim/**'); then
             echo "::warning::cannot diff against '$BASE' — running the full test suite"
             CORE_CHANGED=1
           else
@@ -182,7 +182,7 @@ jobs:
           for f in "${CHANGED[@]:-}"; do
             [ -z "$f" ] && continue
             case "$f" in
-              Cargo.toml|Cargo.lock|build.rs|src/*|proc-shim/*)
+              Cargo.toml|Cargo.lock|build.rs|.cargo/*|src/*|proc-shim/*)
                 # `build.rs` compiles `proc-shim/` and embeds it in every binary, so a change
                 # there changes what the integration suites exercise exactly as `src/` does.
                 CORE_CHANGED=1

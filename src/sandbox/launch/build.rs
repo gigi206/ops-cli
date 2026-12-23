@@ -149,6 +149,38 @@ fn pins_clear_of_masks(
         .collect()
 }
 
+/// Whether `bind`, one of those that realise the `[fs]` `masks`, holds a directory above a mask in
+/// place rather than closing a path or reopening one.
+///
+/// Those are laid with the directories held above the project and the config binds
+/// ([`parent_holds`]), each right after the mount that covers it, and not with the masks at the end
+/// of the plan: read-write, one laid there would cover a config bind mounted inside it, and a
+/// read-only bind in the repository the masks hold would take writes.
+fn holds_above_a_mask(masks: &crate::sandbox::fsmask::Expanded, bind: &binds::ExtraBind) -> bool {
+    bind.writable && masks.pins.contains(&bind.dest)
+}
+
+/// The directories held in place, as binds to lay into the plan: those above the `[fs]` masks
+/// ([`holds_above_a_mask`]), then those above the project and the config binds
+/// ([`crate::config::held_parents`]) that neither the masks nor the control-plane `pins` answer for
+/// already ([`pins_clear_of_masks`]).
+fn parent_holds(
+    parents: &[crate::config::Bind],
+    pins: &[binds::ExtraBind],
+    masks: &crate::sandbox::fsmask::Expanded,
+    fs_binds: &[binds::ExtraBind],
+) -> Vec<binds::ExtraBind> {
+    let over_itself = parents.iter().map(|dir| binds::ExtraBind {
+        src: dir.path.clone(),
+        dest: dir.path.clone(),
+        writable: true,
+    });
+    let mut holds = pins_clear_of_masks(over_itself.collect(), masks, fs_binds);
+    holds.retain(|hold| !pins.contains(hold));
+    let above_masks = fs_binds.iter().filter(|b| holds_above_a_mask(masks, b));
+    above_masks.cloned().chain(holds).collect()
+}
+
 /// Establish the mountpoint-chain pins that protect sbx's control plane: create each pin's host
 /// path (they are sbx's own directories — creating a not-yet-existent root here is what stops the
 /// agent pre-creating it unpinned) and turn it into the extra bind that freezes it. A path created
@@ -377,6 +409,38 @@ impl Drop for LaunchGuard {
             drop(task);
         }
     }
+}
+
+/// Where this launch mounts something another launch may not: its own binds, and the ssh client
+/// configuration when a `tcp://` destination needs one, which [`binds::build_spec`] mounts.
+fn launch_dests(
+    extra_binds: &[binds::ExtraBind],
+    connect_only: &[egress::ConnectOnly],
+) -> Vec<PathBuf> {
+    let ssh_config =
+        egress::needs_ssh_config(connect_only).then(|| PathBuf::from(binds::SSH_CONFIG_INCAGE));
+    extra_binds
+        .iter()
+        .map(|e| e.dest.clone())
+        .chain(ssh_config)
+        .collect()
+}
+
+/// The config binds the cage of a launch mounting at `launch_dests` finds at their own path, for the
+/// contract it reads.
+fn visible_binds(
+    config_binds: &[crate::config::Bind],
+    project_root: Option<&Path>,
+    launch_dests: &[PathBuf],
+) -> Vec<crate::config::Bind> {
+    config_binds
+        .iter()
+        .filter(|b| {
+            binds::bind_reaches_the_cage(&b.path, project_root)
+                && !binds::launch_mount_over(&b.path, launch_dests.iter().map(PathBuf::as_path))
+        })
+        .cloned()
+        .collect()
 }
 
 /// Which zone name this cage was asked for: whatever `TZ` will finally read, and the `timezone`
@@ -2385,7 +2449,10 @@ fn stage_fs_masks(
             Ok(decoys) => {
                 fs_binds =
                     crate::sandbox::fsmask::agent_binds(&fs_masks, &decoys, project_writable);
-                extra_binds.extend(fs_binds.iter().cloned());
+                let masks = fs_binds
+                    .iter()
+                    .filter(|b| !holds_above_a_mask(&fs_masks, b));
+                extra_binds.extend(masks.cloned());
                 Some(decoys)
             }
             Err(e) => {
@@ -2960,6 +3027,7 @@ pub(super) fn build(
     // intermediates it spares, so one dropped after them would leave a writable directory unpinned.
     // The pins cannot trigger the drop, each being created on the host before it is bound, and the
     // binds appended after them land under sbx's own structural mounts.
+    let launch_dests = launch_dests(&extra_binds, &tcp_plan.connect_only);
     let config_binds: Vec<crate::config::Bind> = prep
         .cfg
         .binds
@@ -2968,7 +3036,7 @@ pub(super) fn build(
             match binds::launch_unestablishable_bind_warning(
                 &b.path,
                 b.writable,
-                extra_binds.iter().map(|e| e.dest.as_path()),
+                launch_dests.iter().map(PathBuf::as_path),
             ) {
                 Some(note) => {
                     crate::diag::warn_config(&note);
@@ -3023,6 +3091,10 @@ pub(super) fn build(
     // against them canonicalized, so a symlinked `$HOME` component would otherwise walk past the
     // containment test.
     let sources = pin_sources(&config_binds, &prep.cwd, project_writable);
+    let closed = |dir: &Path| fs.masks.covering(dir).is_some();
+    for warning in crate::config::repointable_binds(&prep.cfg.bind_sources, &sources, closed) {
+        crate::diag::warn_config(&warning);
+    }
     let wanted = crate::config::control_plane_pins(&sources);
     let pins = match pin_decoy(
         prep.layout.data_dir(),
@@ -3043,6 +3115,11 @@ pub(super) fn build(
             return Err(ExitCode::FAILURE);
         }
     };
+    // A read-write bind that contains the project or another bind leaves the directories between
+    // the two for the cage to rename, and with one of them the inner path: they are held the same
+    // way.
+    let parents = crate::config::held_parents(&sources);
+    let holds = parent_holds(&parents, &pins, &fs.masks, &fs.binds);
 
     // The task control plane's socket and client, where this session declares an operation.
     let task = task_socket(prep, &mut extra_binds);
@@ -3135,11 +3212,7 @@ pub(super) fn build(
     // does not have: a read-only bind inside the project takes a write, through the project's own
     // read-write mount. The root is canonical because the bind paths are.
     let project_root = std::fs::canonicalize(&prep.cwd).ok();
-    let visible_binds: Vec<crate::config::Bind> = config_binds
-        .iter()
-        .filter(|b| binds::bind_reaches_the_cage(&b.path, project_root.as_deref()))
-        .cloned()
-        .collect();
+    let visible_binds = visible_binds(&config_binds, project_root.as_deref(), &launch_dests);
     // Generate the in-cage contract from the resolved (post-`merge_app`) config, so a process
     // inside the cage can see which hosts it can reach and which it is authenticated to, which
     // services of the host answer it through a socket of sbx's, why a direct connection or `ping`
@@ -3310,16 +3383,19 @@ pub(super) fn build(
         // leaves its root open in the cage.
         crate::diag::error(&unlaid_pins_error(&unlaid));
         ExitCode::FAILURE
-    })?;
+    })?
+    .with_parents_held(&holds);
     // The bind sources a cage could repoint, held open now that the plan is final, so bwrap mounts
     // the objects opened here rather than whatever their paths name by the time it reaches them
     // ([`binds::held_sources`]). A bubblewrap with no `--bind-fd` is handed the paths, and the race a
-    // held source closes stays open there.
+    // held source closes stays open there. The directories held above the project and the binds are
+    // among them: another cage may write the bind they lie in.
     let held = binds::held_sources(
         prep.layout.data_dir(),
         &prep.cwd,
         &spec,
         &config_binds,
+        &parents,
         || super::cage::bwrap_binds_descriptors(&prep.bwrap),
     )
     .map_err(|why| {

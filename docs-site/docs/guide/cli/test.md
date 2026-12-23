@@ -84,8 +84,9 @@ target rather than the link, except on the way to the files git reads, where a l
 launch and so this report too ([the git files](../configuration/fs#read-only-without-an-entry-the-project-config-and-git)).
 
 The expansion's own warnings are printed here as well, which is half of what the verb is for: an
-entry that matched nothing, a second hard link reaching a file an entry closes (one inside a
-closed directory is not looked for), a path git tracks. A
+entry that matched nothing, a symbolic link an entry goes through, a second hard link reaching a
+file an entry closes (one inside a closed directory is not looked for), a path git tracks, a
+project whose root is itself a git directory. A
 refusal, a mask the expansion cannot place (such as when the project directory does not resolve, the masks need
 more mounts than the ceiling, a path an entry names cannot be read), exits 1 with no verdict: it is
 fatal here for the same reason it is fatal to a launch, because a run without the masks

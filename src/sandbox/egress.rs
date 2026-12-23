@@ -774,6 +774,11 @@ fn ssh_config_host_ok(host: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
+/// Whether a cage given `connect_only` has a [`ssh_config_contents`] to mount.
+pub(crate) fn needs_ssh_config(connect_only: &[ConnectOnly]) -> bool {
+    connect_only.iter().any(|c| ssh_config_host_ok(&c.host))
+}
+
 /// The synthetic system-wide ssh client config that reaches the [`ConnectOnly`] destinations, or
 /// `None` when there is nothing to write.
 ///
@@ -789,11 +794,7 @@ fn ssh_config_host_ok(host: &str) -> bool {
 /// it does not name. This is ergonomics, not a fence — the rule the proxy enforces is the fence, and
 /// it is unchanged whether the client finds this file or not.
 pub(crate) fn ssh_config_contents(socat: &Path, connect_only: &[ConnectOnly]) -> Option<String> {
-    let usable: Vec<&ConnectOnly> = connect_only
-        .iter()
-        .filter(|c| ssh_config_host_ok(&c.host))
-        .collect();
-    if usable.is_empty() {
+    if !needs_ssh_config(connect_only) {
         return None;
     }
     let mut out = String::from(
@@ -805,7 +806,7 @@ pub(crate) fn ssh_config_contents(socat: &Path, connect_only: &[ConnectOnly]) ->
          # This is the system-wide file, the last one ssh reads: a `Host` block of your own in\n\
          # ~/.ssh/config takes precedence over anything here.\n",
     );
-    for dest in usable {
+    for dest in connect_only.iter().filter(|c| ssh_config_host_ok(&c.host)) {
         let ports: Vec<String> = dest.ports.iter().map(u16::to_string).collect();
         out.push_str(&format!(
             "\n# declared as tcp://{host}:{ports}\n\

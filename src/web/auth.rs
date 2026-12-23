@@ -19,7 +19,7 @@ use std::net::TcpStream;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use ring::rand::SecureRandom as _;
+use aws_lc_rs::rand::SecureRandom as _;
 
 use crate::sandbox::ServedRequest;
 use crate::sandbox::locks::locked;
@@ -48,7 +48,7 @@ pub(super) struct Gate {
 /// A secret nobody can guess, in hexadecimal, or `None` when the system has no randomness to give.
 fn secret() -> Option<String> {
     let mut bytes = [0u8; 32];
-    ring::rand::SystemRandom::new().fill(&mut bytes).ok()?;
+    aws_lc_rs::rand::SystemRandom::new().fill(&mut bytes).ok()?;
     Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 

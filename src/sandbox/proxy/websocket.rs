@@ -127,7 +127,7 @@ pub(super) fn reserialize_upgrade(
 /// SHA-1 of the key followed by the protocol's own GUID, in base64.
 fn accept_for(key: &str) -> String {
     const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-    let mut sha1 = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
+    let mut sha1 = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY);
     sha1.update(key.as_bytes());
     sha1.update(GUID.as_bytes());
     crate::config::base64_encode(sha1.finish().as_ref())

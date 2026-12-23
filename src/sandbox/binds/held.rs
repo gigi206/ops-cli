@@ -1,6 +1,7 @@
-//! The config binds' sources, held open from the launch to the cage, and the check the cage runs on
-//! every held source before anything else: these, the project's shared mise pool and the mountpoint
-//! pins laid over the home ([`super::held_sources`]).
+//! The sources of the config binds and of the directories held above them and above the project,
+//! held open from the launch to the cage, and the check the cage runs on every held source before
+//! anything else: these, the project's shared mise pool and the mountpoint pins laid over the home
+//! ([`super::held_sources`]).
 //!
 //! A held source is mounted from its descriptor ([`super::super::spec::HeldSource`]), and bwrap
 //! looks up where that object is as it sets the cage up and mounts that path. From 0.10.0 it then
@@ -25,18 +26,45 @@ pub(crate) fn hold_bind_sources(binds: &[crate::config::Bind]) -> Result<Vec<Hel
     binds
         .iter()
         .map(|b| {
-            let rel = b.path.strip_prefix("/").unwrap_or(&b.path);
-            super::super::cagedir::hold_entry_beneath(Path::new("/"), rel)
-                .map(|fd| HeldSource::new(b.path.clone(), fd))
-                .map_err(|e| {
-                    format!(
-                        "cannot hold the bind source {}: {e}. It was resolved when the config was \
-                         read, so a component of its path has been replaced or removed since",
-                        crate::diag::visible_path(&b.path)
-                    )
-                })
+            hold_unlinked(&b.path).map_err(|e| {
+                format!(
+                    "cannot hold the bind source {}: {e}. It was resolved when the config was \
+                     read, so a component of its path has been replaced or removed since",
+                    crate::diag::visible_path(&b.path)
+                )
+            })
         })
         .collect()
+}
+
+/// Hold each directory laid over itself above the project or a config bind
+/// ([`crate::config::held_parents`]) the way [`hold_bind_sources`] holds a bind's source.
+///
+/// Each lies in a read-write bind, which a cage running beside this launch may write too. Mounted
+/// by its path, one that cage replaced with a link would put what the link names in this cage,
+/// read-write. The paths are those above a canonical one, so a link found on one now was put there
+/// since.
+pub(crate) fn hold_parents(parents: &[crate::config::Bind]) -> Result<Vec<HeldSource>, String> {
+    parents
+        .iter()
+        .map(|b| {
+            hold_unlinked(&b.path).map_err(|e| {
+                format!(
+                    "cannot hold {}, a directory above the project or a bind that a read-write bind \
+                     lets the cage write: {e}. The path was resolved when the launch started, so a \
+                     component of it has been replaced or removed since",
+                    crate::diag::visible_path(&b.path)
+                )
+            })
+        })
+        .collect()
+}
+
+/// Hold what is at the absolute `path`, a link at any component of it refused.
+fn hold_unlinked(path: &Path) -> std::io::Result<HeldSource> {
+    let rel = path.strip_prefix("/").unwrap_or(path);
+    super::super::cagedir::hold_entry_beneath(Path::new("/"), rel)
+        .map(|fd| HeldSource::new(path.to_path_buf(), fd))
 }
 
 /// The script [`held_source_check`] runs. Its arguments, in order: the `stat` to run, the number of

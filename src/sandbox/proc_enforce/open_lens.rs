@@ -195,7 +195,10 @@ pub(super) fn handle_open(
                     // found it, so the real syscall runs and creates it for itself. `CONTINUE`
                     // rather than the ordinary decision, which would answer `EEXIST` for the
                     // file this supervisor had just made and removed.
-                    Creation::Unmade => {
+                    //
+                    // The real syscall runs as well for a caller that restricted its own path walk:
+                    // the kernel is the one to perform that walk, and to refuse it.
+                    Creation::Unmade | Creation::Restricted => {
                         respond_continue(notif_fd, req.id);
                         return;
                     }
@@ -206,8 +209,9 @@ pub(super) fn handle_open(
         } else if !serve_open(notif_fd, req, dirfd, &named, outcome.probe) {
             // Nothing sound to serve it from, so the open runs the way it always did — and with it
             // the re-resolution a sibling thread can redirect. The cases that land here are named
-            // where each is decided: a target whose type would make a reopen block, flags that
-            // cannot be carried onto a descriptor, and a kernel without `ADDFD`.
+            // where each is decided: a target whose type would make a reopen block, a terminal that
+            // belongs to whoever opens it, flags that cannot be carried onto a descriptor, and a
+            // kernel without `ADDFD`.
             respond_continue(notif_fd, req.id);
         }
         return;

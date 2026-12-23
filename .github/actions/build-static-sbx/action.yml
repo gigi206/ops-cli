@@ -103,7 +103,7 @@ runs:
       run: cargo install cargo-zigbuild@0.25.0 --locked
 
     - name: Install Nix
-      uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+      uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       with:
         extra_nix_config: |
           experimental-features = nix-command flakes
@@ -321,6 +321,27 @@ runs:
         echo "$out"
         [ "$out" = "foreign program ran" ] \
           || { echo "a program built outside nix did not run" >&2; exit 1; }
+        # The proxy runs under a list of the calls it may make, which names some calls for one
+        # architecture only: an answer it relays from an upstream shows that the list is enough. An
+        # answer of its own carries a reason. The two that say no upstream was reached are no
+        # verdict on the proxy: they are tried again, then turned into a warning.
+        for attempt in 1 2 3; do
+          head="$("$sbx" run -- curl -sS --suppress-connect-headers -D - -o /dev/null \
+            https://github.com/robots.txt </dev/null | tr -d '\r')"
+          status="$(sed -n 's/^HTTP[^ ]* \([0-9]*\).*/\1/p' <<< "$head" | tail -1)"
+          reason="$(sed -n 's/^X-Sbx-Egress-Reason: //p' <<< "$head")"
+          echo "through the proxy, attempt $attempt: ${status:-no answer} $reason"
+          case "$reason" in
+            dns-failure | upstream-unreachable) sleep 5 ;;
+            *) break ;;
+          esac
+        done
+        case "$reason" in
+          "") [ -n "$status" ] || { echo "the proxy relayed no answer" >&2; exit 1; } ;;
+          dns-failure | upstream-unreachable)
+            echo "::warning::no request went through the proxy: $reason" ;;
+          *) echo "the proxy refused a request it allows: $reason" >&2; exit 1 ;;
+        esac
 
     # A declared image is chosen by platform and has to carry the loader of this architecture, and
     # the test below launches a cage on one. It needs what the unpack's test needs, and `nix`. A

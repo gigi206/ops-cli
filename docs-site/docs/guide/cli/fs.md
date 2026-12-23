@@ -198,6 +198,9 @@ Honest limits:
   included, can take that away and still write in it. Such a directory is not watched, and that is
   surfaced with a one-time warning naming the first one met. So is an observer that stops for good
   while the session runs.
+- The watch goes 128 directories below the project's root, and no further than a path of 4096 bytes:
+  each directory costs a walk of its whole path, and the agent chooses how deep it nests them. A
+  tree that goes deeper is surfaced with a one-time warning, and what is written below is not shown.
 - A directory is reached without following a link on any part of its path, so a link the agent
   plants in the project, even one swapped in for a directory a moment after it appeared, is never
   watched or walked through: the feed stays within the project tree.

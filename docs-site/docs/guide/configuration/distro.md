@@ -245,13 +245,15 @@ that adds what is missing is the answer there, and the refusal names exactly wha
 
 The tree a cage runs on is the image's layers, applied in order, plus the **empty**
 directories and files `sbx`'s own mounts need somewhere to land: `/nix`, `/etc/machine-id`,
-`/etc/resolv.conf`, `/usr/bin/xdg-open`, `/etc/ssh/ssh_config` and a few more. A
-distribution carries the paths it needs, which is not the same set, and a read-only root
-cannot be given a mountpoint at launch.
+`/etc/resolv.conf`, `/usr/bin/xdg-open`, `/etc/ssh/ssh_config`, `/etc/asound.conf` and a few
+more. A distribution carries the paths it needs, which is not the same set, and a read-only
+root cannot be given a mountpoint once the cage runs on it.
 
-Nothing is read from them: each is a name to mount over, and what the cage sees at every one
-of those paths is the mount `sbx` puts there. A path the image already carries is left
-exactly as the image left it, symlinks included.
+Each is a name to mount over, and what the cage sees there is the mount `sbx` puts there. A
+few are mounted only by a launch that needs them, for [`audio`](audio), the desktop portal or
+an ssh destination, and read as empty in the others. A file or a directory the image already
+carries at one of those paths is left exactly as the image left it. A symlink there is
+replaced by an empty file or directory, since a mount cannot stand on a link.
 
 A symlink *above* one of those paths is a different matter, and the unpack stops on it. An
 image whose `/etc` is a link, or that a `[distro] run` step leaves as one, would have every
@@ -363,8 +365,9 @@ carries instead of rewriting the lines around it.
 
 ## Where the project can live
 
-`/home` and `/opt` are covered with a private tmpfs, which is where the cage's home and, for
-most installations, the project at its real path both land. A project elsewhere is covered
+`/home`, `/opt` and `/tmp` are covered with a private tmpfs, whatever the image has there. The
+first is where the cage's home and, for most installations, the project at its real path both
+land. A project elsewhere is covered
 the same way as long as the image leaves that directory empty (`/srv`, `/mnt`, `/media` in
 a typical base image), and a top-level directory the image does not have at all is created
 empty and covered.
@@ -377,8 +380,9 @@ tmpfs. The image keeps its own `/run`, and learns one directory name, never your
 
 What is refused, by name, is a mount whose destination sits **directly** inside a
 directory the distribution populated: covering `/etc` to make room for a `[[binds]]` entry
-at `/etc/myapp.conf` would empty the distribution's own `/etc`. Bind such a file somewhere
-the image leaves free, or build an image that carries it.
+at `/etc/myapp.conf` would empty the distribution's own `/etc`. So is one whose destination
+is a symlink in the image. Bind such a file somewhere the image leaves free, or build an image
+that carries it.
 
 ## The userland is read-only
 
@@ -481,8 +485,9 @@ mainstream distribution uses, and a project that needs another one sets `PATH` t
 ## Settings a declared image takes over
 
 [`timezone`](timezone) has no effect: the image supplies its own `/etc/localtime`, and `sbx`
-stops emitting the link that setting writes. Declaring both is reported as a warning rather
-than left to be discovered.
+stops emitting the link that setting writes and the `TZ` variable that goes with it. Declaring
+both is reported as a warning rather than left to be discovered. A `TZ` set through
+[`env`](env) still applies, to the programs that read it.
 
 `NIX_LD` and `NIX_LD_LIBRARY_PATH` are not set either. They steer the `nix-ld` shim, which
 is not mounted over an image's own loader: a foreign binary gets the distribution's loader

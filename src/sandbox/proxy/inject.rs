@@ -505,12 +505,12 @@ pub(crate) struct SecretNeedle {
     /// proper prefix of `bytes[..=i]` that is also a suffix of it.
     ///
     /// It answers one question, [`Self::prefix_suffix_len`], and it is built with the needle for
-    /// the same reason the searcher is: that question is asked once per read for as long as a
-    /// response streams. Answering it by testing each candidate length in turn is quadratic in the
-    /// needle, and the needle's *value* is chosen by the cage — an `Authorization` of 16 KiB of one
-    /// repeated byte made the decision cost 1.4 ms per 64 KiB read against 22 us for the masking
-    /// beside it, on a host thread outside the cage's own limits. With this table the walk is linear
-    /// in the needle and there is no shape of value that is worse than another.
+    /// the same reason the searcher is: that question is asked of every record a size cap cut, and
+    /// testing each candidate length in turn would be quadratic in the needle, whose *value* is
+    /// chosen by the cage — an `Authorization` of 16 KiB of one repeated byte made the decision
+    /// cost 1.4 ms against 22 us for masking 64 KiB beside it, on a host thread outside the cage's
+    /// own limits. With this table the walk is linear in the needle and there is no shape of value
+    /// that is worse than another.
     fail: Vec<u32>,
     /// Whether this needle was **learned from traffic** rather than derived from a declaration.
     ///
@@ -567,10 +567,9 @@ impl SecretNeedle {
 
     /// The length of the longest suffix of `window` that is a **proper prefix** of this needle.
     ///
-    /// What a streaming scan must hold back, and no more: a tail that spells the beginning of this
-    /// needle may turn out to be it once the next read arrives, while a tail that spells no
-    /// beginning cannot become one however the stream continues. Ordinary traffic ends in neither,
-    /// so the usual answer is zero.
+    /// What a record cut short may still hold of this needle, and no more: a tail that spells its
+    /// beginning may be the needle, cut, while a tail that spells no beginning is no part of it.
+    /// Ordinary traffic ends in neither, so the usual answer is zero.
     ///
     /// Only the last `len - 1` bytes are walked, because the answer cannot be longer than that and a
     /// suffix of the window that short is a suffix of them too. Walking exactly that many is also

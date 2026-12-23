@@ -11,8 +11,9 @@
 //! A peer the server refuses outright, past its connection ceiling or at its peer check, is closed
 //! before its command is read, and that does not read as a short answer: the kernel resets a
 //! connection closed with unread bytes in it, so the reader's next read fails with
-//! `ECONNRESET`, or its write fails with `EPIPE` when the close came first. [`unanswered`] counts
-//! both, a cut and a reader that ran out of time as the one fact a reader needs: the session was
+//! `ECONNRESET`, or its write fails with `EPIPE` when the close came first, or with `ECONNRESET`
+//! when the close came during a write that had sent nothing yet. [`unanswered`] counts all of
+//! these, a cut and a reader that ran out of time as the one fact a reader needs: the session was
 //! reached and its answer did not arrive in full.
 //!
 //! The verbs that act (an answer to a parked request, a remembered rule, a stop) may already have
@@ -26,10 +27,10 @@ use std::io::{self, BufRead};
 /// Whether a read verb's error says the session was reached and its answer did not arrive in full.
 ///
 /// An answer cut before its `ok` ([`answer`]'s `UnexpectedEof`), a peer closed before its command was
-/// read (`ConnectionReset` on the read, `BrokenPipe` on the write; see the module documentation),
-/// and a session that did not answer within the reader's timeout. A connect that fails is the other
-/// case: no socket, or one nobody serves any more, which is a plane never stood up or a session
-/// gone, and each reader keeps its own words for that.
+/// read (`ConnectionReset` on the read, either that or `BrokenPipe` on the write; see the module
+/// documentation), and a session that did not answer within the reader's timeout. A connect that
+/// fails is the other case: no socket, or one nobody serves any more, which is a plane never stood
+/// up or a session gone, and each reader keeps its own words for that.
 pub(crate) fn unanswered(e: &io::Error) -> bool {
     matches!(
         e.kind(),

@@ -14,7 +14,7 @@
 //! the per-store cache, and the embedded default public key live with their
 //! consumers (`crate::stores` and the `plugins` command surface).
 
-use ring::signature::{ED25519, UnparsedPublicKey};
+use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -539,8 +539,8 @@ pub(crate) fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ring::rand::SystemRandom;
-    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
     use std::os::unix::ffi::OsStrExt;
 
     fn gen_key() -> (Ed25519KeyPair, [u8; 32]) {

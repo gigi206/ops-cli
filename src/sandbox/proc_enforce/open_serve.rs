@@ -12,6 +12,9 @@ use super::notify::{notif_id_valid, notif_of, respond_errno, respond_with_fd};
 use super::open_lens::{OpenLens, ends_on_a_link, errno_describes_the_file, vouched_probe};
 use super::target::{open_flags, open_mode, open_resolve};
 
+/// The device number of `/dev/tty`, the terminal of whichever process opens it (`tty(4)`).
+const OPENERS_TERMINAL: u64 = libc::makedev(5, 0);
+
 /// Serve one allowed open from the descriptor the supervisor already holds, rather than letting the
 /// syscall run again.
 ///
@@ -149,14 +152,29 @@ pub(super) fn serve_open(
     let reopen = (flags & !libc::O_CREAT & !libc::O_NOFOLLOW) | libc::O_CLOEXEC;
     let cloexec = flags & libc::O_CLOEXEC != 0;
 
-    use std::os::unix::fs::FileTypeExt;
-    let kind = probe.metadata().map(|m| m.file_type());
-    let Ok(kind) = kind else { return false };
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let Ok(meta) = probe.metadata() else {
+        return false;
+    };
+    let kind = meta.file_type();
 
     // `O_PATH` opens nothing: it hands back a descriptor naming the inode, whatever its type, and
     // never waits. So none of the type-specific answers below applies to it, and the reopen carries
     // the flag as the cage asked.
     let o_path = flags & libc::O_PATH != 0;
+
+    // `/dev/tty` is no file of its own: opening it reaches the controlling terminal of whoever
+    // opens it. Reopened here, that is the terminal sbx was launched from, which the cage runs in a
+    // session of its own to be kept away from: the descriptor handed over would let it read what is
+    // typed there and write to it. So the call runs in the cage, where the kernel answers it with
+    // the cage's own terminal, or with `ENXIO` where it has none.
+    //
+    // Told by the device number, so the name it was reached under does not matter. The answer is
+    // `CONTINUE`, with the second walk of the path that comes with it: the window a caller already
+    // opens by setting a `resolve` bit on an `openat2`, above, and no wider than that one.
+    if kind.is_char_device() && !o_path && meta.rdev() == OPENERS_TERMINAL {
+        return false;
+    }
 
     // A socket inode cannot be opened at all: measured, `open` on one returns `ENXIO` whatever the
     // access mode. Answering it here is both the truthful reply and one less door, since no reopen
@@ -243,6 +261,9 @@ pub(super) enum Creation {
     /// The file was made, could not be handed over, and has been taken away again, leaving the
     /// name as the open found it. Nothing was answered, and the real syscall has to run.
     Unmade,
+    /// The open asked for a stricter path walk than this supervisor performs. Nothing was made and
+    /// nothing was answered, and the real syscall has to run.
+    Restricted,
     /// Nothing was made, and nothing was answered.
     Declined,
 }
@@ -256,7 +277,9 @@ pub(super) enum Creation {
 ///
 /// Answering `CONTINUE` would be worse than the failure it fixes. Naming a file that is not there is
 /// something a cage can do whenever it likes, so that answer would be a trigger in its hands — and
-/// behind the answer sits the re-resolution a re-pointed path walks through.
+/// behind the answer sits the re-resolution a re-pointed path walks through. One open gets it all
+/// the same ([`Creation::Restricted`]): an `openat2` that restricts its own path walk, which only
+/// the kernel performs as asked, and which is left to it when the file is there too.
 ///
 /// So the file is made here, inside a directory this supervisor has vouched for by the same walk a
 /// read goes through, and the descriptor is handed over. `O_EXCL` is added whether or not the cage
@@ -297,6 +320,18 @@ pub(super) fn serve_creation(
     // with `ENOENT` and makes nothing. Declined, so the probe's `ENOENT` is the answer here too.
     if flags & libc::O_CREAT == 0 || flags & libc::O_PATH != 0 {
         return Creation::Declined;
+    }
+    // The rule [`serve_open`] states for a file that is there, and it holds as much for one that is
+    // not: the directory below is reached by a walk that follows links and climbs through `..`, so
+    // an `openat2` that forbade either would have its file made exactly where it asked not to go.
+    if open_resolve(
+        req.pid,
+        req.data.nr,
+        &req.data.args,
+        notif_of(notif_fd, req.id),
+    ) != Some(0)
+    {
+        return Creation::Restricted;
     }
     // The directory that will hold the name, and the name itself. The separator stays with the
     // directory so that `/x` asks for `/` rather than for the empty string.
@@ -420,6 +455,12 @@ pub(super) fn unlink_if_still(
 /// `/proc/self/fd/<n>` names the descriptor's inode, not the name it was reached by, so this reaches
 /// exactly what was examined however the cage has since rearranged its tree. Returns a raw
 /// descriptor, or a negative value with `errno` set.
+///
+/// `O_NOCTTY` is always added. A terminal opened without it becomes the controlling terminal of a
+/// session leader that has none, and the process opening it here is this supervisor, which leads a
+/// session of its own under `--detach`: the cage would hold the other end of its terminal, and the
+/// supervisor would be ended by the `SIGHUP` that closing it sends. The kernel keeps the flag on no
+/// description, so the descriptor the cage receives is the same either way.
 fn reopen_probe(probe: &std::fs::File, flags: libc::c_int) -> libc::c_int {
     use std::os::unix::io::AsRawFd;
     let by_fd = format!("/proc/self/fd/{}", probe.as_raw_fd());
@@ -428,7 +469,7 @@ fn reopen_probe(probe: &std::fs::File, flags: libc::c_int) -> libc::c_int {
     };
     // SAFETY: c is a live NUL-terminated path for the duration of the call. The mode is passed
     // explicitly; it is read only alongside `O_CREAT` or `O_TMPFILE`, which no caller sets.
-    unsafe { libc::open(c.as_ptr(), flags, 0 as libc::c_uint) }
+    unsafe { libc::open(c.as_ptr(), flags | libc::O_NOCTTY, 0 as libc::c_uint) }
 }
 
 /// Clear `O_NONBLOCK` on `fd`, reporting whether it was cleared.

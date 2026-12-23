@@ -2028,13 +2028,13 @@ pub(crate) mod client {
     /// A plane that refuses a request before reading all of it (a verb that socket does not serve,
     /// a request over its ceiling) answers and closes with the rest unread. Its answer is waiting
     /// to be read by then, and it is the reason the caller needs. The rest of the request can meet
-    /// the closed socket, and the broken pipe alone names no reason: the answer is read, and the
-    /// write's error stands only when there is none. Whether or not the write failed, the read can
-    /// then end on a reset rather than an end of stream (`ECONNRESET`, which the kernel reports
-    /// when the peer closed with part of the request unread), after the answer, which stays read;
-    /// once the write has failed, it can end on an end of stream instead. A reset is read as that
-    /// end: an answer it cut short is still refused by [`parse_run`], which wants its `err` or
-    /// `ok`.
+    /// the closed socket, as a broken pipe, or as a reset when the close came during a write that
+    /// had sent nothing yet, and neither names a reason: the answer is read, and the write's error
+    /// stands only when there is none. Whether or not the write failed, the read can then end on a
+    /// reset rather than an end of stream (`ECONNRESET`, which the kernel reports when the peer
+    /// closed with part of the request unread), after the answer, which stays read; once the write
+    /// has failed, it can end on an end of stream instead. A reset is read as that end: an answer
+    /// it cut short is still refused by [`parse_run`], which wants its `err` or `ok`.
     ///
     /// An error once the plane read the whole request is marked as such, and [`may_have_run`] reads
     /// the mark: the plane starts an invocation as soon as it reads the request's `run` line, so a
@@ -2049,7 +2049,14 @@ pub(crate) mod client {
     ) -> io::Result<RunResult> {
         let unsent = match send_invocation(&mut stream, verb, name, params, env) {
             Ok(()) => None,
-            Err(unsent) if unsent.kind() == io::ErrorKind::BrokenPipe => Some(unsent),
+            Err(unsent)
+                if matches!(
+                    unsent.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                Some(unsent)
+            }
             Err(unsent) => return Err(unsent),
         };
         let mut raw = Vec::new();

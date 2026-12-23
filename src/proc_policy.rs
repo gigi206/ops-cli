@@ -504,10 +504,14 @@ pub(crate) const SCRIPT_HEAD: usize = 256;
 pub(crate) enum ScriptHead {
     /// The first two bytes are not `#!`, so the kernel runs the file itself and nothing else.
     NotScript,
-    /// The absolute path of the interpreter the kernel will run instead of the named file, as the
-    /// line writes it: the spelling the kernel opens. A rule is matched against it folded
-    /// ([`lexical_path`]).
-    Interpreter(String),
+    /// The kernel runs another program instead of the named file.
+    Interpreter {
+        /// The interpreter's absolute path, as the line writes it: the spelling the kernel opens. A
+        /// rule is matched against it folded ([`lexical_path`]).
+        program: String,
+        /// The one argument the kernel passes on from the line, ahead of the file's own path.
+        argument: Option<Vec<u8>>,
+    },
     /// A `#!` line that is there and cannot be turned into a name a rule could speak about.
     Unsettled,
 }
@@ -529,10 +533,16 @@ pub(crate) enum ScriptHead {
 ///
 /// * The line ends at the first `\n` **or** `\0`; a NUL cuts it exactly as a newline does.
 /// * Spaces and tabs between `#!` and the path are skipped.
-/// * At most one argument follows, and it is **not** judged -- the same rule
-///   [`loader_targets`] states for a loader's arguments. `#!/usr/bin/env python3` is decided as
-///   `/usr/bin/env`, so a payload carried in that argument runs only under an interpreter a rule
-///   already allows.
+/// * At most one argument follows: all that is left of the line, its blanks included. Those that end
+///   it are dropped before a `\n` and kept before a `\0` or the end of the file, where blanks alone
+///   pass on an argument that is empty.
+/// * A line that fills the head loses its last byte, and is run as it then stands. One that reaches
+///   that byte has the blanks that end it dropped, whatever ended it.
+///
+/// The argument is handed back and judged for one interpreter alone, a dynamic loader, since it is
+/// the program that one runs ([`loader_targets`]). `#!/usr/bin/env python3` is decided as
+/// `/usr/bin/env`, so a payload carried in any other argument runs only under an interpreter a rule
+/// already allows.
 ///
 /// [`ScriptHead::Unsettled`] is the answer wherever the name a rule would match cannot be
 /// established, and the caller refuses on it: an empty interpreter, one that is not valid UTF-8 (the
@@ -571,10 +581,189 @@ pub(crate) fn shebang_interpreter(head: &[u8]) -> ScriptHead {
     if word.is_empty() || (!ended && word.len() == rest.len()) {
         return ScriptHead::Unsettled;
     }
-    match std::str::from_utf8(word) {
-        Ok(path) if path.starts_with('/') => ScriptHead::Interpreter(path.to_string()),
-        _ => ScriptHead::Unsettled,
+    let program = match std::str::from_utf8(word) {
+        Ok(path) if path.starts_with('/') => path.to_string(),
+        _ => return ScriptHead::Unsettled,
+    };
+    let after = &rest[word.len()..];
+    // The kernel ends a line that fills the head by writing a NUL over its last byte.
+    let after = if ended {
+        after
+    } else {
+        &after[..after.len() - 1]
+    };
+    let blank = |b: &u8| *b == b' ' || *b == b'\t';
+    // The blanks that end the line are dropped before a `\n` and before that last byte, whichever
+    // way the line reached it. A `\0` met sooner, or the end of a shorter file, leaves them.
+    let trimmed =
+        2 + line.len() >= SCRIPT_HEAD - 1 || terminator.is_some_and(|end| head[end + 2] == b'\n');
+    let after = match after.iter().rposition(|b| !blank(b)) {
+        Some(last) if trimmed => &after[..=last],
+        None if trimmed => &[],
+        _ => after,
+    };
+    let argument = (!after.is_empty()).then(|| {
+        let start = after.iter().position(|b| !blank(b));
+        after[start.unwrap_or(after.len())..].to_vec()
+    });
+    ScriptHead::Interpreter { program, argument }
+}
+
+/// Where one of the two ELF layouts keeps the fields the kernel reads to find `PT_INTERP`.
+struct ElfLayout {
+    /// `e_phoff`, where the program headers start.
+    table_at: usize,
+    /// `e_phentsize`, the width of one of them, followed by `e_phnum`, how many there are.
+    entry_size_at: usize,
+    /// The width the kernel requires of one.
+    entry_size: usize,
+    /// `p_offset` within one, where the segment starts in the file.
+    offset_at: usize,
+    /// `p_filesz` within one, how many bytes of the file the segment holds.
+    size_at: usize,
+    /// How many bytes an offset takes.
+    word: usize,
+}
+
+/// The 64-bit layout, then the 32-bit one, which the kernel's compatibility loader reads.
+const ELF_LAYOUTS: [ElfLayout; 2] = [
+    ElfLayout {
+        table_at: 32,
+        entry_size_at: 54,
+        entry_size: 56,
+        offset_at: 8,
+        size_at: 32,
+        word: 8,
+    },
+    ElfLayout {
+        table_at: 28,
+        entry_size_at: 42,
+        entry_size: 32,
+        offset_at: 4,
+        size_at: 16,
+        word: 4,
+    },
+];
+
+/// The most bytes of program headers the kernel reads from one file. Older kernels stop at one page,
+/// and what is read past it there belongs to a file they do not run.
+const ELF_TABLE_CEILING: usize = 65536;
+
+/// The longest `PT_INTERP` the kernel accepts, its NUL included.
+const ELF_INTERPRETER_CEILING: usize = 4096;
+
+/// The programs an ELF file names as its own interpreter, from its first bytes and a way to read
+/// the rest: `read_at(offset, len)` answers fewer than `len` bytes only where the file ends.
+///
+/// The kernel loads what `PT_INTERP` names inside the `execve` of the file and enters it **first**:
+/// the file itself is mapped beside it, and runs only if that program passes on to it. A dynamic
+/// loader does. Any other program does its own work, under the name of a file no rule speaks about.
+///
+/// The grammar is the kernel's (`load_elf_binary`): the first `PT_INTERP` counts, of 2 to
+/// [`ELF_INTERPRETER_CEILING`] bytes with a NUL for the last, and the name stops at the first NUL.
+/// A file that breaks one of those rules is one the kernel does not run, so it names nothing here
+/// and is no reason to refuse.
+///
+/// Both layouts are read whatever the file says of itself. The kernel picks its loader by the
+/// machine field and the width of a header, and never looks at the class byte, so a file may carry
+/// one class and be run as the other. One written to satisfy both layouts answers two names, and the
+/// caller decides each.
+///
+/// The names come back as the bytes the kernel opens, neither folded nor taken for text.
+pub(crate) fn elf_interpreters<E>(
+    head: &[u8],
+    mut read_at: impl FnMut(u64, usize) -> Result<Vec<u8>, E>,
+) -> Result<Vec<Vec<u8>>, E> {
+    if !head.starts_with(b"\x7fELF") {
+        return Ok(Vec::new());
     }
+    // A file shorter than its header is read as if zeros followed, which is how the kernel fills
+    // the buffer it reads the header from.
+    let mut header = [0u8; 64];
+    let given = head.len().min(header.len());
+    header[..given].copy_from_slice(&head[..given]);
+    let mut names = Vec::new();
+    for layout in &ELF_LAYOUTS {
+        let count = elf_number(&header, layout.entry_size_at + 2, 2) as usize;
+        let table = layout.entry_size * count;
+        if elf_number(&header, layout.entry_size_at, 2) as usize != layout.entry_size
+            || table == 0
+            || table > ELF_TABLE_CEILING
+        {
+            continue;
+        }
+        let Some(headers) = whole_segment(
+            &mut read_at,
+            elf_number(&header, layout.table_at, layout.word),
+            table,
+        )?
+        else {
+            continue;
+        };
+        const PT_INTERP: u64 = 3;
+        let Some(segment) = headers
+            .chunks_exact(layout.entry_size)
+            .find(|segment| elf_number(segment, 0, 4) == PT_INTERP)
+        else {
+            continue;
+        };
+        let size = elf_number(segment, layout.size_at, layout.word);
+        if !(2..=ELF_INTERPRETER_CEILING as u64).contains(&size) {
+            continue;
+        }
+        let at = elf_number(segment, layout.offset_at, layout.word);
+        let Some(mut name) = whole_segment(&mut read_at, at, size as usize)? else {
+            continue;
+        };
+        if name.last() != Some(&0) {
+            continue;
+        }
+        name.truncate(name.iter().position(|b| *b == 0).unwrap_or(name.len()));
+        // An empty name is the caller's own directory to the kernel, which runs no directory.
+        if !name.is_empty() {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+/// The unsigned number `width` bytes of an ELF header hold, in this machine's own byte order: the
+/// kernel reads the header as its own structure, whatever order the file claims.
+fn elf_number(bytes: &[u8], at: usize, width: usize) -> u64 {
+    let mut word = [0u8; 8];
+    let start = if cfg!(target_endian = "little") {
+        0
+    } else {
+        word.len() - width
+    };
+    word[start..start + width].copy_from_slice(&bytes[at..at + width]);
+    u64::from_ne_bytes(word)
+}
+
+/// `len` bytes of a file from `at`, or `None` where the kernel could not read that many: an offset
+/// past the largest it takes, or a file that ends sooner.
+fn whole_segment<E>(
+    read_at: &mut impl FnMut(u64, usize) -> Result<Vec<u8>, E>,
+    at: u64,
+    len: usize,
+) -> Result<Option<Vec<u8>>, E> {
+    if at > i64::MAX as u64 - len as u64 {
+        return Ok(None);
+    }
+    Ok(Some(read_at(at, len)?).filter(|bytes| bytes.len() == len))
+}
+
+/// Whether the path an ELF file names as its interpreter ends in the name of a shared object,
+/// `*.so` or `*.so.<version>`: what every ordinary dynamic binary names there, whichever C library
+/// it was built against (`ld-linux-x86-64.so.2`, `ld-musl-x86_64.so.1`, `libc.so`, `klibc-….so`).
+///
+/// Wider than [`is_dynamic_loader`], which has to tell a program whose *arguments* name another one.
+/// Here the question is whether to decide the name at all, and a loader is not decided: it goes on
+/// to run the file the `execve` named, which is decided by its own path, and an allowlist would
+/// otherwise have to name the loader of every program it lists.
+pub(crate) fn is_shared_object(path: &[u8]) -> bool {
+    let name = path.rsplit(|b| *b == b'/').next().unwrap_or(path);
+    name.ends_with(b".so") || name.windows(4).any(|part| part == b".so.")
 }
 
 /// One `binfmt_misc` handler: an interpreter the kernel runs for files it recognises.
@@ -803,14 +992,16 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     let mut resume = 0usize;
     while let Some(tc) = at(text, ti) {
         match at(pattern, pi) {
-            Some(pc) if pc == '?' || pc == tc => {
-                pi += pc.len_utf8();
-                ti += tc.len_utf8();
-            }
+            // Asked before the literal arm: a `*` in the pattern is a run even where the text holds
+            // a `*` of its own, which it would otherwise be spent on as one character.
             Some('*') => {
                 star = Some(pi);
                 resume = ti;
                 pi += 1; // try matching `*` as empty first
+            }
+            Some(pc) if pc == '?' || pc == tc => {
+                pi += pc.len_utf8();
+                ti += tc.len_utf8();
             }
             _ => match star {
                 // Mismatch under an open `*`: let it swallow one more text char and retry.
@@ -896,6 +1087,50 @@ mod tests {
         assert!(!glob_match("c?rl", "crl"));
         // A trailing star swallows the rest, including empty.
         assert!(glob_match("git*", "git"));
+    }
+
+    /// A match agrees with the definition of the grammar, on every pattern and every text of a few
+    /// characters.
+    ///
+    /// The alphabet holds `*` and `?` in the text as well as in the pattern: a cage names its files,
+    /// and one named with a `*` must not slip past a rule whose own `*` covers it.
+    #[test]
+    fn a_match_agrees_with_the_definition_whatever_the_name_holds() {
+        fn defined(pattern: &[char], text: &[char]) -> bool {
+            match (pattern.split_first(), text.split_first()) {
+                (None, _) => text.is_empty(),
+                (Some(('*', rest)), _) => {
+                    (0..=text.len()).any(|taken| defined(rest, &text[taken..]))
+                }
+                (Some((p, rest)), Some((t, after))) => {
+                    (*p == '?' || p == t) && defined(rest, after)
+                }
+                (Some(_), None) => false,
+            }
+        }
+        let words = |longest: usize| {
+            let mut all = vec![String::new()];
+            let mut last = all.clone();
+            for _ in 0..longest {
+                last = last
+                    .iter()
+                    .flat_map(|w| ['a', '*', '?'].map(|c| format!("{w}{c}")))
+                    .collect();
+                all.extend(last.iter().cloned());
+            }
+            all
+        };
+        for pattern in words(4) {
+            let p: Vec<char> = pattern.chars().collect();
+            for text in words(5) {
+                let t: Vec<char> = text.chars().collect();
+                assert_eq!(
+                    glob_match(&pattern, &text),
+                    defined(&p, &t),
+                    "{pattern:?} against {text:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1161,9 +1396,13 @@ mod tests {
     /// The `#!` grammar this walk reads is the kernel's own, so each arm here was measured against
     /// a real `execve` before it was written down.
     #[test]
-    fn a_shebang_line_names_its_interpreter_and_nothing_further() {
+    fn a_shebang_line_names_its_interpreter_and_one_argument() {
         use ScriptHead::{Interpreter, NotScript, Unsettled};
-        let interp = |s: &str| Interpreter(s.to_string());
+        let with = |s: &str, argument: Option<&[u8]>| Interpreter {
+            program: s.to_string(),
+            argument: argument.map(<[u8]>::to_vec),
+        };
+        let interp = |s: &str| with(s, None);
 
         assert_eq!(
             shebang_interpreter(b"#!/bin/sh\necho hi\n"),
@@ -1172,11 +1411,26 @@ mod tests {
         // Spaces and tabs between `#!` and the path are skipped, both measured.
         assert_eq!(shebang_interpreter(b"#! /bin/sh\n"), interp("/bin/sh"));
         assert_eq!(shebang_interpreter(b"#!\t/bin/sh\n"), interp("/bin/sh"));
-        // One argument may follow, and it is not judged: `env` is the interpreter here.
-        assert_eq!(
-            shebang_interpreter(b"#!/usr/bin/env python3\n"),
-            interp("/usr/bin/env")
-        );
+        // One argument may follow, blanks inside it and all: `env` is the interpreter here.
+        for (head, argument) in [
+            (&b"#!/bin/env python3\n"[..], Some(&b"python3"[..])),
+            (b"#!/bin/env \t -S sh  -c \t\n", Some(b"-S sh  -c")),
+            (b"#!/bin/env sh\r\n", Some(b"sh\r")),
+            // Blanks end the line before a `\n` alone.
+            (b"#!/bin/env sh  \n", Some(b"sh")),
+            (b"#!/bin/env sh  \0-x\n", Some(b"sh  ")),
+            (b"#!/bin/env sh  ", Some(b"sh  ")),
+            (b"#!/bin/env  \n", None),
+            (b"#!/bin/env  \0-x\n", Some(b"")),
+            (b"#!/bin/env  ", Some(b"")),
+        ] {
+            assert_eq!(
+                shebang_interpreter(head),
+                with("/bin/env", argument),
+                "{}",
+                head.escape_ascii()
+            );
+        }
         // A NUL cuts the line exactly as a newline does, which is what the kernel was seen to do.
         assert_eq!(shebang_interpreter(b"#!/bin/sh\0-x\n"), interp("/bin/sh"));
         // A last line with no newline at all is still a whole line: the file ended it.
@@ -1214,11 +1468,155 @@ mod tests {
         // But a word the truncated head did end is settled, argument or not.
         let mut ended = b"#!/bin/sh ".to_vec();
         ended.extend(std::iter::repeat_n(b'x', SCRIPT_HEAD));
+        let kept = vec![b'x'; SCRIPT_HEAD - "#!/bin/sh ".len() - 1];
         assert_eq!(
             shebang_interpreter(&ended[..SCRIPT_HEAD]),
-            interp("/bin/sh"),
-            "the interpreter is whole; only its argument was cut, and arguments are not judged"
+            with("/bin/sh", Some(&kept)),
+            "the interpreter is whole, and the argument is what the kernel leaves of it"
         );
+        // The same line, ended where the head ends, keeps its last byte.
+        ended[SCRIPT_HEAD - 1] = b'\n';
+        assert_eq!(
+            shebang_interpreter(&ended[..SCRIPT_HEAD]),
+            with("/bin/sh", Some(&kept))
+        );
+        // Blanks that run up to the head's last byte are dropped, and kept one byte short of it: a
+        // file of that length and a `\0` in that place end the line there alike.
+        for (line, trimmed) in [
+            (&b"#!/bin/env sh"[..], Some(&b"sh"[..])),
+            (b"#!/bin/env", None),
+        ] {
+            for end in [SCRIPT_HEAD - 2, SCRIPT_HEAD - 1, SCRIPT_HEAD] {
+                let mut blanks = line.to_vec();
+                blanks.resize(end, b' ');
+                let kept = blanks[b"#!/bin/env ".len()..].to_vec();
+                let kept = if trimmed.is_some() { &kept[..] } else { b"" };
+                let argument = if end == SCRIPT_HEAD - 2 {
+                    Some(kept)
+                } else {
+                    trimmed
+                };
+                let mut closed = blanks.clone();
+                closed.extend_from_slice(b"\0\nmore");
+                closed.truncate(SCRIPT_HEAD);
+                for head in [blanks, closed] {
+                    assert_eq!(
+                        shebang_interpreter(&head),
+                        with("/bin/env", argument),
+                        "{end}: {}",
+                        head.escape_ascii()
+                    );
+                }
+            }
+        }
+    }
+
+    /// What [`elf_interpreters`] reads of a whole file, through the reader the supervisor gives it.
+    fn elf_names(file: &[u8]) -> Vec<String> {
+        let head = &file[..file.len().min(SCRIPT_HEAD)];
+        elf_interpreters(head, |at, len| {
+            let from = file.get(at as usize..).unwrap_or_default();
+            Ok::<_, ()>(from[..from.len().min(len)].to_vec())
+        })
+        .expect("nothing fails here")
+        .into_iter()
+        .map(|name| String::from_utf8(name).expect("a utf-8 name"))
+        .collect()
+    }
+
+    #[test]
+    fn an_elf_header_names_the_first_interpreter_it_carries_in_either_layout() {
+        use crate::testutil::elf_file;
+        const LOAD: u32 = 1;
+        const INTERP: u32 = 3;
+        let padding = vec![0u8; 9000];
+        for (wide, entry_size_at, table_at) in [(true, 54, 32), (false, 42, 28)] {
+            let one = elf_file(wide, &[(LOAD, b"x"), (INTERP, b"/bin/curl\0")]);
+            assert_eq!(elf_names(&one), ["/bin/curl"], "wide: {wide}");
+            // Read where the header says it is, however far past the first bytes that lies.
+            let far = elf_file(wide, &[(LOAD, &padding), (INTERP, b"/bin/curl\0")]);
+            assert_eq!(elf_names(&far), ["/bin/curl"], "wide: {wide}");
+            let two = elf_file(wide, &[(INTERP, b"/bin/a\0"), (INTERP, b"/bin/b\0")]);
+            assert_eq!(elf_names(&two), ["/bin/a"], "the first one counts");
+            let cut = elf_file(wide, &[(INTERP, b"/bin/a\0/ld-x.so.1\0")]);
+            assert_eq!(elf_names(&cut), ["/bin/a"], "a name stops at its first NUL");
+            // The class byte is one the kernel never reads.
+            let mut other_class = one.clone();
+            other_class[4] = if wide { 1 } else { 2 };
+            assert_eq!(elf_names(&other_class), ["/bin/curl"], "wide: {wide}");
+
+            let longest = [&vec![b'a'; ELF_INTERPRETER_CEILING - 1][..], b"\0"].concat();
+            assert_eq!(elf_names(&elf_file(wide, &[(INTERP, &longest)])).len(), 1);
+            let longer = [&b"a"[..], &longest].concat();
+            for (why, segment) in [
+                ("no NUL at the end", &b"/bin/a"[..]),
+                ("too short", b"\0"),
+                ("too long", &longer),
+                ("an empty name", b"\0\0"),
+            ] {
+                let file = elf_file(wide, &[(INTERP, segment), (INTERP, b"/bin/b\0")]);
+                assert!(elf_names(&file).is_empty(), "wide: {wide}, {why}");
+            }
+            assert!(elf_names(&elf_file(wide, &[(LOAD, b"x")])).is_empty());
+            assert!(elf_names(&elf_file(wide, &[])).is_empty(), "no table");
+            assert!(
+                elf_names(&one[..one.len() - 1]).is_empty(),
+                "a file cut short"
+            );
+            assert!(elf_names(&one[..40]).is_empty(), "a header cut short");
+            let mut wrong_width = one.clone();
+            wrong_width[entry_size_at] += 1;
+            assert!(elf_names(&wrong_width).is_empty(), "wide: {wide}");
+            let mut nowhere = one.clone();
+            nowhere[table_at..table_at + 4].fill(0xff);
+            assert!(elf_names(&nowhere).is_empty(), "wide: {wide}");
+        }
+        assert!(elf_names(b"#!/bin/sh\n").is_empty());
+
+        // An offset no file reaches is one the kernel fails on, and is never read here.
+        let mut beyond = elf_file(true, &[(INTERP, b"/bin/a\0")]);
+        beyond[32..40].fill(0xff);
+        assert!(elf_names(&beyond).is_empty());
+
+        // One file, both layouts: the 32-bit fields lie in the section offset of the 64-bit ones.
+        let mut both = elf_file(true, &[(INTERP, b"/bin/wide\0")]);
+        let table = both.len();
+        let narrow = elf_file(false, &[(INTERP, b"/bin/narrow\0")]);
+        both.extend(&narrow[52..84]);
+        let name = both.len();
+        both.extend(b"/bin/narrow\0");
+        both[28..32].copy_from_slice(&(table as u32).to_ne_bytes());
+        both[42..46].copy_from_slice(&narrow[42..46]);
+        both[table + 4..table + 8].copy_from_slice(&(name as u32).to_ne_bytes());
+        assert_eq!(elf_names(&both), ["/bin/wide", "/bin/narrow"]);
+
+        // A read that fails is the caller's to answer, not a file that names nothing.
+        let one = elf_file(true, &[(INTERP, b"/bin/a\0")]);
+        assert_eq!(elf_interpreters(&one, |_, _| Err(5)), Err(5));
+    }
+
+    #[test]
+    fn the_loader_an_ordinary_binary_names_is_told_from_a_program() {
+        for loader in [
+            "/lib64/ld-linux-x86-64.so.2",
+            "/lib/ld-linux-aarch64.so.1",
+            "/lib/ld-musl-x86_64.so.1",
+            "/usr/lib/klibc-vJ92VccDdUm9RkZ29z4hx5GyxAs.so",
+            "/opt/musl/lib/libc.so",
+            "ld.so",
+        ] {
+            assert!(is_shared_object(loader.as_bytes()), "{loader}");
+        }
+        for program in [
+            "/usr/bin/curl",
+            "/opt/x.so.d/curl",
+            "/tmp/ld-linux.so/../curl",
+            "/usr/bin/sort",
+            "/usr/bin/x.sock",
+            "",
+        ] {
+            assert!(!is_shared_object(program.as_bytes()), "{program}");
+        }
     }
 
     /// A registered handler is read the way the kernel prints it, and matches what it says it does.

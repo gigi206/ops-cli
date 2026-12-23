@@ -41,7 +41,7 @@ What the host-side proxy does with each request:
 - checks host / port / path / method / regex against the policy;
 - requires `CONNECT` authority == SNI == decrypted `Host`;
 - has sbx's supervisor resolve DNS host-side, with an SSRF guard on the resolved IP;
-- validates the **upstream** certificate against the system trust store;
+- validates the **upstream** certificate against the certificate authorities built into `sbx`;
 - injects a `[secret]` header, and redacts secret bytes.
 
 The cage has an **empty network namespace**: loopback and nothing else (with one
@@ -655,10 +655,15 @@ names each of them.
 
 Terminating TLS must not *downgrade* transport security. Before relaying, the proxy
 opens its **own** TLS connection to the real upstream and validates that certificate
-against the **system trust store**. A forged or self-signed upstream is refused
-(`502`), never relayed. So the cage-only CA lets the proxy inspect the request, but
-the connection to the real world is still fully validated: the MITM adds inspection
-without weakening the chain.
+against the **Mozilla list of certificate authorities built into `sbx`**. A forged or
+self-signed upstream is refused (`502`), never relayed. The host's own trust store is not
+read, so an authority you added there (a company CA, for example) is refused too. So the
+cage-only CA lets the proxy inspect the request, but the connection to the real world is
+still fully validated: the MITM adds inspection without weakening the chain.
+
+The key exchange is not weakened either. On both sides, toward the tool and toward the
+upstream, the proxy prefers the post-quantum hybrid `X25519MLKEM768` and uses it whenever
+the peer supports it.
 
 ### Credential injection and redaction
 

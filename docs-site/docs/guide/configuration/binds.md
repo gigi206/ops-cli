@@ -71,6 +71,33 @@ The rest of the bind stays writable: another repository in it is what the bind g
 that holds your global git configuration (a bind of your whole home, for one) holds none of
 this, since the cage could name a program there that git runs anyway, and the launch warns.
 
+## A bind inside another bind
+
+Binds can nest: a tree read-write, and one directory in it read-only.
+
+```toml
+binds = [
+    { path = "~/work", mode = "rw" },
+    "~/work/reference",
+]
+```
+
+At each path the cage finds the **most specific** bind, in that bind's own mode. The order they are
+declared in does not matter, nor does the layer: your global config, the project, an app, or
+`--bind` on the command line.
+
+So a broad bind leaves a narrower one as it is. `--bind ~/work:ro` on one launch does not make a
+`~/work/scratch` declared `rw` read-only; to close that one as well, name it too:
+`--bind ~/work/scratch:ro`.
+
+When the outer bind is read-write, the directories between the two are **held in place**, as the
+ones [above the project](#layering-with-the-structural-mounts) are. The cage writes in them, but
+cannot rename or remove one (`EBUSY`). Otherwise it could put a directory of its own at the path of
+the inner bind, or a link there that the next launch would follow and mount. Moving a file across
+one of them is a copy (`EXDEV`, which `mv` handles). Only a cage that has both binds holds them:
+one given the outer bind alone, by another app for example, can still replace what the inner path
+names.
+
 ## Path rules
 
 - A bind path must be **absolute**. It is canonicalized (resolving symlinks) at
@@ -89,6 +116,13 @@ this, since the cage could name a program there that git runs anyway, and the la
   `125` and names the bind, and your command does not start. A bind covered by a later
   mount, inside the project for one, is not checked, since what the cage finds there is
   that mount.
+- The declared path is resolved again at every launch. A symbolic link on the way that lies in
+  your project, or in a read-write bind, is one the cage can point elsewhere, and the next launch
+  would mount what it names: any path of your host, in the mode of the bind. The launch warns
+  and names the link, with the path it leads to now. Check that it is the one you meant, since an
+  earlier session may have changed it, and declare that path instead. The bind is still mounted.
+  The launch warns as well when a declared path names nothing yet at a place the cage writes, since
+  the cage could put such a link there.
 - A bubblewrap without `--bind-fd` (upstream releases before 0.10.0) is handed the path
   instead, and the launch warns: there a parent swapped between the resolution and the
   mount still races.
@@ -134,6 +168,12 @@ with a tmpfs) may be listed by `sbx config show` yet dropped by the launch; an
 bind's destination nests with a structural mount, naming the mount a descendant sits under, or
 the mounts an ancestor contains (the first few, then how many more).
 
+Some mounts are made only by a launch that uses them: `/etc/ssh/ssh_config` for a privileged
+[`tcp://`](../networking/rules) destination, `/etc/asound.conf` and the sound socket for
+[`audio`](audio), the desktop portal, the GPU libraries. The warning says so for a bind at one of
+those paths, or around it: on a launch that does not make the mount, the bind is what the cage
+finds.
+
 A **read-only** ancestor can be impossible to establish at all. `sbx` mounts its own files
 after the config binds, so each one under the bind must find room inside the bound host
 directory: a path the host does not carry would have to be created, and a link `sbx` creates
@@ -143,8 +183,10 @@ common cases are `/etc`, which holds the `/etc/localtime` link, and `/etc/ssl` o
 without `ca-bundle.crt` (Debian and Ubuntu); the cage's TLS never needs the latter, since `sbx`
 binds its own CA bundle. Bind a narrower path instead, such as the directory holding your own
 certificate. A declared [`distro`](distro) supplies some of those paths itself, so they no longer
-block. A **read-write** bind is dropped for a link alone, which fails in any mode: a missing path
-under it is created in the host directory where the host allows it.
+block. A path that is a symbolic link on the host blocks as well, since a mount cannot stand on
+one: `/var/lib` often holds `dbus/machine-id` as a link. A **read-write** bind is dropped for a link
+too, `sbx`'s own or the host's, and for a missing path only where the host does not let you create
+it: elsewhere the path is created in the host directory.
 
 The same holds for what `sbx` mounts under `/run` on some launches only: the audio socket, the
 desktop portal, the GPU bridge. Whether one is there depends on the posture and on the hardware
@@ -160,6 +202,13 @@ mode when it does not: the project's own read-write mount is what the cage ends 
 [`[fs] deny`](fs) mask, which is applied after the project rather than before it. A bind
 that *contains* your project is the ordinary case and is not remarked on: the project
 still lands correctly inside it.
+
+When that bind is read-write, the directories between it and your project are **held in place**.
+The cage writes in them, but cannot rename or remove one (`EBUSY`), which would let it put
+another project at the path of yours, for your own tools and the next launch to read. Moving a
+file across one of them is a copy (`EXDEV`, which `mv` handles). Only the real path is held: a
+symbolic link inside the bind that you go through to reach the project can still be replaced, so
+launch from the real path, and use it on the host.
 
 ## The control plane is protected
 

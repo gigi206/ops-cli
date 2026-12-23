@@ -746,7 +746,9 @@ async fn relay(
         }
     }
     for (h, v) in &injected {
-        builder = builder.header(h.as_str(), v.as_str());
+        // As bytes: a credential may carry the `obs-text` that [`super::wire::carries_control_byte`]
+        // admits and HTTP/1.1 writes verbatim, and only the byte conversion documents accepting it.
+        builder = builder.header(h.as_str(), v.as_bytes());
     }
     // The client's own headers were decoded by `h2` and cannot fail to be re-added, so the only way
     // this builder refuses is a header **sbx** is adding whose value cannot be one. It is a backstop
@@ -1272,9 +1274,9 @@ fn strip_trailers(trailers: http::HeaderMap, injected: Option<&[String]>) -> htt
 /// latency and the tail is always released by the next read or by the end of the body. On HTTP/2 the
 /// client may have to act on a complete response message before it sends its next request (gRPC
 /// reflection, any client-streaming or bidirectional RPC), and there the tail is released by a next
-/// frame that will never be sent: a stall with no end. Holding only what *begins* a needle, as the
-/// other plane does, does not make that safe either — a frame ends on some needle's first byte often
-/// enough that the stall would be a live risk rather than a corner.
+/// frame that will never be sent: a stall with no end. Holding nothing past a line ending, as the
+/// other plane does, does not make that safe either: a gRPC message is binary, and ends on one only
+/// by accident.
 ///
 /// The residual is therefore a secret split across two DATA frames (a 16 KiB boundary), which is
 /// then not masked — rare, and the same best-effort class as the gzip-compressed-body limit; the
@@ -3887,6 +3889,43 @@ mod tests {
             seen.header("content-type"),
             Some("application/grpc"),
             "the client's other headers are carried through untouched"
+        );
+    }
+
+    /// A credential whose value is not ASCII reaches the upstream byte for byte. The HTTP/1.1 planes
+    /// write such a value verbatim, so refusing it here would make one secret work on one plane and
+    /// fail on the other.
+    #[test]
+    fn an_injected_credential_that_is_not_ascii_crosses_the_h2_plane_unchanged() {
+        use crate::allowlist::classify;
+        use crate::sandbox::proxy::HeaderInjection;
+
+        let trace = Arc::new(H2Trace::default());
+        let (addr, upstream_ca) = spawn_h2_upstream(
+            1,
+            vec![b"h2".to_vec()],
+            UpstreamReply::grpc("PONG"),
+            Arc::clone(&trace),
+        );
+        let (ctx, _stats, _log, _dir) = relaying_ctx(upstream_ca);
+        let ctx = ctx.with_injections(vec![HeaderInjection::fixed(
+            classify("grpc.test:*").unwrap(),
+            "authorization".to_string(),
+            "Bearer clé-privée".to_string(),
+        )]);
+
+        let answer = through_h2_proxy(
+            &ctx,
+            "grpc.test",
+            addr.port(),
+            grpc_request(&[]),
+            None,
+            &trace,
+        );
+        assert_eq!(answer.status, StatusCode::OK, "the stream was relayed");
+        assert_eq!(
+            trace.seen_one().header("authorization"),
+            Some("Bearer clé-privée")
         );
     }
 

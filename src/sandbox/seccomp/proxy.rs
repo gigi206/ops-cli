@@ -56,7 +56,8 @@ fn work() -> Vec<i64> {
         libc::SYS_epoll_pwait,
         libc::SYS_eventfd2,
         libc::SYS_ppoll,
-        // Memory.
+        // Memory. `madvise` is also how `aws-lc` marks the page that tells its random generator it
+        // runs in a fork, without which two processes could draw the same bytes.
         libc::SYS_brk,
         libc::SYS_munmap,
         libc::SYS_madvise,

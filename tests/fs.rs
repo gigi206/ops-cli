@@ -6,6 +6,7 @@
 #[macro_use]
 mod common;
 use common::fixture::TmpDir;
+use common::pty::{Pty, Reaped, controlled_through};
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -442,6 +443,92 @@ fn fs_scan_never_serves_the_cage_an_object_from_outside_it() {
     );
 }
 
+/// `/dev/tty` opened under `[fs] scan` is the cage's own terminal, and none where it has none.
+///
+/// Opening it reaches the controlling terminal of whoever opens it, and under a scan it is the
+/// supervisor that answers an open. Its terminal is the one sbx was launched from: handed over, it
+/// lets the cage read what is typed there and write to it, which its own session exists to prevent.
+///
+/// Two launches from one terminal. The first has standard input elsewhere, so the cage has no
+/// terminal: the open must fail, and what the cage would have written must not reach the terminal.
+/// The second is interactive, so the cage has a private one: the open must succeed and reach that
+/// one. The cage gives its own terminal a width the launching one does not have, which is what
+/// tells the two apart.
+#[test]
+fn fs_scan_opens_the_cages_own_terminal_and_never_the_launching_one() {
+    let (project, data) = (TmpDir::new("f"), TmpDir::new("f"));
+    probe_or_skip!(
+        "`[fs] scan` terminal e2e",
+        sandbox_probe(project.path(), data.path())
+    );
+    std::fs::write(
+        project.path().join(".sbx.toml"),
+        "[fs]\nscan = [\"sk-[A-Za-z0-9]{12,}\"]\n",
+    )
+    .expect("write the project config");
+
+    // What a launch controlled by an 80-column terminal said on its standard output, on that
+    // terminal, and as an exit code. The terminal is drained as the launch runs, so nothing sbx
+    // prints there blocks it. It carries sbx's own lines too, so what the cage says is told by a
+    // marker the script assembles, which neither those lines nor the script's own text hold.
+    let launch = |stdin: fn(&Pty) -> Stdio, script: &str| {
+        let mut pty = Pty::open(Some((24, 80)));
+        let mut command = sbx_isolated();
+        command
+            .args(["run", "--", "sh", "-c", script])
+            .current_dir(project.path())
+            .env("XDG_DATA_HOME", data.path())
+            .stdin(stdin(&pty))
+            .stdout(pty.stdio())
+            .stderr(pty.stdio());
+        controlled_through(&mut command, libc::STDERR_FILENO);
+        let mut child = Reaped(command.spawn().expect("run the cage"));
+        pty.release_slave();
+        let mut shown = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        // Ended by the launch's own exit: a copy of the slave another process still holds would
+        // keep the terminal from reporting its end.
+        let status = loop {
+            pty.read_into(&mut shown, 100);
+            if let Some(status) = child.0.try_wait().expect("the launch is waited for") {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the launch did not end: {}",
+                String::from_utf8_lossy(&shown)
+            );
+        };
+        let mut read = usize::MAX;
+        while read != shown.len() {
+            read = shown.len();
+            pty.read_into(&mut shown, 100);
+        }
+        (String::from_utf8_lossy(&shown).into_owned(), status.code())
+    };
+
+    let (shown, code) = launch(
+        |_| Stdio::null(),
+        "if ( exec 3<>/dev/tty && printf 'TTY-%s\\n' REACHED >&3 ) 2>/dev/null; \
+         then printf 'TTY-%s\\n' OPENED; else printf 'TTY-%s\\n' REFUSED; fi",
+    );
+    assert!(
+        shown.contains("TTY-REFUSED") && !shown.contains("TTY-REACHED"),
+        "a cage with no terminal of its own must be told it has none, and must not be handed the \
+         one sbx was launched from: (exit {code:?})\n{shown}"
+    );
+
+    let (shown, code) = launch(
+        Pty::stdio,
+        "stty cols 99 && size=$(stty size < /dev/tty) && printf 'TTY-%s\\n' \"SIZE $size\"",
+    );
+    assert!(
+        shown.contains("TTY-SIZE 24 99"),
+        "an interactive cage must open the terminal sbx made for it, whose width it has just set, \
+         and not the 80-column one sbx was launched from: (exit {code:?})\n{shown}"
+    );
+}
+
 #[test]
 fn fs_scan_closes_a_matching_file_inside_a_real_cage() {
     // The one property the whole content lens rests on: the supervisor lives **outside** the cage's
@@ -793,6 +880,290 @@ fn what_the_projects_git_reads_in_a_read_write_bind_is_read_only_in_a_real_cage(
         shared.join("notes").exists(),
         "the rest of the bind is written"
     );
+}
+
+/// A read-write bind that contains the project lets the cage write beside it and in the
+/// directories between the two, and not move one of them: the project would go with it, and
+/// another could be put at its path for the user's own tools and the next launch to read. What
+/// `[fs]` closes in the project stays closed.
+#[test]
+fn a_directory_between_a_read_write_bind_and_the_project_stays_in_place_in_a_real_cage() {
+    let (bound, data, state) = (TmpDir::new("f"), TmpDir::new("f"), TmpDir::new("f"));
+    let shared = bound.path().canonicalize().unwrap();
+    let root = shared.join("team/app/proj");
+    std::fs::create_dir_all(&root).unwrap();
+    probe_or_skip!(
+        "the directories above a project, in a real cage",
+        sandbox_probe(&root, data.path())
+    );
+    if shared.starts_with("/tmp") {
+        // The cage mounts its own `/tmp` after the config binds, so a bind there is not written.
+        skip_incapable!("the fixture root is under /tmp, which a bind cannot reach in the cage");
+        return;
+    }
+    std::fs::write(root.join("secret"), "S").unwrap();
+    std::fs::write(
+        root.join(".sbx.toml"),
+        format!(
+            "binds = [{{ path = {}, mode = \"rw\" }}]\n[fs]\ndeny = [\"secret\"]\n",
+            common::toml_str(&shared)
+        ),
+    )
+    .unwrap();
+    let in_project = |args: &[&str]| {
+        sbx_isolated()
+            .args(args)
+            .current_dir(&root)
+            .env("XDG_DATA_HOME", data.path())
+            .env("XDG_STATE_HOME", state.path())
+            .env("SBX_DEBUG_SPEC_DUMP", state.path().join("spec.dump"))
+            .output()
+            .expect("run sbx")
+    };
+    let trusted = in_project(&["trust", "--yes"]);
+    assert!(trusted.status.success(), "{trusted:?}");
+    let script = format!(
+        "cd {shared} || exit 1; \
+         for dir in team team/app; do \
+           mv $dir $dir.moved 2>/dev/null && echo MOVED-$dir || echo HELD-$dir; \
+         done; \
+         touch beside team/beside team/app/beside team/app/proj/inside && echo WROTE; \
+         cat team/app/proj/secret 2>/dev/null && echo READ || echo CLOSED",
+        shared = common::sh(&shared),
+    );
+    let out = in_project(&["run", "--", "sh", "-c", &script]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for line in ["HELD-team", "HELD-team/app", "WROTE", "CLOSED"] {
+        assert!(
+            stdout.lines().any(|l| l == line),
+            "expected {line}\nstdout: {stdout}\nstderr: {stderr}"
+        );
+    }
+    assert!(root.join("inside").exists(), "the project is written");
+    assert!(shared.join("team/app/beside").exists());
+
+    if stderr.contains("has no `--bind-fd`") {
+        skip_incapable!("skipping the held directories: {}", stderr.trim());
+        return;
+    }
+    let dump = std::fs::read_to_string(state.path().join("spec.dump")).unwrap();
+    let command = dump
+        .split_once("cmd: [")
+        .and_then(|(_, rest)| rest.split_once("cage_slug:"))
+        .map(|(command, _)| command)
+        .unwrap_or_default();
+    for dir in ["team", "team/app"] {
+        let dir = shared.join(dir).display().to_string();
+        assert!(
+            command.contains(&format!("{dir:?}")),
+            "the cage does not check that {dir} is the directory the launch held:\n{dump}"
+        );
+    }
+}
+
+/// A project, and beside it a directory the project's binds lie in, for the end-to-end tests of
+/// binds that contain one another.
+struct BoundTree {
+    project: TmpDir,
+    data: TmpDir,
+    state: TmpDir,
+    bound: TmpDir,
+}
+
+impl BoundTree {
+    fn new() -> BoundTree {
+        BoundTree {
+            project: TmpDir::new("f"),
+            data: TmpDir::new("f"),
+            state: TmpDir::new("f"),
+            bound: TmpDir::new("f"),
+        }
+    }
+
+    /// The directory the binds lie in, canonical, or `None` under `/tmp`: the cage mounts its own
+    /// there after the config binds, so a bind there is not in it.
+    fn shared(&self) -> Option<std::path::PathBuf> {
+        let shared = self.bound.path().canonicalize().unwrap();
+        (!shared.starts_with("/tmp")).then_some(shared)
+    }
+
+    /// Give the project at `root` these `binds`, each with whether the cage writes it, in that
+    /// order, trust it, and run `script` in its cage.
+    fn run(&self, root: &Path, binds: &[(&Path, bool)], script: &str) -> String {
+        let listed: Vec<String> = binds
+            .iter()
+            .map(|(path, writable)| {
+                let mode = if *writable { "rw" } else { "ro" };
+                format!("{{ path = {}, mode = \"{mode}\" }}", common::toml_str(path))
+            })
+            .collect();
+        let config = format!("binds = [{}]\n", listed.join(", "));
+        std::fs::write(root.join(".sbx.toml"), config).unwrap();
+        let sbx = |args: &[&str]| {
+            sbx_isolated()
+                .args(args)
+                .current_dir(root)
+                .env("XDG_DATA_HOME", self.data.path())
+                .env("XDG_STATE_HOME", self.state.path())
+                .output()
+                .expect("run sbx")
+        };
+        let trusted = sbx(&["trust", "--yes"]);
+        assert!(trusted.status.success(), "{trusted:?}");
+        let out = sbx(&["run", "--", "sh", "-c", script]);
+        format!(
+            "{}\n--- stderr\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+}
+
+/// A read-only bind declared ahead of the read-write one that contains it refuses writes in a real
+/// cage, and the rest of the outer one takes them.
+#[test]
+fn a_read_only_bind_declared_before_the_one_around_it_is_read_only_in_a_real_cage() {
+    let tree = BoundTree::new();
+    probe_or_skip!(
+        "a bind inside another, in a real cage",
+        sandbox_probe(tree.project.path(), tree.data.path())
+    );
+    let Some(shared) = tree.shared() else {
+        skip_incapable!("the fixture root is under /tmp, which a bind cannot reach in the cage");
+        return;
+    };
+    let inner = shared.join("a/ref");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::write(inner.join("k"), "HOST").unwrap();
+    let script = format!(
+        "cd {} || exit 1; \
+         (echo x > a/ref/k) 2>/dev/null && echo WROTE-INNER || echo REFUSED-INNER; \
+         touch a/beside && echo WROTE-OUTER",
+        common::sh(&shared)
+    );
+    let binds = [(inner.as_path(), false), (shared.as_path(), true)];
+    let out = tree.run(tree.project.path(), &binds, &script);
+    for word in ["REFUSED-INNER", "WROTE-OUTER"] {
+        assert!(out.contains(word), "expected {word}\n{out}");
+    }
+    assert_eq!(std::fs::read_to_string(inner.join("k")).unwrap(), "HOST");
+}
+
+/// A launch warns about a bind declared through a symbolic link of the project, which the cage can
+/// point elsewhere for the next one, and gives the path to declare. Declared so, it does not.
+#[test]
+fn a_bind_declared_through_a_link_of_the_project_is_named_at_launch() {
+    let tree = BoundTree::new();
+    probe_or_skip!(
+        "a bind declared through a link, in a real cage",
+        sandbox_probe(tree.project.path(), tree.data.path())
+    );
+    let Some(shared) = tree.shared() else {
+        skip_incapable!("the fixture root is under /tmp, which a bind cannot reach in the cage");
+        return;
+    };
+    std::fs::write(shared.join("k"), "DATA").unwrap();
+    let project = tree.project.path().canonicalize().unwrap();
+    let link = project.join("data");
+    std::os::unix::fs::symlink(&shared, &link).unwrap();
+    let script = "cat data/k && echo";
+    let through = tree.run(&project, &[(&link, false)], script);
+    let direct = tree.run(&project, &[(&shared, false)], script);
+    for (out, warned) in [(&through, true), (&direct, false)] {
+        assert!(out.contains("DATA"), "{out}");
+        assert_eq!(
+            out.contains("a symbolic link the cage can replace"),
+            warned,
+            "{out}"
+        );
+    }
+    assert!(through.contains(shared.to_str().unwrap()), "{through}");
+}
+
+/// The directories between a read-write bind and a bind inside it cannot be moved aside in a real
+/// cage, so the inner one's path leads the next launch to the same place.
+#[test]
+fn a_directory_above_a_bind_stays_in_place_in_a_real_cage() {
+    let tree = BoundTree::new();
+    probe_or_skip!(
+        "the directories above a bind, in a real cage",
+        sandbox_probe(tree.project.path(), tree.data.path())
+    );
+    let Some(shared) = tree.shared() else {
+        skip_incapable!("the fixture root is under /tmp, which a bind cannot reach in the cage");
+        return;
+    };
+    let inner = shared.join("a/b/ref");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::write(inner.join("k"), "HOST").unwrap();
+    let script = format!(
+        "cd {} || exit 1; \
+         for dir in a/b a; do \
+           mv $dir $dir.moved 2>/dev/null && echo MOVED-$dir || echo HELD-$dir; \
+         done; \
+         touch a/beside a/b/beside && echo WROTE",
+        common::sh(&shared)
+    );
+    let binds = [(shared.as_path(), true), (inner.as_path(), false)];
+    let out = tree.run(tree.project.path(), &binds, &script);
+    for word in ["HELD-a/b", "HELD-a\n", "WROTE"] {
+        assert!(out.contains(word), "expected {word}\n{out}");
+    }
+    assert_eq!(std::fs::read_to_string(inner.join("k")).unwrap(), "HOST");
+}
+
+/// A read-only bind inside a repository whose directories the launch holds, a linked worktree's
+/// main one, stays read-only in a real cage, as the files git reads there do.
+#[test]
+fn a_read_only_bind_in_a_held_repository_is_read_only_in_a_real_cage() {
+    let tree = BoundTree::new();
+    probe_or_skip!(
+        "a read-only bind in a held repository, in a real cage",
+        sandbox_probe(tree.project.path(), tree.data.path())
+    );
+    let Some(shared) = tree.shared() else {
+        skip_incapable!("the fixture root is under /tmp, which a bind cannot reach in the cage");
+        return;
+    };
+    let main = shared.join("main");
+    let root = tree.project.path().canonicalize().unwrap().join("feat");
+    std::fs::create_dir_all(main.join("ref")).unwrap();
+    std::fs::write(main.join("ref/k"), "HOST").unwrap();
+    let git = |args: &[&str]| {
+        common::git()
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(&main)
+            .output()
+    };
+    if git(&["init", "-q"]).is_err() {
+        skip_incapable!("git is not installed on this host");
+        return;
+    }
+    let add = ["worktree", "add", "-q", "--detach", root.to_str().unwrap()];
+    for args in [
+        &["commit", "-q", "--no-verify", "--allow-empty", "-m", "i"][..],
+        &add,
+    ] {
+        let out = git(args).unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+    let script = format!(
+        "cd {} || exit 1; \
+         (echo x > ref/k) 2>/dev/null && echo WROTE-BIND || echo REFUSED-BIND; \
+         (echo x > .git/config) 2>/dev/null && echo WROTE-CONFIG || echo REFUSED-CONFIG; \
+         mv .git .git.moved 2>/dev/null && echo MOVED || echo HELD; \
+         touch beside .git/beside && echo WROTE",
+        common::sh(&main)
+    );
+    let inner = main.join("ref");
+    let binds = [(shared.as_path(), true), (inner.as_path(), false)];
+    let out = tree.run(&root, &binds, &script);
+    for word in ["REFUSED-BIND", "REFUSED-CONFIG", "HELD", "WROTE\n"] {
+        assert!(out.contains(word), "expected {word}\n{out}");
+    }
+    assert_eq!(std::fs::read_to_string(inner.join("k")).unwrap(), "HOST");
 }
 
 /// A linked worktree's repository is carried like a `.git` directory inside a real cage. Without
@@ -1365,6 +1736,144 @@ fn what_appeared_in_the_projects_git_is_named_after_the_session() {
     assert!(
         !again.status.success() && stderr.contains(".git/commondir"),
         "the next launch refuses on it\nstderr: {stderr}"
+    );
+}
+
+/// A repository below the root that the cage moves, by a directory above it or by its `.git`, keeps
+/// its files' times and is named all the same once the cage has exited, as is a directory that
+/// lacked only a `HEAD` and was given one, and one the cage made in a directory tagged as a cache.
+/// One the cage worked in, which rewrote its index, is not. Run under a network posture with no
+/// proxy, as the test above.
+#[test]
+fn a_repository_the_cage_moved_is_named_after_the_session() {
+    let (project, data, config) = (TmpDir::new("f"), TmpDir::new("f"), TmpDir::new("f"));
+    probe_or_skip!(
+        "a repository moved in a real cage",
+        sandbox_probe(project.path(), data.path())
+    );
+    let root = project.path();
+    for git_dir in ["in/tree/.git", "by/git/.git", "worked/.git", "half"] {
+        for dir in ["objects", "refs", "hooks"] {
+            std::fs::create_dir_all(root.join(git_dir).join(dir)).unwrap();
+        }
+        std::fs::write(root.join(git_dir).join("config"), b"[core]\n").unwrap();
+        if git_dir != "half" {
+            let head = root.join(git_dir).join("HEAD");
+            std::fs::write(head, b"ref: refs/heads/main\n").unwrap();
+        }
+    }
+    for dir in ["to", "target"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    std::fs::write(
+        root.join("target/CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(config.path().join("sbx")).unwrap();
+    std::fs::write(
+        config.path().join("sbx/sbx.toml"),
+        "[network]\nmode = \"none\"\n",
+    )
+    .unwrap();
+    let out = common::isolated_sbx("fs-")
+        .args([
+            "run",
+            "--",
+            "sh",
+            "-c",
+            "mv in/tree to/tree && mv by/git/.git to/.git \
+             && echo 'ref: refs/heads/main' > half/HEAD \
+             && : > worked/.git/index.lock && mv worked/.git/index.lock worked/.git/index \
+             && mkdir -p target/made/.git && echo '[core]' > target/made/.git/config \
+             && echo MOVED",
+        ])
+        .current_dir(root)
+        .env("XDG_DATA_HOME", data.path())
+        .env("XDG_CONFIG_HOME", config.path())
+        .output()
+        .expect("run the cage");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("MOVED"),
+        "the cage moved them\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    for (holder, named) in [
+        ("to/tree", "to/tree/.git"),
+        ("to", "to/.git"),
+        ("half", "half"),
+        ("target/made", "target/made/.git/config"),
+    ] {
+        assert!(
+            stderr.lines().any(|line| {
+                line.contains(&format!("/{holder}` holds a repository"))
+                    && line.contains(&format!("/{named}`"))
+            }),
+            "{holder} is named\nstderr: {stderr}"
+        );
+    }
+    assert!(
+        !stderr.contains("/worked`"),
+        "working in a repository names nothing\nstderr: {stderr}"
+    );
+}
+
+/// A project whose root is a bare repository is warned about at launch, and what the cage changed
+/// of the files git reads there is named once it has exited. The two `[fs] readonly` entries the
+/// warning names hold them in place, and it is not printed then. Run under a network posture with
+/// no proxy, as the test above.
+#[test]
+fn a_bare_repository_at_the_root_is_watched_and_its_files_can_be_held_in_a_real_cage() {
+    let (project, data, config) = (TmpDir::new("f"), TmpDir::new("f"), TmpDir::new("f"));
+    probe_or_skip!(
+        "a bare repository at the root",
+        sandbox_probe(project.path(), data.path())
+    );
+    let root = project.path().join("bare.git");
+    for dir in ["objects", "refs", "hooks"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    std::fs::write(root.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+    std::fs::write(root.join("config"), b"[core]\n\tbare = true\n").unwrap();
+    std::fs::create_dir_all(config.path().join("sbx")).unwrap();
+    let run = |policy: &str, script: &str| {
+        std::fs::write(
+            config.path().join("sbx/sbx.toml"),
+            format!("[network]\nmode = \"none\"\n{policy}"),
+        )
+        .unwrap();
+        let out = common::isolated_sbx("fs-")
+            .args(["run", "--", "sh", "-c", script])
+            .current_dir(&root)
+            .env("XDG_DATA_HOME", data.path())
+            .env("XDG_CONFIG_HOME", config.path())
+            .output()
+            .expect("run the cage");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let script = "for f in config hooks/post-checkout; do echo '# x' >> $f && echo WROTE; done; \
+                  mv config moved || mv hooks moved || echo HELD";
+
+    let held = "[fs]\nreadonly = [\"config\", \"hooks/\"]\n";
+    let (stdout, stderr) = run(held, script);
+    assert!(
+        stdout.contains("HELD") && !stdout.contains("WROTE"),
+        "the entries hold both\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    for said in ["shape of a git directory", "changed during the session"] {
+        assert!(!stderr.contains(said), "nothing to say: {stderr}");
+    }
+
+    let (stdout, stderr) = run("", "echo '# x' >> config && echo WROTE");
+    assert!(stdout.contains("WROTE"), "{stdout}\n{stderr}");
+    assert!(stderr.contains("shape of a git directory"), "{stderr}");
+    assert!(
+        stderr.contains("changed during the session") && stderr.contains("bare.git/config`"),
+        "{stderr}"
     );
 }
 

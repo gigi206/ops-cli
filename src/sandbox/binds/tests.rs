@@ -204,9 +204,9 @@ fn assembled_on_distro() -> SandboxSpec {
     };
     let mut userland = userland();
     userland.distro = Some(PathBuf::from("/store/distro/rootfs"));
-    // `/home` and `/opt` are what [`DISTRO_TMPFS`] always yields; the project here lives under the
-    // first of them, so this launch needs nothing else.
-    let writable = [PathBuf::from("/home"), PathBuf::from("/opt")];
+    // What [`DISTRO_TMPFS`] always yields; the project here lives under the first of them, so this
+    // launch needs nothing else.
+    let writable = ["/home", "/opt", "/tmp"].map(PathBuf::from);
     assemble(
         &SandboxPaths {
             distro_writable: &writable,
@@ -374,9 +374,13 @@ fn structural_dests_lists_every_fixed_mount_assemble_emits() {
             continue;
         }
         assert!(
-            STRUCTURAL_DESTS.iter().any(|s| Path::new(s) == dest),
-            "structural mount destination {dest:?} is not in STRUCTURAL_DESTS — list it, or \
-             the bind-nesting warning will not catch a config bind that overlaps it"
+            STRUCTURAL_DESTS
+                .iter()
+                .chain(LAUNCHER_DESTS)
+                .any(|s| Path::new(s) == dest),
+            "structural mount destination {dest:?} is not in STRUCTURAL_DESTS, nor in \
+             LAUNCHER_DESTS for one some launches make — list it, or the bind-nesting warning will \
+             not catch a config bind that overlaps it"
         );
     }
 }
@@ -398,6 +402,23 @@ fn structural_symlinks_lists_every_link_assemble_emits() {
                 "{dest:?}: STRUCTURAL_SYMLINKS must list exactly the structural links"
             );
         }
+    }
+}
+
+/// A link the host has where sbx mounts drops the bind that holds it, in either mode, and the note
+/// says what stands there. The file it leads to, mounted on by its own path, does not.
+#[test]
+fn a_link_of_the_host_where_sbx_mounts_drops_the_bind_that_holds_it() {
+    use super::nesting::launch_unestablishable_bind_warning;
+    let tmp = TmpDir::new();
+    let (file, link) = (tmp.path().join("file"), tmp.path().join("link"));
+    std::fs::write(&file, b"").unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    for writable in [false, true] {
+        let note = |at: &Path| launch_unestablishable_bind_warning(tmp.path(), writable, [at]);
+        let said = note(&link).expect("a mount cannot stand on a link");
+        assert!(said.contains("is a symbolic link on this host"), "{said}");
+        assert_eq!(note(&file), None);
     }
 }
 
@@ -503,6 +524,14 @@ fn a_bind_that_cannot_hold_an_sbx_mount_is_named_by_the_path_that_blocks_it() {
         blocking_dest(Path::new("/etc"), false, false, present),
         Some(CAGE_LOCALTIME)
     );
+    // So does one the host has where sbx mounts, in either mode.
+    for writable in [false, true] {
+        assert_eq!(
+            blocking_dest(Path::new("/var/lib"), writable, false, |_| Room::Link),
+            Some("/var/lib/dbus/machine-id"),
+            "a mount cannot stand on a link of the host"
+        );
+    }
     // A declared distribution supplies its own `/etc/localtime`, so it no longer blocks.
     assert_eq!(blocking_dest(Path::new("/etc"), false, true, present), None);
     // Only an ancestor is concerned: the structural path itself, or a path beside it, is not.
@@ -770,24 +799,39 @@ fn a_bind_containing_several_sbx_mounts_names_more_than_the_first() {
 ///
 /// The launcher appends its binds after the config's, so a `[[binds]]` at one of them is shadowed
 /// the same way a bind under `/nix` is. Most of what it binds sits under `/tmp` or `/opt/sbx`, both
-/// structural, so those were already caught; the five under `/run` were not, and a bind aimed there
-/// did nothing and said nothing. Two lists rather than one because `STRUCTURAL_DESTS` also carries
-/// the distribution-mountpoint contract, which these do not take part in: their writability is
-/// arranged at launch by `distro_writable`.
+/// structural; what it binds elsewhere, and the ssh client configuration, are mounted by some
+/// launches only, and the warning says so. Two lists rather than one because `STRUCTURAL_DESTS` also
+/// carries the distribution-mountpoint contract, and names what every launch mounts.
 #[test]
 fn a_bind_at_one_of_the_launchers_own_destinations_is_named() {
     for dest in [
+        "/etc/asound.conf",
+        "/etc/ssh/ssh_config",
         "/run/sbx-pulse",
         "/run/sbx-portal",
         "/run/sbx-nvidia",
         "/run/sbx-programs",
         "/run/sbx-state",
     ] {
-        let w = structural_nesting_warning(Path::new(dest), false, None);
+        let w = structural_nesting_warning(Path::new(dest), false, None).unwrap_or_else(|| {
+            panic!("`{dest}` is bound by the launch and would replace this bind without a word")
+        });
         assert!(
-            w.is_some(),
-            "`{dest}` is bound by the launch and would replace this bind without a word"
+            w.contains("over it on a launch that uses that mount"),
+            "{w}"
         );
+    }
+    // So is a bind around them, and one around a mount every launch makes is told so plainly.
+    let around = |dest: &str| {
+        structural_nesting_warning(Path::new(dest), false, None).expect("a nesting note")
+    };
+    let ssh = around("/etc/ssh");
+    assert!(ssh.contains("on a launch that uses that mount"), "{ssh}");
+    let run = around("/run");
+    assert!(run.contains("on a launch that uses those mounts"), "{run}");
+    for always in ["/etc", "/etc/ssl"] {
+        let w = around(always);
+        assert!(!w.contains("on a launch"), "{w}");
     }
     // The ones already covered keep being covered, by the structural root that contains them.
     for covered in ["/tmp/sbx-egress.sock", "/opt/sbx/egress-ca.pem"] {
@@ -811,7 +855,6 @@ fn a_bind_reaches_the_cage_only_where_no_later_mount_covers_it() {
         "/home/u/work/api/vendor",
         "/tmp/scratch",
         "/nix",
-        "/run/sbx-state",
     ] {
         assert!(
             !bind_reaches_the_cage(Path::new(covered), Some(project)),
@@ -821,7 +864,7 @@ fn a_bind_reaches_the_cage_only_where_no_later_mount_covers_it() {
     // The exact structural collision is the one case the warning passes over: there the
     // structural mount is what the cage finds, which is not the bind.
     assert!(structural_nesting_warning(Path::new("/nix"), false, Some(project)).is_none());
-    for shadowed in ["/home/u/work/api/vendor", "/tmp/scratch", "/run/sbx-state"] {
+    for shadowed in ["/home/u/work/api/vendor", "/tmp/scratch"] {
         assert!(
             structural_nesting_warning(Path::new(shadowed), false, Some(project)).is_some(),
             "the host is told about `{shadowed}` too"
@@ -834,6 +877,40 @@ fn a_bind_reaches_the_cage_only_where_no_later_mount_covers_it() {
             "`{seen}` is what the cage finds at that path"
         );
     }
+}
+
+/// A mount only some launches make replaces a bind on those alone, and a mask laid over part of a
+/// bind, or a directory held above it, replaces none.
+#[test]
+fn a_mount_of_this_launch_replaces_the_bind_at_its_path() {
+    let over = |dest: &str, mounted: &[&str]| {
+        launch_mount_over(Path::new(dest), mounted.iter().map(Path::new))
+    };
+    for dest in ["/etc/ssh/ssh_config", "/etc/asound.conf", "/run/sbx-pulse"] {
+        assert!(
+            bind_reaches_the_cage(Path::new(dest), None),
+            "`{dest}` is mounted by some launches only"
+        );
+        assert!(over(dest, &["/tmp/sbx-egress.sock", dest]));
+        assert!(!over(dest, &["/tmp/sbx-egress.sock"]));
+    }
+    assert!(over("/run/sbx-nvidia/lib/x", &["/run/sbx-nvidia/lib"]));
+    assert!(!over("/run/sbx-nvidia", &["/run/sbx-nvidia/lib"]));
+    assert!(!over("/srv/work/ref", &["/srv/work", "/srv/work/ref"]));
+}
+
+/// The ssh client configuration is mounted only for a `tcp://` destination that needs it, so a bind
+/// of `/etc/ssh` on a host without one is dropped on that launch and on no other.
+#[test]
+fn a_bind_around_the_ssh_configuration_is_dropped_only_where_it_is_mounted() {
+    use super::nesting::{Room, blocked_launcher_dest, blocking_dest};
+    let ssh = Path::new("/etc/ssh");
+    assert_eq!(blocking_dest(ssh, false, false, |_| Room::Missing), None);
+    let config = Path::new(SSH_CONFIG_INCAGE);
+    assert_eq!(
+        blocked_launcher_dest(ssh, false, [config], |_| Room::Missing),
+        Some(config)
+    );
 }
 
 #[test]
@@ -1575,7 +1652,7 @@ fn every_component_of_an_open_destination_is_a_mountpoint() {
 }
 
 #[test]
-fn build_spec_refuses_an_open_pin_parent_the_cage_pointed_out_of_the_home() {
+fn build_spec_refuses_an_open_destination_the_cage_pointed_out_of_the_home() {
     // The pins `home_mountpoint_pins` emits are read-write binds whose *sources* are the home's
     // own `.config` and `.local/share`. Those sit below the writable home bind, so they are
     // entries in-cage code can replace with a symlink and leave behind — and the pin then binds
@@ -1593,7 +1670,6 @@ fn build_spec_refuses_an_open_pin_parent_the_cage_pointed_out_of_the_home() {
     std::fs::create_dir_all(&home).unwrap();
     let outside = data.join("outside");
     std::fs::create_dir_all(&outside).unwrap();
-    std::os::unix::fs::symlink(&outside, home.join(".config")).unwrap();
 
     let mut open = std::collections::BTreeMap::new();
     open.insert(
@@ -1615,32 +1691,56 @@ fn build_spec_refuses_an_open_pin_parent_the_cage_pointed_out_of_the_home() {
         share_project_pool: false,
         git_config_read_only: false,
     };
-    let err = build_spec(
-        data.path(),
-        project.path(),
-        Runtime::ProjectDefault,
-        &userland(),
-        &nix_mount(),
-        &overlay,
-        &[],
-        NetPolicy::Shared,
-        &Default::default(),
-        &Default::default(),
-        crate::sandbox::seccomp::SeccompPolicy::default(),
-        &[],
-        &open,
-        false,
-        vec![OsString::from("/bin/sh")],
-    )
-    .expect_err("a repointed pin parent must fail the launch");
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
-    assert!(
-        std::fs::symlink_metadata(home.join(".config"))
-            .unwrap()
-            .file_type()
-            .is_symlink(),
-        "the planted link must be reported, not replaced"
-    );
+    let plan = || {
+        build_spec(
+            data.path(),
+            project.path(),
+            Runtime::ProjectDefault,
+            &userland(),
+            &nix_mount(),
+            &overlay,
+            &[],
+            NetPolicy::Shared,
+            &Default::default(),
+            &Default::default(),
+            crate::sandbox::seccomp::SeccompPolicy::default(),
+            &[],
+            &open,
+            false,
+            vec![OsString::from("/bin/sh")],
+        )
+    };
+    // The two destinations are held to the same rule as the directories above them: bubblewrap
+    // makes a mountpoint where a link leads, or refuses to mount on it, according to its version.
+    // Each refusal comes before what the next case plants a link at is made.
+    for rel in [
+        super::super::openuri::APPLICATIONS_REL,
+        ".config",
+        super::super::openuri::MIMEAPPS_REL,
+    ] {
+        let planted = home.join(rel);
+        std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &planted).unwrap();
+        let err = plan().expect_err("a link the cage left must fail the launch");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+        let named = format!("`{}` is a symlink", planted.display());
+        assert!(err.to_string().contains(&named), "{err}");
+        assert!(
+            planted.is_symlink(),
+            "the planted link must be reported, not replaced"
+        );
+        std::fs::remove_file(&planted).unwrap();
+    }
+
+    // What a program of the cage wrote there itself is mounted over, and a directory is not a place
+    // for a file.
+    let mimeapps = home.join(super::super::openuri::MIMEAPPS_REL);
+    std::fs::write(&mimeapps, b"[Default Applications]\n").unwrap();
+    plan().expect("a file is mounted over");
+    std::fs::remove_file(&mimeapps).unwrap();
+    std::fs::create_dir(&mimeapps).unwrap();
+    let err = plan().expect_err("a file cannot be mounted on a directory");
+    assert!(err.to_string().contains("is a directory"), "{err}");
 }
 
 /// A mountpoint pin laid over the home is mounted from the directory the plan made, never by its
@@ -1693,7 +1793,9 @@ fn a_pin_over_the_home_is_mounted_from_the_directory_the_plan_made() {
     .expect("build spec");
     let home = home_src(data.path(), project.path(), Runtime::ProjectDefault).unwrap();
     let hold = |by_descriptor: bool| {
-        held_sources(data.path(), project.path(), &planned, &[], || by_descriptor)
+        held_sources(data.path(), project.path(), &planned, &[], &[], || {
+            by_descriptor
+        })
     };
     let sorted = |mut dests: Vec<PathBuf>| {
         dests.sort();
@@ -1730,7 +1832,7 @@ fn a_pin_over_the_home_is_mounted_from_the_directory_the_plan_made() {
         src: home.join(".local/share"),
         dest: PathBuf::from("/opt/elsewhere"),
     });
-    let held_dests = held_sources(data.path(), project.path(), &elsewhere, &[], || true)
+    let held_dests = held_sources(data.path(), project.path(), &elsewhere, &[], &[], || true)
         .expect("the pins hold")
         .iter()
         .map(|held| held.dest().to_path_buf())
@@ -1836,6 +1938,128 @@ fn the_staged_router_carries_the_cages_final_path() {
     assert!(
         router.contains(&format!("PATH='{path}'\nexport PATH\n")),
         "the router must set the cage's final PATH before any handler runs:\n{router}"
+    );
+}
+
+/// A launch leaves alone every file an earlier launch of the same project staged with the same
+/// content. bubblewrap finds a bind's source by its path and mounts it a moment later, and a source
+/// replaced in between is refused as missing: two launches that start together would each take the
+/// other's files away. What does change is staged anew, its mode included.
+#[test]
+fn a_launch_replaces_no_staged_file_that_already_says_the_same() {
+    use std::os::unix::fs::MetadataExt as _;
+    let data = TmpDir::new();
+    let project = TmpDir::new();
+    let tcp = crate::sandbox::egress::TcpPlan {
+        connect_only: vec![crate::sandbox::egress::ConnectOnly {
+            host: "git.example.com".to_string(),
+            ports: vec![22],
+        }],
+        ..Default::default()
+    };
+    let overlay = Overlay {
+        env: &[],
+        binds: &[],
+        bin_paths: &[],
+        timezone: DEFAULT_ZONE,
+        fresh_release_tokens: &[],
+        ignore_project_mise: false,
+        mise_files: &[],
+        share_install_pools: false,
+        share_project_pool: false,
+        git_config_read_only: false,
+    };
+    let launch = |scheme: &str| -> PathBuf {
+        let handler = crate::config::OpenHandler {
+            argv: vec!["chromium".to_string()],
+            mode: crate::config::OpenMode::Exec,
+        };
+        let spec = build_spec(
+            data.path(),
+            project.path(),
+            Runtime::ProjectDefault,
+            &userland(),
+            &nix_mount(),
+            &overlay,
+            &[],
+            NetPolicy::Shared,
+            &Default::default(),
+            &tcp,
+            crate::sandbox::seccomp::SeccompPolicy::default(),
+            &[],
+            &std::collections::BTreeMap::from([(scheme.to_string(), handler)]),
+            true,
+            vec![OsString::from("/bin/sh")],
+        )
+        .expect("build spec");
+        spec.mounts
+            .iter()
+            .find_map(|m| match m {
+                Mount::RoBind { src, dest } if dest == Path::new(OPEN_ROUTER_DIR) => {
+                    src.parent().map(Path::to_path_buf)
+                }
+                _ => None,
+            })
+            .expect("the router's directory is bound")
+    };
+    // Every name below the directory, with its mode and what a replacement changes: the inode, and
+    // the time of its last change for a directory made again under the inode it had.
+    let staged = |etc: &Path| {
+        let mut found = std::collections::BTreeMap::new();
+        let mut dirs = vec![etc.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                if meta.is_dir() {
+                    dirs.push(path.clone());
+                }
+                let name = path.strip_prefix(etc).unwrap().display().to_string();
+                let id = (meta.ino(), meta.ctime(), meta.ctime_nsec());
+                found.insert(name, (id, meta.mode() & 0o7777));
+            }
+        }
+        found
+    };
+
+    let etc = launch("https");
+    let first = staged(&etc);
+    for name in [
+        "applications",
+        "applications/mimeinfo.cache",
+        "contract.md",
+        "machine-id",
+        "mimeapps.list",
+        "open/xdg-open",
+        "resolv.conf",
+        "ssh_config",
+    ] {
+        assert!(first.contains_key(name), "{name} is staged: {first:?}");
+    }
+    launch("https");
+    assert_eq!(staged(&etc), first, "the same launch, made twice");
+
+    let router = etc.join("open/xdg-open");
+    std::fs::set_permissions(&router, std::fs::Permissions::from_mode(0o644)).unwrap();
+    launch("mailto");
+    let changed = staged(&etc);
+    assert_eq!(changed["open/xdg-open"].1, 0o755, "the router runs again");
+    for name in ["applications/mimeinfo.cache", "mimeapps.list"] {
+        let text = std::fs::read_to_string(etc.join(name)).unwrap();
+        assert!(
+            text.contains("x-scheme-handler/mailto") && !text.contains("x-scheme-handler/https"),
+            "{name} claims the scheme now declared and no other:\n{text}"
+        );
+    }
+    launch("mailto");
+    assert_eq!(staged(&etc), changed);
+
+    std::fs::set_permissions(&router, std::fs::Permissions::from_mode(0o644)).unwrap();
+    launch("mailto");
+    assert_eq!(
+        staged(&etc)["open/xdg-open"].1,
+        0o755,
+        "a router that says the same without its mode is staged again"
     );
 }
 
@@ -3161,7 +3385,13 @@ fn distro_mountpoints_cover_every_structural_destination() {
     // added later would otherwise land on a destination no image has and no launch can create. Each
     // destination has to be accounted for by exactly one of the three: the image supplies it, the
     // tree carries a mountpoint for it, or a tmpfs covers the directory it is under.
-    for dest in crate::sandbox::binds::STRUCTURAL_DESTS {
+    //
+    // The ssh client configuration is one of them on a launch that needs it, and `distro_writable`,
+    // which reads the binds, does not see it: the tree carries a mountpoint for it like the others.
+    for dest in crate::sandbox::binds::STRUCTURAL_DESTS
+        .iter()
+        .chain(&[SSH_CONFIG_INCAGE])
+    {
         let supplied = crate::sandbox::binds::DISTRO_SUPPLIED.contains(dest);
         let carried = crate::sandbox::binds::DISTRO_MOUNTPOINTS
             .iter()
@@ -3198,12 +3428,9 @@ fn the_writable_set_covers_the_project_without_naming_it() {
     let writable =
         crate::sandbox::binds::distro_writable(&rootfs, Path::new("/home/u/proj"), &[]).unwrap();
 
-    // The two sbx always takes, and nothing more: the project is under one of them, so no other
+    // The ones sbx always takes, and nothing more: the project is under one of them, so no other
     // directory is covered and no project-specific name is written into a tree others share.
-    assert_eq!(
-        writable,
-        vec![PathBuf::from("/home"), PathBuf::from("/opt")]
-    );
+    assert_eq!(writable, ["/home", "/opt", "/tmp"].map(PathBuf::from));
     assert!(
         !rootfs.join("home/u").exists(),
         "the shared tree learned nothing about this project"
@@ -3256,10 +3483,27 @@ fn a_mount_that_would_hide_the_distributions_own_directory_is_refused() {
     let writable =
         crate::sandbox::binds::distro_writable(&rootfs, Path::new("/home/u/proj"), &[bind])
             .unwrap();
+    assert_eq!(writable, ["/home", "/opt", "/tmp"].map(PathBuf::from));
+}
+
+/// An image whose own `/tmp` is not empty still takes a socket of sbx's and a declared bind there:
+/// the cage's `/tmp` is a tmpfs whatever the image holds, so nothing of the image is hidden by it
+/// that another cage would show.
+#[test]
+fn an_image_with_something_in_tmp_takes_a_mount_under_tmp() {
+    let tmp = crate::testutil::TmpDir::new();
+    let rootfs = image_like(tmp.path());
+    std::fs::create_dir_all(rootfs.join("tmp/left")).unwrap();
+    let binds = ["/tmp/sbx-egress.sock", "/tmp/declared/deep"].map(|dest| ExtraBind {
+        src: PathBuf::from("/host/source"),
+        dest: PathBuf::from(dest),
+        writable: false,
+    });
     assert_eq!(
-        writable,
-        vec![PathBuf::from("/home"), PathBuf::from("/opt")]
+        distro_writable(&rootfs, Path::new("/home/u/proj"), &binds).unwrap(),
+        ["/home", "/opt", "/tmp"].map(PathBuf::from)
     );
+    assert!(!rootfs.join("tmp/declared").exists());
 }
 
 /// A destination that is not an absolute path from the cage's root, or that climbs with `..`, is
@@ -3347,27 +3591,139 @@ fn a_mount_below_a_missing_directory_in_a_populated_one_gets_that_directory() {
 fn the_mountpoints_a_tree_is_given_are_empty_and_of_the_right_kind() {
     let tmp = crate::testutil::TmpDir::new();
     let rootfs = image_like(tmp.path());
-    // A path the image already carries, as a symlink, must survive untouched: replacing it would be
-    // sbx editing the image rather than adding to it.
-    std::os::unix::fs::symlink("/run/resolv.conf", rootfs.join("etc/resolv.conf")).unwrap();
+    // A symlink is what a mount cannot stand on, whatever it leads to: a file outside the tree, a
+    // directory of the image, or nothing.
+    let outside = tmp.join("outside");
+    std::fs::write(&outside, b"host").unwrap();
+    std::fs::create_dir_all(rootfs.join("usr/share/zones")).unwrap();
+    std::fs::write(rootfs.join("usr/share/zones/UTC"), b"zone").unwrap();
+    for (link, target) in [
+        ("etc/resolv.conf", outside.to_str().unwrap()),
+        ("etc/hosts", "/run/absent/hosts"),
+        ("usr/share/zoneinfo", "zones"),
+    ] {
+        std::os::unix::fs::symlink(target, rootfs.join(link)).unwrap();
+    }
 
     crate::sandbox::binds::create_distro_mountpoints(&rootfs).unwrap();
 
     assert!(rootfs.join("nix").is_dir());
     assert!(rootfs.join("etc/machine-id").is_file());
     assert!(rootfs.join("var/lib/dbus/machine-id").is_file());
+    let meta = |rel: &str| std::fs::symlink_metadata(rootfs.join(rel)).unwrap();
+    for rel in ["etc/resolv.conf", "etc/hosts"] {
+        assert!(meta(rel).is_file(), "`{rel}` is an empty file, not a link");
+        assert_eq!(meta(rel).len(), 0, "`{rel}`");
+    }
+    assert!(meta("usr/share/zoneinfo").is_dir());
     assert_eq!(
-        std::fs::read_link(rootfs.join("etc/resolv.conf")).unwrap(),
-        Path::new("/run/resolv.conf"),
-        "a path the image carries is left exactly as the image left it"
+        std::fs::read(&outside).unwrap(),
+        b"host",
+        "the target is left alone"
     );
+    assert!(rootfs.join("usr/share/zones/UTC").is_file());
     assert_eq!(
         std::fs::read(rootfs.join("etc/passwd")).unwrap(),
         b"root:x:0:0::/root:/bin/sh\n",
-        "and so is its content"
+        "a file the image carries is left exactly as the image left it"
     );
-    // Idempotent: a tree an earlier version unpacked gains what that version did not know to need.
+    // Idempotent: over a tree that has them all, each mountpoint stays the one it is, which a
+    // running cage may stand on.
+    let inodes = || {
+        use std::os::unix::fs::MetadataExt as _;
+        crate::sandbox::binds::DISTRO_MOUNTPOINTS
+            .iter()
+            .map(|(path, _)| meta(path.trim_start_matches('/')).ino())
+            .collect::<Vec<_>>()
+    };
+    let before = inodes();
     crate::sandbox::binds::create_distro_mountpoints(&rootfs).unwrap();
+    assert_eq!(inodes(), before);
+}
+
+/// What the launcher mounts directly in `/etc` or `/run`, which an image populates, lands on a
+/// mountpoint of the tree, and nothing the image carries there is covered for it.
+#[test]
+fn the_launchers_mounts_in_a_populated_directory_land_in_an_image() {
+    let tmp = crate::testutil::TmpDir::new();
+    let rootfs = image_like(tmp.path());
+    std::fs::create_dir_all(rootfs.join("run/lock")).unwrap();
+    crate::sandbox::binds::create_distro_mountpoints(&rootfs).unwrap();
+    let binds = [
+        super::super::audio::ASOUND_CONF_INCAGE,
+        super::super::audio::CAGE_SOCK,
+        super::super::portal::CAGE_DIR,
+        "/run/sbx-nvidia/lib",
+    ]
+    .map(|dest| ExtraBind {
+        src: PathBuf::from("/host/source"),
+        dest: PathBuf::from(dest),
+        writable: false,
+    });
+    assert_eq!(
+        distro_writable(&rootfs, Path::new("/home/u/proj"), &binds).unwrap(),
+        ["/home", "/opt", "/tmp", "/run/sbx-nvidia"].map(PathBuf::from)
+    );
+}
+
+/// The mountpoints sbx has in `/run` do not make it a directory the image populated: a bind of any
+/// name goes there on an image that has none, or an empty one, and is refused only where the image
+/// put something.
+#[test]
+fn an_empty_run_takes_a_bind_beside_the_launchers_mountpoints() {
+    let cases = [
+        (None, true),
+        (Some("run"), true),
+        (Some("run/lock"), false),
+        // The image's own, at a name sbx mounts on.
+        (Some("run/sbx-portal/kept"), false),
+    ];
+    for (made, covered) in cases {
+        let tmp = crate::testutil::TmpDir::new();
+        let rootfs = image_like(tmp.path());
+        if let Some(dir) = made {
+            std::fs::create_dir_all(rootfs.join(dir)).unwrap();
+        }
+        crate::sandbox::binds::create_distro_mountpoints(&rootfs).unwrap();
+        let binds = ["/run/docker.sock", super::super::audio::CAGE_SOCK].map(|dest| ExtraBind {
+            src: PathBuf::from("/host/source"),
+            dest: PathBuf::from(dest),
+            writable: false,
+        });
+        let writable = distro_writable(&rootfs, Path::new("/home/u/proj"), &binds);
+        if covered {
+            assert!(
+                writable.unwrap().contains(&PathBuf::from("/run")),
+                "{made:?}"
+            );
+        } else {
+            let said = writable
+                .expect_err("the image's `/run` is its own")
+                .to_string();
+            assert!(said.contains("will not cover `/run`"), "{said}");
+        }
+    }
+}
+
+/// A destination the image carries as a link is refused by its name, whether the link leads to
+/// something or not: bubblewrap would refuse it, or follow it, according to its version.
+#[test]
+fn a_mount_on_a_link_of_the_image_is_refused_by_name() {
+    let tmp = crate::testutil::TmpDir::new();
+    let rootfs = image_like(tmp.path());
+    std::os::unix::fs::symlink("passwd", rootfs.join("etc/people")).unwrap();
+    std::os::unix::fs::symlink("/absent", rootfs.join("etc/gone")).unwrap();
+    for dest in ["/etc/people", "/etc/gone"] {
+        let bind = ExtraBind {
+            src: PathBuf::from("/host/people"),
+            dest: PathBuf::from(dest),
+            writable: false,
+        };
+        let said = distro_writable(&rootfs, Path::new("/home/u/proj"), &[bind])
+            .expect_err("a mount cannot stand on a link")
+            .to_string();
+        assert!(said.contains(&format!("`{dest}` as a link")), "{said}");
+    }
 }
 
 #[test]
@@ -3393,7 +3749,17 @@ fn a_mountpoint_is_never_created_through_a_link_the_image_put_above_it() {
 
         let err = crate::sandbox::binds::create_distro_mountpoints(&rootfs)
             .expect_err("a link above a mountpoint must be refused");
-        assert!(err.to_string().contains("is a symlink"), "{err}");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+        // Said for what it is: no cage writes this tree, and `sbx gc` brings the link back with it.
+        let said = err.to_string();
+        let expected = format!(
+            "`{}` is a symlink, and it comes from the image",
+            rootfs.join("etc").display()
+        );
+        assert!(said.contains(&expected), "{said}");
+        for unfit in ["writable by the cage", "sbx gc"] {
+            assert!(!said.contains(unfit), "{said}");
+        }
         assert_eq!(
             std::fs::read_dir(&outside).unwrap().count(),
             0,
@@ -3425,6 +3791,42 @@ fn a_distribution_cage_carries_no_nix_ld_substitution() {
             "`{key}` must still serve a hermetic cage's foreign binaries"
         );
     }
+}
+
+/// The zone of a distribution cage is the image's, for the programs that read `TZ` as for those
+/// that read `/etc/localtime`, whatever `timezone` says. A `TZ` the configuration sets is kept, with
+/// the database it is looked up in.
+#[test]
+fn a_distribution_cage_takes_its_zone_from_the_image() {
+    let zone_env = |distro: bool, env: &[(String, String)]| {
+        let overlay = Overlay {
+            env,
+            binds: &[],
+            bin_paths: &[],
+            timezone: "Europe/Paris",
+            fresh_release_tokens: &[],
+            ignore_project_mise: false,
+            mise_files: &[],
+            share_install_pools: false,
+            share_project_pool: false,
+            git_config_read_only: false,
+        };
+        let mut userland = userland();
+        userland.distro = distro.then(|| PathBuf::from("/store/distro/rootfs"));
+        let mut found = cage_env(&base_paths(), &userland, &nix_mount(), &overlay);
+        found.retain(|(key, _)| key == "TZ" || key == "TZDIR");
+        found.sort();
+        found
+    };
+    let pair = |key: &str, value: &str| (key.to_string(), value.to_string());
+    let database = pair("TZDIR", CAGE_ZONEINFO);
+    assert_eq!(zone_env(true, &[]), std::slice::from_ref(&database));
+    let declared = pair("TZ", "Asia/Tokyo");
+    assert_eq!(
+        zone_env(true, std::slice::from_ref(&declared)),
+        [declared, database.clone()]
+    );
+    assert_eq!(zone_env(false, &[]), [pair("TZ", "Europe/Paris"), database]);
 }
 
 #[test]
@@ -3750,6 +4152,61 @@ fn a_pin_lands_only_on_a_host_bind_that_grants_its_mode() {
         lay_pins(&mut mounts, std::slice::from_ref(&root)),
         vec![root.clone()]
     );
+}
+
+/// The directories held above the project are mounted from descriptors, as the bind they lie in is,
+/// and the cage checks each: another cage that writes the bind could put a link in the place of one
+/// between the plan and the mount. One it replaced before that refuses the launch, naming it.
+#[test]
+fn the_directories_held_above_the_project_are_mounted_from_their_descriptors() {
+    let (data, tmp) = (TmpDir::new(), TmpDir::new());
+    let shared = tmp.path().canonicalize().unwrap().join("ws");
+    let project = shared.join("team/app/proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let rw = |path: &Path| crate::config::Bind {
+        path: path.to_path_buf(),
+        writable: true,
+    };
+    let above = crate::config::held_parents(&[rw(&shared), rw(&project)]);
+    let dirs = [shared.join("team"), shared.join("team/app")];
+    assert_eq!(above, dirs.each_ref().map(|dir| rw(dir)));
+    let over_itself = |path: &Path| ExtraBind {
+        src: path.to_path_buf(),
+        dest: path.to_path_buf(),
+        writable: true,
+    };
+    let spec = crate::sandbox::spec::SandboxSpec::new(
+        project.clone(),
+        vec![over_itself(&shared).mount(), over_itself(&project).mount()],
+        Vec::new(),
+        NetPolicy::Shared,
+        vec![OsString::from("/bin/sh")],
+    )
+    .expect("a spec")
+    .with_parents_held(&dirs.each_ref().map(|dir| over_itself(dir)));
+    let hold = || {
+        let binds = [rw(&shared)];
+        held_sources(data.path(), &project, &spec, &binds, &above, || true)
+    };
+    let seen: Vec<PathBuf> = spec
+        .clone()
+        .with_held_sources(hold().expect("the directories are held"))
+        .seen_held_sources()
+        .iter()
+        .map(|held| held.dest().to_path_buf())
+        .collect();
+    let [team, app] = dirs.clone();
+    assert_eq!(seen, [shared.clone(), team, app]);
+
+    let moved = shared.join("moved");
+    std::fs::rename(&dirs[0], &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &dirs[0]).unwrap();
+    let refused = hold().expect_err("a directory that is now a link is refused");
+    assert!(
+        refused.contains("a directory above the project or a bind"),
+        "{refused}"
+    );
+    assert!(refused.contains("is a symlink"), "{refused}");
 }
 
 /// Nothing laid after a root bound from the decoy stays beneath it, since the decoy closes the
@@ -4094,7 +4551,7 @@ fn an_image_link_is_read_inside_the_image_not_followed_onto_the_host() {
     std::os::unix::fs::symlink(&outside, rootfs.join("link")).unwrap();
 
     assert!(
-        !in_image(&rootfs, Path::new("/link/carried/file")),
+        kind_in_image(&rootfs, Path::new("/link/carried/file")).is_none(),
         "the image lacks what its link names; the host's file says nothing about it"
     );
     let refused = |dest: &str| {
@@ -4113,8 +4570,9 @@ fn an_image_link_is_read_inside_the_image_not_followed_onto_the_host() {
     assert!(said.contains("`/file` is not a directory"), "{said}");
     // What the image does carry is still read as carried, the link itself included.
     std::fs::create_dir_all(rootfs.join("srv/data")).unwrap();
-    assert!(in_image(&rootfs, Path::new("/srv/data")));
-    assert!(in_image(&rootfs, Path::new("/link")));
+    let kind = |dest: &str| kind_in_image(&rootfs, Path::new(dest));
+    assert_eq!(kind("/srv/data"), Some(libc::S_IFDIR));
+    assert_eq!(kind("/link"), Some(libc::S_IFLNK));
 
     // An empty directory the image carries is covered itself.
     std::fs::create_dir_all(rootfs.join("srv/empty")).unwrap();

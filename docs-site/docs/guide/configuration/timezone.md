@@ -31,6 +31,10 @@ appears on the cage's `PATH`.
 that discloses nothing about where the host is, so the failure above cannot happen in a cage
 nobody configured.
 
+Under a declared [`distro`](distro#settings-a-declared-image-takes-over) the zone is the image's
+instead: its own `/etc/localtime` is what the cage reads, `TZ` is not set, and `timezone` has no
+effect.
+
 ## Two halves, one answer
 
 Two different mechanisms read a cage's zone, and they have to agree:

@@ -12,9 +12,8 @@
 #[macro_use]
 mod common;
 use common::fixture::TmpDir;
-use common::pty::{Pty, Reaped};
+use common::pty::{Pty, Reaped, controlled_through};
 
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -344,9 +343,7 @@ fn an_interactive_app_gets_a_controlling_terminal_and_live_resize() {
 
     // Make sbx itself own the *outer* pty as its controlling terminal, faithfully reproducing
     // production: in a real run sbx holds the launching terminal (Warp's), so resizing that
-    // terminal delivers SIGWINCH to sbx *naturally* — no explicit signal. A `pre_exec` runs in the
-    // forked sbx (after its stdio is set to the slave, before exec): `setsid` starts a fresh
-    // session, then `ioctl(TIOCSCTTY)` claims fd 0's terminal as sbx's ctty. The cage's inner child
+    // terminal delivers SIGWINCH to sbx *naturally* — no explicit signal. The cage's inner child
     // later gets its own private ctty via `login_tty`, leaving sbx the outer pty's foreground group.
     let mut command = sbx();
     command
@@ -358,19 +355,7 @@ fn an_interactive_app_gets_a_controlling_terminal_and_live_resize() {
         .stdin(pty.stdio())
         .stdout(pty.stdio())
         .stderr(pty.stdio());
-    // SAFETY: `setsid` and `ioctl(TIOCSCTTY)` are async-signal-safe. The spawn has moved the slave
-    // onto the standard streams before `pre_exec` runs, so standard input is the slave.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    controlled_through(&mut command, libc::STDIN_FILENO);
     let child = Reaped(command.spawn().expect("spawn sbx app term"));
     pty.release_slave();
 

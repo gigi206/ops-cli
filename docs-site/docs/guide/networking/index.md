@@ -63,9 +63,9 @@ it.) On the host side of that socket sits
 an **`sbx`-owned MITM CONNECT proxy** that terminates TLS with a per-session,
 cage-only CA, checks each request against your resolved policy (host, port, path,
 method, regex), resolves DNS **host-side** (so the cage never sees a name to
-exfiltrate through), validates the upstream certificate against the system trust
-store, and only then relays the bytes. Deny-by-construction, filtered by an
-allowlist you author. The full evidence and the rejected alternative (Model P,
+exfiltrate through), validates the upstream certificate against the certificate
+authorities built into `sbx`, and only then relays the bytes. Deny-by-construction,
+filtered by an allowlist you author. The full evidence and the rejected alternative (Model P,
 pasta NAT) are in [Architecture](architecture).
 
 ---

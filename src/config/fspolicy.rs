@@ -246,63 +246,64 @@ pub(crate) fn matches_component(pattern: &str, name: &str) -> bool {
     glob_match(pattern.as_bytes(), name.as_bytes())
 }
 
-/// The matcher behind [`matches_component`], recursing on `*` with the standard backtrack, and
-/// **memoised** so that backtrack cannot be exponential.
+/// The matcher behind [`matches_component`]: one walk over `name`, going back to the last `*` met
+/// when what follows it does not match, so the work is bounded by `|pattern| × |name|` and nothing
+/// is allocated. `[fs]` is honoured from any layer, including a project nobody has approved, and a
+/// cloned repository can hold as many names of 255 bytes as it likes: a matcher that costs more
+/// than that product per name holds the launch.
 ///
 /// No wildcard consumes a `/`. The callers only ever pass single components, so today that changes
-/// no verdict — it is here because the function's name is a promise, and a later caller that hands
+/// no verdict: it is here because the function's name is a promise, and a later caller that hands
 /// it a whole path must not silently get a pattern matching across directories.
 ///
-/// The bare recursion re-explores the same state through different splits, and the cost is not
-/// theoretical: measured on this function, `*a*a*a*a*a*a*a*ab` against forty `a`s took **4.1 s**,
-/// and each further star multiplies it, against a component name the kernel lets run to 255 bytes.
-/// `[fs]` is honoured from any layer, including a project nobody has approved, so a cloned
-/// repository could hold the launch that way. The scan added beside it does not have the defect
-/// (one `RegexSet`, one pass), which is what makes the shape here worth naming rather than only
-/// fixing.
-///
-/// Because every branch recurses on a **suffix** of both inputs, a state is identified exactly by
-/// the two remaining lengths, and every edge shortens the pattern — so the walk is a DAG and a
-/// state already explored can only be re-entered with the same answer. Marking it on entry is
-/// therefore sound, and bounds the work at `|pattern| × |name|`. The memo is allocated only when
-/// the pattern holds two `*` or more: with fewer, no state is ever reachable twice, and the common
-/// mask pays nothing.
+/// Going back to the last `*` alone is enough. What lies between two `*` is matched at the first
+/// place it fits, and a later place would only leave the next `*` less of the name. A `/` does not
+/// change that: only a literal `/` of the pattern matches one, so where the pattern holds one
+/// between two `*`, there is a single place it can stand.
 fn glob_match(pattern: &[u8], name: &[u8]) -> bool {
-    let mut memo = (pattern.iter().filter(|&&c| c == b'*').count() >= 2)
-        .then(std::collections::HashSet::<(usize, usize)>::new);
-    glob_walk(pattern, name, &mut memo)
+    // A `[` past the last `]` closes nowhere, and is known for a literal without a look at the
+    // rest of the pattern each time the walk comes back to it.
+    let last_close = pattern.iter().rposition(|&c| c == b']').unwrap_or(0);
+    let (mut p, mut n) = (0, 0);
+    // Where the pattern goes on after the last `*`, and how far into the name that `*` reaches.
+    let mut star: Option<(usize, usize)> = None;
+    while let Some(&c) = name.get(n) {
+        #[cfg(test)]
+        tests::GLOB_TURNS.set(tests::GLOB_TURNS.get() + 1);
+        if pattern.get(p) == Some(&b'*') {
+            p += 1;
+            star = Some((p, n));
+            continue;
+        }
+        if let Some(used) = glob_byte(&pattern[p..], c, p < last_close) {
+            p += used;
+            n += 1;
+            continue;
+        }
+        match star {
+            Some((after, reach)) if name[reach] != b'/' => {
+                p = after;
+                n = reach + 1;
+                star = Some((after, n));
+            }
+            _ => return false,
+        }
+    }
+    pattern[p..].iter().all(|&c| c == b'*')
 }
 
-fn glob_walk(
-    pattern: &[u8],
-    name: &[u8],
-    memo: &mut Option<std::collections::HashSet<(usize, usize)>>,
-) -> bool {
-    if let Some(seen) = memo.as_mut()
-        && !seen.insert((pattern.len(), name.len()))
-    {
-        return false;
-    }
-    match pattern.first() {
-        None => name.is_empty(),
-        Some(b'*') => {
-            // The empty match first, then one more consumed byte each time, stopping at a `/`.
-            let stop = name.iter().position(|&c| c == b'/').unwrap_or(name.len());
-            (0..=stop).any(|skip| glob_walk(&pattern[1..], &name[skip..], memo))
-        }
-        Some(b'?') => {
-            matches!(name.first(), Some(&c) if c != b'/')
-                && glob_walk(&pattern[1..], &name[1..], memo)
-        }
-        Some(b'[') => match (name.first(), class_end(pattern)) {
-            (Some(&c), Some(end)) if c != b'/' => {
-                class_matches(&pattern[1..end], c)
-                    && glob_walk(&pattern[end + 1..], &name[1..], memo)
-            }
-            // An unterminated `[` is a literal `[`, as a shell treats it.
-            _ => name.first() == Some(&b'[') && glob_walk(&pattern[1..], &name[1..], memo),
-        },
-        Some(&c) => name.first() == Some(&c) && glob_walk(&pattern[1..], &name[1..], memo),
+/// How many bytes of `pattern`, which does not open with a `*`, match the one byte `c` of a name,
+/// or `None` when they do not. `may_close` is whether a `]` stands further on in the pattern.
+fn glob_byte(pattern: &[u8], c: u8, may_close: bool) -> Option<usize> {
+    let end = match pattern.first()? {
+        b'?' => return (c != b'/').then_some(1),
+        b'[' if c != b'/' && may_close => class_end(pattern),
+        _ => None,
+    };
+    match end {
+        Some(end) => class_matches(&pattern[1..end], c).then_some(end + 1),
+        // An unterminated `[` is a literal `[`, as a shell treats it.
+        None => (pattern.first() == Some(&c)).then_some(1),
     }
 }
 
@@ -503,34 +504,97 @@ mod tests {
         assert_eq!(neither.scan_max_kb, None);
     }
 
-    /// matcher used to backtrack exponentially: measured on this very function before the memo,
-    /// `*a*a*a*a*a*a*a*ab` against forty `a`s took **4.1 s**, and every added star multiplies that
-    /// against a name the kernel lets run to 255 bytes. The bound here is deliberately loose (a
-    /// second, where the defect needed four) so the test measures the blow-up and not the machine.
+    thread_local! {
+        /// How many turns [`glob_match`] has taken on this thread.
+        pub(super) static GLOB_TURNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// `[fs]` takes a pattern from any layer, an unapproved project's included, against names the
+    /// project chose too: whatever the two hold, the walk takes at most two turns per byte of the
+    /// pattern and byte of the name. Counted rather than timed, so the test measures the matcher
+    /// and not the machine.
     #[test]
-    fn a_pattern_full_of_stars_cannot_hold_the_launch() {
-        for stars in [8usize, 12, 16] {
-            let pattern = format!("{}b", "*a".repeat(stars));
-            let name = "a".repeat(60);
-            let started = std::time::Instant::now();
+    fn a_pattern_costs_at_most_its_length_times_the_names() {
+        let name = "a".repeat(251);
+        let brackets = "[".repeat(251);
+        for (pattern, name) in [
+            (format!("{}b", "*a".repeat(100)), &name),
+            (format!("*{}b", "a".repeat(200)), &name),
+            (format!("{}b", "*".repeat(200)), &name),
+            (format!("{}b", "*?".repeat(100)), &name),
+            (format!("{}b", "*[ab]".repeat(40)), &name),
+            (format!("*{}b", "[".repeat(200)), &brackets),
+        ] {
+            GLOB_TURNS.set(0);
+            assert!(!matches_component(&pattern, name), "{pattern}");
+            let turns = GLOB_TURNS.get();
             assert!(
-                !matches_component(&pattern, &name),
-                "the verdict itself must not change: {pattern} matches nothing here"
-            );
-            let took = started.elapsed();
-            assert!(
-                took < std::time::Duration::from_secs(1),
-                "{stars} stars against {} bytes took {took:?} — the backtrack is exponential again",
+                turns <= 2 * pattern.len() * name.len(),
+                "{turns} turns for {} bytes of pattern against {} of name: {pattern}",
+                pattern.len(),
                 name.len()
             );
         }
-        // The grammar is untouched by the memo, on the shapes that make a state reachable twice.
-        assert!(matches_component("*a*a*b", "aaaab"));
-        assert!(matches_component("*.log", "server.log"));
-        assert!(
-            !matches_component("a*c", "a/c") && !matches_component("*", "a/b"),
-            "no wildcard consumes a separator (the literal `/` of a pattern still does)"
-        );
+    }
+
+    /// Every pattern of up to five of the grammar's bytes against every name of up to four gives
+    /// the verdict of the grammar written as its definition, one way of matching each `*` after
+    /// another: a run that reaches no `/`, a class, an unterminated `[` read as itself.
+    #[test]
+    fn a_pattern_matches_what_the_grammar_says_for_every_short_pattern_and_name() {
+        fn defined(pattern: &[u8], name: &[u8]) -> bool {
+            let Some(&first) = pattern.first() else {
+                return name.is_empty();
+            };
+            if first == b'*' {
+                let stop = name.iter().position(|&c| c == b'/').unwrap_or(name.len());
+                return (0..=stop).any(|skip| defined(&pattern[1..], &name[skip..]));
+            }
+            let Some(&c) = name.first() else {
+                return false;
+            };
+            let used = match first {
+                b'?' if c != b'/' => 1,
+                b'?' => return false,
+                b'[' => match class_end(pattern) {
+                    Some(end) if c != b'/' => {
+                        if !class_matches(&pattern[1..end], c) {
+                            return false;
+                        }
+                        end + 1
+                    }
+                    _ if c == b'[' => 1,
+                    _ => return false,
+                },
+                _ if first == c => 1,
+                _ => return false,
+            };
+            defined(&pattern[used..], &name[1..])
+        }
+        fn words(alphabet: &[u8], longest: usize) -> Vec<Vec<u8>> {
+            let mut out = vec![Vec::new()];
+            let mut last = out.clone();
+            for _ in 0..longest {
+                last = last
+                    .iter()
+                    .flat_map(|word| alphabet.iter().map(|&c| [&word[..], &[c]].concat()))
+                    .collect();
+                out.extend_from_slice(&last);
+            }
+            out
+        }
+        let names = words(b"a/[]", 4);
+        for pattern in words(b"a*?/[]", 5) {
+            for name in &names {
+                assert_eq!(
+                    glob_match(&pattern, name),
+                    defined(&pattern, name),
+                    "`{}` against `{}`",
+                    pattern.escape_ascii(),
+                    name.escape_ascii()
+                );
+            }
+        }
     }
 
     /// A control byte in an entry is refused, not carried into the diagnostic that names it.

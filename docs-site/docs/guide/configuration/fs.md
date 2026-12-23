@@ -73,9 +73,23 @@ the file it protects for the whole session, for your own tools afterwards, and a
 launch, which resolves `[fs]` again by that path. The directories stay writable inside;
 renaming or removing one of them fails with `EBUSY`, and a `rename` across one's boundary fails
 with `EXDEV`, which `mv` answers by copying instead. Each held directory is a mount, and counts
-toward the same ceiling as the masks. This holds when you launch from your home as well, where
+toward the same ceiling as the masks. The directories above the project are held too when a
+read-write [bind](binds#layering-with-the-structural-mounts) contains it, outside that ceiling. This holds when you launch from your home as well, where
 `sbx` [pins its own directories](../concepts/security-model#the-control-plane-is-pinned) under
 `.config` and `.local`: those pins are laid around the masks, never over them.
+
+A **symbolic link** is the exception. An entry that names one, or a path through one, masks what the
+link leads to, and nothing holds the link itself: the cage can put another file in its place. The
+launch warns about each such entry, and names the path the link leads to:
+
+- For `deny`, that path stays closed for the session, and the next launch would close the
+  replacement and leave it open. Add the path to `deny` as well, and it is closed whatever becomes
+  of the link. The name the link has can still be given to another file, which your own tools would
+  read.
+- For `readonly`, your own tools and the next launch would read the replacement under that name.
+  Put the file itself there instead of a link.
+
+A link inside a directory that an entry closes or protects cannot be replaced, and earns no warning.
 
 ### Entries that overlap
 
@@ -128,7 +142,13 @@ repository has its own, and each one the cage writes is held ([other work
 trees](#where-the-cage-writes)). The value
 is read from your host's own `git` at launch, so an include file or your global config counts;
 a directory the cage does not write is left alone, and with no `git` on the host there is
-nothing to ask and no hook to run. A launch asks your `git` a few questions about each
+nothing to ask and no hook to run. Each value an included file sets is held beside the one in
+force, whether or not the condition of its `includeIf` holds today, since the cage could check
+out the branch that has your `git` run hooks from there; and so is a value marked
+`:(optional)`, which counts for `git` as soon as the directory exists. While that directory is
+absent your `git` runs the hooks in `.git/hooks`, and creating it to hold it would silence them, so
+a launch that finds one there **refuses** instead: create the directory with the hooks you want, or
+remove the setting. A launch asks your `git` a few questions about each
 repository it protects, the project's and each submodule's. One left without an answer for
 10 seconds stops git and **refuses** the launch, naming the question, since a FIFO among the
 files the configuration includes, which the cage can plant in a repository it made, would hold
@@ -137,7 +157,7 @@ on, waiting 60 seconds at most for all the answers together: past that it **refu
 saying that git was slow rather than held. A question your `git`
 cannot answer **refuses** the launch as well, naming it: a configuration file it cannot
 parse, a `~user/` path naming no user, or a `git` older than 2.18, which lacks the `--type`
-option the questions use. A hooks directory that does not exist yet is **created
+option some of the questions use. A hooks directory that does not exist yet is **created
 empty at launch** and then protected, which is what `git init` makes: otherwise the cage could
 create it and fill it. It is made one component at a time, and a symbolic link found on the
 way refuses the launch rather than being followed. A `core.hooksPath` that names a **file**
@@ -149,7 +169,8 @@ A file the configuration **includes** is configuration too: an `include.path` or
 global config, or from an included file) makes that file read-only as well, whether or not the
 condition holds today, and so are the files it includes in turn, at every level git follows:
 the cage writes `HEAD`, so it decides an `onbranch:` condition. The list is the one your host's
-`git` reports, paths read as it reads them (`~/`, `~user/`, `%(prefix)/`). An include that names
+`git` reports, paths read as it reads them (`~/`, `~user/`, `%(prefix)/`; it takes an
+`:(optional)` there for a part of the name). An include that names
 such a file that does not exist **refuses the launch**, naming the file: the cage could create
 it and git would read it, and sbx does not write a configuration file into your tree. Create
 it (empty is enough), remove the include, or set `git_writable`. sbx follows no more than 256
@@ -198,8 +219,9 @@ exited, and names a `.git/commondir`, a `config.worktree`, a submodule's reposit
 worktree that appeared during the session, or a link where the launch refuses one, before your
 own git reads them; the next launch
 refuses on a `.git/commondir` too. Check what it names and remove it. To be there when the
-cage exits, sbx stays its parent whenever `.git` is protected or the project has no repository
-(below), which the default network posture already does. A detached session writes the warning
+cage exits, sbx stays its parent whenever `.git` is protected, and whenever the project's root
+holds no repository or one sbx does not hold (both below), which the default network posture
+already does. A detached session writes the warning
 to its log, and a session whose `sbx` is killed along with its terminal cannot write it at all:
 the next launch is then what catches a `.git/commondir`.
 
@@ -213,28 +235,63 @@ repository once the cage has exited, as it names a `.git/commondir`; nothing ref
 launch, since a repository you create there yourself looks the same. Run sbx from the root of
 the repository to have its files held.
 
+A project whose **root is itself a git directory**, a bare repository or the inside of a `.git`,
+is not held either. sbx goes by the shape, a `HEAD` beside `objects` and `refs` or beside a
+`commondir`, which a directory your git does not read as a repository can have too, so it
+neither refuses the launch nor creates anything there: it warns, and once the cage has exited it
+names the `config`, `config.worktree`, `commondir`, hooks, and todo list or merge strategy of a
+stopped operation that changed during the session, and a `.git` the cage left there, which your
+git would read first. A file the cage removed or moved away is not named. To have a bare repository's files held, run sbx from a work tree of it
+(`git worktree add`), or name them yourself:
+
+```toml
+[fs]
+readonly = ["config", "hooks/"]
+```
+
+Both must exist, and then the warning is not printed. A directory `core.hooksPath` names inside
+the repository needs an entry of its own.
+
 The same holds, in any project, for a **repository below the root** that is no submodule: one
 the cage leaves in a subdirectory, a `.git` or a bare repository (the directory a `commondir`
 names is compared with it), and one already there that the
 index does not name, an ignored clone or an untracked one. A git command run from inside that
-subdirectory reads it, and sbx holds none of its files: that would take a walk of the whole
-tree and a few mounts per repository at every launch, and a launch from a directory holding
-many repositories would reach the mount ceiling. Once the cage has exited, sbx walks the project
+subdirectory reads it, and sbx holds none of its files: that would take a few mounts per
+repository at every launch, and a launch from a directory holding many repositories would reach
+the mount ceiling. Once the cage has exited, sbx walks the project
 instead and names each such repository whose configuration, `config.worktree`, `commondir`,
-hooks directory or hooks, or stopped rebase's todo list changed during the session, or that
-appeared then, and a `.git` file that was repointed. It compares ctimes, which the cage cannot
+hooks directory or hooks, or the todo list or merge strategy of a stopped operation changed
+during the session, or that appeared then, and a `.git` file that was repointed. It compares ctimes, which the cage cannot
 set back, against a file it created at the project's root at launch, so the time is the file
 system's own, a network server's included. Working in such a repository, committing or running
 `git status` there, changes none of these and is not named. What a repository's configuration
 names elsewhere, an included file or a `core.hooksPath` outside its git directory, is not
 followed.
 
-The walk stops after 250,000 directories or 3 seconds, and says so: a launch from your home
-directory reaches that bound. It skips a directory tagged as a cache before the session, by the
-`CACHEDIR.TAG` of the Cache Directory Tagging convention (cargo's `target/`, pytest's and
-ruff's caches), which keeps a Rust project's walk to a few tens of milliseconds; a tag the cage
-writes during the session is not honored, and a repository placed inside a directory tagged
-before is not looked for. For a bare repository, your own git can refuse it outright:
+A repository moved as it is keeps its files' ctimes, so sbx walks the project at launch too,
+before the cage runs, and notes which files, by device and inode, git reads in each repository
+there. The end of the session names a repository that is not the one it found at that path: one
+moved there by its `.git` or with a directory above it, one put in the place of another, a
+directory that lacked only a `HEAD` and was given one, or a stopped rebase moved into a
+repository that was there. A directory you had renamed during the session is named the same way
+when it holds a repository; one moved out of the project, or removed, is not. The walk at
+launch lasts 500 milliseconds at most. A repository it did not reach, as from a home directory, in
+a directory it could not list or in a cache it had no time to finish, is judged by ctimes alone,
+and the end of the session says that it had not looked at it.
+
+The walk goes below a bare repository too, and stops at a `.git`. It ends after 250,000
+directories or 3 seconds, and says so: a launch from your home directory reaches that bound. It
+says as well when it could not list a directory whose permissions the cage took away. An empty
+`.git` file, which git refuses to run beside, is not named.
+
+A directory tagged as a cache, by the `CACHEDIR.TAG` of the Cache Directory Tagging convention
+(cargo's `target/`, a virtual environment uv made, pytest's and ruff's caches), is walked after all
+the others, so that a large one keeps no repository among your sources from being found, and for
+100 milliseconds at most at launch. The end of the session names a cache it had no time to finish,
+where a repository the cage planted may not be named. A tag the cage writes during the session, or
+moves in with the directory it tags, is not honored.
+
+For a bare repository, your own git can refuse it outright:
 `git config --global safe.bareRepository explicit` has git read a bare repository only when
 named with `--git-dir`, which the cage cannot turn off from the repository's configuration,
 while submodules and worktrees keep working.
@@ -277,7 +334,13 @@ index it cannot read in full refuses the launch, whether or not the repository s
 submodules, since a gitlink needs no `.gitmodules`: one past its size bound of 64 MiB, some
 650,000 tracked files, which your git still reads, one whose paths together spell more than
 sixteen times its size or one of them more than 4096 bytes, which a version-4 index the cage
-writes can do in a few MiB, or a split index whose shared index is missing. So does a link where a submodule's `.git` is looked for. Holding a submodule's configuration costs what holding `.git/config` costs:
+writes can do in a few MiB, or a split index whose shared index is missing. A sparse index
+refuses too, since a directory it keeps in place of its files can hide a submodule: if you turned
+it on yourself, `git sparse-checkout reapply --no-sparse-index` writes it in full, and the sparse
+checkout stays. So does an index the cage wrote for your git to read other entries from than those that follow one
+another in it, or a submodule named by a path git never writes, absolute or with a `..`. So does
+a link where a submodule's `.git` is looked for, or anything there that is neither a directory nor a
+file, which the cage could replace with a repository. Holding a submodule's configuration costs what holding `.git/config` costs:
 `git submodule update` rewrites the submodule's configuration every time it runs and is
 refused, as are `git submodule sync`, `git config` and `git remote add` inside a submodule, and
 `git mv` or `git rm` of a submodule's directory, which is held in place. The commits, branches
@@ -297,7 +360,9 @@ from the cage was already refused, since it writes `.git/config`. The same holds
 Each submodule adds a few mounts to the ceiling `[fs]` counts, so a superproject with many of
 them can reach it; the refusal says so. sbx also looks at no more than 256 submodules whose
 directory holds a `.git`, nested ones included, and refuses the launch past that, even where a
-directory `[fs]` closes already covers their files and they cost no mount. What no mount can hold is a repository that appears
+directory `[fs]` closes already covers their files and they cost no mount. Finding them
+costs a look at every submodule the indexes name, checked out or not, and past 20,000 of those,
+all the indexes counted together, the launch is refused as well. What no mount can hold is a repository that appears
 during the session in a gitlink's directory: one the cage creates there, or adds to the index,
 is read by your next `git status` in the superproject. sbx names it once the cage has exited,
 as it names a `.git/commondir`, and so does an index the cage leaves in a form sbx cannot read
@@ -312,6 +377,12 @@ during the session once the cage has exited, and every launch warns while it hol
 project's repository, its worktrees and its submodules. Check them with `git rebase
 --edit-todo` before you continue such a rebase outside the cage. A cherry-pick or a revert that
 stops keeps a list of its own, where git refuses any command but its own.
+
+A rebase and a cherry-pick also keep the **merge strategy** they were started with, in
+`.git/rebase-merge/strategy` or `.git/sequencer/opts`, and continuing one runs the program
+`git-merge-<strategy>` for one git does not have, a name with a `/` leading to a file of your work
+tree. sbx names a strategy that is not one of git's the same way: at launch while it is there, and
+once the cage has exited when it was written during the session.
 
 **What this does not close: the hooks a project already has run its code.** The protection
 closes the hooks git would run without a trace: an untracked script in the hooks directory, a
@@ -623,7 +694,7 @@ shape to name. A pipe, a device and a socket are each served or replied to on th
 path that is not there is answered with the same error the cage would have received, rather than
 being looked up a second time once something has been moved into place behind it.
 
-Two gaps are left, and the second one **is** a shape a cage can arrange.
+Three gaps are left, and the last two **are** shapes a cage can arrange.
 
 The first is a kernel older than 5.14, which does not offer the operation in the form `scan` needs;
 there `scan` behaves as it did before, swap included. (The `ADDFD` ioctl itself arrived in 5.9, but
@@ -638,12 +709,23 @@ it is chosen rather than suffered. Such a call asks the kernel for a **stricter*
 supervisor performed: the scan follows symlinks on purpose, since one that stopped at a link would
 be walked around with a single `ln -s`. Handing that descriptor to a caller that asked for
 `RESOLVE_NO_SYMLINKS` would silently remove the hardening that caller asked for, so `sbx` declines
-to serve the open and lets the real syscall run with the real `resolve` semantics. The verdict is
-unaffected, and a refusal still refuses: what returns is the second walk, and with it the swap
-window this section otherwise closes. A cage reaches it by choosing the form of its own system call,
-which needs no privilege and no race to arrange, and unlike the kernel fallback above it is not
-announced. The scan remains a backstop against a file whose content matches; it is not a guarantee
-about which file arrives when the cage asks in that form.
+to serve the open, one that creates its file included, and lets the real syscall run with the real
+`resolve` semantics. The verdict is unaffected, and a refusal still refuses: what returns is the
+second walk, and with it the swap window this section otherwise closes. A cage reaches it by
+choosing the form of its own system call, which needs no privilege and no race to arrange, and
+unlike the kernel fallback above it is not announced. The scan remains a backstop against a file
+whose content matches; it is not a guarantee about which file arrives when the cage asks in that
+form.
+
+The third is `/dev/tty`. That name is the terminal of **whoever opens it**, so an open the supervisor
+performed would hand the cage the terminal `sbx` was launched from: what you type there, and a way to
+write to it. `sbx` therefore leaves this one open to the cage's own system call, which reaches the
+cage's private terminal in an interactive session and fails with "no such device" where the cage has
+none. The second walk comes with it, as it does for a restricted `openat2`.
+
+A terminal named outright (`/dev/pts/<n>`) is served like any other device, except that an open
+`sbx` serves makes it nobody's controlling terminal. A program that starts a session of its own
+takes its terminal with `TIOCSCTTY`, as `login_tty(3)` does, rather than by opening it.
 
 **What it does not do.** A pattern only finds the shapes you wrote: a password that looks like
 ordinary prose is not one of them, and a scan is a backstop rather than a proof. Rewriting a file
@@ -660,7 +742,7 @@ is not affected.
 
 `[fs] deny` is **a reduction of exposure**, not a boundary of the same class as
 [`[network] deny`](network). Egress is fail-closed: what is not allowed does not pass.
-This is different, and it has three named holes:
+This is different, and it has four named holes:
 
 1. **A second hard link.** A mask covers a *path*, not an inode. If another name in the
    project points at the same file, the content is readable through it. `sbx` warns at
@@ -673,10 +755,16 @@ This is different, and it has three named holes:
    at launch; a file created afterwards matching a file pattern is not covered. A denied
    directory does not have this hole.
 3. **A path nobody listed.** There is no allowlist form: what you did not name is open.
+4. **What git already holds.** A mask closes the file in the work tree. If it was ever committed,
+   its content is in git's objects as well, and `git show HEAD:prod.key` in the cage prints it.
+   `sbx` warns at launch when git tracks a masked path, until that path has the `skip-worktree` flag
+   ([below](#git)). A path committed once and removed since is not tracked any more, and is not
+   warned about. Rotating the secret is what closes this one.
 
 The cage cannot open any of these itself: it cannot create a hard link across a mask, and
 it cannot write a file into a denied directory. They are ways the *host side* can leave a
-path open, which is why they are worth knowing rather than worth panicking about.
+path open, which is why they are worth knowing rather than worth panicking about. What it can do is
+replace a [symbolic link](#deny-and-readonly) an entry goes through, which the launch warns about.
 
 The [git protection](#read-only-without-an-entry-the-project-config-and-git) has a larger
 limit of its own, the hooks a project already has, which is described with it.
@@ -704,6 +792,10 @@ all.
 
 Masking a **gitignored** file (the usual case for a key or a `.env`) is completely
 transparent: `git status` is clean and commits work.
+
+A tracked file is also in the history, which the mask does not close: the agent can read what was
+committed of it with `git show`, whatever the mask does to the file, and the flag below does not change that ([what
+it does not cover](#what-it-does-not-cover)).
 
 If you do need to mask a tracked file, run this once in the project:
 

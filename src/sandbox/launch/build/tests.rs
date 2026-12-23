@@ -470,8 +470,27 @@ fn found_at<'m>(
     mounts.iter().rev().find(|m| path.starts_with(m.dest()))
 }
 
-/// The plan a launch lays for `fs_binds` and `pins` under a project at `home`: the project, the
-/// `[fs]` binds after it, and the pins that clear the masks laid in by [`binds::lay_pins`].
+/// Lay into `mounts`, in the order a launch does, the binds that close the `[fs]` `masks`, the
+/// control-plane `pins`, and the directories held in place: those above a mask, and the `parents`
+/// above the project and the config binds.
+fn lay_like_a_launch(
+    mounts: &mut Vec<crate::sandbox::spec::Mount>,
+    masks: &crate::sandbox::fsmask::Expanded,
+    fs_binds: &[binds::ExtraBind],
+    pins: Vec<binds::ExtraBind>,
+    parents: &[crate::config::Bind],
+) {
+    let closing = fs_binds.iter().filter(|b| !holds_above_a_mask(masks, b));
+    mounts.extend(closing.map(binds::ExtraBind::mount));
+    let pins = pins_clear_of_masks(pins, masks, fs_binds);
+    let unlaid = binds::lay_pins(mounts, &pins);
+    assert!(unlaid.is_empty(), "every pin has a cover: {unlaid:?}");
+    let _covered = binds::lay_pins(mounts, &parent_holds(parents, &pins, masks, fs_binds));
+}
+
+/// The plan a launch lays for `fs_binds` and `pins` under a project at `home`
+/// ([`lay_like_a_launch`]), the read-write ones among `fs_binds` being directories held above a
+/// mask.
 fn laid_under_home(
     home: &Path,
     fs_binds: &[binds::ExtraBind],
@@ -481,12 +500,12 @@ fn laid_under_home(
         src: home.to_path_buf(),
         dest: home.to_path_buf(),
     }];
-    mounts.extend(fs_binds.iter().map(binds::ExtraBind::mount));
-    let unlaid = binds::lay_pins(
-        &mut mounts,
-        &pins_clear_of_masks(pins, &crate::sandbox::fsmask::Expanded::default(), fs_binds),
-    );
-    assert!(unlaid.is_empty(), "every pin has a cover: {unlaid:?}");
+    let held = fs_binds.iter().filter(|b| b.writable);
+    let masks = crate::sandbox::fsmask::Expanded {
+        pins: held.map(|b| b.dest.clone()).collect(),
+        ..Default::default()
+    };
+    lay_like_a_launch(&mut mounts, &masks, fs_binds, pins, &[]);
     mounts
 }
 
@@ -678,12 +697,7 @@ fn a_control_plane_pin_above_an_fs_bind_leaves_it_in_place_inside_the_cage() {
             dest: home.clone(),
         },
     ];
-    mounts.extend(fs_binds.iter().map(binds::ExtraBind::mount));
-    let unlaid = binds::lay_pins(
-        &mut mounts,
-        &pins_clear_of_masks(pins, &expanded, &fs_binds),
-    );
-    assert!(unlaid.is_empty(), "every pin has a cover: {unlaid:?}");
+    lay_like_a_launch(&mut mounts, &expanded, &fs_binds, pins, &[]);
 
     let script = r#"cd "$1" || exit 9
 for f in .config/gh/hosts.yml .local/share/sbx/sub/secret; do
@@ -831,12 +845,7 @@ fn a_mount_beneath_a_pin_keeps_its_effect_inside_the_cage() {
             dest: home.join(".config/agent.sock"),
         },
     ];
-    mounts.extend(fs_binds.iter().map(binds::ExtraBind::mount));
-    let unlaid = binds::lay_pins(
-        &mut mounts,
-        &pins_clear_of_masks(pins, &expanded, &fs_binds),
-    );
-    assert!(unlaid.is_empty(), "every pin has a cover: {unlaid:?}");
+    lay_like_a_launch(&mut mounts, &expanded, &fs_binds, pins, &[]);
 
     let script = r#"P="$1"; H="$2"; cd /
 if mv "$P/.git" "$P/.git.moved" 2>&1; then echo ".git moved"; mv "$P/.git.moved" "$P/.git"; else echo ".git held"; fi
@@ -879,6 +888,188 @@ echo end"#;
             "expected `{line}`:\n{stdout}\n{stderr}"
         );
     }
+}
+
+/// The contract names a config bind unless a mount of this launch replaces it: the ssh client
+/// configuration is one only where a `tcp://` destination needs it, and a mask or a directory held
+/// above one is laid over a bind, not instead of it.
+#[test]
+fn the_contract_leaves_out_a_bind_this_launch_mounts_over() {
+    let read_only = |path: &str| crate::config::Bind {
+        path: path.into(),
+        writable: false,
+    };
+    let config = [
+        "/etc/asound.conf",
+        "/etc/ssh/ssh_config",
+        "/nix",
+        "/p/vendor",
+        "/w/ref",
+    ]
+    .map(read_only);
+    let extra = |dests: &[&str]| -> Vec<binds::ExtraBind> {
+        dests
+            .iter()
+            .map(|dest| binds::ExtraBind {
+                src: "/host/source".into(),
+                dest: dest.into(),
+                writable: false,
+            })
+            .collect()
+    };
+    let reaches = |host: &str| egress::ConnectOnly {
+        host: host.into(),
+        ports: vec![22],
+    };
+    let named = |extra_binds: &[binds::ExtraBind], connect_only: &[egress::ConnectOnly]| {
+        let dests = launch_dests(extra_binds, connect_only);
+        visible_binds(&config, Some(Path::new("/p")), &dests)
+            .into_iter()
+            .map(|b| b.path.display().to_string())
+            .collect::<Vec<_>>()
+    };
+    let laid = extra(&["/tmp/sbx-egress.sock", "/w", "/w/ref/.env"]);
+    assert_eq!(
+        named(&laid, &[]),
+        ["/etc/asound.conf", "/etc/ssh/ssh_config", "/w/ref"]
+    );
+    assert_eq!(
+        named(&laid, &[reaches("git.example.test")]),
+        ["/etc/asound.conf", "/w/ref"]
+    );
+    // A host the configuration cannot name has no file written for it.
+    assert_eq!(named(&laid, &[reaches("2001:db8::1")]).len(), 3);
+    assert_eq!(
+        named(&extra(&["/etc/asound.conf"]), &[]),
+        ["/etc/ssh/ssh_config", "/w/ref"]
+    );
+}
+
+/// Whatever a launch lays, each config bind the cage is told of is what it finds at that path, in
+/// its own mode: a directory held above a mask or above a bind is laid under the binds inside it.
+#[test]
+fn a_config_bind_is_what_the_cage_finds_at_its_path() {
+    let bind = |path: &str, writable: bool| crate::config::Bind {
+        path: path.into(),
+        writable,
+    };
+    let config = [
+        bind("/w", true),
+        bind("/w/main/ref", false),
+        bind("/w/main/.git/info", false),
+        bind("/w/a/b/keys", false),
+        bind("/w/a/b/keys/out", true),
+    ];
+    let project = bind("/p", true);
+    let masks = crate::sandbox::fsmask::Expanded {
+        pins: vec!["/w/main".into(), "/w/main/.git".into()],
+        ..Default::default()
+    };
+    let over_itself = |b: &crate::config::Bind| binds::ExtraBind {
+        src: b.path.clone(),
+        dest: b.path.clone(),
+        writable: b.writable,
+    };
+    let mask = binds::ExtraBind {
+        src: "/w/main/.git/config".into(),
+        dest: "/w/main/.git/config".into(),
+        writable: false,
+    };
+    let fs_binds: Vec<binds::ExtraBind> = masks
+        .pins
+        .iter()
+        .map(|dir| over_itself(&bind(dir.to_str().unwrap(), true)))
+        .chain([mask.clone()])
+        .collect();
+
+    let sources: Vec<crate::config::Bind> = config.iter().chain([&project]).cloned().collect();
+    let parents = crate::config::held_parents(&sources);
+    let mut mounts: Vec<_> = sources.iter().map(|b| over_itself(b).mount()).collect();
+    lay_like_a_launch(&mut mounts, &masks, &fs_binds, Vec::new(), &parents);
+
+    for b in &sources {
+        assert_eq!(
+            found_at(&mounts, &b.path),
+            Some(&over_itself(b).mount()),
+            "{} in {mounts:#?}",
+            b.path.display()
+        );
+    }
+    assert_eq!(found_at(&mounts, &mask.dest), Some(&mask.mount()));
+    for dir in ["/w/main", "/w/main/.git", "/w/a", "/w/a/b"] {
+        let held = over_itself(&bind(dir, true)).mount();
+        assert_eq!(found_at(&mounts, Path::new(dir)), Some(&held), "{dir}");
+    }
+}
+
+/// The directories above the project are laid right after the bind that holds them, under the
+/// project and its masks, each once: one the masks or the control plane hold already is not laid
+/// again, and one the cage finds under a mount of its own is left out without a refusal.
+#[test]
+fn the_directories_above_the_project_are_laid_under_it() {
+    use crate::sandbox::spec::Mount;
+    let host = |path: &str, writable: bool| binds::ExtraBind {
+        src: path.into(),
+        dest: path.into(),
+        writable,
+    };
+    let above: Vec<crate::config::Bind> = ["/w/a", "/w/a/b", "/w/a/b/c"]
+        .iter()
+        .map(|path| crate::config::Bind {
+            path: path.into(),
+            writable: true,
+        })
+        .collect();
+    let none = crate::sandbox::fsmask::Expanded::default();
+    let laid = |mounts: Vec<Mount>, holds: &[binds::ExtraBind]| {
+        crate::sandbox::spec::SandboxSpec::new(
+            "/w/a/b/c/proj".into(),
+            mounts,
+            Vec::new(),
+            crate::sandbox::spec::NetPolicy::Shared,
+            vec!["true".into()],
+        )
+        .expect("a spec")
+        .with_parents_held(holds)
+        .mounts()
+        .to_vec()
+    };
+    let holds = parent_holds(
+        &above,
+        &[host("/w/a", true)],
+        &none,
+        &[host("/w/a/b", true)],
+    );
+    assert_eq!(
+        holds,
+        [host("/w/a/b/c", true)],
+        "the others are held already"
+    );
+
+    let holds = parent_holds(&above, &[], &none, &[]);
+    let project = host("/w/a/b/c/proj", true).mount();
+    let mask = Mount::RoBind {
+        src: "/data/mask/file".into(),
+        dest: "/w/a/b/c/proj/.env".into(),
+    };
+    let mounts = vec![host("/w", true).mount(), project.clone(), mask.clone()];
+    assert_eq!(
+        laid(mounts, &holds),
+        [
+            host("/w", true).mount(),
+            host("/w/a", true).mount(),
+            host("/w/a/b", true).mount(),
+            host("/w/a/b/c", true).mount(),
+            project.clone(),
+            mask,
+        ]
+    );
+    let covered = vec![
+        host("/w", true).mount(),
+        Mount::Tmpfs { dest: "/w".into() },
+        project,
+    ];
+    assert_eq!(laid(covered.clone(), &holds), covered);
 }
 
 #[test]

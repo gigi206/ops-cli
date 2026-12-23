@@ -27,6 +27,9 @@
 //!   is not reported at all. This is a deliberate cost/coverage trade for v1 (those trees would flood
 //!   the feed and slow the launch); a configurable ignore-set is the follow-on. It is not a boundary —
 //!   the cage is — only an observation gap.
+//! - The watch stops [`DEPTH_MAX`] directories below the root, and at a path longer than
+//!   [`PATH_LEN_MAX`], which is surfaced with a one-time warning: what is written below is not
+//!   reported, and the depth is the agent's to choose.
 //! - A **directory renamed after start** keeps its pre-rename path in the watch map (move-cookie
 //!   pairing is deferred), so a subsequent write under it reports the *old* path prefix until that
 //!   directory is next re-walked. The event still fires; only its reported path can be stale.
@@ -66,6 +69,22 @@ use super::fs_control::{FsKind, FsRing};
 /// Reachable crate-wide so `docs_coverage` can assert the guide names every entry: a tree that stops
 /// being watched without its page saying so turns a written blind spot back into a silent one.
 pub(crate) const IGNORED_COMPONENTS: &[&str] = &[".git", "node_modules", "target", ".venv"];
+
+/// How many directories below the project's root the watch goes. Each directory is reached from the
+/// root again, a component at a time ([`Watcher::add_tree`]), so what one costs grows with its
+/// depth, and the depth is the cage's to choose: without a bound a chain of directories costs the
+/// square of its length, in the launch as in the watch thread.
+const DEPTH_MAX: usize = 128;
+
+/// The longest project-relative path of a directory the watch keeps, in bytes: the length past
+/// which the kernel takes no path whole. The watch map holds one path per directory.
+const PATH_LEN_MAX: usize = libc::PATH_MAX as usize;
+
+/// Whether the project-relative directory `rel` lies past what the watch covers ([`DEPTH_MAX`],
+/// [`PATH_LEN_MAX`]).
+fn too_deep(rel: &Path) -> bool {
+    rel.as_os_str().len() > PATH_LEN_MAX || rel.components().count() > DEPTH_MAX
+}
 
 /// The inotify event mask installed on every watched directory. `IN_ONLYDIR` makes an accidental
 /// `add_watch` on a non-directory fail closed; `IN_EXCL_UNLINK` drops events for an already-unlinked
@@ -153,14 +172,16 @@ impl Drop for FsWatcher {
 }
 
 /// One-time warning latches: a hit watch-descriptor limit (a subtree left unwatched), a kernel
-/// event-queue overflow (events dropped before the watcher drained them), and a directory that
-/// could not be watched or listed (its subtree left unobserved). Each is surfaced exactly
+/// event-queue overflow (events dropped before the watcher drained them), a directory that
+/// could not be watched or listed (its subtree left unobserved), and one too deep to be watched
+/// ([`too_deep`]). Each is surfaced exactly
 /// once, so a persistent condition does not spam the terminal or the detached session log — but is
 /// never hidden (silent truncation would read as "recorded everything").
 struct Warned {
     limit: AtomicBool,
     overflow: AtomicBool,
     unwatched: AtomicBool,
+    deep: AtomicBool,
 }
 
 impl Warned {
@@ -169,6 +190,7 @@ impl Warned {
             limit: AtomicBool::new(false),
             overflow: AtomicBool::new(false),
             unwatched: AtomicBool::new(false),
+            deep: AtomicBool::new(false),
         }
     }
 
@@ -192,6 +214,15 @@ impl Warned {
                  misses writes under it, and under any other directory this warning is not repeated \
                  for",
                 crate::diag::visible(&rel.to_string_lossy())
+            ));
+        }
+    }
+
+    fn warn_deep_once(&self) {
+        if !self.deep.swap(true, Ordering::Relaxed) {
+            crate::diag::warn(&format!(
+                "the project tree goes more than {DEPTH_MAX} directories deep, or to a path longer \
+                 than {PATH_LEN_MAX} bytes — `sbx fs logs` misses writes below that"
             ));
         }
     }
@@ -288,13 +319,18 @@ impl Watcher {
     /// race with a removal) and one that is a link or not a directory (`InvalidData`, the refusal
     /// the walk returns for either), whose appearance the parent's watch has already reported and
     /// below which there is nothing of the project. Anything else leaves a part of the tree
-    /// unobserved, and is warned about once.
+    /// unobserved, and is warned about once, as a directory too deep to be watched is
+    /// ([`too_deep`]).
     fn add_tree(&mut self, start: &Path, emit: bool) {
         let mut stack = vec![start.to_path_buf()];
         while let Some(dir) = stack.pop() {
             let Ok(rel) = dir.strip_prefix(&self.root) else {
                 continue;
             };
+            if too_deep(rel) {
+                self.warned.warn_deep_once();
+                continue;
+            }
             let silent = |e: &io::Error| {
                 matches!(
                     e.kind(),
@@ -819,6 +855,43 @@ mod tests {
             watched,
             [&root.join("late"), &root.join("late").join("deeper")]
         );
+    }
+
+    /// A chain of directories is watched down to a depth and a path length, and what is below is
+    /// warned about once rather than walked: each directory costs the walk of its whole path, and
+    /// the watch map keeps that path. The bound holds for the walk at start and for a directory an
+    /// event names, and a chain that ends at the bound is watched whole, with nothing to say.
+    #[test]
+    fn a_directory_too_deep_to_be_watched_is_warned_about() {
+        let long = "d".repeat(250);
+        for (name, watched) in [("d", DEPTH_MAX), (long.as_str(), PATH_LEN_MAX / (250 + 1))] {
+            let project = TmpDir::new();
+            let root = project.path().canonicalize().unwrap();
+            let chain = |levels: usize| (0..levels).map(|_| name).collect::<PathBuf>();
+            let grow = |at: usize| {
+                let held = super::super::cagedir::hold_beneath(&root, &chain(at)).unwrap();
+                std::fs::create_dir(through(held.as_fd()).join(name)).unwrap();
+            };
+            (0..watched).for_each(grow);
+            let ring = Arc::new(FsRing::new(100));
+            let mut watcher = bare_watcher(&root, &ring);
+            watcher.walk_root(false);
+            assert_eq!(
+                watcher.wd_paths.len(),
+                watched + 1,
+                "the root and the chain"
+            );
+            assert!(!watcher.warned.deep.load(Ordering::Relaxed));
+
+            (watched..watched + 3).for_each(grow);
+            for start in [watched, watched + 1] {
+                let mut watcher = bare_watcher(&root, &ring);
+                watcher.add_tree(&root.join(chain(start)), true);
+                assert_eq!(watcher.wd_paths.len(), usize::from(start == watched));
+                assert!(watcher.warned.deep.load(Ordering::Relaxed));
+                assert!(!watcher.warned.unwatched.load(Ordering::Relaxed));
+            }
+        }
     }
 
     /// inotify needs read access to a directory, which its owner can take away and still write in

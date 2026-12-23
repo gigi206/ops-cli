@@ -3,17 +3,19 @@
 //! The policy half lives in [`crate::notify`] and is pure. This is the I/O half — the piece that
 //! carries an announcement out of the process — and it is built around three constraints.
 //!
-//! **It never runs on the thread that refused.** An egress verdict is rendered inside a proxy
-//! connection's own thread, an exec verdict inside the seccomp supervisor's receive loop; both are on
-//! the critical path of a syscall or a request the cage is blocked on. So [`Notifier::block`] only
-//! hands the block to a bounded channel and returns: the refusal reaches the cage at once, and the
-//! announcement is composed, redacted and delivered on a dedicated thread. A notification daemon that
-//! hangs therefore cannot stall enforcement — the sink's worst case is a queue that fills.
+//! **It never runs on the thread that hands it a refusal.** An exec verdict is rendered inside the
+//! seccomp supervisor's receive loop, on the critical path of a syscall the cage is blocked on. An
+//! egress refusal is reported by the proxy, a process of its own, and reaches this one on the
+//! thread that applies every report ([`crate::sandbox::proxy::events`]): held up, that thread lets
+//! the proxy's queue fill, and the proxy then waits. So [`Notifier::block`] only hands the block to
+//! a bounded channel and returns, and the announcement is composed, redacted and delivered on a
+//! dedicated thread. A notification daemon that hangs therefore cannot stall enforcement — the
+//! sink's worst case is a queue that fills.
 //!
 //! **It is host-side, and adds nothing to the cage.** The supervisor is bwrap's parent: it holds the
 //! session bus address the cage never sees (`dbus = true` is a different mechanism entirely — a
-//! *private* in-cage bus). The side that decided the refusal is the side that announces it, so an
-//! agent can neither forge an "sbx blocked …" notification nor dismiss one that names it.
+//! *private* in-cage bus). It also words every announcement, a refusal the proxy reports included,
+//! so an agent can neither forge an "sbx blocked …" notification nor dismiss one that names it.
 //!
 //! **Everything it emits is redacted.** A block carries agent-chosen text — the host it asked for, the
 //! path it ran — which can carry an injected credential, and a desktop daemon may journal a
@@ -735,7 +737,7 @@ fn write_mark(path: &std::path::Path, bytes: &[u8]) -> Option<String> {
     // Both properties are [`super::atomicfile::write_atomic_if_changed`]'s: the temp sibling it renames
     // is named by pid, so two launches writing the mark at once cannot interleave into one file
     // (whichever renames last wins, and both wrote the same bytes).
-    super::atomicfile::write_atomic_if_changed(path, bytes).ok()?;
+    super::atomicfile::write_atomic_if_changed(path, bytes, None).ok()?;
     Some(named)
 }
 
@@ -1059,9 +1061,9 @@ impl Notifier {
     /// Announce a refusal — or decide, for free, that this one is not announced.
     ///
     /// Never blocks and never fails: the mode check is a comparison on a `Copy` policy (no lock), and
-    /// a full queue drops the block rather than making the refusing thread wait on a notification
-    /// daemon. Called from the proxy's connection threads and the exec supervisor, so both properties
-    /// are load-bearing rather than merely tidy.
+    /// a full queue drops the block rather than making the calling thread wait on a notification
+    /// daemon. Among its callers are the exec supervisor's receive loop and the thread that applies
+    /// the proxy's reports, so both properties are load-bearing rather than merely tidy.
     pub(crate) fn block(&self, block: Block) {
         if self.policy.mode_for(block.event) == crate::notify::NotifyMode::Off {
             return;
@@ -1631,10 +1633,9 @@ mod tests {
 
     #[test]
     fn teardown_finishes_even_while_a_sender_is_still_held() {
-        // The hang this guards: a refusal site keeps a live sender (a proxy connection thread that
-        // outlives the launch's drop point), so the channel never closes. Teardown must be bounded by
-        // the stop flag, not by drop order — a `sbx run` that will not exit is far worse than a
-        // missed toast.
+        // The hang this guards: a refusal site keeps a live sender past the launch's drop point, so
+        // the channel never closes. Teardown must be bounded by the stop flag, not by drop order —
+        // a `sbx run` that will not exit is far worse than a missed toast.
         let rec = Recorder {
             seen: Arc::new(Mutex::new(Vec::new())),
             ids: true,
