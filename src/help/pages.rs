@@ -1596,7 +1596,8 @@ pub(super) const PAGES: &[Page] = &[
             contents the page showed, and no others. A credential is written as the reference\n\
             that finds it, and its value is never read.\n\n\
             The sessions of the machine are listed there too, with what each runs, and can be\n\
-            stopped. What one does is followed as it happens, in the lines `sbx logs` shows.\n\n\
+            stopped. What one does is followed as it happens, in the lines `sbx logs` shows, and\n\
+            so is what a detached one prints, without its colours and cursor moves.\n\n\
             What a session waits for you to decide, a network request or a program under\n\
             `mode = \"ask\"`, is allowed or denied for once, for the session or for good. The last\n\
             answers for the session at once, then shows the rule that does so for later launches\n\

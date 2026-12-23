@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
 use super::http::Response;
-use super::{journal, live, reconcile, rules};
+use super::{journal, live, output, reconcile, rules};
 use crate::cli::config::LaunchRefusals;
 use crate::cli::trust::{Review, Shown, line_diff};
 use crate::config::manage::{self, ManageError};
@@ -356,6 +356,7 @@ pub(super) fn call(name: &str, body: &[u8], data_dir: Option<&Path>) -> Option<R
         "live" => sessions_dir(data_dir).and_then(live::now),
         "inside" => on_sessions(body, data_dir, live::inside),
         "journal" => on_sessions(body, data_dir, journal::since),
+        "output" => on_sessions(body, data_dir, output::past),
         "stop" => on_sessions(body, data_dir, live::stop),
         "answer" => on_sessions(body, data_dir, live::answer),
         _ => return None,

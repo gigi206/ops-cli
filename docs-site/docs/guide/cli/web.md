@@ -181,8 +181,7 @@ A session that was reached and did not say what it has waiting is named as such 
 the top bar says that it does not answer. It may be stopped or stuck, and it may have something
 waiting.
 
-The output of a [detached session](session#logs) is read from the terminal, and a session is
-started from there.
+A session is started from the terminal.
 
 ### Activity
 
@@ -198,12 +197,25 @@ the search keeps the lines that hold a text.
 
 - A session records only what its launch set up. What it does not record is listed under the lines,
   each with [what it needs](logs#a-feed-that-is-not-recording-says-so).
+- The files are those written in the project, [by any session that shares it](fs#logs).
 - The page keeps the latest 2000 lines and counts the earlier ones it leaves out. Events that
   happened faster than it reads them are counted where they are missing.
 - A session that does not answer is named, and asked again from where the page was.
 - When the session ends, the lines stay until you leave the page. A session that ran with
   [`[observe] record`](../configuration/observe) is still read afterwards by [`sbx logs`](logs),
   in the terminal.
+
+### Output
+
+**Read what it prints**, in a [detached session](session#logs), shows its output as it comes, with
+the same search and the same limit of lines. A long output opens on its end, and the page says that
+earlier output is not shown. A session started without `--detach` prints on its own terminal, and
+has no output here.
+
+The page shows text. Colours, cursor moves and window titles are left out, and a line the program
+writes again, such as a progress bar, is shown as it was written last. The screen of a full-screen
+program does not read well this way: [`sbx session logs`](session#logs) replays it in a terminal,
+with every byte as it was printed, and still reads the output of a session that has ended.
 
 ## Who can reach it
 

@@ -414,7 +414,7 @@ const LOG_CHUNK: u64 = 64 * 1024;
 /// That length is returned rather than asked for again later because a `--follow` resumes from it: a
 /// second `metadata` after this read would name a different end for a session still writing, and the
 /// bytes in between would be printed by nobody and followed by nobody.
-fn tail_bytes(path: &Path, want: u64) -> std::io::Result<(Vec<u8>, bool, u64)> {
+pub(crate) fn tail_bytes(path: &Path, want: u64) -> std::io::Result<(Vec<u8>, bool, u64)> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
@@ -467,7 +467,9 @@ fn tail_window(
 /// than either being truncated or buffered. A line longer than [`LOG_CHUNK`] cannot be a header, so
 /// the carry is dropped and the scan picks up at the next break — which keeps this pass bounded
 /// whatever the log holds.
-fn last_header_at(path: &Path) -> std::io::Result<(Option<sandbox::SessionHeader>, u64)> {
+pub(crate) fn last_header_at(
+    path: &Path,
+) -> std::io::Result<(Option<sandbox::SessionHeader>, u64)> {
     use std::io::Read as _;
     let mut file = std::fs::File::open(path)?;
     let mut chunk = vec![0u8; LOG_CHUNK as usize];
@@ -509,7 +511,7 @@ fn last_header_at(path: &Path) -> std::io::Result<(Option<sandbox::SessionHeader
 /// predecessor left. Taking everything after the *last* header is what keeps a listing honest:
 /// without it, a reused pid's log would present a dead session's output as this one's. A log with
 /// no header at all (written before headers existed) is returned whole — degraded, never wrong.
-fn last_session(log: &[u8]) -> (Option<sandbox::SessionHeader>, &[u8]) {
+pub(crate) fn last_session(log: &[u8]) -> (Option<sandbox::SessionHeader>, &[u8]) {
     let mut found: Option<(sandbox::SessionHeader, usize)> = None;
     let mut pos = 0usize;
     while pos < log.len() {

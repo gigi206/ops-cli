@@ -160,7 +160,8 @@ the same way on the first poll that cannot read it.
 Unchanged means unescaped. The colours, cursor moves and redraws an agent's interface is made of
 replay as it drew them, and so does any other control sequence the agent printed: your terminal
 acts on it exactly as it would have in a foreground session, where the agent writes to it directly.
-`sbx session logs <id> | cat -v` shows those sequences as text.
+`sbx session logs <id> | cat -v` shows those sequences as text, and the
+[web console](web#output) shows the output of a running session without them.
 
 Logs are keyed by PID and appended to, so a PID the kernel later reuses writes into the same
 file. A header line separates the sessions and only the most recent one is shown; pass `--all`

@@ -46,7 +46,7 @@ pub(super) fn silence(e: &io::Error) -> String {
 /// given the same pid.
 #[derive(Deserialize)]
 pub(super) struct OnSession {
-    pid: u32,
+    pub(super) pid: u32,
     start: String,
 }
 
