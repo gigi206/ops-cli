@@ -777,7 +777,9 @@ async fn relay(
     // path leaves for the same event (an allow whose status never arrives, and an `upstream-closed`
     // naming why).
     let mut send_req = send_req;
-    let (resp_fut, up_send_body) = match send_req.send_request(up_req, false) {
+    // A request its head ends is sent as one: the end of a message is part of it.
+    let request_ends = client_body.is_end_stream();
+    let (resp_fut, up_send_body) = match send_req.send_request(up_req, request_ends) {
         Ok(x) => x,
         Err(_) => {
             refuse_upstream(respond, ctx, host, port, method, path, "upstream-closed");
@@ -813,18 +815,24 @@ async fn relay(
     // simply an atomic nobody reads any more.
     let up_bytes = Arc::clone(&flow.up);
     let up_bound = capacity_bound.clone();
-    tokio::spawn(async move {
-        let _ = relay_body(
-            client_body,
-            up_send_body,
-            req_sink,
-            Some(trailer_rules),
-            up_bytes,
-            &up_bound,
-            "cage to upstream",
-        )
-        .await;
-    });
+    if request_ends {
+        if let Some(sink) = &req_sink {
+            sink.mark_source_ended();
+        }
+    } else {
+        tokio::spawn(async move {
+            let _ = relay_body(
+                client_body,
+                up_send_body,
+                req_sink,
+                Some(trailer_rules),
+                up_bytes,
+                &up_bound,
+                "cage to upstream",
+            )
+            .await;
+        });
+    }
 
     // Waited for without a deadline, and that is a limit rather than an oversight. An upstream that
     // takes the request and never answers holds this stream and its connection, and there is no
@@ -890,7 +898,12 @@ async fn relay(
     // From here the response head is committed; a mid-stream failure just ends the stream (no
     // second response can be sent). Relay the response body + trailers (gRPC status), masking a
     // reflected secret out of the DATA and trailers when the host is an injection target.
-    let client_send_body = match respond.send_response(head, false) {
+    //
+    // A response its head ends is sent as one. It is how a gRPC server answers a call it refuses at
+    // once, the status in the head and no message behind it, and a client given the same head with
+    // an empty DATA frame after it looks for the status in trailers that never come.
+    let response_ends = up_body.is_end_stream();
+    let client_send_body = match respond.send_response(head, response_ends) {
         Ok(s) => s,
         Err(_) => return,
     };
@@ -902,7 +915,9 @@ async fn relay(
         .as_ref()
         .filter(|c| c.keeps_body())
         .map(|c| c.response_sink());
-    if masks_reflection {
+    if response_ends {
+        // Nothing follows the head.
+    } else if masks_reflection {
         let _ = relay_body_redacting(
             up_body,
             client_send_body,
@@ -3023,6 +3038,8 @@ mod tests {
         body: Vec<u8>,
         /// the trailers that ended the request, empty when it ended otherwise
         trailers: Vec<(String, String)>,
+        /// whether the head ended the request
+        head_only: bool,
     }
 
     impl SeenRequest {
@@ -3079,6 +3096,8 @@ mod tests {
         headers: Vec<(String, String)>,
         body: Vec<u8>,
         trailers: Vec<(String, String)>,
+        /// whether the head ended the response
+        head_only: bool,
     }
 
     impl H2Answer {
@@ -3233,6 +3252,7 @@ mod tests {
                 .map(|p| p.as_str().to_string())
                 .unwrap_or_default(),
             headers: header_pairs(&parts.headers),
+            head_only: src.is_end_stream(),
             ..SeenRequest::default()
         };
         let mut ended = true;
@@ -3486,6 +3506,7 @@ mod tests {
                         send_body.send_trailers(t).unwrap();
                     }
                     let (parts, mut recv) = resp_fut.await.unwrap().into_parts();
+                    let head_only = recv.is_end_stream();
                     let mut data = Vec::new();
                     while let Some(chunk) = recv.data().await {
                         let chunk = chunk.unwrap();
@@ -3500,6 +3521,7 @@ mod tests {
                         headers: header_pairs(&parts.headers),
                         body: data,
                         trailers: trailers.as_ref().map(header_pairs).unwrap_or_default(),
+                        head_only,
                     });
                 }
                 driver.abort();
@@ -4525,6 +4547,44 @@ mod tests {
             trace.seen_one().header("authorization"),
             Some("Bearer topsecret")
         );
+    }
+
+    /// A message its head ends is relayed as one, both ways. A gRPC server refuses a call at once
+    /// with a head that carries the status and ends the stream; ended by an empty DATA frame
+    /// instead, the same head reaches a gRPC client as a response whose trailers are missing, and
+    /// the status it carries is never read. A message with a body keeps its head apart from its end.
+    #[test]
+    fn a_message_its_head_ends_is_relayed_as_one() {
+        for bare in [true, false] {
+            let trace = Arc::new(H2Trace::default());
+            let mut reply = UpstreamReply::grpc(if bare { "" } else { "PONG" });
+            if bare {
+                reply.headers.push(("grpc-status".into(), "5".into()));
+                reply.trailers.clear();
+            }
+            let (addr, upstream_ca) =
+                spawn_h2_upstream(1, vec![b"h2".to_vec()], reply, Arc::clone(&trace));
+            let (ctx, _stats, _log, _dir) = relaying_ctx(upstream_ca);
+            let answer = through_h2_proxy(
+                &ctx,
+                "grpc.test",
+                addr.port(),
+                grpc_request(&[]),
+                (!bare).then(|| b"PING".to_vec()),
+                &trace,
+            );
+            let status = if bare {
+                answer.header("grpc-status")
+            } else {
+                answer.trailer("grpc-status")
+            };
+            assert_eq!(status, Some(if bare { "5" } else { "0" }));
+            assert_eq!(
+                (trace.seen_one().head_only, answer.head_only),
+                (bare, bare),
+                "the request, then the response"
+            );
+        }
     }
 
     /// The header sbx names its own refusals by is dropped from what an upstream sends, in the head
