@@ -1678,7 +1678,18 @@ fn ask_host(socket: &Path, command: &str) -> io::Result<Vec<String>> {
 /// Ask a session's host-only socket a verb that only reads, and take its answer only once it is
 /// whole ([`super::reply`]): the lines before the closing `ok`, or a cut answer as an error.
 fn read_host(socket: &Path, command: &str) -> io::Result<Vec<String>> {
+    read_host_within(socket, command, PLANE_IO_TIMEOUT)
+}
+
+/// [`read_host`] with the session given `timeout` to answer.
+fn read_host_within(
+    socket: &Path,
+    command: &str,
+    timeout: std::time::Duration,
+) -> io::Result<Vec<String>> {
     let mut stream = connect_host(socket)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
     writeln!(stream, "{command}")?;
     stream.flush()?;
     super::reply::answer(BufReader::new(stream)).collect()
@@ -1723,11 +1734,21 @@ pub(crate) fn read_entries(
     socket: &Path,
     after: Option<u64>,
 ) -> io::Result<(Vec<LogEntry>, u64, u64)> {
+    read_entries_within(socket, after, PLANE_IO_TIMEOUT)
+}
+
+/// [`read_entries`] with the session given `timeout` to answer, for a caller that must not wait as
+/// long on a slow one.
+pub(crate) fn read_entries_within(
+    socket: &Path,
+    after: Option<u64>,
+    timeout: std::time::Duration,
+) -> io::Result<(Vec<LogEntry>, u64, u64)> {
     let command = match after {
         Some(cursor) => format!("LOG after={cursor}"),
         None => "LOG".to_string(),
     };
-    let lines = read_host(socket, &command)?;
+    let lines = read_host_within(socket, &command, timeout)?;
     let mut entries = Vec::new();
     let mut dropped = 0;
     let mut head = 0;

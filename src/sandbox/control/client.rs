@@ -279,7 +279,29 @@ pub(crate) fn read_log(
     with_capture: bool,
     follow: Option<Follow>,
 ) -> io::Result<LogSnapshot> {
-    let stream = connect(socket, Duration::from_secs(10))?;
+    read_log_within(
+        socket,
+        after,
+        after_amend,
+        include_muted,
+        with_capture,
+        follow,
+        Duration::from_secs(10),
+    )
+}
+
+/// [`read_log`] with the session given `timeout` to answer, for a caller that must not wait as long
+/// on a slow one.
+pub(crate) fn read_log_within(
+    socket: &Path,
+    after: Option<u64>,
+    after_amend: Option<u64>,
+    include_muted: bool,
+    with_capture: bool,
+    follow: Option<Follow>,
+    timeout: Duration,
+) -> io::Result<LogSnapshot> {
+    let stream = connect(socket, timeout)?;
     let mut cmd = String::from("LOG");
     if let Some(seq) = after {
         cmd.push_str(&format!(" after={seq}"));

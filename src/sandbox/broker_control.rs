@@ -117,9 +117,6 @@ impl super::lens::Event for BrokerEvent {
     }
 }
 
-/// The result of a `LOG` query over this lens. See [`super::lens::Snapshot`].
-pub(crate) type BrokerSnapshot = super::lens::Snapshot<BrokerEvent>;
-
 /// A bounded ring of one **session's** recent broker decisions, shared between every broker's
 /// per-connection threads and the control serve thread.
 ///
@@ -179,7 +176,7 @@ impl BrokerRing {
     /// where its detail is assembled and cleaned, and a `Deref` to it would open a second door,
     /// through which an event would arrive uncleaned.
     #[cfg(test)]
-    pub(crate) fn snapshot(&self, after: Option<u64>) -> BrokerSnapshot {
+    pub(crate) fn snapshot(&self, after: Option<u64>) -> super::lens::Snapshot<BrokerEvent> {
         self.0.snapshot(after)
     }
 }
@@ -200,12 +197,6 @@ pub(crate) fn broker_control_dir(data_dir: &Path) -> PathBuf {
 /// never a path inside any cage.
 pub(crate) fn broker_control_socket(data_dir: &Path, pid: u32) -> PathBuf {
     super::lens::control_socket(&broker_control_dir(data_dir), pid)
-}
-
-/// Query one session's broker decisions. A session whose socket is absent (no broker, or a dead
-/// launch) fails the connect, which the caller distinguishes from an empty log.
-pub(crate) fn read_broker_log(socket: &Path, after: Option<u64>) -> io::Result<BrokerSnapshot> {
-    super::lens::read_log(socket, after)
 }
 
 #[cfg(test)]

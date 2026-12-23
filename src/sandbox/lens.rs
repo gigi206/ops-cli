@@ -1052,7 +1052,17 @@ pub(super) fn connect(socket: &Path, timeout: Duration) -> io::Result<UnixStream
 ///
 /// The connect is bounded like every read after it ([`connect`]).
 pub(crate) fn read_log<E: Event>(socket: &Path, after: Option<u64>) -> io::Result<Snapshot<E>> {
-    let stream = connect(socket, IO_TIMEOUT)?;
+    read_log_within(socket, after, IO_TIMEOUT)
+}
+
+/// [`read_log`] with the session given `timeout` to answer, for a caller that must not wait as long
+/// on a slow one.
+pub(crate) fn read_log_within<E: Event>(
+    socket: &Path,
+    after: Option<u64>,
+    timeout: Duration,
+) -> io::Result<Snapshot<E>> {
+    let stream = connect(socket, timeout)?;
     let mut cmd = String::from("LOG");
     if let Some(seq) = after {
         cmd.push_str(&format!(" after={seq}"));
