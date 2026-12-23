@@ -18,7 +18,7 @@ use serde_json::{Value as Json, json};
 use super::api::{Answer, OnProject, project_dir, shown};
 use super::http::Response;
 use super::runs::{Asked, Kind, Runs, as_typed};
-use super::told::told_by;
+use super::told::{Form, told_by};
 use crate::cli::plugins::{Anchor, Ask, plugin_args};
 use crate::diag;
 
@@ -155,7 +155,8 @@ pub(super) fn detail(exe: &Path, args: &Detail) -> Answer {
 fn told_in(project: &Path, exe: &Path, line: &[&str]) -> Json {
     let mut command = Command::new(exe);
     command.args(line).current_dir(project);
-    told_by(command, &AtomicBool::new(false)).map_or(Json::Null, |told| told.document())
+    told_by(command, Form::Document, &AtomicBool::new(false))
+        .map_or(Json::Null, |told| told.document())
 }
 
 #[cfg(test)]

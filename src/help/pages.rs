@@ -415,9 +415,12 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["search"],
-        synopsis: "sbx search <query>",
+        synopsis: "sbx search <query> [--json]",
         summary: "discover the nix: tools a project can declare, via nixhub",
-        options: &[],
+        options: &[(
+            "--json",
+            "emit every match, and the versions of the package the query names, as a document",
+        )],
         details: "Queries nixhub for tools to declare. A fuzzy query lists matches; a query that\n\
             names a package exactly leads with that package's versions and the lines to\n\
             declare it in `[tools]` or `[packages]`. Host-side and read-only — it resolves\n\
@@ -1578,7 +1581,7 @@ pub(super) const PAGES: &[Page] = &[
     Page {
         path: &["web"],
         synopsis: "sbx web [--port <port>] [--no-open]",
-        summary: "configure sandboxes, start them, upgrade them, free the room they take, install plugins and answer what they ask, from a browser on this machine",
+        summary: "configure sandboxes, check what they allow, start them, upgrade them, free the room they take, install plugins and answer what they ask, from a browser on this machine",
         options: &[
             (
                 "--port <port>",
@@ -1594,7 +1597,12 @@ pub(super) const PAGES: &[Page] = &[
             written, comments kept, with what is refused and what the change grants, and it is\n\
             written when you save. A project's config is trusted as `sbx trust` does it: over\n\
             contents the page showed, and no others. A credential is written as the reference\n\
-            that finds it, and its value is never read.\n\n\
+            that finds it, and its value is never shown. A tool is found by name, as\n\
+            `sbx search` does it, and added to the packages.\n\n\
+            Before anything starts, the page answers what `sbx test`, `sbx secret check` and\n\
+            `sbx doctor` do: whether an address, a file or a program is allowed, whether the\n\
+            credentials are found, which reads them, and whether this machine can run a\n\
+            sandbox.\n\n\
             A command or an app is started there as a detached session of the project, which goes\n\
             on when the console stops. The sessions of the machine are listed, with what each\n\
             runs, and can be stopped. What one does is followed as it happens, in the lines\n\

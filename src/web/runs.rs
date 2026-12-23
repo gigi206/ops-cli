@@ -397,7 +397,8 @@ pub(super) mod tests {
             let tmp = TmpDir::new();
             std::fs::create_dir_all(tmp.path().join("shop")).unwrap();
             for verb in [
-                "run", "app", "upgrade", "gc", "projects", "store", "plugins",
+                "run", "app", "upgrade", "gc", "projects", "store", "plugins", "search", "test",
+                "secret", "doctor",
             ] {
                 std::fs::write(tmp.path().join("shop").join(verb), script).unwrap();
             }

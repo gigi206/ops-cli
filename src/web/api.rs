@@ -16,9 +16,10 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
+use super::checks::Checks;
 use super::http::Response;
+use super::reports::Reports;
 use super::runs::{Kind, Runs};
-use super::storage::Reports;
 use super::{clean, plugins, roll, start, storage};
 use super::{journal, live, output, reconcile, rules};
 use crate::cli::config::LaunchRefusals;
@@ -351,6 +352,7 @@ pub(super) struct State {
     exe: PathBuf,
     runs: Runs,
     reports: Reports,
+    checks: Checks,
 }
 
 impl State {
@@ -365,6 +367,7 @@ impl State {
             data_dir,
             runs: Runs::with(exe.clone()),
             reports: Reports::with(exe.clone()),
+            checks: Checks::with(&exe),
             exe,
         }
     }
@@ -373,7 +376,7 @@ impl State {
 /// Answer the call `name`, or `None` when there is none by that name.
 pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
     let data_dir = state.data_dir.as_deref();
-    let (runs, reports) = (&state.runs, &state.reports);
+    let (runs, reports, checks) = (&state.runs, &state.reports, &state.checks);
     let answer = match name {
         "overview" => read(body).and_then(|args| overview(&args, data_dir)),
         "document" => read(body).and_then(|args| document(&args)),
@@ -403,9 +406,12 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
         "roll" => read(body).and_then(|args| roll::roll(runs, &args)),
         "rolling" => read(body).and_then(|args| runs.follow(Kind::Roll, &args)),
         "storage" => held_dir(data_dir).and_then(storage::place),
-        "measure" => read(body).and_then(|args| reports.measure(&args)),
+        "measure" => read(body).and_then(|args| storage::measure(reports, &args)),
         "measured" => Ok(reports.told()),
         "unmeasure" => Ok(reports.stop()),
+        "ask" => read(body).and_then(|args| checks.ask(&args)),
+        "asked" => read(body).and_then(|args| checks.told(&args)),
+        "unask" => read(body).and_then(|args| checks.stop(&args)),
         "clean" => on_data(body, data_dir, |at, args| clean::clean(at, runs, args)),
         "cleaning" => read(body).and_then(|args| runs.follow(Kind::Clean, &args)),
         "plugins" => on_data(body, data_dir, |at, args| {

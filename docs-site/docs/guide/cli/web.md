@@ -1,5 +1,5 @@
 ---
-description: "The configuration, the upgrades, the storage, the plugins, the sessions and the requests that wait for an answer, from a browser on this machine."
+description: "The configuration, the checks, the upgrades, the storage, the plugins, the sessions and the requests that wait for an answer, from a browser on this machine."
 ---
 
 # `sbx web`
@@ -97,6 +97,18 @@ it:
 - a [closed file](../configuration/fs#opening-a-path-for-one-operation) it may read says which files
   the entry names. It opens only what the unreadable files of the project include.
 
+### Find a tool
+
+**Find a tool**, on the **Packages** page, looks a name up as [`sbx search`](search) does and lists the
+nix packages that carry it. **Add to the packages** puts the one you choose in the list, under its
+own name, and you save it like any other change. The version is the one the
+[`nixpkgs`](../configuration/nixpkgs) source in use has.
+
+One exact version is declared in the [`[tools]`](../configuration/tools) of the project's
+`mise.toml`, which the console does not edit: it gives you the line to write there.
+
+The name is sent to [nixhub](https://www.nixhub.io/) when you press **Search**, and not as you type.
+
 ## What it writes
 
 The file stands beside the forms. As you change a setting, it shows the lines the change adds and
@@ -108,7 +120,8 @@ refused, with the reason. A file that changed on disk since the page read it is 
 page offers to load it again.
 
 A credential is written as the [reference](../secrets/) that finds it, such as
-`env://GITHUB_TOKEN`. The console never reads its value.
+`env://GITHUB_TOKEN`. Its value is read when you ask whether it is [found](#credentials), and never
+shown.
 
 ## Trust
 
@@ -253,6 +266,32 @@ writes again, such as a progress bar, is shown as it was written last. The scree
 program does not read well this way: [`sbx session logs`](session#logs) replays it in a terminal,
 with every byte as it was printed, and still reads the output of a session that has ended.
 
+## Checks
+
+**Checks** answers before you start anything, for the project of the top bar or for one of its apps.
+Nothing is asked when the page opens. The answers are about the files as they are saved, so a change
+you did not save does not count, and the page says so.
+
+### Would it be allowed?
+
+Name an address, a file or a program, and the page says what a sandbox makes of it, with the rule
+that decides. It is what [`sbx test`](test) answers. No request is sent and no program is run.
+
+### Credentials
+
+**Look for all of them** tells which credentials are found where the settings say they are, as
+[`sbx secret check`](secret#check) does, and what happens without one that is not. **Try it** looks for
+one [reference](../secrets/resolvers) before you write it in the settings.
+
+A credential is really read for this, on this machine, as at the start of a session. A plugin can
+reach its service or ask you to unlock a vault, outside the page, and **Stop** gives up the wait. The
+value is neither shown nor kept. `env://` is looked for in the environment `sbx web` was run in.
+
+### This machine
+
+**Check this machine** runs [`sbx doctor`](doctor): what a sandbox needs from the machine, whether it
+is there, and what to do when it is not.
+
 ## Upgrades
 
 **Upgrades** runs [`sbx upgrade`](upgrade) for the project of the top bar: for the project and its
@@ -386,7 +425,7 @@ A loopback port is open to every program of the machine, so the console checks e
 
 Whoever has that session can change your configuration, approve a project, start a command in a
 sandbox, run an upgrade, install a plugin and remove what `sbx` keeps, logins included, as you can
-from a terminal.
+from a terminal. They can have your credentials read, and are told whether each is found, not its value.
 
 The page loads nothing from the network. A program that already runs as you, outside a sandbox, can
 write your configuration or answer a request without the console, and the console does not protect
@@ -402,6 +441,8 @@ user, root included, is refused.
   same answers and the same sessions, from the terminal.
 - [Run an agent in the background](../how-to/background-agent): the same, from the terminal.
 - [`sbx logs`](logs): what a session does, live or after it ended, from the terminal.
+- [`sbx test`](test), [`sbx secret check`](secret#check), [`sbx doctor`](doctor) and
+  [`sbx search`](search): the same questions, from the terminal.
 - [Upgrading toolchains](../housekeeping/upgrade): what each kind of package does on an upgrade.
 - [Garbage collection](../housekeeping/gc): what takes room, and which command frees it.
 - [`sbx plugins`](plugins): the same plugins and stores, from the terminal.

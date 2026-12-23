@@ -352,7 +352,7 @@ a.trust { text-decoration: none; }
 .verdict .grants .notable .risk { color: var(--stone-string); }
 .grants .what { overflow-wrap: anywhere; color: var(--ink); }
 .verdict .grants .what { color: var(--stone-ink); }
-.grants small { grid-column: 2; color: var(--muted); font-size: 0.87rem; }
+.grants small { grid-column: 2; color: var(--muted); font-size: 0.87rem; overflow-wrap: anywhere; }
 .verdict .grants small { color: var(--stone-muted); }
 
 /* Pages that are not forms. */
@@ -419,6 +419,30 @@ a.trust { text-decoration: none; }
 .offers small { color: var(--muted); }
 .offers p { margin: 0.1rem 0 0; }
 .row.more-of { margin-top: 0.8rem; }
+
+/* What sbx answers before anything starts. */
+.answer:not(:empty) { margin-top: 1rem; display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.5rem; }
+.answer .notice { margin-top: 0; }
+.answer .hint { margin-top: 0; }
+.choice + .fields { margin-top: 1.2rem; gap: 1.2rem; }
+.says { display: flex; align-items: center; gap: 0.55rem; }
+.says::before { content: ""; width: 0.6rem; height: 0.6rem; border-radius: 50%; background: var(--warn); flex: none; }
+.says[data-tone="let"]::before { background: var(--good); }
+.says[data-tone="refused"]::before { background: var(--deny); }
+.grants .good .risk { color: var(--good); font-weight: 600; }
+.grants .note { padding-left: 0.9rem; white-space: pre-wrap; }
+.tools-box form { display: grid; grid-template-columns: 1fr auto; align-items: center; border-bottom: 1px solid var(--line); padding: 0.35rem 0.7rem 0.35rem 0; }
+.tools-box form > input { border: 0; }
+.tools-box .answer { margin-top: 0; max-height: 58vh; overflow-y: auto; }
+.tools-box .answer > .row { padding: 0.9rem 1.1rem 0; }
+.tools-box .answer > .notice { margin: 0.9rem 1.1rem 0; }
+.tools-box .ask { padding: 1.1rem 1.1rem 0.4rem; }
+.tools-box .results { max-height: none; }
+.tools-box .results button { grid-template-columns: minmax(0, 1fr); }
+.tools-box .results span { overflow-wrap: anywhere; }
+.tools-box .more > summary { padding: 0.6rem 0; }
+.tools-box .others > summary { padding: 0.6rem 1.1rem; }
+.tools-box > .hint { padding: 0.7rem 1.1rem 0.9rem; }
 
 /* What a session does or prints, line by line: the page is as tall as the window, and the lines
    scroll. */

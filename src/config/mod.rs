@@ -99,7 +99,7 @@ use secrets::{
 pub(crate) use tasks::{check_value, is_env_name, is_param_name};
 // The trust gate folds the sops files a project names into its hash, and reads the names with the
 // same split a source is parsed with.
-pub(crate) use secrets::sops_ref_file;
+pub(crate) use secrets::{sops_ref_file, split_ref};
 // Leaf secret validators the (cross-cutting) config unit tests exercise directly; the resolution
 // engine reaches them only through `apply_secret_section`.
 #[cfg(test)]

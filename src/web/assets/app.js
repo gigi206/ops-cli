@@ -912,6 +912,7 @@ function readRoute() {
   const [, page, kind, name, section, field] = location.hash.split("/").map(decodeURIComponent);
   if (page === "activity") return { page, pid: Number(kind), start: name, view: section };
   if (page === "start" || page === "upgrade") return { page, app: kind };
+  if (page === "checks") return { page, about: kind, app: name };
   if (page !== "edit") return { page: page || "home" };
   const scope = name === "-" ? { kind } : { kind, name };
   return { page, scope, section: section || sectionsOf(scope)[0].id, field };
@@ -953,6 +954,7 @@ function drawMap() {
     h("section", {},
       link("#/", "Overview", route.page === "home"),
       link("#/trust", "Trust", route.page === "trust", overview.trust && overview.trust !== "trusted" && h("span", { class: "dot", title: "Waits for you" })),
+      link("#/checks", "Checks", route.page === "checks"),
       link("#/upgrade", "Upgrades", route.page === "upgrade", h("span", { class: "count", "data-live": "rolling" })),
       link("#/storage", "Storage", route.page === "storage", h("span", { class: "count", "data-live": "cleaning" }))),
     h("section", {}, h("h2", {}, "Running"),
@@ -1001,7 +1003,7 @@ async function drawPage() {
   marks = [];
   const page = $(".page");
   if (!page) return;
-  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, start: drawStart, upgrade: drawUpgrade, storage: drawStorage, plugins: drawPlugins, activity: () => (route.view === "output" ? drawOutput() : drawActivity()), requests: drawRequests, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
+  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, start: drawStart, upgrade: drawUpgrade, storage: drawStorage, checks: drawChecks, plugins: drawPlugins, activity: () => (route.view === "output" ? drawOutput() : drawActivity()), requests: drawRequests, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
   const turn = drawing;
   const content = await draw();
   // The person has gone to another page since, which this one must not take the place of.
@@ -1053,10 +1055,16 @@ function drawSection() {
     h("h1", {}, section.title),
     h("p", { class: "lead" }, section.summary),
     section.id === "plugins" && h("p", { class: "hint" }, "To install one or remove one, go to ", h("a", { href: "#/plugins" }, "Plugins"), "."),
+    leadToChecks(section.id),
     waits && h("div", { class: "notice waits" }, h("p", {}, draft.file.trust === "changed" ? "This project changed since you approved it: a launch stops until you approve it again." : "sbx sets aside most of what this project's file asks for until you approve it."), h("a", { class: "button", href: "#/trust" }, "Review it")),
     draft.asText !== undefined
       ? h("div", { class: "notice" }, h("p", {}, draft.file.value === null ? "The file does not read as TOML, so its settings cannot be shown. Correct its text on the right." : "You are editing the file as text."), draft.file.value !== null && h("button", { class: "button", type: "button", onclick: () => { if (leaveText(draft)) drawFile(); } }, "Back to the forms"))
-      : drawFields(type, slot, [], listed),
+      : [
+        section.id === "packages" && h("div", { class: "row section-title" },
+          h("button", { class: "button", type: "button", onclick: () => findTool(childSlot(slot, "packages")) }, "Find a tool…"),
+          h("p", { class: "hint" }, "Looks it up among the nix packages, and adds it to the list below.")),
+        drawFields(type, slot, [], listed),
+      ],
   ];
 }
 
@@ -1630,10 +1638,11 @@ const gap = (words, holds) => Object.assign(h("div", { class: "gap" }, words), {
 const unread = (why) => why && h("div", { class: "notice bad" }, h("p", {}, why));
 
 /** Ask for what is new of what `args` name, for as long as `log` is on the page and there is more to
- * come: `take` is given each answer, and says when it was the last. */
-function keepAsking(name, log, args, take, lost) {
+ * come: `take` is given each answer, and says when it was the last. What may come at once is asked
+ * for `soon` times without a pause to notice. */
+function keepAsking(name, log, args, take, lost, soon = 0) {
   const next = async () => {
-    let wait = 1000;
+    let wait = soon-- > 0 ? 100 : 1000;
     try {
       const answer = await call(name, args());
       if (!log.isConnected) return;
@@ -2070,6 +2079,264 @@ function drawLaunch(launch) {
     box.el, state, next);
 }
 
+// ---------------------------------------------------------------- asking before anything starts
+
+/** What was last asked, kept so that a question is changed and not typed again. */
+const asked = { app: undefined, about: "site", site: "", method: "GET", file: "", program: "", callers: "", reference: "" };
+
+/**
+ * The last question of a `kind`, and what comes of it in `box`: `waits` says what is waited for,
+ * `draw` is given what was told, and `fits` says whether the answer is still about what is on screen.
+ */
+function asker(kind, waits, draw, fits = () => true) {
+  const box = h("div", { class: "answer", role: "status" });
+  let last;
+  let turn = 0;
+  const show = () => {
+    if (last?.asking) return;
+    const answer = last?.answer;
+    box.replaceChildren(...(answer && fits(answer.of) ? [
+      unread(answer.unread),
+      answer.told && draw(answer.told, answer.of.asked),
+      answer.told && answer.said.length > 0 && h("div", { class: "notice waits" }, answer.said.map((line) => h("p", {}, coded(line)))),
+      answer.age >= 60 && h("p", { class: "hint" }, `Asked ${ago(answer.age)}.`),
+    ] : []).flat().filter(Boolean));
+  };
+  const take = (now) => {
+    const waited = last?.asking;
+    last = now;
+    if (!now.asking) show();
+    else if (!waited) {
+      const stop = h("button", { class: "quiet", type: "button", onclick: () => { stop.disabled = true; call("unask", { kind }).catch((e) => toast(e.message)); } }, "Stop");
+      box.replaceChildren(h("div", { class: "row" }, h("p", { class: "hint" }, waits), stop));
+    }
+    return !now.asking;
+  };
+  const follow = () => {
+    const mine = ++turn;
+    keepAsking("asked", box, () => ({ kind }), (now) => mine !== turn || take(now), (why) => { if (mine === turn) box.replaceChildren(unread(why)); }, 10);
+  };
+  return {
+    box, show,
+    /** Ask `of`, in the place of what was asked before. */
+    async ask(of) {
+      last = undefined;
+      try {
+        await call("ask", { project, of });
+        take({ asking: true });
+        follow();
+      } catch (e) {
+        turn += 1;
+        box.replaceChildren(unread(e.message));
+      }
+    },
+    /** Take up the last question where it is, on a page that opens. */
+    async resume() {
+      if (!take(await call("asked", { kind }))) setTimeout(follow);
+    },
+    /** Wait for nothing more. */
+    drop() {
+      turn += 1;
+      if (last?.asking) call("unask", { kind }).catch(() => {});
+    },
+  };
+}
+
+/** Where a page of settings leads to have what it sets checked. */
+function leadToChecks(section) {
+  const leads = {
+    network: ["site", "To ask whether an address would be let through, go to "],
+    files: ["file", "To ask whether a file is open to the sandbox, go to "],
+    programs: ["program", "To ask whether a program may run, go to "],
+    credentials: ["credentials", "To see whether they are found, go to "],
+  }[section];
+  if (!leads || ["bundle", "group"].includes(route.scope.kind)) return null;
+  const app = ["app", "here"].includes(route.scope.kind) ? `/${enc(route.scope.name)}` : "";
+  return h("p", { class: "hint" }, leads[1], h("a", { href: `#/checks/${leads[0]}${app}` }, "Checks"), ".");
+}
+
+/** What each verdict of `sbx test` comes to, by the word that begins its line. */
+const ANSWERS = {
+  "ALLOWED": ["let", "It is allowed"],
+  "SPLICED": ["let", "It is allowed, and not looked into"],
+  "OPEN": ["let", "No rule closes it"],
+  "READ-ONLY": ["asked", "It can be read, and not written"],
+  "WOULD ASK": ["asked", "It waits for your answer"],
+  "PARKED": ["asked", "It waits for your answer"],
+  "DENIED": ["refused", "It is refused"],
+  "NOT SPLICED": ["refused", "It gets no raw connection"],
+};
+
+function drawVerdictOf(lines) {
+  let headline;
+  const drawn = lines.map((line) => {
+    const word = Object.keys(ANSWERS).find((word) => new RegExp(`^\\s*${word}\\s`).test(line));
+    if (!word) return h("div", {}, line);
+    const [tone, says] = ANSWERS[word];
+    headline = h("h3", { class: "says", "data-tone": tone }, says);
+    const at = line.indexOf(word);
+    return h("div", { "data-tone": tone }, line.slice(0, at), h("b", {}, word), line.slice(at + word.length));
+  });
+  return [headline, h("div", { class: "diff journal printed", role: "group", "aria-label": "What sbx answers", tabindex: 0 }, drawn)];
+}
+
+/** Where a credential goes. */
+function goesTo({ kind, scope, to }) {
+  const [, task] = /^task (.*)$/s.exec(scope ?? "") ?? [];
+  if (kind === "wire") return `added to the requests to ${to}${task ? `, for the task ${task}` : ""}`;
+  if (kind === "task-env") return `given to the task ${task}`;
+  if (kind === "broker") return `used by the ${scope}`;
+  if (kind === "registry") return "for the registry of the base image";
+  return "";
+}
+
+function drawCredentials({ credentials }) {
+  if (!credentials.length) return h("p", { class: "help" }, "No credential is declared here.");
+  const found = credentials.filter(({ ok }) => ok).length;
+  const costs = ({ kind, optional, scope }) => (kind === "reference" ? "" : optional ? "It is optional: a session goes on, and its destination is refused." : scope?.startsWith("task ") ? "The task stops without it." : "A session does not start without it.");
+  return [
+    credentials.length > 1 && h("p", { class: "help" }, `${found} of ${credentials.length} found.`),
+    h("ul", { class: "grants" }, credentials.map((held) => h("li", { class: held.ok ? "good" : held.optional ? "notable" : "high" },
+      h("span", { class: "risk" }, held.ok ? "Found" : "Not found"),
+      h("span", { class: "what" }, h("code", {}, held.name)),
+      goesTo(held) && h("small", {}, goesTo(held)),
+      h("small", {}, held.ok ? `from ${held.source}` : coded(held.error)),
+      !held.ok && costs(held) && h("small", {}, costs(held))))),
+  ];
+}
+
+function drawMachine({ checks, ok, remediation }) {
+  const words = { ok: ["good", "Good"], warn: ["notable", "Look at it"], fail: ["high", "Fix it"] };
+  return [
+    h("h3", { class: "says", "data-tone": ok ? "let" : "refused" }, ok ? "This machine can run a sandbox" : "This machine cannot run a sandbox yet"),
+    !ok && h("div", { class: "notice bad" }, h("p", {}, "What to do:"), h("ul", {}, remediation.map((line) => h("li", {}, coded(line))))),
+    h("ul", { class: "grants" }, checks.map(({ name, status, detail, notes }) => h("li", { class: words[status][0] },
+      h("span", { class: "risk" }, words[status][1]),
+      h("span", { class: "what" }, h("b", {}, name)),
+      detail && h("small", {}, coded(detail)),
+      notes.map((note) => h("small", { class: "note" }, coded(note)))))),
+  ];
+}
+
+const METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+
+async function drawChecks() {
+  const { apps } = await call("effective", { project });
+  if (route.about) {
+    asked.app = route.app;
+    if (["site", "file", "program"].includes(route.about)) asked.about = route.about;
+  }
+  if (!apps.some(({ name }) => name === asked.app)) asked.app = undefined;
+
+  const same = (of) => of.project === project && (of.asked.app ?? undefined) === asked.app;
+  const access = asker("access", "Asking…", drawVerdictOf, (of) => same(of) && of.asked.what === asked.about);
+  const credentials = asker("credentials", "Looking for them. One kept in a vault may ask you to unlock it, outside this page.", drawCredentials, same);
+  const machine = asker("machine", "Checking…", drawMachine);
+
+  const form = h("div", {});
+  const segment = (label, about) => h("button", { type: "button", "aria-pressed": String(asked.about === about), onclick: () => { asked.about = about; drawForm(); access.show(); $(`[aria-pressed="true"]`, form).focus(); } }, label);
+  const drawForm = () => {
+    const fields = {
+      site: () => [
+        typed(asked, "site", "Address", ["With no scheme, https is meant. ", h("code", {}, "tcp://host:port"), " asks for a raw connection."], { placeholder: "https://api.github.com/user" }),
+        h("div", { class: "field" }, h("div", { class: "field-head" }, h("span", { class: "name" }, "Method")),
+          h("select", { "aria-label": "Method", onchange: (e) => { asked.method = e.target.value; } }, METHODS.map((name) => h("option", { value: name, selected: name === asked.method }, name)))),
+      ],
+      file: () => [typed(asked, "file", "File or folder", "Its path from the folder of the project, or in full. It need not exist.", { placeholder: "secrets/token" })],
+      program: () => [
+        typed(asked, "program", "Program", "Its name, or its full path in the sandbox.", { placeholder: "curl" }),
+        typed(asked, "callers", "Started by", "The programs that lead to it, the first one first, with a space between them. It counts only where your rules depend on who starts a program.", { placeholder: "/bin/sh" }),
+      ],
+    }[asked.about]();
+    form.replaceChildren(
+      h("div", { class: "segments choice", role: "group", "aria-label": "What to ask about" }, segment("An address", "site"), segment("A file", "file"), segment("A program", "program")),
+      h("form", { class: "fields", onsubmit: (e) => {
+        e.preventDefault();
+        const app = asked.app ?? null;
+        access.ask({
+          site: () => ({ what: "site", app, method: asked.method, url: asked.site.trim() }),
+          file: () => ({ what: "file", app, path: asked.file }),
+          program: () => ({ what: "program", app, program: asked.program.trim(), callers: wordsOf(asked.callers).words }),
+        }[asked.about]());
+      } }, fields, h("div", { class: "row" }, h("button", { class: "button primary" }, "Ask"))));
+  };
+  drawForm();
+  await Promise.all([access, credentials, machine].map((each) => each.resume()));
+
+  const lookFor = (reference) => credentials.ask({ what: "credentials", app: asked.app ?? null, reference });
+  return [
+    h("h1", {}, "Checks"),
+    h("p", { class: "lead" }, "What a sandbox would allow, and whether what it needs is there. No session is started."),
+    [...drafts.values()].some((draft) => draft.touched) && h("div", { class: "notice waits" }, h("p", {}, "The answers are about the files as they are saved. What you changed and did not save does not count.")),
+    apps.length > 0 && h("div", { class: "field section-title" },
+      h("div", { class: "field-head" }, h("span", { class: "name" }, "With the settings of")),
+      h("select", { "aria-label": "With the settings of", onchange: (e) => { asked.app = e.target.value || undefined; access.show(); credentials.show(); } },
+        h("option", { value: "", selected: asked.app === undefined }, "This project"),
+        apps.map(({ name }) => h("option", { value: name, selected: name === asked.app }, `The app ${name}`)))),
+    h("h2", { class: "section-title" }, "Would it be allowed?"), form, access.box,
+    h("h2", { class: "section-title", id: "check-credentials" }, "Credentials"),
+    h("p", { class: "help" }, "Whether each one is found where the settings say it is. It is read on this machine, as at the start of a session: a vault can ask to be unlocked. Its value is neither shown nor kept."),
+    h("div", { class: "row" }, h("button", { class: "button", type: "button", onclick: () => lookFor(null) }, "Look for all of them")),
+    h("form", { class: "fields", onsubmit: (e) => { e.preventDefault(); lookFor(asked.reference.trim()); } },
+      typed(asked, "reference", "Or try one reference", "Before you write it in the settings. Enter where the credential is, never the credential.", { placeholder: "env://GITHUB_TOKEN" }),
+      h("div", { class: "row" }, h("button", { class: "button" }, "Try it"))),
+    credentials.box,
+    h("h2", { class: "section-title" }, "This machine"),
+    h("p", { class: "help" }, "Whether it has what sbx needs to run a sandbox."),
+    h("div", { class: "row" }, h("button", { class: "button", type: "button", onclick: () => machine.ask({ what: "machine" }) }, "Check this machine")),
+    machine.box,
+  ];
+}
+
+/** Look a tool up among the nix packages, and put the one chosen in the packages `slot` holds. */
+function findTool(slot) {
+  const input = h("input", { type: "search", "aria-label": "Name of the tool", placeholder: "Name of the tool, for example ripgrep", spellcheck: "false", autocapitalize: "off" });
+  const search = (word) => tools.ask({ what: "tool", word });
+  const names = (found) => h("div", { class: "results" }, found.map(({ name, summary }) => h("button", { type: "button", onclick: () => { input.value = name; search(name); } }, h("span", { class: "mono" }, name), h("small", {}, summary))));
+  const drawPackage = ({ name, versions, unread: why }, summary, system) => {
+    if (why) return [unread(`The versions of ${name} could not be read: ${why}`), h("button", { class: "button", type: "button", onclick: () => search(name) }, "Try again")];
+    if (!versions.length) return h("p", {}, h("code", {}, name), ` has no version built for this machine (${system}).`);
+    const source = `nix:${versions[0].attr}`;
+    const held = slot.get()?.[name];
+    const pin = h("code", {});
+    const choose = (version) => { pin.textContent = `"nix:${name}" = "${version}"`; };
+    choose(versions[0].version);
+    return [
+      h("div", {}, h("h2", {}, name), summary && h("p", { class: "help" }, summary)),
+      held === source
+        ? h("p", {}, "It is in the packages already.")
+        : [h("div", { class: "row" },
+          h("button", { class: "button primary", type: "button", onclick: () => {
+            slot.set({ ...(slot.get() ?? {}), [name]: source });
+            box.close();
+            drawPage();
+            toast(`${name} is added. Save to keep it.`);
+          } }, held === undefined ? "Add to the packages" : "Use it instead"),
+          held !== undefined && h("p", { class: "hint" }, "That name stands for ", h("code", {}, String(held)), " now.")),
+        h("p", { class: "hint" }, "The version you get is the one of the nixpkgs source in use. Adding it accepts its licence, free or not.")],
+      h("details", { class: "more" }, h("summary", {}, "To have one version exactly"),
+        h("div", { class: "row" }, h("select", { "aria-label": "Version", onchange: (e) => choose(e.target.value) }, versions.map(({ version }) => h("option", { value: version }, version)))),
+        h("p", { class: "hint" }, "Write this line under ", h("code", {}, "[tools]"), " in the ", h("code", {}, "mise.toml"), " of the project, in place of a package here:"),
+        h("p", {}, pin)),
+    ];
+  };
+  const tools = asker("tools", "Asking nixhub…", ({ matches, exact, system }) => {
+    if (!matches.length) return h("div", { class: "ask" }, h("p", {}, "Nothing by that name."));
+    const named = exact && matches.find(({ name }) => name === exact.name);
+    const others = matches.filter((found) => found !== named);
+    return [
+      exact && h("div", { class: "ask" }, drawPackage(exact, named?.summary, system)),
+      exact && others.length > 0 ? h("details", { class: "more others" }, h("summary", {}, `${count(others.length, "other")} by that name`), names(others)) : names(others),
+    ];
+  });
+  const box = h("dialog", { class: "finder-box tools-box", onclose: () => { tools.drop(); box.remove(); }, onclick: (e) => { if (e.target === box) box.close(); } },
+    h("form", { onsubmit: (e) => { e.preventDefault(); search(input.value.trim()); } }, input, h("button", { class: "button" }, "Search")),
+    tools.box,
+    h("p", { class: "hint" }, "The name is sent to nixhub, an index of the nix packages, when you press Search."));
+  document.body.append(box);
+  box.showModal();
+}
+
 // ---------------------------------------------------------------- upgrading
 
 /** What was last chosen to be upgraded. */
@@ -2275,7 +2542,7 @@ async function drawStorage() {
   const again = h("button", { class: "button", type: "button", onclick: () => measure(again) });
   let following = false;
 
-  const take = ({ measuring, made }) => {
+  const take = ({ asking: measuring, made }) => {
     for (const [name, now] of Object.entries(made)) {
       const was = known[name];
       if (was && same([was.told, was.unread, was.said], [now.told, now.unread, now.said])) continue;

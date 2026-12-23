@@ -2,26 +2,19 @@
 //!
 //! Where the data is kept is read when it is asked for ([`place`]). What each part of it takes is
 //! known only by walking every file, which goes from an instant to minutes with what is there, so
-//! it is measured when the person asks for it ([`Reports::measure`]) and held with its age.
+//! it is measured when the person asks for it ([`measure`]) and held with its age ([`Reports`]).
 //!
 //! The measures are the commands a person would run (`sbx store`, `sbx projects list`,
-//! `sbx app list`), read from their `--json`. They change nothing of what is kept, so they stand
-//! apart from what [`super::runs`] runs one at a time: measuring keeps nobody from starting a
-//! session.
+//! `sbx app list`), read from their `--json`.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::ffi::OsString;
+use std::path::Path;
 
 use serde_json::{Value as Json, json};
 
 use super::api::{Answer, OnProject, project_dir, shown};
-use super::http::Response;
-use super::told::{Told, told_by};
-use crate::sandbox::locks::locked;
+use super::reports::{Question, Reports};
+use super::told::Form;
 use crate::{cli, diag, storage, store};
 
 /// The measures, each with the command that makes it. The quickest comes first, and each is told as
@@ -32,99 +25,18 @@ const MEASURES: [(&str, &[&str]); 3] = [
     ("whole", &["store", "--json"]),
 ];
 
-/// The last measures this console made.
-pub(super) struct Reports {
-    /// The `sbx` that is run.
-    exe: PathBuf,
-    held: Arc<Mutex<Held>>,
-}
-
-/// What is known, and what is being measured.
-#[derive(Default)]
-struct Held {
-    /// The one under way, which its thread alone keeps: none is once that thread has ended, however
-    /// it did.
-    under_way: Weak<UnderWay>,
-    made: BTreeMap<&'static str, Made>,
-}
-
-/// A measure under way.
-#[derive(Default)]
-struct UnderWay {
-    /// The one of [`MEASURES`] being made.
-    at: AtomicUsize,
-    stopped: AtomicBool,
-}
-
-/// One measure.
-struct Made {
-    began: Instant,
-    took: Duration,
-    told: Told,
-}
-
-impl Reports {
-    /// Nothing measured yet, to be measured by the `sbx` at `exe`.
-    pub(super) fn with(exe: PathBuf) -> Self {
-        Reports {
-            exe,
-            held: Arc::default(),
-        }
-    }
-
-    /// Measure all there is again, from the project `args` name, unless that is under way.
-    pub(super) fn measure(&self, args: &OnProject) -> Answer {
-        let project = project_dir(&args.project)?;
-        let mut held = locked(&self.held);
-        if held.under_way.strong_count() > 0 {
-            return Ok(json!({}));
-        }
-        let under_way = Arc::new(UnderWay::default());
-        held.under_way = Arc::downgrade(&under_way);
-        let (exe, known) = (self.exe.clone(), Arc::clone(&self.held));
-        std::thread::Builder::new()
-            .spawn(move || {
-                for (at, (name, args)) in MEASURES.iter().enumerate() {
-                    under_way.at.store(at, Ordering::SeqCst);
-                    let mut command = Command::new(&exe);
-                    command.args(*args).current_dir(&project);
-                    let began = Instant::now();
-                    let Some(told) = told_by(command, &under_way.stopped) else {
-                        return;
-                    };
-                    let took = began.elapsed();
-                    locked(&known).made.insert(name, Made { began, took, told });
-                }
-            })
-            .map_err(|e| Response::refusal(500, &format!("nothing can be measured: {e}")))?;
-        Ok(json!({}))
-    }
-
-    /// End the measure under way. What it had measured by then is kept.
-    pub(super) fn stop(&self) -> Json {
-        if let Some(under_way) = locked(&self.held).under_way.upgrade() {
-            under_way.stopped.store(true, Ordering::SeqCst);
-        }
-        json!({})
-    }
-
-    /// What was measured, how long ago, and what is being measured.
-    pub(super) fn told(&self) -> Json {
-        let held = locked(&self.held);
-        let measuring = held.under_way.upgrade();
-        let measuring = measuring.map(|now| MEASURES[now.at.load(Ordering::SeqCst)].0);
-        let made: BTreeMap<_, _> = held
-            .made
-            .iter()
-            .map(|(name, made)| {
-                let mut told = made.told.document();
-                told["age"] = made.began.elapsed().as_secs().into();
-                told["took"] = made.took.as_secs().into();
-                (name, told)
-            })
-            .collect();
-        json!({ "measuring": measuring, "made": made })
-    }
+/// Measure all there is again, from the project `args` name, unless that is under way.
+pub(super) fn measure(reports: &Reports, args: &OnProject) -> Answer {
+    let measure = |(name, line): &(&'static str, &[&str])| Question {
+        name,
+        args: line.iter().map(OsString::from).collect(),
+        form: Form::Document,
+        of: Json::Null,
+    };
+    reports.ask(
+        project_dir(&args.project)?,
+        MEASURES.iter().map(measure).collect(),
+    )
 }
 
 /// Where the data is kept, and what the disk that holds it has left.
@@ -152,6 +64,8 @@ pub(super) fn place(data_dir: &Path) -> Answer {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::super::runs::tests::{Bench, WITHIN};
     use super::*;
 
@@ -166,7 +80,7 @@ mod tests {
 
         /// What was measured, once nothing is being measured.
         fn measured(&self) -> Json {
-            self.once("measured", &json!({}), |now| now["measuring"].is_null())
+            self.once("measured", &json!({}), |now| now["asking"].is_null())
         }
     }
 
@@ -235,7 +149,7 @@ mod tests {
         let slow = "echo $$ >> began; exec sleep 60";
         std::fs::write(bench.project().join("app"), slow).unwrap();
         bench.measure();
-        let now = bench.once("measured", &json!({}), |now| now["measuring"] == "apps");
+        let now = bench.once("measured", &json!({}), |now| now["asking"] == "apps");
         assert_eq!(now["made"]["trees"]["told"]["ran"], "projects list --json");
         let began = bench.project().join("began");
         let limit = Instant::now() + WITHIN;
