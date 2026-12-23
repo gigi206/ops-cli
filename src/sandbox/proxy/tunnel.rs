@@ -684,7 +684,9 @@ pub(super) fn serve_tunneled_request(
         // the shared ceiling, holding nothing, until the cage closed the tunnel.
         drop(budget);
         // The capture follows the handshake into the upgrade relay, which files it at the `101` (it
-        // cannot wait for a tunnel that may stay open for hours — see [`relay_upgrade`]).
+        // cannot wait for a tunnel that may stay open for hours — see [`relay_upgrade`]). With it
+        // goes what the policy says of the `GET` this is should the upstream open no WebSocket.
+        let as_get = super::handshake_as_get(ctx, connect_host, port, &itarget);
         return Turn::closing(relay_upgrade(
             *br,
             upstream,
@@ -694,6 +696,7 @@ pub(super) fn serve_tunneled_request(
             ctx,
             port,
             &itarget,
+            as_get,
             allow_seq,
             capture.as_ref(),
             flow.up.clone(),

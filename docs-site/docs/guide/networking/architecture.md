@@ -275,6 +275,13 @@ needs, so a server answers it as it answers any request. A `101` it sends anyway
 reaches the client with nothing behind it. Send a WebSocket through a `CONNECT`
 tunnel.
 
+What that ordinary request amounts to is a `GET`, and `{WS}` does not grant one. So in
+absolute form a handshake is refused (`denied-method`, or `denied-by-rule` when a deny
+covers it) unless the policy admits a `GET` of the same path beside the `WS`. The tunnel
+holds the same line at the server's answer: a server that declines the upgrade has answered
+a `GET`, and its response reaches the client only where that `GET` is admitted. Elsewhere
+the client gets the refusal, which names the status the server gave.
+
 What differs on the wire is the *client* leg: that request, and the response, travel in
 cleartext between the tool and the proxy. That leg is a loopback socket **inside the
 cage**, which no process in the cage can read (there is no `CAP_NET_RAW` for a packet

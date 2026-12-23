@@ -1328,6 +1328,128 @@ fn an_upstream_cannot_pass_its_answer_off_as_a_refusal_of_sbx() {
     }
 }
 
+/// A `{WS}` rule grants the upgrade and not the `GET` its handshake is when no WebSocket comes of
+/// it: the answer to that `GET` reaches the client only where the policy admits the `GET` as well.
+/// The upgrade's headers are the client's to add, so without this any path under a `{WS}` rule could
+/// be read, one a `deny` of `{GET}` closes included.
+///
+/// Both planes that take a handshake: the tunnel, whose upstream declines it, and the absolute form,
+/// which opens no WebSocket at all and is refused before anything leaves. The record names the `GET`
+/// that no rule admits, beside the allow of the `WS` one does. A `GET` an allow-by-default policy
+/// admits is held to the addresses it may reach on its own: the rule that names the host, and so
+/// opens a loopback address, is the upgrade's.
+#[test]
+fn a_websocket_grant_does_not_read_what_no_rule_lets_a_get_read() {
+    use crate::allowlist::DefaultAction;
+    use crate::sandbox::control::{LOG_RING_CAP, LogRing, LogVerdict, PendingState};
+    let rules = |allow: &[&str], deny: &[&str]| {
+        let of = |rules: &[&str]| rules.iter().map(|r| classify(r).unwrap()).collect();
+        EgressPolicy::new(of(allow), of(deny))
+    };
+    let ws = ["{WS} upstream.test:*"];
+    for (what, policy, refused) in [
+        ("WS alone", rules(&ws, &[]), Some("denied-method")),
+        (
+            "a deny of GET",
+            rules(&["{*,WS} upstream.test:*"], &["{GET,HEAD} upstream.test:*"]),
+            Some("denied-by-rule"),
+        ),
+        (
+            "an undecided GET",
+            rules(&ws, &[]).with_default(DefaultAction::Ask),
+            Some("denied-method"),
+        ),
+        (
+            "both verbs",
+            rules(&["{GET,WS} upstream.test:*"], &[]),
+            None,
+        ),
+        (
+            "a loopback address no rule names for a GET",
+            rules(&ws, &[]).with_default(DefaultAction::Allow),
+            Some("ssrf-blocked"),
+        ),
+    ] {
+        for tunnel in [true, false] {
+            let plane = if tunnel { "tunnel" } else { "absolute form" };
+            let (addr, upstream_ca, rx) = spawn_upstream_capturing(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nthe-page",
+            );
+            let mut roots = RootCertStore::empty();
+            roots.add(upstream_ca).unwrap();
+            let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
+            let proxy_ca_der = proxy_ca.ca_cert_der();
+            let log = Arc::new(LogRing::new(LOG_RING_CAP));
+            let pending = Arc::new(PendingState::new());
+            let ctx = Arc::new(
+                ProxyCtx::new(proxy_ca, policy.clone())
+                    .unwrap()
+                    .with_upstream(Arc::new(client_tls(roots)))
+                    .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+                    .unwrap()
+                    .with_pending_silent(pending.clone())
+                    .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
+            );
+            let port = addr.port();
+            let got = if tunnel {
+                through_proxy_websocket(ctx, proxy_ca_der, "upstream.test", port).unwrap()
+            } else {
+                through_cleartext(
+                    ctx,
+                    format!(
+                        "GET https://upstream.test:{port}/chat HTTP/1.1\r\n\
+                         Host: upstream.test:{port}\r\nUpgrade: websocket\r\n\
+                         Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+                         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .unwrap()
+            };
+            let events: Vec<_> = log
+                .snapshot(None, None, false)
+                .events
+                .into_iter()
+                .map(|e| (e.verdict, e.method.unwrap_or_default(), e.reason, e.status))
+                .collect();
+            let allowed = (
+                LogVerdict::Allow,
+                "WS".to_string(),
+                "allowed".to_string(),
+                Some(200),
+            );
+            assert!(pending.list().is_empty(), "{what}, {plane}: nothing parks");
+            let Some(reason) = refused else {
+                assert!(got.contains("the-page"), "{what}, {plane}: {got:?}");
+                assert_eq!(events, [allowed], "{what}, {plane}");
+                continue;
+            };
+            assert!(
+                got.starts_with("HTTP/1.1 403")
+                    && got.contains(&format!("X-Sbx-Egress-Reason: {reason}\r\n"))
+                    && !got.contains("the-page"),
+                "{what}, {plane}: {got:?}"
+            );
+            let verdict = match reason {
+                "ssrf-blocked" => LogVerdict::Blocked,
+                _ => LogVerdict::Deny,
+            };
+            let denied = (verdict, "GET".to_string(), reason.to_string(), None);
+            let expected = if tunnel {
+                vec![allowed, denied]
+            } else {
+                vec![denied]
+            };
+            assert_eq!(events, expected, "{what}, {plane}");
+            assert_eq!(
+                rx.try_recv().is_ok(),
+                tunnel,
+                "{what}, {plane}: an absolute form is refused before anything leaves"
+            );
+        }
+    }
+}
+
 /// A tunnel one side of which is closed both ways ends, though the other side stays open and says
 /// nothing. `poll` reports a closed socket on every call, whether or not anything is asked of it,
 /// so a relay that went on waiting for the other side turned without end, one core of the host
@@ -1568,7 +1690,7 @@ fn a_websocket_upgrade_the_upstream_declines_is_relayed_as_a_normal_response() {
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
     let ctx = Arc::new(
-        ProxyCtx::new(proxy_ca, policy(&["{WS} upstream.test:*"]))
+        ProxyCtx::new(proxy_ca, policy(&["{GET,WS} upstream.test:*"]))
             .unwrap()
             .with_upstream(upstream_cfg)
             .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
@@ -1610,7 +1732,7 @@ fn a_websocket_handshake_whose_answer_will_be_scanned_is_asked_for_uncompressed(
         let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
         let proxy_ca_der = proxy_ca.ca_cert_der();
         let ctx = Arc::new(
-            ProxyCtx::new(proxy_ca, policy(&["{WS} upstream.test:*"]))
+            ProxyCtx::new(proxy_ca, policy(&["{GET,WS} upstream.test:*"]))
                 .unwrap()
                 .with_upstream(upstream_cfg)
                 .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])])))
@@ -3167,7 +3289,7 @@ fn an_absolute_form_websocket_handshake_opens_no_websocket() {
     let ctx = Arc::new(
         ProxyCtx::new(
             Arc::new(Ca::ephemeral().unwrap()),
-            policy(&["{WS} host.test:*"]),
+            policy(&["{GET,WS} host.test:*"]),
         )
         .unwrap()
         .with_upstream(upstream_cfg)
@@ -12425,7 +12547,7 @@ fn capturing_ws_ctx(
     use crate::sandbox::control::{CaptureCaps, CaptureRing};
     let store = Arc::new(CaptureRing::new(CaptureCaps::new(level, 8)));
     let ctx = Arc::new(
-        ProxyCtx::new(proxy_ca, policy(&["{WS} upstream.test:*"]))
+        ProxyCtx::new(proxy_ca, policy(&["{GET,WS} upstream.test:*"]))
             .unwrap()
             .with_upstream(upstream_cfg)
             .with_events(crate::sandbox::proxy::events::for_capture(

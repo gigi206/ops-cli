@@ -100,7 +100,7 @@
 //! |---|---|---|
 //! | `403` | `denied-default`         | no allow rule matched the host / port / path |
 //! | `403` | `denied-by-rule`         | a deny rule matched (the rule text is not disclosed) |
-//! | `403` | `denied-method`          | an allow rule matched the host but not the request's HTTP method (a `{VERB}`-scoped rule) |
+//! | `403` | `denied-method`          | an allow rule matched the host but not the request's HTTP method (a `{VERB}`-scoped rule), or a WebSocket handshake `WS` admits came to nothing but an ordinary `GET` no rule admits (see [`handshake_as_get`]) |
 //! | `403` | `by-mismatch`            | the program holding the connection is not one the destination is held for: a `[secret]` held for named programs (`by`) matched it under `by_other = "deny"` (see [`withheld_by_deny`]), or a `[network.reserve]` entry covers it (see [`refused_by_reservation`]) |
 //! | `403` | `ws-injection-refused`   | a WebSocket upgrade named a host a `[secret]` is injected into. The credential rides the handshake and the frames past the `101` are opaque, so nothing can redact a reflection of it — the upgrade is refused rather than opened |
 //! | `403` | `asked-denied`           | the `ask` posture parked the request and it was not allowed — deliberately conflating an explicit `sbx net pending deny`, the ask timeout, and the pending-queue cap (all three mean "no egress" in Mode B) |
@@ -934,6 +934,82 @@ fn decide_https(
             }
         }
     }
+}
+
+/// What the policy says of the `GET` a WebSocket handshake is when no WebSocket comes of it, for a
+/// handshake admitted under `WS`: the rule that admits the `GET`, `None` under an allow-by-default
+/// policy, or the refusal.
+///
+/// `WS` grants the upgrade and nothing else, and the client chooses which of the two verbs it is
+/// judged by, since adding the upgrade's headers to any `GET` makes a handshake of it. So the answer
+/// to the ordinary `GET` it amounts to is given only where the policy admits that `GET` too.
+///
+/// A question and not a decision: nothing is recorded, and nothing is parked. A `GET` that `ask`
+/// leaves undecided is one no rule admits, and there is no request to hold while a person answers.
+fn handshake_as_get(
+    ctx: &ProxyCtx,
+    host: &str,
+    port: u16,
+    path: &str,
+) -> Result<Option<Rule>, PolicyRefusal> {
+    match effective_policy(ctx).explain(host, port, path, "GET") {
+        Decision::AllowedBy(rule) => Ok(Some(rule.clone())),
+        Decision::AllowedDefault => Ok(None),
+        Decision::DeniedBy(_) => Err(PolicyRefusal::DeniedByRule),
+        Decision::DeniedDefault | Decision::Ask => Err(PolicyRefusal::DeniedMethod),
+    }
+}
+
+/// Why the `GET` a WebSocket handshake amounts to is refused.
+enum GetRefused {
+    /// The policy admits no such `GET`.
+    Policy(PolicyRefusal),
+    /// The policy admits it, though not to the address the handshake was sent to, which the rule
+    /// that admits the upgrade opens and the one that admits the `GET` does not.
+    Address,
+}
+
+/// Record and answer a WebSocket handshake that amounts to a `GET` which is refused
+/// ([`handshake_as_get`]). `why` says what made it one.
+///
+/// Recorded under `GET`, the verb that is missing from the policy: `WS` is not, and a line saying it
+/// was refused would send its reader to a rule that is already there.
+fn refuse_handshake_as_get<W: Write>(
+    w: &mut W,
+    ctx: &ProxyCtx,
+    refused: GetRefused,
+    why: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+) -> io::Result<()> {
+    let (kind, status, tag, because) = match refused {
+        GetRefused::Policy(refusal) => (
+            StatKind::Deny,
+            refusal.status_line(),
+            refusal.tag(),
+            refusal.message(ctx, host, port, "GET"),
+        ),
+        GetRefused::Address => {
+            let refusal = ssrf::ConnectRefusal::Ssrf;
+            (
+                StatKind::Blocked,
+                refusal.status_line(),
+                refusal.tag(),
+                refusal.message(host, port),
+            )
+        }
+    };
+    ctx.outcome(
+        super::control::Proto::Https,
+        host,
+        port,
+        Some("GET"),
+        Some(path),
+        kind,
+        tag,
+    );
+    write_refusal(w, status, tag, &format!("{why}, and {because}"))
 }
 
 /// Why a request's validated upstream could not be had, so the refusal names a distinct motif: the

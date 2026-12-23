@@ -318,7 +318,9 @@ allow = [
   so it is how you opt a host back out to every verb under a read-by-default app.
 - `{WS}` is the WebSocket-upgrade pseudo-verb the proxy checks for an `Upgrade: websocket`
   handshake: neither a bare rule nor `{*}` opens a WebSocket, only a rule that names `WS`
-  explicitly (`{WS}` or `{GET,WS}` / `{*,WS}` for verbs plus the upgrade). On a `deny`
+  explicitly (`{WS}` or `{GET,WS}` / `{*,WS}` for verbs plus the upgrade). Nor does `{WS}`
+  grant a `GET`: a handshake the server answers without opening a WebSocket was an ordinary
+  `GET`, and [the answer is refused](architecture) where no rule admits one. On a `deny`
   rule the asymmetry does not apply: a deny `*` covers every verb, WebSocket included,
   since narrowing a deny would weaken it.
 - `{GET,HEAD}` etc. is an explicit, fixed set (sorted and de-duplicated so equal

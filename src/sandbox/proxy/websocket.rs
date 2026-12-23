@@ -248,7 +248,9 @@ fn refuse_upgrade(
 /// The handshake was already inspected by the same verdict as any request (host / path / method /
 /// anti-fronting / SSRF / upstream-cert), so the allowlist still governs which host and path may open
 /// a WebSocket; from the `101` on, the framed bytes are opaque and relayed verbatim. If the upstream
-/// declines the upgrade (any non-`101`), its response is relayed as a normal one and the tunnel closes.
+/// declines the upgrade (any non-`101`), its response is the one to an ordinary `GET`: it is relayed
+/// as a normal one when the policy admits that `GET` too (`as_get`, from
+/// [`handshake_as_get`]), refused otherwise, and the tunnel closes.
 ///
 /// Takes `br` and `upstream` by value: the response phase owns both streams, and on the `101` path the
 /// buffered bytes each `BufReader` read past its head are handed to [`relay_websocket`] to flush first.
@@ -277,6 +279,7 @@ pub(super) fn relay_upgrade(
     ctx: &ProxyCtx,
     port: u16,
     target: &str,
+    as_get: Result<Option<Rule>, PolicyRefusal>,
     allow_seq: Option<u64>,
     capture: Option<&CaptureGuard>,
     up: Arc<AtomicU64>,
@@ -370,6 +373,34 @@ pub(super) fn relay_upgrade(
             // two would do the same thing. Written here because that is a fact about another
             // function, and a reader of this line cannot see it from where they stand.
             ctx.set_status(allow_seq, code);
+        }
+        // The connection was opened under the rule that admits the upgrade. A `GET` admitted by
+        // another is held to the address that rule may reach, as a parked connection is.
+        let refused = match as_get {
+            Ok(rule) if reusable(up_br.get_ref(), &host, rule.as_ref()) => None,
+            Ok(_) => Some(GetRefused::Address),
+            Err(refusal) => Some(GetRefused::Policy(refusal)),
+        };
+        if let Some(refused) = refused {
+            if let Some(c) = capture {
+                c.push_response(&resp_head);
+            }
+            let status = parse_status_code(&resp_head)
+                .map_or_else(String::new, |code| format!(" with a {code}"));
+            refuse_handshake_as_get(
+                br.get_mut(),
+                ctx,
+                refused,
+                &format!(
+                    "`{host}` declined the WebSocket{status}, which makes of its handshake an \
+                     ordinary `GET`"
+                ),
+                &host,
+                port,
+                target,
+            )?;
+            finish_tls(br.get_mut());
+            return Ok(());
         }
         // A declined upgrade is an ordinary response and is relayed as one: sbx's own
         // `Connection: close` in place of whatever the upstream said about its socket — this leg is

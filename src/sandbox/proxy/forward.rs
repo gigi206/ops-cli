@@ -164,11 +164,27 @@ pub(super) fn handle_https_forward(
         return Ok(());
     }
 
+    // 5c. This plane opens no WebSocket: the handshake is forwarded as the `GET` it is without its
+    //     `Connection`, and answered as one. So the policy has to admit that `GET` beside the `WS`
+    //     it was judged under, or the upgrade's headers would be a way to read what no rule opens.
+    if ws_upgrade && let Err(refusal) = handshake_as_get(ctx, &host, port, &path) {
+        return refuse_handshake_as_get(
+            &mut client,
+            ctx,
+            GetRefused::Policy(refusal),
+            "a WebSocket handshake sent in absolute form opens none and is an ordinary `GET`",
+            &host,
+            port,
+            &path,
+        );
+    }
+
     // 6. The supervisor's check, as on the tunneled plane: the verdict again from its own copy, the
     //    resolution and the SSRF guard against its deciding rule, the refusal recorded where the
     //    answer comes in. A resolution failure for an allowed host is a clean 502, distinct from a
-    //    refusal.
-    let checked = match ctx.check(&super::link::Asked::inspected(&host, port, verb, &path)) {
+    //    refusal. Asked about `method`, the request that will be sent: for a handshake that is the
+    //    `GET`, whose own rule is the one the address has to pass.
+    let checked = match ctx.check(&super::link::Asked::inspected(&host, port, method, &path)) {
         Ok(checked) => checked,
         Err(refusal) => {
             return write_refusal(
@@ -770,9 +786,10 @@ mod tests {
             "a plain GET the rule names is not a WebSocket: {transcript:?}"
         );
 
-        // And a `WS` rule admits the upgrade the launch opted into.
+        // And a `WS` rule admits the upgrade the launch opted into, beside the `GET` this plane
+        // makes of it.
         let transcript = served(
-            &["{WS} ws-host.test:*"],
+            &["{GET,WS} ws-host.test:*"],
             vec![],
             &upgrade_to("ws-host.test"),
         );
@@ -935,7 +952,7 @@ mod tests {
         let log = Arc::new(LogRing::new(LOG_RING_CAP));
         let ctx = ProxyCtx::new(
             Arc::new(Ca::ephemeral().unwrap()),
-            EgressPolicy::new(vec![classify("{WS} ws-host.test:*").unwrap()], vec![]),
+            EgressPolicy::new(vec![classify("{GET,WS} ws-host.test:*").unwrap()], vec![]),
         )
         .unwrap()
         .with_upstream(upstream_cfg)
