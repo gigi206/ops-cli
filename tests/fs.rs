@@ -1763,7 +1763,7 @@ fn a_bare_repository_at_the_root_is_watched_and_its_files_can_be_held_in_a_real_
             format!("[network]\nmode = \"none\"\n{policy}"),
         )
         .unwrap();
-        let out = common::pin_host_git(&mut Command::new(env!("CARGO_BIN_EXE_sbx")))
+        let out = common::isolated_sbx("fs-")
             .args(["run", "--", "sh", "-c", script])
             .current_dir(&root)
             .env("XDG_DATA_HOME", data.path())
