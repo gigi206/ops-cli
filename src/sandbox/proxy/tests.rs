@@ -2759,9 +2759,9 @@ fn an_ask_undecided_host_on_the_https_forward_path_is_refused_when_denied() {
 /// that enters the event ring and the pending queue.
 ///
 /// Masking a learned needle on the service it was learned on is load-bearing and is what
-/// `a_parked_request_masks_a_secret_riding_in_its_query` depends on. On any other host those same
-/// bytes are the leak, and a reader who greps `sbx net logs` for a token that walked off to another
-/// destination must find it rather than a run of stars a cage put there.
+/// `a_parked_request_masks_a_secret_riding_in_its_query_or_its_method` depends on. On any other
+/// host those same bytes are the leak, and a reader who greps `sbx net logs` for a token that
+/// walked off to another destination must find it rather than a run of stars a cage put there.
 #[test]
 fn a_learned_needle_masks_a_logged_path_for_its_own_service_only() {
     const TOKEN: &str = "topsecretvalue-abcdef";
@@ -2780,12 +2780,12 @@ fn a_learned_needle_masks_a_logged_path_for_its_own_service_only() {
         .with_shared_credentials(credentials);
     let path = format!("/v1/x?token={TOKEN}&page=2");
     assert_eq!(
-        ctx.redact_query("api.test", &path),
+        ctx.redact_logged("api.test", &path),
         format!("/v1/x?token={}&page=2", "*".repeat(TOKEN.len())),
         "the app's own credential is masked on the way to its own service"
     );
     assert_eq!(
-        ctx.redact_query("elsewhere.test", &path),
+        ctx.redact_logged("elsewhere.test", &path),
         path,
         "and the same value bound for another host stays readable, which is what makes the line \
          worth reading"
@@ -2851,7 +2851,7 @@ fn a_value_retired_from_the_live_set_is_still_masked_in_a_logged_path() {
         ("a learned value pushed out", LEARNED),
     ] {
         let path = format!("/v1/x?token={value}&page=2");
-        let logged = ctx.redact_query("api.test", &path);
+        let logged = ctx.redact_logged("api.test", &path);
         if logged != format!("/v1/x?token={}&page=2", "*".repeat(value.len())) {
             failures.push(format!("{shape}: {logged}"));
         }
@@ -2868,79 +2868,83 @@ fn a_value_retired_from_the_live_set_is_still_masked_in_a_logged_path() {
 /// masking here is the only thing between that token and the operator's screen. The deny half is
 /// used because it needs no upstream: the point is the parked row, not the verdict.
 #[test]
-fn a_parked_request_masks_a_secret_riding_in_its_query() {
+fn a_parked_request_masks_a_secret_riding_in_its_query_or_its_method() {
     use crate::allowlist::DefaultAction;
     use crate::sandbox::control::{PendingState, Verdict};
     const TOKEN: &str = "topsecretvalue-abcdef";
-    let credentials = Arc::new(Credentials::new(
-        Vec::new(),
-        Vec::new(),
-        crate::sandbox::redact::MIN_LEN_DEFAULT,
-        Vec::new(),
-    ));
-    assert!(
-        credentials.observe(
-            "Authorization",
-            &format!("Bearer {TOKEN}"),
-            "undecided.test"
-        ),
-        "the learned needle is the premise of this test"
-    );
-    let state = Arc::new(PendingState::new());
-    let ctx = Arc::new(
-        ProxyCtx::new(
-            Arc::new(Ca::ephemeral().unwrap()),
-            EgressPolicy::default().with_default(DefaultAction::Ask),
-        )
-        .unwrap()
-        .with_resolver(Box::new(|_| {
-            panic!("a denied ask must never resolve the host")
-        }))
-        .with_shared_credentials(credentials)
-        .with_pending_silent(state.clone()),
-    );
-    // The parked row is read *before* it is answered: the answer pops it off the queue.
-    let answerer = {
-        let state = state.clone();
-        thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                if let Some(row) = state.list().first() {
-                    let _ = state.answer_like(row.seq, Verdict::Deny);
-                    return row.clone();
+    let masked = "*".repeat(TOKEN.len());
+    for (method, shown) in [("POST", "POST"), (TOKEN, masked.as_str())] {
+        let credentials = Arc::new(Credentials::new(
+            Vec::new(),
+            Vec::new(),
+            crate::sandbox::redact::MIN_LEN_DEFAULT,
+            Vec::new(),
+        ));
+        assert!(
+            credentials.observe(
+                "Authorization",
+                &format!("Bearer {TOKEN}"),
+                "undecided.test"
+            ),
+            "the learned needle is the premise of this test"
+        );
+        let state = Arc::new(PendingState::new());
+        let ctx = Arc::new(
+            ProxyCtx::new(
+                Arc::new(Ca::ephemeral().unwrap()),
+                EgressPolicy::default().with_default(DefaultAction::Ask),
+            )
+            .unwrap()
+            .with_resolver(Box::new(|_| {
+                panic!("a denied ask must never resolve the host")
+            }))
+            .with_shared_credentials(credentials)
+            .with_pending_silent(state.clone()),
+        );
+        // The parked row is read *before* it is answered: the answer pops it off the queue.
+        let answerer = {
+            let state = state.clone();
+            thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    if let Some(row) = state.list().first() {
+                        let _ = state.answer_like(row.seq, Verdict::Deny);
+                        return row.clone();
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "no request parked within the deadline"
+                    );
+                    thread::sleep(Duration::from_millis(5));
                 }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "no request parked within the deadline"
-                );
-                thread::sleep(Duration::from_millis(5));
-            }
-        })
-    };
-    let request = format!(
-        "POST https://undecided.test/v1/x?token={TOKEN}&page=2 HTTP/1.1\r\n\
-         Host: undecided.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    );
-    let resp = through_cleartext(ctx, request.as_bytes()).unwrap();
-    let row = answerer.join().unwrap();
-    assert_eq!(
-        row.method.as_deref(),
-        Some("POST"),
-        "the operator is told the verb they are deciding on"
-    );
-    let parked = row.path;
-    assert!(
-        !parked.contains(TOKEN),
-        "a parked path must not carry the secret in the clear: {parked:?}"
-    );
-    assert!(
-        parked.contains(&format!("token={}", "*".repeat(TOKEN.len()))) && parked.contains("page=2"),
-        "the secret must be masked in place, leaving the rest of the query readable: {parked:?}"
-    );
-    assert!(
-        resp.contains("403") && resp.contains("asked-denied"),
-        "the deny half of the park must still refuse: {resp:?}"
-    );
+            })
+        };
+        let request = format!(
+            "{method} https://undecided.test/v1/x?token={TOKEN}&page=2 HTTP/1.1\r\n\
+             Host: undecided.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let resp = through_cleartext(ctx, request.as_bytes()).unwrap();
+        let row = answerer.join().unwrap();
+        assert_eq!(
+            row.method.as_deref(),
+            Some(shown),
+            "the operator is told the verb they are deciding on, and never a secret sent as one"
+        );
+        let parked = row.path;
+        assert!(
+            !parked.contains(TOKEN),
+            "a parked path must not carry the secret in the clear: {parked:?}"
+        );
+        assert!(
+            parked.contains(&format!("token={}", "*".repeat(TOKEN.len())))
+                && parked.contains("page=2"),
+            "the secret must be masked in place, leaving the rest of the query readable: {parked:?}"
+        );
+        assert!(
+            resp.contains("403") && resp.contains("asked-denied"),
+            "the deny half of the park must still refuse: {resp:?}"
+        );
+    }
 }
 
 /// The forwarded origin-form target keeps the **query string, percent-escapes included**,
@@ -13841,7 +13845,7 @@ fn a_reserved_destination_is_refused_on_the_absolute_form_plane() {
 }
 
 /// The signer feed a proxy records to carries the history its record is masked with, read from the
-/// credentials this proxy holds, as the logged path reads it ([`ProxyCtx::redact_query`]).
+/// credentials this proxy holds, as the logged path reads it ([`ProxyCtx::redact_logged`]).
 #[test]
 fn the_signer_feed_carries_the_masking_history_of_the_proxys_credentials() {
     use crate::sandbox::signer_control::{SIGNER_RING_CAP, SignerRing};

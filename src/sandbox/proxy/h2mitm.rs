@@ -2466,12 +2466,17 @@ mod tests {
                 .expect("the in-memory h2 exchange must not stall")
             });
             ctx.events.as_ref().unwrap().flush();
-            let reasons = log
-                .snapshot(None, None, false)
-                .events
-                .into_iter()
-                .map(|e| e.reason)
-                .collect();
+            let events = log.snapshot(None, None, false).events;
+            let shown = if in_method {
+                "*".repeat(SECRET.len())
+            } else {
+                "POST".to_string()
+            };
+            assert!(
+                events.iter().all(|e| e.method.as_deref() == Some(&*shown)),
+                "the record of the refusal shows no secret: {events:?}"
+            );
+            let reasons = events.into_iter().map(|e| e.reason).collect();
             (status, reasons)
         }
 

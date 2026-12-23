@@ -921,14 +921,14 @@ fn decide_https(
         Decision::Ask => {
             // Masked before it is parked, for the reason the logging branch masks before pushing: a
             // parked request is printed by `sbx net pending` (and by the park notice), so a token
-            // riding in a query would reach the operator's terminal — and a `--json` capture — in
+            // riding in a query, or sent as the method, would reach the operator's terminal — and a `--json` capture — in
             // the clear from a path that is careful about it everywhere else. The outbound
             // tripwire is not a backstop here: `carries_secret` skips a needle whose destination is
             // the host it was learned on, which is exactly the request that parks instead of being
             // refused. Masked here because the needles live here: the supervisor that queues and
             // announces the request never sees the ones the proxy learned.
-            let path = &ctx.redact_query(host, path);
-            match ctx.link.park(host, port, method, path) {
+            let shown = |text| ctx.redact_logged(host, text);
+            match ctx.link.park(host, port, &shown(method), &shown(path)) {
                 super::control::Verdict::Allow => Ok(Some(allowlist::host_port_rule(host, port))),
                 super::control::Verdict::Deny => refuse(PolicyRefusal::AskedDenied),
             }

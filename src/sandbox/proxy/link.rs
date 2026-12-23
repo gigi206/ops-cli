@@ -409,7 +409,7 @@ impl Link {
     /// supervisor lets it wait. A deny when the answer cannot come: an end no supervisor reaches, or
     /// a link that closed while the request waited.
     ///
-    /// `path` arrives masked of the credentials the proxy knows, and it, `host` and `method` are sent
+    /// `method` and `path` arrive masked of the credentials the proxy knows, and they and `host` are sent
     /// cut to what the supervisor's queue shows of them ([`shown`]), so the cut never leaves part of a
     /// credential behind unmasked.
     pub(crate) fn park(&self, host: &str, port: u16, method: &str, path: &str) -> Verdict {

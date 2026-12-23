@@ -400,9 +400,9 @@ impl ProxyCtx {
     /// never drift and a missed site is a missed *pair*, not a silent stats/log mismatch. `method`
     /// and `path` are the inspected request's (absent for an early-CONNECT block or a raw `tcp://`
     /// splice); `reason` is the same stable category token the adjacent refusal writes (or `allowed`
-    /// for a permitted request). The path is query-redacted against the configured secret needles
-    /// **before** it enters the ring, so even the outbound-secret-blocked event — whose query is
-    /// exactly the one carrying a secret — is safe to hold in RAM.
+    /// for a permitted request). The method and the path are redacted against the configured secret
+    /// needles **before** they enter the ring, so even the outbound-secret-blocked event — whose
+    /// request line may be exactly what carried the secret — is safe to hold in RAM.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn outcome(
         &self,
@@ -580,8 +580,8 @@ impl ProxyCtx {
             muted,
             host: host.to_string(),
             port,
-            method: method.map(str::to_string),
-            path: path.map(|p| self.redact_query(host, p)),
+            method: method.map(|m| self.redact_logged(host, m)),
+            path: path.map(|p| self.redact_logged(host, p)),
             verdict,
             reason: reason.to_string(),
             proto,
@@ -599,9 +599,11 @@ impl ProxyCtx {
         }
     }
 
-    /// Mask any configured secret value occurring verbatim in `path` with an equal-length run of
-    /// `*`, so a token that rode in a query string never enters the event ring in the clear. `*` is
-    /// ASCII and same-length, so the result stays valid UTF-8.
+    /// Mask any configured secret value occurring verbatim in `text`, the method or the path of a
+    /// request, with an equal-length run of `*`, so a token that rode in either never enters the
+    /// event ring in the clear. A method is masked like a path because it is as free a string: the
+    /// token characters RFC 9110 gives it are the ones an API token is made of. `*` is ASCII and
+    /// same-length, so the result stays valid UTF-8.
     ///
     /// The needles are the ones a capture is masked with ([`Credentials::masking_needles`]): every
     /// value the launch has carried, not only the live ones. A token the cage signed in with is
@@ -614,12 +616,12 @@ impl ProxyCtx {
     /// terminal by another route.
     ///
     /// [`Credentials::masking_needles`]: super::inject::Credentials::masking_needles
-    pub(super) fn redact_query(&self, host: &str, path: &str) -> String {
+    pub(super) fn redact_logged(&self, host: &str, text: &str) -> String {
         let needles = self.credentials.masking_needles();
         if needles.is_empty() {
-            return path.to_string();
+            return text.to_string();
         }
-        let mut bytes = path.as_bytes().to_vec();
+        let mut bytes = text.as_bytes().to_vec();
         redact_record_in_place(&mut bytes, &needles, host);
         String::from_utf8_lossy(&bytes).into_owned()
     }
