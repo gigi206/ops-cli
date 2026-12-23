@@ -76,6 +76,12 @@ const MASK_WARN: usize = 64;
 /// git includes that it follows ([`git_include_files`]) and the linked worktrees it reads.
 const MASK_MAX: usize = 256;
 
+/// How many gitlinks a launch looks at in all, with a repository in their directory or not, those
+/// of every index it reads counted together, and how many the end of a session does. Each costs a
+/// look at a path, and an index within [`INDEX_MAX`] holds hundreds of thousands of them; the cage
+/// writes the indexes, and one file can be the index of every submodule.
+const GITLINK_MAX: usize = 20_000;
+
 /// The largest index, and shared index, read ([`read_git_index`]). git writes about a hundred bytes
 /// per tracked file in a version 2 index, so this holds some 650 000 of them. The cage writes the
 /// index and can grow it past any bound, and reading it whole would otherwise be an allocation it
@@ -585,7 +591,7 @@ fn expand_against(
                 &mut carrier,
                 &mut out.warnings,
                 &mut out.refused,
-                0,
+                Gitlinks::default(),
             );
         }
     }
@@ -1171,10 +1177,26 @@ struct Carried {
     modules: Vec<PathBuf>,
     /// The submodules' repositories found inside one of them, to be reopened read-write.
     reopened: Vec<PathBuf>,
-    /// The gitlinks whose directory held a `.git` of any kind, counted from the project's own
-    /// repository down through every repository below it, the one this carrier was given
-    /// included: what [`submodule_carrier`] has looked at, whether or not it carried it.
-    looked: usize,
+    /// What [`submodule_carrier`] has looked at, whether or not it carried it, counted from the
+    /// project's own repository down through every repository below it, the one this carrier was
+    /// given included.
+    looked: Gitlinks,
+}
+
+/// The gitlinks looked at so far, against the two ceilings that refuse a launch.
+#[derive(Clone, Copy, Default)]
+struct Gitlinks {
+    /// All of them, at most [`GITLINK_MAX`].
+    all: usize,
+    /// Those whose directory held a `.git` of any kind, at most [`MASK_MAX`].
+    with_git: usize,
+}
+
+impl Gitlinks {
+    /// Whether either ceiling is passed, which has refused the launch already.
+    fn past(self) -> bool {
+        self.all > GITLINK_MAX || self.with_git > MASK_MAX
+    }
 }
 
 /// Hold what the configuration the host's git reads for `repo` names in a path: the directories git
@@ -1206,8 +1228,8 @@ fn git_configured_paths(
 /// its configuration includes, the files beside its configuration ([`git_worktree_files`]) and its
 /// submodules ([`submodule_carrier`]), and each of its other work trees the ones that are its own
 /// ([`other_work_trees`]). A mask the work trees share is found once per work tree, and the
-/// expansion keeps one. `looked` is how many gitlinks with a `.git` the expansion has looked at
-/// before this carrier, which the one it returns goes on counting from ([`Carried::looked`]).
+/// expansion keeps one. `looked` is what the expansion has looked at before this carrier, which the
+/// one it returns goes on counting from ([`Carried::looked`]).
 fn repo_carrier(
     reach: &Reach,
     repo: &GitRepo,
@@ -1215,7 +1237,7 @@ fn repo_carrier(
     masks: &mut Vec<Masked>,
     warnings: &mut Vec<String>,
     refused: &mut Option<String>,
-    looked: usize,
+    looked: Gitlinks,
 ) -> Carried {
     if let Some(reason) = unread_repository_refusal(reach, repo) {
         refused.get_or_insert(reason);
@@ -1234,8 +1256,8 @@ fn repo_carrier(
     };
     submodule_carrier(reach, repo, depth, masks, &mut carried, warnings, refused);
     for tree in &trees {
-        // Past the ceiling the launch is refused already ([`submodule_carrier`]).
-        if carried.looked > MASK_MAX {
+        // Past a ceiling the launch is refused already ([`submodule_carrier`]).
+        if carried.looked.past() {
             break;
         }
         if let Some(reason) = unread_repository_refusal(reach, tree) {
@@ -1491,8 +1513,8 @@ const SUBMODULE_DEPTH: usize = 8;
 /// index and the work tree, and every one costs a resolution of a path it chose. The count is not
 /// the mount budget's: a submodule whose files a directory `[fs]` closes costs no mount, and
 /// stopping at the budget alone would leave the submodules past it unheld while the launch went
-/// on. A gitlink with no `.git` is passed over at the cost of one look and is not counted, since
-/// git reads no repository there.
+/// on. A gitlink with no `.git` is passed over, since git reads no repository there, at the cost of
+/// the look, so every gitlink counts against a ceiling of its own ([`GITLINK_MAX`]).
 fn submodule_carrier(
     reach: &Reach,
     repo: &GitRepo,
@@ -1516,6 +1538,18 @@ fn submodule_carrier(
         }
     };
     for dir in links {
+        carried.looked.all += 1;
+        if carried.looked.all > GITLINK_MAX {
+            refused.get_or_insert_with(|| {
+                visible(&format!(
+                    "the indexes git reads for the project and its submodules name more than \
+                     {GITLINK_MAX} submodules in all, checked out or not, more than sbx looks at \
+                     to find their repositories; the first past it is `{}`. {GIT_WRITABLE_HINT}",
+                    dir.display()
+                ))
+            });
+            return;
+        }
         let dot_git = dir.join(".git");
         let what = "a submodule's repository";
         if let Some(reason) = git_link_on_the_way(reach, &dot_git, what, GIT_LINK_INSTEAD) {
@@ -1533,8 +1567,8 @@ fn submodule_carrier(
         // Counted before anything is resolved, whatever comes of it: a gitlink this goes on to
         // skip costs a resolution of the path its `.git` names all the same, and the cage writes
         // both the index and the files.
-        carried.looked += 1;
-        if carried.looked > MASK_MAX {
+        carried.looked.with_git += 1;
+        if carried.looked.with_git > MASK_MAX {
             refused.get_or_insert_with(|| {
                 visible(&format!(
                     "the project holds more than {MASK_MAX} submodules with a `.git`, nested ones \
@@ -1628,8 +1662,8 @@ fn submodule_carrier(
         carried.reopened.extend(below.reopened);
         // Counted on from this one's count, so it is the total so far rather than a part of it.
         carried.looked = below.looked;
-        // Past the ceiling the launch is refused already, below or here.
-        if carried.looked > MASK_MAX {
+        // Past a ceiling the launch is refused already, below or here.
+        if carried.looked.past() {
             break;
         }
     }
@@ -4139,9 +4173,12 @@ impl WorktreeScan {
 /// in full and whether the walk stopped at its bound.
 ///
 /// Found by file type, as [`submodule_carrier`] finds them, and followed through a `.git` file only
-/// to a repository the cage writes ([`Reach`]), the one kind it can have added a gitlink to.
+/// to a repository the cage writes ([`Reach`]), the one kind it can have added a gitlink to. Bounded
+/// as that is, since the cage can fill an index during the session.
 #[derive(Default)]
 struct GitlinkScan {
+    /// How many gitlinks it has looked at, at most [`GITLINK_MAX`].
+    looked: usize,
     repos: BTreeSet<PathBuf>,
     /// The git directory of each repository in `repos` the walk followed.
     git_dirs: Vec<PathBuf>,
@@ -4164,10 +4201,14 @@ impl GitlinkScan {
             return;
         };
         for dir in links {
-            if depth >= SUBMODULE_DEPTH || self.repos.len() >= MASK_MAX {
+            if depth >= SUBMODULE_DEPTH
+                || self.repos.len() >= MASK_MAX
+                || self.looked >= GITLINK_MAX
+            {
                 self.more = true;
                 return;
             }
+            self.looked += 1;
             let dot_git = dir.join(".git");
             let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
                 continue;
@@ -10307,6 +10348,72 @@ mod tests {
             why.contains(&format!("`{}`", crate::diag::visible_path(&last))),
             "{why}"
         );
+    }
+
+    /// Gitlinks with no `.git` count against a ceiling of their own, those of every index together:
+    /// two submodules whose indexes are one file, each under it, refuse the launch between them,
+    /// and one alone does not. The end of a session stops at the same count, and says so.
+    #[test]
+    fn gitlinks_with_no_repository_are_counted_over_every_index() {
+        let tmp = TmpDir::new();
+        let Some((root, git)) = git_project(&tmp) else {
+            skip_incapable!("skipping the gitlink ceiling: no git on this host");
+            return;
+        };
+        let subs = ["a", "b"].map(|sub| sub.to_string());
+        add_gitlinks(&root, git, &subs);
+        let shared = tmp.path().join("index");
+        let named = GITLINK_MAX / 2;
+        std::fs::write(&shared, gitlink_index(named)).unwrap();
+        let fill = |sub: &str| {
+            let dot_git = root.join(sub).join(".git");
+            std::fs::create_dir_all(&dot_git).unwrap();
+            std::fs::write(dot_git.join("config"), b"").unwrap();
+            readable_git_dir(&dot_git);
+            std::fs::hard_link(&shared, dot_git.join("index")).unwrap();
+        };
+        fill("a");
+        let e = expand(&root, &FsPolicy::default(), &[], None);
+        assert!(e.refused.is_none(), "{:?}", e.refused);
+        let watch = GitWatch::start(&root, false, &[], None).expect("a carried repository");
+
+        fill("b");
+        let e = expand(&root, &FsPolicy::default(), &[], None);
+        let why = e.refused.expect("refused");
+        // `a`, its gitlinks, `b`, and the ones of `b` up to the ceiling: the next is past it.
+        let first = root.join(format!("b/{:07}", GITLINK_MAX - named - 2));
+        assert!(
+            why.contains(&format!("more than {GITLINK_MAX} submodules in all"))
+                && why.contains(&format!("`{}`", crate::diag::visible_path(&first))),
+            "{why}"
+        );
+        let found = watch.findings();
+        assert!(
+            found
+                .iter()
+                .any(|f| f.contains("more submodules after the session than sbx follows")),
+            "{found:#?}"
+        );
+    }
+
+    /// The bytes of a version 2 index of `count` gitlinks, named by their number on seven digits.
+    fn gitlink_index(count: usize) -> Vec<u8> {
+        let mut index = b"DIRC".to_vec();
+        index.extend(2u32.to_be_bytes());
+        index.extend(u32::try_from(count).unwrap().to_be_bytes());
+        for i in 0..count {
+            let name = format!("{i:07}");
+            let mut entry = vec![0u8; 24];
+            entry.extend(GITLINK_MODE.to_be_bytes());
+            entry.extend([0u8; 12]);
+            entry.extend([0x11u8; 20]);
+            entry.extend(u16::try_from(name.len()).unwrap().to_be_bytes());
+            entry.extend(name.as_bytes());
+            entry.resize((entry.len() + 8) / 8 * 8, 0);
+            index.extend(entry);
+        }
+        index.extend([0u8; 20]);
+        index
     }
 
     /// A gitlink is counted once its `.git` is there, before what that names is resolved: one whose
