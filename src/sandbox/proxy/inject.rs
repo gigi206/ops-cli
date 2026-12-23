@@ -505,12 +505,12 @@ pub(crate) struct SecretNeedle {
     /// proper prefix of `bytes[..=i]` that is also a suffix of it.
     ///
     /// It answers one question, [`Self::prefix_suffix_len`], and it is built with the needle for
-    /// the same reason the searcher is: that question is asked of every record a size cap cut.
-    /// Answering it by testing each candidate length in turn is quadratic in the needle, and the
-    /// needle's *value* is chosen by the cage — an `Authorization` of 16 KiB of one repeated byte
-    /// made the decision cost 1.4 ms against 22 us for masking 64 KiB beside it, on a host thread
-    /// outside the cage's own limits. With this table the walk is linear in the needle and there is
-    /// no shape of value that is worse than another.
+    /// the same reason the searcher is: that question is asked of every record a size cap cut, and
+    /// testing each candidate length in turn would be quadratic in the needle, whose *value* is
+    /// chosen by the cage — an `Authorization` of 16 KiB of one repeated byte made the decision
+    /// cost 1.4 ms against 22 us for masking 64 KiB beside it, on a host thread outside the cage's
+    /// own limits. With this table the walk is linear in the needle and there is no shape of value
+    /// that is worse than another.
     fail: Vec<u32>,
     /// Whether this needle was **learned from traffic** rather than derived from a declaration.
     ///
