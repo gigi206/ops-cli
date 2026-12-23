@@ -99,7 +99,7 @@ A `deny` is a **hard stop on the `execve` it names**, even against a hostile age
 a seccomp exec gate are closed by the kernel: a foreign-ABI `execve` (the i386 compat call from a
 64-bit process) is *killed* by the mandatory syscall denylist's architecture guard rather than
 slipping through, and an agent cannot install its own notification filter to intercept its own
-`execve`s (the kernel allows only one such listener, held here by the launcher). Three more, where
+`execve`s (the kernel allows only one such listener, held here by the launcher). Four more, where
 one `execve` runs a program it does not name, are closed by sbx and described under
 [what one `execve` can run](#what-one-execve-can-run). So `deny = "curl"` stops every `execve`
 whose target is *named* `curl`, from whatever directory, and behind whatever interpreter.
@@ -110,10 +110,7 @@ guardrail rather than a full containment boundary:
 - a rule decides a **name**, and a cage that can write a file can give the same bytes another one:
   `cp /usr/bin/curl ./x && ./x` is a program no rule about `curl` names. Nothing decided by name
   reaches that, which is why `[proc]` is a way to keep an agent off the tools you did not mean it
-  to reach, and not a way to bound what it can do with the ones it has. Neither does a rule reach
-  the program an ELF file names as its own interpreter in its header (`PT_INTERP`, a dynamic loader
-  in every ordinary binary): the kernel starts it inside the same `execve`, and sbx does not read
-  that header. Building such a file takes no more than the copy does;
+  to reach, and not a way to bound what it can do with the ones it has;
 - an agent can do harm **in-process** (in its own interpreter) without `execve`ing anything at all, which is also why `allow`ing a shell or a language runtime concedes most of the gate: what it does
   with its own builtins never reaches a syscall to decide;
 - `allow`/approval re-runs the real syscall, which is **TOCTOU-racy** against an adversary that swaps
@@ -148,7 +145,7 @@ thing policy matches on), not the full argv: a `curl https://â€¦` appears as `â€
 
 ## What one `execve` can run
 
-One `execve` can run a program other than the one it names, and sbx decides both. Two shapes reach
+One `execve` can run a program other than the one it names, and sbx decides both. Three shapes reach
 that far:
 
 - **A dynamic loader on the command line.** `ld-linux-x86-64.so.2 /usr/bin/curl` is a single
@@ -166,13 +163,21 @@ that far:
   inside the same call, so sbx follows the chain to the kernel's own limit and decides every link:
   a script naming a script naming `/bin/sh` is still stopped by `deny = "sh"`. A chain longer than
   that limit is refused with the `ELOOP` the kernel itself would answer.
+- **An ELF header.** A binary names in its own header (`PT_INTERP`) the program the kernel starts
+  first, inside the same `execve`. In an ordinary binary that is the dynamic loader, but a cage can
+  write one that names any statically linked program. sbx reads the header and decides that program
+  too, for the file the `execve` names and for every interpreter a `#!` line leads to: with
+  `deny = "curl"`, a file whose header names `/usr/bin/curl` does not run. A name ending in `.so` or
+  `.so.<version>` is taken for a loader and is not decided, so an `allow` list does not have to name
+  the loader of the programs it lists, and a `deny` on a loader stops the command line above rather
+  than every dynamic binary. A program copied under such a name is, again, a program no rule names.
 
-In both shapes the interpreter's **arguments** are not decided, only the program: `#!/usr/bin/env
-python3` is decided as `/usr/bin/env`, and `ld.so /bin/grep curl` is not refused by a rule about
-`curl`. A payload written in an argument therefore runs only under an interpreter a rule already
-allows.
+In every shape the interpreter's **arguments** are not decided, only the program:
+`#!/usr/bin/env python3` is decided as `/usr/bin/env`, and `ld.so /bin/grep curl` is not refused by
+a rule about `curl`. A payload written in an argument therefore runs only under an interpreter a
+rule already allows.
 
-A `#!` line that names a dynamic loader is where the two shapes meet, and there the argument is the
+A `#!` line that names a dynamic loader is where the first two shapes meet, and there the argument is the
 program: `#!/lib64/ld-linux-x86-64.so.2 /usr/bin/curl` runs `curl` inside the same `execve`. sbx
 decides it like the loader's own command line. A line that ends on an option taking a value, such as
 `--library-path`, leaves the program to whatever arguments the script is called with; nothing in the

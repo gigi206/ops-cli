@@ -93,10 +93,10 @@
 //!   only make `execve` **more** restrictive (this filter's `USER_NOTIF` outranks a later `ALLOW`), so
 //!   it can deny its own `execve` but never run a denied binary without the supervisor's `CONTINUE`.
 //!
-//! Two routes the kernel does not close by issuing a second `execve`, and only one of them is shut
-//! here. `execve("./script")` on a file whose first two bytes are `#!` is a single syscall — the
+//! Three routes run a second program with no second `execve`, and each is closed here.
+//! `execve("./script")` on a file whose first two bytes are `#!` is a single syscall — the
 //! kernel loads the named interpreter inside that same call — so the supervisor is notified of
-//! `./script` and never of `/bin/sh`. That one is closed: the target's first bytes are read through
+//! `./script` and never of `/bin/sh`. The target's first bytes are read through
 //! a vouched probe whose type is asked before it is read (the shape the open lens walks,
 //! [`exec_head`]), the `#!` line is parsed
 //! ([`crate::proc_policy::shebang_interpreter`]), and the interpreter is decided as well, on the
@@ -120,6 +120,15 @@
 //! the union cannot be less strict than the kernel's own answer. Handlers are registered globally,
 //! so what this process reads is what the cage's `execve` meets; one enrolled *during* a launch is
 //! not seen by it, which needs a privilege the cage does not have.
+//!
+//! **The interpreter an ELF file names in its header is the third.** The kernel maps what
+//! `PT_INTERP` names beside the file and enters it first, so a file whose header names a statically
+//! linked `/usr/bin/curl` runs `curl`. The header is read where it says the name is
+//! ([`crate::proc_policy::elf_interpreters`]) and the name decided like the others, for the file
+//! named and for every one a chain reaches. One named like a shared object is left out: that is the
+//! dynamic loader of every ordinary binary, which goes on to run the file already decided, and an
+//! allowlist would otherwise have to name it beside each program. What that leaves is a program the
+//! cage gave such a name, which is a renamed program like any other.
 //!
 //! **An exec named by descriptor is read through the caller's own `/proc` entry**, which is the one
 //! place a vouched walk cannot reach: `execveat(fd, "", …, AT_EMPTY_PATH)` on a `memfd` -- what
@@ -533,8 +542,9 @@ pub(crate) fn wrap_command(cmd: Vec<OsString>, open_lens: bool) -> Vec<OsString>
 /// and one walked less far would leave the program that does run undecided.
 const SHEBANG_HOPS: usize = 5;
 
-/// One program an `execve` hands itself on to: what names it, a `#!` line, a `binfmt_misc` handler
-/// or the arguments of the dynamic loader one of those names, and its path.
+/// One program an `execve` hands itself on to: what names it, a `#!` line, a `binfmt_misc` handler,
+/// the arguments of the dynamic loader one of those names or the header of an ELF file
+/// (`PT_INTERP`), and its path.
 struct Link {
     by: &'static str,
     program: String,
@@ -583,16 +593,21 @@ struct Notified<'a> {
     shown: &'a str,
 }
 
-/// Decide the programs one `execve` runs behind the file it names, whose first bytes are `head` and
+/// Decide the programs one `execve` runs behind the file it names, which starts as `head` says and
 /// whose own verdict is `verdict`. `Some` where one of them changes the answer or could not be
 /// established, `None` where the verdict stands.
 ///
-/// The kernel runs another program inside the same syscall for two reasons: a `#!` line, and a
-/// `binfmt_misc` handler that claims the file, which nothing in the file names. It then re-enters
-/// its handler loop for the interpreter it has just loaded, so both are asked of every file reached
-/// and not of the first alone: an interpreter that is itself a script hands the exec on again, and so
-/// does one a handler claims, or a handler's own that is a script. Measured: a script naming a
-/// script naming `/bin/sh` starts the shell from one `execve`.
+/// The kernel runs another program inside the same syscall for three reasons: a `#!` line, a
+/// `binfmt_misc` handler that claims the file, which nothing in the file names, and the interpreter
+/// an ELF file names in its header. After the first two it re-enters its handler loop for the
+/// interpreter it has just loaded, so all three are asked of every file reached and not of the first
+/// alone: an interpreter that is itself a script hands the exec on again, and so does one a handler
+/// claims, or a handler's own that is a script. Measured: a script naming a script naming `/bin/sh`
+/// starts the shell from one `execve`.
+///
+/// The interpreter of an ELF file ends the chain: the kernel maps it as it is, and asks neither a
+/// `#!` line nor a handler of it. One named like a shared object is a dynamic loader, which runs the
+/// file already decided, so it is not decided ([`crate::proc_policy::is_shared_object`]).
 ///
 /// The handlers are asked of a script too, ELF binaries included: the kernel tries `binfmt_misc`
 /// before its built-in formats. Which of the two it takes is not settled here, so both are decided.
@@ -602,7 +617,7 @@ fn decide_behind(
     pid: u32,
     notif: Option<(libc::c_int, u64)>,
     named: &Notified<'_>,
-    head: Vec<u8>,
+    head: ExecHead,
     verdict: Verdict,
 ) -> Option<Decided> {
     let decided = |verdict, links: &[Link], because| {
@@ -623,6 +638,10 @@ fn decide_behind(
     // Each file still to be looked behind, with how many interpreters the kernel has loaded by then.
     let mut files = vec![(named.path.to_string(), head, 0)];
     while let Some((file, head, hops)) = files.pop() {
+        let ExecHead {
+            bytes: head,
+            interpreters,
+        } = head;
         // A handler whose interpreter was decided already is not followed again: one that claims
         // every file claims its own interpreter too, and what is behind that is known by then.
         let mut next: Vec<Link> = crate::proc_policy::binfmt_interpreters(cx.binfmt, &head, &file)
@@ -649,6 +668,25 @@ fn decide_behind(
             // A chain still rewriting here is one the kernel answers `ELOOP` to, so nothing runs
             // either way -- and what it would have reached was never named.
             return decided(Verdict::Deny, &links, Because::ShebangTooDeep);
+        }
+        for name in interpreters {
+            if crate::proc_policy::is_shared_object(&name) {
+                continue;
+            }
+            let by = "PT_INTERP";
+            // Taken as written, a relative one included, as the path an `execve` carries is.
+            let program = match String::from_utf8(name) {
+                Ok(program) => program,
+                // No rule can be matched against it, and the kernel starts it all the same.
+                Err(e) => {
+                    let program = spelled_out(e.as_bytes());
+                    links.push(Link { by, program });
+                    let errno = unnameable_errno(pid, e.as_bytes());
+                    return decided(Verdict::Deny, &links, Because::Unnameable(errno));
+                }
+            };
+            stricter = stricter.stricter(decide_target(cx, caller, pid, &program));
+            links.push(Link { by, program });
         }
         // The word the kernel passes on for this file, which is the spelling it was opened by.
         let called = if hops == 0 { named.written } else { &file };
@@ -1136,10 +1174,18 @@ fn read_binfmt_rules() -> Vec<crate::proc_policy::BinfmtRule> {
         .collect()
 }
 
-/// The first bytes of the file an `execve` names, read the way the cage's own walk would reach it.
-///
-/// [`crate::proc_policy::SCRIPT_HEAD`] bytes, which is what the kernel itself reads before deciding
-/// whether the file is a script. Fewer are returned only when the file is shorter.
+/// What the kernel reads of a file before it knows which programs its `execve` runs.
+#[derive(Debug, PartialEq, Eq)]
+struct ExecHead {
+    /// The first [`crate::proc_policy::SCRIPT_HEAD`] bytes, which is what the kernel itself reads
+    /// before deciding whether the file is a script. Fewer only when the file is shorter.
+    bytes: Vec<u8>,
+    /// The programs an ELF file names as its own interpreter
+    /// ([`crate::proc_policy::elf_interpreters`]), read where its header says they are.
+    interpreters: Vec<Vec<u8>>,
+}
+
+/// The start of the file an `execve` names, read the way the cage's own walk would reach it.
 ///
 /// Resolved through [`probe_and_vouch`] and not by opening the path directly, for the reason
 /// [`refusal_errno`] gives at length: prefixing `/proc/<pid>/root` keeps the walk on the cage's
@@ -1150,7 +1196,7 @@ fn read_binfmt_rules() -> Vec<crate::proc_policy::BinfmtRule> {
 /// taken again from the cage's root ([`open_lens::probe_from_the_cage_root`]), relative paths
 /// included, and a link into the caller's own `/proc` entry is read before any of it.
 ///
-/// Read through [`script_head`], which opens nothing but a regular file and answers an empty head
+/// Read through [`open_regular`], which opens nothing but a regular file, so the head is empty
 /// for anything else. This runs on the thread every notified open and `execve` of the cage waits
 /// behind, and that the teardown joins: a FIFO with no writer, named here and opened to read, would
 /// hold all three until a writer came.
@@ -1168,7 +1214,7 @@ fn exec_head(
     path: &str,
     by_descriptor: bool,
     notif: Option<(libc::c_int, u64)>,
-) -> Result<Vec<u8>, libc::c_int> {
+) -> Result<ExecHead, libc::c_int> {
     // An object the caller already holds is reached through the caller's **own** `/proc` entry, with
     // no mount asked to vouch for it -- the same exception the open lens makes for an anonymous
     // inode reached that way, and for the same reason: what `/proc/<pid>/fd/<n>` holds is what the
@@ -1194,7 +1240,7 @@ fn exec_head(
         proc_self_behind_a_link(pid, dirfd, path).unwrap_or_else(|| cage_target(pid, dirfd, path))
     });
     // A probe on either side, never a plain open: what the caller holds can be a FIFO or a device as
-    // easily as what a path names, and [`script_head`] asks its type before anything opens it.
+    // easily as what a path names, and [`open_regular`] asks its type before anything opens it.
     let probe = match &target {
         None => open_probe(Path::new(&format!("/proc/{pid}/fd/{dirfd}"))),
         // Only where the kernel's own link is found where the text names it ([`open_held`]): a
@@ -1240,7 +1286,7 @@ fn exec_head(
         }
         Err(e) => return Err(e),
     };
-    let head = script_head(&probe)?;
+    let head = head_of(&probe)?;
     // Every path above named a pid, and a target reaped mid-decision can have its number reissued
     // under the read. Asked after it, like the argument list's own -- see [`target::open_target_mem`].
     if let Some((notif_fd, id)) = notif
@@ -1253,44 +1299,86 @@ fn exec_head(
 
 /// The first [`crate::proc_policy::SCRIPT_HEAD`] bytes of the file an [`open_probe`] descriptor
 /// holds, which is what the kernel itself reads before deciding whether a file is a script, or the
-/// errno the reopen or the read met. Fewer are returned only when the file is shorter.
+/// errno the reopen or the read met. Fewer are returned only when the file is shorter, and none for
+/// anything that is not a regular file ([`open_regular`]).
+pub(crate) fn script_head(probe: &std::fs::File) -> Result<Vec<u8>, libc::c_int> {
+    let Some(file) = open_regular(probe)? else {
+        return Ok(Vec::new());
+    };
+    first_bytes(&file)
+}
+
+/// The same bytes, and the interpreters an ELF file names, read from the one file `probe` holds.
+fn head_of(probe: &std::fs::File) -> Result<ExecHead, libc::c_int> {
+    use std::os::unix::fs::FileExt;
+    let Some(file) = open_regular(probe)? else {
+        return Ok(ExecHead {
+            bytes: Vec::new(),
+            interpreters: Vec::new(),
+        });
+    };
+    let bytes = first_bytes(&file)?;
+    let interpreters = crate::proc_policy::elf_interpreters(&bytes, |at, len| {
+        filled(len, |rest, done| file.read_at(rest, at + done as u64))
+    })?;
+    Ok(ExecHead {
+        bytes,
+        interpreters,
+    })
+}
+
+/// The first [`crate::proc_policy::SCRIPT_HEAD`] bytes of an open file.
+fn first_bytes(mut file: &std::fs::File) -> Result<Vec<u8>, libc::c_int> {
+    use std::io::Read;
+    filled(crate::proc_policy::SCRIPT_HEAD, |rest, _| file.read(rest))
+}
+
+/// The regular file an [`open_probe`] descriptor holds, opened to be read, or the errno that met.
 ///
-/// **Empty for anything that is not a regular file**, and nothing opened to find that out. The
+/// **`None` for anything that is not a regular file**, and nothing opened to find that out. The
 /// kernel runs only a regular file, answering `EACCES` to any other before it reads a byte, so no
 /// other file has a head anyone would act on. And reopening one to read would be the hazard itself:
 /// a FIFO with no writer holds its reader's open until a writer comes, through `/proc/self/fd` as
 /// surely as through its name, and a device would have its driver opened on this host.
-///
-/// Filled rather than read once: a short read would hand the grammar a line the file has not
-/// finished writing out. Bounded in size, not in time: a regular file on a store that can stall
-/// (FUSE, NFS) still holds the read, because bounding that needs a reader that can be abandoned
-/// rather than a ceiling.
-pub(crate) fn script_head(probe: &std::fs::File) -> Result<Vec<u8>, libc::c_int> {
-    use std::io::Read;
+fn open_regular(probe: &std::fs::File) -> Result<Option<std::fs::File>, libc::c_int> {
     use std::os::unix::io::AsRawFd;
     let meta = probe
         .metadata()
         .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
     if !meta.is_file() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     // The probe is an `O_PATH` descriptor, which no read answers; reopening through it reads the
     // object already resolved rather than whatever the path names a moment later -- and it is also
     // where a file that may be executed and not read says `EACCES`.
-    let mut file = std::fs::File::open(format!("/proc/self/fd/{}", probe.as_raw_fd()))
-        .map_err(|e| e.raw_os_error().unwrap_or(libc::EACCES))?;
-    let mut head = vec![0u8; crate::proc_policy::SCRIPT_HEAD];
-    let mut filled = 0;
-    while filled < head.len() {
-        match file.read(&mut head[filled..]) {
+    std::fs::File::open(format!("/proc/self/fd/{}", probe.as_raw_fd()))
+        .map(Some)
+        .map_err(|e| e.raw_os_error().unwrap_or(libc::EACCES))
+}
+
+/// Up to `len` bytes from `read`, which is given the room left and how many bytes are in already.
+/// Fewer are returned only where the file ends.
+///
+/// Filled rather than read once: a short read would hand a grammar a file that has not finished
+/// writing itself out. Bounded in size, not in time: a regular file on a store that can stall (FUSE,
+/// NFS) still holds the read, because bounding that needs a reader that can be abandoned rather than
+/// a ceiling.
+fn filled(
+    len: usize,
+    mut read: impl FnMut(&mut [u8], usize) -> std::io::Result<usize>,
+) -> Result<Vec<u8>, libc::c_int> {
+    let mut bytes = vec![0u8; len];
+    let mut done = 0;
+    while done < len {
+        match read(&mut bytes[done..], done) {
             Ok(0) => break,
-            Ok(n) => filled += n,
+            Ok(n) => done += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.raw_os_error().unwrap_or(libc::EIO)),
         }
     }
-    head.truncate(filled);
-    Ok(head)
+    bytes.truncate(done);
+    Ok(bytes)
 }
 
 /// The programs a notified loader `execve` would run, read from the parked target's own `argv`.
@@ -1709,7 +1797,7 @@ fn refusal_detail(because: Because, by: &str) -> Option<String> {
              it was refused rather than run"
             .to_string(),
         Because::UnreadableShebang => "the first bytes of this file could not be read, so the \
-             interpreter a `#!` line may name could not be decided — and a file this sandbox can \
+             interpreter a `#!` line or an ELF header may name could not be decided — and a file this sandbox can \
              reach without reading runs its interpreter all the same, so it was refused rather than \
              run"
             .to_string(),

@@ -331,6 +331,49 @@ pub(crate) fn output_past_etxtbsy(cmd: &mut std::process::Command) -> std::proce
     past_etxtbsy("run", || cmd.output())
 }
 
+/// An ELF file of this machine that is its header, one program header per segment given as its type
+/// and its bytes, then those bytes. In the 64-bit layout where `wide`, in the 32-bit one otherwise.
+///
+/// Nothing in it can be run: what the kernel makes of the headers is all a test asks of it. The
+/// table starts right after the file header, at 64 or 52, and each entry is 56 or 32 bytes.
+pub(crate) fn elf_file(wide: bool, segments: &[(u32, &[u8])]) -> Vec<u8> {
+    let (header, entry) = if wide { (64, 56) } else { (52, 32) };
+    let word = |n: usize| match wide {
+        true => (n as u64).to_ne_bytes().to_vec(),
+        false => (n as u32).to_ne_bytes().to_vec(),
+    };
+    let half = |n: usize| (n as u16).to_ne_bytes();
+    let machine = match (cfg!(target_arch = "aarch64"), wide) {
+        (false, true) => 62,
+        (false, false) => 3,
+        (true, true) => 183,
+        (true, false) => 40,
+    };
+    let mut file = b"\x7fELF".to_vec();
+    file.extend([if wide { 2 } else { 1 }, 1, 1, 0]);
+    file.resize(16, 0);
+    // A shared object (`ET_DYN`), its machine, the version, no entry point, then the table's place.
+    file.extend([half(3), half(machine)].concat());
+    file.extend(1u32.to_ne_bytes());
+    file.extend([word(0), word(header), word(0)].concat());
+    file.extend(0u32.to_ne_bytes());
+    file.extend([header, entry, segments.len(), 0, 0, 0].map(half).concat());
+    let mut at = header + entry * segments.len();
+    for (kind, bytes) in segments {
+        let mut segment = kind.to_ne_bytes().to_vec();
+        // The 64-bit layout keeps the flags beside the type, the 32-bit one after the sizes.
+        if wide {
+            segment.extend(4u32.to_ne_bytes());
+        }
+        segment.extend([at, at, at, bytes.len(), bytes.len()].map(word).concat());
+        segment.resize(entry, 0);
+        file.extend(segment);
+        at += bytes.len();
+    }
+    segments.iter().for_each(|(_, bytes)| file.extend(*bytes));
+    file
+}
+
 /// Wait for `pid`, a child the test forked, and return its wait status: a wait a signal
 /// interrupted is retried, and any other failure fails the test.
 ///

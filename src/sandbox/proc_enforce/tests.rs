@@ -4912,6 +4912,256 @@ fn a_handler_is_asked_of_every_file_the_kernel_reaches() {
     }
 }
 
+/// A copy of this host's shell whose header names `interpreter` instead of its own loader.
+///
+/// The name is written past the end of the file, where a longer one fits, and the first `PT_INTERP`
+/// made to point at it. `None` where the shell names no interpreter to replace.
+fn shell_naming(interpreter: &[u8]) -> Option<Vec<u8>> {
+    let mut file = std::fs::read("/bin/sh").expect("read the shell");
+    let read = |file: &[u8], at: usize, len: usize| {
+        let mut word = [0u8; 8];
+        word[..len].copy_from_slice(&file[at..at + len]);
+        u64::from_le_bytes(word) as usize
+    };
+    let (table, count) = (read(&file, 32, 8), read(&file, 56, 2));
+    let segment = (0..count)
+        .map(|i| table + i * 56)
+        .find(|at| read(&file, *at, 4) == 3)?;
+    let end = file.len() as u64;
+    file[segment + 8..segment + 16].copy_from_slice(&end.to_le_bytes());
+    file[segment + 32..segment + 40].copy_from_slice(&(interpreter.len() as u64 + 1).to_le_bytes());
+    file.extend(interpreter);
+    file.push(0);
+    Some(file)
+}
+
+/// A program a rule denies does not run because the header of an ELF file named it.
+///
+/// The kernel maps what `PT_INTERP` names inside the `execve` of the file and enters it first, so
+/// the syscall names one program and starts another. The program here is a copy of the loader under
+/// a name of its own: it runs as an interpreter anywhere a dynamic binary does, where any other
+/// would have to be statically linked, and only its name is what a rule reads.
+#[test]
+fn the_interpreter_an_elf_header_names_is_decided_too() {
+    need_host_programs!("/bin/sh");
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::fs::PermissionsExt;
+    let Some(loader) = own_dynamic_loader() else {
+        skip_incapable!("skipping: this test binary maps no dynamic loader to name");
+        return;
+    };
+    let dir = TmpDir::new();
+    let write = |name: &str, bytes: &[u8]| {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).expect("write the fixture");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path.to_str().expect("a utf-8 fixture path").to_string()
+    };
+    let loader = std::fs::read(loader).expect("read the loader");
+    let named = write("asked-for", &loader);
+    let Some(shell) = shell_naming(named.as_bytes()) else {
+        skip_incapable!("skipping: this host's shell names no interpreter to replace");
+        return;
+    };
+    let direct = write("direct", &shell);
+    // The same file reached through a `#!` line, whose one argument is what the shell is given.
+    let line = write("line", format!("#!{direct} -e\nexit 7\n").as_bytes());
+    let odd =
+        std::ffi::OsString::from_vec([dir.join("odd").as_os_str().as_bytes(), b"\xff"].concat());
+    std::fs::copy(&named, &odd).expect("copy the loader");
+    let odd = write("odd", &shell_naming(odd.as_bytes()).expect("named above"));
+
+    // Each is run once with no supervisor, the witness that its header names a program that runs.
+    let called = |program: &str| match program == line {
+        true => vec![program.to_string()],
+        false => ["-c", "exit 7"]
+            .iter()
+            .fold(vec![program.to_string()], |mut argv, word| {
+                argv.push(word.to_string());
+                argv
+            }),
+    };
+    for program in [&direct, &line, &odd] {
+        let argv = called(program);
+        let ran = crate::testutil::output_past_etxtbsy(
+            std::process::Command::new(&argv[0]).args(&argv[1..]),
+        );
+        assert_eq!(ran.status.code(), Some(7), "{program} runs: {ran:?}");
+    }
+    let run = |program: &str, policy: &ProcPolicy| {
+        let argv = called(program);
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let (code, ring) = run_under_supervisor(&argv, policy, &ProcOverlay::new());
+        (code, ring.snapshot(None).events)
+    };
+
+    let elsewhere = ProcPolicy::new(ProcMode::Enforce, &[], &["/bin/nonexistent".to_string()]);
+    let denied = ProcPolicy::new(ProcMode::Enforce, &[], &["asked-for".to_string()]);
+    for program in [&direct, &line] {
+        let (code, events) = run(program, &elsewhere);
+        assert_eq!(code, Some(7), "no rule speaks about {program}: {events:?}");
+        let (code, events) = run(program, &denied);
+        assert_eq!(
+            code,
+            Some(126),
+            "a denied program must not run because a header named it: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.verdict == "deny" && e.command.contains(&format!("PT_INTERP {named}"))),
+            "the record names the program the rule spoke about: {events:?}"
+        );
+    }
+    // A name no rule can be matched against, and the kernel starts all the same.
+    let (code, events) = run(&odd, &elsewhere);
+    assert_eq!(code, Some(126), "refused for its name: {events:?}");
+    assert!(
+        events.iter().any(|e| e.command.contains("/odd\\xff")),
+        "and the record spells it: {events:?}"
+    );
+}
+
+/// An allowlist does not have to name the loader of the programs it lists, and still has to name any
+/// other program a header hands the exec to, one held by a descriptor included.
+#[test]
+fn an_allowlist_is_asked_about_a_named_interpreter_and_not_about_a_loader() {
+    use crate::testutil::elf_file;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let dir = TmpDir::new();
+    let listed = dir.join("listed");
+    let listed = listed.to_str().expect("a utf-8 fixture path");
+    let ask = ProcPolicy::new(ProcMode::Ask, &[listed.to_string()], &[]);
+    let parts = DecidingParts::new();
+    let cx = parts.cx(&ask);
+    let me = std::process::id();
+    let path = std::ffi::CString::new(listed).expect("no NUL in it");
+    for (interpreter, expected) in [
+        ("/lib64/ld-linux-x86-64.so.2", Verdict::Allow),
+        ("/lib/ld-musl-x86_64.so.1", Verdict::Allow),
+        ("/usr/bin/curl", Verdict::Ask),
+        ("curl", Verdict::Ask),
+        (listed, Verdict::Allow),
+    ] {
+        let segment = format!("{interpreter}\0");
+        let file = elf_file(true, &[(3, segment.as_bytes())]);
+        std::fs::write(listed, &file).expect("write the file");
+        let (verdict, shown) = decided(exec_verdict(
+            &cx,
+            &[],
+            me,
+            libc::AT_FDCWD,
+            path.as_ptr() as u64,
+            0,
+            None,
+        ));
+        assert_eq!(verdict, expected, "{interpreter}: {shown}");
+        let behind = format!("{listed} (PT_INTERP {interpreter})");
+        let record = if expected == Verdict::Ask {
+            &behind
+        } else {
+            listed
+        };
+        assert_eq!(shown, record, "{interpreter}");
+
+        // SAFETY: the name is a live C string, and the call returns a descriptor or -1.
+        let fd = unsafe { libc::memfd_create(c"held".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0, "a memfd: {}", std::io::Error::last_os_error());
+        // SAFETY: fd is a fresh descriptor the OwnedFd takes sole ownership of.
+        let held = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        std::io::Write::write_all(&mut &held, &file).expect("fill the memfd");
+        let head = exec_head(&CageMounts::default(), me, held.as_raw_fd(), "", true, None)
+            .expect("what the caller holds is read");
+        assert_eq!(head.interpreters, [interpreter.as_bytes()]);
+    }
+}
+
+/// The interpreter read from a header is the one the kernel opens, and none is read from a file the
+/// kernel refuses to load.
+///
+/// The kernel says which it opened by the errno it fails with: one name leads nowhere and the other
+/// to a file nobody may execute, and a header it does not accept is `ENOEXEC`.
+#[test]
+fn the_interpreter_read_from_an_elf_header_is_the_one_the_kernel_opens() {
+    use crate::testutil::elf_file;
+    use std::os::unix::fs::PermissionsExt;
+    const LOAD: u32 = 1;
+    const INTERP: u32 = 3;
+    let dir = TmpDir::new();
+    let name = |file: &str| dir.join(file).to_str().expect("utf-8").to_string();
+    let (absent, closed) = (name("absent"), name("closed"));
+    std::fs::write(&closed, b"").expect("write the closed file");
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let (a, c) = (format!("{absent}\0"), format!("{closed}\0"));
+    let (a, c) = (a.as_bytes(), c.as_bytes());
+    let wide = |segments: &[(u32, &[u8])]| elf_file(true, segments);
+    let patched = |at: usize, bytes: &[u8]| {
+        let mut file = wide(&[(LOAD, b"x"), (INTERP, a)]);
+        file[at..at + bytes.len()].copy_from_slice(bytes);
+        file
+    };
+    let many = |count: usize| {
+        let mut segments = vec![(LOAD, &b"x"[..]); count];
+        segments.push((INTERP, a));
+        wide(&segments)
+    };
+    let mut short = wide(&[(INTERP, a)]);
+    short.pop();
+    let widest = "the widest table";
+    let cases = [
+        ("one", wide(&[(INTERP, a)])),
+        ("the other", wide(&[(INTERP, c)])),
+        ("the first of two", wide(&[(INTERP, c), (INTERP, a)])),
+        ("cut at a NUL", wide(&[(INTERP, &[c, a].concat())])),
+        ("no NUL", wide(&[(INTERP, &a[..a.len() - 1])])),
+        ("one byte", wide(&[(INTERP, b"\0"), (INTERP, a)])),
+        ("too long", wide(&[(INTERP, &[a, &[0; 4096]].concat())])),
+        ("another class", patched(4, &[1])),
+        ("another order", patched(5, &[2])),
+        ("another width", patched(54, &[57])),
+        ("no table", patched(56, &[0])),
+        ("a table out of reach", patched(32, &[0xff; 8])),
+        ("a table past the end", patched(34, &[0xff])),
+        ("a file cut short", short),
+        (widest, many(1169)),
+        ("a wider one", many(1170)),
+    ];
+    let mut opened = std::collections::BTreeSet::new();
+    for (what, file) in cases {
+        let path = dir.join("run");
+        // A new file each time, so no copy of an earlier write descriptor is met.
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, &file).expect("write the file");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let errno = crate::testutil::result_past_etxtbsy(what, || {
+            std::process::Command::new(&path).output()
+        })
+        .expect_err("none of these can run")
+        .raw_os_error();
+        let probe = open_probe(&path).expect("a file just written");
+        let read = head_of(&probe).expect("it is readable").interpreters;
+        let kernel: &[&str] = match errno {
+            Some(libc::ENOENT) => &[&absent],
+            Some(libc::EACCES) => &[&closed],
+            // Refused by a kernel that stops at one page, and read all the same.
+            _ if what == widest => &[&absent],
+            _ => &[],
+        };
+        let read: Vec<&str> = read
+            .iter()
+            .map(|name| std::str::from_utf8(name).expect("utf-8"))
+            .collect();
+        assert_eq!(read, kernel, "{what}: the kernel answered {errno:?}");
+        opened.insert(errno);
+    }
+    assert!(
+        [libc::ENOENT, libc::EACCES, libc::ENOEXEC]
+            .iter()
+            .all(|e| opened.contains(&Some(*e))),
+        "each answer was met, or this compares nothing: {opened:?}"
+    );
+}
+
 /// A `#!` line runs from memory too, and both spellings that reach it are decided.
 ///
 /// An exec can name its target by **descriptor** rather than by a path, and the object behind it
@@ -7707,7 +7957,7 @@ fn self_from_a_nested_pid_namespace_names_the_caller() {
             let mut start = std::fs::read(own).expect("the caller's own file is read");
             start.truncate(crate::proc_policy::SCRIPT_HEAD);
             assert_eq!(
-                head.ok(),
+                head.ok().map(|head| head.bytes),
                 Some(start),
                 "and an exec's head is read from it too, {covered} covered"
             );
@@ -8313,7 +8563,10 @@ fn an_exec_head_behind_the_callers_root_is_not_read_from_this_process() {
     }
     assert_eq!(
         own,
-        Ok(Vec::new()),
+        Ok(ExecHead {
+            bytes: Vec::new(),
+            interpreters: Vec::new(),
+        }),
         "the cage's own pipe is read, as no script"
     );
 }
