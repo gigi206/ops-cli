@@ -285,7 +285,12 @@ index it cannot read in full refuses the launch, whether or not the repository s
 submodules, since a gitlink needs no `.gitmodules`: one past its size bound of 64 MiB, some
 650,000 tracked files, which your git still reads, one whose paths together spell more than
 sixteen times its size or one of them more than 4096 bytes, which a version-4 index the cage
-writes can do in a few MiB, or a split index whose shared index is missing. So does a link where a submodule's `.git` is looked for. Holding a submodule's configuration costs what holding `.git/config` costs:
+writes can do in a few MiB, or a split index whose shared index is missing. A sparse index
+refuses too, since a directory it keeps in place of its files can hide a submodule: if you turned
+it on yourself, `git sparse-checkout reapply --no-sparse-index` writes it in full, and the sparse
+checkout stays. So does an index the cage wrote for your git to read other entries from than those that follow one
+another in it, or a submodule named by a path git never writes, absolute or with a `..`. So does
+a link where a submodule's `.git` is looked for. Holding a submodule's configuration costs what holding `.git/config` costs:
 `git submodule update` rewrites the submodule's configuration every time it runs and is
 refused, as are `git submodule sync`, `git config` and `git remote add` inside a submodule, and
 `git mv` or `git rm` of a submodule's directory, which is held in place. The commits, branches

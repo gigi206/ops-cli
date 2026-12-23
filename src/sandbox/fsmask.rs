@@ -3778,9 +3778,9 @@ impl RepoWatch {
         {
             out.push(format!(
                 "`{}` cannot be read in full after the session (larger than sbx reads, spelling \
-                 paths past what its size allows, split from a shared index sbx cannot read, or \
-                 of another format), so a submodule's \
-                 repository added during it cannot be named, and the next launch refuses until it \
+                 paths past what its size allows, naming a submodule by a path git does not \
+                 write, split from a shared index sbx cannot read, sparse, or of another format), \
+                 so a submodule's repository added during it cannot be named, and the next launch refuses until it \
                  can. Check the gitlinks from a cage (`sbx run -- git ls-files --stage`) before \
                  running git here",
                 index.display()
@@ -4674,7 +4674,7 @@ fn guard_git_tracked(root: &Path, denied: &[Masked], warnings: &mut Vec<String>)
 /// and this launcher is pointed at a project it treats as untrusted — `core.fsmonitor` alone turns
 /// a status query into "run this program". Reading the index is the same answer with no execution.
 ///
-/// The index is read as [`read_git_index`] reads it. An unreadable, oversized, unknown or malformed
+/// The index is read as [`read_git_index`] reads it. An unreadable, oversized, sparse or malformed
 /// index yields `None`, and the guard simply does not fire — it is an aid, not a gate.
 fn git_tracked_paths(git_dir: &Path) -> Option<BTreeSet<String>> {
     read_git_index(git_dir, git_dir).ok()?.map(tracked_paths)
@@ -4702,6 +4702,13 @@ const SHA256_LEN: usize = 32;
 
 /// The mode git records for a gitlink: a submodule's commit, whose directory holds a repository.
 const GITLINK_MODE: u32 = 0o160000;
+
+/// The mode git records for a directory whose files a sparse index leaves out: their tree, in place
+/// of an entry for each of them.
+const SPARSE_DIR_MODE: u32 = 0o040000;
+
+/// The part of an index entry's mode git tells what the entry is by, whatever the rest holds.
+const MODE_KIND: u32 = 0o170000;
 
 /// One entry of a git index, as far as the checks here read it.
 struct IndexEntry {
@@ -5117,6 +5124,15 @@ const INDEX_PATH_BYTES_PER_BYTE: usize = 16;
 ///
 /// The paths are held within [`INDEX_PATH_MAX`] each and [`INDEX_PATH_BYTES_PER_BYTE`] times the
 /// blob together: an index the cage wrote to spell more is one this does not read in full.
+///
+/// Nor is one that git would read other entries from, since a gitlink among those would go unseen:
+/// - an entry whose flags count another length than its path's, which git goes by to find the next
+///   entry, and the path's end only when the count is at its largest;
+/// - a directory a sparse index keeps in place of its files, whose tree may hold a gitlink git
+///   finds when it reads it, and any extension git refuses to go on without knowing;
+/// - offsets of the entries, or of the first extension, other than where the entries and the
+///   extensions follow one another ([`block_offsets_fit`], [`extensions_start_at`]): git reads
+///   from those offsets instead when `index.threads` has it read in parallel.
 fn parse_git_index_entries(data: &[u8], hash_len: usize) -> Option<IndexBlob> {
     if data.len() < 12 || &data[0..4] != b"DIRC" {
         return None;
@@ -5132,6 +5148,8 @@ fn parse_git_index_entries(data: &[u8], hash_len: usize) -> Option<IndexBlob> {
     // What the paths read so far hold, against what an index of this size may spell.
     let mut held: usize = 0;
     let ceiling = data.len().saturating_mul(INDEX_PATH_BYTES_PER_BYTE);
+    // Where each entry starts, and whether its path is spelled without the previous one's.
+    let mut starts: Vec<(usize, bool)> = Vec::new();
     for _ in 0..count {
         let start: usize = pos;
         // Ten 4-byte fields, the fifth being the mode, then the object name, then the flags whose
@@ -5142,6 +5160,9 @@ fn parse_git_index_entries(data: &[u8], hash_len: usize) -> Option<IndexBlob> {
             return None;
         }
         let mode = u32::from_be_bytes(data[mode_at..mode_at + 4].try_into().ok()?);
+        if mode & MODE_KIND == SPARSE_DIR_MODE {
+            return None;
+        }
         let flags = u16::from_be_bytes(data[flags_at..flags_at + 2].try_into().ok()?);
         let mut name_at = flags_at + 2;
         // Bit 0x4000 of the extended flags is `skip-worktree`, which git sets on `update-index
@@ -5155,17 +5176,18 @@ fn parse_git_index_entries(data: &[u8], hash_len: usize) -> Option<IndexBlob> {
             skip_worktree = extended & 0x4000 != 0;
             name_at += 2;
         }
+        let mut whole = true;
         let path = if version == 4 {
             let (strip, used) = index_varint(data.get(name_at..)?)?;
             name_at += used;
             let end = name_at + data.get(name_at..)?.iter().position(|&b| b == 0)?;
             let mut path = previous[..previous.len().checked_sub(strip)?].to_vec();
+            whole = path.is_empty();
             path.extend_from_slice(&data[name_at..end]);
             pos = end + 1;
             path
         } else {
-            // The 12-bit length in the flags saturates at 0xFFF, so the NUL is the authority
-            // either way; entries are padded with NULs to a multiple of 8 from their own start.
+            // Entries are padded with NULs to a multiple of 8 from their own start.
             let end = name_at + data.get(name_at..)?.iter().position(|&b| b == 0)?;
             pos = start + (end + 1 - start).div_ceil(8) * 8;
             data[name_at..end].to_vec()
@@ -5173,6 +5195,12 @@ fn parse_git_index_entries(data: &[u8], hash_len: usize) -> Option<IndexBlob> {
         if pos > data.len() || path.len() > INDEX_PATH_MAX {
             return None;
         }
+        // The 12-bit length in the flags saturates, and the NUL is then the authority.
+        let counted = usize::from(flags & 0xfff);
+        if counted != 0xfff && counted != path.len() {
+            return None;
+        }
+        starts.push((start, whole));
         held = held.checked_add(path.len())?;
         if held > ceiling {
             return None;
@@ -5187,16 +5215,76 @@ fn parse_git_index_entries(data: &[u8], hash_len: usize) -> Option<IndexBlob> {
     // The extensions run from the last entry to the checksum: four bytes of signature and four of
     // length each.
     let body_end = data.len().saturating_sub(hash_len);
+    if !extensions_start_at(&data[..body_end], pos, hash_len) {
+        return None;
+    }
     let mut link = None;
     while pos + 8 <= body_end {
         let size = u32::from_be_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
         let next = pos.checked_add(8)?.checked_add(size)?;
-        if &data[pos..pos + 4] == b"link" {
-            link = Some(split_link(data.get(pos + 8..next)?, hash_len)?);
+        match &data[pos..pos + 4] {
+            b"link" if link.is_none() => {
+                link = Some(split_link(data.get(pos + 8..next)?, hash_len)?);
+            }
+            b"IEOT" if !block_offsets_fit(data.get(pos + 8..next)?, &starts) => return None,
+            // git passes over an extension it does not know only when an upper-case letter opens
+            // its name.
+            name if !name[0].is_ascii_uppercase() => return None,
+            _ => {}
         }
         pos = next;
     }
     Some(IndexBlob { entries: out, link })
+}
+
+/// Whether the `body` of the `IEOT` extension, which has git read the entries in blocks at the
+/// offsets it lists, lists the entries read one after another: each block starts where the
+/// next entry does, with a path spelled whole (`starts`), and together they hold every entry.
+fn block_offsets_fit(body: &[u8], starts: &[(usize, bool)]) -> bool {
+    let number = |at: &[u8; 4]| usize::try_from(u32::from_be_bytes(*at)).unwrap_or(usize::MAX);
+    let Some((version, blocks)) = body.split_first_chunk::<4>() else {
+        return false;
+    };
+    let (blocks, rest) = blocks.as_chunks::<8>();
+    if number(version) != 1 || blocks.is_empty() || !rest.is_empty() {
+        return false;
+    }
+    let mut read = 0;
+    for block in blocks {
+        let Some((offset, count)) = block
+            .split_first_chunk::<4>()
+            .and_then(|(offset, count)| Some((number(offset), number(count.first_chunk()?))))
+        else {
+            return false;
+        };
+        if count == 0 || starts.get(read) != Some(&(offset, true)) {
+            return false;
+        }
+        read = read.saturating_add(count);
+    }
+    read == starts.len()
+}
+
+/// Whether the `EOIE` extension git looks for at the very end of the index, `body` being the index
+/// without its checksum, gives `entries_end` as the place where the extensions start; `true` when
+/// there is none there. git reads the extensions from that place, and the extension's own hash
+/// covers their names and sizes only, so another place it named would have git read others.
+///
+/// It is looked for where git looks, back from the end: git counts a SHA-1 in its size whatever
+/// the repository names its objects by, and writes a hash of `hash_len` bytes.
+fn extensions_start_at(body: &[u8], entries_end: usize, hash_len: usize) -> bool {
+    [SHA1_LEN, hash_len].iter().all(|hash| {
+        let named = body
+            .len()
+            .checked_sub(12 + hash)
+            .and_then(|at| body[at..].first_chunk::<12>());
+        match named {
+            Some([b'E', b'O', b'I', b'E', _, _, _, _, offset @ ..]) => {
+                usize::try_from(u32::from_be_bytes(*offset)) == Ok(entries_end)
+            }
+            _ => true,
+        }
+    })
 }
 
 /// git's offset varint, which index version 4 writes the stripped length in, and how many bytes
@@ -5223,8 +5311,9 @@ fn index_varint(data: &[u8]) -> Option<(usize, usize)> {
 /// whether that stops the launch.
 ///
 /// Read rather than asked, for the reason [`git_tracked_paths`] gives: listing the index through
-/// git runs what its configuration names. A path that is not plain names below the work tree, an
-/// empty one included, is not one git writes, and is left out.
+/// git runs what its configuration names. git writes a gitlink's path as plain names below the
+/// work tree, and follows any other one it reads: one that is absolute, opens with `./` or holds
+/// a `..` is an `Err`, and an empty one, which leads nowhere, is left out.
 fn gitlinks(repo: &GitRepo) -> Result<Vec<PathBuf>, String> {
     use std::os::unix::ffi::OsStrExt;
     let index = repo.dir.join("index");
@@ -5233,27 +5322,41 @@ fn gitlinks(repo: &GitRepo) -> Result<Vec<PathBuf>, String> {
         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
             return Err(format!(
                 "`{}` is not an index sbx reads in full (larger than {} MiB, spelling paths past \
-                 what its size allows, split from a shared index sbx cannot read, or of another \
-                 format), so the submodules whose \
-                 repositories git reads cannot be found. {GIT_WRITABLE_HINT}",
+                 what its size allows, split from a shared index sbx cannot read, sparse, or of \
+                 another format), so the submodules whose repositories git reads cannot be found. \
+                 A sparse one you turned on yourself is written in full by `git sparse-checkout \
+                 reapply --no-sparse-index`. \
+                 {GIT_WRITABLE_HINT}",
                 index.display(),
                 INDEX_MAX / (1024 * 1024)
             ));
         }
         Err(e) => return Err(git_unreadable("read", &index, &e)),
     };
-    Ok(entries
-        .into_iter()
-        .filter(|entry| entry.mode == GITLINK_MODE)
-        .map(|entry| PathBuf::from(std::ffi::OsStr::from_bytes(&entry.path)))
-        .filter(|rel| {
-            rel.components().next().is_some()
-                && rel
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_)))
-        })
-        .map(|rel| repo.work_tree.join(rel))
-        .collect())
+    let mut links = Vec::new();
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.mode & MODE_KIND == GITLINK_MODE)
+    {
+        let rel = Path::new(std::ffi::OsStr::from_bytes(&entry.path));
+        if !rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(format!(
+                "`{}` names a submodule at `{}`, a path git does not write there and follows all \
+                 the same, so the repository your git reads for it cannot be held. Remove the \
+                 index and run `git reset`, which writes it again from the last commit and \
+                 unstages what was staged, then launch again. {GIT_WRITABLE_HINT}",
+                index.display(),
+                rel.display()
+            ));
+        }
+        if !entry.path.is_empty() {
+            links.push(repo.work_tree.join(rel));
+        }
+    }
+    Ok(links)
 }
 
 /// The binds that realise this expansion in the agent's cage.
@@ -9768,6 +9871,304 @@ mod tests {
         assert!(why.contains("larger than 64 MiB"), "{why}");
     }
 
+    /// git finds the entries of its index by what the entries and the extensions say of themselves,
+    /// and the cage writes them. An index made so that git reads a gitlink where reading it one
+    /// entry after another finds a file, or nothing, is not read in full, whichever field says so:
+    /// the length counted in an entry's flags, the mode's other bits, a sparse directory, an
+    /// extension git goes on only when it knows, and the offsets it reads from in parallel.
+    #[test]
+    fn an_index_git_reads_other_entries_from_is_not_read() {
+        /// One entry; `v4` is how many bytes of the previous path a version-4 one strips.
+        fn entry(v4: Option<u8>, mode: u32, counted: usize, spelled: &[u8]) -> Vec<u8> {
+            let mut e = vec![0u8; 60];
+            e[24..28].copy_from_slice(&mode.to_be_bytes());
+            e.extend_from_slice(&u16::try_from(counted).unwrap().to_be_bytes());
+            e.extend(v4);
+            e.extend_from_slice(spelled);
+            e.push(0);
+            if v4.is_none() {
+                e.resize(e.len().next_multiple_of(8), 0);
+            }
+            e
+        }
+        fn extension(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let size = u32::try_from(body.len()).unwrap().to_be_bytes();
+            [&name[..], &size, body].concat()
+        }
+        let index = |version: u32, entries: &[Vec<u8>], extensions: &[u8]| {
+            let count = u32::try_from(entries.len()).unwrap();
+            [
+                &b"DIRC"[..],
+                &version.to_be_bytes(),
+                &count.to_be_bytes(),
+                &entries.concat(),
+                extensions,
+                &[0; SHA1_LEN],
+            ]
+            .concat()
+        };
+        let numbers = |of: &[usize]| {
+            of.iter()
+                .flat_map(|&n| u32::try_from(n).unwrap().to_be_bytes())
+                .collect::<Vec<u8>>()
+        };
+        let read = |data: &[u8]| parse_git_index_entries(data, SHA1_LEN).is_some();
+        const FILE: u32 = 0o100644;
+
+        for v4 in [None, Some(0)] {
+            let version = if v4.is_some() { 4 } else { 2 };
+            assert!(read(&index(version, &[entry(v4, FILE, 1, b"a")], &[])));
+            for counted in [0, 2, 80] {
+                assert!(
+                    !read(&index(version, &[entry(v4, FILE, counted, b"a")], &[])),
+                    "version {version}, {counted} counted for one byte"
+                );
+            }
+            let long = vec![b'p'; 0xfff];
+            assert!(read(&index(version, &[entry(v4, FILE, 0xfff, &long)], &[])));
+        }
+
+        let file = entry(None, FILE, 1, b"a");
+        for mode in [SPARSE_DIR_MODE, SPARSE_DIR_MODE | 0o755] {
+            assert!(!read(&index(2, &[entry(None, mode, 2, b"d/")], &[])));
+        }
+        for (name, known) in [
+            (b"TREE", true),
+            (b"ZZZZ", true),
+            (b"sdir", false),
+            (b"zzzz", false),
+        ] {
+            let data = index(2, std::slice::from_ref(&file), &extension(name, b""));
+            assert_eq!(read(&data), known, "{}", name.escape_ascii());
+        }
+
+        // Three entries of 64 bytes from offset 12, the extensions from offset 204.
+        let three = [
+            file.clone(),
+            entry(None, FILE, 1, b"b"),
+            entry(None, FILE, 1, b"c"),
+        ];
+        for (blocks, fit) in [
+            (&[1, 12, 2, 140, 1][..], true),
+            (&[1, 12, 3], true),
+            (&[2, 12, 3], false),
+            (&[1], false),
+            (&[1, 12, 2], false),
+            (&[1, 12, 2, 76, 1], false),
+            (&[1, 12, 2, 212, 1], false),
+            (&[1, 12, 2, 140, 2], false),
+            (&[1, 12, 3, 204, 0], false),
+        ] {
+            let data = index(2, &three, &extension(b"IEOT", &numbers(blocks)));
+            assert_eq!(read(&data), fit, "{blocks:?}");
+        }
+        for (start, fit) in [(204, true), (212, false), (76, false)] {
+            let end = [numbers(&[start]), vec![0; SHA1_LEN]].concat();
+            let extensions = [extension(b"TREE", b"12345678"), extension(b"EOIE", &end)].concat();
+            assert_eq!(read(&index(2, &three, &extensions)), fit, "{start}");
+        }
+        // git looks for the extension back from the end by the size of a SHA-1, and writes it with
+        // the hash of the repository's object names.
+        for hash in [SHA1_LEN, SHA256_LEN] {
+            for (start, fit) in [(4, true), (12, false)] {
+                let end = [numbers(&[start]), vec![0; hash]].concat();
+                let body = [&b"DATA"[..], &extension(b"EOIE", &end)].concat();
+                assert_eq!(
+                    extensions_start_at(&body, 4, SHA256_LEN),
+                    fit,
+                    "{hash} {start}"
+                );
+            }
+        }
+        // In version 4, a block's first path keeps nothing of the one before it, which git does
+        // not have when it reads the block by itself.
+        let second = |strip: u8, counted: usize| {
+            let entries = [
+                entry(Some(0), FILE, 2, b"ab"),
+                entry(Some(strip), FILE, counted, b"c"),
+            ];
+            let blocks = numbers(&[1, 12, 1, 12 + entries[0].len(), 1]);
+            index(4, &entries, &extension(b"IEOT", &blocks))
+        };
+        assert!(read(&second(2, 1)) && !read(&second(1, 2)));
+    }
+
+    /// The offsets git writes in an index when `index.threads` is set are where the entries follow
+    /// one another, in versions 2 and 4 and with either object name: such an index is read, and
+    /// its submodule held.
+    #[test]
+    fn an_index_git_wrote_to_be_read_in_parallel_is_read() {
+        let tmp = TmpDir::new();
+        for (name, init, version) in [
+            ("two", &git_args![][..], "2"),
+            ("four", &git_args![][..], "4"),
+            ("sha", &git_args!["--object-format=sha256"][..], "4"),
+        ] {
+            let root = tmp.path().join(name);
+            if !(git_repo_at(&root, init) && git_repo_at(&root.join("emb"), init)) {
+                skip_incapable!("skipping a parallel index: this git does not make the repository");
+                return;
+            }
+            let root = root.canonicalize().unwrap();
+            for i in 0..40 {
+                std::fs::write(root.join(format!("file-{i}")), "").unwrap();
+            }
+            for args in [
+                &["config", "index.threads", "4"][..],
+                &["update-index", "--index-version", version],
+                &["add", "."],
+            ] {
+                assert!(
+                    crate::testutil::git()
+                        .arg("-C")
+                        .arg(&root)
+                        .args(args)
+                        .output()
+                        .is_ok_and(|o| o.status.success())
+                );
+            }
+            let index = std::fs::read(root.join(".git/index")).unwrap();
+            assert_eq!(index[7].to_string(), version, "{name}");
+            for extension in [b"IEOT", b"EOIE"] {
+                if !index.windows(4).any(|at| at == extension) {
+                    skip_incapable!("skipping a parallel index: this git writes no offsets");
+                    return;
+                }
+            }
+            let e = expand(&root, &FsPolicy::default(), &[], None);
+            assert!(e.refused.is_none(), "{name}: {:?}", e.refused);
+            let held = root.join("emb/.git/config");
+            assert!(
+                e.readonly.iter().any(|m| m.path == held),
+                "{name}: {:?}",
+                e.readonly
+            );
+        }
+    }
+
+    /// In a split index git writes an entry it replaces with no path of its own, the shared index
+    /// having it: such an index is read in versions 2 and 4, with or without the offsets git reads
+    /// in parallel from, to the paths git lists, and its submodule held.
+    #[test]
+    fn a_split_index_whose_entries_git_replaced_is_read() {
+        let tmp = TmpDir::new();
+        for (version, threads) in [("2", "1"), ("2", "4"), ("4", "1"), ("4", "4")] {
+            let root = tmp.path().join(format!("v{version}-{threads}"));
+            if !(git_repo_at(&root, &[]) && git_repo_at(&root.join("emb"), &[])) {
+                skip_incapable!("skipping a split index: no git on this host");
+                return;
+            }
+            let root = root.canonicalize().unwrap();
+            let git = |args: &[&str]| {
+                let out = crate::testutil::git()
+                    .arg("-C")
+                    .arg(&root)
+                    .args(args)
+                    .output();
+                let out = out.expect("git runs");
+                assert!(out.status.success(), "{args:?}: {out:?}");
+                out.stdout
+            };
+            for i in 0..40 {
+                std::fs::write(root.join(format!("file-{i}")), "").unwrap();
+            }
+            git(&["config", "index.threads", threads]);
+            git(&["update-index", "--index-version", version]);
+            git(&["add", "."]);
+            git(&["update-index", "--split-index"]);
+            // Several replaced entries, side by side and apart, and new ones before and after them:
+            // the entries of the split index itself follow one another whatever they spell.
+            for name in [
+                "file-0", "file-10", "file-11", "file-30", "a-new", "file-100", "z-new",
+            ] {
+                std::fs::write(root.join(name), "changed").unwrap();
+                git(&["add", name]);
+            }
+            git(&["rm", "-q", "--cached", "file-1"]);
+            let index = std::fs::read(root.join(".git/index")).unwrap();
+            assert_eq!(index[7].to_string(), version);
+            let blob = parse_git_index_entries(&index, SHA1_LEN).expect("what git wrote is read");
+            assert!(blob.link.is_some(), "still split");
+            let replaced = blob.entries.iter().filter(|e| e.path.is_empty()).count();
+            assert!(replaced >= 4, "v{version}, {threads}: {replaced} replaced");
+            assert!(
+                blob.entries.len() - replaced >= 3,
+                "v{version}, {threads}: new ones"
+            );
+            let offsets = index.windows(4).any(|at| at == b"IEOT");
+            assert_eq!(offsets, threads == "4", "v{version}, {threads}");
+
+            let listed = String::from_utf8(git(&["ls-files"])).unwrap();
+            let listed: BTreeSet<String> = listed.lines().map(str::to_string).collect();
+            assert!(listed.contains("file-0") && !listed.contains("file-1"));
+            assert_eq!(git_tracked_paths(&root.join(".git")), Some(listed));
+            let e = expand(&root, &FsPolicy::default(), &[], None);
+            assert!(e.refused.is_none(), "{:?}", e.refused);
+            let held = root.join("emb/.git/config");
+            assert!(
+                e.readonly.iter().any(|m| m.path == held),
+                "{:?}",
+                e.readonly
+            );
+        }
+    }
+
+    /// git follows a gitlink's path as it is spelled, and tells a gitlink by the kind its mode
+    /// names. One spelled as git never writes it refuses the launch, since the repository it leads
+    /// to is not looked for there, and one whose mode holds other bits is held like any other.
+    #[test]
+    fn a_gitlink_spelled_as_git_never_writes_it_refuses_or_is_held() {
+        let tmp = TmpDir::new();
+        let Some((root, _git)) = git_project(&tmp) else {
+            skip_incapable!("skipping a gitlink's spelling: no git on this host");
+            return;
+        };
+        let root = root.canonicalize().unwrap();
+        assert!(git_repo_at(&root.join("emb"), &[]));
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        let absolute = root.join("emb").into_os_string().into_encoded_bytes();
+        let with = |mode: u32, path: &[u8]| {
+            let mut entry = vec![0u8; 60];
+            entry[24..28].copy_from_slice(&mode.to_be_bytes());
+            entry.extend_from_slice(&u16::try_from(path.len()).unwrap().to_be_bytes());
+            entry.extend_from_slice(path);
+            entry.push(0);
+            entry.resize(entry.len().next_multiple_of(8), 0);
+            let index = [
+                &b"DIRC"[..],
+                &2u32.to_be_bytes(),
+                &1u32.to_be_bytes(),
+                &entry,
+                &[0; SHA1_LEN],
+            ]
+            .concat();
+            std::fs::write(root.join(".git/index"), index).unwrap();
+            expand(&root, &FsPolicy::default(), &[], None)
+        };
+        for path in [&b"./emb"[..], b"a/../emb", &absolute] {
+            let why = with(GITLINK_MODE, path)
+                .refused
+                .unwrap_or_else(|| panic!("`{}` must refuse", path.escape_ascii()));
+            assert!(why.contains("a path git does not write"), "{why}");
+        }
+        for (mode, path) in [
+            (GITLINK_MODE, &b"emb"[..]),
+            (GITLINK_MODE, b"emb/"),
+            (GITLINK_MODE | 0o755, b"emb"),
+        ] {
+            let e = with(mode, path);
+            assert!(e.refused.is_none(), "{:?}", e.refused);
+            assert!(
+                e.readonly
+                    .iter()
+                    .any(|m| m.path == root.join("emb/.git/config")),
+                "{mode:o} `{}`: {:?}",
+                path.escape_ascii(),
+                e.readonly
+            );
+        }
+    }
+
     /// The end of a session names a submodule's repository that was not there at launch, found in
     /// an index the cage rewrote in version 4 or split, or in the index of a submodule held at
     /// launch, and an index it can no longer read in full. One present at launch is not named.
@@ -11162,10 +11563,10 @@ mod tests {
     /// rest, unpadded, and the mode tells a gitlink from a file.
     #[test]
     fn the_git_index_parse_reads_version_4_and_the_mode() {
-        fn entry(strip: u8, suffix: &str, mode: u32) -> Vec<u8> {
+        fn entry(strip: u8, path: &str, suffix: &str, mode: u32) -> Vec<u8> {
             let mut e = vec![0u8; 60];
             e[24..28].copy_from_slice(&mode.to_be_bytes());
-            e.extend_from_slice(&(suffix.len() as u16).to_be_bytes());
+            e.extend_from_slice(&(path.len() as u16).to_be_bytes());
             e.push(strip);
             e.extend_from_slice(suffix.as_bytes());
             e.push(0);
@@ -11174,9 +11575,9 @@ mod tests {
         let mut v4 = b"DIRC".to_vec();
         v4.extend_from_slice(&4u32.to_be_bytes());
         v4.extend_from_slice(&3u32.to_be_bytes());
-        v4.extend(entry(0, "sub/a.txt", 0o100644));
-        v4.extend(entry(5, "b.txt", 0o100644));
-        v4.extend(entry(9, "vendor/lib", GITLINK_MODE));
+        v4.extend(entry(0, "sub/a.txt", "sub/a.txt", 0o100644));
+        v4.extend(entry(5, "sub/b.txt", "b.txt", 0o100644));
+        v4.extend(entry(9, "vendor/lib", "vendor/lib", GITLINK_MODE));
         let entries = parse_git_index_entries(&v4, SHA1_LEN)
             .expect("a well-formed v4 index parses")
             .entries;
@@ -11196,7 +11597,7 @@ mod tests {
         // A strip longer than the previous path is not an index git wrote.
         let mut bad = v4[..12].to_vec();
         bad[8..12].copy_from_slice(&1u32.to_be_bytes());
-        bad.extend(entry(3, "x", 0o100644));
+        bad.extend(entry(3, "x", "x", 0o100644));
         assert!(parse_git_index_entries(&bad, SHA1_LEN).is_none());
     }
 
@@ -11207,12 +11608,12 @@ mod tests {
     /// [`INDEX_PATH_BYTES_PER_BYTE`] times the index, read as an index this does not read in full.
     #[test]
     fn a_version_4_index_holds_paths_in_proportion_to_its_size() {
-        fn entry(strip: usize, suffix: &[u8]) -> Vec<u8> {
+        fn entry(path: usize, suffix: &[u8]) -> Vec<u8> {
             let mut e = vec![0u8; 60];
             e[24..28].copy_from_slice(&0o100644u32.to_be_bytes());
-            e.extend_from_slice(&0u16.to_be_bytes());
-            assert!(strip < 0x80, "one varint byte");
-            e.push(strip as u8);
+            e.extend_from_slice(&(path.min(0xfff) as u16).to_be_bytes());
+            // Nothing is stripped from the previous path.
+            e.push(0);
             e.extend_from_slice(suffix);
             e.push(0);
             e
@@ -11224,7 +11625,7 @@ mod tests {
             entries.into_iter().for_each(|e| v4.extend(e));
             v4
         };
-        let growing = |n: usize| index((0..n).map(|_| entry(0, b"a")).collect());
+        let growing = |n: usize| index((1..=n).map(|path| entry(path, b"a")).collect());
         assert!(
             parse_git_index_entries(&growing(100), SHA1_LEN).is_some(),
             "the control: paths a few times the index read"
@@ -11233,7 +11634,7 @@ mod tests {
             parse_git_index_entries(&growing(3000), SHA1_LEN).is_none(),
             "paths of n²/2 bytes are not read"
         );
-        let long = |len: usize| index(vec![entry(0, &vec![b'p'; len])]);
+        let long = |len: usize| index(vec![entry(len, &vec![b'p'; len])]);
         assert!(parse_git_index_entries(&long(INDEX_PATH_MAX), SHA1_LEN).is_some());
         assert!(parse_git_index_entries(&long(INDEX_PATH_MAX + 1), SHA1_LEN).is_none());
     }
