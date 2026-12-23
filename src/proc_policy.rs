@@ -786,14 +786,16 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     let mut resume = 0usize;
     while let Some(tc) = at(text, ti) {
         match at(pattern, pi) {
-            Some(pc) if pc == '?' || pc == tc => {
-                pi += pc.len_utf8();
-                ti += tc.len_utf8();
-            }
+            // Asked before the literal arm: a `*` in the pattern is a run even where the text holds
+            // a `*` of its own, which it would otherwise be spent on as one character.
             Some('*') => {
                 star = Some(pi);
                 resume = ti;
                 pi += 1; // try matching `*` as empty first
+            }
+            Some(pc) if pc == '?' || pc == tc => {
+                pi += pc.len_utf8();
+                ti += tc.len_utf8();
             }
             _ => match star {
                 // Mismatch under an open `*`: let it swallow one more text char and retry.
@@ -879,6 +881,50 @@ mod tests {
         assert!(!glob_match("c?rl", "crl"));
         // A trailing star swallows the rest, including empty.
         assert!(glob_match("git*", "git"));
+    }
+
+    /// A match agrees with the definition of the grammar, on every pattern and every text of a few
+    /// characters.
+    ///
+    /// The alphabet holds `*` and `?` in the text as well as in the pattern: a cage names its files,
+    /// and one named with a `*` must not slip past a rule whose own `*` covers it.
+    #[test]
+    fn a_match_agrees_with_the_definition_whatever_the_name_holds() {
+        fn defined(pattern: &[char], text: &[char]) -> bool {
+            match (pattern.split_first(), text.split_first()) {
+                (None, _) => text.is_empty(),
+                (Some(('*', rest)), _) => {
+                    (0..=text.len()).any(|taken| defined(rest, &text[taken..]))
+                }
+                (Some((p, rest)), Some((t, after))) => {
+                    (*p == '?' || p == t) && defined(rest, after)
+                }
+                (Some(_), None) => false,
+            }
+        }
+        let words = |longest: usize| {
+            let mut all = vec![String::new()];
+            let mut last = all.clone();
+            for _ in 0..longest {
+                last = last
+                    .iter()
+                    .flat_map(|w| ['a', '*', '?'].map(|c| format!("{w}{c}")))
+                    .collect();
+                all.extend(last.iter().cloned());
+            }
+            all
+        };
+        for pattern in words(4) {
+            let p: Vec<char> = pattern.chars().collect();
+            for text in words(5) {
+                let t: Vec<char> = text.chars().collect();
+                assert_eq!(
+                    glob_match(&pattern, &text),
+                    defined(&p, &t),
+                    "{pattern:?} against {text:?}"
+                );
+            }
+        }
     }
 
     #[test]
