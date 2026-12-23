@@ -447,8 +447,9 @@ pub(crate) fn kernel_resolution(path: &Path) -> Option<PathBuf> {
 }
 
 /// The walk of [`resolution_stop`] on an absolute `path`: where it ended when `stop` never
-/// answered yes, or where it stopped.
-fn resolution_walk(
+/// answered yes, or where it stopped. One walk gives both, for a caller that must know that the
+/// end it holds was reached by the very links `stop` was asked about.
+pub(crate) fn resolution_walk(
     path: &Path,
     mut stop: impl FnMut(&Path, bool) -> bool,
 ) -> Result<PathBuf, ResolutionStop> {

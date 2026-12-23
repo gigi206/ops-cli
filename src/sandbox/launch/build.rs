@@ -3092,8 +3092,18 @@ pub(super) fn build(
     // containment test.
     let sources = pin_sources(&config_binds, &prep.cwd, project_writable);
     let closed = |dir: &Path| fs.masks.covering(dir).is_some();
-    for warning in crate::config::repointable_binds(&prep.cfg.bind_sources, &sources, closed) {
-        crate::diag::warn_config(&warning);
+    let mut refused = false;
+    for found in crate::config::repointable_binds(&prep.cfg.bind_sources, &sources, closed) {
+        match found {
+            crate::config::Repointable::Missing(warning) => crate::diag::warn_config(&warning),
+            crate::config::Repointable::Refused(why) => {
+                crate::diag::error(&format!("sbx: refusing to launch: {why}."));
+                refused = true;
+            }
+        }
+    }
+    if refused {
+        return Err(ExitCode::FAILURE);
     }
     let wanted = crate::config::control_plane_pins(&sources);
     let pins = match pin_decoy(

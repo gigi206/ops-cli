@@ -411,22 +411,25 @@ pub(super) struct LayerRekey<'a> {
 /// root would otherwise never match its own binds), and `layer` re-keys the caller's per-layer
 /// provenance as the canonical paths are produced. `distro` says whether a distribution is
 /// declared, which supplies some of the paths a bind might otherwise be unable to hold
-/// ([`crate::sandbox::unestablishable_bind_warning`]). `sources` receives each declared path that
-/// is not the canonical one ([`Resolved::bind_sources`]).
+/// ([`crate::sandbox::unestablishable_bind_warning`]). `sources` receives each bind whose declared
+/// path is not the canonical one ([`Resolved::bind_sources`]).
 pub(super) fn canonicalize_binds(
     binds: Vec<Bind>,
     roots: &[PathBuf],
     project: Option<&Path>,
     distro: bool,
     mut layer: Option<LayerRekey<'_>>,
-    sources: &mut Vec<PathBuf>,
+    sources: &mut Vec<BindSource>,
     warnings: &mut Vec<String>,
 ) -> Vec<Bind> {
     let mut out: Vec<Bind> = Vec::with_capacity(binds.len());
     for bind in binds {
         let canon = canonicalize_one(&bind.path, warnings);
         if canon.as_ref() != Some(&bind.path) {
-            sources.push(bind.path.clone());
+            sources.push(BindSource {
+                declared: bind.path.clone(),
+                leads_to: canon.clone(),
+            });
         }
         let Some(canon) = canon else {
             continue;
@@ -716,28 +719,54 @@ fn control_plane_pins_for(binds: &[Bind], roots: &[PathBuf]) -> Vec<Bind> {
     pins
 }
 
-/// A warning for each declared bind path whose next resolution the cage could decide, among the
-/// `sources` of [`Resolved::bind_sources`]: the first symbolic link on the way that lies where the
-/// cage writes, or the first name that is not there yet and that it could make.
+/// A bind declared at a path that is not the one it is mounted at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BindSource {
+    /// The path as declared, `~` expanded.
+    pub(crate) declared: PathBuf,
+    /// Where it led when the config was read, which is what the launch mounts. `None` when it named
+    /// nothing, and the bind is not mounted.
+    pub(crate) leads_to: Option<PathBuf>,
+}
+
+/// What [`repointable_binds`] says of a declared bind path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Repointable {
+    /// The cage decides, or may already have decided, what the path leads to: no launch mounts it.
+    Refused(String),
+    /// The path names nothing, so this launch does not mount it, and the cage could make a link
+    /// there, which the next launch refuses.
+    Missing(String),
+}
+
+/// Each declared bind path whose resolution the cage could decide, among the `sources` of
+/// [`Resolved::bind_sources`]: the first symbolic link on the way that lies where the cage writes,
+/// or the first name that is not there yet and that it could make.
 ///
-/// The launch mounts what a path led to when the config was read, and holds that. The declared path
-/// is resolved again at the next launch, a link cannot be mounted over, and the cage can put
-/// another in its place, to any path of the host: the bind would show it, in the bind's mode. So the
-/// path to declare is the one the link leads to, once checked: an earlier session may have chosen it.
+/// The declared path is resolved at every launch, a link cannot be mounted over, and the cage can
+/// put another in its place, to any path of the host: the bind would show it, in the bind's mode. An
+/// earlier session may have done so already, and nothing on disk tells its link from the user's. So
+/// the path to declare is the one the link leads to, once checked.
+///
+/// A path that no longer leads where it did when the config was read is refused too: a concurrent
+/// session's cage can put a directory in the link's place between the two, and the launch would
+/// mount what the link led to with no link left to find.
 ///
 /// `binds` are the ones of this launch as [`held_parents`] takes them, in the order they are
 /// mounted, the project's mount last. `closed` answers whether a directory is under an `[fs]` mask,
 /// which refuses the write.
 pub(crate) fn repointable_binds(
-    sources: &[PathBuf],
+    sources: &[BindSource],
     binds: &[Bind],
     closed: impl Fn(&Path) -> bool,
-) -> Vec<String> {
+) -> Vec<Repointable> {
+    use crate::diag::visible_path;
     use crate::trust::ResolutionStop;
-    let mut warnings = Vec::new();
-    for source in sources {
+    let mut found = Vec::new();
+    for BindSource { declared, leads_to } in sources {
+        let source = visible_path(declared);
         let mut linked = false;
-        let stop = crate::trust::resolution_stop(source, |at, link| {
+        let walk = crate::trust::resolution_walk(declared, |at, link| {
             linked = link;
             let absent = || {
                 at.symlink_metadata()
@@ -745,33 +774,40 @@ pub(crate) fn repointable_binds(
             };
             (link || absent()) && writable_through(binds, at) && !at.parent().is_some_and(&closed)
         });
-        let Some(ResolutionStop::At(at)) = stop else {
-            continue;
-        };
-        let leads_to = crate::trust::kernel_resolution(source);
-        let (source, at) = (source.display(), at.display());
-        // The remedy ahead of the second path: a long message is cut at its end.
-        warnings.push(if linked {
-            let now = leads_to.map_or_else(String::new, |path| {
-                format!(
-                    ", and it leads to `{}` now: check that it is the one you meant",
-                    path.display()
-                )
-            });
-            format!(
-                "bind `{source}` goes through a symbolic link the cage can replace, to have the \
-                 next launch mount any path of this host: declare the path it leads to instead. \
-                 The link is `{at}`{now}"
-            )
-        } else {
-            format!(
+        found.push(match (walk, leads_to) {
+            (Err(ResolutionStop::At(at)), _) if linked => {
+                let now =
+                    crate::trust::kernel_resolution(declared).map_or_else(String::new, |path| {
+                        format!(
+                            ", and it leads to `{}` now: check that it is the one you meant, since \
+                             an earlier session may have changed it",
+                            visible_path(&path)
+                        )
+                    });
+                Repointable::Refused(format!(
+                    "bind `{source}` goes through a symbolic link the cage can replace, to have a \
+                     launch mount any path of this host. Declare the path it leads to instead. The \
+                     link is `{}`{now}",
+                    visible_path(&at)
+                ))
+            }
+            // The remedy ahead of the second path: a long warning is cut at its end.
+            (Err(ResolutionStop::At(at)), None) => Repointable::Missing(format!(
                 "bind `{source}` names nothing yet, and the cage can make a symbolic link on its \
-                 way, to have the next launch mount any path of this host: create it before you \
-                 launch, or remove the bind. The missing name is `{at}`"
-            )
+                 way, which the next launch would refuse: create it before you launch, or remove \
+                 the bind. The missing name is `{}`",
+                visible_path(&at)
+            )),
+            (Ok(now), Some(then)) if now == *then => continue,
+            (_, None) => continue,
+            (_, Some(then)) => Repointable::Refused(format!(
+                "bind `{source}` led to `{}` when the config was read, and no longer does: \
+                 something is changing it. Check what it leads to, then launch again",
+                visible_path(then)
+            )),
         });
     }
-    warnings
+    found
 }
 
 /// The directories held in place above the project and above each config bind, when a read-write
@@ -5328,11 +5364,11 @@ mod tests {
         );
     }
 
-    /// A declared bind path is named when the cage writes a symbolic link on its way, with the
-    /// path the link leads to, or can make a name it has and that is not there. One whose links lie
-    /// elsewhere, that has none, or whose link a mask closes is not.
+    /// A declared bind path is refused when the cage writes a symbolic link on its way, with the
+    /// path the link leads to, and named when the cage can make a name it has and that is not there.
+    /// One whose links lie elsewhere, that has none, or whose link a mask closes is neither.
     #[test]
-    fn a_bind_path_the_cage_could_lead_elsewhere_is_named() {
+    fn a_bind_path_the_cage_could_lead_elsewhere_is_refused() {
         let tmp = TmpDir::new();
         let root = tmp.path().canonicalize().unwrap();
         for dir in ["ws/a/ref", "proj", "out/ref"] {
@@ -5350,11 +5386,25 @@ mod tests {
             writable,
         };
         let (ws, proj) = (bind("ws", true), bind("proj", true));
-        let named = |source: &str, binds: &[Bind], closed: bool| {
-            let mut said = repointable_binds(&[root.join(source)], binds, |_| closed);
+        let read = |source: &str| BindSource {
+            declared: root.join(source),
+            leads_to: root.join(source).canonicalize().ok(),
+        };
+        let said_of = |source: &str, binds: &[Bind], closed: bool| {
+            let mut said = repointable_binds(&[read(source)], binds, |_| closed);
             assert!(said.len() < 2, "{said:?}");
             said.pop()
         };
+        let refused =
+            |source: &str| match said_of(source, &[bind("ws", true), bind("proj", true)], false) {
+                Some(Repointable::Refused(said)) => said,
+                other => panic!("{source} is not refused: {other:?}"),
+            };
+        let missing =
+            |source: &str| match said_of(source, &[bind("ws", true), bind("proj", true)], false) {
+                Some(Repointable::Missing(said)) => said,
+                other => panic!("{source} is not named: {other:?}"),
+            };
         let writes = [ws, proj.clone()];
         let shown = |rel: &str| format!("`{}`", root.join(rel).display());
         for (source, at, leads_to) in [
@@ -5363,39 +5413,62 @@ mod tests {
             // Through a link of the host's to one the cage writes.
             ("around/ref", "ws/l", "ws/a/ref"),
         ] {
-            let said = named(source, &writes, false).expect(source);
+            let said = refused(source);
             assert!(
                 said.contains(&format!("The link is {}", shown(at))),
                 "{said}"
             );
             let now = format!("it leads to {} now", shown(leads_to));
             assert!(said.contains(&now), "{said}");
-            assert_eq!(named(source, &writes, true), None, "a mask closes it");
+            assert_eq!(said_of(source, &writes, true), None, "a mask closes it");
         }
-        let said = named("ws/new/ref", &writes, false).expect("a name the cage can make");
+        let said = missing("ws/new/ref");
         assert!(said.contains("names nothing yet"), "{said}");
         let name = format!("The missing name is {}", shown("ws/new"));
         assert!(said.contains(&name), "{said}");
         for source in ["host/ref", "ws/a/../a/ref", "gone/ref"] {
-            assert_eq!(named(source, &writes, false), None, "{source}");
+            assert_eq!(said_of(source, &writes, false), None, "{source}");
         }
-        // A warning is cut at its end, so what to do comes before the paths a long one repeats.
-        let long = format!("ws/{}", "n".repeat(200));
-        link(&long, "ws/a");
-        for (source, remedy) in [
-            (
-                format!("{long}/ref"),
-                "declare the path it leads to instead",
-            ),
-            (format!("{long}x/ref"), "create it before you launch"),
-        ] {
-            let said = named(&source, &writes, false).expect(&source);
-            let shown = crate::sandbox::sanitize(&said);
-            assert!(shown.contains(remedy), "{shown}");
-        }
+        // A link the cage puts at a name that was missing is refused, wherever it leads.
+        link("ws/new", "out");
+        let said = refused("ws/new/ref");
+        assert!(said.contains(&shown("out/ref")), "{said}");
+        // A warning is cut at its end, so what to do comes before the path a long one repeats.
+        let said = missing(&format!("ws/{}/ref", "n".repeat(200)));
+        let cut = crate::sandbox::sanitize(&said);
+        assert!(cut.contains("create it before you launch"), "{cut}");
         let read_only = [bind("ws", false), proj];
-        assert_eq!(named("ws/l/ref", &read_only, false), None);
-        assert_eq!(named("ws/new/ref", &read_only, false), None);
+        assert_eq!(said_of("ws/l/ref", &read_only, false), None);
+        assert_eq!(said_of("ws/gone/ref", &read_only, false), None);
+    }
+
+    /// A bind path that leads elsewhere than when the config was read is refused, though no link is
+    /// left on its way: what the launch would mount is what the link led to.
+    #[test]
+    fn a_bind_path_changed_since_the_config_was_read_is_refused() {
+        let tmp = TmpDir::new();
+        let root = tmp.path().canonicalize().unwrap();
+        for dir in ["proj", "out"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let at = root.join("proj/data");
+        std::os::unix::fs::symlink(root.join("out"), &at).unwrap();
+        let read = BindSource {
+            declared: at.clone(),
+            leads_to: at.canonicalize().ok(),
+        };
+        std::fs::remove_file(&at).unwrap();
+        std::fs::create_dir(&at).unwrap();
+        let binds = [Bind {
+            path: root.join("proj"),
+            writable: true,
+        }];
+        let said = repointable_binds(&[read], &binds, |_| false);
+        let [Repointable::Refused(said)] = &said[..] else {
+            panic!("{said:?}");
+        };
+        let then = format!("led to `{}`", root.join("out").display());
+        assert!(said.contains(&then), "{said}");
     }
 
     /// Whatever order nested binds are declared in, each is mounted after the ones that contain it,

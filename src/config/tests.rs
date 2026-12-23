@@ -5690,7 +5690,17 @@ fn a_bind_path_through_a_link_is_kept_as_declared() {
     r.merge_app(r.apps["demo"].clone());
     r.apply_override(Override::for_test(raw(&[], &[&at("cli")])), Some(&project))
         .expect("the override applies");
-    let kept = ["base", "absent", "app", "cli"].map(|rel| root.join(rel));
+    let real = Some(root.join("real"));
+    let kept = [
+        ("base", real.clone()),
+        ("absent", None),
+        ("app", real.clone()),
+        ("cli", real),
+    ]
+    .map(|(rel, leads_to)| BindSource {
+        declared: root.join(rel),
+        leads_to,
+    });
     assert_eq!(r.bind_sources, kept);
     assert_eq!(r.binds, [ro_bind(&at("real"))]);
 }

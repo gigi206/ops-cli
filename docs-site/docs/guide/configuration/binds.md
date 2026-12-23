@@ -118,11 +118,15 @@ names.
   that mount.
 - The declared path is resolved again at every launch. A symbolic link on the way that lies in
   your project, or in a read-write bind, is one the cage can point elsewhere, and the next launch
-  would mount what it names: any path of your host, in the mode of the bind. The launch warns
-  and names the link, with the path it leads to now. Check that it is the one you meant, since an
-  earlier session may have changed it, and declare that path instead. The bind is still mounted.
-  The launch warns as well when a declared path names nothing yet at a place the cage writes, since
-  the cage could put such a link there.
+  would mount what it names: any path of your host, in the mode of the bind. So the launch is
+  **refused**, and names the link with the path it leads to now. Check that it is the one you
+  meant, since an earlier session may have changed it, and declare that path instead. The home
+  directory is the common case: launched from it, a bind of `~/Documents` that is a link to another
+  disk is refused, and the path on that disk is the one to declare. A link the cage cannot write is
+  followed as before: one elsewhere on your host, or under an [`[fs]`](fs) mask. What counts is what
+  this cage writes: a link in another project, which a cage of that project can change, is not seen.
+  A declared path that names nothing yet at a place the cage writes is a warning, since the launch
+  has nothing to mount there; if the cage puts a link at that name, the next launch is refused.
 - A bubblewrap without `--bind-fd` (upstream releases before 0.10.0) is handed the path
   instead, and the launch warns: there a parent swapped between the resolution and the
   mount still races.

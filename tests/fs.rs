@@ -1050,10 +1050,10 @@ fn a_read_only_bind_declared_before_the_one_around_it_is_read_only_in_a_real_cag
     assert_eq!(std::fs::read_to_string(inner.join("k")).unwrap(), "HOST");
 }
 
-/// A launch warns about a bind declared through a symbolic link of the project, which the cage can
-/// point elsewhere for the next one, and gives the path to declare. Declared so, it does not.
+/// A launch refuses a bind declared through a symbolic link of the project, which the cage can point
+/// elsewhere for the next one, and gives the path to declare. Declared so, it runs.
 #[test]
-fn a_bind_declared_through_a_link_of_the_project_is_named_at_launch() {
+fn a_bind_declared_through_a_link_of_the_project_is_refused_at_launch() {
     let tree = BoundTree::new();
     probe_or_skip!(
         "a bind declared through a link, in a real cage",
@@ -1068,13 +1068,13 @@ fn a_bind_declared_through_a_link_of_the_project_is_named_at_launch() {
     let link = project.join("data");
     std::os::unix::fs::symlink(&shared, &link).unwrap();
     let script = "cat data/k && echo";
-    let through = tree.run(&project, &[(&link, false)], script);
     let direct = tree.run(&project, &[(&shared, false)], script);
-    for (out, warned) in [(&through, true), (&direct, false)] {
-        assert!(out.contains("DATA"), "{out}");
+    let through = tree.run(&project, &[(&link, false)], script);
+    for (out, refused) in [(&direct, false), (&through, true)] {
+        assert_eq!(out.contains("DATA"), !refused, "{out}");
         assert_eq!(
             out.contains("a symbolic link the cage can replace"),
-            warned,
+            refused,
             "{out}"
         );
     }

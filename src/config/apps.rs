@@ -75,9 +75,9 @@ pub(crate) struct ResolvedApp {
     /// Extra host binds this app adds (absolute; canonicalized in [`load()`], like the baseline),
     /// each read-only or read-write.
     pub(crate) binds: Vec<Bind>,
-    /// Its bind paths as declared, of those that are not the path the bind is mounted at
+    /// Its binds as declared, of those whose path is not the one the bind is mounted at
     /// ([`Resolved::bind_sources`](super::Resolved::bind_sources)).
-    pub(crate) bind_sources: Vec<PathBuf>,
+    pub(crate) bind_sources: Vec<super::BindSource>,
     /// Extra tools, each tagged with its source's trust; override a baseline tool by name.
     pub(crate) packages: Vec<Package>,
     /// Packages whose vendor publishes faster than a freshness delay tolerates, named by a trusted

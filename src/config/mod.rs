@@ -43,8 +43,8 @@ pub(crate) use grants::{
     Grant, Introduced, Risk, grants, mise_grants, refusals_introduced, sort_grants,
 };
 pub(crate) use load::{
-    FILE_NAME_RULE, SetAside, Source, TrustBy, apps_using_bundle, bundles, bundles_dir,
-    control_plane_pins, control_plane_root_of, export_profile, held_parents,
+    BindSource, FILE_NAME_RULE, Repointable, SetAside, Source, TrustBy, apps_using_bundle, bundles,
+    bundles_dir, control_plane_pins, control_plane_root_of, export_profile, held_parents,
     is_project_config_file, is_read_as_the_project_config, is_valid_bundle_name,
     is_valid_file_name, load, load_approved, load_as, load_scoped, net_groups, net_groups_dir,
     nothing_to_export, profile_path, profiles_dir, read_bundle_fragment, read_net_groups_fragment,
@@ -568,11 +568,11 @@ pub(crate) struct Resolved {
     /// lists (re-keyed after canonicalization in [`load()`], so the lookup matches the displayed
     /// path). A display affordance for `sbx config`, recorded only at the baseline.
     pub(crate) bind_layer: BTreeMap<PathBuf, Provenance>,
-    /// The bind paths as the layers declare them, `~` expanded, of those that are not the path the
-    /// bind is mounted at: a symbolic link is on the way, or nothing is there yet. A launch resolves
-    /// each again, so it says which ones the cage could lead elsewhere
-    /// ([`repointable_binds`]). Empty in a review, which resolves no path.
-    pub(crate) bind_sources: Vec<PathBuf>,
+    /// The binds as the layers declare them, of those whose path is not the one the bind is mounted
+    /// at: a symbolic link is on the way, or nothing is there yet. A launch resolves each again, so
+    /// it refuses the ones the cage could lead elsewhere ([`repointable_binds`]). Empty in a review,
+    /// which resolves no path.
+    pub(crate) bind_sources: Vec<BindSource>,
     /// Declared tools, in declaration order, each tagged with its source's trust.
     ///
     /// Admission (and the nix work it implies) is the launcher's, not decided here.
