@@ -442,8 +442,12 @@ mod tests {
     /// A mode applied after the `open` leaves the bytes at the umask's mode for the whole write and
     /// flush. The window is not theoretical for what goes through here: an app profile carries
     /// `[secret]` locators, and it is staged beside its destination, which is not always an
-    /// owner-only directory. So the mode rides the `open`, and this watches the directory during a
-    /// write large enough to last while it looks.
+    /// owner-only directory. So the mode rides the `open`, and this watches the directory while a
+    /// write fills the temp.
+    ///
+    /// The write is repeated until a look has fallen on a temp still short of its bytes. On a busy
+    /// host the watcher may get no turn at all during one write, and a look at a temp that is whole
+    /// proves nothing: a mode applied after the bytes is in place by then.
     #[test]
     fn a_staged_file_is_never_readable_beyond_the_mode_it_was_asked_for() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -456,7 +460,9 @@ mod tests {
 
         let target = dir.join("profile.toml");
         let body = vec![b'x'; 8 * 1024 * 1024];
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
+        let size = body.len() as u64;
+        // The mode and the length each look found.
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u32, u64)>::new()));
         let watching = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let (w, d, s) = (watching.clone(), dir.clone(), seen.clone());
         let watcher = std::thread::spawn(move || {
@@ -466,24 +472,30 @@ mod tests {
                         if e.file_name().to_string_lossy().contains(".tmp.")
                             && let Ok(m) = e.metadata()
                         {
-                            s.lock().unwrap().push(m.permissions().mode() & 0o777);
+                            s.lock()
+                                .unwrap()
+                                .push((m.permissions().mode() & 0o777, m.len()));
                         }
                     }
                 }
             }
         });
-        write_atomic_mode(&target, &body, Some(0o600)).unwrap();
+        let filling = || seen.lock().unwrap().iter().any(|(_, len)| *len < size);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !filling() && std::time::Instant::now() < deadline {
+            write_atomic_mode(&target, &body, Some(0o600)).unwrap();
+        }
         watching.store(false, std::sync::atomic::Ordering::Relaxed);
         watcher.join().unwrap();
         unsafe { libc::umask(previous) };
 
-        let mut modes = seen.lock().unwrap().clone();
+        assert!(
+            filling(),
+            "the watcher never saw the temp being filled, so it asserts nothing about it"
+        );
+        let mut modes: Vec<u32> = seen.lock().unwrap().iter().map(|(mode, _)| *mode).collect();
         modes.sort_unstable();
         modes.dedup();
-        assert!(
-            !modes.is_empty(),
-            "the watcher never saw the temp, so it asserts nothing about it"
-        );
         assert!(
             modes.iter().all(|m| *m & 0o077 == 0),
             "the temp existed readable beyond its owner: {:?}",
