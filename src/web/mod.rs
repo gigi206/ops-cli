@@ -1,5 +1,5 @@
-//! The web console (`sbx web`): the configuration, the running sessions and what they wait for a
-//! person to decide, from a browser on this machine.
+//! The web console (`sbx web`): the configuration, the sessions, started and followed, and what they
+//! wait for a person to decide, from a browser on this machine.
 //!
 //! It is served by the command a person runs, for as long as it runs, on a loopback port, to that
 //! person alone ([`auth`]). Its page is built in, and loads nothing from anywhere else.
@@ -13,6 +13,7 @@ mod live;
 mod output;
 mod reconcile;
 mod rules;
+mod start;
 
 use std::io::{BufRead as _, IsTerminal as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -80,8 +81,7 @@ struct Console {
     gate: Gate,
     /// The directory the command was run from: the project the page opens on.
     project: PathBuf,
-    /// The data directory, for the projects sbx has launched.
-    data_dir: Option<PathBuf>,
+    state: api::State,
     answering: AtomicUsize,
     /// Whether a connection of another user was already reported.
     stranger_told: AtomicBool,
@@ -107,7 +107,9 @@ pub(crate) fn serve(port: u16, open: bool, project: PathBuf) -> ExitCode {
     let console = Arc::new(Console {
         gate: Gate::new(port),
         project,
-        data_dir: crate::store::Layout::from_env().map(|layout| layout.data_dir().to_path_buf()),
+        state: api::State::new(
+            crate::store::Layout::from_env().map(|layout| layout.data_dir().to_path_buf()),
+        ),
         answering: AtomicUsize::new(0),
         stranger_told: AtomicBool::new(false),
     });
@@ -253,7 +255,7 @@ fn route(console: &Console, request: &Request) -> Response {
             "this session has ended: press Enter in the terminal running `sbx web` for a new link",
         );
     }
-    api::call(call, &request.body, console.data_dir.as_deref())
+    api::call(call, &request.body, &console.state)
         .unwrap_or_else(|| Response::refusal(404, "there is no such call"))
 }
 
@@ -285,7 +287,7 @@ mod tests {
         Console {
             gate: Gate::new(4711),
             project,
-            data_dir: None,
+            state: api::State::new(None),
             answering: AtomicUsize::new(0),
             stranger_told: AtomicBool::new(false),
         }
@@ -395,8 +397,9 @@ mod tests {
     /// making it would be told that its session has ended.
     #[test]
     fn no_other_call_takes_the_name_of_the_sign_in() {
-        assert!(api::call(SIGN_IN, b"{}", None).is_none());
-        assert!(api::call("overview", b"{}", None).is_some());
+        let state = api::State::new(None);
+        assert!(api::call(SIGN_IN, b"{}", &state).is_none());
+        assert!(api::call("overview", b"{}", &state).is_some());
     }
 
     /// The page's own policy refuses inline scripts and styles, so markup that has some shows a

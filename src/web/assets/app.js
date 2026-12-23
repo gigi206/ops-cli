@@ -911,6 +911,7 @@ const linkTo = (scope, section) => `#/edit/${scope.kind}/${enc(scope.name ?? "-"
 function readRoute() {
   const [, page, kind, name, section, field] = location.hash.split("/").map(decodeURIComponent);
   if (page === "activity") return { page, pid: Number(kind), start: name, view: section };
+  if (page === "start") return { page, app: kind };
   if (page !== "edit") return { page: page || "home" };
   const scope = name === "-" ? { kind } : { kind, name };
   return { page, scope, section: section || sectionsOf(scope)[0].id, field };
@@ -953,7 +954,7 @@ function drawMap() {
       link("#/", "Overview", route.page === "home"),
       link("#/trust", "Trust", route.page === "trust", overview.trust && overview.trust !== "trusted" && h("span", { class: "dot", title: "Waits for you" }))),
     h("section", {}, h("h2", {}, "Running"),
-      link("#/sessions", "Sessions", ["sessions", "activity"].includes(route.page), h("span", { class: "count", "data-live": "sessions" })),
+      link("#/sessions", "Sessions", ["sessions", "activity", "start"].includes(route.page), h("span", { class: "count", "data-live": "sessions" })),
       link("#/requests", "Requests", route.page === "requests", h("span", { class: "count", "data-live": "requests" }))),
     ...[...groups].map(([group, sections]) => h("section", {}, h("h2", {}, group),
       sections.map((section) => link(linkTo(scope, section.id), section.title, route.page === "edit" && route.section === section.id)))),
@@ -997,8 +998,11 @@ async function drawPage() {
   marks = [];
   const page = $(".page");
   if (!page) return;
-  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, activity: () => (route.view === "output" ? drawOutput() : drawActivity()), requests: drawRequests, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
+  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, start: drawStart, activity: () => (route.view === "output" ? drawOutput() : drawActivity()), requests: drawRequests, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
+  const turn = drawing;
   const content = await draw();
+  // The person has gone to another page since, which this one must not take the place of.
+  if (turn !== drawing) return;
   page.replaceChildren(...[content].flat(Infinity).filter(Boolean));
   drawMarks();
   drawLive();
@@ -1028,6 +1032,7 @@ function drawScope() {
       h("select", { "aria-label": "App", onchange: (e) => (location.hash = kept({ kind: overview.apps.includes(e.target.value) ? "app" : "here", name: e.target.value })) },
         [...new Set([scope.name, ...apps])].sort().map((name) => h("option", { value: name, selected: name === scope.name }, name))),
       h("div", { class: "segments", role: "group", "aria-label": "Where" }, option({ kind: "app", name: scope.name }, "Everywhere"), option({ kind: "here", name: scope.name }, "In this project")),
+      h("a", { class: "button", href: `#/start/${enc(scope.name)}` }, "Start it"),
       scope.kind === "app" && drafts.get(keyOf(scope))?.file.exists && h("button", { class: "quiet", type: "button", onclick: () => removeEntry(scope) }, "Delete"),
     ]);
 }
@@ -1050,9 +1055,10 @@ function drawSection() {
   ];
 }
 
-async function drawHome() {
-  const view = await call("effective", { project });
-  const at = (section) => linkTo({ kind: "project" }, section);
+/** What a sandbox gets, a line for each kind of thing, from what a launch resolves for the project or
+ * for one app. Of an app, what it adds is told apart from what it takes from the project. */
+function drawSums(view, scope) {
+  const all = (name) => view[name].length + (view[`${name}_inherited`] ?? 0);
   const rules = view.network?.Allowlist;
   const mode = networkMode(view.network);
   const say = {
@@ -1065,22 +1071,27 @@ async function drawHome() {
   const desktop = [{ None: null, Offscreen: "hidden display", Wayland: "windows on your desktop" }[view.gui], view.gpu && "graphics card", view.audio && "sound and microphone", view.dbus && "desktop services"].filter(Boolean);
   const sums = [
     ["Network", "network", say + (view.forward.length ? `, ${count(view.forward.length, "port")} opened to this machine` : "")],
-    ["Files", "files", `The project, ${view.binds.length ? `${count(view.binds.length, "shared path")}` : "nothing else of this machine"}${closed ? `, ${count(closed, "closed path")}` : ""}`],
+    ["Files", "files", `The project, ${all("binds") ? count(all("binds"), "shared path") : "nothing else of this machine"}${closed ? `, ${count(closed, "closed path")}` : ""}`],
     ["Programs", "programs", { off: "Any program may run", observe: "Any program may run, and is listed", enforce: `Any but ${count(view.proc.deny.length, "refused program")}`, ask: "Asks you before a new program runs" }[view.proc.mode] ?? view.proc.mode],
-    ["Credentials", "credentials", [view.secrets.length && count(view.secrets.length, "credential") + " added to requests", view.ssh_agent.length && count(view.ssh_agent.length, "SSH key")].filter(Boolean).join(", ") || "None"],
-    ["Packages", "packages", view.packages.length ? count(view.packages.length, "package") : "None of its own"],
+    ["Credentials", "credentials", [all("secrets") && count(all("secrets"), "credential") + " added to requests", view.ssh_agent.length && count(view.ssh_agent.length, "SSH key")].filter(Boolean).join(", ") || "None"],
+    ["Packages", "packages", all("packages") ? count(all("packages"), "package") : "None of its own"],
     ["Desktop", "desktop", desktop.length ? desktop.join(", ").replace(/^./, (c) => c.toUpperCase()) : "None"],
-    ["Tasks", "tasks", view.tasks.length ? count(view.tasks.length, "task") : "None"],
-  ];
+    view.tasks && ["Tasks", "tasks", view.tasks.length ? count(view.tasks.length, "task") : "None"],
+  ].filter(Boolean);
+  return h("div", { class: "sums" }, sums.map(([label, section, text]) => h("a", { href: linkTo(scope, section) }, h("b", {}, label), h("span", {}, text))));
+}
+
+async function drawHome() {
+  const view = await call("effective", { project });
   const warnings = [...new Set([...overview.warnings, ...view.warnings])];
   return [
-    h("h1", {}, project.split("/").pop() || "/"),
+    h("div", { class: "titled" }, h("h1", {}, project.split("/").pop() || "/"), h("a", { class: "button", href: "#/start" }, "Start a session")),
     h("p", { class: "lead" }, "What a sandbox started from this folder gets, once the settings of this project and of every project are put together."),
     overview.trust && overview.trust !== "trusted" && h("div", { class: "notice waits" },
       h("h2", {}, overview.trust === "changed" ? "This project's settings changed since you approved them" : "This project's settings wait for your approval"),
       h("p", {}, overview.trust === "changed" ? "A launch stops until you approve them again. Below is what applies without them." : "Until then sbx sets aside what they ask for. Below is what applies without them."),
       h("a", { class: "button", href: "#/trust" }, "Review them")),
-    h("div", { class: "sums" }, sums.map(([label, section, text]) => h("a", { href: at(section) }, h("b", {}, label), h("span", {}, text)))),
+    drawSums(view, { kind: "project" }),
     warnings.length > 0 && h("details", { class: "more section-title" }, h("summary", {}, count(warnings.length, "warning")), h("ul", { class: "notice" }, warnings.map((line) => h("li", {}, line)))),
     h("h2", { class: "section-title" }, "Apps"),
     overview.apps.length
@@ -1090,7 +1101,7 @@ async function drawHome() {
 }
 
 const LIBRARY = {
-  app: { title: "Apps", lead: "A program sbx starts by its name, in a sandbox of its own: sbx run --app name.", names: () => overview.apps, one: "app", placeholder: "my-app" },
+  app: { title: "Apps", lead: "A program sbx starts by its name, in a sandbox of its own: sbx app run name.", names: () => overview.apps, one: "app", placeholder: "my-app" },
   bundle: { title: "Bundles", lead: "Packages, network rules and settings that several apps share. An app names the ones it uses.", names: () => overview.bundles, one: "bundle", placeholder: "my-tool" },
   group: { title: "Network groups", lead: "Destinations under one name. A rule reaches them all as @name.", names: () => overview.groups, one: "network group", placeholder: "my-hosts" },
 };
@@ -1271,7 +1282,7 @@ function drawLive() {
   }
   if (moved) steadyFrom = performance.now() + 500;
   const above = $(".above", box);
-  const whole = String(!live.unread.length);
+  const whole = JSON.stringify([!live.unread.length, live.starting]);
   if (moved || above.dataset.whole !== whole) {
     above.dataset.whole = whole;
     above.replaceChildren(...[route.page === "requests" ? aboveRequests(now) : aboveSessions(now)].flat().filter(Boolean));
@@ -1451,9 +1462,16 @@ function aboveRequests(now) {
 
 function drawSessions() {
   drawn.clear();
-  return [h("h1", {}, "Sessions"), h("p", { class: "lead" }, "The sandboxes running on this machine, of every project."), h("div", { class: "live" })];
+  return [h("div", { class: "titled" }, h("h1", {}, "Sessions"), h("a", { class: "button", href: "#/start" }, "Start a session")), h("p", { class: "lead" }, "The sandboxes running on this machine, of every project."), h("div", { class: "live" })];
 }
-const aboveSessions = (now) => !now.size && h("div", { class: "notice" }, h("p", {}, "No sandbox is running."), h("p", { class: "help" }, "Start one with ", h("code", {}, "sbx run"), " in the folder of a project."));
+function aboveSessions(now) {
+  const { what, state } = live.starting ?? {};
+  return [
+    state === "starting" && h("div", { class: "notice" }, h("p", {}, "Starting ", h("code", {}, what), ". It shows here once it runs."), h("a", { class: "button", href: "#/start" }, "See how it goes")),
+    state === "failed" && h("div", { class: "notice bad" }, h("p", {}, h("code", {}, what), " did not start."), h("a", { class: "button", href: "#/start" }, "See why")),
+    !now.size && state !== "starting" && h("div", { class: "notice" }, h("p", {}, "No sandbox is running."), h("p", { class: "help" }, "Start one here, or with ", h("code", {}, "sbx run"), " in the folder of a project.")),
+  ];
+}
 
 const VERDICTS = { allow: "Allows", deny: "Refuses", mute: "Leaves out of the log" };
 function sessionCard(session) {
@@ -1605,17 +1623,15 @@ function lineBox(label, fits, empty) {
 const gap = (words, holds) => Object.assign(h("div", { class: "gap" }, words), { holds });
 const unread = (why) => why && h("div", { class: "notice bad" }, h("p", {}, why));
 
-/** Ask for what is new of the session of this page, for as long as `log` is on it and the session
- * runs. */
+/** Ask for what is new of what `args` name, for as long as `log` is on the page and there is more to
+ * come: `take` is given each answer, and says when it was the last. */
 function keepAsking(name, log, args, take, lost) {
-  const about = { pid: route.pid, start: route.start };
   const next = async () => {
     let wait = 1000;
     try {
-      const answer = await call(name, { ...about, ...args() });
+      const answer = await call(name, args());
       if (!log.isConnected) return;
-      take(answer);
-      if (answer.ended) return;
+      if (take(answer)) return;
     } catch (e) {
       if (!log.isConnected || !token) return;
       const refused = e.status === 400 || e.status === 409;
@@ -1630,7 +1646,7 @@ function keepAsking(name, log, args, take, lost) {
 
 /** What a session does: its feeds in one column of time. */
 function drawActivity() {
-  const { pid } = route;
+  const { pid, start } = route;
   const head = sessionHead("Activity", "What it does, as it happens.");
   /** What was read of each feed, as the server is to be told it. */
   const after = {};
@@ -1697,7 +1713,7 @@ function drawActivity() {
     which.replaceChildren(...["all", ...read].map((feed) => h("button", { type: "button", "aria-pressed": String(only === feed), onclick: () => { only = feed; drawWhich(); box.filter(); } }, FEEDS[feed] ?? "All")));
   };
 
-  keepAsking("journal", log, () => ({ after }), (answer) => {
+  keepAsking("journal", log, () => ({ pid, start, after }), (answer) => {
     for (const feed of answer.feeds) {
       delete absent[feed.name];
       delete silent[feed.name];
@@ -1716,14 +1732,46 @@ function drawActivity() {
     head.update();
     drawWhich();
     box.tell();
+    return ended;
   }, (why) => { lost = why; box.tell(); });
 
   return h("section", { class: "activity" }, head.el, tools, box.el, state, others);
 }
 
+/** Writes text at the end of `log`, line by line. A carriage return has the line written again, as a
+ * progress bar asks for; the text comes in parts, which may end anywhere. */
+function lineWriter(log) {
+  let line;
+  let again = false;
+  return {
+    /** The lines `text` adds, or writes on. */
+    write(text) {
+      const put = new Set();
+      const open = () => { if (!line) log.append(line = h("div", {})); put.add(line); };
+      text.split("\n").forEach((part, i) => {
+        if (i) { open(); line = undefined; again = false; }
+        part.split("\r").forEach((piece, j) => {
+          if (j) again = true;
+          if (!piece) return;
+          open();
+          line.textContent = (again ? "" : line.textContent) + visible(piece);
+          again = false;
+        });
+      });
+      return put;
+    },
+    /** What comes next does not follow what was written. */
+    skip() {
+      log.append(gap("Earlier output is not shown here", Infinity));
+      line = undefined;
+      again = false;
+    },
+  };
+}
+
 /** What a detached session prints, as text: a page has no terminal to act on the rest. */
 function drawOutput() {
-  const { pid } = route;
+  const { pid, start } = route;
   const head = sessionHead("Output", "What it prints, as it comes.");
   const box = lineBox(`What ${nameOf(pid)} prints`, () => true, "Nothing yet. What it prints shows here as it comes.");
   const { log } = box;
@@ -1733,25 +1781,7 @@ function drawOutput() {
   let ended = false;
   let refused = false;
   let lost;
-  /** The line being written, and whether a carriage return has it written again. */
-  let line;
-  let again = false;
-
-  const write = (text) => {
-    const put = new Set();
-    const open = () => { if (!line) log.append(line = h("div", {})); put.add(line); };
-    text.split("\n").forEach((part, i) => {
-      if (i) { open(); line = undefined; again = false; }
-      part.split("\r").forEach((piece, j) => {
-        if (j) again = true;
-        if (!piece) return;
-        open();
-        line.textContent = (again ? "" : line.textContent) + visible(piece);
-        again = false;
-      });
-    });
-    return put;
-  };
+  const lines = lineWriter(log);
 
   box.tell = () => {
     box.el.hidden = tools.hidden = (ended || refused) && !log.children.length;
@@ -1763,23 +1793,260 @@ function drawOutput() {
     ].filter(Boolean));
   };
 
-  keepAsking("output", log, () => ({ from }), (answer) => {
+  keepAsking("output", log, () => ({ pid, start, from }), (answer) => {
     box.add(() => {
-      if (answer.cut) {
-        log.append(gap("Earlier output is not shown here", Infinity));
-        line = undefined;
-        again = false;
-      }
-      return write(answer.text);
+      if (answer.cut) lines.skip();
+      return lines.write(answer.text);
     });
     from = answer.next;
     ({ ended } = answer);
     lost = undefined;
     head.update();
     box.tell();
+    return ended;
   }, (why, no) => { lost = why; refused = no; box.tell(); });
 
   return h("section", { class: "activity" }, head.el, tools, box.el, state);
+}
+
+// ---------------------------------------------------------------- starting a session
+
+/** What was last asked for, kept so that a start that failed is corrected and not typed again. */
+const wanted = { app: undefined, command: "", args: "", observe: true };
+/** The launch this page asked for: its session opens once it runs. */
+let begun;
+
+/** The words of `line` as a shell splits them, the quote it leaves open, and what stands in it that
+ * a shell would act on, where nothing does here. */
+function wordsOf(line) {
+  const words = [];
+  const acts = new Set();
+  let word;
+  let open = "";
+  for (let i = 0; i < line.length; i += 1) {
+    const c = line[i];
+    const next = line[i + 1];
+    if (open) {
+      if (c === open) open = "";
+      else if (open === '"' && c === "\\" && next !== undefined && '"\\$`'.includes(next)) { word += next; i += 1; }
+      else {
+        if (open === '"' && "$`".includes(c)) acts.add(c);
+        word += c;
+      }
+    } else if (/\s/.test(c)) {
+      if (word !== undefined) words.push(word);
+      word = undefined;
+    } else {
+      if ("|&;<>()$`*?".includes(c) || (word === undefined && "~#".includes(c))) acts.add(c);
+      word ??= "";
+      if (c === "'" || c === '"') open = c;
+      else if (c === "\\" && next !== undefined) { word += next; i += 1; }
+      else word += c;
+    }
+  }
+  if (word !== undefined) words.push(word);
+  return { words, open, acts: [...acts] };
+}
+const quoted = (word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`);
+
+async function drawStart() {
+  const { launch } = await call("starting", {});
+  if (!launch) return drawStartForm();
+  if (launch.came.state !== "running" || launch.id === begun) return drawLaunch(launch);
+  // Its session is listed with the others: this page is for the next one.
+  await call("leave", { id: launch.id });
+  return drawStartForm();
+}
+
+/** Turn the page to what the session of `launch` prints. */
+async function openLaunched({ id, came }) {
+  await call("leave", { id });
+  location.replace(`#/activity/${came.pid}/${enc(came.start)}/output`);
+  listen();
+}
+
+async function drawStartForm() {
+  const view = await call("effective", { project });
+  const { apps } = view;
+  // The arguments of one app are not meant for another.
+  const choose = (name) => {
+    if (name !== undefined && name !== wanted.app) wanted.args = "";
+    wanted.app = name;
+  };
+  if (route.app !== undefined) choose(route.app);
+  if (!apps.some(({ name }) => name === wanted.app)) wanted.app = undefined;
+  const stops = overview.trust === "changed";
+
+  const what = h("div", { class: "field" });
+  const line = h("div", { class: "field" });
+  const gets = h("div", {});
+  const runs = h("div", {});
+  const go = h("button", { class: "button primary" }, "Start it");
+  const failed = h("div", { role: "status" });
+
+  const scopeOfApp = () => ({ kind: overview.apps.includes(wanted.app) ? "app" : "here", name: wanted.app });
+  const asked = () => wordsOf(wanted.app === undefined ? wanted.command : wanted.args);
+  const drawRuns = () => {
+    const { words, open, acts } = asked();
+    const command = wanted.app === undefined;
+    const typed = command ? wanted.command : wanted.args;
+    const verb = command ? ["sbx", "run"] : ["sbx", "app", "run", wanted.app];
+    const sets = command && /^\w+=/.test(words[0] ?? "");
+    go.disabled = stops || Boolean(open) || !(command ? words[0] : apps.find(({ name }) => name === wanted.app).cmd);
+    runs.replaceChildren(...[
+      open && h("p", { class: "hint" }, "A quote is open: close it with ", h("code", {}, open), "."),
+      !open && acts.length > 0 && h("p", { class: "hint" }, "No shell reads this line: the program is given ", acts.map((c, i) => [i > 0 && " ", h("code", {}, c)]), " as written. ",
+        command && h("button", { class: "quiet", type: "button", onclick: () => { wanted.command = `sh -c ${quoted(typed.trim())}`; drawLine(true); } }, "Have a shell read it")),
+      !open && sets && h("p", { class: "hint" }, h("code", {}, words[0]), " is taken for the program here. To set a variable, begin with ", h("code", {}, "env"), "."),
+      (!command || words[0]) && h("p", { class: "hint" }, "Runs ", h("code", {}, [...verb, "--detach", ...(wanted.observe ? ["--observe"] : []), ...(words.length ? ["--"] : []), ...words].map((word) => quoted(word)).join(" "))),
+    ].filter(Boolean));
+  };
+  const drawLine = (focus) => {
+    const command = wanted.app === undefined;
+    const id = freshId();
+    const input = h("input", {
+      id, class: "mono", type: "text", autocomplete: "off", autocapitalize: "off", spellcheck: "false", value: command ? wanted.command : wanted.args, placeholder: command ? "npm run dev" : null,
+      oninput: (e) => { wanted[command ? "command" : "args"] = e.target.value; drawRuns(); },
+    });
+    line.replaceChildren(
+      h("div", { class: "field-head" }, h("label", { for: id }, command ? "Command" : "Arguments")),
+      h("p", { class: "help" }, command ? "The program and its arguments, as in a terminal. Quotes keep the words of one together." : "Given to the app after its own. Most need none."),
+      input, runs);
+    drawRuns();
+    if (focus) input.focus();
+  };
+  let turn = 0;
+  const drawGets = async () => {
+    const mine = ++turn;
+    const name = wanted.app;
+    const scope = name === undefined ? { kind: "project" } : scopeOfApp();
+    try {
+      const seen = name === undefined ? view : await call("effective", { project, app: name });
+      if (mine === turn) gets.replaceChildren(h("h2", { class: "section-title" }, "What it gets"), drawSums(seen, scope));
+    } catch (e) {
+      if (mine === turn) gets.replaceChildren(unread(e.message));
+    }
+  };
+  const pick = (name) => { choose(name); drawWhat(); drawLine(); drawGets(); };
+  const drawWhat = () => {
+    const held = apps.find(({ name }) => name === wanted.app);
+    const kind = (label, on, name) => h("button", { type: "button", "aria-pressed": String(on), onclick: () => { pick(name); $(`[aria-pressed="true"]`, what).focus(); } }, label);
+    what.replaceChildren(
+      h("div", { class: "row" },
+        h("div", { class: "segments", role: "group", "aria-label": "What to start" }, kind("A command", !held, undefined), kind("An app", Boolean(held), wanted.app ?? (apps.find(({ cmd }) => cmd) ?? apps[0]).name)),
+        held && h("select", { "aria-label": "App", onchange: (e) => pick(e.target.value) }, apps.map(({ name }) => h("option", { value: name, selected: name === held.name }, name)))),
+      !held ? "" : h("p", { class: "hint" }, held.cmd ? ["Its command: ", h("code", {}, held.cmd)] : ["It has no command to start. ", h("a", { href: linkTo(scopeOfApp(), "command") }, "Give it one")]));
+  };
+  const submit = async (e) => {
+    e.preventDefault();
+    const { words } = asked();
+    go.disabled = true;
+    failed.replaceChildren();
+    try {
+      ({ id: begun } = await call("start", { project, app: wanted.app ?? null, words, observe: wanted.observe }));
+      await drawPage();
+    } catch (error) {
+      go.disabled = false;
+      failed.replaceChildren(unread(error.message));
+    }
+  };
+  if (apps.length) drawWhat();
+  drawLine();
+  drawGets();
+  return [
+    h("h1", {}, "Start a session"),
+    h("p", { class: "lead" }, "In the background, in the folder of this project. It goes on when this page is closed, and when the console stops."),
+    overview.trust && overview.trust !== "trusted" && h("div", { class: "notice waits" },
+      h("p", {}, stops ? "This project's settings changed since you approved them: nothing starts until you approve them again." : "This project's settings wait for your approval: until then a session starts without most of what they ask for."),
+      h("a", { class: "button", href: "#/trust" }, "Review them")),
+    h("form", { onsubmit: submit },
+      h("div", { class: "fields" },
+        apps.length > 0 && what, line,
+        h("div", { class: "field" },
+          h("label", { class: "switch" }, h("input", { type: "checkbox", role: "switch", checked: wanted.observe, onchange: (e) => { wanted.observe = e.target.checked; drawRuns(); } }), "Record the programs it starts and the project files it writes"),
+          h("p", { class: "hint" }, "They show under its activity, but for a program too short to be seen. It cannot be turned on once the session runs."))),
+      h("div", { class: "row section-title" }, go, h("p", { class: "hint" }, "It has no terminal. A program that needs one, to draw on or to ask questions in, is started with ", h("code", {}, "sbx"), " in a terminal.")),
+      failed),
+    gets,
+  ];
+}
+
+/** How a launch goes, until its session runs or it is known why there is none. */
+function drawLaunch(launch) {
+  const { id } = launch;
+  const box = lineBox("What starting it says", () => true, "Nothing yet. What is set up for it shows here.");
+  const { log } = box;
+  const lines = lineWriter(log);
+  const title = h("h1", {});
+  const state = h("div", { class: "state", role: "status" });
+  const next = h("div", {});
+  let from = 0;
+  let lost;
+  let drew;
+
+  const leave = async () => {
+    try {
+      await call("leave", { id });
+      history.replaceState(null, "", "#/start");
+      route = readRoute();
+      await drawPage();
+    } catch (e) {
+      lost = e.message;
+      box.tell();
+    }
+  };
+  const over = (kind, words, label, ...rest) => h("div", { class: `notice ${kind}` }, words.map((line) => h("p", {}, line)), rest, h("button", { class: "button", type: "button", onclick: leave }, label));
+  const NEXT = {
+    starting: () => h("p", { class: "hint" }, "It goes on without this page, and shows under ", h("a", { href: "#/sessions" }, "Sessions"), " once it runs."),
+    running: () => h("div", { class: "notice waits" }, h("p", {}, "It runs, with a warning to read first."), launch.warned.map((warning) => h("p", { class: "help" }, warning)), h("button", { class: "button", type: "button", onclick: () => openLaunched(launch) }, "Read what it prints")),
+    failed: ({ why }) => over("bad", [`What it said tells why (${why}).`], "Change it"),
+    unlisted: ({ pid }) => over("bad", [["It runs, and could not be recorded, so it is not listed under Sessions. Its process is ", h("code", {}, String(pid)), "."]], "Start another"),
+    over: ({ pid, printed, cut }) => {
+      const text = h("div", { class: "diff journal printed", role: "group", "aria-label": "What it printed", tabindex: 0 });
+      const writer = lineWriter(text);
+      if (cut) writer.skip();
+      writer.write(printed ?? "");
+      return over("", [], "Start another",
+        text.children.length > 0 ? text : h("p", { class: "help" }, "It printed nothing."),
+        h("p", { class: "help" }, "A program that waits for a terminal ends at once without one. ", h("code", {}, `sbx session logs ${pid}`), " still reads what it printed."));
+    },
+  };
+  box.tell = () => {
+    const { came, age } = launch;
+    title.textContent = { starting: "Starting the session", failed: "The session did not start", running: "The session runs", over: "The session started, and is over" }[came.state] ?? "The session is not listed";
+    state.replaceChildren(...[
+      box.count(),
+      came.state === "starting" && h("p", { class: "hint" }, `For ${span(age)}. A first start fetches what the sandbox is made of, which can take minutes.`),
+      unread(lost),
+    ].filter(Boolean));
+    if (drew === came.state) return;
+    drew = came.state;
+    next.replaceChildren(NEXT[drew](came));
+    box.el.classList.toggle("short", drew !== "starting");
+    // What the session printed matters more by then than what starting it said.
+    if (drew === "over") box.el.before(next);
+  };
+
+  keepAsking("starting", log, () => ({ id, from }), (answer) => {
+    // It was left, or followed by another, from another page of this console.
+    if (answer.launch?.id !== id) { drawPage(); return true; }
+    ({ launch } = answer);
+    lost = undefined;
+    box.add(() => {
+      if (answer.cut) lines.skip();
+      return lines.write(answer.text);
+    });
+    from = answer.next;
+    // What was set aside on the way is said here and nowhere else, so it is not passed by.
+    if (launch.came.state === "running" && !launch.warned.length) { openLaunched(launch); return true; }
+    box.tell();
+    return launch.came.state !== "starting";
+  }, (why) => { lost = why; box.tell(); });
+
+  return h("section", { class: "activity" },
+    title,
+    h("p", { class: "lead" }, launch.app && "The app ", h("code", {}, launch.what), " in ", h("code", {}, launch.project)),
+    box.el, state, next);
 }
 
 // ---------------------------------------------------------------- finding, choosing, telling

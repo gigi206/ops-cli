@@ -66,7 +66,7 @@ impl OnSession {
 }
 
 /// The sessions registered under `data_dir` whose process is alive.
-fn live_sessions(data_dir: &Path) -> Result<Vec<Session>, Response> {
+pub(super) fn live_sessions(data_dir: &Path) -> Result<Vec<Session>, Response> {
     crate::asked_sessions(data_dir).map_err(|why| Response::refusal(500, &why))
 }
 
@@ -503,6 +503,7 @@ fn not_an_id(id: &str) -> Response {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use super::super::api;
     use super::*;
     use crate::proc_policy::ProcMode;
     use crate::sandbox::proc_enforce::{PendingExec, ProcOverlay};
@@ -580,8 +581,12 @@ pub(super) mod tests {
 
         pub(in crate::web) fn call(&self, name: &str, args: Json) -> (u16, Json) {
             let body = args.to_string();
-            let answer = super::super::api::call(name, body.as_bytes(), Some(self.data.path()))
-                .expect("the call exists");
+            let answer = api::call(
+                name,
+                body.as_bytes(),
+                &api::State::new(Some(self.data.path().into())),
+            )
+            .expect("the call exists");
             let status = answer.status();
             (status, serde_json::from_slice(answer.body()).unwrap())
         }

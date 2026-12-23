@@ -98,6 +98,20 @@ pub(super) fn launch_detached(
     }
 }
 
+/// Have `command` run away from the terminal of the process that runs it, in a session of its own:
+/// nothing it starts can ask a question there, and an interrupt typed there does not reach it.
+pub(crate) fn away_from_the_terminal(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: `setsid` is async-signal-safe and is all the closure calls: it neither allocates nor
+    // takes a lock between the fork and the exec.
+    unsafe {
+        command.pre_exec(|| match libc::setsid() {
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+}
+
 /// The daemon body. Detaches from the controlling terminal, builds and registers the cage with
 /// its output still on the terminal (so setup errors are visible), signals readiness, then
 /// redirects to the session log and runs the cage. Never returns: every path ends in `exec`
@@ -312,6 +326,17 @@ fn started_announcement(label: &str, child: libc::pid_t, log: &Path) -> String {
         "sbx: started `{label}` as detached session {child} (logs: {})",
         crate::diag::visible_path(log)
     )
+}
+
+/// The pid [`started_announcement`] names in `said`, what a detached launch wrote on its way to a
+/// session. The launcher writes it once the session runs, after all else, so the last one is read.
+pub(crate) fn announced_session(said: &str) -> Option<u32> {
+    said.lines().rev().find_map(|line| {
+        let (_, session) = line
+            .strip_prefix("sbx: started `")?
+            .split_once("` as detached session ")?;
+        session.split_once(" (logs: ")?.0.parse().ok()
+    })
 }
 
 /// The verbs the parent names after announcing detached session `child`.

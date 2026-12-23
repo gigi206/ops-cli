@@ -63,7 +63,7 @@ pub(super) fn past(data_dir: &Path, args: &Past) -> Answer {
 ///
 /// Once the session has `ended`, nothing is left for a next read, and another session may already
 /// print to the same log: the text stops at its header.
-fn read(path: &Path, from: Option<u64>, ended: bool) -> io::Result<(String, u64, bool)> {
+pub(super) fn read(path: &Path, from: Option<u64>, ended: bool) -> io::Result<(String, u64, bool)> {
     let (window, whole, len) = tail_bytes(path, READ_MAX)?;
     let start = len - window.len() as u64;
     let (body, cut) = match from {
@@ -201,6 +201,7 @@ fn escape_len(bytes: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::api;
     use super::*;
     use crate::session::{Kind, Registry, Session, SessionRuntime};
     use crate::testutil::TmpDir;
@@ -275,7 +276,12 @@ mod tests {
 
     fn ask(data: &Path, pid: u32, start: &str, from: &Json) -> (u16, Json) {
         let args = json!({ "pid": pid, "start": start, "from": from }).to_string();
-        let answer = super::super::api::call("output", args.as_bytes(), Some(data)).unwrap();
+        let answer = api::call(
+            "output",
+            args.as_bytes(),
+            &api::State::new(Some(data.into())),
+        )
+        .unwrap();
         (
             answer.status(),
             serde_json::from_slice(answer.body()).unwrap(),

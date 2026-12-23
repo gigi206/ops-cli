@@ -1578,7 +1578,7 @@ pub(super) const PAGES: &[Page] = &[
     Page {
         path: &["web"],
         synopsis: "sbx web [--port <port>] [--no-open]",
-        summary: "configure sandboxes, and answer what they ask, from a browser on this machine",
+        summary: "configure sandboxes, start them and answer what they ask, from a browser on this machine",
         options: &[
             (
                 "--port <port>",
@@ -1595,9 +1595,11 @@ pub(super) const PAGES: &[Page] = &[
             written when you save. A project's config is trusted as `sbx trust` does it: over\n\
             contents the page showed, and no others. A credential is written as the reference\n\
             that finds it, and its value is never read.\n\n\
-            The sessions of the machine are listed there too, with what each runs, and can be\n\
-            stopped. What one does is followed as it happens, in the lines `sbx logs` shows, and\n\
-            so is what a detached one prints, without its colours and cursor moves.\n\n\
+            A command or an app is started there as a detached session of the project, which goes\n\
+            on when the console stops. The sessions of the machine are listed, with what each\n\
+            runs, and can be stopped. What one does is followed as it happens, in the lines\n\
+            `sbx logs` shows, and so is what a detached one prints, without its colours and\n\
+            cursor moves.\n\n\
             What a session waits for you to decide, a network request or a program under\n\
             `mode = \"ask\"`, is allowed or denied for once, for the session or for good. The last\n\
             answers for the session at once, then shows the rule that does so for later launches\n\

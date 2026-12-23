@@ -554,6 +554,22 @@ struct AppLaunch {
     learn: Option<Learning>,
 }
 
+/// The arguments that start `app`, or the command `words` without one, as a detached session, for a
+/// process that runs sbx to start it. [`parse_app_launch`] and [`crate::cli::parse_run_launch`] read
+/// them back: `words` stand after the `--`, where none of them is an option of sbx.
+pub(crate) fn detached_launch(app: Option<&str>, words: &[String], observe: bool) -> Vec<OsString> {
+    let verb = match app {
+        Some(name) => vec!["app", "run", name],
+        None => vec!["run"],
+    };
+    let observed = observe.then_some("--observe");
+    let head = verb.into_iter().chain(["--detach"]).chain(observed);
+    head.chain(["--"])
+        .chain(words.iter().map(String::as_str))
+        .map(OsString::from)
+        .collect()
+}
+
 /// The learning intent of one launch: which lenses were asked to learn and how wide, which profile
 /// the rules land in, and whether to only preview the diff.
 ///
@@ -3996,6 +4012,28 @@ mod tests {
             "{said}"
         );
         assert!(std::fs::read_to_string(&path).unwrap().contains("\"git\""));
+    }
+
+    /// The words come from a person, and may read as options of sbx: they must reach the program.
+    #[test]
+    fn what_starts_a_session_for_a_person_is_read_back_as_they_asked() {
+        let words = ["--detach=no", "--", "-c", "", "--net=allow", "a b"].map(String::from);
+        for observe in [true, false] {
+            let mut line = detached_launch(Some("demo-app"), &words, observe);
+            assert_eq!(line.drain(..2).collect::<Vec<_>>(), ["app", "run"]);
+            let app = parse_app_launch(&line).unwrap();
+            assert_eq!(app.name, "demo-app");
+            assert_eq!((app.detach, app.observe), (true, observe));
+            assert_eq!(app.tail, words.each_ref().map(OsString::from));
+            assert!(app.learn.is_none() && app.cli.config.is_empty());
+
+            let mut line = detached_launch(None, &words, observe);
+            assert_eq!(line.remove(0), "run");
+            let run = crate::cli::parse_run_launch(line).unwrap();
+            assert_eq!((run.detach, run.observe), (true, observe));
+            assert_eq!(run.cmd, words.each_ref().map(OsString::from));
+            assert!(run.cli.config.is_empty());
+        }
     }
 
     #[test]

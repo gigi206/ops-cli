@@ -70,7 +70,8 @@ killed session self-heals rather than lingering. An app session shows its app na
 can tell which sessions are agents. `sbx session list` is an accepted alias.
 
 Sessions are created by [`sbx run --detach`](run), [`sbx app run --detach`](app), and
-interactive [`sbx run`](run) / [`sbx app`](app) launches. The registry is
+interactive [`sbx run`](run) / [`sbx app`](app) launches. The [web console](web#start-a-session)
+starts detached ones. The registry is
 liveness-validated by `(pid, start_time)` to defeat pid reuse. See
 [Sessions](../housekeeping/sessions).
 

@@ -507,3 +507,26 @@ fn the_session_log_a_detached_launch_names_is_written_out() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+/// The console reads the pid off the announcement, so the two are held to each other here, whatever
+/// else the launch wrote before it.
+#[test]
+fn the_session_a_launch_announces_is_the_one_read_back() {
+    let log = detach_log_path(Path::new("/var/lib/sbx"), 4242);
+    let earlier = "sbx: started `run` as detached session 7 (logs: /x)";
+    let said = [
+        earlier,
+        "copying path '/nix/store/x'",
+        &started_announcement("demo", 4242, &log),
+        &started_hint(4242, true),
+    ]
+    .join("\n");
+    assert_eq!(announced_session(&said), Some(4242));
+    for none in [
+        "",
+        "sbx: started `demo` as detached session",
+        "session 4242",
+    ] {
+        assert_eq!(announced_session(none), None, "{none:?}");
+    }
+}

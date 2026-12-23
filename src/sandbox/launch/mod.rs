@@ -87,7 +87,9 @@ use session::{launch_display_name, render_gui_stop_hint};
 
 pub(crate) use build::{RUNTIME_DIR_ENV, WAYLAND_DISPLAY_ENV};
 pub(crate) use credentials::{Brokered, CredentialProbe};
-pub(crate) use detach::{SessionHeader, detach_log_path, parse_session_header};
+pub(crate) use detach::{
+    SessionHeader, announced_session, away_from_the_terminal, detach_log_path, parse_session_header,
+};
 pub(crate) use reclaim::{gc, superseded_reclaimable_hint};
 pub(crate) use roll::{
     RollMode, app_rolls_project_tools, upgrade_mise_packages, upgrade_project_tools,
@@ -336,6 +338,10 @@ fn observe_feed_absent_reason(
     interactive.then_some("the inline feed is not shown for an interactive terminal")
 }
 
+/// What the warning that `--observe` shows nothing inline begins with ([`warn_observe_feed_absent`]).
+/// The web console, which reads the feeds where that warning points to, tells it from the others.
+pub(crate) const OBSERVE_FEED_ABSENT: &str = "--observe: ";
+
 /// Warn that `--observe`'s inline stderr feed is not shown for an interactive terminal (it would
 /// fight a TUI for the screen), pointing at the out-of-band viewers instead. Observation itself still
 /// runs — the ring and its control socket are populated so `sbx proc logs`/`sbx proc live` can watch
@@ -354,7 +360,7 @@ fn warn_observe_feed_absent(
         } else {
             "watch this session with `sbx proc logs`/`sbx proc live`"
         };
-        crate::diag::warn(&format!("--observe: {reason} — {where_to_look}"));
+        crate::diag::warn(&format!("{OBSERVE_FEED_ABSENT}{reason} — {where_to_look}"));
     }
 }
 

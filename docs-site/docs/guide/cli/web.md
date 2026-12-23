@@ -1,5 +1,5 @@
 ---
-description: "The configuration, the running sessions and the requests that wait for an answer, from a browser on this machine."
+description: "The configuration, the sessions and the requests that wait for an answer, from a browser on this machine."
 ---
 
 # `sbx web`
@@ -181,7 +181,42 @@ A session that was reached and did not say what it has waiting is named as such 
 the top bar says that it does not answer. It may be stopped or stuck, and it may have something
 waiting.
 
-A session is started from the terminal.
+### Start a session
+
+**Start a session**, on the overview and on the **Sessions** page, runs a command or an app in the
+folder of the project of the top bar. An app also has **Start it** on its own page. The session runs
+in the background, as with [`sbx run --detach`](run) or [`sbx app run --detach`](app): it goes on
+when the page is closed and when the console stops.
+
+The command is typed on one line, as in a terminal: quotes keep words together. No shell reads that
+line, so a `|`, a `>` or a `$HOME` reaches the program as it is written. The page points them out, and
+**Have a shell read it** turns the line into an `sh -c`. For an app, the line holds the arguments
+given after its own.
+
+Before you start it, the page shows the `sbx` command it runs, what the session gets once every
+setting is put together, and whether the project's config is approved. One that changed since its
+approval stops every launch, so it is [reviewed](#trust) first.
+
+**Record the programs it starts and the project files it writes** is
+[`--observe`](run#observing-a-run---observe), on unless you turn it off, since a session cannot be
+recorded once it runs. A program that lasts less than about 300 ms can be missed.
+
+The page then shows what the launch says, and opens the [output](#output) of the session once it
+runs. It waits for you first when the launch gave a warning. A first launch downloads what the
+sandbox is made of, which can take minutes. When nothing starts, the page keeps the message that
+says why, and **Change it** goes back to the line you typed. When the session is over by then, the
+page shows what it printed.
+
+You can leave the page meanwhile: the **Sessions** page says that a session is starting, or that it
+did not start.
+
+- A session started here has no terminal. A program that needs one, such as an agent with a
+  full-screen interface, is started from a terminal, without `--detach`.
+- It gets the environment `sbx web` was run in, which is where a credential such as
+  `env://GITHUB_TOKEN` is looked for.
+- The console starts one session at a time, and a start under way cannot be cancelled. If one never
+  ends, run `sbx web` again to start another.
+- One-shot [overrides](../configuration/overrides) and the learning options are used from the terminal.
 
 ### Activity
 
@@ -227,6 +262,9 @@ A loopback port is open to every program of the machine, so the console checks e
 - The console answers at the exact address it printed, and to calls made by its own page, so a site
   open in the same browser cannot use it.
 
+Whoever has that session can change your configuration, approve a project and start a command in a
+sandbox, as you can from a terminal.
+
 The page loads nothing from the network. A program that already runs as you, outside a sandbox, can
 write your configuration or answer a request without the console, and the console does not protect
 against it.
@@ -239,6 +277,7 @@ user, root included, is refused.
 - [`sbx config`](config): the same settings from the terminal.
 - [Ask mode](../networking/ask), [`sbx proc pending`](proc#pending) and [`sbx session`](session): the
   same answers and the same sessions, from the terminal.
+- [Run an agent in the background](../how-to/background-agent): the same, from the terminal.
 - [`sbx logs`](logs): what a session does, live or after it ended, from the terminal.
 - [`sbx trust`](trust) and [the trust gate](../concepts/trust): what approving a project means.
 - [Configuration overview](../configuration/): the layers, and every field.

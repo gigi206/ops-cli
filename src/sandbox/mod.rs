@@ -178,8 +178,9 @@ pub(crate) use gc::{
     purge_app_homes, read_marker, reset_home, tree_usage, tree_usage_parts,
 };
 pub(crate) use launch::{
-    Brokered, CredentialProbe, Learned, RollMode, SessionHeader, app, app_rolls_project_tools,
-    attach, detach_log_path, distro_lock_path, effective_lock_target, end_session, gc,
+    Brokered, CredentialProbe, Learned, OBSERVE_FEED_ABSENT, RollMode, SessionHeader,
+    announced_session, app, app_rolls_project_tools, attach, away_from_the_terminal,
+    detach_log_path, distro_lock_path, effective_lock_target, end_session, gc,
     parse_session_header, run, run_mise, shell_quote, stop, superseded_reclaimable_hint,
     upgrade_mise_packages, upgrade_project_tools, upgrade_provision_steps,
 };

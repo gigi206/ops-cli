@@ -17,12 +17,13 @@ use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
 use super::http::Response;
+use super::start::{self, Starts};
 use super::{journal, live, output, reconcile, rules};
 use crate::cli::config::LaunchRefusals;
 use crate::cli::trust::{Review, Shown, line_diff};
 use crate::config::manage::{self, ManageError};
 use crate::trust::{self, ConfigRead, TrustState};
-use crate::{config, diag};
+use crate::{config, diag, sandbox};
 
 /// What a call answers with: a document for the page, or the refusal it shows.
 pub(super) type Answer = Result<Json, Response>;
@@ -340,8 +341,32 @@ struct Effective {
     app: Option<String>,
 }
 
+/// What the calls are answered from, for as long as the console runs.
+pub(super) struct State {
+    /// The data directory, for the projects sbx has launched and the sessions that run.
+    data_dir: Option<PathBuf>,
+    starts: Starts,
+}
+
+impl State {
+    /// A console that has started nothing yet, and starts sessions with this build.
+    pub(super) fn new(data_dir: Option<PathBuf>) -> Self {
+        Self::starting_with(data_dir, sandbox::SELF_EXE.into())
+    }
+
+    /// [`Self::new`], with the `sbx` at `exe`.
+    pub(super) fn starting_with(data_dir: Option<PathBuf>, exe: PathBuf) -> Self {
+        State {
+            data_dir,
+            starts: Starts::with(exe),
+        }
+    }
+}
+
 /// Answer the call `name`, or `None` when there is none by that name.
-pub(super) fn call(name: &str, body: &[u8], data_dir: Option<&Path>) -> Option<Response> {
+pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
+    let data_dir = state.data_dir.as_deref();
+    let starts = &state.starts;
     let answer = match name {
         "overview" => read(body).and_then(|args| overview(&args, data_dir)),
         "document" => read(body).and_then(|args| document(&args)),
@@ -353,12 +378,18 @@ pub(super) fn call(name: &str, body: &[u8], data_dir: Option<&Path>) -> Option<R
         "revoke" => read(body).and_then(|args| revoke(&args)),
         "effective" => read(body).and_then(|args| effective(&args)),
         "rules" => read(body).and_then(|args| rules::describe(&args)),
-        "live" => sessions_dir(data_dir).and_then(live::now),
+        "live" => sessions_dir(data_dir).and_then(live::now).map(|mut now| {
+            now["starting"] = start::last(starts);
+            now
+        }),
         "inside" => on_sessions(body, data_dir, live::inside),
         "journal" => on_sessions(body, data_dir, journal::since),
         "output" => on_sessions(body, data_dir, output::past),
         "stop" => on_sessions(body, data_dir, live::stop),
         "answer" => on_sessions(body, data_dir, live::answer),
+        "start" => read(body).and_then(|args| start::start(starts, &args)),
+        "starting" => on_sessions(body, data_dir, |at, seen| start::progress(at, starts, seen)),
+        "leave" => read(body).and_then(|args| start::leave(starts, &args)),
         _ => return None,
     };
     Some(answer.map_or_else(|refused| refused, |value| Response::json(200, &value)))
@@ -718,7 +749,8 @@ pub(super) mod tests {
         /// The status and the answer of a call on the project.
         pub(in crate::web) fn call(&self, name: &str, mut args: Json) -> (u16, Json) {
             args["project"] = json!(self.project());
-            let answer = call(name, args.to_string().as_bytes(), None).expect("the call exists");
+            let answer = call(name, args.to_string().as_bytes(), &State::new(None))
+                .expect("the call exists");
             let body = serde_json::from_slice(answer.body()).expect("an answer is JSON");
             (answer.status(), body)
         }
@@ -910,7 +942,7 @@ pub(super) mod tests {
                 "{name:?}"
             );
         }
-        let relative = call("overview", br#"{"project":"shop"}"#, None).unwrap();
+        let relative = call("overview", br#"{"project":"shop"}"#, &State::new(None)).unwrap();
         assert_eq!(relative.status(), 422);
     }
 

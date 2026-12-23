@@ -223,7 +223,7 @@ pub(crate) struct BindView {
 }
 
 /// An argv as one line a reader can split back into its words, each written by [`shell_word`].
-fn display_argv(argv: &[String]) -> String {
+pub(crate) fn display_argv(argv: &[String]) -> String {
     argv.iter()
         .map(|word| shell_word(word))
         .collect::<Vec<_>>()
