@@ -670,7 +670,7 @@ fn seed_shared_lock_wait_note(lock: &Path) -> String {
 /// Read as bytes, and each line held to that shape ([`store_path_name`]) before anything is copied:
 /// the copy and the registration both take the closure, and a line one of them passed over while
 /// the other took it would leave the two disagreeing.
-fn closure_of(
+pub(crate) fn closure_of(
     nix_store: &Path,
     shared_store: &Path,
     roots: &[PathBuf],

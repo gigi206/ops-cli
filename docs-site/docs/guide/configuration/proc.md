@@ -104,7 +104,7 @@ one `execve` runs a program it does not name, are closed by sbx and described un
 [what one `execve` can run](#what-one-execve-can-run). So `deny = "curl"` stops every `execve`
 whose target is *named* `curl`, from whatever directory, and behind whatever interpreter.
 
-What it does not stop is a *different* program, and that is the first of the four reasons this is a
+What it does not stop is a *different* program, and that is the first of the six reasons this is a
 guardrail rather than a full containment boundary:
 
 - a rule decides a **name**, and a cage that can write a file can give the same bytes another one:
@@ -113,6 +113,12 @@ guardrail rather than a full containment boundary:
   to reach, and not a way to bound what it can do with the ones it has;
 - an agent can do harm **in-process** (in its own interpreter) without `execve`ing anything at all, which is also why `allow`ing a shell or a language runtime concedes most of the gate: what it does
   with its own builtins never reaches a syscall to decide;
+- **what sbx starts for the cage runs outside the gate**: the filter covers the command and its
+  children, and the private bus of [`dbus = true`](dbus) is started ahead of it. The app chooses the
+  services that bus launches, their environment, and the handler an address opens, so a program a
+  rule refuses still runs when the bus starts it. A launch that has both says so;
+- the same holds, one launch later, for the tools sbx installs in the cage: the `mise` that equips
+  them reads the configuration in the cage's home, which can name a file for it to source;
 - `allow`/approval re-runs the real syscall, which is **TOCTOU-racy** against an adversary that swaps
   the path argument after the check, so *refusing* a path is hard, but *approving* a specific one is
   a guardrail;

@@ -106,6 +106,12 @@ the cage is the Wayland socket `gui = "wayland"` bound. So the compositor-depend
 for that socket (Mutter safe; wlroots exposes screen-capture/input-injection: see [`gui`](gui))
 governs these interfaces too.
 
+The bus is started ahead of the filter [`[proc]`](proc) and [`[fs] scan`](fs) put on the cage's
+command, and the app decides what it launches: a service, the environment that service gets, the
+handler an address opens. A program one of them refuses the app still runs when the bus starts it,
+so a launch that has both says the filter does not cover it. Leave `dbus` off where the rules must
+hold.
+
 ## Most useful with a display
 
 `dbus = true` needs `gui = "wayland"` (its GTK backend renders on the compositor), and its point is a

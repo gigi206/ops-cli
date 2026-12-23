@@ -1212,9 +1212,9 @@ fn proc_lens<'a>(
     // Exec enforcement (`[proc] mode = enforce|ask`): stand up the seccomp user-notification
     // supervisor and wrap the command with the in-cage shim, **innermost** — so only the agent
     // command and its children are filtered, not the provisioning/egress plumbing wrapped around it
-    // below. What makes that exemption safe rather than a hole is `plumbing_pins`: the programs
-    // those outer preambles run are pinned read-only from the shared store, so an unfiltered
-    // preamble cannot be an agent-supplied one. Its guard forces the supervised path (a live parent
+    // below. What makes that exemption safe rather than a hole is `plumbing`: the programs those
+    // outer preambles run are pinned read-only from the shared store, so an unfiltered preamble
+    // cannot be an agent-supplied one. It also says which of them the agent can still steer. Its guard forces the supervised path (a live parent
     // for the supervisor thread).
     // Fail-closed: if the supervisor cannot be stood up, the launch is refused rather than running the
     // command unenforced.
@@ -2728,7 +2728,7 @@ pub(super) fn build(
     // copy. Which store backs `/nix` is sbx's
     // decision, not a configurable field, so an untrusted project cannot keep the shared
     // store mounted or widen its access. The shared store reaches the cage only through the
-    // read-only plumbing pins below (see [`plumbing_pins`]), which is the one place a cage sees
+    // read-only plumbing pins below (see [`plumbing`]), which is the one place a cage sees
     // any of it — and only as bytes it cannot write.
     let project_store = match seed_project_store(
         prep,
@@ -2991,22 +2991,44 @@ pub(super) fn build(
     // The store paths every wrap's preamble runs from, pinned read-only over the project's
     // writable store. Emitted here, with the launcher's other extra binds, because that is what
     // puts them *after* the structural `/nix` — a pin emitted before it would be covered by it,
-    // exactly as for the `[fs]` masks below. See [`plumbing_pins`] for what they protect.
+    // exactly as for the `[fs]` masks below. See [`plumbing`] for what they protect.
     //
-    // The two GUI holes add programs of their own to that set — the portal's `dbus-daemon` and the
-    // desktop-database updater it runs first, and the CA import's `certutil` — and each exists only
-    // under `gui = "wayland"`, so they are collected from the layers here rather than carried on
-    // `Userland` with the ones every posture has.
-    let mut gui_programs: Vec<&Path> = Vec::new();
-    if let Some(p) = &portal_stack.portal {
-        gui_programs.push(&p.dbus_daemon);
-        gui_programs.push(&p.update_desktop_db);
-        gui_programs.push(&p.keyring_daemon);
+    // The two GUI holes add programs of their own to that set — the portal's `dbus-daemon`, the
+    // desktop-database updater and the keyring, and the CA import's `certutil` — and each exists
+    // only under `gui = "wayland"`, so they are collected from the layers here rather than carried
+    // on `Userland` with the ones every posture has.
+    let bus_programs: Vec<&Path> = portal_stack.portal.as_ref().map_or(Vec::new(), |p| {
+        vec![
+            p.dbus_daemon.as_path(),
+            p.update_desktop_db.as_path(),
+            p.keyring_daemon.as_path(),
+        ]
+    });
+    let layers: Vec<WrapLayer> = wraps.iter().map(|(layer, _)| *layer).collect();
+    let plumbing = plumbing(
+        &prep.userland,
+        hw.ca_trust.as_ref().map(|ct| ct.certutil.as_path()),
+        &bus_programs,
+        &layers,
+    );
+    let closure = crate::sandbox::projectstore::closure_of(
+        &prep.nix_store,
+        &prep.layout.store_dir(),
+        &plumbing.closed,
+    )
+    .map_err(|e| {
+        crate::diag::error(&format!(
+            "sbx: cannot read what the launch's own programs load from the store: {e}"
+        ));
+        ExitCode::FAILURE
+    })?;
+    extra_binds.extend(plumbing_pins(
+        closure.into_iter().chain(plumbing.alone),
+        &prep.layout,
+    ));
+    if let Some(warning) = unfiltered_bus_warning(&prep.cfg, portal_stack.portal.is_some()) {
+        crate::diag::warn(&warning);
     }
-    if let Some(ct) = &hw.ca_trust {
-        gui_programs.push(&ct.certutil);
-    }
-    extra_binds.extend(plumbing_pins(&prep.userland, &gui_programs, &prep.layout));
 
     // The mode the project is mounted in, which the masks and the pins below both follow: read-only
     // at or under one of sbx's own control-plane roots, read-write everywhere else, as
@@ -3761,59 +3783,95 @@ fn names_a_socket(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
 }
 
-/// The store paths this launch's own in-cage plumbing runs from, re-bound **read-only** from the
-/// shared store over the project's writable one.
+/// The store paths this launch's own in-cage plumbing runs from, to re-bind **read-only** from the
+/// shared store over the project's writable one ([`plumbing_pins`]).
+struct Plumbing {
+    /// Pinned with everything they load: their closure.
+    closed: Vec<PathBuf>,
+    /// Pinned alone.
+    alone: Vec<PathBuf>,
+}
+
+/// Which programs the wraps of a launch run, sorted by how far each is pinned.
 ///
 /// Every wrap but [`WrapLayer::ProcEnforce`] prepends a preamble that runs an sbx-chosen program by
-/// absolute store path — the shell each of them wraps its script in, `socat` for the egress and
-/// loopback forwarders, `mise` for an equip lane, `nix` for an inline flake build, the coreutils
-/// the preambles do their own housekeeping with (`mkdir`, `cat`, `ln`, `readlink`, `touch`, `rm`,
-/// `sleep`, and the task client's `head`), and under the GUI holes the portal's bus daemon and the
-/// CA import's `certutil` (`gui_programs`) — and every one of those preambles runs *before* the
-/// enforcement shim installs its filter, which is what makes the shim's innermost position
-/// affordable. That reasoning only holds while those programs are sbx's own bytes. They are not: `/nix` is the project's own store, bound read-write so an agent
-/// can self-equip into it, and the seed places every path owner-writable — so in-cage code can
-/// replace `bin/bash` or `bin/socat` in it and have its replacement execute as the cage's first
-/// process, outside the `[proc]` exec policy and the `[fs] scan` content lens that the same launch
-/// reports as active. Nothing re-copies or re-checks a store path that is already there, so one
-/// write persists across every later launch of that project.
+/// absolute store path, *before* the enforcement shim installs its filter, which is what makes the
+/// shim's innermost position affordable. That reasoning only holds while what they run is sbx's own
+/// bytes. `/nix` is the project's own store, bound read-write so an agent can self-equip into it,
+/// and the seed places every path owner-writable, so in-cage code can replace `bin/bash`, or the
+/// `libreadline.so` it loads, and have its replacement run as the cage's first process, outside the
+/// `[proc]` exec policy and the `[fs] scan` content lens that the same launch reports as active.
+/// Nothing re-copies or re-checks a store path that is already there, so one write persists across
+/// every later launch of that project.
 ///
-/// Pinning them closes that. The source is sbx's **shared** store — the copy no cage has ever been
-/// able to write — rather than the project's, because shadowing the project's copy with itself
-/// would pin whatever an earlier session left there. The base loader is pinned alongside the
-/// programs: every one of them is interpreted by it, so a writable loader would substitute the same
-/// code one level down. The rest of the seeded closure stays writable, which is the point of a
-/// per-project store; what this fixes is the set sbx itself execs before the cage is filtered.
+/// So the programs every preamble shares are pinned with their closure: the shell each of them wraps
+/// its script in, `socat` for the egress and loopback forwarders, the coreutils they do their own
+/// housekeeping with, the base loader that interprets them all, and `certutil` for the CA import.
+/// None of them runs a file the cage's home names, so nothing the cage wrote runs in them.
 ///
-/// Each pin covers the whole store path, not the binary file inside it: binding only the file would
-/// leave its directory writable, and a directory that can be renamed aside can be rebuilt around a
-/// forged binary at the same path. Pure, so the set is unit-tested without a store.
-fn plumbing_pins(
+/// `mise` and `nix` are pinned with theirs only where a filter is on and one of their equip lanes
+/// runs outside it: their closures are the larger part of the userland, and each mount costs the
+/// launch. An equip lane also reads the configuration the cage's home holds, which names files for
+/// mise to source, so the pin bounds what the store contributes and not what the home does.
+///
+/// The bus's own programs are pinned alone. The private bus stays outside the filter for the whole
+/// session and starts what the app asks it to, in an environment the app chooses, so pinning what it
+/// loads would close nothing: a launch that has both says so ([`unfiltered_bus_warning`]).
+///
+/// The rest of the seeded closure stays writable, which is the point of a per-project store. Pure,
+/// so the sorting is unit-tested without a store.
+fn plumbing(
     userland: &Userland,
-    gui_programs: &[&Path],
-    layout: &Layout,
-) -> Vec<binds::ExtraBind> {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    for logical in [
-        userland.shell_bin.as_path(),
-        userland.socat_bin.as_path(),
-        userland.mise_bin.as_path(),
-        userland.nix_bin.as_path(),
-        userland.base_loader.as_path(),
+    certutil: Option<&Path>,
+    bus_programs: &[&Path],
+    layers: &[WrapLayer],
+) -> Plumbing {
+    let unfiltered = |lane| layers.contains(&WrapLayer::ProcEnforce) && layers.contains(&lane);
+    let mut out = Plumbing {
+        closed: Vec::new(),
+        alone: Vec::new(),
+    };
+    let programs = [
+        (userland.shell_bin.as_path(), true),
+        (userland.socat_bin.as_path(), true),
+        (userland.base_loader.as_path(), true),
         // The coreutils root, reached through the `env` that is carried on the userland: every
-        // helper a preamble runs (`mkdir`, `cat`, `ln`, `readlink`, `touch`, `rm`, `sleep`) lives
-        // beside it, and each is invoked from there by absolute path.
-        userland.env_bin.as_path(),
-    ]
-    .into_iter()
-    .chain(gui_programs.iter().copied())
+        // helper a preamble runs (`mkdir`, `cat`, `ln`, `readlink`, `touch`, `rm`, `sleep`, `stat`)
+        // lives beside it, and each is invoked from there by absolute path.
+        (userland.env_bin.as_path(), true),
+        (&userland.mise_bin, unfiltered(WrapLayer::MiseEquip)),
+        (&userland.nix_bin, unfiltered(WrapLayer::FlakeEquip)),
+    ];
+    for (logical, with_closure) in programs
+        .into_iter()
+        .chain(certutil.map(|path| (path, true)))
+        .chain(bus_programs.iter().map(|path| (*path, false)))
     {
+        let pinned = match with_closure {
+            true => &mut out.closed,
+            false => &mut out.alone,
+        };
         if let Some(root) = store_root_of(logical)
-            && !roots.contains(&root)
+            && !pinned.contains(&root)
         {
-            roots.push(root);
+            pinned.push(root);
         }
     }
+    out
+}
+
+/// The read-only binds of the store paths `roots` over the project's writable store.
+///
+/// The source is sbx's **shared** store, the copy no cage has ever been able to write, rather than
+/// the project's, because shadowing the project's copy with itself would pin whatever an earlier
+/// session left there. Each pin covers the whole store path, not the file inside it: binding only
+/// the file would leave its directory writable, and a directory that can be renamed aside can be
+/// rebuilt around a forged one at the same path. Pure, so the set is unit-tested without a store.
+fn plumbing_pins(
+    roots: impl IntoIterator<Item = PathBuf>,
+    layout: &Layout,
+) -> Vec<binds::ExtraBind> {
+    let roots: std::collections::BTreeSet<PathBuf> = roots.into_iter().collect();
     roots
         .into_iter()
         .map(|root| binds::ExtraBind {
@@ -3822,6 +3880,24 @@ fn plumbing_pins(
             writable: false,
         })
         .collect()
+}
+
+/// What a launch says when it has a filter and a private bus: the bus daemon is started ahead of the
+/// filter, what it activates inherits that, and the app names both the service and its environment.
+/// `None` for a launch with only one of the two.
+fn unfiltered_bus_warning(cfg: &crate::config::Resolved, bus: bool) -> Option<String> {
+    let filter = match (cfg.proc.enforcing(), cfg.fs.scan.is_empty()) {
+        (true, true) => "`[proc]`",
+        (false, false) => "`[fs] scan`",
+        (true, false) => "`[proc]` and `[fs] scan`",
+        (false, true) => return None,
+    };
+    bus.then(|| {
+        format!(
+            "{filter} does not cover what the app has the in-cage bus of `dbus = true` start: \
+             the bus runs outside the filter, and so does every service or handler it launches"
+        )
+    })
 }
 
 /// The store path an in-sandbox logical path belongs to: `/nix/store/<name>` for any
@@ -3936,9 +4012,9 @@ fn keep_passthrough(vars: impl IntoIterator<Item = (String, String)>) -> Vec<(St
 enum WrapLayer {
     /// The exec-enforcement shim. Innermost, so it filters the agent command and its children and
     /// not the provisioning and egress plumbing wrapped around it. That exemption is only sound
-    /// while the plumbing is sbx's own bytes, which is what [`plumbing_pins`] holds: every program
-    /// an outer preamble execs is re-bound read-only from the shared store, out of the cage's
-    /// reach.
+    /// while the plumbing is sbx's own bytes, which is what [`plumbing`] holds: every program an
+    /// outer preamble execs is re-bound read-only from the shared store, out of the cage's reach,
+    /// and it says which are pinned with what they load.
     ProcEnforce,
     /// A mise equip lane. Both lanes fetch, so they sit inside the egress wrap: under an allowlist
     /// the forwarder is up before either install runs.

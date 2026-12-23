@@ -1256,56 +1256,82 @@ fn the_programs_every_wrap_preamble_execs_are_pinned_read_only_from_the_shared_s
         zoneinfo_src: PathBuf::from("/nix/store/hash-tzdata/share/zoneinfo"),
     };
     let layout = crate::store::Layout::under(Path::new("/data/sbx"));
-    // The two GUI holes contribute a preamble program each; they exist only under
-    // `gui = "wayland"`, so they arrive as an explicit list rather than on `Userland`.
+    // The GUI holes contribute programs of their own; they exist only under `gui = "wayland"`, so
+    // they arrive beside `Userland` rather than on it.
     let certutil = PathBuf::from("/nix/store/hash-nss-tools/bin/certutil");
     let dbus = PathBuf::from("/nix/store/hash-dbus/bin/dbus-daemon");
-    let gui_programs = [certutil.as_path(), dbus.as_path()];
-    let pins = plumbing_pins(&userland, &gui_programs, &layout);
-
-    for program in [
-        &userland.shell_bin,
-        &userland.socat_bin,
-        &userland.mise_bin,
-        &userland.nix_bin,
-        &userland.base_loader,
-        // Coreutils, reached through `env`: the preambles run `mkdir`, `cat`, `ln`, `readlink`,
-        // `touch`, `rm` and `sleep` from beside it, by absolute path.
-        &userland.env_bin,
-        &certutil,
-        &dbus,
+    let root = |name: &str| PathBuf::from(format!("/nix/store/hash-{name}"));
+    let sorted = |layers: &[WrapLayer]| {
+        let got = plumbing(&userland, Some(&certutil), &[&dbus], layers);
+        (got.closed, got.alone)
+    };
+    // What every preamble shares is pinned with what it loads, whatever the launch; the bus alone.
+    let shared = ["bash", "socat", "glibc", "coreutils"].map(root).to_vec();
+    let with = |names: &[&str], base: &[PathBuf]| -> Vec<PathBuf> {
+        base.iter()
+            .cloned()
+            .chain(names.iter().map(|n| root(n)))
+            .collect()
+    };
+    use WrapLayer::{FlakeEquip, MiseEquip, ProcEnforce};
+    for (layers, closed, alone) in [
+        (vec![], vec!["nss-tools"], vec!["mise", "nix", "dbus"]),
+        // No filter to run ahead of.
+        (
+            vec![MiseEquip, FlakeEquip],
+            vec!["nss-tools"],
+            vec!["mise", "nix", "dbus"],
+        ),
+        (
+            vec![ProcEnforce, MiseEquip],
+            vec!["mise", "nss-tools"],
+            vec!["nix", "dbus"],
+        ),
+        (
+            vec![ProcEnforce, FlakeEquip],
+            vec!["nix", "nss-tools"],
+            vec!["mise", "dbus"],
+        ),
     ] {
-        let pin = pins
-            .iter()
-            .find(|b| program.starts_with(&b.dest))
-            .unwrap_or_else(|| panic!("{} is left on the writable store", program.display()));
-        assert!(
-            !pin.writable,
-            "{} is pinned writable, which pins nothing",
-            pin.dest.display()
-        );
-        assert_ne!(
-            &pin.dest, program,
-            "the pin must cover the whole store path, not just the binary: a writable \
-             directory around it can be renamed aside and rebuilt with a forged binary"
-        );
         assert_eq!(
-            pin.src,
-            PathBuf::from("/data/sbx/store/nix/store").join(pin.dest.file_name().unwrap()),
-            "the pinned bytes must come from sbx's own store, not the project's copy"
+            sorted(&layers),
+            (with(&closed, &shared), with(&alone, &[])),
+            "{layers:?}"
         );
     }
 
-    // Eight distinct store paths, so no pin is dropped by the de-duplication that keeps a
-    // shared root from being mounted twice — and a launch with no GUI hole pins only the six
-    // every posture runs.
-    assert_eq!(pins.len(), 8);
-    assert_eq!(plumbing_pins(&userland, &[], &layout).len(), 6);
+    // Each is bound read-only, whole, from sbx's own store and not the project's copy, and once.
+    let pins = plumbing_pins([root("bash"), root("readline"), root("bash")], &layout);
+    let pins: Vec<_> = pins.iter().map(|p| (&p.src, &p.dest, p.writable)).collect();
+    let physical = |name: &str| PathBuf::from(format!("/data/sbx/store/nix/store/hash-{name}"));
+    assert_eq!(
+        pins,
+        [
+            (&physical("bash"), &root("bash"), false),
+            (&physical("readline"), &root("readline"), false),
+        ]
+    );
 
     // A path that does not resolve through the store is not a store path and must not be
     // mounted over — the pin set is derived, never assumed.
     assert_eq!(store_root_of(Path::new("/opt/sbx/proc-shim")), None);
     assert_eq!(store_root_of(Path::new("/nix/store")), None);
+}
+
+/// A launch that has both a filter and the private bus says the filter does not reach what the bus
+/// starts, naming the filter it has; one that lacks either says nothing.
+#[test]
+fn a_filter_beside_the_private_bus_says_what_it_does_not_cover() {
+    let mut cfg = crate::testutil::resolved_channels(None, None);
+    assert_eq!(unfiltered_bus_warning(&cfg, true), None);
+    cfg.proc = crate::proc_policy::ProcPolicy::new(
+        crate::proc_policy::ProcMode::Enforce,
+        &[],
+        &["demo-tool".to_string()],
+    );
+    assert_eq!(unfiltered_bus_warning(&cfg, false), None);
+    let said = unfiltered_bus_warning(&cfg, true).expect("both are on");
+    assert!(said.starts_with("`[proc]` does not cover"), "{said}");
 }
 
 #[test]
