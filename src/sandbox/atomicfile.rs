@@ -250,14 +250,23 @@ pub(crate) fn unique() -> u64 {
     SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
-/// [`write_atomic`], skipped when the file already holds exactly `bytes` — which is the ordinary
-/// case for content that changes only across sbx releases (the staged audio shim, the desktop
-/// mark). Answers whether the file was written.
-pub(crate) fn write_atomic_if_changed(path: &Path, bytes: &[u8]) -> io::Result<bool> {
-    if std::fs::read(path).is_ok_and(|on_disk| on_disk == bytes) {
+/// [`write_atomic_mode`], skipped when the file already holds exactly `bytes` and, when `mode`
+/// names one, has it: the ordinary case for content that changes only across sbx releases (the
+/// staged audio shim, the desktop mark) or with the configuration (the files a cage binds in its
+/// `/etc`). Answers whether the file was written.
+pub(crate) fn write_atomic_if_changed(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+) -> io::Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    let has_mode = |wanted: u32| {
+        std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o7777 == wanted)
+    };
+    if std::fs::read(path).is_ok_and(|on_disk| on_disk == bytes) && mode.is_none_or(has_mode) {
         return Ok(false);
     }
-    write_atomic(path, bytes)?;
+    write_atomic_mode(path, bytes, mode)?;
     Ok(true)
 }
 

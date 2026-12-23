@@ -36,7 +36,9 @@ pub(crate) use self::runtime::{
 };
 use self::runtime::{canonicalize_project, project_runtime};
 pub(super) use self::synthetic::hosts_contents;
-use self::synthetic::{SHELL_RC_CONTENTS, current_identity, machine_id_contents, materialize_etc};
+use self::synthetic::{
+    SHELL_RC_CONTENTS, current_identity, machine_id_contents, materialize_etc, stage,
+};
 
 /// The sandbox's `$HOME` inside the sandbox. Distinct from the host's, and the
 /// passwd entry and the writable home bind all agree on it.
@@ -2155,17 +2157,15 @@ pub(crate) fn build_spec(
     // (outside every writable mount, so it has no writable alias the agent could use to
     // rewrite it); an interactive `sbx run` binds it read-only and points bash's `--rcfile` at it.
     let shell_rc = rt.etc_dir.join("bashrc");
-    super::atomicfile::write_atomic(&shell_rc, SHELL_RC_CONTENTS.as_bytes())?;
+    stage(&shell_rc, SHELL_RC_CONTENTS)?;
 
     // Materialize the generated in-cage contract beside the rc (same outside-every-writable-
     // mount placement, for the same reason: the agent must not be able to rewrite the
-    // contract it is told to read). Regenerated each launch, so it never goes stale. Written
-    // atomically (temp + rename) because this directory is shared by concurrent cages of the
-    // same project — an in-place write could show a running cage a torn, half-written file.
+    // contract it is told to read). Regenerated each launch, so it never goes stale.
     let contract = rt.etc_dir.join("contract.md");
-    super::atomicfile::write_atomic(&contract, documents.contract.as_bytes())?;
+    stage(&contract, &documents.contract)?;
     let contract_summary = rt.etc_dir.join("contract-summary.md");
-    super::atomicfile::write_atomic(&contract_summary, documents.summary.as_bytes())?;
+    stage(&contract_summary, &documents.summary)?;
 
     // Materialize the URL router beside the other synthetic files (outside every writable mount, so
     // it has no writable alias the agent could rewrite), then make it executable so a tool calling
@@ -2174,7 +2174,7 @@ pub(crate) fn build_spec(
     //
     // In a directory of its own, holding nothing else: that directory is what the cage binds at
     // [`OPEN_ROUTER_DIR`], and it leads the cage's `PATH`, so every name in it is a name the cage
-    // resolves ahead of the project's tools. `write_atomic`'s temp sibling is the one other name
+    // resolves ahead of the project's tools. The temp sibling a write renames is the one other name
     // that appears here, briefly and never as an executable one.
     let open_router = rt.etc_dir.join("open");
     DirBuilder::new()
@@ -2187,8 +2187,8 @@ pub(crate) fn build_spec(
     // it, staged here (outside every writable mount, like the router) and bound read-only at the
     // `$HOME` paths the XDG lookup prefers. Written only when a handler is declared — with none,
     // there is nothing to route and no reason to freeze a directory the cage did not ask for.
-    // Regenerated every launch; a directory left by a previous launch of the same home is emptied
-    // first, so a scheme dropped from the config stops being claimed.
+    // Regenerated every launch: the two files name every scheme there is, so one dropped from the
+    // config stops being claimed. The directory itself stays, for the reason [`stage`] gives.
     let (open_apps, open_mimeapps) = (
         rt.etc_dir.join("applications"),
         rt.etc_dir.join("mimeapps.list"),
@@ -2198,23 +2198,22 @@ pub(crate) fn build_spec(
         let _ = std::fs::remove_file(&open_mimeapps);
         (None, None)
     } else {
-        let _ = std::fs::remove_dir_all(&open_apps);
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&open_apps)?;
-        super::atomicfile::write_atomic(
+        stage(
             &open_apps.join(super::openuri::DESKTOP_FILE),
-            super::openuri::desktop_entry(open, OPEN_ROUTER_INCAGE).as_bytes(),
+            super::openuri::desktop_entry(open, OPEN_ROUTER_INCAGE),
         )?;
         // The index the portal reads to find the claimants of a scheme. Generated because the
         // directory carrying it is read-only in the cage, so `update-desktop-database` cannot
         // produce it there.
-        super::atomicfile::write_atomic(
+        stage(
             &open_apps.join("mimeinfo.cache"),
-            super::openuri::mimeinfo_cache(open).as_bytes(),
+            super::openuri::mimeinfo_cache(open),
         )?;
-        super::atomicfile::write_atomic(&open_mimeapps, super::openuri::mimeapps(open).as_bytes())?;
+        stage(&open_mimeapps, super::openuri::mimeapps(open))?;
         // bwrap creates a missing mountpoint, but it would create it in the *host* home this bind
         // exposes — leaving a stray empty file or directory behind after the cage is gone. Creating
         // the parents here (owner-only, like the mise pool) keeps that placement sbx's decision
@@ -2277,9 +2276,9 @@ pub(crate) fn build_spec(
     // relies on). It maps `localhost` and the cage's own `sbx-<slug>` hostname to loopback;
     // the hostname matches the `--hostname` the launch sets, both from this same slug.
     let hosts = rt.etc_dir.join("hosts");
-    super::atomicfile::write_atomic(
+    stage(
         &hosts,
-        hosts_contents(&super::naming::cage_hostname(&slug), &tcp.destinations).as_bytes(),
+        hosts_contents(&super::naming::cage_hostname(&slug), &tcp.destinations),
     )?;
 
     // The synthetic ssh client config, materialized beside the other synthetic `/etc` files (and,
@@ -2291,7 +2290,7 @@ pub(crate) fn build_spec(
     let ssh_config_src =
         match super::egress::ssh_config_contents(&userland.socat_bin, &tcp.connect_only) {
             Some(contents) => {
-                super::atomicfile::write_atomic(&ssh_config, contents.as_bytes())?;
+                stage(&ssh_config, contents)?;
                 Some(ssh_config.as_path())
             }
             None => {
@@ -2306,7 +2305,7 @@ pub(crate) fn build_spec(
     // desktop app's fingerprinting reads a distinct, persistent id instead of hashing an empty
     // string (identical in every hermetic cage).
     let machine_id = rt.etc_dir.join("machine-id");
-    super::atomicfile::write_atomic(&machine_id, machine_id_contents(&rt.home_src).as_bytes())?;
+    stage(&machine_id, machine_id_contents(&rt.home_src))?;
 
     // The resolver the cage is pointed at, when the transparent-capture tap is standing: every
     // query goes to the tap, which answers it itself. Materialized beside the other synthetic
@@ -2315,7 +2314,7 @@ pub(crate) fn build_spec(
     // such file and the mount below stays the host's resolv.conf, exactly as before.
     let tap_resolv = rt.etc_dir.join("resolv.conf");
     let tap_resolv_src = if capture_resolver {
-        super::atomicfile::write_atomic(&tap_resolv, super::nettap::resolv_conf().as_bytes())?;
+        stage(&tap_resolv, super::nettap::resolv_conf())?;
         Some(tap_resolv.as_path())
     } else {
         let _ = std::fs::remove_file(&tap_resolv);
@@ -2416,7 +2415,7 @@ pub(crate) fn build_spec(
             .rev()
             .find(|(key, _)| key == "PATH")
             .map_or("", |(_, value)| value.as_str());
-        super::atomicfile::write_atomic_mode(
+        super::atomicfile::write_atomic_if_changed(
             &xdg_open,
             super::openuri::router(open, path).as_bytes(),
             Some(0o755),

@@ -1839,6 +1839,128 @@ fn the_staged_router_carries_the_cages_final_path() {
     );
 }
 
+/// A launch leaves alone every file an earlier launch of the same project staged with the same
+/// content. bubblewrap finds a bind's source by its path and mounts it a moment later, and a source
+/// replaced in between is refused as missing: two launches that start together would each take the
+/// other's files away. What does change is staged anew, its mode included.
+#[test]
+fn a_launch_replaces_no_staged_file_that_already_says_the_same() {
+    use std::os::unix::fs::MetadataExt as _;
+    let data = TmpDir::new();
+    let project = TmpDir::new();
+    let tcp = crate::sandbox::egress::TcpPlan {
+        connect_only: vec![crate::sandbox::egress::ConnectOnly {
+            host: "git.example.com".to_string(),
+            ports: vec![22],
+        }],
+        ..Default::default()
+    };
+    let overlay = Overlay {
+        env: &[],
+        binds: &[],
+        bin_paths: &[],
+        timezone: DEFAULT_ZONE,
+        fresh_release_tokens: &[],
+        ignore_project_mise: false,
+        mise_files: &[],
+        share_install_pools: false,
+        share_project_pool: false,
+        git_config_read_only: false,
+    };
+    let launch = |scheme: &str| -> PathBuf {
+        let handler = crate::config::OpenHandler {
+            argv: vec!["chromium".to_string()],
+            mode: crate::config::OpenMode::Exec,
+        };
+        let spec = build_spec(
+            data.path(),
+            project.path(),
+            Runtime::ProjectDefault,
+            &userland(),
+            &nix_mount(),
+            &overlay,
+            &[],
+            NetPolicy::Shared,
+            &Default::default(),
+            &tcp,
+            crate::sandbox::seccomp::SeccompPolicy::default(),
+            &[],
+            &std::collections::BTreeMap::from([(scheme.to_string(), handler)]),
+            true,
+            vec![OsString::from("/bin/sh")],
+        )
+        .expect("build spec");
+        spec.mounts
+            .iter()
+            .find_map(|m| match m {
+                Mount::RoBind { src, dest } if dest == Path::new(OPEN_ROUTER_DIR) => {
+                    src.parent().map(Path::to_path_buf)
+                }
+                _ => None,
+            })
+            .expect("the router's directory is bound")
+    };
+    // Every name below the directory, with its mode and what a replacement changes: the inode, and
+    // the time of its last change for a directory made again under the inode it had.
+    let staged = |etc: &Path| {
+        let mut found = std::collections::BTreeMap::new();
+        let mut dirs = vec![etc.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                if meta.is_dir() {
+                    dirs.push(path.clone());
+                }
+                let name = path.strip_prefix(etc).unwrap().display().to_string();
+                let id = (meta.ino(), meta.ctime(), meta.ctime_nsec());
+                found.insert(name, (id, meta.mode() & 0o7777));
+            }
+        }
+        found
+    };
+
+    let etc = launch("https");
+    let first = staged(&etc);
+    for name in [
+        "applications",
+        "applications/mimeinfo.cache",
+        "contract.md",
+        "machine-id",
+        "mimeapps.list",
+        "open/xdg-open",
+        "resolv.conf",
+        "ssh_config",
+    ] {
+        assert!(first.contains_key(name), "{name} is staged: {first:?}");
+    }
+    launch("https");
+    assert_eq!(staged(&etc), first, "the same launch, made twice");
+
+    let router = etc.join("open/xdg-open");
+    std::fs::set_permissions(&router, std::fs::Permissions::from_mode(0o644)).unwrap();
+    launch("mailto");
+    let changed = staged(&etc);
+    assert_eq!(changed["open/xdg-open"].1, 0o755, "the router runs again");
+    for name in ["applications/mimeinfo.cache", "mimeapps.list"] {
+        let text = std::fs::read_to_string(etc.join(name)).unwrap();
+        assert!(
+            text.contains("x-scheme-handler/mailto") && !text.contains("x-scheme-handler/https"),
+            "{name} claims the scheme now declared and no other:\n{text}"
+        );
+    }
+    launch("mailto");
+    assert_eq!(staged(&etc), changed);
+
+    std::fs::set_permissions(&router, std::fs::Permissions::from_mode(0o644)).unwrap();
+    launch("mailto");
+    assert_eq!(
+        staged(&etc)["open/xdg-open"].1,
+        0o755,
+        "a router that says the same without its mode is staged again"
+    );
+}
+
 #[test]
 fn usr_bin_env_is_symlinked_to_coreutils_env() {
     // An interpreted tool's `#!/usr/bin/env <interp>` shebang must resolve: the cage

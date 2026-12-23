@@ -136,10 +136,7 @@ pub(super) fn current_identity() -> Identity {
 /// and return their paths, ready to bind read-only. The shell field matches the
 /// in-sandbox `/bin/sh`, and `$HOME` matches the writable home bind.
 ///
-/// Written through [`crate::sandbox::atomicfile::write_atomic`], like every other file staged in
-/// this directory and for the same reason: concurrent cages of one project share it, and these
-/// two are bound read-only into each of them, so an in-place rewrite could show a running cage a
-/// truncated `passwd` — every `getpwuid` in it failing for as long as the window lasts.
+/// Written through [`stage`], like every other file in this directory.
 pub(super) fn materialize_etc(etc_dir: &Path, id: &Identity) -> io::Result<(PathBuf, PathBuf)> {
     use std::fs::{DirBuilder, Permissions};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -152,10 +149,18 @@ pub(super) fn materialize_etc(etc_dir: &Path, id: &Identity) -> io::Result<(Path
 
     let passwd = etc_dir.join("passwd");
     let group = etc_dir.join("group");
-    crate::sandbox::atomicfile::write_atomic(
-        &passwd,
-        passwd_contents(id, SANDBOX_HOME, SANDBOX_SHELL).as_bytes(),
-    )?;
-    crate::sandbox::atomicfile::write_atomic(&group, group_contents(id).as_bytes())?;
+    stage(&passwd, passwd_contents(id, SANDBOX_HOME, SANDBOX_SHELL))?;
+    stage(&group, group_contents(id))?;
     Ok((passwd, group))
+}
+
+/// Write one of the files a launch stages for its cage to bind, leaving alone one that already says
+/// the same.
+///
+/// The launches of one project share these files, and each cage binds them read-only. A file that
+/// changes is replaced by a rename, so a running cage keeps the one it bound, whole. A file that
+/// does not is not replaced at all, because bubblewrap finds a bind's source by its path and mounts
+/// it a moment later: a source replaced in between is refused as missing, and the launch fails.
+pub(super) fn stage(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
+    crate::sandbox::atomicfile::write_atomic_if_changed(path, contents.as_ref(), None).map(|_| ())
 }
