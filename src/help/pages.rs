@@ -3431,13 +3431,15 @@ pub(super) const PAGES: &[Page] = &[
             ("-g, --global", "with --save: write the global sbx.toml"),
             (
                 "-a, --app <name>",
-                "scope to an app: with `<id>` assert the id is that app's session; with `--all` limit the drain to it; with `--save` write under its `[app.<name>.network]`",
+                "scope to an app: with `<id>` assert the id is that app's session; with `--all` limit the drain to it; with `--save` write under its `[app.<name>.network]`, which an app with a `[network]` of its own needs",
             ),
         ],
         details: "Unblocks the parked request — and every identical retry, same method and URL —\n\
             letting it proceed. `--session` remembers the exact host:port for the running session,\n\
-            whatever the method (it is not re-asked, except about a WebSocket upgrade, which only a\n\
-            rule naming `{WS}` admits); `--save` persists an allow rule so the host is pre-decided next launch. The\n\
+            whatever the method, so it is not re-asked; `--save` persists an allow rule for the same\n\
+            host:port, so later launches allow the request. An app reads a rule with no method as its\n\
+            `default_methods`, so the rule saved for a method they leave out is `{*} <host>`, which\n\
+            covers them all. A WebSocket upgrade never parks: only a rule naming `{WS}` admits one. The\n\
             unblock sticks even if a save fails. A saved rule meets the same grammar `sbx net allow`\n\
             applies, so a destination no rule can be written for is refused (exit 2) and nothing is\n\
             written. The two combine; the id addresses one request of one live session. A session that\n\
@@ -3450,7 +3452,8 @@ pub(super) const PAGES: &[Page] = &[
             with `--session`, and with `--save`: `--all --save` (default `--local`) drains only the\n\
             *current project's* sessions and saves each host to the project config — never machine-wide,\n\
             so one project's requests can never land in another's config; `--all --save --global` drains\n\
-            across sessions and saves to the global config. A `--local` save pre-flights the trust gate\n\
+            across sessions and saves to the global config. A drain saves each host alone, which covers\n\
+            port 443 and, in an app, its `default_methods`. A `--local` save pre-flights the trust gate\n\
             before the (irreversible) drain. A session the drain reached that did not answer it in full\n\
             is named, and the drain exits 2: what it answered there is not known.",
     },
@@ -3479,25 +3482,26 @@ pub(super) const PAGES: &[Page] = &[
             ("-g, --global", "with --save: write the global sbx.toml"),
             (
                 "-a, --app <name>",
-                "scope to an app: with `<id>` assert the id is that app's session; with `--all` limit the drain to it; with `--save` write under its `[app.<name>.network]`",
+                "scope to an app: with `<id>` assert the id is that app's session; with `--all` limit the drain to it; with `--save` write under its `[app.<name>.network]`, which an app with a `[network]` of its own needs",
             ),
         ],
         details: "Refuses the parked request — and every identical retry, same method and URL — (the proxy\n\
             returns a 403 to the cage). `--session` remembers the host:port as denied for the running\n\
-            session (it is not re-asked); `--save` persists a deny rule so the host is auto-denied\n\
-            next launch. The answer sticks even if a save fails. A saved rule meets the same grammar\n\
-            `sbx net deny` applies, so a destination no rule can be written for is refused (exit 2)\n\
-            and nothing is written. A session that did not give its answer in full is named, and the\n\
-            command exits 2: whether the request was answered is not known.\n\
+            session (it is not re-asked); `--save` persists a deny rule for the same host:port, so\n\
+            later launches deny it. The answer sticks even if a save fails. A saved rule meets the\n\
+            same grammar `sbx net deny` applies, so a destination no rule can be written for is\n\
+            refused (exit 2) and nothing is written. A session that did not give its answer in full is\n\
+            named, and the command exits 2: whether the request was answered is not known.\n\
             \n\
             `--all` instead drains every request parked across every reachable session at once — or,\n\
             with `-a <app>`, only that app's session(s). A point-in-time bulk deny (one parked after\n\
             the drain still waits), reported per session. It composes with `--session`, and with\n\
             `--save`: `--all --save` (default `--local`) drains only the *current project's* sessions\n\
             and saves each host to the project config; `--all --save --global` drains across sessions\n\
-            and saves to the global config. A `--local` save pre-flights the trust gate before the\n\
-            (irreversible) drain. A session the drain reached that did not answer it in full is named,\n\
-            and the drain exits 2: what it answered there is not known.",
+            and saves to the global config. A drain saves each host alone, which covers port 443. A\n\
+            `--local` save pre-flights the trust gate before the (irreversible) drain. A session the\n\
+            drain reached that did not answer it in full is named, and the drain exits 2: what it\n\
+            answered there is not known.",
     },
     Page {
         path: &["net", "stats"],

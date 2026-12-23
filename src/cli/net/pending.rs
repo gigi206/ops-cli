@@ -44,31 +44,39 @@ fn collect_pending(
     Ok((swept, context))
 }
 
-/// The rule string that matches the destination just answered, port included. A host-level rule
-/// carries a **port set**, and a bare host is the HTTPS default — port 443 and nothing else — so
-/// saving the bare host for a request answered on 8443 writes a rule that can never match the
-/// request it was saved for. The shaping is the one `netlearn` gives its rule candidates: 443 is the
-/// bare host (the shortest rule that means the same thing), 80 is the cleartext scheme (a `:80` on
-/// an implicitly-TLS host would name the right port at the wrong layer), and any other port is
-/// pinned explicitly.
+/// The rule `--save` writes for a request answered on `host`, which a launch of `app` parked as
+/// `parked`: one that decides the same request in the launches to come.
 ///
-/// `None` — the parked row could not be read back before the answer landed — keeps the bare host:
-/// the previous behaviour, and still right for the port almost every ask is on.
-fn egress_rule_for(host: &str, port: Option<u16>) -> String {
-    match port {
-        None | Some(443) => host.to_string(),
-        Some(80) => format!("http://{host}"),
-        // An IPv6 literal is bracketed only when it carries a port — bare otherwise — so the
-        // brackets go on here rather than in the caller.
-        Some(p) if host.contains(':') && !host.starts_with('[') => format!("[{host}]:{p}"),
-        Some(p) => format!("{host}:{p}"),
+/// A request parks inside TLS whatever its port, so the rule names the port and never the
+/// `http://` plane. A rule that names no method decides them all, except an allow rule of an app,
+/// which its `default_methods` narrow: where they leave out the method that parked, the rule
+/// names them all.
+///
+/// A request no longer parked when it was read (`None`) is taken for one on port 443, and one whose
+/// session does not say its method for one the app's rules admit.
+fn saved_rule(
+    verdict: sandbox::control::Verdict,
+    host: &str,
+    parked: Option<&sandbox::control::PendingRow>,
+    app: Option<&config::ResolvedApp>,
+) -> String {
+    let port = parked.map_or(443, |row| row.port);
+    let destination = sandbox::rule_destination(sandbox::control::Proto::Https, host, port);
+    let method = parked.and_then(|row| row.method.as_deref());
+    match (verdict, method, app) {
+        (sandbox::control::Verdict::Allow, Some(method), Some(app))
+            if !app.default_methods.admits(method) =>
+        {
+            format!("{{*}} {destination}")
+        }
+        _ => destination,
     }
 }
 
-/// The port one parked request is waiting on, or `None` when it is no longer parked (already
-/// answered, or timed out) or its session cannot be reached. Read from the same `LIST` the listing
-/// uses, so it sees exactly what `sbx net pending` would show.
-fn pending_port(data_dir: &Path, pid: u32, seq: u64) -> Option<u16> {
+/// One parked request, or `None` when it is no longer parked (already answered, or timed out) or
+/// its session cannot be reached. Read from the same `LIST` the listing uses, so it sees exactly
+/// what `sbx net pending` would show.
+fn parked_request(data_dir: &Path, pid: u32, seq: u64) -> Option<sandbox::control::PendingRow> {
     sandbox::control::list_all(data_dir)
         .read
         .into_iter()
@@ -76,7 +84,6 @@ fn pending_port(data_dir: &Path, pid: u32, seq: u64) -> Option<u16> {
         .rows
         .into_iter()
         .find(|r| r.seq == seq)
-        .map(|r| r.port)
 }
 
 /// `sbx net pending [-a|--app <name>] [--json]`: list every reachable ask-mode session's parked
@@ -698,10 +705,10 @@ pub(super) fn net_pending_answer(
             }
         }
     }
-    // With `--save`, the port has to be read **before** the answer: the parked row carries it and is
-    // gone from the queue the moment the answer lands, while the reply names only the host. A rule
-    // saved without it means port 443 alone — see [`egress_rule_for`].
-    let port = save.then(|| pending_port(&data_dir, pid, seq)).flatten();
+    // With `--save`, the request has to be read **before** the answer: it leaves the queue the
+    // moment the answer lands, and the reply names only its host, while the rule needs its port and
+    // its method — see [`saved_rule`].
+    let parked = save.then(|| parked_request(&data_dir, pid, seq)).flatten();
     // The id's own incarnation tag travels with the verdict: it is what keeps this answer from
     // being applied by a later session that was given the same pid — see `control::format_id`.
     let (host, count) = match sandbox::control::answer_request(
@@ -754,12 +761,21 @@ pub(super) fn net_pending_answer(
             sandbox::control::Verdict::Allow => EgressList::Allow,
             sandbox::control::Verdict::Deny => EgressList::Deny,
         };
-        let rule = egress_rule_for(&host, port);
         let (scope, app) = (&parsed.scope, parsed.app.as_deref());
         let cwd = std::env::current_dir().ok();
-        let base = match save_base(asked_sessions(&data_dir), pid, scope, cwd) {
+        let sessions = asked_sessions(&data_dir);
+        // The app whose launch asked, which reads the rule wherever it is saved.
+        let asked_by = app.map(str::to_string).or_else(|| {
+            let live = sessions.as_ref().ok()?;
+            live.iter()
+                .find(|s| s.pid == pid)?
+                .app()
+                .map(str::to_string)
+        });
+        let base = match save_base(sessions, pid, scope, cwd) {
             Ok(base) => base,
             Err(why) => {
+                let rule = saved_rule(verdict, &host, parked.as_ref(), None);
                 // The answer stuck, so this is the save failure the line below reports, not an
                 // error that would read as the answer undone.
                 let left = rules_left(&why, list, &[rule], scope, app, None);
@@ -767,6 +783,15 @@ pub(super) fn net_pending_answer(
                 return ExitCode::FAILURE;
             }
         };
+        // An allow rule is the one an app narrows, so the config is resolved for that alone.
+        let asked_by = asked_by
+            .filter(|_| matches!(verdict, sandbox::control::Verdict::Allow))
+            .and_then(|name| {
+                config::load_scoped(&base, config::Source::All)
+                    .apps
+                    .remove(&name)
+            });
+        let rule = saved_rule(verdict, &host, parked.as_ref(), asked_by.as_ref());
         match persist_egress_rule(list, &rule, scope, app, &base) {
             Ok(message) => outln!(
                 "{}",
@@ -1193,10 +1218,11 @@ fn net_pending_drain_and_save(
     // already stuck, so a save failure is a warning, not a rollback.
     //
     // The rule is the bare host, and that is a real limitation of the bulk path: the drain reply
-    // names hosts only, so unlike the by-id answer (which reads the parked row's port first — see
-    // [`egress_rule_for`]) it cannot tell which port each host was answered on, and a bare host is
-    // the HTTPS port set alone. The success line below says so rather than leaving a rule that does
-    // not match to be discovered on the next launch.
+    // names hosts only, so unlike the by-id answer (which reads the parked request first — see
+    // [`saved_rule`]) it cannot tell the port or the method each host was answered on, and a bare
+    // host is port 443 alone and, for an allow rule of an app, its `default_methods`. The line
+    // below says so rather than leaving a rule that does not match to be discovered on the next
+    // launch.
     let mut seen = std::collections::HashSet::new();
     let unique: Vec<String> = hosts
         .into_iter()
@@ -1224,9 +1250,16 @@ fn net_pending_drain_and_save(
             }
         });
     let note_bare_hosts = || {
+        let (methods, rule) = match verdict {
+            sandbox::control::Verdict::Allow => (
+                " and, in an app, its `default_methods`",
+                "\"{*} <host>:<port>\"",
+            ),
+            sandbox::control::Verdict::Deny => ("", "<host>:<port>"),
+        };
         outln!(
-            "{}  each rule names its host alone, which covers port 443 — a destination \
-             answered on another port needs `sbx net {verb} <host>:<port>` as well{}",
+            "{}  each rule names its host alone, which covers port 443{methods} — a request \
+             answered outside that needs `sbx net {verb} {rule}` as well{}",
             pal.dim,
             pal.reset
         );
@@ -1687,25 +1720,59 @@ mod tests {
         }
     }
 
+    /// The rule a save writes decides what the rule a session remembers decides: the request that
+    /// was answered, on its port, whatever the spelling of its host, and nothing sent in the clear.
     #[test]
-    fn a_saved_rule_carries_the_port_the_request_was_answered_on() {
-        // The finding: `--save` persisted the bare host the answer reply named, and a bare host is
-        // the HTTPS port set — {443} — so answering a request on 8443 wrote a rule that could not
-        // match the request it was saved for, and the next launch parked it again.
-        assert_eq!(
-            egress_rule_for("api.test", Some(8443)),
-            "api.test:8443",
-            "a non-default port must be pinned or the rule matches 443 instead"
-        );
-        // …and the guard still permits the short form where it means the same thing: 443 is the
-        // bare host's own port set, and 80 is the cleartext scheme (`:80` on an implicitly-TLS host
-        // would name the right port at the wrong layer).
-        assert_eq!(egress_rule_for("api.test", Some(443)), "api.test");
-        assert_eq!(egress_rule_for("api.test", None), "api.test");
-        assert_eq!(egress_rule_for("api.test", Some(80)), "http://api.test");
-        // An IPv6 literal is bracketed only when it carries a port.
-        assert_eq!(egress_rule_for("::1", Some(8080)), "[::1]:8080");
-        assert_eq!(egress_rule_for("::1", Some(443)), "::1");
+    fn a_saved_rule_decides_what_the_session_would_remember() {
+        use crate::allowlist::{Decision, DefaultAction, EgressPolicy, classify, host_port_rule};
+        for verdict in [
+            sandbox::control::Verdict::Allow,
+            sandbox::control::Verdict::Deny,
+        ] {
+            let under = |rule| {
+                let (allow, deny) = match verdict {
+                    sandbox::control::Verdict::Allow => (vec![rule], vec![]),
+                    sandbox::control::Verdict::Deny => (vec![], vec![rule]),
+                };
+                EgressPolicy::new(allow, deny).with_default(DefaultAction::Ask)
+            };
+            for (host, port, text) in [
+                ("api.test", 443, "api.test"),
+                ("api.test", 80, "api.test:80"),
+                ("api.test", 8443, "api.test:8443"),
+                ("2001:db8::1", 443, "[2001:db8::1]"),
+                ("2001:db8::1", 8443, "[2001:db8::1]:8443"),
+            ] {
+                let row = sandbox::control::PendingRow {
+                    seq: 1,
+                    host: host.into(),
+                    port,
+                    method: Some("POST".into()),
+                    path: "/v1".into(),
+                    waiting_secs: 0,
+                };
+                let saved = saved_rule(verdict, host, Some(&row), None);
+                assert_eq!(saved, text);
+                let saved = under(classify(&saved).expect("the rule is one a config takes"));
+                let remembered = under(host_port_rule(host, port));
+                for asked in [443, 80, 8443] {
+                    let decided = |policy: &EgressPolicy| {
+                        let decision = policy.explain(host, asked, "/v1", "POST");
+                        !matches!(decision, Decision::Ask)
+                    };
+                    assert_eq!(decided(&remembered), asked == port, "{text} on {asked}");
+                    assert_eq!(decided(&saved), decided(&remembered), "{text} on {asked}");
+                    assert!(
+                        !matches!(
+                            saved.explain_clear(host, asked, "/v1", "POST"),
+                            Decision::AllowedBy(_)
+                        ),
+                        "{text} opens {asked} in the clear"
+                    );
+                }
+            }
+            assert_eq!(saved_rule(verdict, "api.test", None, None), "api.test");
+        }
     }
 
     #[test]

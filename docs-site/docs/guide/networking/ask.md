@@ -46,9 +46,8 @@ blocks inside the cage while it waits for your live decision.
    the tag, and refuses a tagged one, which can only come from another session.
 
    Identical retries, the same method on the same URL, collapse to a single `×N` line, so
-   a tool that retries does not flood the list. A WebSocket upgrade is listed under the
-   method `WS`, the name a [rule](rules#method-scoping) admits it by. Add `--json` for
-   scripts, `-a <app>` to scope to one app's session(s).
+   a tool that retries does not flood the list. Add `--json` for scripts, `-a <app>` to
+   scope to one app's session(s).
 
 3. **Answer it:**
 
@@ -102,7 +101,7 @@ retries). Two flags make an answer stick further:
 |---|---|---|
 | *(none)* | decides this request now | the parked request only |
 | `--session` | also remembers the `host:port` for the **live session**, so it is not re-asked | until this session exits |
-| `--save` | also **persists a rule** (an allow or deny) to config, so the host is pre-decided next launch | permanent |
+| `--save` | also **persists a rule** (an allow or deny) to config, so the same request is decided in later launches | permanent |
 
 ```bash
 sbx net pending allow 12345.7@9657137 --session  # don't ask again this session
@@ -111,17 +110,23 @@ sbx net pending allow 12345.7@9657137 --save -g  # write it to the global config
 sbx net pending deny 12345.7@9657137 --session   # remember as denied for the session
 ```
 
-A remembered or saved answer names the **host**, not the method you read on the line: allowing
-a parked `GET` that way admits the next `POST` as well. To keep the method, answer the request
-without a flag and write the [rule](rules#method-scoping) yourself, for the session or for good:
+A remembered or saved answer names the **host and port**, not the method you read on the line:
+allowing a parked `GET` that way admits the next `POST` as well. An [app](../apps/) differs for a
+saved allow, since it reads a rule with no method as its
+[`default_methods`](modes#default_methods-apps-only): the rule saved for a method they leave out is
+`{*} <host>`, which covers every method, and the one saved for a method they hold is the host alone.
+Name the app with `-a <app>` when it has a `[network]` of its own: without it the rule goes to the
+project's `[network]`, which that app does not read.
+
+To choose the methods, answer the request without a flag and write the
+[rule](rules#method-scoping) yourself, for the session or for good:
 
 ```bash
 sbx net allow "{GET} api.example.com" --session
 ```
 
-A WebSocket upgrade works the other way round: only a rule naming `WS` admits one, so an
-allow given with `--session` or `--save` frees the parked upgrade and the next one is asked
-about again. `sbx net allow "{WS} api.example.com" --session` is what covers it.
+A WebSocket upgrade never waits for an answer: without a rule that names `WS` it is refused at
+once. `sbx net allow "{WS} api.example.com" --session` opens it for the live session.
 
 `--session` and `--save` combine. With `--session`, the destination is remembered
 **before** the request is freed, so a client that retries at once is decided by the
@@ -134,7 +139,7 @@ write). A `--save` to the project config **re-trusts** it (a save must find the 
 absent or already trusted first); the global config is trusted by location. A project
 whose path is not UTF-8 text can record no trust, so its `--save --local` is refused with
 exit code 1, and `--all --save --local` refuses before it answers anything. A saved
-rule is scoped to a host; the id addresses one request of one live session.
+rule is scoped to a host and port; the id addresses one request of one live session.
 
 The project config is the one of the session you answer, as the session registry records it, and
 not that of the directory you run the command in. When the two differ, the line that reports the
@@ -200,6 +205,10 @@ answered there, and the command exits with code 2.
   project's requests can never leak into another's config. A `--local` save
   pre-flights the trust gate before the (irreversible) drain.
 - `--all --save --global` drains across sessions and saves to the global config.
+
+A drain saves each host alone, which covers port 443 and, in an app, its `default_methods`. For a
+request on another port or with another method, answer it by its id, or write the rule with
+`sbx net allow`.
 
 ---
 

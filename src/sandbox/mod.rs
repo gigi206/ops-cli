@@ -230,7 +230,7 @@ pub(crate) use projectstore::{ProjectStoreLock, hold_store_of_lock};
 pub(crate) use proxy::child::main as run_proxy;
 pub(crate) use proxy::{
     AddrRefusal, ServedRequest, builtin_allow_rules, header_name_eq, ip_refusal, names_exact_host,
-    served_request, union_with_builtin,
+    rule_destination, served_request, union_with_builtin,
 };
 pub(crate) use search::run as search;
 /// The running build's path as the kernel resolves it for the process that asks. Re-exported so

@@ -21,6 +21,8 @@ use crate::config::manage::{self, EgressList, ProcList, Scope};
 use crate::config::{self, LayersBelow, NetworkPolicy, Provenance, Resolved};
 use crate::diag;
 use crate::proc_policy::{ProcMode, ProcPolicy, Verdict};
+use crate::sandbox::control::Proto;
+use crate::sandbox::rule_destination;
 use crate::session::Session;
 use crate::trust::{ConfigRead, TrustState};
 
@@ -164,10 +166,7 @@ impl Asked {
     fn rules(&self, allow: bool) -> impl Iterator<Item = String> + use<> {
         let (rule, every_method) = match self {
             Asked::Requests { host, port, .. } => {
-                let to = match port {
-                    443 => host.clone(),
-                    port => format!("{host}:{port}"),
-                };
+                let to = rule_destination(Proto::Https, host, *port);
                 let every_method = allow.then(|| format!("{{*}} {to}"));
                 (to, every_method)
             }
@@ -533,9 +532,18 @@ mod tests {
     fn a_rule_names_the_port_that_was_asked() {
         let desk = Desk::new();
         desk.approved("network = \"ask\"\n");
-        for port in [80, 8443] {
-            let plan = desk.plan(None, true, &request(port, &["GET"]));
-            assert_eq!(plan["rule"], format!("api.test:{port}"), "{plan}");
+        for (named, port, rule) in [
+            ("api.test", 80, "api.test:80"),
+            ("api.test", 8443, "api.test:8443"),
+            ("2001:db8::1", 8443, "[2001:db8::1]:8443"),
+            ("2001:db8::1", 443, "[2001:db8::1]"),
+        ] {
+            let mut asked = request(port, &["GET"]);
+            if let Asked::Requests { host, .. } = &mut asked {
+                *host = named.into();
+            }
+            let plan = desk.plan(None, true, &asked);
+            assert_eq!(plan["rule"], rule, "{plan}");
         }
     }
 
