@@ -2259,6 +2259,87 @@ fn a_path_only_open_of_a_socket_is_not_refused() {
     );
 }
 
+/// The controlling terminal of this process, as `/proc/self/stat` numbers it; 0 for none.
+fn own_terminal() -> i32 {
+    let stat = std::fs::read_to_string("/proc/self/stat").expect("this process's own state");
+    let (_, fields) = stat.rsplit_once(')').expect("the name ends");
+    fields
+        .split_whitespace()
+        .nth(4)
+        .and_then(|tty| tty.parse().ok())
+        .expect("a terminal field")
+}
+
+/// The body of [`a_terminal_opened_for_the_cage_never_becomes_the_supervisors`], in a process of its
+/// own that leads a session; anywhere else it does nothing.
+#[test]
+#[ignore = "run alone by the test that reads how it ended"]
+fn a_session_leader_serves_a_terminal() {
+    crate::testutil::when_run_alone(|_| {
+        // SAFETY: `setsid` takes nothing; `signal` is given a disposition and no handler, so that
+        // the terminal the witness below takes cannot end this process when it goes.
+        unsafe {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+        }
+        const FLAGS: libc::c_int = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+        let mut name = [0 as libc::c_char; 64];
+        // SAFETY: `posix_openpt` returns a fresh descriptor or -1, which the three calls after it
+        // refuse; `ptsname_r` writes a NUL-terminated name of at most the length passed.
+        let master = unsafe {
+            let master = libc::posix_openpt(FLAGS);
+            if libc::grantpt(master) != 0
+                || libc::unlockpt(master) != 0
+                || libc::ptsname_r(master, name.as_mut_ptr(), name.len()) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            master
+        };
+        // SAFETY: `name` holds the NUL-terminated name written above.
+        let slave = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+        let named = slave.to_str().expect("a terminal's name is text");
+        assert_eq!(own_terminal(), 0, "a new session has no terminal");
+
+        let mut req: libc::seccomp_notif = unsafe { std::mem::zeroed() };
+        req.pid = std::process::id();
+        req.data.nr = libc::SYS_openat as libc::c_int;
+        req.data.args[2] = libc::O_RDWR as u64;
+        // `-1` fails the handover alone, once the terminal has been reopened.
+        serve_open(
+            -1,
+            &req,
+            libc::AT_FDCWD,
+            named,
+            Some(o_path_probe(std::path::Path::new(named))),
+        );
+        assert_eq!(own_terminal(), 0, "the open made for the cage took it");
+
+        // The witness: the same open without the flag takes it, so this process could have.
+        // SAFETY: `slave` is a live NUL-terminated name.
+        assert!(unsafe { libc::open(slave.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) } >= 0);
+        assert_ne!(own_terminal(), 0, "a plain open takes the terminal here");
+        close_owned(master);
+        Ok(())
+    });
+}
+
+/// A terminal the cage opens under a content lens stays out of the supervisor's own session.
+///
+/// Under `--detach` the supervisor leads a session with no terminal, and the kernel gives such a
+/// process the first terminal it opens without `O_NOCTTY`. It is the cage that asked for the open and
+/// holds the other end: closing it sent the supervisor a `SIGHUP`, which ended the session.
+#[test]
+fn a_terminal_opened_for_the_cage_never_becomes_the_supervisors() {
+    let ran = crate::testutil::run_alone(concat!(
+        module_path!(),
+        "::a_session_leader_serves_a_terminal"
+    ));
+    assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
+}
+
 /// A FIFO read open waits for a writer, as the cage's would — and is released once the caller is
 /// gone, rather than holding its thread and its slot for as long as the supervisor lives.
 #[test]

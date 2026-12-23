@@ -455,6 +455,12 @@ pub(super) fn unlink_if_still(
 /// `/proc/self/fd/<n>` names the descriptor's inode, not the name it was reached by, so this reaches
 /// exactly what was examined however the cage has since rearranged its tree. Returns a raw
 /// descriptor, or a negative value with `errno` set.
+///
+/// `O_NOCTTY` is always added. A terminal opened without it becomes the controlling terminal of a
+/// session leader that has none, and the process opening it here is this supervisor, which leads a
+/// session of its own under `--detach`: the cage would hold the other end of its terminal, and the
+/// supervisor would be ended by the `SIGHUP` that closing it sends. The kernel keeps the flag on no
+/// description, so the descriptor the cage receives is the same either way.
 fn reopen_probe(probe: &std::fs::File, flags: libc::c_int) -> libc::c_int {
     use std::os::unix::io::AsRawFd;
     let by_fd = format!("/proc/self/fd/{}", probe.as_raw_fd());
@@ -463,7 +469,7 @@ fn reopen_probe(probe: &std::fs::File, flags: libc::c_int) -> libc::c_int {
     };
     // SAFETY: c is a live NUL-terminated path for the duration of the call. The mode is passed
     // explicitly; it is read only alongside `O_CREAT` or `O_TMPFILE`, which no caller sets.
-    unsafe { libc::open(c.as_ptr(), flags, 0 as libc::c_uint) }
+    unsafe { libc::open(c.as_ptr(), flags | libc::O_NOCTTY, 0 as libc::c_uint) }
 }
 
 /// Clear `O_NONBLOCK` on `fd`, reporting whether it was cleared.

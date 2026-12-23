@@ -652,6 +652,10 @@ write to it. `sbx` therefore leaves this one open to the cage's own system call,
 cage's private terminal in an interactive session and fails with "no such device" where the cage has
 none. The second walk comes with it, as it does for a restricted `openat2`.
 
+A terminal named outright (`/dev/pts/<n>`) is served like any other device, except that an open
+`sbx` serves makes it nobody's controlling terminal. A program that starts a session of its own
+takes its terminal with `TIOCSCTTY`, as `login_tty(3)` does, rather than by opening it.
+
 **What it does not do.** A pattern only finds the shapes you wrote: a password that looks like
 ordinary prose is not one of them, and a scan is a backstop rather than a proof. Rewriting a file
 that currently holds a matching secret is refused too, because a truncating write opens it first;
