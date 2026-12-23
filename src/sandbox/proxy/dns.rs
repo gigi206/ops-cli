@@ -31,10 +31,12 @@ fn default_resolve(host: &str) -> io::Result<Vec<IpAddr>> {
 
 /// How long a caller waits for a name before the resolution is given up on.
 ///
-/// Above any healthy lookup and below what a host resolver left to its own devices can take: glibc
-/// tries each nameserver in turn with its own timeout and its own retry count, so a
-/// `/etc/resolv.conf` naming several unreachable servers reaches tens of seconds before it answers
-/// at all. The proxy is what the cage waits on, so that number becomes the cage's.
+/// Above any healthy lookup, and a ceiling over what the C library would take by itself when no
+/// nameserver answers. musl, which the released binary is linked with, asks a second time and gives
+/// up after five seconds, however many nameservers `/etc/resolv.conf` names, or after what its
+/// `timeout` option sets: this bound counts only where that is longer. glibc, in a build linked
+/// with it, tries each nameserver in turn, so it reaches tens of seconds before it answers at all.
+/// The proxy is what the cage waits on, so that number becomes the cage's.
 const RESOLVE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// What a lookup leaves for the callers waiting on it. `io::Error` is not `Clone` and one answer is
