@@ -261,6 +261,9 @@ pub(super) enum Creation {
     /// The file was made, could not be handed over, and has been taken away again, leaving the
     /// name as the open found it. Nothing was answered, and the real syscall has to run.
     Unmade,
+    /// The open asked for a stricter path walk than this supervisor performs. Nothing was made and
+    /// nothing was answered, and the real syscall has to run.
+    Restricted,
     /// Nothing was made, and nothing was answered.
     Declined,
 }
@@ -274,7 +277,9 @@ pub(super) enum Creation {
 ///
 /// Answering `CONTINUE` would be worse than the failure it fixes. Naming a file that is not there is
 /// something a cage can do whenever it likes, so that answer would be a trigger in its hands — and
-/// behind the answer sits the re-resolution a re-pointed path walks through.
+/// behind the answer sits the re-resolution a re-pointed path walks through. One open gets it all
+/// the same ([`Creation::Restricted`]): an `openat2` that restricts its own path walk, which only
+/// the kernel performs as asked, and which is left to it when the file is there too.
 ///
 /// So the file is made here, inside a directory this supervisor has vouched for by the same walk a
 /// read goes through, and the descriptor is handed over. `O_EXCL` is added whether or not the cage
@@ -315,6 +320,18 @@ pub(super) fn serve_creation(
     // with `ENOENT` and makes nothing. Declined, so the probe's `ENOENT` is the answer here too.
     if flags & libc::O_CREAT == 0 || flags & libc::O_PATH != 0 {
         return Creation::Declined;
+    }
+    // The rule [`serve_open`] states for a file that is there, and it holds as much for one that is
+    // not: the directory below is reached by a walk that follows links and climbs through `..`, so
+    // an `openat2` that forbade either would have its file made exactly where it asked not to go.
+    if open_resolve(
+        req.pid,
+        req.data.nr,
+        &req.data.args,
+        notif_of(notif_fd, req.id),
+    ) != Some(0)
+    {
+        return Creation::Restricted;
     }
     // The directory that will hold the name, and the name itself. The separator stays with the
     // directory so that `/x` asks for `/` rather than for the empty string.

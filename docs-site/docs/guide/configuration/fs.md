@@ -638,12 +638,13 @@ it is chosen rather than suffered. Such a call asks the kernel for a **stricter*
 supervisor performed: the scan follows symlinks on purpose, since one that stopped at a link would
 be walked around with a single `ln -s`. Handing that descriptor to a caller that asked for
 `RESOLVE_NO_SYMLINKS` would silently remove the hardening that caller asked for, so `sbx` declines
-to serve the open and lets the real syscall run with the real `resolve` semantics. The verdict is
-unaffected, and a refusal still refuses: what returns is the second walk, and with it the swap
-window this section otherwise closes. A cage reaches it by choosing the form of its own system call,
-which needs no privilege and no race to arrange, and unlike the kernel fallback above it is not
-announced. The scan remains a backstop against a file whose content matches; it is not a guarantee
-about which file arrives when the cage asks in that form.
+to serve the open, one that creates its file included, and lets the real syscall run with the real
+`resolve` semantics. The verdict is unaffected, and a refusal still refuses: what returns is the
+second walk, and with it the swap window this section otherwise closes. A cage reaches it by
+choosing the form of its own system call, which needs no privilege and no race to arrange, and
+unlike the kernel fallback above it is not announced. The scan remains a backstop against a file
+whose content matches; it is not a guarantee about which file arrives when the cage asks in that
+form.
 
 The third is `/dev/tty`. That name is the terminal of **whoever opens it**, so an open the supervisor
 performed would hand the cage the terminal `sbx` was launched from: what you type there, and a way to

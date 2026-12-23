@@ -2048,6 +2048,70 @@ fn a_reported_open_path_carries_no_byte_that_could_forge_a_line_the_operator_rea
     );
 }
 
+/// A file an `openat2` asks to create is made where its own restrictions allow, or not at all.
+///
+/// The directory that holds the name is reached by the supervisor's own walk, which follows links
+/// and climbs through `..`. A program that extracts an archive under `RESOLVE_BENEATH` counts on the
+/// kernel to refuse an entry leading out, and must be told what the kernel would tell it: `ELOOP`
+/// for a link it asked not to cross, `EXDEV` for a name that leaves the directory, and no file made
+/// there. The last call is the witness: the same restriction on a name that stays inside creates it.
+#[test]
+fn a_file_an_openat2_creates_keeps_to_the_walk_it_asked_for() {
+    let Some(python) = ["/usr/bin/python3", "/bin/python3"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+    else {
+        skip_incapable!("OPENAT2-CREATE: skipping, no python3 on this host");
+        return;
+    };
+    let dir = TmpDir::new();
+    let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+    std::fs::create_dir(&inside).expect("the directory the caller keeps to");
+    std::fs::create_dir(&outside).expect("the directory it must not reach");
+    std::os::unix::fs::symlink(&outside, inside.join("link")).expect("plant the link out");
+    let payload = format!(
+        "import ctypes, os, struct, sys\n\
+         libc = ctypes.CDLL(None, use_errno=True)\n\
+         at = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)\n\
+         for name, resolve in (('link/one', {no_links}), ('link/two', {beneath}),\n\
+         \x20                     ('../outside/three', {beneath}), ('four', {beneath})):\n\
+         \x20   how = struct.pack('QQQ', os.O_CREAT | os.O_WRONLY, 0o600, resolve)\n\
+         \x20   fd = libc.syscall({openat2}, at, name.encode(), how, len(how))\n\
+         \x20   print(name, 'made' if fd >= 0 else ctypes.get_errno())\n",
+        no_links = libc::RESOLVE_NO_SYMLINKS,
+        beneath = libc::RESOLVE_BENEATH,
+        openat2 = libc::SYS_openat2,
+    );
+    let (code, out) = run_with_open_lens(
+        &[
+            python,
+            "-I",
+            "-c",
+            &payload,
+            inside.to_str().expect("a utf-8 fixture path"),
+        ],
+        &[r"sk-[A-Za-z0-9]{12,}"],
+        dir.path(),
+    );
+    assert_eq!(code, Some(0), "the payload must run to the end: {out}");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            format!("link/one {}", libc::ELOOP),
+            format!("link/two {}", libc::EXDEV),
+            format!("../outside/three {}", libc::EXDEV),
+            "four made".to_string(),
+        ],
+        "each call is answered as the kernel answers it"
+    );
+    let strayed: Vec<_> = std::fs::read_dir(&outside)
+        .expect("read the directory outside")
+        .map(|e| e.expect("an entry").file_name())
+        .collect();
+    assert!(strayed.is_empty(), "files were made outside: {strayed:?}");
+    assert!(inside.join("four").exists(), "and the witness was made");
+}
+
 /// A file the supervisor made and could not hand over must not be left behind.
 ///
 /// The handover fails on a kernel without `ADDFD_SEND`, and for a single notification whose

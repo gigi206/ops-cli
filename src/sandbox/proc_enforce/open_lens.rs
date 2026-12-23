@@ -195,7 +195,10 @@ pub(super) fn handle_open(
                     // found it, so the real syscall runs and creates it for itself. `CONTINUE`
                     // rather than the ordinary decision, which would answer `EEXIST` for the
                     // file this supervisor had just made and removed.
-                    Creation::Unmade => {
+                    //
+                    // The real syscall runs as well for a caller that restricted its own path walk:
+                    // the kernel is the one to perform that walk, and to refuse it.
+                    Creation::Unmade | Creation::Restricted => {
                         respond_continue(notif_fd, req.id);
                         return;
                     }
