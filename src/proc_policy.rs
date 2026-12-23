@@ -100,6 +100,13 @@ impl ProcMode {
     pub(crate) fn enforcing(self) -> bool {
         matches!(self, ProcMode::Enforce | ProcMode::Ask | ProcMode::Confine)
     }
+
+    /// Whether an `allow` rule decides anything under this mode: only where a target no rule
+    /// matches does not simply run. A `deny` rule decides wherever the mode is
+    /// [`enforcing`](ProcMode::enforcing).
+    pub(crate) fn heeds_allow(self) -> bool {
+        matches!(self, ProcMode::Ask | ProcMode::Confine)
+    }
 }
 
 /// One compiled exec rule: the raw text (kept for display), the pattern the match is performed
@@ -136,6 +143,16 @@ impl ProcRule {
     /// The raw rule text, for `sbx config show` / the wire.
     pub(crate) fn as_str(&self) -> &str {
         &self.raw
+    }
+
+    /// The folded text a target is compared against.
+    pub(crate) fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
+    /// Whether the rule is compared against the whole path rather than the program's name.
+    pub(crate) fn on_path(&self) -> bool {
+        self.on_path
     }
 
     /// Whether this rule matches an exec target. A path rule globs the whole `path`; a basename rule

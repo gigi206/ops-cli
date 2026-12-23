@@ -40,17 +40,21 @@ does.
 A switch or a choice that the file does not set shows what applies instead, and where that comes
 from.
 
-### Network rules
+### Lists of rules
 
-The destinations of `[network]` a file allows, refuses or keeps out of the log are listed to be read,
-one line each. A line opens on what the rule does: the destination, and whether its subdomains are
-covered, the [ports](../networking/rules#ports), the
+A list of rules is there to be read, one line per entry: destinations, programs, project files,
+system calls and devices. A line opens on what its entry does. An entry that `sbx` refuses is marked,
+with the reason, and so is an allowed one that matches every host or every program.
+
+**Edit** turns the list into fields, and **Done** brings the lines back. The lines describe the list
+as it is on the page, saved or not.
+
+**Destinations** of [`[network]`](../configuration/network). The line opens on the destination, and
+whether its subdomains are covered, the [ports](../networking/rules#ports), the
 [methods](../networking/rules#method-scoping), and the
 [kind of connection](../networking/rules#layers-inspected-over-tls-default-cleartext-http-raw-tcp).
-A [group](../networking/groups) opens on the rules it stands for. An entry that `sbx` refuses is
-marked, with the reason, and so is an allowed rule that matches every host.
-
-The three lists read a rule differently, and each line says what its own list does with it:
+A [group](../networking/groups) opens on the rules it stands for. The three lists read a rule
+differently, and each line says what its own list does with it:
 
 - an allowed destination that names no method is open to the
   [`default_methods`](../networking/modes#default_methods-apps-only) of the app that reads it;
@@ -58,9 +62,24 @@ The three lists read a rule differently, and each line says what its own list do
   names;
 - one kept out of the log is so on every port.
 
-**Edit** turns the list into fields, and **Done** brings the lines back. The lines describe the list
-as it is on the page, saved or not. The app's `default_methods`, the groups, the credentials and the
-reserved destinations are the ones a launch takes now, from the saved files.
+The app's `default_methods`, the groups, the credentials and the reserved destinations are the ones a
+launch takes now, from the saved files.
+
+**Programs** of [`[proc]`](../configuration/proc#rule-grammar). The line opens on the programs the
+rule names, by name or by path, and on its effect under the [mode](../configuration/proc#modes) shown
+above the lists, saved or not. A refused program is stopped under `enforce` and `ask`, and an allowed
+one changes something under `ask` alone: a rule that changes nothing says so on its line. One that
+does also says what it leaves open, such as the same program started by another path.
+
+**Project files** of [`[fs]`](../configuration/fs#the-grammar). The line opens on where the entry is
+looked for, what the sandbox makes of the file, and whether a file added later is covered. It does
+not list the files matched today: [`sbx test fs`](test) answers for a path. An entry that stops every
+launch is marked.
+
+**System calls** of [`[seccomp]`](../configuration/seccomp#the-grammar) and **devices** of
+[`[devices]`](../configuration/devices#the-grammar). A system call opens on how much of it is given
+back, and on the [risk](../configuration/seccomp#cautions) that comes with it. A device opens on
+whether this machine has it.
 
 ## What it writes
 

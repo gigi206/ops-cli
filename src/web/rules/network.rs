@@ -1,4 +1,4 @@
-//! What one entry of a network list does, in words for the page.
+//! What one entry of a network list does.
 //!
 //! The three lists of a `[network]` do not read an entry alike. An `allow` opens the one kind of
 //! connection its scheme names, and an app narrows it to its `default_methods` where it names no
@@ -6,8 +6,8 @@
 //! `mute` hides the refusals of a host on every port. So an entry is described for the list it
 //! stands in, and for who reads it.
 //!
-//! What is described is the text the page holds, saved or not. What it is read under, an app's
-//! `default_methods` and the credentials a launch injects, is what the saved config gives.
+//! What an entry is read under, an app's `default_methods` and the credentials a launch injects, is
+//! what the saved config gives.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -15,8 +15,10 @@ use std::net::IpAddr;
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
-use super::always::launched;
-use super::api::{Answer, project_dir};
+use super::super::always::launched;
+use super::super::api::project_dir;
+use super::super::http::Response;
+use super::{fault, row, sentence};
 use crate::allowlist::{EgressPolicy, Layer, Methods, Ports, Rule, RuleKind, Slot, classify_in};
 use crate::config::{self, HeaderSecret, NetworkPolicy, Source};
 use crate::diag;
@@ -43,7 +45,7 @@ impl List {
 
 /// The entries of one list to describe.
 #[derive(Deserialize)]
-pub(super) struct Listed {
+pub(in crate::web) struct Listed {
     project: String,
     list: List,
     /// The app whose list it is.
@@ -73,7 +75,7 @@ struct Reading<'a> {
 }
 
 /// Describe each entry of a list, in the order given.
-pub(super) fn describe(args: &Listed) -> Answer {
+pub(super) fn describe(args: &Listed) -> Result<Vec<Json>, Response> {
     let layers = config::load_scoped(&project_dir(&args.project)?, Source::All);
     let app = args.app.as_deref();
     let reader = match app.map(|name| layers.apps.get(name)) {
@@ -101,13 +103,7 @@ pub(super) fn describe(args: &Listed) -> Answer {
         false => BTreeMap::new(),
     };
     let told = args.rules.iter().map(|text| reading.entry(text, &groups));
-    Ok(json!({ "rules": told.collect::<Vec<_>>() }))
-}
-
-/// An entry that opens or refuses nothing: the few words for its line, and why.
-fn fault(text: &str, gist: &str, why: &str) -> Json {
-    let why = diag::visible(&diag::one_line(why));
-    json!({ "rule": diag::visible(text), "gist": gist, "fault": why })
+    Ok(told.collect())
 }
 
 impl Reading<'_> {
@@ -161,16 +157,8 @@ impl Reading<'_> {
                 facts.push(("Worth a look", traits.join(", ")));
             }
         }
-        let facts: Vec<Json> = facts
-            .iter()
-            .map(|(name, say)| json!([name, diag::visible(say)]))
-            .collect();
-        json!({
-            "rule": diag::visible(text),
-            "gist": self.gist(rule, every_host),
-            "wide": every_host && self.list == List::Allow,
-            "facts": facts,
-        })
+        let wide = every_host && self.list == List::Allow;
+        row(text, &self.gist(rule, every_host), wide, &facts)
     }
 
     /// What the closed line says beside the rule: what its text does not show at a glance.
@@ -357,16 +345,6 @@ fn numbers(ports: &Ports) -> String {
     }
 }
 
-/// `words` as a sentence lists them: `GET, HEAD and POST`.
-fn sentence<S: AsRef<str>>(words: &[S]) -> String {
-    let words: Vec<&str> = words.iter().map(S::as_ref).collect();
-    match words.split_last() {
-        Some((last, [])) => last.to_string(),
-        Some((last, before)) => format!("{} and {last}", before.join(", ")),
-        None => String::new(),
-    }
-}
-
 /// How many destinations a group holds.
 fn counted(n: usize) -> String {
     match n {
@@ -377,29 +355,10 @@ fn counted(n: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::api::tests::Desk;
+    use super::super::super::api::tests::Desk;
+    use super::super::tests::fact;
     use super::*;
     use crate::allowlist::{Decision, L4Decision, classify};
-
-    impl Desk {
-        /// What the page is told of `rules`, in `list`, by a reader `who` names.
-        fn told(&self, list: &str, who: Json, rules: &[&str]) -> Vec<Json> {
-            let mut args = json!({ "list": list, "rules": rules });
-            args.as_object_mut()
-                .unwrap()
-                .extend(who.as_object().unwrap().clone());
-            let told = self.get("rules", args)["rules"].as_array().unwrap().clone();
-            assert_eq!(told.len(), rules.len());
-            told
-        }
-    }
-
-    /// What `told` says under `name`.
-    fn fact<'a>(told: &'a Json, name: &str) -> Option<&'a str> {
-        let facts = told["facts"].as_array().unwrap();
-        let held = facts.iter().find(|fact| fact[0] == name)?;
-        held[1].as_str()
-    }
 
     /// Whether `rule`, alone in `list`, decides a request: `tcp://host:port`, or a method and a
     /// URL.
@@ -770,7 +729,7 @@ mod tests {
         let desk = Desk::new();
         for case in CASES {
             let at = format!("{} {}", case.list, case.rule);
-            let told = &desk.told(case.list, json!({}), &[case.rule])[0];
+            let told = &desk.told("network", case.list, json!({}), &[case.rule])[0];
             assert_eq!(told["gist"], case.gist, "{at}");
             for (name, says) in case.says {
                 assert_eq!(fact(told, name), Some(*says), "{at}: {told}");
@@ -828,17 +787,17 @@ mod tests {
                 "every method",
             ),
         ] {
-            let told = &desk.told("allow", who.clone(), &["a.test"])[0];
+            let told = &desk.told("network", "allow", who.clone(), &["a.test"])[0];
             assert_eq!(fact(told, "Methods"), Some(methods), "{who}");
             assert_eq!(told["gist"], gist, "{who}");
             for (rule, methods) in [
                 ("{*} a.test", "every method, but no WebSocket"),
                 ("{PUT} a.test", "PUT"),
             ] {
-                let told = &desk.told("allow", who.clone(), &[rule])[0];
+                let told = &desk.told("network", "allow", who.clone(), &[rule])[0];
                 assert_eq!(fact(told, "Methods"), Some(methods), "{who} {rule}");
             }
-            let told = &desk.told("deny", who.clone(), &["a.test"])[0];
+            let told = &desk.told("network", "deny", who.clone(), &["a.test"])[0];
             assert_eq!(fact(told, "Methods"), Some("every method, and WebSocket"));
         }
     }
@@ -850,7 +809,7 @@ mod tests {
             "net-groups/hosts.toml",
             "entries = [\"a.test\", \"re:.*\", \"@other\"]\n",
         );
-        let told = &desk.told("allow", json!({}), &["@hosts", "@missing"]);
+        let told = &desk.told("network", "allow", json!({}), &["@hosts", "@missing"]);
         assert_eq!(told[0]["group"], "hosts");
         assert_eq!(told[0]["gist"], "3 destinations");
         assert_eq!(told[0]["wide"], true);
@@ -860,7 +819,7 @@ mod tests {
         assert!(nested.contains("nested reference"), "{nested}");
         assert_eq!(told[1]["gist"], "unknown group");
         assert_eq!(told[1]["fault"], "No network group has this name.");
-        let refused = &desk.told("deny", json!({}), &["@hosts"])[0];
+        let refused = &desk.told("network", "deny", json!({}), &["@hosts"])[0];
         assert_eq!(refused["wide"], false, "a refusal of every host opens none");
         assert_eq!(refused["rules"][0]["gist"], "port 443");
     }
@@ -869,7 +828,12 @@ mod tests {
     fn an_entry_that_is_no_rule_is_told_why_and_paints_nothing() {
         let desk = Desk::new();
         for list in ["allow", "deny", "mute"] {
-            let told = desk.told(list, json!({}), &["*", "a b", "re:(", "a\u{202e}.test"]);
+            let told = desk.told(
+                "network",
+                list,
+                json!({}),
+                &["*", "a b", "re:(", "a\u{202e}.test"],
+            );
             for told in told {
                 let why = told["fault"].as_str().unwrap();
                 assert!(!why.is_empty() && !why.contains('\n'), "{told}");
@@ -888,7 +852,12 @@ mod tests {
             "[network]\nmode = \"deny\"\n[network.reserve]\n\"b.test\" = { by = [\"git\"] }\n\
              [secret.\"a.test\"]\nfrom = \"env://TOKEN\"\nheader = \"Authorization\"\ntype = \"bearer\"\n",
         );
-        let told = desk.told("allow", json!({}), &["a.test", "b.test", "c.test"]);
+        let told = desk.told(
+            "network",
+            "allow",
+            json!({}),
+            &["a.test", "b.test", "c.test"],
+        );
         assert_eq!(
             fact(&told[0], "Worth a look"),
             Some("widens what an injected credential can do")

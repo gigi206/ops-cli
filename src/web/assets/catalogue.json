@@ -40,7 +40,7 @@
       {"key": "appimage", "kind": "tables", "label": "AppImage lookups", "help": "How to find the newest release of a package whose source is appimage:resolve.", "type": "RawResolve", "keyLabel": "Package", "add": "Add a lookup", "advanced": true},
       {"key": "binary", "kind": "tables", "label": "Single-file program lookups", "help": "How to find the newest release of a package whose source is binary:resolve.", "type": "RawResolve", "keyLabel": "Package", "add": "Add a lookup", "advanced": true},
       {"key": "env", "kind": "pairs", "label": "Environment variables", "help": "Variables every program in the sandbox sees.", "keyLabel": "Variable", "valueLabel": "Value", "keyPlaceholder": "EDITOR", "placeholder": "vim", "add": "Add a variable"},
-      {"key": "timezone", "kind": "text", "label": "Time zone", "help": "The zone programs read the clock in.", "placeholder": "Europe/Paris", "default": "UTC", "free": true},
+      {"key": "timezone", "kind": "text", "label": "Time zone", "help": "The zone programs read the clock in.", "placeholder": "Europe/Paris", "default": "UTC"},
       {"key": "distro", "kind": "table", "label": "Base system", "type": "DistroTable"},
       {"key": "gui", "kind": "choice", "label": "Windows", "help": "Whether apps may draw windows.", "options": [{"value": "none", "label": "No display", "help": "Nothing can open a window."}, {"value": "offscreen", "label": "Hidden display", "help": "Programs that need a display run, and nobody sees them."}, {"value": "wayland", "label": "On your desktop", "help": "Windows open beside yours."}], "default": "none"},
       {"key": "gpu", "kind": "switch", "label": "Graphics card", "help": "Hardware rendering and compute.", "default": false},
@@ -89,9 +89,9 @@
       {"key": "notify", "kind": "table", "label": "Desktop notifications", "type": "NotifyTable"}
     ]},
     "RawBundle": { "fields": [
-      {"key": "allow", "kind": "words", "label": "Allowed", "help": "Destinations the tool needs.", "placeholder": "api.github.com", "rule": "egress"},
-      {"key": "deny", "kind": "words", "label": "Refused", "help": "Destinations refused to any app that uses the bundle.", "placeholder": "*.example.com", "rule": "egress"},
-      {"key": "mute", "kind": "words", "label": "Kept out of the log", "help": "Refused destinations that the default log leaves out. They stay refused and counted.", "placeholder": "telemetry.example.com", "rule": "egress"},
+      {"key": "allow", "kind": "words", "label": "Allowed", "help": "Destinations the tool needs.", "placeholder": "api.github.com", "rule": "network"},
+      {"key": "deny", "kind": "words", "label": "Refused", "help": "Destinations refused to any app that uses the bundle.", "placeholder": "*.example.com", "rule": "network"},
+      {"key": "mute", "kind": "words", "label": "Kept out of the log", "help": "Refused destinations that the default log leaves out. They stay refused and counted.", "placeholder": "telemetry.example.com", "rule": "network"},
       {"key": "shared_credential", "kind": "groups", "label": "Hosts that are one service", "help": "A credential the sandbox got by signing in on one host of a group may travel to the others.", "placeholder": "claude.ai"},
       {"key": "reserve", "kind": "tables", "label": "Reserved destinations", "help": "Destinations only the named programs may reach, even when a wider rule allows them.", "type": "RawReserve", "keyLabel": "Destination", "keyPlaceholder": "codeload.github.com", "add": "Reserve a destination"},
       {"key": "packages", "kind": "pairs", "label": "Packages", "help": "Tools to install, each from a source: nix:ripgrep, mise:node@24, flake:…, deb:…, appimage:…, tarball:…, binary:…", "keyLabel": "Name", "valueLabel": "Source", "keyPlaceholder": "ripgrep", "placeholder": "nix:ripgrep", "add": "Add a package"},
@@ -109,7 +109,7 @@
       {"key": "task", "kind": "table", "label": "Tasks", "help": "Commands the agent may ask for by name, run outside its own sandbox with only what each one declares.", "type": "RawTaskSection"}
     ]},
     "RawGroupFile": { "fields": [
-      {"key": "entries", "kind": "words", "label": "Destinations", "help": "What @name stands for in a list of rules. A group cannot name another group.", "placeholder": "registry.npmjs.org", "rule": "egress"}
+      {"key": "entries", "kind": "words", "label": "Destinations", "help": "What @name stands for in a list of rules. A group cannot name another group.", "placeholder": "registry.npmjs.org"}
     ]},
     "RawApps": { "fields": [
       {"key": "read_project_pool", "kind": "switch", "label": "Apps may use the project's tools", "help": "Installed apps read the mise tools that sbx run installed for this project. On once the project is trusted.", "default": true},
@@ -117,15 +117,15 @@
       {"key": "network", "kind": "table", "label": "Rules added to every app", "type": "RawAppsNetwork"}
     ]},
     "RawAppsNetwork": { "fields": [
-      {"key": "allow", "kind": "words", "label": "Allowed", "help": "Added to what each app may reach.", "placeholder": "api.github.com", "rule": "egress"},
-      {"key": "deny", "kind": "words", "label": "Refused", "help": "Added to what each app may not reach.", "placeholder": "*.example.com", "rule": "egress"},
-      {"key": "mute", "kind": "words", "label": "Kept out of the log", "help": "Refused destinations that the default log leaves out. They stay refused and counted.", "placeholder": "telemetry.example.com", "rule": "egress"}
+      {"key": "allow", "kind": "words", "label": "Allowed", "help": "Added to what each app may reach.", "placeholder": "api.github.com", "rule": "network"},
+      {"key": "deny", "kind": "words", "label": "Refused", "help": "Added to what each app may not reach.", "placeholder": "*.example.com", "rule": "network"},
+      {"key": "mute", "kind": "words", "label": "Kept out of the log", "help": "Refused destinations that the default log leaves out. They stay refused and counted.", "placeholder": "telemetry.example.com", "rule": "network"}
     ]},
     "NetworkTable": { "shorthand": "mode", "fields": [
       {"key": "mode", "kind": "choice", "label": "What the sandbox may reach", "options": [{"value": "none", "label": "Nothing", "help": "No network at all."}, {"value": "deny", "label": "Only what is allowed", "help": "Every destination is refused unless a rule allows it."}, {"value": "ask", "label": "Ask me", "help": "A destination no rule covers waits for your answer."}, {"value": "allow", "label": "Everything but what is refused", "help": "Every destination is open unless a rule refuses it."}, {"value": "shared", "label": "This machine's network", "help": "No filtering: the sandbox also reaches services on this machine."}], "default": "deny"},
-      {"key": "allow", "kind": "words", "label": "Allowed", "help": "Destinations the sandbox may reach.", "placeholder": "api.github.com", "rule": "egress"},
-      {"key": "deny", "kind": "words", "label": "Refused", "help": "Destinations it may never reach. A refusal wins over anything allowed.", "placeholder": "*.example.com", "rule": "egress"},
-      {"key": "mute", "kind": "words", "label": "Kept out of the log", "help": "Refused destinations that the default log leaves out. They stay refused and counted.", "placeholder": "telemetry.example.com", "rule": "egress"},
+      {"key": "allow", "kind": "words", "label": "Allowed", "help": "Destinations the sandbox may reach.", "placeholder": "api.github.com", "rule": "network"},
+      {"key": "deny", "kind": "words", "label": "Refused", "help": "Destinations it may never reach. A refusal wins over anything allowed.", "placeholder": "*.example.com", "rule": "network"},
+      {"key": "mute", "kind": "words", "label": "Kept out of the log", "help": "Refused destinations that the default log leaves out. They stay refused and counted.", "placeholder": "telemetry.example.com", "rule": "network"},
       {"key": "default_methods", "kind": "words", "label": "Methods a rule allows by itself", "help": "For an app, a rule that names no method allows these. * allows them all.", "placeholder": "GET", "default": "GET, HEAD", "in": "app", "advanced": true},
       {"key": "reserve", "kind": "tables", "label": "Reserved destinations", "help": "Destinations only the named programs may reach, even when a wider rule allows them.", "type": "RawReserve", "keyLabel": "Destination", "keyPlaceholder": "codeload.github.com", "add": "Reserve a destination"},
       {"key": "shared_credential", "kind": "groups", "label": "Hosts that are one service", "help": "A credential the sandbox got by signing in on one host of a group may travel to the others.", "placeholder": "claude.ai"},
@@ -151,22 +151,22 @@
       {"key": "mode", "kind": "choice", "label": "Access", "options": [{"value": "ro", "label": "Read only"}, {"value": "rw", "label": "Read and write"}], "default": "ro"}
     ]},
     "RawFs": { "fields": [
-      {"key": "deny", "kind": "words", "label": "Unreadable", "help": "Project files and folders the sandbox may not open.", "placeholder": ".env", "free": true},
-      {"key": "readonly", "kind": "words", "label": "Read only", "help": "Project files it may read and not change.", "placeholder": "package-lock.json", "free": true},
-      {"key": "scan", "kind": "words", "label": "Unreadable by content", "help": "Patterns that close any project file holding a match.", "placeholder": "AKIA[0-9A-Z]{16}", "free": true},
+      {"key": "deny", "kind": "words", "label": "Unreadable", "help": "Project files and folders the sandbox may not open.", "placeholder": ".env", "rule": "files"},
+      {"key": "readonly", "kind": "words", "label": "Read only", "help": "Project files it may read and not change.", "placeholder": "package-lock.json", "rule": "files"},
+      {"key": "scan", "kind": "words", "label": "Unreadable by content", "help": "Patterns that close any project file holding a match.", "placeholder": "AKIA[0-9A-Z]{16}", "rule": "files"},
       {"key": "scan_max_kb", "kind": "number", "label": "Read at most this much of each file, in KiB", "help": "For the search by content.", "min": 1, "advanced": true},
       {"key": "git_writable", "kind": "switch", "label": "The sandbox may change git hooks and git settings", "help": "A hook written there runs on this machine at your next git command.", "default": false}
     ]},
     "ProcTable": { "shorthand": "mode", "fields": [
       {"key": "mode", "kind": "choice", "label": "Control", "options": [{"value": "off", "label": "None", "help": "Anything runs, and nothing is recorded."}, {"value": "observe", "label": "Record only", "help": "Anything runs, and what ran is listed."}, {"value": "enforce", "label": "Block what is refused", "help": "Everything else runs."}, {"value": "ask", "label": "Ask me", "help": "A program no rule covers waits for your answer."}], "default": "off"},
-      {"key": "allow", "kind": "words", "label": "Allowed programs", "placeholder": "git"},
-      {"key": "deny", "kind": "words", "label": "Refused programs", "placeholder": "curl"}
+      {"key": "allow", "kind": "words", "label": "Allowed programs", "placeholder": "git", "rule": "programs"},
+      {"key": "deny", "kind": "words", "label": "Refused programs", "placeholder": "curl", "rule": "programs"}
     ]},
     "RawSeccomp": { "fields": [
-      {"key": "allow", "kind": "words", "label": "System calls given back", "help": "The sandbox refuses the most dangerous ones. A debugger needs ptrace.", "placeholder": "ptrace"}
+      {"key": "allow", "kind": "words", "label": "System calls given back", "help": "The sandbox refuses the most dangerous ones. A debugger needs ptrace.", "placeholder": "ptrace", "rule": "syscalls"}
     ]},
     "RawDevices": { "fields": [
-      {"key": "allow", "kind": "words", "label": "Devices of this machine", "placeholder": "/dev/kvm"}
+      {"key": "allow", "kind": "words", "label": "Devices of this machine", "placeholder": "/dev/kvm", "rule": "devices"}
     ]},
     "RawLimits": { "fields": [
       {"key": "memory_high", "kind": "limit", "label": "Slow down above this much memory", "help": "A share of the machine, a size such as 8G, or infinity.", "placeholder": "80%", "default": "80%"},
@@ -284,7 +284,7 @@
       {"key": "description", "kind": "text", "label": "What it does", "help": "The agent chooses a task by this line."},
       {"key": "cmd", "kind": "argv", "label": "Command", "help": "One argument per line. {name} is replaced by a parameter.", "placeholder": "psql", "listOnly": true},
       {"key": "params", "kind": "tables", "label": "Parameters", "help": "What the caller may fill in, and within which bounds.", "type": "RawTaskParamTable", "keyLabel": "Name", "keyPlaceholder": "table", "add": "Add a parameter"},
-      {"key": "network", "kind": "words", "label": "Destinations it may reach", "help": "None, no network.", "placeholder": "tcp://db.internal:5432", "rule": "egress"},
+      {"key": "network", "kind": "words", "label": "Destinations it may reach", "help": "None, no network.", "placeholder": "tcp://db.internal:5432"},
       {"key": "secret", "kind": "tables", "label": "Credentials in its environment", "type": "RawTaskSecretTable", "keyLabel": "Variable", "keyPlaceholder": "PGPASSWORD", "add": "Add a credential"},
       {"key": "inject", "kind": "tables", "label": "Credentials added to its requests", "help": "The task never sees their value.", "type": "RawHostSecret", "many": true, "keyLabel": "Host", "keyPlaceholder": "api.example.com", "add": "Add a credential"},
       {"key": "env", "kind": "pairs", "label": "Environment variables", "keyLabel": "Variable", "valueLabel": "Value", "add": "Add a variable"},

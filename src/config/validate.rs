@@ -97,7 +97,7 @@ pub(super) fn validate_timezone(
 /// `[devices]` is trusted-only, that is **self-harm equivalent to a plain read-write bind of the
 /// target** (a trusted config can already write `binds = [{ path = "/etc", mode = "rw" }]`), not a
 /// new capability — so the lexical check is the proportionate guard.
-pub(super) fn validate_device_path(path: &str) -> Result<PathBuf, &'static str> {
+pub(crate) fn validate_device_path(path: &str) -> Result<PathBuf, &'static str> {
     let p = Path::new(path);
     if !p.is_absolute() {
         return Err("must be an absolute path");
@@ -496,7 +496,6 @@ fn warn_on_path_shaped_proc_rules(
     allow: &[String],
     deny: &[String],
 ) {
-    use crate::proc_policy::ProcMode;
     let path_shaped = |rules: &[String]| -> Vec<String> {
         rules
             .iter()
@@ -505,7 +504,7 @@ fn warn_on_path_shaped_proc_rules(
             .collect::<Vec<_>>()
     };
     // A `deny` decides under every enforcing mode.
-    if matches!(mode, ProcMode::Enforce | ProcMode::Ask | ProcMode::Confine) {
+    if mode.enforcing() {
         let named = path_shaped(deny);
         if !named.is_empty() {
             warnings.push(format!(
@@ -518,7 +517,7 @@ fn warn_on_path_shaped_proc_rules(
         }
     }
     // An `allow` decides where an unmatched target is parked or refused.
-    if matches!(mode, ProcMode::Ask | ProcMode::Confine) {
+    if mode.heeds_allow() {
         let named = path_shaped(allow);
         if !named.is_empty() {
             warnings.push(format!(

@@ -104,12 +104,14 @@ pub(crate) use secrets::sops_ref_file;
 // engine reaches them only through `apply_secret_section`.
 #[cfg(test)]
 use secrets::{validate_header_shape, validate_host_secret, validate_secret_target};
+// Reached by the web console too, which says what a device entry gives.
+pub(crate) use validate::validate_device_path;
 use validate::{
     amends_the_layer_below, deny_rules_replaced, override_replaced_deny_note, replaced_deny_note,
-    validate_contract, validate_device_path, validate_distro, validate_forward, validate_gui,
-    validate_home_scope, validate_limits, validate_mise_engine, validate_network,
-    validate_network_amending, validate_nixpkgs, validate_notify, validate_open, validate_proc,
-    validate_redact_min_len, validate_service, validate_timezone,
+    validate_contract, validate_distro, validate_forward, validate_gui, validate_home_scope,
+    validate_limits, validate_mise_engine, validate_network, validate_network_amending,
+    validate_nixpkgs, validate_notify, validate_open, validate_proc, validate_redact_min_len,
+    validate_service, validate_timezone,
 };
 // Exercised by a cross-cutting config unit test (profile merge + the shared `raw_app` builders).
 #[cfg(test)]

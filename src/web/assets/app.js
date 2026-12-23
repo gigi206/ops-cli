@@ -209,10 +209,11 @@ let resolved;
 
 function drawMarks() {
   marks = marks.filter(({ dot }) => dot.isConnected);
-  for (const { dot, reset, turn, slot } of marks) {
+  for (const { dot, reset, turn, slot, retell } of marks) {
     dot.hidden = same(slot.get(), slot.was());
     if (reset) reset.hidden = slot.get() === undefined;
     if (turn) turn.hidden = !Array.isArray(slot.get()) || !slot.get().length;
+    retell();
   }
   drawCounts();
 }
@@ -220,7 +221,7 @@ function drawMarks() {
 const ORIGINS = { Default: "default", Global: "set for every project", Project: "set by the project", Inherited: "set for every app" };
 
 /** The value a launch takes for `path` when it is not set here, and who set it. */
-function inherited(field, path) {
+function inherited(field, slot, path) {
   const view = resolved;
   const known = view && {
     "network.mode": () => [networkMode(view.network), view.network_origin],
@@ -238,6 +239,8 @@ function inherited(field, path) {
   if (value === undefined || value === null || typeof value === "object") {
     return { value: field.default, from: field.default === undefined ? "" : "default" };
   }
+  // The saved file sets it here, so what stands below is not known before the change is saved.
+  if (slot.was() !== undefined) return slot.get() === undefined ? { value, from: "as saved", passing: true } : { from: "" };
   // What an app takes from its own side is resolved as one, whichever of its files says it.
   const ofTheApp = origin === "Global" && route.scope.kind !== "project";
   return { value, from: ofTheApp ? "set by the app or a bundle it uses" : ORIGINS[origin] ?? "set elsewhere" };
@@ -255,11 +258,14 @@ function drawField(field, slot, path) {
   const holder = h("div", {});
   const name = titled ? h("h2", { class: "name" }, field.label) : h("label", {}, field.label);
   const place = path.join(".");
+  let retell;
   const reads = () => isRuleList(field) && Array.isArray(own.get()) && own.get().length > 0 && !editing.has(place);
   const draw = () => {
     // An empty list has nothing to read: it opens on the line that adds a first rule.
     if (isRuleList(field) && !own.get()?.length) editing.add(place);
-    holder.replaceChildren(reads() ? ruleList(field, own.get(), path) : CONTROLS[field.kind](field, own, path, id));
+    const read = reads() && ruleList(field, own.get(), () => readBy(field, slot, path));
+    retell = read?.tell;
+    holder.replaceChildren(read ? read.list : CONTROLS[field.kind](field, own, path, id));
     // Rules that are read hold no control for the label to name.
     if (!titled) name.htmlFor = reads() ? "" : id;
     if (turn) {
@@ -275,7 +281,7 @@ function drawField(field, slot, path) {
     class: "quiet", type: "button", hidden: true, title: "Take this setting out of the file",
     onclick: () => { own.set(undefined); draw(); drawMarks(); },
   }, "Unset");
-  marks.push({ dot, reset, turn, slot: own });
+  marks.push({ dot, reset, turn, slot: own, retell: () => retell?.() });
   draw();
   const text = field.help;
   return h("div", { class: `field${titled ? " block" : ""}`, id: `s-${place}`, role: titled ? "group" : null },
@@ -331,19 +337,19 @@ function lineInput(props, get, set) {
 const CONTROLS = {
   text(field, slot, path, id) {
     if (slot.get() !== undefined && typeof slot.get() === "object") return elsewhere();
-    const rest = inherited(field, path);
+    const rest = inherited(field, slot, path);
     return h("div", {},
       lineInput({ id, class: "mono", placeholder: field.placeholder }, () => slot.get(), (text) => slot.set(text === "" ? undefined : text)),
       rest.value !== undefined && h("p", { class: "hint" }, `Unset: ${rest.value} (${rest.from})`));
   },
   limit(field, slot, path, id) {
-    const rest = inherited(field, path);
+    const rest = inherited(field, slot, path);
     return h("div", {},
       lineInput({ id, class: "mono", placeholder: field.placeholder }, () => slot.get(), (text) => slot.set(text === "" ? undefined : parseLimit(text.trim()))),
       rest.value !== undefined && h("p", { class: "hint" }, `Unset: ${rest.value} (${rest.from})`));
   },
   number(field, slot, path, id) {
-    const rest = inherited(field, path);
+    const rest = inherited(field, slot, path);
     return h("div", {},
       h("input", {
         id, type: "number", class: "mono", min: field.min, max: field.max, step: 1, placeholder: field.placeholder ?? rest.value, value: slot.get() ?? "",
@@ -355,7 +361,7 @@ const CONTROLS = {
     return h("textarea", { id, class: "mono", spellcheck: "false", value: slot.get() ?? "", oninput: (e) => slot.set(e.target.value === "" ? undefined : e.target.value) });
   },
   switch(field, slot, path, id) {
-    const rest = inherited(field, path);
+    const rest = inherited(field, slot, path);
     const box = h("div", {});
     const draw = () => {
       const held = slot.get();
@@ -368,7 +374,7 @@ const CONTROLS = {
     return box;
   },
   choice(field, slot, path, id) {
-    const rest = inherited(field, path);
+    const rest = inherited(field, slot, path);
     const wordy = field.options.some((option) => option.help);
     const box = h("div", {});
     const pick = (value) => { slot.set(value); draw(); };
@@ -548,41 +554,67 @@ function wordList(field, id, get, set) {
   return box;
 }
 
-// ---------------------------------------------------------------- network rules, to read
+// ---------------------------------------------------------------- rules, to read
 
 /** The lists of rules that are open to be changed. The others are there to be read. */
 const editing = new Set();
-/** What sbx said each rule does, by who reads it, its list and its text. */
+/** What sbx said each rule does, by its list, what the list is read by, and its text. */
 let toldRules = new Map();
 
-const isRuleList = (field) => field.rule === "egress" && ["allow", "deny", "mute"].includes(field.key);
+const isRuleList = (field) => field.rule !== undefined;
+
+/** What decides how the rules of a list are read, besides their text. */
+function readBy(field, table, path) {
+  const { kind, name } = route.scope;
+  if (field.rule === "network") {
+    return ["app", "here"].includes(kind) ? { app: name } : { shared: kind === "bundle" || path[0] === "apps" };
+  }
+  if (field.rule === "programs") {
+    const slot = childSlot(table, "mode");
+    if (slot.get() !== undefined) return { mode: String(slot.get()) };
+    const choice = catalogue.types.ProcTable.fields.find((held) => held.key === "mode");
+    const rest = inherited(choice, slot, [...path.slice(0, -1), "mode"]);
+    return rest.passing ? {} : { mode: rest.value };
+  }
+  return {};
+}
 
 /** What each of `rules` does, asked of sbx in one call for those it has not said yet. */
-async function tellRules(who, list, rules) {
+async function tellRules(field, by, rules) {
   // An answer that comes once the page is drawn anew speaks of the files as they were before.
   const known = toldRules;
-  const key = (rule) => JSON.stringify([who, list, rule]);
+  const key = (rule) => JSON.stringify([field.rule, field.key, by, rule]);
   const missing = [...new Set(rules)].filter((rule) => !known.has(key(rule)));
   if (missing.length) {
-    const { rules: said } = await call("rules", { project, list, ...who, rules: missing });
+    const { rules: said } = await call("rules", { project, about: field.rule, list: field.key, ...by, rules: missing });
     missing.forEach((rule, i) => known.set(key(rule), said[i]));
   }
   return rules.map((rule) => known.get(key(rule)));
 }
 
-/** A list of network rules, one line each, that opens on what the rule does. */
-function ruleList(field, rules, path) {
-  const { kind, name } = route.scope;
-  const who = ["app", "here"].includes(kind) ? { app: name } : { shared: kind === "bundle" || path[0] === "apps" };
+/**
+ * A list of rules, one line each, that opens on what the rule does. `tell` says it anew, on the
+ * lines as they stand, once what the rules are read by has changed.
+ */
+function ruleList(field, rules, by) {
   const rows = rules.map((rule) => {
     const gist = h("span", { class: "gist" });
     const inside = h("div", { class: "inside" }, h("p", { class: "hint" }, "Reading the rule…"));
     return { gist, inside, line: h("li", {}, h("details", {}, h("summary", {}, h("code", {}, String(rule)), gist), inside)) };
   });
-  tellRules(who, field.key, rules.map(String)).then(
-    (said) => rows.forEach((row, i) => { drawGist(row.gist, said[i]); row.inside.replaceChildren(...drawFacts(said[i])); }),
-    (e) => rows.forEach((row) => row.inside.replaceChildren(h("p", { class: "hint" }, `What this rule does could not be read: ${e.message}`))));
-  return h("ul", { class: "rules", "aria-label": field.label }, rows.map((row) => row.line));
+  let asked;
+  const tell = () => {
+    const under = by();
+    const turn = JSON.stringify(under);
+    if (turn === asked) return;
+    asked = turn;
+    const draw = (each) => { if (turn === asked) rows.forEach(each); };
+    tellRules(field, under, rules.map(String)).then(
+      (said) => draw((row, i) => { drawGist(row.gist, said[i]); row.inside.replaceChildren(...drawFacts(said[i])); }),
+      (e) => draw((row) => row.inside.replaceChildren(h("p", { class: "hint" }, `What this rule does could not be read: ${e.message}`))));
+  };
+  tell();
+  return { list: h("ul", { class: "rules", "aria-label": field.label }, rows.map((row) => row.line)), tell };
 }
 
 function drawGist(gist, told) {
