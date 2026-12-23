@@ -225,12 +225,13 @@ hooks directory or hooks, or stopped rebase's todo list changed during the sessi
 appeared then, and a `.git` file that was repointed. It compares ctimes, which the cage cannot
 set back, against a file it created at the project's root at launch, so the time is the file
 system's own, a network server's included. Working in such a repository, committing or running
-`git status` there, changes none of these and is not named. What a repository's configuration
-names elsewhere, an included file or a `core.hooksPath` outside its git directory, is not
-followed.
+`git status` there, changes none of these and is not named. Neither is a repository the cage
+moves as it is, whose files keep their ctimes. What a repository's configuration names
+elsewhere, an included file or a `core.hooksPath` outside its git directory, is not followed.
 
-The walk stops after 250,000 directories or 3 seconds, and says so: a launch from your home
-directory reaches that bound. It skips a directory tagged as a cache before the session, by the
+The walk goes below a bare repository too, and stops at a `.git`. It ends after 250,000
+directories or 3 seconds, and says so: a launch from your home directory reaches that bound. It
+says as well when it could not list a directory whose permissions the cage took away. It skips a directory tagged as a cache before the session, by the
 `CACHEDIR.TAG` of the Cache Directory Tagging convention (cargo's `target/`, pytest's and
 ruff's caches), which keeps a Rust project's walk to a few tens of milliseconds; a tag the cage
 writes during the session is not honored, and a repository placed inside a directory tagged

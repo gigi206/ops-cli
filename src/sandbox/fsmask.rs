@@ -3097,16 +3097,22 @@ const NESTED_FILES_SHOWN: usize = 4;
 /// launch holds none of its files: holding them would take a scan of the whole tree and a few
 /// mounts per repository at every launch, and a launch from a directory that holds many
 /// repositories would reach the mount ceiling. So the end of a session looks instead: it walks the
-/// project, without following a link or descending into a git directory, and names each repository
+/// project, without following a link or descending into a `.git`, and names each repository
 /// whose configuration, hooks, or the other files git reads there to find a program
 /// ([`NESTED_WATCHED`]), changed during the session, a planted one included, since planting writes
 /// them.
+///
+/// A bare repository is walked like any other directory: its shape is three names the cage can
+/// give to a directory of the project, and git run further down reads the repository there. A
+/// directory that cannot be listed is counted, and the count said, when git can still run inside
+/// it or when the cage may have closed it during the session: a repository in it is not found.
 ///
 /// Changed means a ctime at or after the one a file created at launch in the project's root got:
 /// the cage cannot write a file without moving its ctime forward, nor move it back, and the time
 /// comes from the file system that holds the project, which on a network file system is the
 /// server's rather than the host's ([`file_system_now`]). The git directory itself is not
-/// compared, since every `git status` there rewrites its index. A `.git` file is compared, and so
+/// compared, since every `git status` there rewrites its index: a repository the cage moves as it
+/// is, its files keeping their ctimes, is not named. A `.git` file is compared, and so
 /// is the repository it names where the cage writes it. What a repository's configuration names
 /// elsewhere, an included file or a `core.hooksPath` outside its git directory, is not followed.
 ///
@@ -3140,6 +3146,17 @@ impl NestedWatch {
             .is_ok_and(|meta| (meta.ctime(), meta.ctime_nsec()) >= self.since)
     }
 
+    /// Whether `dir`, which cannot be entered, may have been closed by the cage during the session:
+    /// it changed then, and belongs to the user the cage runs as, the only one whose directories
+    /// it can close. What was put in it is read again once the user opens it.
+    fn closed_since(&self, dir: &Path) -> bool {
+        // SAFETY: `geteuid` takes no argument and cannot fail.
+        let user = unsafe { libc::geteuid() };
+        !enterable(dir)
+            && self.changed(dir)
+            && std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.uid() == user)
+    }
+
     /// Whether `dir` is tagged as a cache by a `CACHEDIR.TAG` that was there before the session.
     fn tagged_cache(&self, dir: &Path) -> bool {
         let tag = dir.join("CACHEDIR.TAG");
@@ -3160,16 +3177,22 @@ impl NestedWatch {
     }
 
     /// The files of the git directory `git_dir` that changed during the session
-    /// ([`NESTED_WATCHED`]), and whether its hooks directory held more entries than were compared.
+    /// ([`NESTED_WATCHED`]), the directory itself where it was closed then, and whether its hooks directory held entries that were not compared:
+    /// more than [`NESTED_HOOKS_MAX`], or all of them where it cannot be listed, which does not
+    /// keep git from running a hook by its name.
     fn changed_files(&self, git_dir: &Path, out: &mut Vec<PathBuf>) -> bool {
+        if self.closed_since(git_dir) {
+            out.push(git_dir.to_path_buf());
+        }
         out.extend(
             NESTED_WATCHED
                 .iter()
                 .map(|name| git_dir.join(name))
                 .filter(|path| self.changed(path)),
         );
-        let Ok(hooks) = std::fs::read_dir(git_dir.join("hooks")) else {
-            return false;
+        let hooks = git_dir.join("hooks");
+        let Ok(hooks) = std::fs::read_dir(&hooks) else {
+            return enterable(&hooks);
         };
         let mut read = 0;
         for entry in hooks {
@@ -3216,6 +3239,7 @@ impl NestedWatch {
     /// longer than [`NESTED_TIME`].
     fn findings(&self, covered: &BTreeSet<PathBuf>, max_dirs: usize) -> Vec<String> {
         let mut found: Vec<(PathBuf, Vec<PathBuf>, bool)> = Vec::new();
+        let mut unlisted: Vec<PathBuf> = Vec::new();
         let mut dirs = vec![self.root.clone()];
         let mut walked = 0;
         let mut stopped = false;
@@ -3227,6 +3251,9 @@ impl NestedWatch {
             }
             walked += 1;
             let Ok(listing) = std::fs::read_dir(&dir) else {
+                if enterable(&dir) || self.closed_since(&dir) {
+                    unlisted.push(dir);
+                }
                 continue;
             };
             let entries: Vec<(std::ffi::OsString, std::fs::FileType)> = listing
@@ -3242,26 +3269,25 @@ impl NestedWatch {
             if dir != self.root {
                 let mut changed = Vec::new();
                 let mut more = false;
-                let mut bare = false;
                 if let Some(kind) = named(".git") {
                     let dot_git = dir.join(".git");
                     if !covered.contains(&dot_git) {
                         more = self.changed_at(&dot_git, kind, &mut changed);
                     }
                 } else if repository_shape(|name| named(name).is_some()) {
-                    bare = true;
                     more = self.changed_files(&dir, &mut changed);
-                    if named("commondir").is_some()
-                        && let Some(common) = self.common_dir_of(&dir)
-                    {
-                        more |= self.changed_files(&common, &mut changed);
+                    match named("commondir").and_then(|_| self.common_dir_of(&dir)) {
+                        // The `commondir` git writes for a linked worktree of the bare repository
+                        // above, which the walk looks at as a directory of its own.
+                        Some(common) if linked_to_bare(&dir, &common) => {
+                            changed.retain(|path| *path != dir.join("commondir"));
+                        }
+                        Some(common) => more |= self.changed_files(&common, &mut changed),
+                        None => {}
                     }
                 }
                 if !changed.is_empty() || more {
                     found.push((dir.clone(), changed, more));
-                }
-                if bare {
-                    continue;
                 }
             }
             dirs.extend(
@@ -3285,7 +3311,7 @@ impl NestedWatch {
                     shown.push(format!("{} more", changed.len() - NESTED_FILES_SHOWN));
                 }
                 if *more {
-                    shown.push("a hooks directory with more entries than sbx compares".to_string());
+                    shown.push("a hooks directory sbx cannot compare in full".to_string());
                 }
                 format!(
                     "`{}` holds a repository whose files git reads for a program changed during \
@@ -3306,6 +3332,19 @@ impl NestedWatch {
                 self.root.display()
             ));
         }
+        unlisted.sort();
+        if let Some(first) = unlisted.first() {
+            let others = match unlisted.len() - 1 {
+                0 => String::new(),
+                more => format!(" and {more} more below `{}`", self.root.display()),
+            };
+            out.push(format!(
+                "`{}`{others} cannot be listed, and the cage could write inside: a repository it \
+                 planted or changed there is not named. Make it readable (`chmod u+rx`) and check \
+                 what it holds before running git there",
+                first.display()
+            ));
+        }
         if stopped {
             out.push(format!(
                 "the look for repositories below `{}` stopped after {walked} directories, at its \
@@ -3318,6 +3357,19 @@ impl NestedWatch {
         }
         out.iter().map(|m| visible(m)).collect()
     }
+}
+
+/// Whether a path below `dir` can be reached by its name, which takes the permission to search the
+/// directory and not the one to list it.
+fn enterable(dir: &Path) -> bool {
+    std::fs::metadata(dir.join(".")).is_ok()
+}
+
+/// Whether `dir`, whose `commondir` names `common`, is the directory git keeps for a linked
+/// worktree of the bare repository `common`: `<common>/worktrees/<name>`.
+fn linked_to_bare(dir: &Path, common: &Path) -> bool {
+    let there = |name: &str| std::fs::symlink_metadata(common.join(name)).is_ok();
+    dir.parent() == Some(&common.join("worktrees")) && !there(".git") && repository_shape(there)
 }
 
 /// The time of the file system that holds `dir`, as seconds and nanoseconds: the ctime a file
@@ -8524,6 +8576,180 @@ mod tests {
                 .iter()
                 .any(|f| f.contains("stopped after 1 directories")),
             "{stopped:#?}"
+        );
+    }
+
+    /// Three names give a directory of the project the shape of a bare repository, and git run
+    /// further down reads the repository it finds there: one below such a directory is named, in
+    /// its `objects` and `refs` as elsewhere. A real bare repository is not named for the work done
+    /// in its linked worktree, a worktree added during the session is named once, by its own
+    /// directory, and a change to the configuration they share is named once too.
+    #[test]
+    fn the_git_watch_looks_below_what_has_the_shape_of_a_bare_repository() {
+        let tmp = TmpDir::new();
+        let Some((root, git)) = git_project(&tmp) else {
+            skip_incapable!("skipping the watch below a bare shape: no git on this host");
+            return;
+        };
+        let bare = root.join("b.git");
+        let linked = root.join("linked");
+        let in_bare = |args: &[&OsStr]| {
+            crate::testutil::git()
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+                .arg(&bare)
+                .args(args)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        std::fs::write(root.join("f"), "f").unwrap();
+        assert!(
+            git(&git_args!["init", "-q", "--bare", bare.as_os_str()])
+                && git(&git_args!["add", "f"])
+                && git(&git_args![
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-q",
+                    "--no-verify",
+                    "-m",
+                    "f"
+                ])
+                && git(&git_args![
+                    "push",
+                    "-q",
+                    "--no-verify",
+                    bare.as_os_str(),
+                    "HEAD:refs/heads/one",
+                    "HEAD:refs/heads/two"
+                ])
+                && in_bare(&git_args![
+                    "worktree",
+                    "add",
+                    "-q",
+                    linked.as_os_str(),
+                    "one"
+                ])
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let watch = GitWatch::start(&root, false, &[], None).expect("a carried repository");
+        std::fs::write(linked.join("f"), "g").unwrap();
+        assert!(
+            crate::testutil::git()
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+                .arg(&linked)
+                .args(["commit", "-q", "--no-verify", "-a", "-m", "g"])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        );
+        assert!(watch.findings().is_empty(), "{:#?}", watch.findings());
+
+        let added = root.join("added");
+        assert!(in_bare(&git_args![
+            "worktree",
+            "add",
+            "-q",
+            added.as_os_str(),
+            "two"
+        ]));
+        let found = watch.findings();
+        assert!(
+            matches!(&found[..], [one] if one.contains(&format!(
+                "`{}` holds a repository",
+                crate::diag::visible_path(&added)
+            ))),
+            "{found:#?}"
+        );
+        append_in_place(&bare.join("config"), "[core]\n\tpager = planted\n");
+        let config = crate::diag::visible_path(&bare.join("config"));
+        let found = watch.findings();
+        assert_eq!(
+            found.iter().filter(|f| f.contains(&config)).count(),
+            1,
+            "{found:#?}"
+        );
+
+        let src = root.join("src");
+        for dir in ["objects", "refs"] {
+            std::fs::create_dir_all(src.join(dir)).unwrap();
+        }
+        std::fs::write(src.join("HEAD"), "").unwrap();
+        for dir in ["app", "objects/app", "refs/app"] {
+            assert!(git_repo_at(&src.join(dir), &[]));
+        }
+        let found = watch.findings();
+        for dir in ["app", "objects/app", "refs/app"] {
+            let at = format!(
+                "`{}` holds a repository",
+                crate::diag::visible_path(&src.join(dir))
+            );
+            assert!(found.iter().any(|f| f.contains(&at)), "{dir}: {found:#?}");
+        }
+    }
+
+    /// A directory that can be entered and not listed hides what is in it from the walk and not
+    /// from git, which opens its files by name: it is counted and said, as is a hooks directory in
+    /// that state. One closed altogether is said when it was closed during the session, a git
+    /// directory included, since the user who opens it again finds what the cage left there; one
+    /// that was closed before is not.
+    #[test]
+    fn the_git_watch_says_which_directories_it_could_not_list() {
+        // SAFETY: `geteuid` takes no argument and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            skip_incapable!("skipping an unlisted directory: root lists every one");
+            return;
+        }
+        let mode = |dir: &Path, bits: u32| {
+            std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(bits))
+                .unwrap();
+        };
+        let tmp = TmpDir::new();
+        let root = project(&tmp).canonicalize().unwrap();
+        for dir in ["open/r", "shut/r", "before/r", "named", "closed"] {
+            if !git_repo_at(&root.join(dir), &[]) {
+                skip_incapable!("skipping an unlisted directory: no git on this host");
+                return;
+            }
+        }
+        let hook = root.join("named/.git/hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\n").unwrap();
+        mode(&root.join("named/.git/hooks"), 0o311);
+        mode(&root.join("before"), 0o000);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let watch = GitWatch::start(&root, false, &[], None).expect("no repository at the root");
+        append_in_place(&hook, "planted\n");
+        for (dir, bits) in [("open", 0o311), ("shut", 0o000), ("closed/.git", 0o000)] {
+            mode(&root.join(dir), bits);
+        }
+        let found = watch.findings();
+        for dir in ["open", "shut", "before", "closed/.git", "named/.git/hooks"] {
+            mode(&root.join(dir), 0o755);
+        }
+        let shown = |dir: &str| crate::diag::visible_path(&root.join(dir));
+        let unlisted: Vec<_> = found
+            .iter()
+            .filter(|f| f.contains("cannot be listed"))
+            .collect();
+        assert!(
+            matches!(&unlisted[..], [one]
+                if one.contains(&format!("`{}` and 1 more", shown("open")))),
+            "{found:#?}"
+        );
+        assert!(
+            found
+                .iter()
+                .any(|f| f.contains(&format!("(`{}`)", shown("closed/.git")))),
+            "{found:#?}"
+        );
+        assert!(
+            !found.iter().any(|f| f.contains(&shown("before"))),
+            "{found:#?}"
+        );
+        assert!(
+            found.iter().any(|f| f.contains(&shown("named"))
+                && f.contains("a hooks directory sbx cannot compare in full")),
+            "{found:#?}"
         );
     }
 
