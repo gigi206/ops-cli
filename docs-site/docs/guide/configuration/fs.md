@@ -228,8 +228,8 @@ subdirectory reads it, and sbx holds none of its files: that would take a walk o
 tree and a few mounts per repository at every launch, and a launch from a directory holding
 many repositories would reach the mount ceiling. Once the cage has exited, sbx walks the project
 instead and names each such repository whose configuration, `config.worktree`, `commondir`,
-hooks directory or hooks, or stopped rebase's todo list changed during the session, or that
-appeared then, and a `.git` file that was repointed. It compares ctimes, which the cage cannot
+hooks directory or hooks, or the todo list or merge strategy of a stopped operation changed
+during the session, or that appeared then, and a `.git` file that was repointed. It compares ctimes, which the cage cannot
 set back, against a file it created at the project's root at launch, so the time is the file
 system's own, a network server's included. Working in such a repository, committing or running
 `git status` there, changes none of these and is not named. Neither is a repository the cage
@@ -325,6 +325,12 @@ during the session once the cage has exited, and every launch warns while it hol
 project's repository, its worktrees and its submodules. Check them with `git rebase
 --edit-todo` before you continue such a rebase outside the cage. A cherry-pick or a revert that
 stops keeps a list of its own, where git refuses any command but its own.
+
+A rebase and a cherry-pick also keep the **merge strategy** they were started with, in
+`.git/rebase-merge/strategy` or `.git/sequencer/opts`, and continuing one runs the program
+`git-merge-<strategy>` for one git does not have, a name with a `/` leading to a file of your work
+tree. sbx names a strategy that is not one of git's the same way: at launch while it is there, and
+once the cage has exited when it was written during the session.
 
 **What this does not close: the hooks a project already has run its code.** The protection
 closes the hooks git would run without a trace: an untracked script in the hooks directory, a

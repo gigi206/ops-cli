@@ -1201,6 +1201,28 @@ fn repo_carrier(
             ))),
             Ok(_) => {}
         }
+        for (file, named) in stopped_strategies(reach, &tree.dir) {
+            warnings.push(visible(&match named {
+                Ok(named) => format!(
+                    "`{}` names `{}`, a merge strategy that is not git's, for a stopped rebase \
+                     or cherry-pick: `--continue` runs it on your host as the program \
+                     `git-merge-<strategy>`, and the cage writes the file. Check it before you \
+                     continue that operation outside the cage",
+                    file.display(),
+                    named
+                        .first()
+                        .map(|name| shown_line(name))
+                        .unwrap_or_default()
+                ),
+                Err(e) => format!(
+                    "`{}` cannot be read ({e}): it names the merge strategy of a stopped rebase \
+                     or cherry-pick, which `--continue` runs on your host as a program \
+                     when it is not git's. Check it before you continue that operation outside \
+                     the cage",
+                    file.display()
+                ),
+            }));
+        }
     }
     carried
 }
@@ -1277,6 +1299,105 @@ fn rebase_exec_lines(reach: &Reach, git_dir: &Path) -> io::Result<Option<BTreeSe
             .map(<[u8]>::to_vec)
             .collect(),
     ))
+}
+
+/// The files a stopped operation keeps its merge strategy in, in the git directory of the work tree
+/// it runs in: a rebase's alone in its file, a cherry-pick's among other options.
+const STOPPED_STRATEGIES: [&str; 2] = ["rebase-merge/strategy", "sequencer/opts"];
+
+/// The merge strategies git has. Any other name is a program of the user's.
+const GIT_STRATEGIES: [&[u8]; 6] = [
+    b"ort",
+    b"recursive",
+    b"resolve",
+    b"octopus",
+    b"ours",
+    b"subtree",
+];
+
+/// The merge strategies that are none of git's in the files of an operation stopped in the git
+/// directory `git_dir`, where the cage writes them ([`Reach`]), each file that names one with what
+/// it names, or with the error when it cannot be read in full.
+///
+/// A rebase or a cherry-pick that goes on (`--continue`) merges with the strategy it was started
+/// with, read back from that file, and git runs `git-merge-<strategy>` for one it does not have; a
+/// revert keeps its options in the same file and never merges with another strategy than git's own,
+/// so one named there is reported although nothing runs it. A name with a `/` makes that a path,
+/// read from the top of the work tree: a program the cage wrote, run on the host by whoever
+/// continues. git writes the files at each step of an
+/// operation run in the cage, so they are read rather than held, as the todo list is
+/// ([`rebase_exec_lines`]).
+///
+/// `sequencer/opts` has the syntax of a configuration file. It is not parsed: each `strategy` in it
+/// whose line does not end with one of git's names, spelled plainly, counts, so that whatever git
+/// makes of a quote, an escape or a line that goes on, it reads none that was passed over.
+fn stopped_strategies(
+    reach: &Reach,
+    git_dir: &Path,
+) -> Vec<(PathBuf, io::Result<BTreeSet<Vec<u8>>>)> {
+    let mut found = Vec::new();
+    for name in STOPPED_STRATEGIES {
+        let file = git_dir.join(name);
+        if !reach.holds(&file) {
+            continue;
+        }
+        let body = match super::inspect::read_cage_file(&file, REBASE_TODO_MAX) {
+            Ok(Some(body)) => body,
+            Ok(None) => continue,
+            Err(e) => {
+                found.push((file, Err(e)));
+                continue;
+            }
+        };
+        let named: BTreeSet<Vec<u8>> = if name == STOPPED_STRATEGIES[0] {
+            let line = body.strip_suffix(b"\n").unwrap_or(&body);
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            BTreeSet::from([line.to_vec()])
+        } else {
+            body.split(|&b| b == b'\n')
+                .filter_map(strategy_option)
+                .collect()
+        };
+        let named: BTreeSet<Vec<u8>> = named
+            .into_iter()
+            .filter(|name| !GIT_STRATEGIES.contains(&name.as_slice()))
+            .collect();
+        if !named.is_empty() {
+            found.push((file, Ok(named)));
+        }
+    }
+    found
+}
+
+/// What the `line` of a `sequencer/opts` sets `strategy` to, a key git reads in any case, or `None`
+/// when it holds no such key; `strategy-option` is another.
+fn strategy_option(line: &[u8]) -> Option<Vec<u8>> {
+    const KEY: &[u8] = b"strategy";
+    let after = line
+        .windows(KEY.len())
+        .enumerate()
+        .filter(|(_, at)| at.eq_ignore_ascii_case(KEY))
+        .map(|(at, _)| &line[at + KEY.len()..])
+        .find(|after| after.first() != Some(&b'-'))?;
+    let value = git_trimmed(after);
+    Some(git_trimmed(value.strip_prefix(b"=").unwrap_or(value)).to_vec())
+}
+
+/// `text` without the blanks around it, those git takes for blanks and no other: it keeps a form
+/// feed in a value, which then names a program of its own.
+fn git_trimmed(mut text: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t' | b'\r', rest @ ..] | [rest @ .., b' ' | b'\t' | b'\r'] = text {
+        text = rest;
+    }
+    text
+}
+
+/// `text` as a message shows it: read as UTF-8 where it is, and cut to [`REBASE_LINE_SHOWN`].
+fn shown_line(text: &[u8]) -> String {
+    String::from_utf8_lossy(text)
+        .chars()
+        .take(REBASE_LINE_SHOWN)
+        .collect()
 }
 
 /// How deep submodules of submodules are followed; one nested deeper refuses the launch.
@@ -3161,7 +3282,8 @@ fn work_tree_listed(read: io::Result<Option<PathBuf>>) -> io::Result<Option<Path
 /// the launch carried and of each submodule's repository: git rewrites it at each step, so it
 /// cannot be held, and an `exec` line written in it during the session runs on the host at `git
 /// rebase --continue` ([`rebase_exec_lines`]). The lines there at launch are noted, and the ones
-/// that were not are named.
+/// that were not are named. So is the merge strategy of a stopped operation
+/// ([`stopped_strategies`]).
 ///
 /// A project with no repository at its root at launch, a directory of a larger repository or one
 /// not yet under version control, has no git file to hold, and the cage can make it one: a `.git`,
@@ -3256,13 +3378,16 @@ fn absent_findings(root: &Path) -> Vec<String> {
 /// The files of a repository's git directory that name a program git runs, or where git finds
 /// them, and that the end of a session compares against the launch below the project's root
 /// ([`NestedWatch`]): the configuration, the files git reads beside it, the hooks directory, whose
-/// entries are compared too, and a stopped rebase's todo list.
-const NESTED_WATCHED: [&str; 5] = [
+/// entries are compared too, a stopped rebase's todo list, and the files that keep the merge
+/// strategy of a stopped operation.
+const NESTED_WATCHED: [&str; 7] = [
     "config",
     "config.worktree",
     "commondir",
     "hooks",
     REBASE_TODO,
+    STOPPED_STRATEGIES[0],
+    STOPPED_STRATEGIES[1],
 ];
 
 /// How many directories the end of a session looks through below the project's root for
@@ -3378,9 +3503,9 @@ impl NestedWatch {
     }
 
     /// The files of the git directory `git_dir` that changed during the session
-    /// ([`NESTED_WATCHED`]), the directory itself where it was closed then, and whether its hooks directory held entries that were not compared:
-    /// more than [`NESTED_HOOKS_MAX`], or all of them where it cannot be listed, which does not
-    /// keep git from running a hook by its name.
+    /// ([`NESTED_WATCHED`]), the directory itself where it was closed then, and whether its hooks
+    /// directory held entries that were not compared: more than [`NESTED_HOOKS_MAX`], or all of
+    /// them where it cannot be listed, which does not keep git from running a hook by its name.
     fn changed_files(&self, git_dir: &Path, out: &mut Vec<PathBuf>) -> bool {
         if self.closed_since(git_dir) {
             out.push(git_dir.to_path_buf());
@@ -3643,6 +3768,9 @@ pub(crate) struct RepoWatch {
     submodules: GitlinkScan,
     /// The `exec` lines of each stopped rebase's todo list at launch, by git directory.
     rebases: BTreeMap<PathBuf, BTreeSet<Vec<u8>>>,
+    /// The merge strategies that are none of git's, named for a stopped operation at launch, by
+    /// the file that names them ([`stopped_strategies`]).
+    strategies: BTreeMap<PathBuf, BTreeSet<Vec<u8>>>,
 }
 
 impl RepoWatch {
@@ -3659,6 +3787,10 @@ impl RepoWatch {
                 Some((dir.clone(), lines))
             })
             .collect();
+        let strategies = Self::git_dirs(&trees, &submodules)
+            .flat_map(|dir| stopped_strategies(&reach, dir))
+            .filter_map(|(file, named)| Some((file, named.ok()?)))
+            .collect();
         RepoWatch {
             reach,
             repo,
@@ -3666,6 +3798,7 @@ impl RepoWatch {
             configs,
             submodules,
             rebases,
+            strategies,
         }
     }
 
@@ -3705,10 +3838,7 @@ impl RepoWatch {
             let Some(first) = added.first() else {
                 continue;
             };
-            let first: String = String::from_utf8_lossy(first)
-                .chars()
-                .take(REBASE_LINE_SHOWN)
-                .collect();
+            let first = shown_line(first);
             out.push(format!(
                 "`{}` holds {} `exec` line{} written during the session, which `git rebase \
                  --continue` runs on your host, the first `{first}`: check them (`git rebase \
@@ -3716,6 +3846,44 @@ impl RepoWatch {
                 todo.display(),
                 added.len(),
                 if added.len() == 1 { "" } else { "s" }
+            ));
+        }
+        out
+    }
+
+    /// One finding for each file of a stopped operation that names a merge strategy none of git's
+    /// it did not name at launch ([`stopped_strategies`]), or that cannot be read after the
+    /// session, in the same repositories.
+    fn strategy_findings(&self, now: &GitlinkScan) -> Vec<String> {
+        let none = BTreeSet::new();
+        let mut out = Vec::new();
+        for (file, named) in
+            Self::git_dirs(&self.trees, now).flat_map(|dir| stopped_strategies(&self.reach, dir))
+        {
+            let named = match named {
+                Ok(named) => named,
+                Err(e) => {
+                    out.push(format!(
+                        "`{}` cannot be read after the session ({e}): it names the merge strategy \
+                         of a stopped rebase or cherry-pick, which `--continue` runs on \
+                         your host as a program when it is not git's. Check it before you continue \
+                         that operation outside the cage",
+                        file.display()
+                    ));
+                    continue;
+                }
+            };
+            let before = self.strategies.get(&file).unwrap_or(&none);
+            let Some(first) = named.difference(before).next() else {
+                continue;
+            };
+            out.push(format!(
+                "`{}` names `{}`, a merge strategy that is not git's, written during the session \
+                 for a stopped rebase or cherry-pick: `--continue` runs it on your host as \
+                 the program `git-merge-<strategy>`. Check it before you continue that operation \
+                 outside the cage",
+                file.display(),
+                shown_line(first)
             ));
         }
         out
@@ -3787,6 +3955,7 @@ impl RepoWatch {
             ));
         }
         out.extend(self.rebase_findings(&now));
+        out.extend(self.strategy_findings(&now));
         if now.more && !self.submodules.more {
             out.push(format!(
                 "`{}` names more submodules after the session than sbx follows: check them from a \
@@ -8701,6 +8870,108 @@ mod tests {
         );
     }
 
+    /// A stopped operation goes on with the merge strategy its file names, and git runs a program for
+    /// one it does not have. The launch and the end of the session name such a strategy, for a
+    /// rebase and for a cherry-pick, in the project's repository and in a submodule's; git's own
+    /// are passed over, and one there at launch is not named again at the end.
+    #[test]
+    fn the_merge_strategy_of_a_stopped_operation_is_named_when_it_is_not_gits() {
+        let tmp = TmpDir::new();
+        let Some((root, git)) = git_project(&tmp) else {
+            skip_incapable!("skipping a stopped operation: no git on this host");
+            return;
+        };
+        let root = root.canonicalize().unwrap();
+        assert!(git_repo_at(&root.join("emb"), &[]) && git(&git_args!["add", "emb"]));
+        let write = |file: &str, body: &str| {
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, body).unwrap();
+        };
+        let opts = |strategy: &str| {
+            format!("[options]\n\tstrategy = {strategy}\n\tstrategy-option = theirs\n")
+        };
+        let warned = |file: &str| {
+            let e = expand(&root, &FsPolicy::default(), &[], None);
+            assert!(e.refused.is_none(), "{:?}", e.refused);
+            e.warnings
+                .iter()
+                .any(|w| w.contains(&format!("{file}` names")))
+        };
+        let files = [
+            (".git/rebase-merge/strategy", "ort\n", "x/../run\n"),
+            (".git/sequencer/opts", &opts("resolve"), &opts("x/../run")),
+            ("emb/.git/rebase-merge/strategy", "ours\n", "x/../run\n"),
+        ];
+        for (file, gits, other) in files {
+            write(file, gits);
+            assert!(!warned(file), "{file}: git's own");
+            write(file, other);
+            assert!(warned(file), "{file}");
+        }
+        let watch = GitWatch::start(&root, false, &[], None).expect("a carried repository");
+        assert!(watch.findings().is_empty(), "{:#?}", watch.findings());
+        for (file, _, other) in files {
+            write(file, &other.replace("run", "late"));
+            let found = watch.findings();
+            assert!(
+                found
+                    .iter()
+                    .any(|f| f.contains(&format!("{file}` names")) && f.contains("late")),
+                "{file}: {found:#?}"
+            );
+            write(file, other);
+        }
+    }
+
+    /// Whatever git makes of a `sequencer/opts`, a strategy it reads there that is not one of its own
+    /// is named, and one it writes itself is not.
+    #[test]
+    fn a_strategy_git_reads_in_the_options_of_a_cherry_pick_is_never_passed_over() {
+        let tmp = TmpDir::new();
+        let Some((root, _git)) = git_project(&tmp) else {
+            skip_incapable!("skipping a cherry-pick's options: no git on this host");
+            return;
+        };
+        let root = root.canonicalize().unwrap();
+        let reach = Reach::of(&root, &[], None);
+        let file = root.join(".git/sequencer/opts");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        for (body, named) in [
+            ("[options]\n\tstrategy = ort\n", false),
+            ("[options]\r\n\tstrategy = ort\r\n", false),
+            ("[options]\n\tstrategy-option = patience\n", false),
+            ("[options]\n\tedit = true\n", false),
+            ("[options]\n\tstrategy = ort\x0c\n", true),
+            ("[options]\n\tstrategy = x/run\n", true),
+            ("[OPTIONS]\nSTRATEGY=x/run", true),
+            ("[options] strategy = x/run\n", true),
+            ("[options]\n\tstrategy = ort\n\tstrategy = x/run\n", true),
+            ("[options]\n\tstrategy = x/\"run\"\n", true),
+            ("[options]\n\tstrategy = x/\\\nort\n", true),
+            ("[options]\n\tstrategy = ort\\\n/run\n", true),
+            ("[options]\n\tstrategy = \"ort/run\" ; ort\n", true),
+            ("[strategy-option]\n[options] strategy = x/run\n", true),
+            (
+                "[options]\n\tstrategy-option = strategy = ort\n\tstrategy = x/run\n",
+                true,
+            ),
+        ] {
+            std::fs::write(&file, body).unwrap();
+            let asked = crate::testutil::git()
+                .args(["config", "--file"])
+                .arg(&file)
+                .args(["-z", "--get", "options.strategy"])
+                .output()
+                .unwrap();
+            let read = asked.stdout.strip_suffix(b"\0");
+            let program = read.is_some_and(|read| !GIT_STRATEGIES.contains(&read));
+            assert_eq!(program, named, "what git reads in {body:?}: {asked:?}");
+            let found = stopped_strategies(&reach, &root.join(".git"));
+            assert_eq!(!found.is_empty(), named, "{body:?}: {found:?}");
+        }
+    }
+
     /// An `exec` line written during the session that differs from one there at launch only in bytes
     /// that are not UTF-8 is still a line that was not there: it is named, not taken for the old one.
     #[test]
@@ -8934,6 +9205,42 @@ mod tests {
         let y = holds("untracked/y").unwrap();
         assert!(y.contains("untracked/y/.git/hooks/pre-commit`"), "{y}");
         assert!(holds("pointed").unwrap().contains("pointed/.git`"));
+    }
+
+    /// What a stopped operation runs when it goes on is kept in files of the git directory: a
+    /// repository below the root in which one of them was written during the session is named with
+    /// that file, and one whose operation was stopped before is not.
+    #[test]
+    fn the_git_watch_names_what_a_stopped_operation_below_the_root_would_run() {
+        let tmp = TmpDir::new();
+        let root = project(&tmp).canonicalize().unwrap();
+        let kept = [
+            ("todo", "rebase-merge/git-rebase-todo"),
+            ("rebase", "rebase-merge/strategy"),
+            ("pick", "sequencer/opts"),
+        ];
+        for (dir, file) in kept {
+            if !git_repo_at(&root.join(dir), &[]) {
+                skip_incapable!("skipping the stopped operations below a root: no git here");
+                return;
+            }
+            let file = root.join(dir).join(".git").join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let watch = GitWatch::start(&root, false, &[], None).expect("no repository at the root");
+        assert!(watch.findings().is_empty(), "{:#?}", watch.findings());
+        for (dir, file) in kept {
+            let path = root.join(dir).join(".git").join(file);
+            append_in_place(&path, "x/run\n");
+            let found = watch.findings();
+            let named = format!("`{}`", crate::diag::visible_path(&path));
+            assert!(
+                found.iter().any(|f| f.contains(&named)),
+                "{file}: {found:#?}"
+            );
+        }
     }
 
     /// A project with no repository at its root, a directory that holds repositories, has each of
