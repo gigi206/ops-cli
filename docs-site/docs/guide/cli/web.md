@@ -1,5 +1,5 @@
 ---
-description: "The configuration, the sessions and the requests that wait for an answer, from a browser on this machine."
+description: "The configuration, the upgrades, the sessions and the requests that wait for an answer, from a browser on this machine."
 ---
 
 # `sbx web`
@@ -214,8 +214,8 @@ did not start.
   full-screen interface, is started from a terminal, without `--detach`.
 - It gets the environment `sbx web` was run in, which is where a credential such as
   `env://GITHUB_TOKEN` is looked for.
-- The console starts one session at a time, and a start under way cannot be cancelled. If one never
-  ends, run `sbx web` again to start another.
+- The console starts one session at a time, and none while an [upgrade](#upgrades) is under way. A
+  start under way cannot be cancelled. If one never ends, run `sbx web` again to start another.
 - One-shot [overrides](../configuration/overrides) and the learning options are used from the terminal.
 
 ### Activity
@@ -252,6 +252,32 @@ writes again, such as a progress bar, is shown as it was written last. The scree
 program does not read well this way: [`sbx session logs`](session#logs) replays it in a terminal,
 with every byte as it was printed, and still reads the output of a session that has ended.
 
+## Upgrades
+
+**Upgrades** runs [`sbx upgrade`](upgrade) for the project of the top bar: for the project and its
+apps, or for one app, which also has **Upgrade it** on its own page. **Everything** is the default,
+and each [target](upgrade) of the command but `self` can be chosen alone. One that selects no work
+for an app is off for it. The page shows the `sbx` command it runs.
+
+**Check what would move** is [`--dry-run`](upgrade#checking-before-rolling): it reports what an
+upgrade would do and installs nothing. **Upgrade**, under that report, then runs the same one for
+real. Each source is asked again then, so what moves can differ from the report.
+
+The page shows what the command says as it goes, and tells how it ended. When a part of it failed,
+what the others moved stays moved, and **Upgrade again** retries. What a package manager or an
+install step prints in a sandbox shows once that part has ended. You can leave the page meanwhile:
+the menu says that an upgrade is under way, then that it has ended, until you close its report.
+
+**Stop it** asks the command to end, and kills it if it is still there after 10 seconds. Everything
+it started ends with it. What had moved by then stays moved, and the next upgrade does the rest. An
+install step that is cut short leaves what it had written: upgrade that app again to run it through.
+
+- Upgrading one app runs its [install step](../configuration/bundles#the-install-step) whatever its
+  guard says, which downloads the app again.
+- The console runs one upgrade at a time, and none while a session is being started. An upgrade goes
+  on when the console stops, and the report is then lost.
+- `sbx` itself is upgraded from a terminal, with [`sbx upgrade self`](upgrade#upgrading-sbx-itself).
+
 ## Who can reach it
 
 A loopback port is open to every program of the machine, so the console checks each request:
@@ -262,8 +288,8 @@ A loopback port is open to every program of the machine, so the console checks e
 - The console answers at the exact address it printed, and to calls made by its own page, so a site
   open in the same browser cannot use it.
 
-Whoever has that session can change your configuration, approve a project and start a command in a
-sandbox, as you can from a terminal.
+Whoever has that session can change your configuration, approve a project, start a command in a
+sandbox and run an upgrade, as you can from a terminal.
 
 The page loads nothing from the network. A program that already runs as you, outside a sandbox, can
 write your configuration or answer a request without the console, and the console does not protect
@@ -279,5 +305,6 @@ user, root included, is refused.
   same answers and the same sessions, from the terminal.
 - [Run an agent in the background](../how-to/background-agent): the same, from the terminal.
 - [`sbx logs`](logs): what a session does, live or after it ended, from the terminal.
+- [Upgrading toolchains](../housekeeping/upgrade): what each kind of package does on an upgrade.
 - [`sbx trust`](trust) and [the trust gate](../concepts/trust): what approving a project means.
 - [Configuration overview](../configuration/): the layers, and every field.

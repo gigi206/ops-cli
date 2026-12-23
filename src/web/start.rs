@@ -14,7 +14,7 @@ use serde_json::{Value as Json, json};
 
 use super::api::{Answer, project_dir};
 use super::http::Response;
-use super::runs::{Asked, Ended, Runs, Seen};
+use super::runs::{Asked, Ended, Kind, Runs, Seen};
 use super::{live, output};
 use crate::cli::app::detached_launch;
 use crate::cli::session::last_header_at;
@@ -52,8 +52,9 @@ pub(super) fn start(runs: &Runs, args: &Start) -> Answer {
     }
     let named = args.app.iter().chain(&args.words).cloned();
     let id = runs.run(Asked {
+        kind: Kind::Launch,
         project,
-        app: args.app.clone(),
+        of: json!({ "app": args.app }),
         what: diag::visible(&display_argv(&named.collect::<Vec<_>>())),
         args: detached_launch(args.app.as_deref(), &args.words, args.observe),
     })?;
@@ -62,8 +63,8 @@ pub(super) fn start(runs: &Runs, args: &Start) -> Answer {
 
 /// How the last launch goes: what it said past what the page has, and what came of it.
 pub(super) fn progress(data_dir: &Path, runs: &Runs, args: &Seen) -> Answer {
-    let Some(launch) = runs.last() else {
-        return Ok(json!({ "launch": null }));
+    let Some(launch) = runs.last(Kind::Launch) else {
+        return Ok(json!({ "run": null }));
     };
     launch.progress(args, |ended| match ended {
         None => Ok(json!({ "state": "starting" })),
@@ -74,7 +75,7 @@ pub(super) fn progress(data_dir: &Path, runs: &Runs, args: &Seen) -> Answer {
 /// The last launch in a word, for the page that lists the sessions: one that is under way or failed
 /// is not among them.
 pub(super) fn last(runs: &Runs) -> Json {
-    runs.last().map_or(Json::Null, |launch| {
+    runs.last(Kind::Launch).map_or(Json::Null, |launch| {
         let state = match launch.ended() {
             None => "starting",
             Some(Ended { session: None, .. }) => "failed",
@@ -128,50 +129,15 @@ fn printed(data_dir: &Path, pid: u32, launched: SystemTime) -> Json {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-    use std::time::Instant;
-
-    use super::super::api::{State, call};
     use super::super::runs::WARNINGS_MAX;
+    use super::super::runs::tests::Bench;
     use super::*;
-    use crate::session::{Kind, Registry, Session, SessionRuntime};
-    use crate::testutil::TmpDir;
-
-    /// A project, and a console whose `sbx` is a script of the test: the shell reads the word that
-    /// names the verb as the file to run, and finds it in the project the launch is made from.
-    struct Bench {
-        tmp: TmpDir,
-        state: State,
-    }
+    use crate::session::{self, Registry, Session, SessionRuntime};
 
     impl Bench {
-        fn new(script: &str) -> Self {
-            let tmp = TmpDir::new();
-            std::fs::create_dir_all(tmp.path().join("shop")).unwrap();
-            for verb in ["run", "app"] {
-                std::fs::write(tmp.path().join("shop").join(verb), script).unwrap();
-            }
-            let state = State::starting_with(Some(tmp.path().join("data")), "/bin/sh".into());
-            Bench { tmp, state }
-        }
-
-        fn project(&self) -> PathBuf {
-            self.tmp.path().join("shop").canonicalize().unwrap()
-        }
-
-        fn data(&self) -> PathBuf {
-            self.tmp.path().join("data")
-        }
-
         /// Let the script go past where it waits for the file `name`.
         fn let_go(&self, name: &str) {
             std::fs::write(self.project().join(name), "").unwrap();
-        }
-
-        fn call(&self, name: &str, args: Json) -> (u16, Json) {
-            let answer = call(name, args.to_string().as_bytes(), &self.state).unwrap();
-            let body = serde_json::from_slice(answer.body()).unwrap();
-            (answer.status(), body)
         }
 
         fn start(&self, app: Option<&str>, words: &[&str]) -> (u16, Json) {
@@ -181,22 +147,14 @@ mod tests {
             self.call("start", args)
         }
 
-        /// How the last launch goes, once `ready` says it is where the test wants it.
-        fn once(&self, id: &Json, from: &Json, ready: impl Fn(&Json) -> bool) -> Json {
-            let limit = Instant::now() + Duration::from_secs(30);
-            loop {
-                let (status, answer) = self.call("starting", json!({ "id": id, "from": from }));
-                assert_eq!(status, 200, "{answer}");
-                if ready(&answer) {
-                    return answer;
-                }
-                assert!(Instant::now() < limit, "still {answer}");
-                std::thread::sleep(Duration::from_millis(10));
-            }
+        /// How the last launch goes, read from `from`, once `ready` says it is where the test wants
+        /// it.
+        fn goes(&self, id: &Json, from: &Json, ready: impl Fn(&Json) -> bool) -> Json {
+            self.once("starting", &json!({ "id": id, "from": from }), ready)
         }
 
         fn came(&self, id: &Json, state: &str) -> Json {
-            self.once(id, &json!(0), |now| now["launch"]["came"]["state"] == state)
+            self.goes(id, &json!(0), |now| now["run"]["came"]["state"] == state)
         }
     }
 
@@ -213,20 +171,21 @@ mod tests {
     fn a_launch_is_followed_to_the_session_it_names() {
         let me = std::process::id();
         let bench = Bench::new(&format!("echo one; {}; {}", wait_for("go"), announce(me)));
-        let my = Session::current(bench.project(), Kind::Run, SessionRuntime::Project).unwrap();
+        let my =
+            Session::current(bench.project(), session::Kind::Run, SessionRuntime::Project).unwrap();
         let start = my.start_ticks.to_string();
         Registry::at(&bench.data())
             .register(&my.detached())
             .unwrap();
-        assert_eq!(bench.call("starting", json!({})).1["launch"], Json::Null);
+        assert_eq!(bench.call("starting", json!({})).1["run"], Json::Null);
 
         let (status, begun) = bench.start(None, &["npm", "run", "a b"]);
         assert_eq!(status, 200, "{begun}");
         let id = &begun["id"];
-        let first = bench.once(id, &json!(0), |now| now["text"] != "");
+        let first = bench.goes(id, &json!(0), |now| now["text"] != "");
         assert_eq!(first["text"], "one\n");
-        assert_eq!(first["launch"]["what"], "npm run 'a b'");
-        assert_eq!(first["launch"]["came"], json!({ "state": "starting" }));
+        assert_eq!(first["run"]["what"], "npm run 'a b'");
+        assert_eq!(first["run"]["came"], json!({ "state": "starting" }));
         let (status, refused) = bench.start(None, &["true"]);
         assert_eq!(status, 409, "{refused}");
         let listed = json!({ "what": "npm run 'a b'", "state": "starting" });
@@ -238,7 +197,7 @@ mod tests {
 
         bench.let_go("go");
         let came = json!({ "state": "running", "pid": me, "start": start });
-        let last = bench.once(id, &first["next"], |now| now["launch"]["came"] == came);
+        let last = bench.goes(id, &first["next"], |now| now["run"]["came"] == came);
         assert!(
             last["text"].as_str().unwrap().starts_with("sbx: started"),
             "{last}"
@@ -251,9 +210,9 @@ mod tests {
         );
 
         bench.call("leave", json!({ "id": 99 }));
-        assert_eq!(bench.call("starting", json!({})).1["launch"]["id"], *id);
+        assert_eq!(bench.call("starting", json!({})).1["run"]["id"], *id);
         bench.call("leave", json!({ "id": id }));
-        assert_eq!(bench.call("starting", json!({})).1["launch"], Json::Null);
+        assert_eq!(bench.call("starting", json!({})).1["run"], Json::Null);
     }
 
     /// The command is over when it ends, and not when all it started has let go of its output.
@@ -266,9 +225,9 @@ mod tests {
         ));
         let (_, begun) = bench.start(Some("claude"), &["--detach=no", "-c"]);
         let failed = bench.came(&begun["id"], "failed");
-        assert_eq!(failed["launch"]["app"], "claude");
-        assert_eq!(failed["launch"]["what"], "claude --detach=no -c");
-        assert_eq!(failed["launch"]["came"]["why"], "exit status: 2");
+        assert_eq!(failed["run"]["of"]["app"], "claude");
+        assert_eq!(failed["run"]["what"], "claude --detach=no -c");
+        assert_eq!(failed["run"]["came"]["why"], "exit status: 2");
         assert_eq!(
             bench.call("live", json!({})).1["starting"]["state"],
             "failed"
@@ -287,7 +246,7 @@ mod tests {
         assert_eq!(said[5..], ["cause"]);
 
         bench.let_go("go");
-        bench.once(&begun["id"], &failed["next"], |now| now["text"] == "late\n");
+        bench.goes(&begun["id"], &failed["next"], |now| now["text"] == "late\n");
         let (status, again) = bench.start(None, &["true"]);
         assert_eq!(status, 200, "nothing is under way: {again}");
         assert_ne!(again["id"], begun["id"]);
@@ -304,18 +263,18 @@ mod tests {
         ));
         let (_, begun) = bench.start(None, &["true"]);
         let over = bench.came(&begun["id"], "over");
-        assert_eq!(over["launch"]["came"]["printed"], "bye\n");
+        assert_eq!(over["run"]["came"]["printed"], "bye\n");
 
         // Another session is given the pid, and prints to the same log. What runs in a session can
         // print such a line as well, with a time no clock holds.
-        let pid = over["launch"]["came"]["pid"].as_u64().unwrap();
+        let pid = over["run"]["came"]["pid"].as_u64().unwrap();
         let log = sandbox::detach_log_path(&bench.data(), pid as u32);
         let own = std::fs::read_to_string(&log).unwrap();
         for started in [99_999_999_999, u64::MAX] {
             let another = format!("=== sbx session {pid} started={started} ===\nof another\n");
             std::fs::write(&log, own.clone() + &another).unwrap();
             let over = bench.came(&begun["id"], "over");
-            assert_eq!(over["launch"]["came"]["printed"], Json::Null, "{started}");
+            assert_eq!(over["run"]["came"]["printed"], Json::Null, "{started}");
         }
     }
 
@@ -326,7 +285,7 @@ mod tests {
         let me = std::process::id();
         let bench = Bench::new(&announce(me));
         let of = |project: &Path| {
-            Session::current(project.into(), Kind::Run, SessionRuntime::Project).unwrap()
+            Session::current(project.into(), session::Kind::Run, SessionRuntime::Project).unwrap()
         };
         let elsewhere = of(Path::new("/work/other")).detached();
         for listed in [None, Some(of(&bench.project())), Some(elsewhere)] {
@@ -335,7 +294,7 @@ mod tests {
             }
             let (_, begun) = bench.start(None, &["true"]);
             let unlisted = bench.came(&begun["id"], "unlisted");
-            assert_eq!(unlisted["launch"]["came"]["pid"], me);
+            assert_eq!(unlisted["run"]["came"]["pid"], me);
         }
     }
 
@@ -351,7 +310,7 @@ mod tests {
         let (_, begun) = bench.start(None, &["true"]);
         let unlisted = bench.came(&begun["id"], "unlisted");
         let warned = json!(["`fs` is set aside", "\\x1b[31mred"]);
-        assert_eq!(unlisted["launch"]["warned"], warned);
+        assert_eq!(unlisted["run"]["warned"], warned);
         assert_eq!(unlisted["cut"], true);
     }
 
@@ -360,7 +319,7 @@ mod tests {
         let bench = Bench::new("for i in $(seq 50); do echo \"sbx: warning: $i\"; done; exit 1");
         let (_, begun) = bench.start(None, &["true"]);
         let failed = bench.came(&begun["id"], "failed");
-        let warned = failed["launch"]["warned"].as_array().unwrap();
+        let warned = failed["run"]["warned"].as_array().unwrap();
         assert_eq!(warned.len(), WARNINGS_MAX);
         assert_eq!(warned[0], "1");
     }
@@ -393,7 +352,7 @@ mod tests {
             "project": bench.project().join("gone"), "words": ["true"], "observe": false,
         });
         assert_eq!(bench.call("start", nowhere).0, 422);
-        assert_eq!(bench.call("starting", json!({})).1["launch"], Json::Null);
+        assert_eq!(bench.call("starting", json!({})).1["run"], Json::Null);
         assert!(!bench.project().join("ran").exists());
     }
 }

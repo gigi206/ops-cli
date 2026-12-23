@@ -12,6 +12,7 @@ mod journal;
 mod live;
 mod output;
 mod reconcile;
+mod roll;
 mod rules;
 mod runs;
 mod start;

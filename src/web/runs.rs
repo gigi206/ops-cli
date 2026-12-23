@@ -5,27 +5,31 @@
 //! may fetch and build for minutes, so [`Runs::run`] answers once it is started, and the page asks
 //! how it goes ([`Run::progress`]).
 //!
-//! The console holds one, the last. Another is refused while that one is under way: two first ones
-//! would set up the same store at once. One that has ended is held until the page is done with it
-//! ([`Runs::leave`]), so that why it failed is still told to a person who was on another page.
+//! The console holds the last of each [`Kind`]. Another of either is refused while one is under way:
+//! both build in the store of the project, and two first ones would set it up at once. One that has
+//! ended is held until the page is done with it ([`Runs::leave`]), so that why it failed is still
+//! told to a person who was on another page.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead as _, BufReader};
 use std::os::fd::AsRawFd as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
 
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value as Json, json};
 
 use super::api::{Answer, shown};
 use super::http::Response;
-use super::output;
-use crate::cli::session::tail_bytes;
+use super::{live, output};
+use crate::cli::session::{STOP_DEFAULT_DELAY, tail_bytes};
 use crate::sandbox::locks::locked;
+use crate::session::StopOutcome;
 use crate::{diag, sandbox, session};
 
 /// How much of the end of what a command said is searched for the session it announces, which its
@@ -45,44 +49,62 @@ pub(super) struct Seen {
     from: u64,
 }
 
-/// The run the page is done with.
+/// A run the page names: the one it is done with, or the one to stop.
 #[derive(Deserialize)]
-pub(super) struct Leave {
+pub(super) struct Named {
     id: u64,
 }
 
-/// What this console has run, of which it holds the last.
+/// What a command is run for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Kind {
+    /// To start a session, which goes on by itself: the command ends once it runs.
+    Launch,
+    /// To roll what is pinned forward: the work is the command, which ends with it.
+    Roll,
+}
+
+/// What this console has run, of which it holds the last of each kind.
 pub(super) struct Runs {
     /// The `sbx` that is run.
     exe: PathBuf,
     held: Mutex<Held>,
 }
 
-/// The last run, and how many there were: the number names one to the page.
+/// The last runs, and how many there were: the number names one to the page.
 ///
-/// It is kept to be read, so it is taken back after a panic: a number may then have named no run.
+/// They are kept to be read, so they are taken back after a panic: a number may then have named no
+/// run.
 #[derive(Default)]
 struct Held {
     count: u64,
-    last: Option<Arc<Run>>,
+    last: BTreeMap<Kind, Arc<Run>>,
 }
 
 /// What is asked of `sbx`, and where.
 pub(super) struct Asked {
+    pub(super) kind: Kind,
     pub(super) project: PathBuf,
-    pub(super) app: Option<String>,
     /// What a person calls it, as one line.
     pub(super) what: String,
+    /// What the page asked for, given back to it with the progress.
+    pub(super) of: Json,
     pub(super) args: Vec<OsString>,
 }
 
 /// One command.
 pub(super) struct Run {
     id: u64,
+    kind: Kind,
     began: Instant,
     pub(super) project: PathBuf,
-    app: Option<String>,
     pub(super) what: String,
+    of: Json,
+    /// The process of the command, and its start time: a pid alone may be another's by the time it
+    /// is stopped.
+    process: (u32, Option<u64>),
+    /// Whether the page has asked for its end.
+    stopped: AtomicBool,
     /// All that is said until the command ends, by sbx and by what it runs.
     said: File,
     ended: OnceLock<Ended>,
@@ -93,7 +115,7 @@ pub(super) struct Ended {
     pub(super) at: SystemTime,
     /// Its status, or why that is not known.
     pub(super) status: Result<ExitStatus, String>,
-    /// The session a command that succeeded announced: its pid, and its start time unless it was
+    /// The session a launch that succeeded announced: its pid, and its start time unless it was
     /// over by then.
     pub(super) session: Option<(u32, Option<u64>)>,
     /// The first [`WARNINGS_MAX`] warnings it gave. What was set aside on the way is said there and
@@ -130,10 +152,14 @@ impl Runs {
     /// Run what is `asked`, or say why nothing was run. The answer is the number of the run.
     pub(super) fn run(&self, asked: Asked) -> Result<u64, Response> {
         let mut held = locked(&self.held);
-        if let Some(last) = held.last.as_ref().filter(|last| last.ended().is_none()) {
+        if let Some(last) = held.last.values().find(|last| last.ended().is_none()) {
+            let still = match last.kind {
+                Kind::Launch => "still being started",
+                Kind::Roll => "still under way",
+            };
             return Err(Response::refusal(
                 409,
-                &format!("`{}` is still being started: one at a time", last.what),
+                &format!("`{}` is {still}: one at a time", last.what),
             ));
         }
         let not_run = |e: std::io::Error| {
@@ -148,10 +174,13 @@ impl Runs {
         held.count += 1;
         let run = Arc::new(Run {
             id: held.count,
+            kind: asked.kind,
             began: Instant::now(),
             project: asked.project,
-            app: asked.app,
             what: asked.what,
+            of: asked.of,
+            process: (command.id(), session::read_start_ticks(command.id())),
+            stopped: AtomicBool::new(false),
             said,
             ended: OnceLock::new(),
         });
@@ -163,21 +192,43 @@ impl Runs {
                 Response::refusal(500, &why)
             })?;
         let id = run.id;
-        held.last = Some(run);
+        held.last.insert(asked.kind, run);
         Ok(id)
     }
 
-    pub(super) fn last(&self) -> Option<Arc<Run>> {
-        locked(&self.held).last.clone()
+    /// The last run of `kind`, unless the page is done with it.
+    pub(super) fn last(&self, kind: Kind) -> Option<Arc<Run>> {
+        locked(&self.held).last.get(&kind).cloned()
     }
 
     /// Forget the run `args` name, for a page that is done with it. One still under way is kept:
     /// what comes of it has not been told.
-    pub(super) fn leave(&self, args: &Leave) -> Answer {
+    pub(super) fn leave(&self, args: &Named) -> Answer {
         let mut held = locked(&self.held);
         held.last
-            .take_if(|last| last.id == args.id && last.ended().is_some());
+            .retain(|_, last| last.id != args.id || last.ended().is_none());
         Ok(json!({}))
+    }
+
+    /// Stop the roll `args` name, and the cage a step of it runs in, as a session is stopped.
+    ///
+    /// A launch is not stopped here: its daemon left the command before it began to build, and the
+    /// end of the command would not be its end.
+    pub(super) fn stop(&self, args: &Named) -> Answer {
+        let roll = self.last(Kind::Roll).filter(|roll| roll.id == args.id);
+        let Some(roll) = roll else {
+            return Err(Response::refusal(404, "this upgrade is not held any more"));
+        };
+        let (pid, Some(start)) = roll.process else {
+            return Err(Response::refusal(500, "its process could not be named"));
+        };
+        roll.stopped.store(true, Ordering::SeqCst);
+        match session::stop_process(pid, start, STOP_DEFAULT_DELAY) {
+            StopOutcome::NotSignalled(errno) => Err(live::unsignalled(errno)),
+            StopOutcome::Terminated | StopOutcome::Killed | StopOutcome::AlreadyGone => {
+                Ok(json!({}))
+            }
+        }
     }
 }
 
@@ -191,6 +242,11 @@ impl Run {
         self.ended.get()
     }
 
+    /// Whether the page asked for the end of this run.
+    pub(super) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
     /// Wait for the command to end, and note how it did.
     ///
     /// The start time of the session is read at once, so that a process given its pid later is
@@ -198,7 +254,8 @@ impl Run {
     fn wait(&self, mut command: Child) {
         let status = command.wait().map_err(|e| e.to_string());
         let at = SystemTime::now();
-        let announced = status.as_ref().is_ok_and(|s| s.success()).then(|| {
+        let launched = self.kind == Kind::Launch && status.as_ref().is_ok_and(|s| s.success());
+        let announced = launched.then(|| {
             let (said, ..) = tail_bytes(&path_of(&self.said), ANNOUNCED_WITHIN).ok()?;
             sandbox::announced_session(&String::from_utf8_lossy(&said))
         });
@@ -249,10 +306,10 @@ impl Run {
                 Response::refusal(500, &diag::visible(&why))
             })?;
         Ok(json!({
-            "launch": {
+            "run": {
                 "id": self.id,
                 "project": shown(&self.project),
-                "app": self.app,
+                "of": self.of,
                 "what": self.what,
                 "age": self.began.elapsed().as_secs(),
                 "came": came(ended)?,
@@ -262,5 +319,69 @@ impl Run {
             "next": next,
             "cut": cut,
         }))
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use std::time::Duration;
+
+    use super::super::api::{State, call};
+    use super::*;
+    use crate::testutil::TmpDir;
+
+    /// How long a test waits for what is bound to come.
+    pub(in crate::web) const WITHIN: Duration = Duration::from_secs(30);
+
+    /// A project, and a console whose `sbx` is a script of the test: the shell reads the word that
+    /// names the verb as the file to run, and finds it in the project the command is run from.
+    pub(in crate::web) struct Bench {
+        tmp: TmpDir,
+        state: State,
+    }
+
+    impl Bench {
+        pub(in crate::web) fn new(script: &str) -> Self {
+            let tmp = TmpDir::new();
+            std::fs::create_dir_all(tmp.path().join("shop")).unwrap();
+            for verb in ["run", "app", "upgrade"] {
+                std::fs::write(tmp.path().join("shop").join(verb), script).unwrap();
+            }
+            let state = State::starting_with(Some(tmp.path().join("data")), "/bin/sh".into());
+            Bench { tmp, state }
+        }
+
+        pub(in crate::web) fn project(&self) -> PathBuf {
+            self.tmp.path().join("shop").canonicalize().unwrap()
+        }
+
+        pub(in crate::web) fn data(&self) -> PathBuf {
+            self.tmp.path().join("data")
+        }
+
+        pub(in crate::web) fn call(&self, name: &str, args: Json) -> (u16, Json) {
+            let answer = call(name, args.to_string().as_bytes(), &self.state).unwrap();
+            let body = serde_json::from_slice(answer.body()).unwrap();
+            (answer.status(), body)
+        }
+
+        /// What the call `name` answers, once `ready` says it is where the test wants it.
+        pub(in crate::web) fn once(
+            &self,
+            name: &str,
+            args: &Json,
+            ready: impl Fn(&Json) -> bool,
+        ) -> Json {
+            let limit = Instant::now() + WITHIN;
+            loop {
+                let (status, answer) = self.call(name, args.clone());
+                assert_eq!(status, 200, "{answer}");
+                if ready(&answer) {
+                    return answer;
+                }
+                assert!(Instant::now() < limit, "still {answer}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 }

@@ -18,8 +18,8 @@ use serde_json::{Value as Json, json};
 
 use super::http::Response;
 use super::runs::Runs;
-use super::start;
 use super::{journal, live, output, reconcile, rules};
+use super::{roll, start};
 use crate::cli::config::LaunchRefusals;
 use crate::cli::trust::{Review, Shown, line_diff};
 use crate::config::manage::{self, ManageError};
@@ -284,8 +284,8 @@ fn read<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, Response> {
 
 /// A call on a project.
 #[derive(Deserialize)]
-struct OnProject {
-    project: String,
+pub(super) struct OnProject {
+    pub(super) project: String,
 }
 
 /// A call on a config file.
@@ -381,6 +381,7 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
         "rules" => read(body).and_then(|args| rules::describe(&args)),
         "live" => sessions_dir(data_dir).and_then(live::now).map(|mut now| {
             now["starting"] = start::last(runs);
+            now["rolling"] = roll::last(runs);
             now
         }),
         "inside" => on_sessions(body, data_dir, live::inside),
@@ -390,6 +391,10 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
         "answer" => on_sessions(body, data_dir, live::answer),
         "start" => read(body).and_then(|args| start::start(runs, &args)),
         "starting" => on_sessions(body, data_dir, |at, seen| start::progress(at, runs, seen)),
+        "upgrades" => read(body).and_then(|args| roll::choices(&args)),
+        "roll" => read(body).and_then(|args| roll::roll(runs, &args)),
+        "rolling" => read(body).and_then(|args| roll::progress(runs, &args)),
+        "interrupt" => read(body).and_then(|args| runs.stop(&args)),
         "leave" => read(body).and_then(|args| runs.leave(&args)),
         _ => return None,
     };

@@ -1578,7 +1578,7 @@ pub(super) const PAGES: &[Page] = &[
     Page {
         path: &["web"],
         synopsis: "sbx web [--port <port>] [--no-open]",
-        summary: "configure sandboxes, start them and answer what they ask, from a browser on this machine",
+        summary: "configure sandboxes, start them, upgrade them and answer what they ask, from a browser on this machine",
         options: &[
             (
                 "--port <port>",
@@ -1600,6 +1600,9 @@ pub(super) const PAGES: &[Page] = &[
             runs, and can be stopped. What one does is followed as it happens, in the lines\n\
             `sbx logs` shows, and so is what a detached one prints, without its colours and\n\
             cursor moves.\n\n\
+            `sbx upgrade` is run there too, for the project or for one app, or as a dry run\n\
+            first. What it says is shown as it goes, and it can be stopped. `self` is left to\n\
+            the terminal.\n\n\
             What a session waits for you to decide, a network request or a program under\n\
             `mode = \"ask\"`, is allowed or denied for once, for the session or for good. The last\n\
             answers for the session at once, then shows the rule that does so for later launches\n\

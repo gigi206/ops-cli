@@ -911,7 +911,7 @@ const linkTo = (scope, section) => `#/edit/${scope.kind}/${enc(scope.name ?? "-"
 function readRoute() {
   const [, page, kind, name, section, field] = location.hash.split("/").map(decodeURIComponent);
   if (page === "activity") return { page, pid: Number(kind), start: name, view: section };
-  if (page === "start") return { page, app: kind };
+  if (page === "start" || page === "upgrade") return { page, app: kind };
   if (page !== "edit") return { page: page || "home" };
   const scope = name === "-" ? { kind } : { kind, name };
   return { page, scope, section: section || sectionsOf(scope)[0].id, field };
@@ -952,7 +952,8 @@ function drawMap() {
   $(".map").replaceChildren(
     h("section", {},
       link("#/", "Overview", route.page === "home"),
-      link("#/trust", "Trust", route.page === "trust", overview.trust && overview.trust !== "trusted" && h("span", { class: "dot", title: "Waits for you" }))),
+      link("#/trust", "Trust", route.page === "trust", overview.trust && overview.trust !== "trusted" && h("span", { class: "dot", title: "Waits for you" })),
+      link("#/upgrade", "Upgrades", route.page === "upgrade", h("span", { class: "count", "data-live": "rolling" }))),
     h("section", {}, h("h2", {}, "Running"),
       link("#/sessions", "Sessions", ["sessions", "activity", "start"].includes(route.page), h("span", { class: "count", "data-live": "sessions" })),
       link("#/requests", "Requests", route.page === "requests", h("span", { class: "count", "data-live": "requests" }))),
@@ -998,7 +999,7 @@ async function drawPage() {
   marks = [];
   const page = $(".page");
   if (!page) return;
-  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, start: drawStart, activity: () => (route.view === "output" ? drawOutput() : drawActivity()), requests: drawRequests, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
+  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, start: drawStart, upgrade: drawUpgrade, activity: () => (route.view === "output" ? drawOutput() : drawActivity()), requests: drawRequests, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
   const turn = drawing;
   const content = await draw();
   // The person has gone to another page since, which this one must not take the place of.
@@ -1033,6 +1034,7 @@ function drawScope() {
         [...new Set([scope.name, ...apps])].sort().map((name) => h("option", { value: name, selected: name === scope.name }, name))),
       h("div", { class: "segments", role: "group", "aria-label": "Where" }, option({ kind: "app", name: scope.name }, "Everywhere"), option({ kind: "here", name: scope.name }, "In this project")),
       h("a", { class: "button", href: `#/start/${enc(scope.name)}` }, "Start it"),
+      h("a", { class: "button", href: `#/upgrade/${enc(scope.name)}` }, "Upgrade it"),
       scope.kind === "app" && drafts.get(keyOf(scope))?.file.exists && h("button", { class: "quiet", type: "button", onclick: () => removeEntry(scope) }, "Delete"),
     ]);
 }
@@ -1229,6 +1231,7 @@ function drawWaiting() {
   const silent = live?.unread.length ?? 0;
   const number = (name, n) => { const at = $(`[data-live="${name}"]`); if (at) at.replaceChildren(n ? String(n) : ""); };
   number("sessions", live?.sessions.length);
+  number("rolling", live?.rolling && (live.rolling.ended ? "ended" : "under way"));
   number("requests", waiting || (silent && "?"));
   $('[data-live="requests"]')?.classList.toggle("waits", waiting + silent > 0);
   const chip = $(".asks");
@@ -1809,6 +1812,33 @@ function drawOutput() {
   return h("section", { class: "activity" }, head.el, tools, box.el, state);
 }
 
+// ---------------------------------------------------------------- a command run here
+
+/** Put what the run `id` says into `box`, as the call `name` tells it, for as long as the page shows
+ * it. `take` is given the run each time, and says when nothing more comes. */
+function followRun(name, id, box, take, fail) {
+  const lines = lineWriter(box.log);
+  let from = 0;
+  keepAsking(name, box.log, () => ({ id, from }), (answer) => {
+    // It was left, or followed by another, from another page of this console.
+    if (answer.run?.id !== id) { drawPage(); return true; }
+    box.add(() => {
+      if (answer.cut) lines.skip();
+      return lines.write(answer.text);
+    });
+    from = answer.next;
+    return take(answer.run);
+  }, fail);
+}
+
+/** Be done with the run `id`: `href` is then the page for another. */
+async function leaveRun(id, href) {
+  await call("leave", { id });
+  history.replaceState(null, "", href);
+  route = readRoute();
+  await drawPage();
+}
+
 // ---------------------------------------------------------------- starting a session
 
 /** What was last asked for, kept so that a start that failed is corrected and not typed again. */
@@ -1850,7 +1880,7 @@ function wordsOf(line) {
 const quoted = (word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`);
 
 async function drawStart() {
-  const { launch } = await call("starting", {});
+  const { run: launch } = await call("starting", {});
   if (!launch) return drawStartForm();
   if (launch.came.state !== "running" || launch.id === begun) return drawLaunch(launch);
   // Its session is listed with the others: this page is for the next one.
@@ -1975,21 +2005,15 @@ async function drawStartForm() {
 function drawLaunch(launch) {
   const { id } = launch;
   const box = lineBox("What starting it says", () => true, "Nothing yet. What is set up for it shows here.");
-  const { log } = box;
-  const lines = lineWriter(log);
   const title = h("h1", {});
   const state = h("div", { class: "state", role: "status" });
   const next = h("div", {});
-  let from = 0;
   let lost;
   let drew;
 
   const leave = async () => {
     try {
-      await call("leave", { id });
-      history.replaceState(null, "", "#/start");
-      route = readRoute();
-      await drawPage();
+      await leaveRun(id, "#/start");
     } catch (e) {
       lost = e.message;
       box.tell();
@@ -1998,7 +2022,7 @@ function drawLaunch(launch) {
   const over = (kind, words, label, ...rest) => h("div", { class: `notice ${kind}` }, words.map((line) => h("p", {}, line)), rest, h("button", { class: "button", type: "button", onclick: leave }, label));
   const NEXT = {
     starting: () => h("p", { class: "hint" }, "It goes on without this page, and shows under ", h("a", { href: "#/sessions" }, "Sessions"), " once it runs."),
-    running: () => h("div", { class: "notice waits" }, h("p", {}, "It runs, with a warning to read first."), launch.warned.map((warning) => h("p", { class: "help" }, warning)), h("button", { class: "button", type: "button", onclick: () => openLaunched(launch) }, "Read what it prints")),
+    running: () => h("div", { class: "notice waits" }, h("p", {}, "It runs, with a warning to read first."), launch.warned.map((warning) => h("p", { class: "help" }, coded(warning))), h("button", { class: "button", type: "button", onclick: () => openLaunched(launch) }, "Read what it prints")),
     failed: ({ why }) => over("bad", [`What it said tells why (${why}).`], "Change it"),
     unlisted: ({ pid }) => over("bad", [["It runs, and could not be recorded, so it is not listed under Sessions. Its process is ", h("code", {}, String(pid)), "."]], "Start another"),
     over: ({ pid, printed, cut }) => {
@@ -2027,16 +2051,9 @@ function drawLaunch(launch) {
     if (drew === "over") box.el.before(next);
   };
 
-  keepAsking("starting", log, () => ({ id, from }), (answer) => {
-    // It was left, or followed by another, from another page of this console.
-    if (answer.launch?.id !== id) { drawPage(); return true; }
-    ({ launch } = answer);
+  followRun("starting", id, box, (now) => {
+    launch = now;
     lost = undefined;
-    box.add(() => {
-      if (answer.cut) lines.skip();
-      return lines.write(answer.text);
-    });
-    from = answer.next;
     // What was set aside on the way is said here and nowhere else, so it is not passed by.
     if (launch.came.state === "running" && !launch.warned.length) { openLaunched(launch); return true; }
     box.tell();
@@ -2045,7 +2062,169 @@ function drawLaunch(launch) {
 
   return h("section", { class: "activity" },
     title,
-    h("p", { class: "lead" }, launch.app && "The app ", h("code", {}, launch.what), " in ", h("code", {}, launch.project)),
+    h("p", { class: "lead" }, launch.of.app && "The app ", h("code", {}, launch.what), " in ", h("code", {}, launch.project)),
+    box.el, state, next);
+}
+
+// ---------------------------------------------------------------- upgrading
+
+/** What was last chosen to be upgraded. */
+const chosen = { target: "all", app: undefined };
+
+async function drawUpgrade() {
+  const { run } = await call("rolling", {});
+  if (!run) return drawUpgradeForm();
+  // One that has ended does not stand in the way of an app the person comes for.
+  const another = route.app !== undefined && route.app !== run.of.app;
+  return run.came.state !== "under way" && another ? drawUpgradeForm() : drawRoll(run);
+}
+
+/** Run the upgrade `of` in the project `at`, and turn the page to how it goes. */
+async function upgrade(at, of) {
+  await call("roll", { project: at, ...of });
+  history.replaceState(null, "", "#/upgrade");
+  route = readRoute();
+  await drawPage();
+  listen();
+}
+
+async function drawUpgradeForm() {
+  const { targets, apps } = await call("upgrades", { project });
+  if (route.app !== undefined) chosen.app = route.app;
+  if (!apps.some(({ name }) => name === chosen.app)) chosen.app = undefined;
+
+  const whose = h("div", { class: "field" });
+  const which = h("div", { class: "field" });
+  const runs = h("div", {});
+  const failed = h("div", { role: "status" });
+  const go = h("button", { class: "button primary" }, "Upgrade");
+  const check = h("button", { class: "button", type: "button", onclick: () => submit(true) }, "Check what would move");
+
+  const drawRuns = () => {
+    const app = apps.find(({ name }) => name === chosen.app);
+    const target = targets.find(({ name }) => name === chosen.target);
+    const refused = app?.refused[target.name];
+    go.disabled = Boolean(refused);
+    check.disabled = Boolean(refused || target.uncheckable);
+    const words = ["sbx", "upgrade", target.name, ...(app ? ["--app", app.name] : [])];
+    runs.replaceChildren(...[
+      (!app || target.name !== "all") && h("p", { class: "hint" }, coded(`${target.about[0].toUpperCase()}${target.about.slice(1)}.`)),
+      (refused || target.uncheckable) && h("p", { class: "hint" }, coded(refused ?? `It cannot be checked: ${target.uncheckable}`)),
+      !refused && app?.installs && ["all", "provision"].includes(target.name) && h("p", { class: "hint" }, "Its install step runs again even when nothing moved, which downloads the app again."),
+      !refused && h("p", { class: "hint" }, "Runs ", h("code", {}, words.map(quoted).join(" "))),
+    ].filter(Boolean));
+  };
+  const drawWhich = () => {
+    const app = apps.find(({ name }) => name === chosen.app);
+    if (app?.refused[chosen.target]) chosen.target = "all";
+    const id = freshId();
+    which.replaceChildren(
+      h("div", { class: "field-head" }, h("label", { for: id }, "What to upgrade")),
+      h("select", { id, onchange: (e) => { chosen.target = e.target.value; drawRuns(); } }, targets.map(({ name }) =>
+        h("option", { value: name, selected: name === chosen.target, disabled: name !== "all" && Boolean(app?.refused[name]) }, name === "all" ? "Everything" : name))),
+      runs);
+    drawRuns();
+  };
+  const pick = (name) => { chosen.app = name; drawWhose(); drawWhich(); };
+  const drawWhose = () => {
+    const kind = (label, on, name) => h("button", { type: "button", "aria-pressed": String(on), onclick: () => { pick(name); $(`[aria-pressed="true"]`, whose).focus(); } }, label);
+    const app = chosen.app;
+    whose.replaceChildren(h("div", { class: "row" },
+      h("div", { class: "segments", role: "group", "aria-label": "Whose versions" }, kind("The project and its apps", !app, undefined), kind("One app", Boolean(app), app ?? (apps.find(({ refused }) => !refused.all) ?? apps[0]).name)),
+      app && h("select", { "aria-label": "App", onchange: (e) => pick(e.target.value) }, apps.map(({ name }) => h("option", { value: name, selected: name === app }, name)))));
+  };
+  const submit = async (checks) => {
+    go.disabled = check.disabled = true;
+    failed.replaceChildren();
+    try {
+      await upgrade(project, { target: chosen.target, app: chosen.app ?? null, check: checks });
+    } catch (error) {
+      drawRuns();
+      failed.replaceChildren(unread(error.message));
+    }
+  };
+  if (apps.length) drawWhose();
+  drawWhich();
+  return [
+    h("h1", {}, "Upgrades"),
+    h("p", { class: "lead" }, "Versions move only when you upgrade. What this project shares with your others moves for them too."),
+    overview.trust && overview.trust !== "trusted" && h("div", { class: "notice waits" },
+      h("p", {}, overview.trust === "changed" ? "This project's settings changed since you approved them: what they decide is left as it is until you approve them again." : "This project's settings wait for your approval: until then an upgrade leaves out most of what they ask for."),
+      h("a", { class: "button", href: "#/trust" }, "Review them")),
+    h("form", { onsubmit: (e) => { e.preventDefault(); submit(false); } },
+      h("div", { class: "fields" }, apps.length > 0 && whose, which),
+      h("div", { class: "row section-title" }, go, check),
+      h("p", { class: "hint" }, "A check installs nothing. Both ask every source again, and GitHub answers a limited number of requests an hour."),
+      failed),
+    h("p", { class: "hint section-title" }, "sbx itself is upgraded from a terminal, with ", h("code", {}, "sbx upgrade self"), "."),
+  ];
+}
+
+/** How an upgrade goes, or what a check of one finds, until the person is done with it. */
+function drawRoll(run) {
+  const { id, project: at, what, of } = run;
+  const box = lineBox("What it says", () => true, "Nothing yet. What it does shows here as it goes.");
+  const title = h("h1", {});
+  const state = h("div", { class: "state", role: "status" });
+  const next = h("div", {});
+  let lost;
+  let drew;
+
+  const attempt = (act) => async (e) => {
+    const button = e.currentTarget;
+    button.disabled = true;
+    try {
+      await act();
+    } catch (error) {
+      button.disabled = false;
+      lost = error.message;
+      box.tell();
+    }
+  };
+  const button = (label, act, kind = "") => h("button", { class: `button ${kind}`, type: "button", onclick: attempt(act) }, label);
+  const again = (label, check) => button(label, () => upgrade(at, { ...of, check }), "primary");
+  const over = (kind, words, ...buttons) => h("div", { class: `notice ${kind}` },
+    words.map((line) => h("p", {}, line)),
+    kind && run.warned.map((warning) => h("p", { class: "help" }, coded(warning))),
+    h("div", { class: "row" }, buttons, button(of.check ? "Back" : "Done", () => leaveRun(id, "#/upgrade"))));
+  /** The title and what follows it, for each way it goes. */
+  const goes = ({ state: how, code, why }) => {
+    if (how === "under way") return [of.check ? "Checking what would move" : "Upgrading", () => h("div", { class: "row" }, button("Stop it", () => call("interrupt", { id })), h("p", { class: "hint" }, "It goes on without this page."))];
+    if (how === "stopped") return ["Stopped before its end", () => over("", of.check ? [] : ["What had moved by then stays moved, and an install cut short is left unfinished. Upgrade again for the rest."], again(of.check ? "Check again" : "Upgrade again", of.check))];
+    if (code === 0) return of.check
+      ? ["What an upgrade would move", () => over("", ["Nothing was changed. What moves is decided again when you upgrade."], again("Upgrade", false))]
+      : ["The upgrade is done", () => over(run.warned.length ? "waits" : "", ["The next session you start uses what moved."])];
+    if (code === 1) return of.check
+      ? ["A part could not be checked", () => over("bad", ["What it said tells which, and why."], again("Check again", true))]
+      : ["A part was not upgraded", () => over("bad", ["What it said tells which, and why. What the others moved stays moved."], again("Upgrade again", false))];
+    return [of.check ? "Nothing was checked" : "The upgrade did not end as it should", () => over("bad", [`What it said tells why (${why}).`])];
+  };
+  box.tell = () => {
+    const { came, age } = run;
+    const [name, follows] = goes(came);
+    title.textContent = name;
+    state.replaceChildren(...[
+      box.count(),
+      came.state === "under way" && h("p", { class: "hint" }, `For ${span(age)}.${of.check ? "" : " What is installed inside a sandbox is told once that part has ended."}`),
+      unread(lost),
+    ].filter(Boolean));
+    if (drew === came.state) return;
+    drew = came.state;
+    next.replaceChildren(follows());
+  };
+
+  followRun("rolling", id, box, (now) => {
+    run = now;
+    lost = undefined;
+    box.tell();
+    if (run.came.state === "under way") return false;
+    listen();
+    return true;
+  }, (why) => { lost = why; box.tell(); });
+
+  return h("section", { class: "activity" },
+    title,
+    h("p", { class: "lead" }, h("code", {}, what), " in ", h("code", {}, at)),
     box.el, state, next);
 }
 

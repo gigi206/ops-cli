@@ -211,14 +211,15 @@ pub(super) fn stop(data_dir: &Path, args: &OnSession) -> Answer {
         StopOutcome::Terminated => Ok(json!({ "ended": "stopped" })),
         StopOutcome::Killed => Ok(json!({ "ended": "killed" })),
         StopOutcome::AlreadyGone => Ok(json!({ "ended": "gone" })),
-        StopOutcome::NotSignalled(errno) => Err(Response::refusal(
-            500,
-            &format!(
-                "it could not be signalled ({}), and may still be running",
-                io::Error::from_raw_os_error(errno)
-            ),
-        )),
+        StopOutcome::NotSignalled(errno) => Err(unsignalled(errno)),
     }
+}
+
+/// The answer about a process that no signal could be sent to.
+pub(super) fn unsignalled(errno: i32) -> Response {
+    let e = io::Error::from_raw_os_error(errno);
+    let why = format!("it could not be signalled ({e}), and may still be running");
+    Response::refusal(500, &why)
 }
 
 /// One thing the page showed as parked, and what its answer is to be remembered as.

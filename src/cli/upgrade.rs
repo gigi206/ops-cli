@@ -215,6 +215,37 @@ fn parse_upgrade_args(args: &[OsString]) -> ParsedArgs {
     }
 }
 
+/// The arguments that roll `target`, for `app` alone when one is named, for a process that runs sbx
+/// to do it, or why the command would refuse them. They are read back by [`parse_upgrade_args`]
+/// here, so what it refuses is refused before anything is run.
+///
+/// `self` is refused as well: it replaces the binary the asking process was started from, which
+/// goes on with the old one.
+pub(crate) fn roll_args(
+    target: &str,
+    app: Option<&str>,
+    dry_run: bool,
+) -> Result<Vec<OsString>, String> {
+    let named = app.into_iter().flat_map(|name| ["--app", name]);
+    let dry = dry_run.then_some("--dry-run");
+    let args: Vec<OsString> = std::iter::once(target)
+        .chain(named)
+        .chain(dry)
+        .map(OsString::from)
+        .collect();
+    match parse_upgrade_args(&args) {
+        ParsedArgs::Run { what: "self", .. } => Err("sbx is upgraded from a terminal".into()),
+        ParsedArgs::Run { what, .. } if what == target => {
+            Ok(std::iter::once("upgrade".into()).chain(args).collect())
+        }
+        ParsedArgs::Error(why) => Err(why),
+        ParsedArgs::Run { .. } | ParsedArgs::Help => Err(format!(
+            "nothing is upgraded as `{}`",
+            diag::visible(target)
+        )),
+    }
+}
+
 /// `sbx upgrade [all|nix|mise|distro|provision|self] [-a <name>] [--project <path>]`: parse, then
 /// hand the roll to [`run_upgrade`], or the binary to [`super::upgrade_self`].
 ///
@@ -726,7 +757,7 @@ fn launchable_app<'a>(
 /// only one of them is a typo. The first two come from [`launchable_app`], which the per-app verb
 /// shares; the per-target arms below are this command's alone. Pure over the resolved config, so
 /// the taxonomy is unit-tested.
-fn app_selector_refusal(
+pub(crate) fn app_selector_refusal(
     cfg: &config::Resolved,
     name: &str,
     what: &str,
@@ -3788,6 +3819,36 @@ mod tests {
             lines[2],
             "  nix:jq   nix:fd: 1.0 → 9.9 — rolled forward.: malformed nix: token — cannot resolve."
         );
+    }
+
+    /// What the console runs is read by the command as what the person chose, whichever it is.
+    #[test]
+    fn the_arguments_of_a_roll_read_back_as_the_roll_asked_for() {
+        for target in TARGETS {
+            for app in [None, Some("claude")] {
+                for dry_run in [false, true] {
+                    let args = roll_args(target, app, dry_run);
+                    if *target == "self" || (*target == "provision" && dry_run) {
+                        assert!(args.is_err(), "{target} {dry_run}");
+                        continue;
+                    }
+                    let args = args.unwrap();
+                    assert_eq!(args[0], "upgrade");
+                    let ParsedArgs::Run {
+                        what,
+                        project,
+                        app: named,
+                        mode,
+                    } = parse_upgrade_args(&args[1..])
+                    else {
+                        panic!("{args:?} is not a roll");
+                    };
+                    assert_eq!((what, project), (*target, None));
+                    assert_eq!(named.as_deref(), app);
+                    assert_eq!(mode.applies(), !dry_run);
+                }
+            }
+        }
     }
 
     #[test]
