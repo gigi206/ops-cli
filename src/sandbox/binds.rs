@@ -965,9 +965,10 @@ fn assemble(
 /// structural mount below may shadow a colliding one. Nothing here reorders, and the comments at the
 /// individual mounts record which of them depend on that.
 ///
-/// The single mount emitted *before* the config binds is the [`OPT_DIR`] pin, and it is placed there
-/// precisely so it shadows nothing: it exists to make the path a mountpoint, not to own what is
-/// under it.
+/// What is emitted *before* the config binds is placed there precisely so it shadows nothing. With
+/// the hermetic userland it is the [`OPT_DIR`] pin alone, which exists to make the path a
+/// mountpoint, not to own what is under it. Under a declared distribution it is the image's root and
+/// the tmpfs that make room on it ([`distro_writable`]), [`OPT_DIR`] among them.
 fn cage_mounts(
     paths: &SandboxPaths,
     userland: &Userland,
@@ -1462,7 +1463,7 @@ fn cage_env(
         path_dirs.extend(DISTRO_BIN_DIRS.iter().map(PathBuf::from));
     }
     path_dirs.extend(userland.bin_paths.iter().cloned());
-    // The synthetic `/usr/bin` (only `env` and `xdg-open`, both sbx-owned — no host
+    // The synthetic `/usr/bin` (`env`, `ldd` and `xdg-open`, all of them sbx's — no host
     // leak) is on PATH last, so declared tools, mise shims, and the base userland all win on a
     // name collision; `/usr/bin/env` is the same coreutils `env` already on PATH. It is no longer
     // how a bare `xdg-open` resolves — the router directory at the head is — so this entry now
@@ -2101,9 +2102,8 @@ fn mise_env(
     env
 }
 
-/// Where sbx's CA bundle appears in the cage. The cacert tree is bound at `/etc/ssl`
-/// (replacing the host's), so the bundle sits at the path nix and OpenSSL look for by
-/// default.
+/// Where sbx's CA bundle appears in the cage: the path nix and OpenSSL look for by default. The
+/// file alone is mounted, here and at the name Debian gives it beside this one.
 pub(super) const CAGE_CA_BUNDLE: &str = "/etc/ssl/certs/ca-bundle.crt";
 
 /// The CA-bundle environment, naming sbx's own bundle so the cage's toolchains trust it
