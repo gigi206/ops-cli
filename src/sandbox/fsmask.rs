@@ -554,6 +554,12 @@ fn expand_against(
         Ok(Some(repo)) => Some(repo.common.join("config")),
         _ => root.join(".git").is_dir().then(|| root.join(".git/config")),
     };
+    let indexed = match &repo {
+        Ok(Some(repo)) => repo.clone(),
+        // Not carried, which `git_writable` asks for, and tracked by git all the same.
+        Ok(None) => pointed_repo(&reach).unwrap_or_else(|| GitRepo::main(&root)),
+        Err(_) => GitRepo::main(&root),
+    };
     let mut carrier: Vec<Masked> = Vec::new();
     let mut carried = Carried::default();
     match repo {
@@ -694,7 +700,7 @@ fn expand_against(
     ] {
         guard_links(&root, field, links, &closed, &mut out.warnings);
     }
-    guard_git_tracked(&root, &out.denied, &mut out.warnings);
+    guard_git_tracked(&root, &indexed, &out.denied, &mut out.warnings);
 
     let count = out.count();
     // A submodule's or another work tree's files are git's: sbx lays them itself, and naming a
@@ -4992,6 +4998,19 @@ fn guard_links(
     }
 }
 
+/// The repository the project's `.git` file names, for a look at its index alone, or `None` when it
+/// names none. Nothing is held or refused on what it says ([`git_file_repo`] is what does).
+fn pointed_repo(reach: &Reach) -> Option<GitRepo> {
+    let work_tree = reach.project().to_path_buf();
+    let dir = gitfile_target(&work_tree.join(".git")).ok()??;
+    let common = git_common_dir(reach, &dir).ok()?;
+    Some(GitRepo {
+        dir,
+        common,
+        work_tree,
+    })
+}
+
 /// Warn when a masked path is tracked by git, and say what to do about it.
 ///
 /// This is the one interaction that turns a mask into a broken workflow: git compares the worktree
@@ -5007,11 +5026,14 @@ fn guard_links(
 /// The flag has no bearing on what is committed already: git keeps the content in its objects,
 /// which the mask does not close, and the cage's own git reads it back. The warning says so ahead
 /// of the entry and the path, since a launch cuts a long one short.
-fn guard_git_tracked(root: &Path, denied: &[Masked], warnings: &mut Vec<String>) {
+///
+/// `repo` is the repository whose index lists the project's files, which a linked worktree and a
+/// submodule keep outside the project.
+fn guard_git_tracked(root: &Path, repo: &GitRepo, denied: &[Masked], warnings: &mut Vec<String>) {
     if denied.is_empty() {
         return;
     }
-    let Some(tracked) = git_tracked_paths(&root.join(".git")) else {
+    let Some(tracked) = git_tracked_paths(repo) else {
         return;
     };
     for m in denied {
@@ -5042,8 +5064,8 @@ fn guard_git_tracked(root: &Path, denied: &[Masked], warnings: &mut Vec<String>)
     }
 }
 
-/// The paths git's index lists *and still compares against the worktree*, read directly from
-/// `.git/index`.
+/// The paths the index of `repo` lists *and git still compares against the worktree*, read directly
+/// from the file.
 ///
 /// Read rather than asked, deliberately: running `git` here would execute git's own configuration,
 /// and this launcher is pointed at a project it treats as untrusted — `core.fsmonitor` alone turns
@@ -5051,8 +5073,10 @@ fn guard_git_tracked(root: &Path, denied: &[Masked], warnings: &mut Vec<String>)
 ///
 /// The index is read as [`read_git_index`] reads it. An unreadable, oversized, sparse or malformed
 /// index yields `None`, and the guard simply does not fire — it is an aid, not a gate.
-fn git_tracked_paths(git_dir: &Path) -> Option<BTreeSet<String>> {
-    read_git_index(git_dir, git_dir).ok()?.map(tracked_paths)
+fn git_tracked_paths(repo: &GitRepo) -> Option<BTreeSet<String>> {
+    read_git_index(&repo.dir, &repo.common)
+        .ok()?
+        .map(tracked_paths)
 }
 
 /// The path list out of a git index's entries.
@@ -10807,7 +10831,7 @@ mod tests {
             let listed = String::from_utf8(git(&["ls-files"])).unwrap();
             let listed: BTreeSet<String> = listed.lines().map(str::to_string).collect();
             assert!(listed.contains("file-0") && !listed.contains("file-1"));
-            assert_eq!(git_tracked_paths(&root.join(".git")), Some(listed));
+            assert_eq!(git_tracked_paths(&GitRepo::main(&root)), Some(listed));
             let e = expand(&root, &FsPolicy::default(), &[], None);
             assert!(e.refused.is_none(), "{:?}", e.refused);
             let held = root.join("emb/.git/config");
@@ -12533,6 +12557,56 @@ mod tests {
                 named,
                 "{tracked:?}: {warned:?}"
             );
+        }
+    }
+
+    /// A linked worktree's index is in its own directory under the main repository's `worktrees/`,
+    /// and the length of the object names it holds is in the main repository's configuration: a
+    /// masked path it lists is warned about as it is in the main checkout, in a repository of
+    /// either length and with `git_writable` too, until it has the flag the warning names.
+    #[test]
+    fn a_mask_over_a_path_a_linked_worktree_tracks_is_warned_about() {
+        for format in ["sha1", "sha256"] {
+            let tmp = TmpDir::new();
+            let base = tmp.path().canonicalize().unwrap();
+            let main = base.join("main");
+            let object_format = format!("--object-format={format}");
+            if !git_repo_at(&main, &[OsStr::new(&object_format)]) {
+                skip_incapable!("skipping a worktree's index: no git makes a {format} repository");
+                return;
+            }
+            let feat = base.join("feat");
+            let git = |args: &[&OsStr]| {
+                crate::testutil::git()
+                    .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                    .args(args)
+                    .current_dir(&main)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            };
+            std::fs::write(main.join("prod.key"), b"SECRET").unwrap();
+            assert!(git(&git_args!["add", "prod.key"]));
+            assert!(git(&git_args!["commit", "-q", "--no-verify", "-m", "key"]));
+            let add = git_args!["worktree", "add", "-q", "--detach", feat.as_os_str()];
+            assert!(git(&add));
+            let cure = git_args!["update-index", "--skip-worktree", "prod.key"];
+            for project in [&main, &feat] {
+                let warned = |git_writable: Option<bool>| {
+                    let policy = FsPolicy {
+                        git_writable,
+                        ..policy(&["prod.key"], &[])
+                    };
+                    expand(project, &policy, &[], None)
+                        .warnings
+                        .iter()
+                        .any(|w| w.contains("--skip-worktree prod.key"))
+                };
+                let at = format!("{format}, {}", project.display());
+                assert!(warned(None) && warned(Some(true)), "{at}");
+                let there = git_args!["-C", project.as_os_str()];
+                assert!(git(&[&there[..], &cure[..]].concat()));
+                assert!(!warned(None) && !warned(Some(true)), "{at}, with the flag");
+            }
         }
     }
 
