@@ -66,8 +66,15 @@ pub(crate) struct EnvVar {
 
 impl EnvVar {
     /// Pin `key` to `value` until the guard is dropped.
+    ///
+    /// A variable [`fixture_root`] is resolved from is refused: a test that makes its fixture
+    /// meanwhile holds no lock, and would make it under the pinned value.
     pub(crate) fn set(key: &'static str, value: impl AsRef<OsStr>) -> Self {
         assert_env_locked(key);
+        assert!(
+            !["SBX_TEST_TMPDIR", "XDG_CACHE_HOME", "HOME"].contains(&key),
+            "`{key}` pinned to a value: the fixtures other tests make meanwhile would go there"
+        );
         let guard = Self {
             key,
             prior: std::env::var_os(key),

@@ -5701,7 +5701,7 @@ fn a_bind_path_through_a_link_is_kept_as_declared() {
 #[test]
 fn a_bind_is_recorded_with_the_layer_that_declared_it() {
     let _lock = crate::testutil::env_lock();
-    let _home = crate::testutil::EnvVar::set("HOME", "/home/u");
+    let home = PathBuf::from(std::env::var_os("HOME").expect("a home `~` expands to"));
     let paths = |of: &[&str]| of.iter().map(|p| RawBind::Path((*p).into())).collect();
     let global = raw_with_binds(paths(&["~/x", "/both", "rel"]));
     let project = raw_with_binds(paths(&["/both", "/own"]));
@@ -5709,7 +5709,7 @@ fn a_bind_is_recorded_with_the_layer_that_declared_it() {
     assert_eq!(
         r.bind_layer,
         BTreeMap::from([
-            (PathBuf::from("/home/u/x"), Provenance::Global),
+            (home.join("x"), Provenance::Global),
             (PathBuf::from("/both"), Provenance::Project),
             (PathBuf::from("/own"), Provenance::Project),
         ])
