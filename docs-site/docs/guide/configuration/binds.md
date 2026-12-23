@@ -161,6 +161,13 @@ mode when it does not: the project's own read-write mount is what the cage ends 
 that *contains* your project is the ordinary case and is not remarked on: the project
 still lands correctly inside it.
 
+When that bind is read-write, the directories between it and your project are **held in place**.
+The cage writes in them, but cannot rename or remove one (`EBUSY`), which would let it put
+another project at the path of yours, for your own tools and the next launch to read. Moving a
+file across one of them is a copy (`EXDEV`, which `mv` handles). Only the real path is held: a
+symbolic link inside the bind that you go through to reach the project can still be replaced, so
+launch from the real path, and use it on the host.
+
 ## The control plane is protected
 
 `sbx`'s own state, its data, trust, and config directories, all under your `$HOME`: is protected regardless of what a bind requests. On a Lima guest on a Mac, the two directories the template mounts from the Mac, `/mnt/sbx-mac/theme` and `/mnt/sbx-mac/notify`, are part of it wherever they are mounted: `sbx` writes notification notes into the second outside any cage.

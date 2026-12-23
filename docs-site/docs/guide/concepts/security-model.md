@@ -140,6 +140,9 @@ handled fail-closed and warned about; see [`binds`](../configuration/binds).)
   `sbx`'s own directories is the same request as a read-write bind over it. It is
   mounted **read-only**, with a warning naming the directory. Launch from somewhere
   else if you need to write there.
+- The **path to the project** is held the same way when a read-write bind contains it: each
+  directory between the two stays writable and cannot be renamed, so the cage cannot put
+  another project where yours was.
 - What is mounted beneath the pins keeps its effect. Each pin is laid right after the
   mount it sits on, so what lands beneath it stays on top: an
   [`[fs]`](../configuration/fs) mask and the directories it holds, where the pins run

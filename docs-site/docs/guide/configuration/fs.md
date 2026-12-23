@@ -73,7 +73,8 @@ the file it protects for the whole session, for your own tools afterwards, and a
 launch, which resolves `[fs]` again by that path. The directories stay writable inside;
 renaming or removing one of them fails with `EBUSY`, and a `rename` across one's boundary fails
 with `EXDEV`, which `mv` answers by copying instead. Each held directory is a mount, and counts
-toward the same ceiling as the masks. This holds when you launch from your home as well, where
+toward the same ceiling as the masks. The directories above the project are held too when a
+read-write [bind](binds#layering-with-the-structural-mounts) contains it, outside that ceiling. This holds when you launch from your home as well, where
 `sbx` [pins its own directories](../concepts/security-model#the-control-plane-is-pinned) under
 `.config` and `.local`: those pins are laid around the masks, never over them.
 

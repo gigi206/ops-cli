@@ -415,6 +415,18 @@ impl SandboxSpec {
         }
     }
 
+    /// Hold in place the directories above the project ([`crate::config::project_pins`]), each laid
+    /// after the mount that covers it ([`super::binds::lay_pins`]).
+    ///
+    /// One with no read-write host mount of its path to land on is left out: a structural mount
+    /// covers the bind there, `/tmp` among them, so the cage does not write the project's path and
+    /// has nothing to rename. The launch goes on, unlike for a root of the control plane
+    /// ([`SandboxSpec::with_pins`]).
+    pub(crate) fn with_project_held(mut self, above: &[super::binds::ExtraBind]) -> Self {
+        let _covered = super::binds::lay_pins(&mut self.mounts, above);
+        self
+    }
+
     /// Set the variables whose values must stay out of the argument list — see
     /// [`SandboxSpec::secret_env`]. Only [`super::argv::compose`] can turn such a spec into a
     /// runnable argv, because only it can create the descriptor they travel on.

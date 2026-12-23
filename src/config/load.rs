@@ -689,6 +689,39 @@ fn control_plane_pins_for(binds: &[Bind], roots: &[PathBuf]) -> Vec<Bind> {
     pins
 }
 
+/// The directories held in place above the project when a read-write bind contains it: each one
+/// strictly between such a bind and the project, where the cage writes, bound over itself
+/// read-write. `binds` are taken as [`control_plane_pins`] takes them, the project's mount last.
+///
+/// The project is a mount of its own, which the cage can neither rename nor remove, and the
+/// directories above it are ordinary ones in a tree it writes. Moved aside with the project in it,
+/// one of them can be made again with another project at the same path: the user's git, their
+/// editor and the next launch would read that one, its `.git/config` and its `.sbx.toml` with it. A
+/// mountpoint is refused the rename (`EBUSY`), and what it holds stays writable.
+///
+/// None is one of sbx's own roots or lies inside one: those are the cage's to read at most.
+pub(crate) fn project_pins(binds: &[Bind]) -> Vec<Bind> {
+    project_pins_for(binds, &sbx_control_plane_roots())
+}
+
+/// The pure core of [`project_pins`], taking the roots explicitly.
+fn project_pins_for(binds: &[Bind], roots: &[PathBuf]) -> Vec<Bind> {
+    let Some((project, above)) = binds.split_last() else {
+        return Vec::new();
+    };
+    let held: std::collections::BTreeSet<PathBuf> = above
+        .iter()
+        .flat_map(|bind| ancestors_between(&bind.path, &project.path))
+        .filter(|dir| writable_through(above, dir) && root_at_or_above(dir, roots).is_none())
+        .collect();
+    held.into_iter()
+        .map(|path| Bind {
+            path,
+            writable: true,
+        })
+        .collect()
+}
+
 /// Whether the cage writes at `path` through `binds`: the mode of the last bind at or above it,
 /// since the binds come in the order they are mounted and a later one covers an earlier.
 fn writable_through(binds: &[Bind], path: &Path) -> bool {
@@ -700,7 +733,7 @@ fn writable_through(binds: &[Bind], path: &Path) -> bool {
 }
 
 /// The directories strictly between `bind` (exclusive) and `root` (exclusive), shallow-to-deep.
-/// `bind` must be an ancestor of `root`. Used to enumerate the intermediate mountpoints a pin needs.
+/// None when `bind` is not above `root`. Used to enumerate the intermediate mountpoints a pin needs.
 fn ancestors_between(bind: &Path, root: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = root
         .ancestors()
@@ -5193,6 +5226,54 @@ mod tests {
             control_plane_pins_for(&under, &roots).is_empty(),
             "a bind under a root pins nothing"
         );
+    }
+
+    /// The directories between a read-write bind and the project are held, and only those: not the
+    /// bind, a mount already, nor the project; none where the cage does not write, and none in one
+    /// of sbx's own directories. The order the binds are declared in decides which one the cage
+    /// writes through, and changes nothing else.
+    #[test]
+    fn the_directories_between_a_read_write_bind_and_the_project_are_held() {
+        let bind = |path: &str, writable: bool| Bind {
+            path: PathBuf::from(path),
+            writable,
+        };
+        let roots = [PathBuf::from("/home/u/.local/share/sbx")];
+        let held = |binds: &[Bind], project: &str| -> Vec<String> {
+            let mut all = binds.to_vec();
+            all.push(bind(project, true));
+            let pins = project_pins_for(&all, &roots);
+            assert!(pins.iter().all(|p| p.writable), "{pins:?}");
+            pins.iter().map(|p| p.path.display().to_string()).collect()
+        };
+        let project = "/home/u/ws/team/app/proj";
+        let (home, ws, team) = ("/home/u", "/home/u/ws", "/home/u/ws/team");
+        let app = "/home/u/ws/team/app";
+        for (binds, expected) in [
+            (&[bind(ws, true)][..], &[team, app][..]),
+            (&[bind(home, true)], &[ws, team, app]),
+            // Two binds, one inside the other, whichever is declared first.
+            (&[bind(home, true), bind(team, true)], &[ws, team, app]),
+            (&[bind(team, true), bind(home, true)], &[ws, team, app]),
+            // Where a read-only bind is the one the cage finds, nothing can be renamed.
+            (&[bind(ws, false)], &[]),
+            (&[bind(home, true), bind(team, false)], &[ws]),
+            (&[bind(team, false), bind(home, true)], &[ws, team, app]),
+            // The project itself, a bind beside it, one inside it, one right above it.
+            (&[bind(project, true)], &[]),
+            (&[bind("/home/u/ws/other", true)], &[]),
+            (&[bind("/home/u/ws/team/app/proj/sub", true)], &[]),
+            (&[bind(app, true)], &[]),
+            (&[], &[]),
+        ] {
+            assert_eq!(held(binds, project), expected, "{binds:?}");
+        }
+        assert_eq!(
+            held(&[bind(home, true)], "/home/u/.local/share/sbx/a/proj"),
+            ["/home/u/.local", "/home/u/.local/share"],
+            "sbx's own directory, and what it holds, are not opened"
+        );
+        assert!(project_pins_for(&[], &roots).is_empty());
     }
 
     /// A read-only bind that contains a root pins the root alone, read-only, for the launcher to

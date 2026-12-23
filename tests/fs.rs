@@ -882,6 +882,86 @@ fn what_the_projects_git_reads_in_a_read_write_bind_is_read_only_in_a_real_cage(
     );
 }
 
+/// A read-write bind that contains the project lets the cage write beside it and in the
+/// directories between the two, and not move one of them: the project would go with it, and
+/// another could be put at its path for the user's own tools and the next launch to read. What
+/// `[fs]` closes in the project stays closed.
+#[test]
+fn a_directory_between_a_read_write_bind_and_the_project_stays_in_place_in_a_real_cage() {
+    let (bound, data, state) = (TmpDir::new("f"), TmpDir::new("f"), TmpDir::new("f"));
+    let shared = bound.path().canonicalize().unwrap();
+    let root = shared.join("team/app/proj");
+    std::fs::create_dir_all(&root).unwrap();
+    probe_or_skip!(
+        "the directories above a project, in a real cage",
+        sandbox_probe(&root, data.path())
+    );
+    if shared.starts_with("/tmp") {
+        // The cage mounts its own `/tmp` after the config binds, so a bind there is not written.
+        skip_incapable!("the fixture root is under /tmp, which a bind cannot reach in the cage");
+        return;
+    }
+    std::fs::write(root.join("secret"), "S").unwrap();
+    std::fs::write(
+        root.join(".sbx.toml"),
+        format!(
+            "binds = [{{ path = {}, mode = \"rw\" }}]\n[fs]\ndeny = [\"secret\"]\n",
+            common::toml_str(&shared)
+        ),
+    )
+    .unwrap();
+    let in_project = |args: &[&str]| {
+        sbx_isolated()
+            .args(args)
+            .current_dir(&root)
+            .env("XDG_DATA_HOME", data.path())
+            .env("XDG_STATE_HOME", state.path())
+            .env("SBX_DEBUG_SPEC_DUMP", state.path().join("spec.dump"))
+            .output()
+            .expect("run sbx")
+    };
+    let trusted = in_project(&["trust", "--yes"]);
+    assert!(trusted.status.success(), "{trusted:?}");
+    let script = format!(
+        "cd {shared} || exit 1; \
+         for dir in team team/app; do \
+           mv $dir $dir.moved 2>/dev/null && echo MOVED-$dir || echo HELD-$dir; \
+         done; \
+         touch beside team/beside team/app/beside team/app/proj/inside && echo WROTE; \
+         cat team/app/proj/secret 2>/dev/null && echo READ || echo CLOSED",
+        shared = common::sh(&shared),
+    );
+    let out = in_project(&["run", "--", "sh", "-c", &script]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for line in ["HELD-team", "HELD-team/app", "WROTE", "CLOSED"] {
+        assert!(
+            stdout.lines().any(|l| l == line),
+            "expected {line}\nstdout: {stdout}\nstderr: {stderr}"
+        );
+    }
+    assert!(root.join("inside").exists(), "the project is written");
+    assert!(shared.join("team/app/beside").exists());
+
+    if stderr.contains("has no `--bind-fd`") {
+        skip_incapable!("skipping the held directories: {}", stderr.trim());
+        return;
+    }
+    let dump = std::fs::read_to_string(state.path().join("spec.dump")).unwrap();
+    let command = dump
+        .split_once("cmd: [")
+        .and_then(|(_, rest)| rest.split_once("cage_slug:"))
+        .map(|(command, _)| command)
+        .unwrap_or_default();
+    for dir in ["team", "team/app"] {
+        let dir = shared.join(dir).display().to_string();
+        assert!(
+            command.contains(&format!("{dir:?}")),
+            "the cage does not check that {dir} is the directory the launch held:\n{dump}"
+        );
+    }
+}
+
 /// A linked worktree's repository is carried like a `.git` directory inside a real cage. Without
 /// a bind, the directory a relative `core.hooksPath` names in the worktree refuses a write. With
 /// the main repository in a read-write bind, its hooks, its configuration and the worktree's

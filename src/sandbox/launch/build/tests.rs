@@ -881,6 +881,76 @@ echo end"#;
     }
 }
 
+/// The directories above the project are laid right after the bind that holds them, under the
+/// project and its masks, each once: one the masks or the control plane hold already is not laid
+/// again, and one the cage finds under a mount of its own is left out without a refusal.
+#[test]
+fn the_directories_above_the_project_are_laid_under_it() {
+    use crate::sandbox::spec::Mount;
+    let host = |path: &str, writable: bool| binds::ExtraBind {
+        src: path.into(),
+        dest: path.into(),
+        writable,
+    };
+    let above: Vec<crate::config::Bind> = ["/w/a", "/w/a/b", "/w/a/b/c"]
+        .iter()
+        .map(|path| crate::config::Bind {
+            path: path.into(),
+            writable: true,
+        })
+        .collect();
+    let none = crate::sandbox::fsmask::Expanded::default();
+    let laid = |mounts: Vec<Mount>, holds: &[binds::ExtraBind]| {
+        crate::sandbox::spec::SandboxSpec::new(
+            "/w/a/b/c/proj".into(),
+            mounts,
+            Vec::new(),
+            crate::sandbox::spec::NetPolicy::Shared,
+            vec!["true".into()],
+        )
+        .expect("a spec")
+        .with_project_held(holds)
+        .mounts()
+        .to_vec()
+    };
+    let holds = project_holds(
+        &above,
+        &[host("/w/a", true)],
+        &none,
+        &[host("/w/a/b", true)],
+    );
+    assert_eq!(
+        holds,
+        [host("/w/a/b/c", true)],
+        "the others are held already"
+    );
+
+    let holds = project_holds(&above, &[], &none, &[]);
+    let project = host("/w/a/b/c/proj", true).mount();
+    let mask = Mount::RoBind {
+        src: "/data/mask/file".into(),
+        dest: "/w/a/b/c/proj/.env".into(),
+    };
+    let mounts = vec![host("/w", true).mount(), project.clone(), mask.clone()];
+    assert_eq!(
+        laid(mounts, &holds),
+        [
+            host("/w", true).mount(),
+            host("/w/a", true).mount(),
+            host("/w/a/b", true).mount(),
+            host("/w/a/b/c", true).mount(),
+            project.clone(),
+            mask,
+        ]
+    );
+    let covered = vec![
+        host("/w", true).mount(),
+        Mount::Tmpfs { dest: "/w".into() },
+        project,
+    ];
+    assert_eq!(laid(covered.clone(), &holds), covered);
+}
+
 #[test]
 fn keep_passthrough_drops_bare_c_locale_but_keeps_real_ones() {
     let out = keep_passthrough([

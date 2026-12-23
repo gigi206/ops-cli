@@ -1693,7 +1693,9 @@ fn a_pin_over_the_home_is_mounted_from_the_directory_the_plan_made() {
     .expect("build spec");
     let home = home_src(data.path(), project.path(), Runtime::ProjectDefault).unwrap();
     let hold = |by_descriptor: bool| {
-        held_sources(data.path(), project.path(), &planned, &[], || by_descriptor)
+        held_sources(data.path(), project.path(), &planned, &[], &[], || {
+            by_descriptor
+        })
     };
     let sorted = |mut dests: Vec<PathBuf>| {
         dests.sort();
@@ -1730,7 +1732,7 @@ fn a_pin_over_the_home_is_mounted_from_the_directory_the_plan_made() {
         src: home.join(".local/share"),
         dest: PathBuf::from("/opt/elsewhere"),
     });
-    let held_dests = held_sources(data.path(), project.path(), &elsewhere, &[], || true)
+    let held_dests = held_sources(data.path(), project.path(), &elsewhere, &[], &[], || true)
         .expect("the pins hold")
         .iter()
         .map(|held| held.dest().to_path_buf())
@@ -3872,6 +3874,61 @@ fn a_pin_lands_only_on_a_host_bind_that_grants_its_mode() {
         lay_pins(&mut mounts, std::slice::from_ref(&root)),
         vec![root.clone()]
     );
+}
+
+/// The directories held above the project are mounted from descriptors, as the bind they lie in is,
+/// and the cage checks each: another cage that writes the bind could put a link in the place of one
+/// between the plan and the mount. One it replaced before that refuses the launch, naming it.
+#[test]
+fn the_directories_held_above_the_project_are_mounted_from_their_descriptors() {
+    let (data, tmp) = (TmpDir::new(), TmpDir::new());
+    let shared = tmp.path().canonicalize().unwrap().join("ws");
+    let project = shared.join("team/app/proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let rw = |path: &Path| crate::config::Bind {
+        path: path.to_path_buf(),
+        writable: true,
+    };
+    let above = crate::config::project_pins(&[rw(&shared), rw(&project)]);
+    let dirs = [shared.join("team"), shared.join("team/app")];
+    assert_eq!(above, dirs.each_ref().map(|dir| rw(dir)));
+    let over_itself = |path: &Path| ExtraBind {
+        src: path.to_path_buf(),
+        dest: path.to_path_buf(),
+        writable: true,
+    };
+    let spec = crate::sandbox::spec::SandboxSpec::new(
+        project.clone(),
+        vec![over_itself(&shared).mount(), over_itself(&project).mount()],
+        Vec::new(),
+        NetPolicy::Shared,
+        vec![OsString::from("/bin/sh")],
+    )
+    .expect("a spec")
+    .with_project_held(&dirs.each_ref().map(|dir| over_itself(dir)));
+    let hold = || {
+        let binds = [rw(&shared)];
+        held_sources(data.path(), &project, &spec, &binds, &above, || true)
+    };
+    let seen: Vec<PathBuf> = spec
+        .clone()
+        .with_held_sources(hold().expect("the directories are held"))
+        .seen_held_sources()
+        .iter()
+        .map(|held| held.dest().to_path_buf())
+        .collect();
+    let [team, app] = dirs.clone();
+    assert_eq!(seen, [shared.clone(), team, app]);
+
+    let moved = shared.join("moved");
+    std::fs::rename(&dirs[0], &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &dirs[0]).unwrap();
+    let refused = hold().expect_err("a directory that is now a link is refused");
+    assert!(
+        refused.contains("a directory above the project"),
+        "{refused}"
+    );
+    assert!(refused.contains("is a symlink"), "{refused}");
 }
 
 /// Nothing laid after a root bound from the decoy stays beneath it, since the decoy closes the
