@@ -5614,6 +5614,45 @@ fn an_app_bind_overrides_a_baseline_binds_mode_by_path() {
     );
 }
 
+/// A bind an app or a `--bind` adds goes ahead of the ones it contains, so a narrower bind of the
+/// baseline keeps its own mode under a broader one that came later.
+#[test]
+fn a_broader_bind_added_later_leaves_a_narrower_one_in_force() {
+    let tmp = TmpDir::new();
+    let work = tmp.path().canonicalize().unwrap().join("work");
+    std::fs::create_dir_all(work.join("ref")).unwrap();
+    let (work, inner) = (work.to_str().unwrap(), work.join("ref"));
+    let inner = inner.to_str().unwrap();
+    let expected = [rw_bind(work), ro_bind(inner)];
+
+    let mut cfg = raw(&[], &[inner]);
+    cfg.app.insert(
+        "demo".into(),
+        RawApp {
+            cmd: Some(schema::RawCmd::Argv(vec!["demo".into()])),
+            binds: vec![RawBind::Detailed(schema::RawBindTable {
+                path: Some(work.into()),
+                mode: Some("rw".into()),
+                rest: BTreeMap::new(),
+            })],
+            ..RawApp::default()
+        },
+    );
+    let mut r = resolve_no_plugins(cfg, None);
+    r.merge_app(r.apps["demo"].clone());
+    assert_eq!(r.binds, expected, "an app's");
+
+    let mut r = resolve_no_plugins(raw(&[], &[inner]), None);
+    let broader = raw_with_binds(vec![RawBind::Detailed(schema::RawBindTable {
+        path: Some(work.into()),
+        mode: Some("rw".into()),
+        rest: BTreeMap::new(),
+    })]);
+    r.apply_override(Override::for_test(broader), None)
+        .expect("the override applies");
+    assert_eq!(r.binds, expected, "an override's");
+}
+
 /// Each bind is recorded with the layer that declared it, under the path it is bound at: the one
 /// `~` expands to, and the last layer to name a path both declare. A bind that is dropped is
 /// recorded under none.

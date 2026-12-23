@@ -962,6 +962,94 @@ fn a_directory_between_a_read_write_bind_and_the_project_stays_in_place_in_a_rea
     }
 }
 
+/// A project, and beside it a directory the project's binds lie in, for the end-to-end tests of
+/// binds that contain one another.
+struct BoundTree {
+    project: TmpDir,
+    data: TmpDir,
+    state: TmpDir,
+    bound: TmpDir,
+}
+
+impl BoundTree {
+    fn new() -> BoundTree {
+        BoundTree {
+            project: TmpDir::new("f"),
+            data: TmpDir::new("f"),
+            state: TmpDir::new("f"),
+            bound: TmpDir::new("f"),
+        }
+    }
+
+    /// The directory the binds lie in, canonical, or `None` under `/tmp`: the cage mounts its own
+    /// there after the config binds, so a bind there is not in it.
+    fn shared(&self) -> Option<std::path::PathBuf> {
+        let shared = self.bound.path().canonicalize().unwrap();
+        (!shared.starts_with("/tmp")).then_some(shared)
+    }
+
+    /// Give the project at `root` these `binds`, each with whether the cage writes it, in that
+    /// order, trust it, and run `script` in its cage.
+    fn run(&self, root: &Path, binds: &[(&Path, bool)], script: &str) -> String {
+        let listed: Vec<String> = binds
+            .iter()
+            .map(|(path, writable)| {
+                let mode = if *writable { "rw" } else { "ro" };
+                format!("{{ path = {}, mode = \"{mode}\" }}", common::toml_str(path))
+            })
+            .collect();
+        let config = format!("binds = [{}]\n", listed.join(", "));
+        std::fs::write(root.join(".sbx.toml"), config).unwrap();
+        let sbx = |args: &[&str]| {
+            sbx_isolated()
+                .args(args)
+                .current_dir(root)
+                .env("XDG_DATA_HOME", self.data.path())
+                .env("XDG_STATE_HOME", self.state.path())
+                .output()
+                .expect("run sbx")
+        };
+        let trusted = sbx(&["trust", "--yes"]);
+        assert!(trusted.status.success(), "{trusted:?}");
+        let out = sbx(&["run", "--", "sh", "-c", script]);
+        format!(
+            "{}\n--- stderr\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+}
+
+/// A read-only bind declared ahead of the read-write one that contains it refuses writes in a real
+/// cage, and the rest of the outer one takes them.
+#[test]
+fn a_read_only_bind_declared_before_the_one_around_it_is_read_only_in_a_real_cage() {
+    let tree = BoundTree::new();
+    probe_or_skip!(
+        "a bind inside another, in a real cage",
+        sandbox_probe(tree.project.path(), tree.data.path())
+    );
+    let Some(shared) = tree.shared() else {
+        skip_incapable!("the fixture root is under /tmp, which a bind cannot reach in the cage");
+        return;
+    };
+    let inner = shared.join("a/ref");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::write(inner.join("k"), "HOST").unwrap();
+    let script = format!(
+        "cd {} || exit 1; \
+         (echo x > a/ref/k) 2>/dev/null && echo WROTE-INNER || echo REFUSED-INNER; \
+         touch a/beside && echo WROTE-OUTER",
+        common::sh(&shared)
+    );
+    let binds = [(inner.as_path(), false), (shared.as_path(), true)];
+    let out = tree.run(tree.project.path(), &binds, &script);
+    for word in ["REFUSED-INNER", "WROTE-OUTER"] {
+        assert!(out.contains(word), "expected {word}\n{out}");
+    }
+    assert_eq!(std::fs::read_to_string(inner.join("k")).unwrap(), "HOST");
+}
+
 /// A linked worktree's repository is carried like a `.git` directory inside a real cage. Without
 /// a bind, the directory a relative `core.hooksPath` names in the worktree refuses a write. With
 /// the main repository in a read-write bind, its hooks, its configuration and the worktree's

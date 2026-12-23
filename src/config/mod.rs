@@ -90,7 +90,7 @@ use tools::{
     is_valid_package_name, parse_backend,
 };
 // Consumed by the resolution engine that stays in this file (and `global_path` by `manage`).
-use load::{canonicalize_binds, global_path, read_global};
+use load::{canonicalize_binds, global_path, place_bind, read_global};
 // The secret source/validation machinery the resolution engine folds into the resolved set.
 use secrets::{
     SecretDefaults, apply_secret_section, count_host_secrets, upsert_secret, validate_by,
@@ -966,11 +966,7 @@ impl Resolved {
         // the baseline has none of its own to fold under it.
         self.provisions = app.provisions;
         for bind in app.binds {
-            if let Some(existing) = self.binds.iter_mut().find(|b| b.path == bind.path) {
-                *existing = bind;
-            } else {
-                self.binds.push(bind);
-            }
+            place_bind(&mut self.binds, bind);
         }
         if let Some(network) = app.network {
             self.network = network;
@@ -1408,11 +1404,7 @@ impl Resolved {
             ) {
                 self.bind_layer
                     .insert(bind.path.clone(), Provenance::Override);
-                if let Some(existing) = self.binds.iter_mut().find(|b| b.path == bind.path) {
-                    *existing = bind;
-                } else {
-                    self.binds.push(bind);
-                }
+                place_bind(&mut self.binds, bind);
             }
         }
 

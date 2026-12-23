@@ -71,6 +71,25 @@ The rest of the bind stays writable: another repository in it is what the bind g
 that holds your global git configuration (a bind of your whole home, for one) holds none of
 this, since the cage could name a program there that git runs anyway, and the launch warns.
 
+## A bind inside another bind
+
+Binds can nest: a tree read-write, and one directory in it read-only.
+
+```toml
+binds = [
+    { path = "~/work", mode = "rw" },
+    "~/work/reference",
+]
+```
+
+At each path the cage finds the **most specific** bind, in that bind's own mode. The order they are
+declared in does not matter, nor does the layer: your global config, the project, an app, or
+`--bind` on the command line.
+
+So a broad bind leaves a narrower one as it is. `--bind ~/work:ro` on one launch does not make a
+`~/work/scratch` declared `rw` read-only; to close that one as well, name it too:
+`--bind ~/work/scratch:ro`.
+
 ## Path rules
 
 - A bind path must be **absolute**. It is canonicalized (resolving symlinks) at

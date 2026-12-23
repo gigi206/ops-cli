@@ -396,8 +396,9 @@ pub(super) struct LayerRekey<'a> {
 /// Canonicalize each bind source, dropping with a warning any that cannot be resolved; resolving a
 /// read-write bind that overlaps an sbx control-plane root (forced read-only when it is at or under
 /// one, kept read-write with its control-plane paths pinned when it merely contains one — see
-/// [`control_plane_mode`]); de-duplicating by canonical path (last wins); and warning (without
-/// dropping) any whose destination nests with a structural mount.
+/// [`control_plane_mode`]); de-duplicating by canonical path (last wins); placing each after the
+/// binds that contain it ([`place_bind`]); and warning (without dropping) any whose destination
+/// nests with a structural mount.
 ///
 /// The one definition of that fold, for the baseline binds, each app overlay's binds and the
 /// `--bind` overrides alike — so an app overlay advertises exactly what its launch would mount, and
@@ -432,17 +433,15 @@ pub(super) fn canonicalize_binds(
         {
             rekey.canonical.insert(canon.clone(), provenance);
         }
-        // Merge by canonical path: the last declaration of a path wins (project over global),
-        // updated in place so a destination is never mounted twice — matching how `merge_app`
-        // folds an app's binds, so `sbx config` shows exactly what the launch mounts.
-        if let Some(existing) = out.iter_mut().find(|b| b.path == canon) {
-            existing.writable = writable;
-        } else {
-            out.push(Bind {
+        // Merge by canonical path: the last declaration of a path wins (project over global), so
+        // `sbx config` shows exactly what the launch mounts.
+        place_bind(
+            &mut out,
+            Bind {
                 path: canon,
                 writable,
-            });
-        }
+            },
+        );
     }
     // A bind that holds one of sbx's own mounts it cannot make room for is dropped, with its reason:
     // the launch carrying it would fail in bwrap before the cage exists. Dropped here rather than at
@@ -472,6 +471,26 @@ pub(super) fn canonicalize_binds(
         }
     }
     out
+}
+
+/// Put `bind` among the resolved `binds`: in the place of the one of the same path when there is
+/// one, so a destination is never mounted twice, otherwise ahead of the first one it contains, or
+/// last.
+///
+/// The binds are mounted in the order of this list and a mount covers what was mounted beneath it,
+/// so each has to come after every bind that contains it: the most specific bind is then the one
+/// the cage finds at a path, whatever layer declared it and in whatever order. Every reader of the
+/// list counts on it, taking the last bind that contains a path for the one that answers there.
+///
+/// Every addition to a resolved list goes through here, the baseline's, an app overlay's and a
+/// `--bind` override's. Two binds neither of which contains the other keep the order they came in.
+pub(super) fn place_bind(binds: &mut Vec<Bind>, bind: Bind) {
+    if let Some(existing) = binds.iter_mut().find(|b| b.path == bind.path) {
+        *existing = bind;
+        return;
+    }
+    let at = binds.iter().position(|b| b.path.starts_with(&bind.path));
+    binds.insert(at.unwrap_or(binds.len()), bind);
 }
 
 /// The sbx-owned control-plane roots a read-write config bind must never expose to the cage: the
@@ -5225,6 +5244,50 @@ mod tests {
         assert!(
             control_plane_pins_for(&under, &roots).is_empty(),
             "a bind under a root pins nothing"
+        );
+    }
+
+    /// Whatever order nested binds are declared in, each is mounted after the ones that contain it,
+    /// in its own mode; a path declared twice keeps its place and takes the last mode, and binds
+    /// that do not nest keep their order.
+    #[test]
+    fn a_bind_is_mounted_after_the_ones_that_contain_it() {
+        let tmp = TmpDir::new();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+        std::fs::create_dir_all(root.join("ab")).unwrap();
+        std::fs::create_dir_all(root.join("z")).unwrap();
+        let bind = |rel: &str, writable: bool| Bind {
+            path: root.join(rel),
+            writable,
+        };
+        let resolved = |declared: &[Bind]| {
+            canonicalize_binds(declared.to_vec(), &[], None, false, None, &mut Vec::new())
+        };
+        let nested = [bind("a", true), bind("a/b", false), bind("a/b/c", true)];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let declared = order.map(|i| nested[i].clone());
+            assert_eq!(resolved(&declared), nested, "declared as {order:?}");
+        }
+        // `ab` begins like `a` and is not inside it.
+        let apart = [bind("z", false), bind("ab", true), bind("a", false)];
+        assert_eq!(resolved(&apart), apart);
+        let (inner, outer) = (bind("a/b", false), bind("a", true));
+        assert_eq!(
+            resolved(&[
+                bind("z", true),
+                inner.clone(),
+                outer.clone(),
+                bind("z", false)
+            ]),
+            [bind("z", false), outer, inner],
         );
     }
 
