@@ -77,6 +77,19 @@ toward the same ceiling as the masks. This holds when you launch from your home 
 `sbx` [pins its own directories](../concepts/security-model#the-control-plane-is-pinned) under
 `.config` and `.local`: those pins are laid around the masks, never over them.
 
+A **symbolic link** is the exception. An entry that names one, or a path through one, masks what the
+link leads to, and nothing holds the link itself: the cage can put another file in its place. The
+launch warns about each such entry, and names the path the link leads to:
+
+- For `deny`, that path stays closed for the session, and the next launch would close the
+  replacement and leave it open. Add the path to `deny` as well, and it is closed whatever becomes
+  of the link. The name the link has can still be given to another file, which your own tools would
+  read.
+- For `readonly`, your own tools and the next launch would read the replacement under that name.
+  Put the file itself there instead of a link.
+
+A link inside a directory that an entry closes or protects cannot be replaced, and earns no warning.
+
 ### Entries that overlap
 
 An entry inside a denied **directory** is dropped, with a warning: the directory is already empty
@@ -706,7 +719,8 @@ This is different, and it has three named holes:
 
 The cage cannot open any of these itself: it cannot create a hard link across a mask, and
 it cannot write a file into a denied directory. They are ways the *host side* can leave a
-path open, which is why they are worth knowing rather than worth panicking about.
+path open, which is why they are worth knowing rather than worth panicking about. What it can do is
+replace a [symbolic link](#deny-and-readonly) an entry goes through, which the launch warns about.
 
 The [git protection](#read-only-without-an-entry-the-project-config-and-git) has a larger
 limit of its own, the hooks a project already has, which is described with it.

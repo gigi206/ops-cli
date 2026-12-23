@@ -490,11 +490,14 @@ fn expand_against(
     for entries in [&policy.deny, &policy.readonly, &builtin_names] {
         looked.expect(&root, entries);
     }
+    let (mut denied_links, mut readonly_links) = (Links::default(), Links::default());
+    let mut builtin_links = Links::default();
     out.denied = resolve_list(
         &root,
         &policy.deny,
         "deny",
         looked,
+        &mut denied_links,
         &mut out.warnings,
         &mut out.refused,
     );
@@ -503,6 +506,7 @@ fn expand_against(
         &policy.readonly,
         "readonly",
         looked,
+        &mut readonly_links,
         &mut out.warnings,
         &mut out.refused,
     );
@@ -514,6 +518,7 @@ fn expand_against(
         &builtin_names,
         BUILTIN_READONLY,
         looked,
+        &mut builtin_links,
         &mut out.warnings,
         &mut out.refused,
     );
@@ -651,6 +656,20 @@ fn expand_against(
 
     guard_hard_links(&out.denied, "deny", &mut out.warnings);
     guard_hard_links(&out.readonly, "readonly", &mut out.warnings);
+    let closed: HashSet<&Path> = out
+        .denied
+        .iter()
+        .chain(&out.readonly)
+        .filter(|m| m.is_dir && !m.builtin)
+        .map(|m| m.path.as_path())
+        .collect();
+    for (field, links) in [
+        ("deny", &denied_links),
+        ("readonly", &readonly_links),
+        (BUILTIN_READONLY, &builtin_links),
+    ] {
+        guard_links(&root, field, links, &closed, &mut out.warnings);
+    }
     guard_git_tracked(&root, &out.denied, &mut out.warnings);
 
     let count = out.count();
@@ -4544,14 +4563,25 @@ fn look(root: &Path, candidate: &Path) -> Fact {
     }
 }
 
+/// What the entries of one `[fs]` list name, told apart by whether a symbolic link is on the way:
+/// a mask lands on what a path leads to, and nothing holds the link ([`guard_links`]).
+#[derive(Default)]
+struct Links {
+    /// The paths an entry names as they are.
+    named: HashSet<PathBuf>,
+    /// By entry, each path it names through a link, with the one that path leads to.
+    through: Vec<(String, Vec<(PathBuf, PathBuf)>)>,
+}
+
 /// Resolve one list of entries into the paths it covers, warning on each entry that yields none and
 /// on each candidate the matcher could not judge. `looked` holds what the expansion has already
-/// read, shared by every list it resolves.
+/// read, shared by every list it resolves. The paths reached through a link are noted in `links`.
 fn resolve_list(
     root: &Path,
     entries: &[String],
     field: &str,
     looked: &mut Looked,
+    links: &mut Links,
     warnings: &mut Vec<String>,
     refused: &mut Option<String>,
 ) -> Vec<Masked> {
@@ -4561,6 +4591,7 @@ fn resolve_list(
     let mut seen: HashSet<PathBuf> = HashSet::new();
     for entry in entries {
         let dir_only = entry.ends_with('/');
+        let mut through: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut unresolvable = false;
         let (hits, unjudged) = match wildcard_dir(root, entry) {
             None => (
@@ -4635,6 +4666,11 @@ fn resolve_list(
             match judge(found, &candidate, dir_only) {
                 Ok((path, is_dir)) => {
                     matched += 1;
+                    if path == candidate {
+                        links.named.insert(candidate);
+                    } else {
+                        through.push((candidate, path.to_path_buf()));
+                    }
                     // A path already covered by an earlier entry needs no second mount.
                     if !seen.contains(path) {
                         seen.insert(path.to_path_buf());
@@ -4654,6 +4690,9 @@ fn resolve_list(
                     unresolvable = true;
                 }
             }
+        }
+        if !through.is_empty() {
+            links.through.push((entry.clone(), through));
         }
         // Not said of an entry that could not be resolved: "matches nothing" reads as a stale
         // config line the author may delete, which is the opposite of what happened. That entry
@@ -4787,6 +4826,57 @@ fn guard_hard_links(masked: &[Masked], field: &str, warnings: &mut Vec<String>) 
                 meta.nlink()
             ));
         }
+    }
+}
+
+/// Warn, once per entry, about a masked path reached through a symbolic link.
+///
+/// The mask is on what the link leads to, and every directory above that is held, but nothing holds
+/// the link: it cannot be mounted over, and the cage can put another file in its place. What it led
+/// to stays masked until the session ends. The next launch resolves the entry to the replacement,
+/// and leaves what a `deny` closed open unless the list names that path itself, or a directory
+/// above it. A `readonly` promises the content found under the name too, which the replacement
+/// changes at once, for the user's tools as well: naming the target does not answer that.
+///
+/// A link inside a directory of `closed`, the ones an entry masks, cannot be replaced.
+fn guard_links(
+    root: &Path,
+    field: &str,
+    links: &Links,
+    closed: &HashSet<&Path>,
+    warnings: &mut Vec<String>,
+) {
+    let deny = field == "deny";
+    let shown = |path: &Path| {
+        path.strip_prefix(root)
+            .unwrap_or(path)
+            .display()
+            .to_string()
+    };
+    for (entry, through) in &links.through {
+        let mut open = through.iter().filter(|(link, target)| {
+            !link.ancestors().any(|dir| closed.contains(dir))
+                && !(deny && target.ancestors().any(|dir| links.named.contains(dir)))
+        });
+        let Some((link, target)) = open.next() else {
+            continue;
+        };
+        let (link, target) = (shown(link), shown(target));
+        let others = match open.count() {
+            0 => String::new(),
+            more => format!(" (and {more} more the same way)"),
+        };
+        let so = if deny {
+            "replace it, and the next launch would then leave open what it leads to. Name that \
+             path in `[fs] deny` too"
+        } else {
+            "put another file there, which your tools and the next launch would read. Replace the \
+             link with what it leads to"
+        };
+        warnings.push(format!(
+            "`[fs] {field}` entry `{entry}`: `{link}` is reached through a symbolic link that \
+             nothing holds in place: the cage can {so}: `{target}`{others}"
+        ));
     }
 }
 
@@ -6192,6 +6282,104 @@ mod tests {
             hidden.refused.is_some(),
             "a link whose target the cage hid must refuse the launch, not warn: {:?}",
             hidden.warnings
+        );
+    }
+
+    /// A mask lands on what an entry's path leads to, and nothing holds a link on the way: the cage
+    /// can replace it, and the next launch then masks the replacement and leaves the target open.
+    /// The launch says so, once per entry, whichever component is the link, and not where the link
+    /// sits in a directory an entry closes.
+    #[test]
+    fn an_entry_reached_through_a_link_is_said_not_to_hold_the_link() {
+        let tmp = TmpDir::new();
+        let root = project(&tmp).canonicalize().unwrap();
+        for (target, link) in [
+            ("prod.key", ".env"),
+            ("secrets", "vault"),
+            ("certs", "tls"),
+            ("../prod.key", "secrets/key"),
+        ] {
+            std::os::unix::fs::symlink(target, root.join(link)).unwrap();
+        }
+        let said = |deny: &[&str], readonly: &[&str]| {
+            let e = expand(&root, &policy(deny, readonly), &[], None);
+            assert!(e.refused.is_none(), "{:?}", e.refused);
+            let mut said = e.warnings;
+            said.retain(|w| w.contains("through a symbolic link"));
+            said
+        };
+        for (entry, target) in [
+            (".env", "prod.key"),
+            ("vault/", "secrets"),
+            ("vault/token", "secrets/token"),
+            ("tls/*.pem", "certs/client.pem"),
+        ] {
+            let denied = said(&[entry], &[]);
+            let readonly = said(&[], &[entry]);
+            assert_eq!((denied.len(), readonly.len()), (1, 1), "{entry}");
+            let cure = format!("Name that path in `[fs] deny` too: `{target}`");
+            assert!(denied[0].contains(&cure), "{denied:?}");
+            let cure = format!("Replace the link with what it leads to: `{target}`");
+            assert!(readonly[0].contains(&cure), "{readonly:?}");
+        }
+        assert!(said(&["tls/*.pem"], &[])[0].ends_with("(and 1 more the same way)"));
+
+        // What a `deny` closes stays closed where it is named itself, or a directory above it is.
+        // A `readonly` still has the name the link gives to answer for.
+        for named in [
+            &[".env", "prod.key"][..],
+            &["prod.key", ".env"],
+            &["vault/token", "secrets/"],
+            &["tls/*.pem", "certs/*.pem"],
+            &["certs/*.pem", "tls/*.pem"],
+        ] {
+            assert_eq!(said(named, &[]), Vec::<String>::new(), "{named:?}");
+            assert_eq!(said(&[], named).len(), 1, "{named:?}");
+        }
+        assert_eq!(said(&[".env"], &["prod.key"]).len(), 1, "another list");
+
+        // The cage cannot reach into a directory an entry closes, nor write in one it protects.
+        assert_eq!(said(&["secrets/key"], &[]).len(), 1);
+        for closed in [
+            (&["secrets/key", "secrets/"][..], &[][..]),
+            (&["secrets/key"], &["secrets/"]),
+            (&[], &["secrets/key", "secrets/"]),
+        ] {
+            let said = said(closed.0, closed.1);
+            assert_eq!(said, Vec::<String>::new(), "{closed:?}");
+        }
+
+        // The replacement the warning is about: the target opens at the next launch.
+        std::fs::remove_file(root.join(".env")).unwrap();
+        std::fs::write(root.join(".env"), "decoy").unwrap();
+        let e = expand(&root, &policy(&[".env"], &[]), &[], None);
+        let denied: Vec<&Path> = e.denied.iter().map(|m| m.path.as_path()).collect();
+        assert_eq!(denied, [root.join(".env")]);
+    }
+
+    /// A file every cage gets read-only that is a link is held where it leads, and the link is said
+    /// not to be, under the name of an entry nobody wrote.
+    #[test]
+    fn a_built_in_file_that_is_a_link_is_said_not_to_be_held() {
+        let tmp = TmpDir::new();
+        let root = project(&tmp).canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("conf")).unwrap();
+        std::fs::write(root.join("conf/mise.toml"), "").unwrap();
+        std::fs::write(root.join(".sbx.toml"), "").unwrap();
+        std::os::unix::fs::symlink("conf/mise.toml", root.join("mise.toml")).unwrap();
+        let e = expand(&root, &FsPolicy::default(), &[], None);
+        assert!(
+            e.readonly
+                .iter()
+                .any(|m| m.path == root.join("conf/mise.toml")),
+            "{:?}",
+            e.readonly
+        );
+        let entry = format!("`[fs] {BUILTIN_READONLY}` entry `mise.toml`: `mise.toml` is reached");
+        assert!(
+            e.warnings.iter().any(|w| w.starts_with(&entry)),
+            "{:?}",
+            e.warnings
         );
     }
 
