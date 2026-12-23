@@ -224,11 +224,12 @@ impl LeakScan {
 
 /// One direction's `permessage-deflate` decompressor.
 ///
-/// Two details of RFC 7692 matter and are easy to get wrong. A message's payload is a raw DEFLATE
+/// Three details of RFC 7692 matter and are easy to get wrong. A message's payload is a raw DEFLATE
 /// stream whose final empty block is elided, so the four bytes `00 00 FF FF` are fed in after its
-/// last frame ([`Self::finish`]). And unless the peer announced `*_no_context_takeover`, the
-/// compression window carries across messages: the state must persist, or every message after the
-/// first inflates to garbage.
+/// last frame ([`Self::finish`]). A peer may close its stream inside a message with a block marked
+/// final (§7.2.3.4), and what follows is a new stream over the same window ([`Self::feed`]). And
+/// unless the peer announced `*_no_context_takeover`, the compression window carries across
+/// messages: the state must persist, or every message after the first inflates to garbage.
 ///
 /// A message is inflated as its bytes arrive ([`Self::feed`]), not once it is whole. A frame is a
 /// stretch of the message's one stream, which the decoder takes up where the frame before it
@@ -254,6 +255,9 @@ struct Inflater {
     message_cap: usize,
     /// What the message in flight has inflated to so far.
     inflated: usize,
+    /// Whether the message in flight stopped right behind a block marked final, with no byte of
+    /// another stream after it.
+    closed: bool,
 }
 
 /// Why a compressed message's inflate stopped before its end. Either way the decoder is out of
@@ -274,12 +278,14 @@ impl Inflater {
             no_context_takeover,
             message_cap: MESSAGE_PLAINTEXT_CAP,
             inflated: 0,
+            closed: false,
         }
     }
 
     /// A message begins: what it inflates to is counted from nothing.
     fn start(&mut self) {
         self.inflated = 0;
+        self.closed = false;
     }
 
     /// Inflate `rest`, the next stretch of the message in flight, handing every byte it yields to
@@ -293,7 +299,12 @@ impl Inflater {
     /// the same bytes cut finer handed all of it on. Here the window is the output: whatever a call
     /// decoded is handed on before its status is read, so what the scan reads up to a fault
     /// depends on the stream and not on how it was cut.
+    ///
+    /// A block marked final ends a stream and not the message: the bytes behind it, from the next
+    /// whole byte on, are another stream, whose back-references reach into what the one before it
+    /// produced. So the decoder starts anew there and the window stays.
     fn feed(&mut self, mut rest: &[u8], plaintext: &mut impl FnMut(&[u8])) -> Result<(), Stop> {
+        self.closed &= rest.is_empty();
         loop {
             let (status, consumed, written) = decompress(
                 &mut self.decoder,
@@ -306,19 +317,22 @@ impl Inflater {
             plaintext(&self.window[self.at..self.at + written]);
             self.at = (self.at + written) & (TINFL_LZ_DICT_SIZE - 1);
             self.inflated = self.inflated.saturating_add(written);
+            let mut restarted = false;
             let ends = match status {
                 // The window's end was reached with output still to come, a back-reference going
                 // on unrolling after the few bits naming it were read: on from the window's start.
                 TINFLStatus::HasMoreOutput => false,
                 // The stretch is spent and everything it decodes to is out.
                 TINFLStatus::NeedsMoreInput => true,
-                // A final block, as a peer may send one, ends the stream: with nothing behind it in
-                // the stretch, that is where it ends.
-                TINFLStatus::Done | TINFLStatus::FailedCannotMakeProgress if rest.is_empty() => {
-                    true
+                // A block marked final: the stream ends, and what is behind it starts another.
+                TINFLStatus::Done => {
+                    *self.decoder = DecompressorOxide::new();
+                    self.closed = rest.is_empty();
+                    restarted = true;
+                    self.closed
                 }
-                // Bytes that do not decode, or bytes behind the stream's end: what came before them
-                // is already handed on.
+                TINFLStatus::FailedCannotMakeProgress if rest.is_empty() => true,
+                // Bytes that do not decode: what came before them is already handed on.
                 _ => return Err(Stop::Undecodable),
             };
             if self.inflated > self.message_cap {
@@ -327,7 +341,7 @@ impl Inflater {
             if ends {
                 return Ok(());
             }
-            if consumed == 0 && written == 0 {
+            if consumed == 0 && written == 0 && !restarted {
                 return Err(Stop::Undecodable);
             }
         }
@@ -336,8 +350,14 @@ impl Inflater {
     /// The message's last frame is in: feed the empty block its sender elided, which brings out
     /// what the decoder still held back, and start the window afresh where the peer does, as
     /// `miniz_oxide`'s full reset does: the decoder new, the window zeroed, writing from its start.
+    ///
+    /// A message that stops right behind a final block elided nothing. The RFC has its sender add a
+    /// byte the empty block completes, and one that did not has still sent the whole message.
     fn finish(&mut self, plaintext: &mut impl FnMut(&[u8])) -> Result<(), Stop> {
-        let ended = self.feed(&[0x00, 0x00, 0xff, 0xff], plaintext);
+        let ended = match self.closed {
+            true => Ok(()),
+            false => self.feed(&[0x00, 0x00, 0xff, 0xff], plaintext),
+        };
         if self.no_context_takeover {
             *self.decoder = DecompressorOxide::new();
             self.window.fill(0);
@@ -988,6 +1008,42 @@ mod tests {
             FrameTee::new(sink.clone(), &[], None, true).expect("the posture follows anyway"),
             sink,
         )
+    }
+
+    /// A message whose block is marked final, as RFC 7692 §7.2.3.4 lets a sender close one, is
+    /// decoded and leaves the direction followed: the message behind it is read too, its
+    /// back-references reaching into the first. Sent whole and a byte at a time, with the byte the
+    /// RFC has the sender add behind the block and without it.
+    #[test]
+    fn a_message_closed_by_a_final_block_does_not_blind_the_direction() {
+        // §7.2.3.4's own example, "Hello".
+        const FINAL: [u8; 7] = [0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00];
+        // §7.2.3.2's second message, "Hello" again by a reference into the window.
+        const AGAIN: [u8; 5] = [0xf2, 0x00, 0x11, 0x00, 0x00];
+        for added in [&[0x00u8][..], &[]] {
+            for step in [1, usize::MAX] {
+                let mut inflater = Inflater::new(false);
+                let mut out = Vec::new();
+                for message in [[&FINAL[..], added].concat(), AGAIN.to_vec()] {
+                    inflater.start();
+                    let mut read = |b: &[u8]| out.extend_from_slice(b);
+                    for piece in message.chunks(step.min(message.len())) {
+                        assert!(inflater.feed(piece, &mut read).is_ok(), "{added:?} {step}");
+                    }
+                    assert!(inflater.finish(&mut read).is_ok(), "{added:?} {step}");
+                }
+                assert_eq!(out, b"HelloHello", "{added:?} {step}");
+            }
+        }
+
+        let needle = SecretNeedle::named("test-secret", b"HelloHello".to_vec());
+        let mut tee = scanning_tee(std::slice::from_ref(&needle), Some(false));
+        let twice = [&FINAL[..], &FINAL[..], &[0x00]].concat();
+        let mut framed = frame(0x1, &twice, None);
+        framed[0] |= 0x40; // RSV1: the message is compressed
+        tee.push(&framed);
+        assert_eq!(tee.sightings(), vec!["test-secret".to_string()]);
+        assert!(!tee.newly_blinded());
     }
 
     /// The payload a `permessage-deflate` sender puts on the wire for `text`: raw DEFLATE against
