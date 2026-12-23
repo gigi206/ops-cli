@@ -95,7 +95,7 @@ jobs:
 
       # A build from source embeds no store engine and looks for one on PATH; without it every launch
       # stops before provisioning, which reads as no package failing.
-      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
