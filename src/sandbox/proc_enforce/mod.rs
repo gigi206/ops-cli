@@ -103,10 +103,11 @@
 //! stricter of the verdicts. Nor does the kernel stop at one such line: it re-enters its handler
 //! loop for the interpreter it has just loaded, so an interpreter that is itself a script hands the
 //! exec on again inside the same syscall — measured. The chain is followed to the kernel's own
-//! ceiling ([`SHEBANG_HOPS`]) and every link is decided. The interpreter's own *argument* is not,
-//! for the reason [`crate::proc_policy::loader_targets`] gives about a loader's:
+//! ceiling ([`SHEBANG_HOPS`]) and every link is decided. The interpreter's own *argument* is not:
 //! `#!/usr/bin/env python3` is decided as `/usr/bin/env`, so a payload spelled there runs only
-//! under an interpreter a rule already allows.
+//! under an interpreter a rule already allows. A dynamic loader is the one exception, because its
+//! argument is the program it runs inside this same call: that one is decided as well
+//! ([`handed_to_loader`]).
 //!
 //! **`binfmt_misc` is the second substitution, and it is closed by reading the kernel rather than
 //! the file.** A registered handler for a `.jar`, a `.py` or a wine binary runs an interpreter that
@@ -532,8 +533,8 @@ pub(crate) fn wrap_command(cmd: Vec<OsString>, open_lens: bool) -> Vec<OsString>
 /// and one walked less far would leave the program that does run undecided.
 const SHEBANG_HOPS: usize = 5;
 
-/// One program an `execve` hands itself on to: what names it, a `#!` line or a `binfmt_misc`
-/// handler, and its path.
+/// One program an `execve` hands itself on to: what names it, a `#!` line, a `binfmt_misc` handler
+/// or the arguments of the dynamic loader one of those names, and its path.
 struct Link {
     by: &'static str,
     program: String,
@@ -556,6 +557,20 @@ fn handed_on(path: &str, links: &[Link]) -> String {
         })
         .collect();
     format!("{path} ({})", named.join(" -> "))
+}
+
+/// The programs a dynamic loader runs when a `#!` line or a handler names it: `interpreter`, given
+/// the line's `argument` and then `file`, the one it was named for, as the kernel passes it on.
+///
+/// `None` where those words do not settle it, and the caller refuses on it. With `--library-path`
+/// for argument, the loader takes the script for that option's value, and the program is then one
+/// of the words after it: the caller's own arguments, which nothing in the file names.
+fn handed_to_loader(interpreter: &str, argument: Option<&[u8]>, file: &str) -> Option<Vec<String>> {
+    let argv: Vec<&[u8]> = std::iter::once(interpreter.as_bytes())
+        .chain(argument)
+        .chain(std::iter::once(file.as_bytes()))
+        .collect();
+    crate::proc_policy::loader_targets(&argv, false)
 }
 
 /// The file one notified `execve` names, as [`decide_behind`] is handed it.
@@ -618,10 +633,12 @@ fn decide_behind(
                 program: name.to_string(),
             })
             .collect();
+        let mut line_argument = None;
         match crate::proc_policy::shebang_interpreter(&head) {
             // Nothing in the file names another program.
             crate::proc_policy::ScriptHead::NotScript => {}
-            crate::proc_policy::ScriptHead::Interpreter(program) => {
+            crate::proc_policy::ScriptHead::Interpreter { program, argument } => {
+                line_argument = argument;
                 next.push(Link { by: "#!", program });
             }
             crate::proc_policy::ScriptHead::Unsettled => {
@@ -633,6 +650,8 @@ fn decide_behind(
             // either way -- and what it would have reached was never named.
             return decided(Verdict::Deny, &links, Because::ShebangTooDeep);
         }
+        // The word the kernel passes on for this file, which is the spelling it was opened by.
+        let called = if hops == 0 { named.written } else { &file };
         for link in next {
             stricter = stricter.stricter(decide_target(cx, caller, pid, &link.program));
             // Read the way the notified path's own head was read, by the spelling written rather
@@ -641,7 +660,26 @@ fn decide_behind(
             // than the caller's directory or a descriptor.
             let head = exec_head(cx.mounts, pid, libc::AT_FDCWD, &link.program, false, notif);
             let program = link.program.clone();
+            let argument = (link.by == "#!")
+                .then_some(line_argument.as_deref())
+                .flatten();
             links.push(link);
+            // A loader runs the program its arguments name inside this same call. The file itself,
+            // where it is the one named, is decided already.
+            if crate::proc_policy::is_dynamic_loader(basename_of(
+                &crate::proc_policy::lexical_path(&program),
+            )) {
+                let Some(run) = handed_to_loader(&program, argument, called) else {
+                    return decided(Verdict::Deny, &links, Because::UnreadableLoaderArgv);
+                };
+                for program in run.into_iter().filter(|program| program != called) {
+                    stricter = stricter.stricter(decide_target(cx, caller, pid, &program));
+                    links.push(Link {
+                        by: "loader",
+                        program,
+                    });
+                }
+            }
             match head {
                 Ok(head) => files.push((program, head, hops + 1)),
                 // The same split the notified path's own read takes: nothing there is nothing to
@@ -1040,8 +1078,9 @@ struct Decided {
 enum Because {
     /// A rule the policy or the live overlay carries.
     Policy,
-    /// A dynamic loader was named, and what it would load could not be established from its
-    /// argument list -- so no rule could speak about it, and it is refused rather than run.
+    /// A dynamic loader was named, by the `execve` or behind it, and what it would load could not be
+    /// established from its argument list -- so no rule could speak about it, and it is refused
+    /// rather than run.
     UnreadableLoaderArgv,
     /// The target is a script, or is a file this supervisor could reach and not read, so the
     /// interpreter the kernel would run inside the same syscall could not be named.
@@ -1665,9 +1704,9 @@ fn refusal_detail(because: Because, by: &str) -> Option<String> {
     Some(match because {
         // Said apart from a rule's refusal, because it is not one: nothing in the policy named
         // this program, and the reader's next move is different.
-        Because::UnreadableLoaderArgv => "this is a dynamic loader, and the program its arguments \
-             name could not be read — so the exec policy had no name to match and it was refused \
-             rather than run"
+        Because::UnreadableLoaderArgv => "this runs a dynamic loader, and which program its \
+             arguments name could not be established — so the exec policy had no name to match and \
+             it was refused rather than run"
             .to_string(),
         Because::UnreadableShebang => "the first bytes of this file could not be read, so the \
              interpreter a `#!` line may name could not be decided — and a file this sandbox can \

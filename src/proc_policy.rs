@@ -487,10 +487,14 @@ pub(crate) const SCRIPT_HEAD: usize = 256;
 pub(crate) enum ScriptHead {
     /// The first two bytes are not `#!`, so the kernel runs the file itself and nothing else.
     NotScript,
-    /// The absolute path of the interpreter the kernel will run instead of the named file, as the
-    /// line writes it: the spelling the kernel opens. A rule is matched against it folded
-    /// ([`lexical_path`]).
-    Interpreter(String),
+    /// The kernel runs another program instead of the named file.
+    Interpreter {
+        /// The interpreter's absolute path, as the line writes it: the spelling the kernel opens. A
+        /// rule is matched against it folded ([`lexical_path`]).
+        program: String,
+        /// The one argument the kernel passes on from the line, ahead of the file's own path.
+        argument: Option<Vec<u8>>,
+    },
     /// A `#!` line that is there and cannot be turned into a name a rule could speak about.
     Unsettled,
 }
@@ -512,10 +516,16 @@ pub(crate) enum ScriptHead {
 ///
 /// * The line ends at the first `\n` **or** `\0`; a NUL cuts it exactly as a newline does.
 /// * Spaces and tabs between `#!` and the path are skipped.
-/// * At most one argument follows, and it is **not** judged -- the same rule
-///   [`loader_targets`] states for a loader's arguments. `#!/usr/bin/env python3` is decided as
-///   `/usr/bin/env`, so a payload carried in that argument runs only under an interpreter a rule
-///   already allows.
+/// * At most one argument follows: all that is left of the line, its blanks included. Those that end
+///   it are dropped before a `\n` and kept before a `\0` or the end of the file, where blanks alone
+///   pass on an argument that is empty.
+/// * A line that fills the head loses its last byte, and is run as it then stands. One that reaches
+///   that byte has the blanks that end it dropped, whatever ended it.
+///
+/// The argument is handed back and judged for one interpreter alone, a dynamic loader, since it is
+/// the program that one runs ([`loader_targets`]). `#!/usr/bin/env python3` is decided as
+/// `/usr/bin/env`, so a payload carried in any other argument runs only under an interpreter a rule
+/// already allows.
 ///
 /// [`ScriptHead::Unsettled`] is the answer wherever the name a rule would match cannot be
 /// established, and the caller refuses on it: an empty interpreter, one that is not valid UTF-8 (the
@@ -554,10 +564,32 @@ pub(crate) fn shebang_interpreter(head: &[u8]) -> ScriptHead {
     if word.is_empty() || (!ended && word.len() == rest.len()) {
         return ScriptHead::Unsettled;
     }
-    match std::str::from_utf8(word) {
-        Ok(path) if path.starts_with('/') => ScriptHead::Interpreter(path.to_string()),
-        _ => ScriptHead::Unsettled,
-    }
+    let program = match std::str::from_utf8(word) {
+        Ok(path) if path.starts_with('/') => path.to_string(),
+        _ => return ScriptHead::Unsettled,
+    };
+    let after = &rest[word.len()..];
+    // The kernel ends a line that fills the head by writing a NUL over its last byte.
+    let after = if ended {
+        after
+    } else {
+        &after[..after.len() - 1]
+    };
+    let blank = |b: &u8| *b == b' ' || *b == b'\t';
+    // The blanks that end the line are dropped before a `\n` and before that last byte, whichever
+    // way the line reached it. A `\0` met sooner, or the end of a shorter file, leaves them.
+    let trimmed =
+        2 + line.len() >= SCRIPT_HEAD - 1 || terminator.is_some_and(|end| head[end + 2] == b'\n');
+    let after = match after.iter().rposition(|b| !blank(b)) {
+        Some(last) if trimmed => &after[..=last],
+        None if trimmed => &[],
+        _ => after,
+    };
+    let argument = (!after.is_empty()).then(|| {
+        let start = after.iter().position(|b| !blank(b));
+        after[start.unwrap_or(after.len())..].to_vec()
+    });
+    ScriptHead::Interpreter { program, argument }
 }
 
 /// One `binfmt_misc` handler: an interpreter the kernel runs for files it recognises.
@@ -1190,9 +1222,13 @@ mod tests {
     /// The `#!` grammar this walk reads is the kernel's own, so each arm here was measured against
     /// a real `execve` before it was written down.
     #[test]
-    fn a_shebang_line_names_its_interpreter_and_nothing_further() {
+    fn a_shebang_line_names_its_interpreter_and_one_argument() {
         use ScriptHead::{Interpreter, NotScript, Unsettled};
-        let interp = |s: &str| Interpreter(s.to_string());
+        let with = |s: &str, argument: Option<&[u8]>| Interpreter {
+            program: s.to_string(),
+            argument: argument.map(<[u8]>::to_vec),
+        };
+        let interp = |s: &str| with(s, None);
 
         assert_eq!(
             shebang_interpreter(b"#!/bin/sh\necho hi\n"),
@@ -1201,11 +1237,26 @@ mod tests {
         // Spaces and tabs between `#!` and the path are skipped, both measured.
         assert_eq!(shebang_interpreter(b"#! /bin/sh\n"), interp("/bin/sh"));
         assert_eq!(shebang_interpreter(b"#!\t/bin/sh\n"), interp("/bin/sh"));
-        // One argument may follow, and it is not judged: `env` is the interpreter here.
-        assert_eq!(
-            shebang_interpreter(b"#!/usr/bin/env python3\n"),
-            interp("/usr/bin/env")
-        );
+        // One argument may follow, blanks inside it and all: `env` is the interpreter here.
+        for (head, argument) in [
+            (&b"#!/bin/env python3\n"[..], Some(&b"python3"[..])),
+            (b"#!/bin/env \t -S sh  -c \t\n", Some(b"-S sh  -c")),
+            (b"#!/bin/env sh\r\n", Some(b"sh\r")),
+            // Blanks end the line before a `\n` alone.
+            (b"#!/bin/env sh  \n", Some(b"sh")),
+            (b"#!/bin/env sh  \0-x\n", Some(b"sh  ")),
+            (b"#!/bin/env sh  ", Some(b"sh  ")),
+            (b"#!/bin/env  \n", None),
+            (b"#!/bin/env  \0-x\n", Some(b"")),
+            (b"#!/bin/env  ", Some(b"")),
+        ] {
+            assert_eq!(
+                shebang_interpreter(head),
+                with("/bin/env", argument),
+                "{}",
+                head.escape_ascii()
+            );
+        }
         // A NUL cuts the line exactly as a newline does, which is what the kernel was seen to do.
         assert_eq!(shebang_interpreter(b"#!/bin/sh\0-x\n"), interp("/bin/sh"));
         // A last line with no newline at all is still a whole line: the file ended it.
@@ -1243,11 +1294,47 @@ mod tests {
         // But a word the truncated head did end is settled, argument or not.
         let mut ended = b"#!/bin/sh ".to_vec();
         ended.extend(std::iter::repeat_n(b'x', SCRIPT_HEAD));
+        let kept = vec![b'x'; SCRIPT_HEAD - "#!/bin/sh ".len() - 1];
         assert_eq!(
             shebang_interpreter(&ended[..SCRIPT_HEAD]),
-            interp("/bin/sh"),
-            "the interpreter is whole; only its argument was cut, and arguments are not judged"
+            with("/bin/sh", Some(&kept)),
+            "the interpreter is whole, and the argument is what the kernel leaves of it"
         );
+        // The same line, ended where the head ends, keeps its last byte.
+        ended[SCRIPT_HEAD - 1] = b'\n';
+        assert_eq!(
+            shebang_interpreter(&ended[..SCRIPT_HEAD]),
+            with("/bin/sh", Some(&kept))
+        );
+        // Blanks that run up to the head's last byte are dropped, and kept one byte short of it: a
+        // file of that length and a `\0` in that place end the line there alike.
+        for (line, trimmed) in [
+            (&b"#!/bin/env sh"[..], Some(&b"sh"[..])),
+            (b"#!/bin/env", None),
+        ] {
+            for end in [SCRIPT_HEAD - 2, SCRIPT_HEAD - 1, SCRIPT_HEAD] {
+                let mut blanks = line.to_vec();
+                blanks.resize(end, b' ');
+                let kept = blanks[b"#!/bin/env ".len()..].to_vec();
+                let kept = if trimmed.is_some() { &kept[..] } else { b"" };
+                let argument = if end == SCRIPT_HEAD - 2 {
+                    Some(kept)
+                } else {
+                    trimmed
+                };
+                let mut closed = blanks.clone();
+                closed.extend_from_slice(b"\0\nmore");
+                closed.truncate(SCRIPT_HEAD);
+                for head in [blanks, closed] {
+                    assert_eq!(
+                        shebang_interpreter(&head),
+                        with("/bin/env", argument),
+                        "{end}: {}",
+                        head.escape_ascii()
+                    );
+                }
+            }
+        }
     }
 
     /// A registered handler is read the way the kernel prints it, and matches what it says it does.

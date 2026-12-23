@@ -1919,7 +1919,7 @@ impl TaskEngine {
         // reads as "not a script" for this caller, which leaves the node on the file rather than
         // inventing a path that would match nothing anyway.
         match crate::proc_policy::shebang_interpreter(&head) {
-            crate::proc_policy::ScriptHead::Interpreter(path) => Some(path),
+            crate::proc_policy::ScriptHead::Interpreter { program, .. } => Some(program),
             crate::proc_policy::ScriptHead::NotScript
             | crate::proc_policy::ScriptHead::Unsettled => None,
         }

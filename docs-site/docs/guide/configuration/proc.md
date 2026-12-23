@@ -110,7 +110,10 @@ guardrail rather than a full containment boundary:
 - a rule decides a **name**, and a cage that can write a file can give the same bytes another one:
   `cp /usr/bin/curl ./x && ./x` is a program no rule about `curl` names. Nothing decided by name
   reaches that, which is why `[proc]` is a way to keep an agent off the tools you did not mean it
-  to reach, and not a way to bound what it can do with the ones it has;
+  to reach, and not a way to bound what it can do with the ones it has. Neither does a rule reach
+  the program an ELF file names as its own interpreter in its header (`PT_INTERP`, a dynamic loader
+  in every ordinary binary): the kernel starts it inside the same `execve`, and sbx does not read
+  that header. Building such a file takes no more than the copy does;
 - an agent can do harm **in-process** (in its own interpreter) without `execve`ing anything at all, which is also why `allow`ing a shell or a language runtime concedes most of the gate: what it does
   with its own builtins never reaches a syscall to decide;
 - `allow`/approval re-runs the real syscall, which is **TOCTOU-racy** against an adversary that swaps
@@ -168,6 +171,12 @@ In both shapes the interpreter's **arguments** are not decided, only the program
 python3` is decided as `/usr/bin/env`, and `ld.so /bin/grep curl` is not refused by a rule about
 `curl`. A payload written in an argument therefore runs only under an interpreter a rule already
 allows.
+
+A `#!` line that names a dynamic loader is where the two shapes meet, and there the argument is the
+program: `#!/lib64/ld-linux-x86-64.so.2 /usr/bin/curl` runs `curl` inside the same `execve`. sbx
+decides it like the loader's own command line. A line that ends on an option taking a value, such as
+`--library-path`, leaves the program to whatever arguments the script is called with; nothing in the
+file names it, so the exec is refused whatever the policy.
 
 Three more things follow, and all are deliberate:
 

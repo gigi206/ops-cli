@@ -4447,6 +4447,95 @@ fn the_interpreter_a_shebang_names_is_decided_too() {
     );
 }
 
+/// A program a rule denies does not run because a `#!` line handed it to a dynamic loader.
+///
+/// `#!/lib64/ld-linux-x86-64.so.2 /usr/bin/curl` puts the loader between the script and the program
+/// in one `execve`: the interpreter is the loader, which no rule names, and `curl` is its argument.
+/// A line that ends on an option taking a value makes the script that value, and the program a word
+/// of the caller's own arguments; nothing the file holds names it, so it is refused whatever the
+/// policy says. A line the file fills with blanks up to the last byte the kernel reads is one it
+/// drops them from, so the program is the one without them.
+#[test]
+fn a_program_a_shebang_hands_to_a_loader_is_decided_by_its_own_name() {
+    need_host_programs!("/usr/bin/sh");
+    use std::os::unix::fs::PermissionsExt;
+    let Some(loader) = own_dynamic_loader() else {
+        skip_incapable!("skipping: this test binary maps no dynamic loader to name");
+        return;
+    };
+    let loader = loader.to_str().expect("utf-8 loader path").to_string();
+    let dir = TmpDir::new();
+    // A copy of the shell under a name of its own, as the command-line form of this test takes one.
+    let program = dir.join("asked-for");
+    std::fs::copy("/usr/bin/sh", &program).expect("copy the shell");
+    let program = program.to_str().expect("a utf-8 fixture path");
+    let direct = format!("#!{loader} {program}\nexit 7\n");
+    if direct.lines().next().is_none_or(|line| {
+        line.len() >= crate::proc_policy::SCRIPT_HEAD
+            || line.matches(char::is_whitespace).count() != 1
+    }) {
+        skip_incapable!("skipping: a `#!` line cannot carry {loader:?} and {program:?}");
+        return;
+    }
+    // Each is run once with no supervisor, which is the witness that its line reaches the program.
+    let called = [program, "-c", "exit 7"];
+    let script = |name: &str, text: &str, arguments: &[&str], ends: i32| {
+        let path = dir.join(name);
+        std::fs::write(&path, text).expect("write the script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let ran =
+            crate::testutil::output_past_etxtbsy(std::process::Command::new(&path).args(arguments));
+        assert_eq!(
+            ran.status.code(),
+            Some(ends),
+            "{name} runs the program: {ran:?}"
+        );
+        path.to_str().expect("utf-8 script path").to_string()
+    };
+    // A file that is its `#!` line alone, which a shell reads as a comment.
+    let width = crate::proc_policy::SCRIPT_HEAD - 1;
+    let padded = format!("{:width$}", format!("#!{loader} {program}"));
+    let padded = script("padded", &padded, &[], 0);
+    let direct = script("direct", &direct, &[], 7);
+    let shifted = script(
+        "shifted",
+        &format!("#!{loader} --library-path\n"),
+        &called,
+        7,
+    );
+
+    // And under a policy that speaks about another program, it still does.
+    let elsewhere = ProcPolicy::new(ProcMode::Enforce, &[], &["/bin/nonexistent".to_string()]);
+    let (code, _) = run_under_supervisor(&[&direct], &elsewhere, &ProcOverlay::new());
+    assert_eq!(code, Some(7), "a loader's line is not refused for itself");
+
+    let denied = ProcPolicy::new(ProcMode::Enforce, &[], &["asked-for".to_string()]);
+    for script in [&direct, &padded] {
+        let (code, ring) = run_under_supervisor(&[script], &denied, &ProcOverlay::new());
+        let events = ring.snapshot(None).events;
+        assert_eq!(
+            code,
+            Some(126),
+            "a denied program must not run because a `#!` line handed it to a loader: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.verdict == "deny" && e.command.contains(program)),
+            "the record names the program the rule spoke about: {events:?}"
+        );
+    }
+
+    let argv = [&[shifted.as_str()][..], &called].concat();
+    let (code, ring) = run_under_supervisor(&argv, &elsewhere, &ProcOverlay::new());
+    assert_eq!(
+        code,
+        Some(126),
+        "a program the line leaves to the caller's arguments must not run unnamed: {:?}",
+        ring.snapshot(None).events
+    );
+}
+
 /// A script does not escape its `#!` line by carrying a dynamic loader's name.
 ///
 /// A loader is recognised by its name, and the program its arguments name is decided for it. That
