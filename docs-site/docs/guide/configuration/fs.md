@@ -256,25 +256,36 @@ The same holds, in any project, for a **repository below the root** that is no s
 the cage leaves in a subdirectory, a `.git` or a bare repository (the directory a `commondir`
 names is compared with it), and one already there that the
 index does not name, an ignored clone or an untracked one. A git command run from inside that
-subdirectory reads it, and sbx holds none of its files: that would take a walk of the whole
-tree and a few mounts per repository at every launch, and a launch from a directory holding
-many repositories would reach the mount ceiling. Once the cage has exited, sbx walks the project
+subdirectory reads it, and sbx holds none of its files: that would take a few mounts per
+repository at every launch, and a launch from a directory holding many repositories would reach
+the mount ceiling. Once the cage has exited, sbx walks the project
 instead and names each such repository whose configuration, `config.worktree`, `commondir`,
 hooks directory or hooks, or the todo list or merge strategy of a stopped operation changed
 during the session, or that appeared then, and a `.git` file that was repointed. It compares ctimes, which the cage cannot
 set back, against a file it created at the project's root at launch, so the time is the file
 system's own, a network server's included. Working in such a repository, committing or running
-`git status` there, changes none of these and is not named. Neither is a repository the cage
-moves as it is, whose files keep their ctimes. What a repository's configuration names
-elsewhere, an included file or a `core.hooksPath` outside its git directory, is not followed.
+`git status` there, changes none of these and is not named. What a repository's configuration
+names elsewhere, an included file or a `core.hooksPath` outside its git directory, is not
+followed.
+
+A repository moved as it is keeps its files' ctimes, so sbx walks the project at launch too,
+before the cage runs, and notes which files, by device and inode, git reads in each repository
+there. The end of the session names a repository that is not the one it found at that path: one
+moved there by its `.git` or with a directory above it, one put in the place of another, a
+directory that lacked only a `HEAD` and was given one, or a stopped rebase moved into a
+repository that was there. A directory you had renamed during the session is named the same way
+when it holds a repository; one moved out of the project, or removed, is not. The walk at
+launch lasts 500 milliseconds at most. A repository it did not reach, as from a home directory,
+or that lay in a directory it skipped, is judged by ctimes alone, and the end of the session says
+that it had not looked at it.
 
 The walk goes below a bare repository too, and stops at a `.git`. It ends after 250,000
 directories or 3 seconds, and says so: a launch from your home directory reaches that bound. It
 says as well when it could not list a directory whose permissions the cage took away. It skips a directory tagged as a cache before the session, by the
 `CACHEDIR.TAG` of the Cache Directory Tagging convention (cargo's `target/`, pytest's and
 ruff's caches), which keeps a Rust project's walk to a few tens of milliseconds; a tag the cage
-writes during the session is not honored, and a repository placed inside a directory tagged
-before is not looked for. For a bare repository, your own git can refuse it outright:
+writes during the session, or moves in with the directory it tags, is not honored, and a
+repository placed inside a directory tagged before is not looked for. For a bare repository, your own git can refuse it outright:
 `git config --global safe.bareRepository explicit` has git read a bare repository only when
 named with `--git-dir`, which the cage cannot turn off from the repository's configuration,
 while submodules and worktrees keep working.

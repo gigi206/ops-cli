@@ -1739,6 +1739,76 @@ fn what_appeared_in_the_projects_git_is_named_after_the_session() {
     );
 }
 
+/// A repository below the root that the cage moves, by a directory above it or by its `.git`, keeps
+/// its files' times and is named all the same once the cage has exited, as is a directory that
+/// lacked only a `HEAD` and was given one. One the cage worked in, which rewrote its index, is not.
+/// Run under a network posture with no proxy, as the test above.
+#[test]
+fn a_repository_the_cage_moved_is_named_after_the_session() {
+    let (project, data, config) = (TmpDir::new("f"), TmpDir::new("f"), TmpDir::new("f"));
+    probe_or_skip!(
+        "a repository moved in a real cage",
+        sandbox_probe(project.path(), data.path())
+    );
+    let root = project.path();
+    for git_dir in ["in/tree/.git", "by/git/.git", "worked/.git", "half"] {
+        for dir in ["objects", "refs", "hooks"] {
+            std::fs::create_dir_all(root.join(git_dir).join(dir)).unwrap();
+        }
+        std::fs::write(root.join(git_dir).join("config"), b"[core]\n").unwrap();
+        if git_dir != "half" {
+            let head = root.join(git_dir).join("HEAD");
+            std::fs::write(head, b"ref: refs/heads/main\n").unwrap();
+        }
+    }
+    std::fs::create_dir_all(root.join("to")).unwrap();
+    std::fs::create_dir_all(config.path().join("sbx")).unwrap();
+    std::fs::write(
+        config.path().join("sbx/sbx.toml"),
+        "[network]\nmode = \"none\"\n",
+    )
+    .unwrap();
+    let out = common::isolated_sbx("fs-")
+        .args([
+            "run",
+            "--",
+            "sh",
+            "-c",
+            "mv in/tree to/tree && mv by/git/.git to/.git \
+             && echo 'ref: refs/heads/main' > half/HEAD \
+             && : > worked/.git/index.lock && mv worked/.git/index.lock worked/.git/index \
+             && echo MOVED",
+        ])
+        .current_dir(root)
+        .env("XDG_DATA_HOME", data.path())
+        .env("XDG_CONFIG_HOME", config.path())
+        .output()
+        .expect("run the cage");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("MOVED"),
+        "the cage moved them\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    for (holder, named) in [
+        ("to/tree", "to/tree/.git"),
+        ("to", "to/.git"),
+        ("half", "half"),
+    ] {
+        assert!(
+            stderr.lines().any(|line| {
+                line.contains(&format!("/{holder}` holds a repository"))
+                    && line.contains(&format!("/{named}`"))
+            }),
+            "{holder} is named\nstderr: {stderr}"
+        );
+    }
+    assert!(
+        !stderr.contains("/worked`"),
+        "working in a repository names nothing\nstderr: {stderr}"
+    );
+}
+
 /// A project whose root is a bare repository is warned about at launch, and what the cage changed
 /// of the files git reads there is named once it has exited. The two `[fs] readonly` entries the
 /// warning names hold them in place, and it is not printed then. Run under a network posture with
