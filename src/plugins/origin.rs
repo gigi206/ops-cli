@@ -94,6 +94,17 @@ impl Origin {
         }
     }
 
+    /// The record as the `--json` of a listing says it: its `kind`, and what that kind recorded.
+    pub(crate) fn document(&self) -> serde_json::Value {
+        match self {
+            Origin::Local { path, .. } => serde_json::json!({ "kind": "local", "path": path }),
+            Origin::Store { store, url, .. } => {
+                serde_json::json!({ "kind": "store", "store": store, "url": url })
+            }
+            Origin::Unknown => serde_json::json!({ "kind": "unknown" }),
+        }
+    }
+
     /// A short noun phrase for an inline marker, e.g. `[name taken by store 'mine']`. A store's
     /// name is written as it is: what records one and what reads it back both hold it to
     /// [`validate_install_name`](crate::plugins::validate_install_name).

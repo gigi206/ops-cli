@@ -203,6 +203,51 @@ impl Contested {
     }
 }
 
+/// How one entry of a store's catalogue stands on this machine: whether it is in place from that
+/// store, and what refuses its install when something does. Each `String` is what a listing says of
+/// it.
+#[derive(Debug, PartialEq, Eq)]
+enum Standing {
+    /// Nothing holds its name or its scheme.
+    Free,
+    /// In place, as the build the store lists.
+    Installed,
+    /// In place, as another build than the one the store lists.
+    OtherBuild(String),
+    /// In place and reaching nothing, since it claims what another plugin claims too.
+    Disabled(String),
+    /// Another plugin holds its name or its scheme.
+    Taken(String),
+    /// Several plugins claim its name or its scheme.
+    Contested(String),
+}
+
+impl Standing {
+    /// The word a document says it by, and what a listing says of it.
+    fn told(&self) -> (&'static str, Option<&str>) {
+        match self {
+            Standing::Free => ("free", None),
+            Standing::Installed => ("installed", None),
+            Standing::OtherBuild(why) => ("other-build", Some(why)),
+            Standing::Disabled(why) => ("disabled", Some(why)),
+            Standing::Taken(why) => ("taken", Some(why)),
+            Standing::Contested(why) => ("contested", Some(why)),
+        }
+    }
+
+    /// The trailing marker of the entry in a listing. One a user can simply install carries none.
+    fn marker(&self, pal: &style::Palette) -> String {
+        let r = pal.reset;
+        match self {
+            Standing::Free => String::new(),
+            Standing::Installed => format!("  {}[installed]{r}", pal.ok),
+            Standing::OtherBuild(why) | Standing::Taken(why) => format!("  {}[{why}]{r}", pal.warn),
+            Standing::Disabled(why) => format!("  {}[installed, disabled: {why}]{r}", pal.err),
+            Standing::Contested(why) => format!("  {}[{why}]{r}", pal.err),
+        }
+    }
+}
+
 impl InstalledIndex {
     /// Scan the plugins directory: the directory names (with their recorded origins), the schemes
     /// the registry resolved, and the manifest names every kind claims.
@@ -367,39 +412,32 @@ impl InstalledIndex {
             .is_some_and(|p| p.origin.is_store(store))
     }
 
-    /// The trailing marker for one entry of a store's listing: whether it is installed from this
-    /// very store, or blocked because its name or scheme is already taken by something else. An
-    /// entry a user can simply install carries no marker.
-    fn marker(
+    /// How one entry of a store's listing stands: installed from this very store, or blocked because
+    /// its name or scheme is already taken by something else.
+    fn standing(
         &self,
         name: &str,
         scheme: Option<&str>,
         listed_version: Option<&str>,
         listed_sha256: Option<&str>,
         store: &str,
-        pal: &style::Palette,
-    ) -> String {
-        let r = pal.reset;
+    ) -> Standing {
         // A link or a file under the name is no plugin, but the install refuses the name all the
         // same, and says what is there: so does this.
         if let Some(what) = self.strays.get(name) {
-            return format!("  {}[name taken by {what}]{r}", pal.warn);
+            return Standing::Taken(format!("name taken by {what}"));
         }
         if let Some(installed) = self.by_name.get(name) {
             if !self.installed_from(name, store) {
                 // The two-stores-one-name case (and the local-install-shadows-a-store case): the
                 // name is taken, so installing this entry would be refused. Name the holder rather
                 // than claiming the entry is installed — it is not *this* plugin that is.
-                return format!(
-                    "  {}[name taken by {}]{r}",
-                    pal.warn,
-                    installed.origin.short()
-                );
+                return Standing::Taken(format!("name taken by {}", installed.origin.short()));
             }
             // In place, but claiming a scheme someone else claims too: it resolves nothing, so a
             // bare `[installed]` would read as working.
             if let Some(over) = &installed.disabled_over {
-                return format!("  {}[installed, disabled: {}]{r}", pal.err, over.phrase());
+                return Standing::Disabled(over.phrase());
             }
             // Is what is installed the artifact this store lists *now*? The digests answer that
             // exactly — the catalogue pins the tree it offers, and the install recorded the tree it
@@ -409,36 +447,34 @@ impl InstalledIndex {
             let have = installed.version.as_deref().unwrap_or("").trim();
             if let (Some(theirs), Some(ours)) = (listed_sha256, installed.digest.as_deref()) {
                 if theirs != ours {
-                    return format!("  {}[{}]{r}", pal.warn, drift_wording(have, listed));
+                    return Standing::OtherBuild(drift_wording(have, listed));
                 }
-                return format!("  {}[installed]{r}", pal.ok);
+                return Standing::Installed;
             }
             // No digest on one side (a record predating them, or a source that pins none): fall
             // back to reporting the version strings without claiming a direction.
             if !listed.is_empty() && !have.is_empty() && listed != have {
-                return format!("  {}[installed v{have}, listed v{listed}]{r}", pal.warn);
+                return Standing::OtherBuild(format!("installed v{have}, listed v{listed}"));
             }
-            return format!("  {}[installed]{r}", pal.ok);
+            return Standing::Installed;
         }
         if let Some(scheme) = scheme {
             // The name is free, but a scheme is claimed by exactly one plugin — an install would be
             // refused for the scheme instead, which is far from obvious from a listing.
             // Written out: the holder is named by its directory, held to UTF-8 and nothing more.
             if let Some(other) = self.by_scheme.get(scheme) {
-                return format!(
-                    "  {}[scheme {scheme}:// taken by the installed plugin '{}']{r}",
-                    pal.warn,
+                return Standing::Taken(format!(
+                    "scheme {scheme}:// taken by the installed plugin '{}'",
                     diag::visible(other)
-                );
+                ));
             }
             // The name is free and nothing *resolves* that scheme — but several plugins claim it,
             // and an install is refused on that too.
             if let Some(claimants) = self.conflicts.get(scheme) {
-                return format!(
-                    "  {}[scheme {scheme}:// in conflict between {}]{r}",
-                    pal.err,
+                return Standing::Contested(format!(
+                    "scheme {scheme}:// in conflict between {}",
                     plugins::quoted_list(claimants)
-                );
+                ));
             }
         }
         // Every kind also claims its *manifest* name, which the `by_name` check above does not
@@ -447,20 +483,18 @@ impl InstalledIndex {
         // listing offers an entry the install refuses, or names another reason than the refusal.
         // Written out, as the scheme's holder above is.
         if let Some(other) = self.by_plugin_name.get(name) {
-            return format!(
-                "  {}[name taken by the installed plugin '{}']{r}",
-                pal.warn,
+            return Standing::Taken(format!(
+                "name taken by the installed plugin '{}'",
                 diag::visible(other)
-            );
+            ));
         }
         if let Some(claimants) = self.name_conflicts.get(name) {
-            return format!(
-                "  {}[name in conflict between {}]{r}",
-                pal.err,
+            return Standing::Contested(format!(
+                "name in conflict between {}",
                 plugins::quoted_list(claimants)
-            );
+            ));
         }
-        String::new()
+        Standing::Free
     }
 }
 
@@ -487,18 +521,18 @@ fn plugins_list(json: bool) -> ExitCode {
             "builtin_schemes": plugins::builtin_schemes(),
             "resolvers": registry
                 .resolvers()
-                .map(|p| serde_json::json!({
+                .map(|p| with_record(&layout, p.dir_name(), serde_json::json!({
                     "name": p.name,
                     "scheme": p.scheme,
                     "version": p.version,
                     "description": p.description,
                     "network": p.sandbox.network,
                     "healthy": p.check_exec().is_ok(),
-                }))
+                })))
                 .collect::<Vec<_>>(),
             "brokers": registry
                 .brokers()
-                .map(|p| serde_json::json!({
+                .map(|p| with_record(&layout, p.dir_name(), serde_json::json!({
                     "name": p.name,
                     "version": p.version,
                     "description": p.description,
@@ -507,17 +541,17 @@ fn plugins_list(json: bool) -> ExitCode {
                     "inspect_replies": p.broker.inspect_replies,
                     "network": p.sandbox.network,
                     "healthy": p.check_exec().is_ok(),
-                }))
+                })))
                 .collect::<Vec<_>>(),
             "signers": registry
                 .signers()
-                .map(|p| serde_json::json!({
+                .map(|p| with_record(&layout, p.dir_name(), serde_json::json!({
                     "name": p.name,
                     "version": p.version,
                     "description": p.description,
                     "network": p.sandbox.network,
                     "healthy": p.check_exec().is_ok(),
-                }))
+                })))
                 .collect::<Vec<_>>(),
             // A conflict is why an installed plugin does not resolve, so it belongs in the document
             // that says which ones do: without it a reader sees a plugin listed and absent from the
@@ -525,6 +559,10 @@ fn plugins_list(json: bool) -> ExitCode {
             "conflicts": registry
                 .conflicts()
                 .map(|(scheme, names)| serde_json::json!({ "scheme": scheme, "plugins": names }))
+                .collect::<Vec<_>>(),
+            "name_conflicts": registry
+                .name_conflicts()
+                .map(|(name, names)| serde_json::json!({ "name": name, "plugins": names }))
                 .collect::<Vec<_>>(),
             "warnings": warnings,
         });
@@ -1903,6 +1941,13 @@ struct Listed<'a> {
     sha256: Option<&'a str>,
 }
 
+impl Listed<'_> {
+    /// Whether the entry is in place from `store`: what `--installed` keeps.
+    fn in_place_from(&self, store: &str, installed: Option<&InstalledIndex>) -> bool {
+        installed.is_some_and(|index| index.installed_from(self.name, store))
+    }
+}
+
 /// Print one source's entries at `indent`, keeping only the installed ones when asked, and return
 /// how many were shown — so the caller can say a source has nothing installed rather than leaving a
 /// bare heading. Every entry carries the marker that says whether it is in place, or what holds its
@@ -1918,7 +1963,7 @@ fn print_listed(
     let (n, dim, r) = (pal.name, pal.dim, pal.reset);
     let mut shown = 0;
     for e in entries {
-        if only_installed && !installed.is_some_and(|i| i.installed_from(e.name, store)) {
+        if only_installed && !e.in_place_from(store, installed) {
             continue;
         }
         shown += 1;
@@ -1936,7 +1981,8 @@ fn print_listed(
         if let Some(i) = installed {
             out!(
                 "{}",
-                i.marker(e.name, e.scheme, e.version, e.sha256, store, pal)
+                i.standing(e.name, e.scheme, e.version, e.sha256, store)
+                    .marker(pal)
             );
         }
         outln!();
@@ -2073,7 +2119,12 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
             let entries: Vec<serde_json::Value> = match &catalogue {
                 Ok(cat) => listed_from_catalogue(cat)
                     .iter()
+                    .filter(|e| !only_installed || e.in_place_from(name, installed.as_ref()))
                     .map(|e| {
+                        let standing = installed
+                            .as_ref()
+                            .map(|i| i.standing(e.name, e.scheme, e.version, e.sha256, name));
+                        let told = standing.as_ref().map(Standing::told);
                         serde_json::json!({
                             "name": e.name,
                             "kind": e.kind.token(),
@@ -2081,6 +2132,8 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
                             "version": e.version,
                             "description": e.description,
                             "sha256": e.sha256,
+                            "state": told.map(|(state, _)| state),
+                            "why": told.and_then(|(_, why)| why),
                         })
                     })
                     .collect(),
@@ -2088,6 +2141,8 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
             };
             stores_out.push(serde_json::json!({
                 "name": name,
+                "url": cfg.url,
+                "key": catalogue::to_hex(&cfg.pubkey),
                 "locked_rev": cfg.locked_rev,
                 // The human listing marks this `[key not confirmed elsewhere]`; the field says the
                 // same thing without the bracket, because it is the one fact here a consumer might
@@ -2581,6 +2636,13 @@ fn plugins_info(key: Option<&str>, json: bool) -> ExitCode {
         return ExitCode::from(2);
     };
     if plugins::builtin_schemes().contains(&key) {
+        if json {
+            let doc = serde_json::json!({ "name": key, "kind": "built-in", "scheme": key });
+            return match crate::print_json("plugins info", &doc) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(code) => code,
+            };
+        }
         outln!("{key}: a built-in resolver (compiled into sbx, not a plugin)");
         return ExitCode::SUCCESS;
     }
@@ -2595,10 +2657,18 @@ fn plugins_info(key: Option<&str>, json: bool) -> ExitCode {
     // reads as a plugin that is not really installed. One name can reach only one of them: the
     // registry disables both when two plugins claim it.
     if let Some(b) = registry.broker(key) {
-        return info_broker(&layout, b, &pal);
+        return if json {
+            print_info_json(&layout, b.dir_name(), broker_document(b))
+        } else {
+            info_broker(&layout, b, &pal)
+        };
     }
     if let Some(s) = registry.signer(key) {
-        return info_signer(&layout, s, &pal);
+        return if json {
+            print_info_json(&layout, s.dir_name(), signer_document(s))
+        } else {
+            info_signer(&layout, s, &pal)
+        };
     }
     let Some(p) = registry.resolver(key) else {
         // A key can be absent for four different reasons, and `info <key>` is exactly the command a
@@ -2633,40 +2703,7 @@ fn plugins_info(key: Option<&str>, json: bool) -> ExitCode {
         return ExitCode::from(2);
     };
     if json {
-        // The grant is the reason this verb exists, so it is the part the document carries whole:
-        // what the plugin may run, read, and reach. `state` resolves to the directory the human
-        // line names, because "yes" without the path answers only half the question.
-        let doc = serde_json::json!({
-            "name": p.name,
-            "kind": "resolver",
-            "scheme": p.scheme,
-            "version": p.version,
-            "description": p.description,
-            "exec": p.exec.display().to_string(),
-            "healthy": p.check_exec().is_ok(),
-            "grant": {
-                "network": p.sandbox.network,
-                // `state` is said apart from its directory, which is null both where there is no
-                // grant and where the plugin's directory gives the state no place.
-                "state": p.sandbox.state,
-                "state_dir": p
-                    .sandbox
-                    .state
-                    .then(|| crate::sandbox::resolver::state_dir(p))
-                    .flatten()
-                    .map(|dir| dir.display().to_string()),
-                "programs": p.sandbox.programs,
-                "allow_paths": p.sandbox.allow_paths.iter().map(|x| x.display().to_string()).collect::<Vec<_>>(),
-                "mask_paths": p.sandbox.mask_paths.iter().map(|x| x.display().to_string()).collect::<Vec<_>>(),
-                "allow_env": p.sandbox.allow_env,
-                "allow_env_paths": p.sandbox.allow_env_paths,
-                "brokers": p.sandbox.brokers,
-            },
-        });
-        if let Err(code) = crate::print_json("plugins info", &doc) {
-            return code;
-        }
-        return ExitCode::SUCCESS;
+        return print_info_json(&layout, p.dir_name(), resolver_document(p));
     }
     let (h, n, err, r) = (pal.head, pal.name, pal.err, pal.reset);
     outln!("{h}resolver plugin:{r} {n}{}{r}", p.name);
@@ -2697,6 +2734,119 @@ fn plugins_info(key: Option<&str>, json: bool) -> ExitCode {
     );
     print_plugin_host_config(&p.name, &p.sandbox, here.as_ref(), err, r);
     ExitCode::SUCCESS
+}
+
+/// `doc` with what the data directory holds of the plugin it is about: the name `rm` takes, where it
+/// came from, and whether it still matches what was installed.
+fn with_record(
+    layout: &store::Layout,
+    dir_name: &str,
+    mut doc: serde_json::Value,
+) -> serde_json::Value {
+    doc["dir"] = dir_name.into();
+    doc["origin"] = plugins::origin::read(layout, dir_name).document();
+    doc["integrity"] = plugins::integrity(layout, dir_name).token().into();
+    doc
+}
+
+/// Print the document of one installed plugin.
+fn print_info_json(layout: &store::Layout, dir_name: &str, doc: serde_json::Value) -> ExitCode {
+    match crate::print_json("plugins info", &with_record(layout, dir_name, doc)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(code) => code,
+    }
+}
+
+/// What a plugin may run, read and reach: the reason `info` exists, so the document carries it
+/// whole. `state_dir` is said apart from `state`, since it is null both where there is no grant and
+/// where the plugin's directory gives the state no place.
+fn grant_document(grant: &plugins::SandboxGrant, state_dir: Option<PathBuf>) -> serde_json::Value {
+    let shown = |paths: &[PathBuf]| -> Vec<String> {
+        paths.iter().map(|p| p.display().to_string()).collect()
+    };
+    serde_json::json!({
+        "network": grant.network,
+        "state": grant.state,
+        "state_dir": state_dir.map(|dir| dir.display().to_string()),
+        "programs": grant.programs,
+        "allow_paths": shown(&grant.allow_paths),
+        "mask_paths": shown(&grant.mask_paths),
+        "allow_env": grant.allow_env,
+        "allow_env_paths": grant.allow_env_paths,
+        "brokers": grant.brokers,
+    })
+}
+
+/// The document of an installed resolver.
+fn resolver_document(p: &plugins::ResolverPlugin) -> serde_json::Value {
+    let state_dir = p
+        .sandbox
+        .state
+        .then(|| crate::sandbox::resolver::state_dir(p))
+        .flatten();
+    serde_json::json!({
+        "name": p.name,
+        "kind": "resolver",
+        "scheme": p.scheme,
+        "version": p.version,
+        "description": p.description,
+        "exec": p.exec.display().to_string(),
+        "healthy": p.check_exec().is_ok(),
+        "grant": grant_document(&p.sandbox, state_dir),
+    })
+}
+
+/// The document of an installed broker: its grant, the protocol it rules on, and the host resource
+/// the global config binds it to. `bound` is null when none does; `bound_known` is false when that
+/// config is not read.
+fn broker_document(p: &plugins::broker::BrokerPlugin) -> serde_json::Value {
+    let here = config_here(GRANT_UNREAD);
+    let bound = here
+        .as_ref()
+        .and_then(|cfg| cfg.brokers.iter().find(|b| b.name == p.name))
+        .map(|b| serde_json::json!({ "socket": b.socket.describe(), "allow": b.allow }));
+    serde_json::json!({
+        "name": p.name,
+        "kind": "broker",
+        "version": p.version,
+        "description": p.description,
+        "exec": p.exec.display().to_string(),
+        "healthy": p.check_exec().is_ok(),
+        "grant": grant_document(&p.sandbox, None),
+        "broker": {
+            "framing": p.broker.framing.token(),
+            "max_frame": p.broker.max_frame,
+            "host_deadline": p.broker.host_deadline.as_secs(),
+            "socket_name": p.broker.socket_name,
+            "cage_env": p.broker.cage_env,
+            "cage_env_dir": p.broker.cage_env_dir,
+            "at_host_path": p.broker.at_host_path,
+            "host_greets": p.broker.host_greets,
+            "inspect_replies": p.broker.inspect_replies,
+            "uses_secret": p.broker.uses_secret,
+            "bound_known": here.is_some(),
+            "bound": bound,
+        },
+    })
+}
+
+/// The document of an installed signer: its grant and what it holds at the auth point.
+fn signer_document(p: &plugins::signer::SignerPlugin) -> serde_json::Value {
+    serde_json::json!({
+        "name": p.name,
+        "kind": "signer",
+        "version": p.version,
+        "description": p.description,
+        "exec": p.exec.display().to_string(),
+        "healthy": p.check_exec().is_ok(),
+        "grant": grant_document(&p.sandbox, None),
+        "signer": {
+            "sets_headers": p.signer.sets_headers,
+            "sees_headers": p.signer.sees_headers,
+            "reads_secret": p.signer.reads_secret,
+            "body_digest": p.signer.body_digest.map(|algorithm| algorithm.name()),
+        },
+    })
 }
 
 /// What an installed plugin says about itself, whatever its type: the manifest's display fields,
@@ -3430,7 +3580,8 @@ mod tests {
             Some("1.0.0"),
         )]);
         assert_eq!(
-            idx.marker("kp", Some("kp"), Some("1.0.0"), None, "mine", &plain()),
+            idx.standing("kp", Some("kp"), Some("1.0.0"), None, "mine")
+                .marker(&plain()),
             "  [installed]"
         );
     }
@@ -3450,7 +3601,8 @@ mod tests {
             None,
         )]);
         assert_eq!(
-            idx.marker("kp", Some("kp"), None, None, "other", &plain()),
+            idx.standing("kp", Some("kp"), None, None, "other")
+                .marker(&plain()),
             "  [name taken by store 'mine']"
         );
         // The same rule across sources: a local install shadows a store's entry, and a built-in
@@ -3465,13 +3617,15 @@ mod tests {
             None,
         )]);
         assert_eq!(
-            idx.marker("kp", Some("kp"), None, None, "mine", &plain()),
+            idx.standing("kp", Some("kp"), None, None, "mine")
+                .marker(&plain()),
             "  [name taken by a local install]"
         );
         // A plugin installed before origins were recorded holds the name just as firmly.
         let idx = index(&[("kp", "kp", Origin::Unknown, None)]);
         assert_eq!(
-            idx.marker("kp", Some("kp"), None, None, "mine", &plain()),
+            idx.standing("kp", Some("kp"), None, None, "mine")
+                .marker(&plain()),
             "  [name taken by an unknown source]"
         );
     }
@@ -3489,7 +3643,8 @@ mod tests {
             None,
         )]);
         assert_eq!(
-            idx.marker("kp", Some("kp"), None, None, "mine", &plain()),
+            idx.standing("kp", Some("kp"), None, None, "mine")
+                .marker(&plain()),
             "  [scheme kp:// taken by the installed plugin 'other']"
         );
     }
@@ -3507,7 +3662,8 @@ mod tests {
             },
         );
         assert_eq!(
-            idx.marker("kp", Some("kp"), None, None, "mine", &plain()),
+            idx.standing("kp", Some("kp"), None, None, "mine")
+                .marker(&plain()),
             "  [scheme kp:// in conflict between `one`, `two`]"
         );
     }
@@ -3523,9 +3679,33 @@ mod tests {
         };
         let idx = conflicted_index("kp", &["kp", "kp-fork"], store);
         assert_eq!(
-            idx.marker("kp", Some("kp"), Some("1.0.0"), None, "mine", &plain()),
+            idx.standing("kp", Some("kp"), Some("1.0.0"), None, "mine")
+                .marker(&plain()),
             "  [installed, disabled: scheme kp:// in conflict]"
         );
+    }
+
+    /// A consumer of the JSON listing goes by the word, and the person by what stands beside it.
+    #[test]
+    fn each_standing_has_a_word_of_its_own_and_says_what_its_marker_does() {
+        let why = || "said of it".to_string();
+        for (standing, word) in [
+            (Standing::Free, "free"),
+            (Standing::Installed, "installed"),
+            (Standing::OtherBuild(why()), "other-build"),
+            (Standing::Disabled(why()), "disabled"),
+            (Standing::Taken(why()), "taken"),
+            (Standing::Contested(why()), "contested"),
+        ] {
+            let (told, beside) = standing.told();
+            assert_eq!(told, word);
+            let marked = standing.marker(&plain());
+            assert_eq!(
+                marked.contains("said of it"),
+                beside.is_some(),
+                "{word}: {marked}"
+            );
+        }
     }
 
     #[test]
@@ -3540,7 +3720,8 @@ mod tests {
             None,
         )]);
         assert_eq!(
-            idx.marker("kp", Some("kp"), Some("1.0.0"), None, "mine", &plain()),
+            idx.standing("kp", Some("kp"), Some("1.0.0"), None, "mine")
+                .marker(&plain()),
             ""
         );
     }
@@ -3562,12 +3743,16 @@ mod tests {
             )])
         };
         assert_eq!(
-            store(Some("1.0.0")).marker("kp", Some("kp"), Some("2.0.0"), None, "mine", &plain()),
+            store(Some("1.0.0"))
+                .standing("kp", Some("kp"), Some("2.0.0"), None, "mine")
+                .marker(&plain()),
             "  [installed v1.0.0, listed v2.0.0]"
         );
         // A version missing on either side is not a drift, just less to say.
         assert_eq!(
-            store(None).marker("kp", Some("kp"), Some("2.0.0"), None, "mine", &plain()),
+            store(None)
+                .standing("kp", Some("kp"), Some("2.0.0"), None, "mine")
+                .marker(&plain()),
             "  [installed]"
         );
     }
@@ -3591,50 +3776,50 @@ mod tests {
         // Same tree: nothing to do, whatever the version strings would suggest.
         let idx = store_index(&"a".repeat(64), "1.0.0");
         assert_eq!(
-            idx.marker(
+            idx.standing(
                 "kp",
                 Some("kp"),
                 Some("1.0.0"),
                 Some(&"a".repeat(64)),
-                "mine",
-                &plain()
-            ),
+                "mine"
+            )
+            .marker(&plain()),
             "  [installed]"
         );
         // A different tree with an ordered pair of versions: a direction can be named.
         assert_eq!(
-            idx.marker(
+            idx.standing(
                 "kp",
                 Some("kp"),
                 Some("1.1.0"),
                 Some(&"b".repeat(64)),
-                "mine",
-                &plain()
-            ),
+                "mine"
+            )
+            .marker(&plain()),
             "  [update available: v1.0.0 → v1.1.0]"
         );
         // The case a version comparison cannot see at all: a republish under the same version.
         assert_eq!(
-            idx.marker(
+            idx.standing(
                 "kp",
                 Some("kp"),
                 Some("1.0.0"),
                 Some(&"b".repeat(64)),
-                "mine",
-                &plain()
-            ),
+                "mine"
+            )
+            .marker(&plain()),
             "  [installed v1.0.0, the store lists a different build of v1.0.0]"
         );
         // A store that rolled back is not an upgrade, and saying so is the point of ordering.
         assert_eq!(
-            idx.marker(
+            idx.standing(
                 "kp",
                 Some("kp"),
                 Some("0.9.0"),
                 Some(&"b".repeat(64)),
-                "mine",
-                &plain()
-            ),
+                "mine"
+            )
+            .marker(&plain()),
             "  [ahead of the store: installed v1.0.0, listed v0.9.0]"
         );
     }
@@ -3678,17 +3863,23 @@ mod tests {
     fn a_scheme_less_entry_whose_manifest_name_is_taken_is_not_offered_as_installable() {
         let idx = hand_placed_broker("vault-dev", "vault-broker");
         assert_eq!(
-            idx.marker("vault-broker", None, Some("1.0.0"), None, "mine", &plain()),
+            idx.standing("vault-broker", None, Some("1.0.0"), None, "mine")
+                .marker(&plain()),
             "  [name taken by the installed plugin 'vault-dev']",
             "the marker names the directory `sbx plugins rm` takes, which is the way out"
         );
         // The directory name is still answered by the directory index, on its own terms.
         assert_eq!(
-            idx.marker("vault-dev", None, None, None, "mine", &plain()),
+            idx.standing("vault-dev", None, None, None, "mine")
+                .marker(&plain()),
             "  [name taken by an unknown source]"
         );
         // And a name no installed plugin declares stays installable.
-        assert_eq!(idx.marker("kp", None, None, None, "mine", &plain()), "");
+        assert_eq!(
+            idx.standing("kp", None, None, None, "mine")
+                .marker(&plain()),
+            ""
+        );
     }
 
     /// A name two plugins declare disables both and is refused by an install exactly as an
@@ -3704,7 +3895,8 @@ mod tests {
             vec!["vault-dev".to_string(), "vault-fork".to_string()],
         );
         assert_eq!(
-            idx.marker("vault-broker", None, None, None, "mine", &plain()),
+            idx.standing("vault-broker", None, None, None, "mine")
+                .marker(&plain()),
             "  [name in conflict between `vault-dev`, `vault-fork`]"
         );
     }
@@ -3752,17 +3944,20 @@ mod tests {
 
         let idx = InstalledIndex::scan(&layout);
         assert_eq!(
-            idx.marker("kp", Some("kp"), Some("1.0.0"), None, "mine", &plain()),
+            idx.standing("kp", Some("kp"), Some("1.0.0"), None, "mine")
+                .marker(&plain()),
             "  [name taken by the installed plugin 'vault-dev']"
         );
         // The scheme is named first when both are held, as the install's refusal names it.
         assert_eq!(
-            idx.marker("kp", Some("vault"), None, None, "mine", &plain()),
+            idx.standing("kp", Some("vault"), None, None, "mine")
+                .marker(&plain()),
             "  [scheme vault:// taken by the installed plugin 'vault-dev']"
         );
         // A name no installed plugin declares stays installable.
         assert_eq!(
-            idx.marker("pass", Some("pass"), None, None, "mine", &plain()),
+            idx.standing("pass", Some("pass"), None, None, "mine")
+                .marker(&plain()),
             ""
         );
 
@@ -3770,7 +3965,8 @@ mod tests {
         place("vault-fork", "kp", "vaultb");
         let idx = InstalledIndex::scan(&layout);
         assert_eq!(
-            idx.marker("kp", Some("kp"), None, None, "mine", &plain()),
+            idx.standing("kp", Some("kp"), None, None, "mine")
+                .marker(&plain()),
             "  [name in conflict between `vault-dev`, `vault-fork`]"
         );
     }
@@ -3789,16 +3985,19 @@ mod tests {
 
         let idx = InstalledIndex::scan(&layout);
         assert_eq!(
-            idx.marker("kp", Some("kp"), None, None, "mine", &plain()),
+            idx.standing("kp", Some("kp"), None, None, "mine")
+                .marker(&plain()),
             "  [name taken by a symbolic link]"
         );
         assert_eq!(
-            idx.marker("pass", None, None, None, "mine", &plain()),
+            idx.standing("pass", None, None, None, "mine")
+                .marker(&plain()),
             "  [name taken by a file]"
         );
         // A name nothing sits under stays installable.
         assert_eq!(
-            idx.marker("otp", Some("otp"), None, None, "mine", &plain()),
+            idx.standing("otp", Some("otp"), None, None, "mine")
+                .marker(&plain()),
             ""
         );
     }

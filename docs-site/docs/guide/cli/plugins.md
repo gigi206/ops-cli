@@ -48,9 +48,25 @@ line or a line separator, in the `exec` path, a grant path, a `[broker.<name>] a
 `--json` on `list`, `info` and `store list` emits a document instead of the listing. `list` keeps
 one array per kind rather than flattening them, because the distinction is load-bearing: a
 `scheme://` reaches a resolver and never a broker. `info` carries the sandbox grant whole, which is
-the reason that verb exists. `store list` marks an unconfirmed key as a field rather than as the
-`[key not confirmed elsewhere]` bracket, and lists no stores as an empty array rather than as the
-line telling you how to add one.
+the reason that verb exists, and for a broker or a signer what its own page adds, under `broker` or
+`signer`. Both say of each plugin the directory it is installed in (`dir`, the name `rm` takes), its
+`origin`, and its `integrity`: `unchanged` or `modified` since the install, `unrecorded` when no
+digest was kept, `unreadable` when the tree cannot be hashed.
+
+`store list` gives each store's `url` and pinned `key`, and marks an unconfirmed key as a field
+rather than as the `[key not confirmed elsewhere]` bracket. It lists no stores as an empty array
+rather than as the line telling you how to add one, and `--installed` keeps the entries the listing
+keeps. Each entry carries a `state`, and in `why` the
+words the listing shows in brackets:
+
+| `state` | The entry |
+|---|---|
+| `free` | is not installed, and no installed plugin holds its name or its scheme |
+| `installed` | is in place from this store |
+| `other-build` | is in place from this store, as another build than the one it lists now |
+| `disabled` | is in place from this store, and claims what another plugin claims too |
+| `taken` | cannot be installed: another plugin holds its name or its scheme, or a link or a file sits under its name |
+| `contested` | cannot be installed: several plugins claim its name or its scheme |
 
 A resolver is named by the `scheme://` it claims. A [broker](../configuration/broker)
 claims none, so `info` takes the name `[broker.<name>]` binds, and its page adds the
