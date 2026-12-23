@@ -16,12 +16,13 @@
 //! of a host, and `forward` puts a cage's own server on another port of this one.
 
 use std::net::TcpStream;
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use ring::rand::SecureRandom as _;
 
 use crate::sandbox::ServedRequest;
+use crate::sandbox::locks::locked;
 use crate::trust::hash_bytes;
 
 /// How long a ticket may be exchanged for. A person clicks the link as it is printed; the terminal
@@ -33,6 +34,11 @@ const TICKET_LIVES: Duration = Duration::from_secs(120);
 type Hashed = String;
 
 /// The tickets and the sessions of one run of the console, bound to the port it listens on.
+///
+/// Both lists are taken back after a panic ([`locked`]). Each change to them is a single call, so
+/// neither can be left holding a secret it was not given, and a ticket leaves its list before it is
+/// weighed, so none is good twice. Refused instead, they would answer nobody until the console is
+/// run again.
 pub(super) struct Gate {
     port: u16,
     tickets: Mutex<Vec<(Hashed, Instant)>>,
@@ -63,7 +69,7 @@ impl Gate {
     /// A ticket for one session, good once and for [`TICKET_LIVES`].
     pub(super) fn ticket(&self) -> Option<String> {
         let ticket = secret()?;
-        let mut held = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = locked(&self.tickets);
         held.retain(|(_, until)| *until > Instant::now());
         held.push((hash_bytes(ticket.as_bytes()), Instant::now() + TICKET_LIVES));
         Some(ticket)
@@ -73,7 +79,7 @@ impl Gate {
     pub(super) fn exchange(&self, ticket: &str) -> Option<String> {
         let given = hash_bytes(ticket.as_bytes());
         {
-            let mut held = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut held = locked(&self.tickets);
             let at = held.iter().position(|(hash, _)| *hash == given)?;
             let (_, until) = held.swap_remove(at);
             if until <= Instant::now() {
@@ -81,10 +87,7 @@ impl Gate {
             }
         }
         let token = secret()?;
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(hash_bytes(token.as_bytes()));
+        locked(&self.sessions).push(hash_bytes(token.as_bytes()));
         Some(token)
     }
 
@@ -97,10 +100,7 @@ impl Gate {
             return false;
         };
         let given = hash_bytes(token.as_bytes());
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(&given)
+        locked(&self.sessions).contains(&given)
     }
 
     /// Whether `request` names the console by its own address. A name that resolves to this machine

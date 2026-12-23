@@ -152,7 +152,7 @@ fn links_on_demand(gate: &Gate) {
 
 /// Hand `link` to the browser of the desktop. A machine with none has the link on the terminal.
 fn open_in_browser(link: &str) {
-    let Some(opener) = crate::pathfind::find_on_path("xdg-open") else {
+    let Some(opener) = crate::store::find_trusted_on_path("xdg-open") else {
         return;
     };
     let spawned = Command::new(opener)
