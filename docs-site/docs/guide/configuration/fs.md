@@ -725,7 +725,7 @@ is not affected.
 
 `[fs] deny` is **a reduction of exposure**, not a boundary of the same class as
 [`[network] deny`](network). Egress is fail-closed: what is not allowed does not pass.
-This is different, and it has three named holes:
+This is different, and it has four named holes:
 
 1. **A second hard link.** A mask covers a *path*, not an inode. If another name in the
    project points at the same file, the content is readable through it. `sbx` warns at
@@ -738,6 +738,11 @@ This is different, and it has three named holes:
    at launch; a file created afterwards matching a file pattern is not covered. A denied
    directory does not have this hole.
 3. **A path nobody listed.** There is no allowlist form: what you did not name is open.
+4. **What git already holds.** A mask closes the file in the work tree. If it was ever committed,
+   its content is in git's objects as well, and `git show HEAD:prod.key` in the cage prints it.
+   `sbx` warns at launch when git tracks a masked path, until that path has the `skip-worktree` flag
+   ([below](#git)). A path committed once and removed since is not tracked any more, and is not
+   warned about. Rotating the secret is what closes this one.
 
 The cage cannot open any of these itself: it cannot create a hard link across a mask, and
 it cannot write a file into a denied directory. They are ways the *host side* can leave a
@@ -770,6 +775,10 @@ all.
 
 Masking a **gitignored** file (the usual case for a key or a `.env`) is completely
 transparent: `git status` is clean and commits work.
+
+A tracked file is also in the history, which the mask does not close: the agent can read what was
+committed of it with `git show`, whatever the mask does to the file, and the flag below does not change that ([what
+it does not cover](#what-it-does-not-cover)).
 
 If you do need to mask a tracked file, run this once in the project:
 

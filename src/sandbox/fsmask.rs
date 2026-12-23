@@ -5003,6 +5003,10 @@ fn guard_links(
 /// the file, `git status` reads clean, and a commit of everything else succeeds. sbx never runs it
 /// — it is a local flag on the user's own clone, and a launcher that silently reconfigured a
 /// repository would be a worse surprise than the warning.
+///
+/// The flag has no bearing on what is committed already: git keeps the content in its objects,
+/// which the mask does not close, and the cage's own git reads it back. The warning says so ahead
+/// of the entry and the path, since a launch cuts a long one short.
 fn guard_git_tracked(root: &Path, denied: &[Masked], warnings: &mut Vec<String>) {
     if denied.is_empty() {
         return;
@@ -5028,10 +5032,10 @@ fn guard_git_tracked(root: &Path, denied: &[Masked], warnings: &mut Vec<String>)
         };
         if hit {
             warnings.push(format!(
-                "`[fs] deny` covers `{}`, which git tracks — a masked tracked path makes every \
-                 `git commit` in the cage fail, not just one touching it. Run \
-                 `git update-index --skip-worktree {rel}` in this project and both work: the file \
-                 stays closed and commits succeed",
+                "`[fs] deny` closes a file git tracks, not what is committed of it, which \
+                 `git show` reads from git's objects: `{}`. And every `git commit` in the cage \
+                 fails, not just one touching it, until you run `git update-index \
+                 --skip-worktree {rel}` in this project: the file stays closed and commits succeed",
                 m.pattern
             ));
         }
@@ -12547,6 +12551,20 @@ mod tests {
                 .any(|w| w.contains("update-index --skip-worktree prod.key")),
             "the warning has to carry the cure, not just the problem: {warned:?}"
         );
+        // The history is said first, and whole in what a launch prints whatever the path's length.
+        let long = format!("{}/{}", "d".repeat(200), "k".repeat(200));
+        std::fs::create_dir_all(root.join(&long).parent().unwrap()).unwrap();
+        std::fs::write(root.join(&long), b"SECRET").unwrap();
+        std::fs::write(git.join("index"), index_listing(&[long.as_str()])).unwrap();
+        for denied in ["d*/", long.as_str()] {
+            let said = expand(&root, &policy(&[denied], &[]), &[], None).warnings;
+            assert!(
+                said.iter().any(|w| crate::sandbox::sanitize(w)
+                    .contains("not what is committed of it, which `git show` reads")),
+                "{denied}: {said:?}"
+            );
+        }
+        std::fs::write(git.join("index"), index_listing(&["prod.key"])).unwrap();
         // An untracked mask in the same repository says nothing.
         let quiet = expand(&root, &policy(&["secrets/"], &[]), &[], None).warnings;
         assert!(
