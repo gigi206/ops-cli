@@ -395,6 +395,9 @@ fn disabled_mise_tools(env: &[(String, String)]) -> Vec<&str> {
 /// real directories are skipped, and the check is bash tests and globs only, so a launch where
 /// nothing is broken runs no extra process.
 ///
+/// Every variable the script sets is named `sbx_…`: a name the cage's environment carries is
+/// exported already, so the command the script `exec`s would receive the script's value of it.
+///
 /// The version is the one value the cage chooses: it is the name of a directory in the cage's
 /// writable pool, and it reaches both mise's version spec and the launching terminal, where mise
 /// prints it. So a directory whose name is anything but a plain version (digits, letters, `.`, `_`,
@@ -447,25 +450,25 @@ pub(super) fn wrap_mise_equip(
             None => "\"${MISE_DATA_DIR:-$HOME/.local/share/mise}\"".to_string(),
         };
         format!(
-            "d={data_dir}\n\
-             a=$(({n} + 1)); k={m}\n\
-             while [ \"$k\" -gt 0 ]; do\n\
-             loc=\"${{!a}}\"; b=$((a + 1)); key=\"${{!b}}\"; c=$((a + 2)); shown=\"${{!c}}\"\n\
-             for t in \"$d\"/installs/*; do\n\
-             n=\"${{t##*/}}\"; n=\"${{n//[!0-9A-Za-z]/}}\"; [ \"${{n,,}}\" = \"$key\" ] || continue\n\
-             for v in \"$t\"/*; do\n\
-             [ -d \"$v\" ] && [ ! -L \"$v\" ] || continue\n\
-             case \"${{v##*/}}\" in ''|*[!0-9A-Za-z._+-]*) continue;; esac\n\
-             for py in \"$v\"/*/bin/python; do\n\
-             if [ -L \"$py\" ] && [ ! -e \"$py\" ]; then\n\
-             echo \"sbx: $shown: the Python its environment was built on is no longer in the cage; reinstalling it\" 1>&2\n\
-             {data_dir_prefix}{mise} install --force \"$loc@${{v##*/}}\" 1>&2\n\
+            "sbx_d={data_dir}\n\
+             sbx_a=$(({n} + 1)); sbx_k={m}\n\
+             while [ \"$sbx_k\" -gt 0 ]; do\n\
+             sbx_loc=\"${{!sbx_a}}\"; sbx_b=$((sbx_a + 1)); sbx_key=\"${{!sbx_b}}\"; sbx_c=$((sbx_a + 2)); sbx_shown=\"${{!sbx_c}}\"\n\
+             for sbx_t in \"$sbx_d\"/installs/*; do\n\
+             sbx_n=\"${{sbx_t##*/}}\"; sbx_n=\"${{sbx_n//[!0-9A-Za-z]/}}\"; [ \"${{sbx_n,,}}\" = \"$sbx_key\" ] || continue\n\
+             for sbx_v in \"$sbx_t\"/*; do\n\
+             [ -d \"$sbx_v\" ] && [ ! -L \"$sbx_v\" ] || continue\n\
+             case \"${{sbx_v##*/}}\" in ''|*[!0-9A-Za-z._+-]*) continue;; esac\n\
+             for sbx_py in \"$sbx_v\"/*/bin/python; do\n\
+             if [ -L \"$sbx_py\" ] && [ ! -e \"$sbx_py\" ]; then\n\
+             echo \"sbx: $sbx_shown: the Python its environment was built on is no longer in the cage; reinstalling it\" 1>&2\n\
+             {data_dir_prefix}{mise} install --force \"$sbx_loc@${{sbx_v##*/}}\" 1>&2\n\
              break\n\
              fi\n\
              done\n\
              done\n\
              done\n\
-             a=$((a + 3)); k=$((k - 1))\n\
+             sbx_a=$((sbx_a + 3)); sbx_k=$((sbx_k - 1))\n\
              done\n"
         )
     };
@@ -481,10 +484,10 @@ pub(super) fn wrap_mise_equip(
                 false => String::new(),
             };
             format!(
-                "missing=(); for t in \"${{@:1:{n}}}\"; do \
-                 {data_dir_prefix}{mise} where -- \"$t\" >/dev/null 2>&1 || missing+=(\"$t\"); done; \
-                 if [ \"${{#missing[@]}}\" -gt 0 ]; then \
-                 {data_dir_prefix}{mise} install -- \"${{missing[@]}}\" 1>&2{hint}; fi; \
+                "sbx_missing=(); for sbx_t in \"${{@:1:{n}}}\"; do \
+                 {data_dir_prefix}{mise} where -- \"$sbx_t\" >/dev/null 2>&1 || sbx_missing+=(\"$sbx_t\"); done; \
+                 if [ \"${{#sbx_missing[@]}}\" -gt 0 ]; then \
+                 {data_dir_prefix}{mise} install -- \"${{sbx_missing[@]}}\" 1>&2{hint}; fi; \
                  {data_dir_prefix}{mise} reshim 1>&2"
             )
         }
@@ -564,28 +567,28 @@ pub(super) fn wrap_flake_equip(
     // The hard-fail (exit 1) is reserved for the case where no prior good build exists at all.
     let script = format!(
         "{mkdir} -p {dir}\n\
-         n={n}\n\
-         while [ \"$n\" -gt 0 ]; do\n\
-         ref=\"$1\"; target=\"$2\"; good=\"$3\"; key=\"$4\"\n\
-         if [ ! -e \"$target/bin\" ] && {{ [ ! -e \"$target.failed\" ] || [ ! -e \"$good/bin\" ]; }}; then\n\
-         {nix} build \"$ref\" --no-write-lock-file --out-link \"$target\" 1>&2\n\
-         [ -e \"$target/bin\" ] || [ \"$target\" = \"$good\" ] || [ ! -e \"$good/bin\" ] || {touch} \"$target.failed\"\n\
+         sbx_n={n}\n\
+         while [ \"$sbx_n\" -gt 0 ]; do\n\
+         sbx_ref=\"$1\"; sbx_target=\"$2\"; sbx_good=\"$3\"; sbx_key=\"$4\"\n\
+         if [ ! -e \"$sbx_target/bin\" ] && {{ [ ! -e \"$sbx_target.failed\" ] || [ ! -e \"$sbx_good/bin\" ]; }}; then\n\
+         {nix} build \"$sbx_ref\" --no-write-lock-file --out-link \"$sbx_target\" 1>&2\n\
+         [ -e \"$sbx_target/bin\" ] || [ \"$sbx_target\" = \"$sbx_good\" ] || [ ! -e \"$sbx_good/bin\" ] || {touch} \"$sbx_target.failed\"\n\
          fi\n\
-         if [ -e \"$target/bin\" ]; then\n\
-         {rm} -f \"$target.failed\"\n\
-         sp=$({readlink} -f \"$target\")\n\
-         [ \"$target\" != \"$good\" ] && {ln} -sfn \"$sp\" \"$good\"\n\
-         elif [ -e \"$good/bin\" ]; then\n\
-         sp=$({readlink} -f \"$good\")\n\
-         echo \"sbx: flake '$key': build failed — falling back to the last good build; a new revision (or, for an inline flake, an edit) triggers a fresh build, and so does removing $target.failed in the cage\" 1>&2\n\
+         if [ -e \"$sbx_target/bin\" ]; then\n\
+         {rm} -f \"$sbx_target.failed\"\n\
+         sbx_sp=$({readlink} -f \"$sbx_target\")\n\
+         [ \"$sbx_target\" != \"$sbx_good\" ] && {ln} -sfn \"$sbx_sp\" \"$sbx_good\"\n\
+         elif [ -e \"$sbx_good/bin\" ]; then\n\
+         sbx_sp=$({readlink} -f \"$sbx_good\")\n\
+         echo \"sbx: flake '$sbx_key': build failed — falling back to the last good build; a new revision (or, for an inline flake, an edit) triggers a fresh build, and so does removing $sbx_target.failed in the cage\" 1>&2\n\
          else\n\
-         echo \"sbx: flake '$key': the build failed and there is no prior build to fall back to; the next launch tries again\" 1>&2\n\
+         echo \"sbx: flake '$sbx_key': the build failed and there is no prior build to fall back to; the next launch tries again\" 1>&2\n\
          exit 1\n\
          fi\n\
-         [ -n \"$sp\" ] && {mkdir} -p /nix/var/nix/gcroots \
-         && {ln} -sfn \"$sp\" \"/nix/var/nix/gcroots/sbx-flake-$key\"\n\
+         [ -n \"$sbx_sp\" ] && {mkdir} -p /nix/var/nix/gcroots \
+         && {ln} -sfn \"$sbx_sp\" \"/nix/var/nix/gcroots/sbx-flake-$sbx_key\"\n\
          shift 4\n\
-         n=$((n - 1))\n\
+         sbx_n=$((sbx_n - 1))\n\
          done\n\
          {exec}",
         dir = shell_quote(&flake_dir.to_string_lossy()),

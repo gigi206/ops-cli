@@ -77,16 +77,16 @@ fn hold_unlinked(path: &Path) -> std::io::Result<HeldSource> {
 /// A path that cannot be read is a difference like any other, and is reported as nothing readable
 /// rather than in `stat`'s words: those quote the path again, and GNU `stat` under a UTF-8 locale
 /// leaves a reordering character in it as it is.
-const CHECK: &str = r#"stat=$1; n=$2; shift 2
-while [ "$n" -gt 0 ]; do
-  found=$("$stat" -c %d:%i -- "$1" 2>/dev/null) || found='nothing readable'
-  if [ "$found" != "$3" ]; then
+const CHECK: &str = r#"sbx_stat=$1; sbx_n=$2; shift 2
+while [ "$sbx_n" -gt 0 ]; do
+  sbx_found=$("$sbx_stat" -c %d:%i -- "$1" 2>/dev/null) || sbx_found='nothing readable'
+  if [ "$sbx_found" != "$3" ]; then
     printf 'sbx: the bind at %s is not the source the launch opened (found %s, opened %s), %s\n' \
-      "$2" "$found" "$3" 'so the command was not run' >&2
+      "$2" "$sbx_found" "$3" 'so the command was not run' >&2
     exit 125
   fi
   shift 3
-  n=$((n - 1))
+  sbx_n=$((sbx_n - 1))
 done
 exec -- "$@"
 "#;
@@ -103,7 +103,8 @@ exec -- "$@"
 ///
 /// It runs ahead of every wrap the launch composed, so nothing in the cage starts on a mount it has
 /// not checked, and it `exec`s the command, which keeps the pid, the signals and the exit status the
-/// command would have had. The shell is started with `-p`, which skips the startup file `BASH_ENV`
+/// command would have had. The names it sets are sbx's own (`sbx_…`): one the cage's environment
+/// carries is exported, so the command would receive the check's value of it. The shell is started with `-p`, which skips the startup file `BASH_ENV`
 /// names and the functions the environment exports: a trusted config may set either, and both would
 /// run before the check. They still reach the command, in the environment it inherits. `stat` is
 /// run by absolute path from the same coreutils as `env_bin`, whose store path the launch pins

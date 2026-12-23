@@ -208,6 +208,44 @@ pub(crate) fn write_script(path: &Path, body: &str) {
         .expect("the stand-in is executable");
 }
 
+/// The names whose value a preamble changes for the command it `exec`s: every word of its script is
+/// exported to it beforehand, and the command, `env`, prints what reached it. `argv` is the
+/// preamble's without a command, `given` the variables its script reads. The names sbx keeps for
+/// itself (`sbx_…`) are left out, as is `_`, which bash sets for every command it runs.
+pub(crate) fn names_a_preamble_changes(
+    argv: &[std::ffi::OsString],
+    dir: &Path,
+    given: &[(&str, &str)],
+) -> Vec<String> {
+    let at = argv.iter().position(|a| a == "-c").expect("a `-c` script") + 1;
+    let script = argv[at].to_str().expect("a UTF-8 script");
+    let mut env: std::collections::BTreeMap<&str, &str> = script
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| w.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
+        .filter(|w| !w.starts_with("sbx_") && !matches!(*w, "_" | "PATH"))
+        .map(|w| (w, "7"))
+        .collect();
+    env.extend(given.iter().copied());
+    let out = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .args(["env", "-0"])
+        .current_dir(dir)
+        .envs(&env)
+        .output()
+        .expect("run the preamble");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "the preamble failed: {said}");
+    let reached = String::from_utf8_lossy(&out.stdout);
+    let reached: std::collections::BTreeMap<&str, &str> = reached
+        .split('\0')
+        .filter_map(|entry| entry.split_once('='))
+        .collect();
+    env.into_iter()
+        .filter(|(name, value)| reached.get(name) != Some(value))
+        .map(|(name, _)| name.to_string())
+        .collect()
+}
+
 /// `path` as one word of a `/bin/sh` script, whatever the fixture root it sits under is called.
 ///
 /// A byte that is not UTF-8 cannot sit in the Rust string the script is, so it is spliced in by a

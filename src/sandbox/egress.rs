@@ -376,7 +376,9 @@ fn listener_patterns(tcp: &[TcpDestination]) -> Vec<String> {
 ///
 /// Bounded in **time**, not in passes: a cage's `/proc/net/tcp` holds a handful of lines, so a count
 /// of passes drains in tens of milliseconds and would be shorter than the startup it is meant to
-/// cover. `SECONDS` is bash's own clock, so the bound costs no process either.
+/// cover. `SECONDS` is bash's own clock, so the bound costs no process either. It is read and never
+/// set, and the names this does set are sbx's own: one the cage's environment carries is exported,
+/// so the command would receive the value the wait left in it.
 ///
 /// The spin is a spin because bash has no sleep of its own, and reaching for one would put an
 /// external binary on the critical path of every launch. In practice it leaves on the first or
@@ -386,15 +388,15 @@ fn await_listeners(patterns: &[String]) -> String {
     let want = patterns.len();
     let cases = patterns
         .iter()
-        .map(|p| format!("case $t in *{p}*) n=$((n+1));; esac; "))
+        .map(|p| format!("case $sbx_t in *{p}*) sbx_n=$((sbx_n+1));; esac; "))
         .collect::<String>();
     // `$(<file)` is bash's own read, so the wait costs no process. Measured rather than assumed:
     // `$(<file 2>/dev/null)` reads *nothing* — the redirection defeats the builtin form — so the
     // group carries the silencing instead, which keeps a missing `/proc/net/tcp` from writing to the
     // cage's stderr on its way to the iteration cap.
     format!(
-        "{{ SECONDS=0; while [ $SECONDS -lt 5 ]; do t=$(</proc/net/tcp); n=0; \
-         {cases}[ $n -ge {want} ] && break; done; }} 2>/dev/null; "
+        "{{ sbx_end=$((SECONDS+5)); while [ $SECONDS -lt $sbx_end ]; do sbx_t=$(</proc/net/tcp); sbx_n=0; \
+         {cases}[ $sbx_n -ge {want} ] && break; done; }} 2>/dev/null; "
     )
 }
 
@@ -2265,6 +2267,25 @@ mod tests {
             waited < std::time::Duration::from_secs(4),
             "the wait outlived the listener appearing ({waited:?}): it is not watching for it"
         );
+    }
+
+    /// The wait leaves the command's environment as it was, `SECONDS` included, which bash takes from
+    /// there when it is set. The empty pattern is one every table holds, so the wait ends at once.
+    #[test]
+    fn the_wait_changes_nothing_of_the_commands_environment() {
+        let dir = crate::testutil::TmpDir::new();
+        let script = format!(
+            "{}{}",
+            super::await_listeners(&[String::new()]),
+            crate::sandbox::binds::EXEC_COMMAND
+        );
+        let argv = ["bash", "-c", &script, "sbx"].map(std::ffi::OsString::from);
+        let changed = crate::testutil::names_a_preamble_changes(
+            &argv,
+            dir.path(),
+            &[("SECONDS", "77"), ("t", "kept"), ("n", "kept")],
+        );
+        assert!(changed.is_empty(), "the wait changes {changed:?}");
     }
 
     #[test]

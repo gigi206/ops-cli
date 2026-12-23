@@ -4407,6 +4407,8 @@ fn the_cage_runs_its_command_only_while_each_held_source_is_the_object_held() {
         (out.status.code(), text(&out.stdout), text(&out.stderr))
     };
     let print = ["printf", "%s|", "ran", "with two words"];
+    let changed = crate::testutil::names_a_preamble_changes(&check, &base, &[]);
+    assert!(changed.is_empty(), "the check changes {changed:?}");
 
     let (code, stdout, stderr) = run(&check, &print);
     assert_eq!(

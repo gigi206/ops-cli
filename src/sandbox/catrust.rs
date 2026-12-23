@@ -98,11 +98,11 @@ pub(crate) fn wrap(
     // single-instance GUI apps (a second `sbx app <name>` hands off to the running one rather than
     // starting a second cage).
     let script = format!(
-        "DB=\"$HOME/.pki/nssdb\"\n\
-         '{mkdir}' -p \"$DB\"\n\
-         [ -f \"$DB/cert9.db\" ] || '{c}' -d \"sql:$DB\" -N --empty-password </dev/null 2>/dev/null || true\n\
-         '{c}' -d \"sql:$DB\" -L 2>/dev/null | while read -r n _; do case \"$n\" in {nick}*) '{c}' -d \"sql:$DB\" -D -n \"$n\" </dev/null 2>/dev/null || true;; esac; done\n\
-         '{c}' -d \"sql:$DB\" -A -n {nick} -t 'C,,' -i '{ca}' </dev/null 2>/dev/null || true\n\
+        "sbx_db=\"$HOME/.pki/nssdb\"\n\
+         '{mkdir}' -p \"$sbx_db\"\n\
+         [ -f \"$sbx_db/cert9.db\" ] || '{c}' -d \"sql:$sbx_db\" -N --empty-password </dev/null 2>/dev/null || true\n\
+         '{c}' -d \"sql:$sbx_db\" -L 2>/dev/null | while read -r sbx_n _; do case \"$sbx_n\" in {nick}*) '{c}' -d \"sql:$sbx_db\" -D -n \"$sbx_n\" </dev/null 2>/dev/null || true;; esac; done\n\
+         '{c}' -d \"sql:$sbx_db\" -A -n {nick} -t 'C,,' -i '{ca}' </dev/null 2>/dev/null || true\n\
          {exec}",
         c = certutil.to_string_lossy(),
         exec = super::binds::EXEC_COMMAND,
@@ -125,6 +125,31 @@ pub(crate) fn wrap(
 mod tests {
     use super::*;
 
+    /// The import leaves the command's environment as it was. Run with a stand-in `certutil` that
+    /// lists an earlier entry, so the purge runs too.
+    #[test]
+    fn the_import_changes_nothing_of_the_commands_environment() {
+        let dir = crate::testutil::TmpDir::new();
+        crate::testutil::write_script(&dir.path().join("certutil"), "echo 'sbx-mitm-old CT,,'");
+        let env_bin = crate::pathfind::find_on_path("mkdir")
+            .expect("mkdir on PATH")
+            .with_file_name("env");
+        let argv = wrap(
+            Path::new("./certutil"),
+            Path::new("bash"),
+            &env_bin,
+            "/opt/sbx/egress-ca.pem",
+            Vec::new(),
+        );
+        let home = dir.path().to_str().expect("a UTF-8 fixture");
+        let changed = crate::testutil::names_a_preamble_changes(
+            &argv,
+            dir.path(),
+            &[("HOME", home), ("DB", "kept"), ("n", "kept")],
+        );
+        assert!(changed.is_empty(), "the import changes {changed:?}");
+    }
+
     #[test]
     fn wrap_imports_the_ca_then_execs_the_command_positionally() {
         let cmd: Vec<OsString> = ["demo-app", "--no-sandbox"]
@@ -143,16 +168,16 @@ mod tests {
         assert_eq!(out[1], OsString::from("-c"));
         let script = out[2].to_string_lossy();
         // imports the bound CA into the NSS db Chromium reads, under the fixed nickname
-        assert!(script.contains("sql:$DB"));
+        assert!(script.contains("sql:$sbx_db"));
         assert!(script.contains("-A -n sbx-mitm -t 'C,,' -i '/opt/sbx/egress-ca.pem'"));
         assert!(script.contains("/nix/store/abc-nss-tools/bin/certutil"));
         // purges every prior `sbx-mitm*` entry first, so the persistent db never accumulates
         // several same-subject CAs (which collide on issuer lookup → ERR_CERT_AUTHORITY_INVALID)
-        assert!(script.contains("case \"$n\" in sbx-mitm*)"));
-        assert!(script.contains("-D -n \"$n\""));
+        assert!(script.contains("case \"$sbx_n\" in sbx-mitm*)"));
+        assert!(script.contains("-D -n \"$sbx_n\""));
         // Every program the preamble runs is an absolute store path: it is the cage's first
         // process, before the `[proc]` shim filters anything, and the cage writes its own PATH.
-        assert!(script.contains("'/nix/store/ghi-coreutils/bin/mkdir' -p \"$DB\""));
+        assert!(script.contains("'/nix/store/ghi-coreutils/bin/mkdir' -p \"$sbx_db\""));
         for bare in ["mkdir ", "grep ", "cat "] {
             assert!(
                 !script.contains(bare),
@@ -161,7 +186,7 @@ mod tests {
         }
         // `-N` only when the db is absent, and every certutil step reads /dev/null so an
         // existing-db confirmation prompt can never hang a tty-less launch (the bug this guards).
-        assert!(script.contains("[ -f \"$DB/cert9.db\" ] ||"));
+        assert!(script.contains("[ -f \"$sbx_db/cert9.db\" ] ||"));
         assert_eq!(script.matches("</dev/null").count(), 3);
         assert!(
             script

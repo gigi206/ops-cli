@@ -245,9 +245,11 @@ fn wrap_autoequip_passes_tokens_and_command_positionally() {
     // mise by absolute path; the slice/shift use the count, not the tokens; the command
     // is exec'd (so it stays the cage's main process) after the tokens are shifted off.
     assert!(
-        script.contains("for t in \"${@:1:2}\"; do '/nix/store/mise/bin/mise' where -- \"$t\"")
+        script.contains(
+            "for sbx_t in \"${@:1:2}\"; do '/nix/store/mise/bin/mise' where -- \"$sbx_t\""
+        )
     );
-    assert!(script.contains("'/nix/store/mise/bin/mise' install -- \"${missing[@]}\""));
+    assert!(script.contains("'/nix/store/mise/bin/mise' install -- \"${sbx_missing[@]}\""));
     // The project's lane equips the project's own mise file, so it runs where that file is.
     assert!(!script.contains(MISE_OUTSIDE_PROJECT), "{script}");
     assert!(script.contains("shift 2;"));
@@ -1051,9 +1053,9 @@ fn wrap_flake_equip_passes_quads_and_command_positionally() {
     let script = argv[2].to_string_lossy();
     // nix by absolute path; the quad count drives the loop, not the refs; the command is exec'd
     // after the quads are shifted.
-    assert!(script.contains("n=2"));
+    assert!(script.contains("sbx_n=2"));
     assert!(script.contains(
-        "'/nix/store/nix/bin/nix' build \"$ref\" --no-write-lock-file --out-link \"$target\""
+        "'/nix/store/nix/bin/nix' build \"$sbx_ref\" --no-write-lock-file --out-link \"$sbx_target\""
     ));
     assert!(
         script
@@ -1061,14 +1063,14 @@ fn wrap_flake_equip_passes_quads_and_command_positionally() {
     );
     // the fallback machinery: the per-revision failed-marker, the promotion of the good
     // out-link on success, and the loud notice when a pinned build fails.
-    assert!(script.contains("'/nix/store/coreutils/bin/touch' \"$target.failed\""));
-    assert!(script.contains("'/nix/store/coreutils/bin/ln' -sfn \"$sp\" \"$good\""));
+    assert!(script.contains("'/nix/store/coreutils/bin/touch' \"$sbx_target.failed\""));
+    assert!(script.contains("'/nix/store/coreutils/bin/ln' -sfn \"$sbx_sp\" \"$sbx_good\""));
     assert!(script.contains("falling back to the last good build"));
     assert!(script.contains("there is no prior build to fall back to"));
     // the gc root is keyed by the `$key` positional (the package name), targeting the used
     // build's store path resolved by `readlink -f` — host-resolvable, overwritten each launch
     assert!(script.contains(
-        "'/nix/store/coreutils/bin/ln' -sfn \"$sp\" \"/nix/var/nix/gcroots/sbx-flake-$key\""
+        "'/nix/store/coreutils/bin/ln' -sfn \"$sbx_sp\" \"/nix/var/nix/gcroots/sbx-flake-$sbx_key\""
     ));
     // Every helper is an absolute store path, never a bare name: this preamble is the cage's
     // first process, before the `[proc]` shim filters anything, and the cage writes its own PATH.
@@ -1279,6 +1281,69 @@ fn wrap_flake_equip_falls_back_to_the_last_good_build_when_a_pinned_build_fails(
         said.contains(&marker),
         "the way to try again is named: {said}"
     );
+}
+
+/// Neither equip preamble changes the environment of the command it runs, whichever of its branches
+/// it takes: a tool to install, a pipx tool to repair, a flake to build.
+#[test]
+fn the_equip_preambles_change_nothing_of_the_commands_environment() {
+    let tmp = crate::testutil::TmpDir::new();
+    let bin = tmp
+        .path()
+        .join("pool/installs/pipx-broken-tool/1.2.0/env/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink("/nonexistent/python", bin.join("python")).unwrap();
+    std::fs::create_dir_all(tmp.path().join("built/bin")).unwrap();
+    write_exec(&tmp.path().join("mise"), "#!/bin/sh\n[ \"$1\" != where ]\n");
+    write_exec(
+        &tmp.path().join("nix"),
+        "#!/bin/sh\nfor last; do :; done\nln -s \"$PWD/built\" \"$last\"\n",
+    );
+    let bash = Path::new("bash");
+    let mise = |verb| {
+        wrap_mise_equip(
+            Path::new("./mise"),
+            bash,
+            verb,
+            &["pipx:broken-tool".to_string()],
+            Some("pool"),
+            false,
+            Vec::new(),
+        )
+    };
+    let flake = wrap_flake_equip(
+        Path::new("./nix"),
+        bash,
+        &host_env_bin(),
+        Path::new("flake"),
+        &[(
+            "path:/x".to_string(),
+            PathBuf::from("flake/tool-deadbeef"),
+            PathBuf::from("flake/tool"),
+            "tool".to_string(),
+        )],
+        Vec::new(),
+    );
+    let preambles = [
+        (
+            "install",
+            mise(EquipVerb::InstallMissing {
+                suggest_project_pool: false,
+            }),
+        ),
+        ("pin", mise(EquipVerb::PinGlobally)),
+        ("flake", flake),
+    ];
+    let kept: Vec<(&str, &str)> = [
+        "t", "missing", "d", "a", "k", "loc", "b", "key", "c", "shown", "n", "v", "py", "ref",
+        "target", "good", "sp",
+    ]
+    .map(|name| (name, "kept"))
+    .to_vec();
+    for (label, argv) in preambles {
+        let changed = crate::testutil::names_a_preamble_changes(&argv, tmp.path(), &kept);
+        assert!(changed.is_empty(), "{label} changes {changed:?}");
+    }
 }
 
 /// A build that failed with nothing to fall back to is tried again at the next launch, whose
