@@ -5,6 +5,9 @@
 //! never the server state.
 
 use super::*;
+// Every verb below goes through the one connect the lenses use: it is bounded, and refuses a server
+// outside this PID namespace.
+use crate::sandbox::lens::connect;
 
 /// The egress control directory under the data dir, where the per-session control sockets live.
 pub(crate) fn control_dir(data_dir: &Path) -> PathBuf {
@@ -14,18 +17,6 @@ pub(crate) fn control_dir(data_dir: &Path) -> PathBuf {
 /// The control socket path for a session pid.
 pub(crate) fn control_socket(data_dir: &Path, pid: u32) -> PathBuf {
     control_dir(data_dir).join(format!("control-{pid}.sock"))
-}
-
-/// Connect to a session's control socket, with `timeout` on reads and writes, refusing one whose
-/// server runs outside this PID namespace ([`crate::sandbox::peer`]): every verb below either acts on
-/// the session or reports what it answers, and a socket a cage could put in the egress directory,
-/// should a view of it ever be writable, would otherwise receive the first and write the second.
-fn connect(socket: &Path, timeout: Duration) -> io::Result<UnixStream> {
-    let stream = UnixStream::connect(socket)?;
-    super::super::peer::check_server(&stream)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-    Ok(stream)
 }
 
 /// Whether a connect error means the session is not there: no socket, or one nobody serves any
