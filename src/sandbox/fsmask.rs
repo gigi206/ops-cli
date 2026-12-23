@@ -467,6 +467,7 @@ fn expand_against(
         && builtin_readonly_names(project, policy.git_writable()).is_empty()
         && !git_protected(project, policy.git_writable())
         && !git_linked(project, policy.git_writable())
+        && !git_directory(project, policy.git_writable())
     {
         return out;
     }
@@ -553,7 +554,24 @@ fn expand_against(
         Err(reason) => {
             out.refused.get_or_insert(reason);
         }
-        Ok(None) => {}
+        Ok(None) => {
+            if git_directory(&root, policy.git_writable()) && !git_directory_held(&root, &out) {
+                // With a `commondir` git reads both from another directory, so those names hold
+                // nothing git reads.
+                let hold = if std::fs::symlink_metadata(root.join("commondir")).is_ok() {
+                    ""
+                } else {
+                    ", or name `config` and `hooks/` in `[fs] readonly`"
+                };
+                out.warnings.push(visible(&format!(
+                    "`{}` has the shape of a git directory, and your git run there may read it as \
+                     a repository: sbx holds none of its files, so the cage can change its \
+                     configuration or its hooks, and what your git runs. Run sbx from a work tree \
+                     of it{hold}",
+                    root.display()
+                )));
+            }
+        }
         Ok(Some(repo)) => {
             // A `.git` directory's configuration is among the built-in entries.
             if repo.common != root.join(".git") {
@@ -952,6 +970,29 @@ fn git_global_held(
 /// linked worktree or a submodule keeps to its repository, which is read-only in the cage.
 fn git_file_protected(root: &Path, git_writable: bool) -> bool {
     !git_writable && std::fs::symlink_metadata(root.join(".git")).is_ok_and(|m| m.is_file())
+}
+
+/// Whether the project's root has the shape of a git directory itself ([`repository_shape`]) while
+/// no trusted layer set `git_writable`: a bare repository, or the inside of a `.git`. A `.git` of
+/// any kind there is what git reads first, and makes the rest ordinary files.
+///
+/// The shape is not the proof: git also reads the `HEAD`, and a directory whose `HEAD` it cannot
+/// parse is no repository. The launch holds nothing on the shape alone, which would have it refuse
+/// or fill a directory that is none; it warns, and the end of the session compares the files there
+/// ([`RootWatch::Uncarried`]).
+fn git_directory(root: &Path, git_writable: bool) -> bool {
+    let there = |name: &str| std::fs::symlink_metadata(root.join(name)).is_ok();
+    !git_writable && !there(".git") && repository_shape(there)
+}
+
+/// Whether the policy's own entries hold both the configuration and the hooks of a root that is a
+/// git directory ([`git_directory`]). With a `commondir` git reads neither from there, so nothing
+/// the policy names in it is known to hold them.
+fn git_directory_held(root: &Path, out: &Expanded) -> bool {
+    std::fs::symlink_metadata(root.join("commondir")).is_err()
+        && ["config", "hooks"]
+            .iter()
+            .all(|name| out.covering(&root.join(name)).is_some())
 }
 
 /// The repository the host's git reads for the project, the refusal its layout earns, or `None`
@@ -3310,7 +3351,8 @@ fn work_tree_listed(read: io::Result<Option<PathBuf>>) -> io::Result<Option<Path
 /// place of the repository above it, if any, with the configuration and hooks the cage wrote. That
 /// is watched too ([`RootWatch::Absent`]), and named once the cage has exited. So are the
 /// repositories below the root the launch did not carry, one the cage planted in a subdirectory or
-/// one already there that the index does not name ([`NestedWatch`]).
+/// one already there that the index does not name, and one at the root itself
+/// ([`RootWatch::Uncarried`]), by the files of theirs that changed ([`NestedWatch`]).
 ///
 /// It needs sbx alive when the cage exits, which is why a launch with a watch supervises the cage
 /// rather than replacing itself with it. A supervisor killed along with its terminal says nothing,
@@ -3330,12 +3372,16 @@ enum RootWatch {
     Repo(Box<RepoWatch>),
     /// A project whose root held no repository at launch, canonical.
     Absent(PathBuf),
+    /// A root where git may read a repository the launch did not carry: one that is a git directory
+    /// itself ([`git_directory`]), or whose `.git` leads to no repository sbx holds. Its files are
+    /// compared as those of a repository below the root are ([`NestedWatch`]).
+    Uncarried,
 }
 
 impl GitWatch {
     /// The watch for a launch in `project`, or `None` when there is nothing for it to look at: the
-    /// launch does not protect the git carrier (`git_writable`), or the project's root holds a
-    /// repository the launch did not carry. `binds` and `data` are what [`expand`] is given, so the
+    /// launch does not protect the git carrier (`git_writable`), or refuses the project's
+    /// repository. `binds` and `data` are what [`expand`] is given, so the
     /// watch looks at the repository the launch carried ([`project_repo`]) and follows a
     /// submodule's repository where the launch held one.
     pub(crate) fn start(
@@ -3349,12 +3395,15 @@ impl GitWatch {
         let reach = Reach::of(&root, binds, data);
         let at_root = match project_repo(&reach, git_writable) {
             Ok(Some(repo)) => RootWatch::Repo(Box::new(RepoWatch::start(reach.clone(), repo))),
-            Ok(None) if !git_writable && !repository_at(&root) => RootWatch::Absent(root.clone()),
-            _ => return None,
+            Ok(None) if git_writable => return None,
+            Ok(None) if repository_at(&root) => RootWatch::Uncarried,
+            Ok(None) => RootWatch::Absent(root.clone()),
+            Err(_) => return None,
         };
+        let root_too = matches!(at_root, RootWatch::Uncarried);
         Some(GitWatch {
             root: at_root,
-            nested: NestedWatch::start(root, reach),
+            nested: NestedWatch::start(root, reach, root_too),
         })
     }
 
@@ -3364,6 +3413,7 @@ impl GitWatch {
         let (mut out, covered) = match &self.root {
             RootWatch::Repo(watch) => watch.findings(),
             RootWatch::Absent(root) => (absent_findings(root), BTreeSet::new()),
+            RootWatch::Uncarried => (Vec::new(), BTreeSet::new()),
         };
         out.extend(self.nested.findings(&covered, NESTED_DIR_MAX));
         out
@@ -3470,6 +3520,8 @@ const NESTED_FILES_SHOWN: usize = 4;
 struct NestedWatch {
     root: PathBuf,
     reach: Reach,
+    /// Whether the root is looked at as the directories below it are ([`RootWatch::Uncarried`]).
+    root_too: bool,
     /// The ctime a file created at the project's root at launch got, as seconds and nanoseconds,
     /// less [`CLOCK_MARGIN`] when it came from the host's clock.
     since: (i64, i64),
@@ -3480,9 +3532,14 @@ struct NestedWatch {
 const CLOCK_MARGIN: i64 = 2;
 
 impl NestedWatch {
-    fn start(root: PathBuf, reach: Reach) -> Self {
+    fn start(root: PathBuf, reach: Reach, root_too: bool) -> Self {
         let since = file_system_now(&root);
-        NestedWatch { root, reach, since }
+        NestedWatch {
+            root,
+            reach,
+            root_too,
+            since,
+        }
     }
 
     /// Whether the file at `path` changed at or after the launch, or appeared then.
@@ -3579,8 +3636,8 @@ impl NestedWatch {
         false
     }
 
-    /// One finding for each repository below the root, other than those `covered`, whose files
-    /// changed during the session, looking through at most `max_dirs` directories, and for no
+    /// One finding for each repository below the root, and at the root where it is looked at too,
+    /// other than those `covered`, whose files changed during the session, looking through at most `max_dirs` directories, and for no
     /// longer than [`NESTED_TIME`].
     fn findings(&self, covered: &BTreeSet<PathBuf>, max_dirs: usize) -> Vec<String> {
         let mut found: Vec<(PathBuf, Vec<PathBuf>, bool)> = Vec::new();
@@ -3611,7 +3668,7 @@ impl NestedWatch {
             if named("CACHEDIR.TAG").is_some_and(|kind| kind.is_file()) && self.tagged_cache(&dir) {
                 continue;
             }
-            if dir != self.root {
+            if self.root_too || dir != self.root {
                 let mut changed = Vec::new();
                 let mut more = false;
                 if let Some(kind) = named(".git") {
@@ -3623,8 +3680,9 @@ impl NestedWatch {
                     more = self.changed_files(&dir, &mut changed);
                     match named("commondir").and_then(|_| self.common_dir_of(&dir)) {
                         // The `commondir` git writes for a linked worktree of the bare repository
-                        // above, which the walk looks at as a directory of its own.
-                        Some(common) if linked_to_bare(&dir, &common) => {
+                        // above, which the walk looks at as a directory of its own. Above the root
+                        // there is no walk.
+                        Some(common) if dir != self.root && linked_to_bare(&dir, &common) => {
                             changed.retain(|path| *path != dir.join("commondir"));
                         }
                         Some(common) => more |= self.changed_files(&common, &mut changed),
@@ -10745,8 +10803,8 @@ mod tests {
 
     /// A project with no repository at its root at launch is watched too: a `.git` of any kind,
     /// or a bare repository's top, that appears during the session is named, since the host's git
-    /// run there would read it. `git_writable` watches nothing, and neither does a project whose
-    /// root is a repository the launch did not carry.
+    /// run there would read it. `git_writable` watches nothing, and a root that is a repository
+    /// already is not one that appeared.
     #[test]
     fn the_git_watch_names_a_repository_that_appeared_in_a_project_without_one() {
         let tmp = TmpDir::new();
@@ -10781,10 +10839,158 @@ mod tests {
             found.len() == 1 && found[0].contains("a bare repository at"),
             "{found:#?}"
         );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let watch =
+            GitWatch::start(&root, false, &[], None).expect("a root that is a git directory");
+        assert!(watch.findings().is_empty(), "{:#?}", watch.findings());
+    }
+
+    /// A project whose root is a git directory itself, with the files `git init --bare` puts there
+    /// that git reads.
+    fn git_directory_at(tmp: &TmpDir) -> PathBuf {
+        let root = tmp.path().canonicalize().unwrap().join("bare.git");
+        for dir in ["objects", "refs", "hooks"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.join("HEAD"),
+            "ref: refs/heads/main
+",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("config"),
+            "[core]
+	bare = true
+",
+        )
+        .unwrap();
+        root
+    }
+
+    /// A project whose root is a git directory itself, which the launch does not carry, has the
+    /// files git reads there for a program compared at the end of the session: its configuration, a
+    /// hook, a `commondir`, and a `.git` the cage planted, which git reads before the rest. A
+    /// repository below such a root is watched as in any project.
+    #[test]
+    fn the_git_watch_compares_the_files_of_a_root_that_is_a_git_directory() {
+        type Change = fn(&Path);
+        let changes: [(&str, Change); 5] = [
+            ("config`", |root| {
+                append_in_place(&root.join("config"), "[core]\n\tfsmonitor = planted\n");
+            }),
+            ("hooks/post-checkout`", |root| {
+                std::fs::write(root.join("hooks/post-checkout"), "#!/bin/sh\n").unwrap();
+            }),
+            ("commondir`", |root| {
+                std::fs::write(root.join("commondir"), "/elsewhere\n").unwrap();
+            }),
+            (".git/config`", |root| {
+                std::fs::create_dir(root.join(".git")).unwrap();
+                std::fs::write(root.join(".git/config"), "").unwrap();
+            }),
+            ("below/.git`", |root| {
+                std::fs::create_dir_all(root.join("below")).unwrap();
+                std::fs::write(root.join("below/.git"), "gitdir: x\n").unwrap();
+            }),
+        ];
+        for (named, change) in changes {
+            let tmp = TmpDir::new();
+            let root = git_directory_at(&tmp);
+            assert!(
+                GitWatch::start(&root, true, &[], None).is_none(),
+                "git_writable"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let watch = GitWatch::start(&root, false, &[], None).expect("a watched root");
+            std::fs::write(root.join("refs/heads"), "work\n").unwrap();
+            std::fs::write(root.join("description"), "work\n").unwrap();
+            assert!(watch.findings().is_empty(), "{:#?}", watch.findings());
+            change(&root);
+            let found = watch.findings();
+            assert!(
+                found.len() == 1 && found[0].contains(named),
+                "{named}: {found:#?}"
+            );
+        }
+    }
+
+    /// A root that is the directory git keeps for a linked worktree has git read its configuration
+    /// in the repository above it, which the walk from that root never reaches: it is compared
+    /// where a read-write bind lets the cage write it.
+    #[test]
+    fn the_git_watch_follows_the_commondir_of_a_root_that_is_a_worktrees_git_directory() {
+        let tmp = TmpDir::new();
+        let bare = git_directory_at(&tmp);
+        let root = bare.join("worktrees/w");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(root.join("commondir"), "../..\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let binds = [rw_bind(&bare)];
+        let watch = GitWatch::start(&root, false, &binds, None).expect("a watched root");
+        assert!(watch.findings().is_empty(), "{:#?}", watch.findings());
+        append_in_place(&bare.join("config"), "[core]\n\tfsmonitor = planted\n");
+        let found = watch.findings();
         assert!(
-            GitWatch::start(&root, false, &[], None).is_none(),
-            "a root that is a repository already is not one that appeared"
+            found.len() == 1 && found[0].contains("bare.git/config`"),
+            "{found:#?}"
         );
+    }
+
+    /// A project whose root has the shape of a git directory is warned about, even where the
+    /// launch has nothing else to mask: nothing in it is held. The entries that hold its
+    /// configuration and its hooks both say so in place of the warning, one alone does not, and
+    /// neither do both where a `commondir` has git read them elsewhere. `git_writable`, a `.git`
+    /// git reads first and a directory short of the shape have nothing to warn about.
+    #[test]
+    fn a_root_that_is_a_git_directory_is_warned_about_until_its_files_are_held() {
+        let tmp = TmpDir::new();
+        let root = git_directory_at(&tmp);
+        let warned = |policy: &FsPolicy| {
+            let e = expand(&root, policy, &[], None);
+            assert!(e.refused.is_none(), "{:?}", e.refused);
+            e.warnings
+                .iter()
+                .any(|w| w.contains("has the shape of a git directory"))
+        };
+        let none = FsPolicy::default();
+        assert!(warned(&none));
+        assert!(
+            expand(&root, &none, &[], None).readonly.is_empty(),
+            "nothing is held on the shape alone"
+        );
+        assert!(warned(&policy(&[], &["config"])), "the hooks are open");
+        assert!(
+            warned(&policy(&[], &["hooks/"])),
+            "the configuration is open"
+        );
+        let both = policy(&[], &["config", "hooks/"]);
+        assert!(!warned(&both));
+        let remedy = "in `[fs] readonly`";
+        let said = |root: &Path| expand(root, &none, &[], None).warnings.join("\n");
+        assert!(said(&root).contains(remedy), "{}", said(&root));
+        std::fs::write(root.join("commondir"), "../..\n").unwrap();
+        assert!(warned(&both), "git reads them elsewhere");
+        assert!(!said(&root).contains(remedy), "{}", said(&root));
+        std::fs::remove_file(root.join("commondir")).unwrap();
+
+        // What a launch prints of it is cut to a length, and the remedy comes last.
+        let long = root.parent().unwrap().join("d".repeat(150));
+        std::fs::rename(&root, &long).unwrap();
+        assert!(crate::sandbox::sanitize(&said(&long)).contains(remedy));
+        std::fs::rename(&long, &root).unwrap();
+
+        let writable = FsPolicy {
+            git_writable: Some(true),
+            ..FsPolicy::default()
+        };
+        assert!(!warned(&writable));
+        std::fs::write(root.join(".git"), "not a pointer\n").unwrap();
+        assert!(!warned(&none), "git reads the `.git` first");
+        std::fs::remove_file(root.join(".git")).unwrap();
+        std::fs::remove_dir_all(root.join("refs")).unwrap();
+        assert!(!warned(&none), "no `refs`, no git directory");
     }
 
     /// The end of a session names what appeared in the project's git that no mount could hold: a

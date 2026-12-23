@@ -1535,6 +1535,64 @@ fn what_appeared_in_the_projects_git_is_named_after_the_session() {
     );
 }
 
+/// A project whose root is a bare repository is warned about at launch, and what the cage changed
+/// of the files git reads there is named once it has exited. The two `[fs] readonly` entries the
+/// warning names hold them in place, and it is not printed then. Run under a network posture with
+/// no proxy, as the test above.
+#[test]
+fn a_bare_repository_at_the_root_is_watched_and_its_files_can_be_held_in_a_real_cage() {
+    let (project, data, config) = (TmpDir::new("f"), TmpDir::new("f"), TmpDir::new("f"));
+    probe_or_skip!(
+        "a bare repository at the root",
+        sandbox_probe(project.path(), data.path())
+    );
+    let root = project.path().join("bare.git");
+    for dir in ["objects", "refs", "hooks"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    std::fs::write(root.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+    std::fs::write(root.join("config"), b"[core]\n\tbare = true\n").unwrap();
+    std::fs::create_dir_all(config.path().join("sbx")).unwrap();
+    let run = |policy: &str, script: &str| {
+        std::fs::write(
+            config.path().join("sbx/sbx.toml"),
+            format!("[network]\nmode = \"none\"\n{policy}"),
+        )
+        .unwrap();
+        let out = common::pin_host_git(&mut Command::new(env!("CARGO_BIN_EXE_sbx")))
+            .args(["run", "--", "sh", "-c", script])
+            .current_dir(&root)
+            .env("XDG_DATA_HOME", data.path())
+            .env("XDG_CONFIG_HOME", config.path())
+            .output()
+            .expect("run the cage");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let script = "for f in config hooks/post-checkout; do echo '# x' >> $f && echo WROTE; done; \
+                  mv config moved || mv hooks moved || echo HELD";
+
+    let held = "[fs]\nreadonly = [\"config\", \"hooks/\"]\n";
+    let (stdout, stderr) = run(held, script);
+    assert!(
+        stdout.contains("HELD") && !stdout.contains("WROTE"),
+        "the entries hold both\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    for said in ["shape of a git directory", "changed during the session"] {
+        assert!(!stderr.contains(said), "nothing to say: {stderr}");
+    }
+
+    let (stdout, stderr) = run("", "echo '# x' >> config && echo WROTE");
+    assert!(stdout.contains("WROTE"), "{stdout}\n{stderr}");
+    assert!(stderr.contains("shape of a git directory"), "{stderr}");
+    assert!(
+        stderr.contains("changed during the session") && stderr.contains("bare.git/config`"),
+        "{stderr}"
+    );
+}
+
 /// A repository the cage makes in a directory and adds to the index during the session is a
 /// submodule no mount could hold at launch, so it is named once the cage has exited. Run under a
 /// network posture with no proxy, as the test above.

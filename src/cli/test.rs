@@ -1116,7 +1116,8 @@ fn fs_test(args: &[OsString]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     // The expansion's own prose is the diagnostic half of this verb: an entry that matched nothing,
-    // a second hard link to a closed file, a path git tracks. A launch prints these through
+    // a second hard link to a closed file, a path git tracks, a project whose root is itself a git
+    // directory. A launch prints these through
     // `warn_config`, and so does this, for the reason that function states: every one of them names
     // an `[fs]` entry the project spelled, so the text is the project's — control bytes and escape
     // sequences included — and it lands on the terminal at the moment the user is reading it.

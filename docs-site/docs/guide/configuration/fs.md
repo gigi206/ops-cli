@@ -219,8 +219,9 @@ exited, and names a `.git/commondir`, a `config.worktree`, a submodule's reposit
 worktree that appeared during the session, or a link where the launch refuses one, before your
 own git reads them; the next launch
 refuses on a `.git/commondir` too. Check what it names and remove it. To be there when the
-cage exits, sbx stays its parent whenever `.git` is protected or the project has no repository
-(below), which the default network posture already does. A detached session writes the warning
+cage exits, sbx stays its parent whenever `.git` is protected, and whenever the project's root
+holds no repository or one sbx does not hold (both below), which the default network posture
+already does. A detached session writes the warning
 to its log, and a session whose `sbx` is killed along with its terminal cannot write it at all:
 the next launch is then what catches a `.git/commondir`.
 
@@ -233,6 +234,23 @@ the one above it, and `git init` there keeps the configuration it finds. sbx nam
 repository once the cage has exited, as it names a `.git/commondir`; nothing refuses the next
 launch, since a repository you create there yourself looks the same. Run sbx from the root of
 the repository to have its files held.
+
+A project whose **root is itself a git directory**, a bare repository or the inside of a `.git`,
+is not held either. sbx goes by the shape, a `HEAD` beside `objects` and `refs` or beside a
+`commondir`, which a directory your git does not read as a repository can have too, so it
+neither refuses the launch nor creates anything there: it warns, and once the cage has exited it
+names the `config`, `config.worktree`, `commondir`, hooks, and todo list or merge strategy of a
+stopped operation that changed during the session, and a `.git` the cage left there, which your
+git would read first. A file the cage removed or moved away is not named. To have a bare repository's files held, run sbx from a work tree of it
+(`git worktree add`), or name them yourself:
+
+```toml
+[fs]
+readonly = ["config", "hooks/"]
+```
+
+Both must exist, and then the warning is not printed. A directory `core.hooksPath` names inside
+the repository needs an entry of its own.
 
 The same holds, in any project, for a **repository below the root** that is no submodule: one
 the cage leaves in a subdirectory, a `.git` or a bare repository (the directory a `commondir`
