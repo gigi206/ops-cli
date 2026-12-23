@@ -909,11 +909,11 @@ fn the_directories_above_the_project_are_laid_under_it() {
             vec!["true".into()],
         )
         .expect("a spec")
-        .with_project_held(holds)
+        .with_parents_held(holds)
         .mounts()
         .to_vec()
     };
-    let holds = project_holds(
+    let holds = parent_holds(
         &above,
         &[host("/w/a", true)],
         &none,
@@ -925,7 +925,7 @@ fn the_directories_above_the_project_are_laid_under_it() {
         "the others are held already"
     );
 
-    let holds = project_holds(&above, &[], &none, &[]);
+    let holds = parent_holds(&above, &[], &none, &[]);
     let project = host("/w/a/b/c/proj", true).mount();
     let mask = Mount::RoBind {
         src: "/data/mask/file".into(),

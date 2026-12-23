@@ -1050,6 +1050,38 @@ fn a_read_only_bind_declared_before_the_one_around_it_is_read_only_in_a_real_cag
     assert_eq!(std::fs::read_to_string(inner.join("k")).unwrap(), "HOST");
 }
 
+/// The directories between a read-write bind and a bind inside it cannot be moved aside in a real
+/// cage, so the inner one's path leads the next launch to the same place.
+#[test]
+fn a_directory_above_a_bind_stays_in_place_in_a_real_cage() {
+    let tree = BoundTree::new();
+    probe_or_skip!(
+        "the directories above a bind, in a real cage",
+        sandbox_probe(tree.project.path(), tree.data.path())
+    );
+    let Some(shared) = tree.shared() else {
+        skip_incapable!("the fixture root is under /tmp, which a bind cannot reach in the cage");
+        return;
+    };
+    let inner = shared.join("a/b/ref");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::write(inner.join("k"), "HOST").unwrap();
+    let script = format!(
+        "cd {} || exit 1; \
+         for dir in a/b a; do \
+           mv $dir $dir.moved 2>/dev/null && echo MOVED-$dir || echo HELD-$dir; \
+         done; \
+         touch a/beside a/b/beside && echo WROTE",
+        common::sh(&shared)
+    );
+    let binds = [(shared.as_path(), true), (inner.as_path(), false)];
+    let out = tree.run(tree.project.path(), &binds, &script);
+    for word in ["HELD-a/b", "HELD-a\n", "WROTE"] {
+        assert!(out.contains(word), "expected {word}\n{out}");
+    }
+    assert_eq!(std::fs::read_to_string(inner.join("k")).unwrap(), "HOST");
+}
+
 /// A linked worktree's repository is carried like a `.git` directory inside a real cage. Without
 /// a bind, the directory a relative `core.hooksPath` names in the worktree refuses a write. With
 /// the main repository in a read-write bind, its hooks, its configuration and the worktree's

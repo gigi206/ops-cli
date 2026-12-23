@@ -25,7 +25,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use self::held::hold_project_parents;
+use self::held::hold_parents;
 pub(crate) use self::held::{held_source_check, hold_bind_sources};
 pub(crate) use self::nesting::{
     bind_reaches_the_cage, launch_unestablishable_bind_warning, structural_nesting_warning,
@@ -1805,10 +1805,10 @@ pub(crate) fn hold_home_pins(
 
 /// The bind sources a launch holds open for bubblewrap to mount from their descriptors, rather than
 /// by paths a cage could repoint before the mount: the config binds' ([`hold_bind_sources`]), the
-/// directories held `above` the project ([`hold_project_parents`]), the project's own mise pool when
-/// the plan shares it ([`hold_project_pool`]), and the mountpoint pins laid over the home
-/// ([`hold_home_pins`]), in that order. There are directories above the project to hold only where
-/// a config bind contains it.
+/// `parents` held above them and above the project ([`hold_parents`]), the project's own mise pool
+/// when the plan shares it ([`hold_project_pool`]), and the mountpoint pins laid over the home
+/// ([`hold_home_pins`]), in that order. There are parents to hold only where a config bind contains
+/// the project or another bind.
 ///
 /// `descriptors` answers whether the bubblewrap that runs takes `--bind-fd`, and is asked only when
 /// there is a config bind or a pin to hold. Without it those go by path, and the race a held source
@@ -1819,14 +1819,14 @@ pub(crate) fn held_sources(
     cwd: &Path,
     spec: &super::spec::SandboxSpec,
     config_binds: &[crate::config::Bind],
-    above: &[crate::config::Bind],
+    parents: &[crate::config::Bind],
     descriptors: impl FnOnce() -> bool,
 ) -> Result<Vec<super::spec::HeldSource>, String> {
     let by_descriptor = (!config_binds.is_empty() || pins_the_home(spec)) && descriptors();
     let mut held = Vec::new();
     if by_descriptor {
         held.extend(hold_bind_sources(config_binds)?);
-        held.extend(hold_project_parents(above)?);
+        held.extend(hold_parents(parents)?);
     }
     held.extend(hold_project_pool(data_dir, cwd, spec)?);
     if by_descriptor {

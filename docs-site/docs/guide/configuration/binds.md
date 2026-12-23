@@ -90,6 +90,14 @@ So a broad bind leaves a narrower one as it is. `--bind ~/work:ro` on one launch
 `~/work/scratch` declared `rw` read-only; to close that one as well, name it too:
 `--bind ~/work/scratch:ro`.
 
+When the outer bind is read-write, the directories between the two are **held in place**, as the
+ones [above the project](#layering-with-the-structural-mounts) are. The cage writes in them, but
+cannot rename or remove one (`EBUSY`). Otherwise it could put a directory of its own at the path of
+the inner bind, or a link there that the next launch would follow and mount. Moving a file across
+one of them is a copy (`EXDEV`, which `mv` handles). Only a cage that has both binds holds them:
+one given the outer bind alone, by another app for example, can still replace what the inner path
+names.
+
 ## Path rules
 
 - A bind path must be **absolute**. It is canonicalized (resolving symlinks) at

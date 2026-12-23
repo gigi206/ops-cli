@@ -1,6 +1,6 @@
-//! The sources of the config binds and of the directories held above the project, held open from the
-//! launch to the cage, and the check the cage runs on every held source before anything else: these,
-//! the project's shared mise pool and the mountpoint pins laid over the home
+//! The sources of the config binds and of the directories held above them and above the project,
+//! held open from the launch to the cage, and the check the cage runs on every held source before
+//! anything else: these, the project's shared mise pool and the mountpoint pins laid over the home
 //! ([`super::held_sources`]).
 //!
 //! A held source is mounted from its descriptor ([`super::super::spec::HeldSource`]), and bwrap
@@ -37,23 +37,21 @@ pub(crate) fn hold_bind_sources(binds: &[crate::config::Bind]) -> Result<Vec<Hel
         .collect()
 }
 
-/// Hold each directory laid over itself above the project ([`crate::config::project_pins`]) the
-/// way [`hold_bind_sources`] holds a bind's source.
+/// Hold each directory laid over itself above the project or a config bind
+/// ([`crate::config::held_parents`]) the way [`hold_bind_sources`] holds a bind's source.
 ///
 /// Each lies in a read-write bind, which a cage running beside this launch may write too. Mounted
 /// by its path, one that cage replaced with a link would put what the link names in this cage,
-/// read-write. The paths are those above the project's canonical one, so a link found on one now
-/// was put there since.
-pub(crate) fn hold_project_parents(
-    above: &[crate::config::Bind],
-) -> Result<Vec<HeldSource>, String> {
-    above
+/// read-write. The paths are those above a canonical one, so a link found on one now was put there
+/// since.
+pub(crate) fn hold_parents(parents: &[crate::config::Bind]) -> Result<Vec<HeldSource>, String> {
+    parents
         .iter()
         .map(|b| {
             hold_unlinked(&b.path).map_err(|e| {
                 format!(
-                    "cannot hold {}, a directory above the project that a read-write bind lets the \
-                     cage write: {e}. The project's path was resolved when the launch started, so a \
+                    "cannot hold {}, a directory above the project or a bind that a read-write bind \
+                     lets the cage write: {e}. The path was resolved when the launch started, so a \
                      component of it has been replaced or removed since",
                     crate::diag::visible_path(&b.path)
                 )

@@ -149,16 +149,16 @@ fn pins_clear_of_masks(
         .collect()
 }
 
-/// The directories held above the project ([`crate::config::project_pins`]), as binds to lay into
-/// the plan: those neither the `[fs]` masks nor the control-plane `pins` answer for already
-/// ([`pins_clear_of_masks`]).
-fn project_holds(
-    above: &[crate::config::Bind],
+/// The directories held above the project and the config binds ([`crate::config::held_parents`]), as
+/// binds to lay into the plan: those neither the `[fs]` masks nor the control-plane `pins` answer
+/// for already ([`pins_clear_of_masks`]).
+fn parent_holds(
+    parents: &[crate::config::Bind],
     pins: &[binds::ExtraBind],
     masks: &crate::sandbox::fsmask::Expanded,
     fs_binds: &[binds::ExtraBind],
 ) -> Vec<binds::ExtraBind> {
-    let over_itself = above.iter().map(|dir| binds::ExtraBind {
+    let over_itself = parents.iter().map(|dir| binds::ExtraBind {
         src: dir.path.clone(),
         dest: dir.path.clone(),
         writable: true,
@@ -3062,10 +3062,11 @@ pub(super) fn build(
             return Err(ExitCode::FAILURE);
         }
     };
-    // A read-write bind that contains the project leaves the directories between the two for the
-    // cage to rename, and with one of them the project's own path: they are held the same way.
-    let above = crate::config::project_pins(&sources);
-    let holds = project_holds(&above, &pins, &fs.masks, &fs.binds);
+    // A read-write bind that contains the project or another bind leaves the directories between
+    // the two for the cage to rename, and with one of them the inner path: they are held the same
+    // way.
+    let parents = crate::config::held_parents(&sources);
+    let holds = parent_holds(&parents, &pins, &fs.masks, &fs.binds);
 
     // The task control plane's socket and client, where this session declares an operation.
     let task = task_socket(prep, &mut extra_binds);
@@ -3334,18 +3335,18 @@ pub(super) fn build(
         crate::diag::error(&unlaid_pins_error(&unlaid));
         ExitCode::FAILURE
     })?
-    .with_project_held(&holds);
+    .with_parents_held(&holds);
     // The bind sources a cage could repoint, held open now that the plan is final, so bwrap mounts
     // the objects opened here rather than whatever their paths name by the time it reaches them
     // ([`binds::held_sources`]). A bubblewrap with no `--bind-fd` is handed the paths, and the race a
-    // held source closes stays open there. The directories held above the project are among them:
-    // another cage may write the bind they lie in.
+    // held source closes stays open there. The directories held above the project and the binds are
+    // among them: another cage may write the bind they lie in.
     let held = binds::held_sources(
         prep.layout.data_dir(),
         &prep.cwd,
         &spec,
         &config_binds,
-        &above,
+        &parents,
         || super::cage::bwrap_binds_descriptors(&prep.bwrap),
     )
     .map_err(|why| {

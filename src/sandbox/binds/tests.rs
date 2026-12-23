@@ -3889,7 +3889,7 @@ fn the_directories_held_above_the_project_are_mounted_from_their_descriptors() {
         path: path.to_path_buf(),
         writable: true,
     };
-    let above = crate::config::project_pins(&[rw(&shared), rw(&project)]);
+    let above = crate::config::held_parents(&[rw(&shared), rw(&project)]);
     let dirs = [shared.join("team"), shared.join("team/app")];
     assert_eq!(above, dirs.each_ref().map(|dir| rw(dir)));
     let over_itself = |path: &Path| ExtraBind {
@@ -3905,7 +3905,7 @@ fn the_directories_held_above_the_project_are_mounted_from_their_descriptors() {
         vec![OsString::from("/bin/sh")],
     )
     .expect("a spec")
-    .with_project_held(&dirs.each_ref().map(|dir| over_itself(dir)));
+    .with_parents_held(&dirs.each_ref().map(|dir| over_itself(dir)));
     let hold = || {
         let binds = [rw(&shared)];
         held_sources(data.path(), &project, &spec, &binds, &above, || true)
@@ -3925,7 +3925,7 @@ fn the_directories_held_above_the_project_are_mounted_from_their_descriptors() {
     std::os::unix::fs::symlink(&moved, &dirs[0]).unwrap();
     let refused = hold().expect_err("a directory that is now a link is refused");
     assert!(
-        refused.contains("a directory above the project"),
+        refused.contains("a directory above the project or a bind"),
         "{refused}"
     );
     assert!(refused.contains("is a symlink"), "{refused}");
