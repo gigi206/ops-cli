@@ -443,6 +443,39 @@ fn visible_binds(
         .collect()
 }
 
+/// Why the broker `table` declares gets no `tcp://` endpoint, `None` where the network posture
+/// admits it. The remedy follows the posture: a rule is one only where rules are read.
+fn tcp_broker_refusal(
+    network: &crate::config::NetworkPolicy,
+    table: &str,
+    host: &str,
+    port: u16,
+) -> Option<String> {
+    use crate::config::NetworkPolicy;
+    // Bracketed for display, because the sentence offers a rule to copy: an IPv6 host written bare
+    // beside a port names a different address, so the suggestion would admit something other than
+    // the broker's own target.
+    let target = format!("tcp://{}:{port}", crate::allowlist::display_host(host));
+    let posture = match network {
+        NetworkPolicy::Allowlist(policy) => {
+            return match policy.l4_decision(host, port) {
+                crate::allowlist::L4Decision::Splice(_) => None,
+                _ => Some(format!(
+                    "`{table} socket` names {target}, which the network allowlist does not admit \
+                     — add `{target}` to `[network] allow`, or the cage gets no broker"
+                )),
+            };
+        }
+        NetworkPolicy::Shared => "shared",
+        NetworkPolicy::Isolated => "none",
+    };
+    Some(format!(
+        "`{table} socket` names {target}, and `network = \"{posture}\"` reads no rule that could \
+         admit it — give `[network]` a filtering `mode` (`deny`, `allow` or `ask`) and `{target}` \
+         in its `allow`, or the cage gets no broker"
+    ))
+}
+
 /// Which zone name this cage was asked for: whatever `TZ` will finally read, and the `timezone`
 /// field when nothing set `TZ`.
 ///
@@ -475,21 +508,38 @@ fn declared_zone<'a>(env: &'a [(String, String)], field: Option<&'a str>) -> Opt
 /// called again rather than assumed: the name is about to be joined onto the database path and
 /// written as a link target, and this is the join site.
 fn cage_timezone(declared: Option<&str>, zoneinfo_src: &Path) -> String {
-    let fallback = || binds::DEFAULT_ZONE.to_string();
-    let Some(zone) = declared else {
-        return fallback();
-    };
+    let (zone, warning) = zone_and_warning(declared, zoneinfo_src);
+    if let Some(warning) = warning {
+        crate::diag::warn_config(&warning);
+    }
+    zone
+}
+
+/// The zone [`cage_timezone`] answers, and what it warns of when that is not the one declared.
+///
+/// A `TZ` holds more than names: `:Europe/Paris` is the C library's other spelling of one, taken as
+/// that name, and an empty one is `UTC` there too. A rule (`CET-1CEST,M3.5.0,M10.5.0/3`) or the path
+/// of a file moves the clock of what reads `TZ` and names nothing the link could point at, so the
+/// two answer differently, which is said.
+fn zone_and_warning(declared: Option<&str>, zoneinfo_src: &Path) -> (String, Option<String>) {
+    let default = binds::DEFAULT_ZONE;
+    let zone = declared.map_or("", |zone| zone.strip_prefix(':').unwrap_or(zone));
+    if zone.is_empty() {
+        return (default.to_string(), None);
+    }
     if !crate::config::is_zone_name(zone) {
-        return fallback();
+        let warning = format!(
+            "`TZ` is `{zone}`, which is not a zone name — `/etc/localtime` reads {default}, and a \
+             program that reads `TZ` follows it instead"
+        );
+        return (default.to_string(), Some(warning));
     }
     if zoneinfo_src.join(zone).is_file() {
-        return zone.to_string();
+        return (zone.to_string(), None);
     }
-    crate::diag::warn_config(&format!(
-        "the zone database carries no `{zone}` — the cage's clock reads {} instead",
-        binds::DEFAULT_ZONE
-    ));
-    fallback()
+    let warning =
+        format!("the zone database carries no `{zone}` — the cage's clock reads {default} instead");
+    (default.to_string(), Some(warning))
 }
 
 /// Append the assembled [`SandboxSpec`] and a one-line summary of its [`LaunchGuard`] to the file
@@ -1711,23 +1761,8 @@ pub(super) fn broker_plugins(
                 // there would be two different answers to what the cage may reach, and the one a
                 // reader checks would not be the one that decides.
                 crate::config::BrokerTarget::Tcp { host, port } => {
-                    let admitted = match &given.cfg.network {
-                        crate::config::NetworkPolicy::Allowlist(policy) => matches!(
-                            policy.l4_decision(host, *port),
-                            crate::allowlist::L4Decision::Splice(_)
-                        ),
-                        _ => false,
-                    };
-                    if !admitted {
-                        // Bracketed for display, because the sentence offers a rule to copy: an
-                        // IPv6 host written bare beside a port names a different address, so the
-                        // suggestion would admit something other than the broker's own target.
-                        let shown = crate::allowlist::display_host(host);
-                        crate::diag::warn_config(&format!(
-                            "`{table} socket` names tcp://{shown}:{port}, which the \
-                             network allowlist does not admit — add `tcp://{shown}:{port}` to \
-                             `[network] allow`, or the cage gets no broker"
-                        ));
+                    if let Some(why) = tcp_broker_refusal(&given.cfg.network, &table, host, *port) {
+                        crate::diag::warn_config(&why);
                         continue;
                     }
                 }

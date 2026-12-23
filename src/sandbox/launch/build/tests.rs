@@ -35,6 +35,46 @@ fn a_zone_the_database_does_not_carry_falls_back_to_the_default() {
         cage_timezone(Some("Europe/Paris"), Path::new("/nonexistent-zoneinfo")),
         "UTC"
     );
+    // The C library's other spelling of a name is that name; what names no zone is said, since the
+    // variable keeps it while the link does not; an empty one means the default in both.
+    for (declared, zone, said) in [
+        (":Europe/Paris", "Europe/Paris", None),
+        ("", "UTC", None),
+        (
+            "CET-1CEST,M3.5.0,M10.5.0/3",
+            "UTC",
+            Some("`TZ` is `CET-1CEST,M3.5.0,M10.5.0/3`, which is not a zone name"),
+        ),
+        (":/etc/localtime", "UTC", Some("`TZ` is `/etc/localtime`")),
+        ("Europe/Pariss", "UTC", Some("carries no `Europe/Pariss`")),
+    ] {
+        let (got, warning) = zone_and_warning(Some(declared), &db);
+        assert_eq!(got, zone, "{declared}");
+        match (said, &warning) {
+            (None, None) => {}
+            (Some(said), Some(warning)) if warning.contains(said) => {}
+            _ => panic!("{declared}: {warning:?}"),
+        }
+    }
+}
+
+/// A `tcp://` broker is told to add a rule only where rules are read; under `shared` and `none` the
+/// posture is what has to change, and the message names the one in force.
+#[test]
+fn a_refused_tcp_broker_is_given_a_remedy_its_posture_reads() {
+    use crate::config::NetworkPolicy;
+    for (network, posture) in [
+        (NetworkPolicy::Shared, "shared"),
+        (NetworkPolicy::Isolated, "none"),
+    ] {
+        let said = tcp_broker_refusal(&network, "[broker.pg]", "::1", 5432).expect("refused");
+        assert!(
+            said.contains(&format!("`network = \"{posture}\"` reads no rule"))
+                && said.contains("filtering `mode`")
+                && said.contains("tcp://[::1]:5432"),
+            "{said}"
+        );
+    }
 }
 
 /// Which of the two ways to name a zone decides the link. The property under test is not a

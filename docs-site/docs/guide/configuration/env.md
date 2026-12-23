@@ -63,7 +63,9 @@ Setting `TZ` here is not only a variable. A cage answers "what zone is this?" th
 through the `/etc/localtime` link an FHS resolver reads, and the two disagreeing is a wrong answer
 with no error, so sbx points the link at whatever `TZ` ends up naming. A `TZ` written here
 therefore outranks the [`timezone`](timezone) field, and a name the zone database does not carry
-warns and leaves the cage on `UTC`. The field is the clearer way to say it; this is what happens
+warns and leaves the cage on `UTC`. `:Europe/Paris`, the C library's other spelling, is read as
+`Europe/Paris`. A value that names no zone, such as the rule `CET-1CEST` or a file's path, stays in
+`TZ` for the programs that read it while the link names `UTC`, and a warning says so. The field is the clearer way to say it; this is what happens
 when a config says it through `env` instead.
 
 ## The reserved names
