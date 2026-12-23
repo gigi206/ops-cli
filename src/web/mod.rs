@@ -10,6 +10,7 @@ mod auth;
 mod http;
 mod live;
 mod reconcile;
+mod rules;
 
 use std::io::{BufRead as _, IsTerminal as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};

@@ -800,11 +800,7 @@ fn policy_grants(
         if rule.builtin || before.is_some_and(|b| b.allow_rules().contains(rule)) {
             continue;
         }
-        let (risk, mut why) = rule_risk(rule, secrets);
-        // A reserved destination opens to its named programs only, which the reviewer is told
-        // rather than left to find under `[network.reserve]`.
-        let only = reservation_of(after, rule).map(|r| format!("only for {}", r.by().join(", ")));
-        why.extend(only.as_deref());
+        let (risk, why) = rule_traits(rule, Some(after), secrets);
         push("network", format!("allow {rule}"), risk, &why.join(", "));
     }
     if let Some(before) = before {
@@ -923,6 +919,22 @@ fn reservation_of<'a>(policy: &'a EgressPolicy, rule: &Rule) -> Option<&'a Reser
         .reserved()
         .iter()
         .find(|r| r.rule().kind == rule.kind)
+}
+
+/// The risk of one `allow` rule and what a reader of it is told: every trait that earns the risk,
+/// then the programs a reservation of `policy` keeps its destination to, rather than leave them to
+/// be found under `[network.reserve]`.
+pub(crate) fn rule_traits(
+    rule: &Rule,
+    policy: Option<&EgressPolicy>,
+    secrets: &[super::HeaderSecret],
+) -> (Risk, Vec<String>) {
+    let (risk, traits) = rule_risk(rule, secrets);
+    let only = policy
+        .and_then(|policy| reservation_of(policy, rule))
+        .map(|r| format!("only for {}", r.by().join(", ")));
+    let why = traits.into_iter().map(str::to_string).chain(only);
+    (risk, why.collect())
 }
 
 /// The risk of one newly allowed egress rule and every trait that earns it, most serious first: a

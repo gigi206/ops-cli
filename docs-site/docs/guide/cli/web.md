@@ -40,6 +40,28 @@ does.
 A switch or a choice that the file does not set shows what applies instead, and where that comes
 from.
 
+### Network rules
+
+The destinations of `[network]` a file allows, refuses or keeps out of the log are listed to be read,
+one line each. A line opens on what the rule does: the destination, and whether its subdomains are
+covered, the [ports](../networking/rules#ports), the
+[methods](../networking/rules#method-scoping), and the
+[kind of connection](../networking/rules#layers-inspected-over-tls-default-cleartext-http-raw-tcp).
+A [group](../networking/groups) opens on the rules it stands for. An entry that `sbx` refuses is
+marked, with the reason, and so is an allowed rule that matches every host.
+
+The three lists read a rule differently, and each line says what its own list does with it:
+
+- an allowed destination that names no method is open to the
+  [`default_methods`](../networking/modes#default_methods-apps-only) of the app that reads it;
+- a refused one that names no method covers them all, WebSocket included, but only on the ports it
+  names;
+- one kept out of the log is so on every port.
+
+**Edit** turns the list into fields, and **Done** brings the lines back. The lines describe the list
+as it is on the page, saved or not. The app's `default_methods`, the groups, the credentials and the
+reserved destinations are the ones a launch takes now, from the saved files.
+
 ## What it writes
 
 The file stands beside the forms. As you change a setting, it shows the lines the change adds and

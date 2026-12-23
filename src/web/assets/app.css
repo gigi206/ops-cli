@@ -222,7 +222,7 @@ a.trust { text-decoration: none; }
 .page > .fields > .block > .field-head .name { font-size: 1.2rem; }
 
 .more { border-top: 1px solid var(--line); }
-.more > summary, .entry > summary {
+.more > summary, .entry > summary, .rules summary {
   cursor: pointer;
   list-style: none;
   display: flex;
@@ -230,8 +230,8 @@ a.trust { text-decoration: none; }
   gap: 0.55rem;
 }
 .more > summary { padding: 0.7rem 0; color: var(--ink); font-weight: 500; }
-.more > summary::-webkit-details-marker, .entry > summary::-webkit-details-marker { display: none; }
-.more > summary::before, .entry > summary::before {
+.more > summary::-webkit-details-marker, .entry > summary::-webkit-details-marker, .rules summary::-webkit-details-marker { display: none; }
+.more > summary::before, .entry > summary::before, .rules summary::before {
   content: "";
   width: 0.42rem;
   height: 0.42rem;
@@ -241,7 +241,7 @@ a.trust { text-decoration: none; }
   transition: transform 0.12s;
   flex: none;
 }
-.more[open] > summary::before, .entry[open] > summary::before { transform: rotate(45deg); }
+.more[open] > summary::before, .entry[open] > summary::before, .rules [open] > summary::before { transform: rotate(45deg); }
 .more > .fields { margin: 0.35rem 0 1.4rem; }
 
 /* A choice whose options need a word each. */
@@ -273,6 +273,23 @@ a.trust { text-decoration: none; }
 .pairs li, .pairs .add { display: grid; grid-template-columns: minmax(7rem, 2fr) 3fr 4.4rem; }
 .pairs input + input { border-left: 1px solid var(--line); }
 .add input::placeholder { font-family: var(--sans); }
+
+/* Rules to read: one line each, which opens on what the rule does. */
+.rules { border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--surface); overflow: hidden; }
+.rules li + li { border-top: 1px solid var(--line); }
+.rules summary { padding: 0.45rem 0.8rem; }
+.rules summary:hover { background: var(--hover); }
+.rules summary:focus-visible { outline-offset: -2px; }
+.rules summary code { flex: 1; min-width: 0; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rules [open] > summary code { white-space: normal; overflow-wrap: anywhere; }
+.rules .gist { color: var(--muted); font-size: 0.87rem; text-align: right; max-width: 55%; }
+.rules .gist.wide { color: var(--warn); font-weight: 600; }
+.rules .bad { color: var(--deny); }
+.rules .inside { padding: 0.15rem 0.95rem 0.8rem 1.8rem; }
+.rules dl { display: grid; grid-template-columns: 7.5rem 1fr; gap: 0.3rem 0.8rem; margin: 0; font-size: 0.93rem; }
+.rules dt { color: var(--muted); }
+.rules dd { margin: 0; color: var(--ink); overflow-wrap: anywhere; }
+.rules .rules { margin-top: 0.5rem; }
 
 .entries { display: grid; gap: 0.6rem; }
 .entry { border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--surface); }

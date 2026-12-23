@@ -34,13 +34,13 @@ pub(crate) mod view;
 pub(crate) use types::*;
 
 pub(crate) use apps::{
-    AppContract, AppHomeScope, NAME_RULE, ResolvedApp, app_table, ends_with_shell_payload,
-    is_valid_app_name,
+    AppContract, AppHomeScope, NAME_RULE, ResolvedApp, app_table, builtin_app_default_methods,
+    ends_with_shell_payload, is_valid_app_name,
 };
 pub(crate) use below::LayersBelow;
 pub(crate) use gate::{applies_untrusted, is_trust_drop, untrusted_reason};
 pub(crate) use grants::{
-    Grant, Introduced, Risk, grants, mise_grants, refusals_introduced, sort_grants,
+    Grant, Introduced, Risk, grants, mise_grants, refusals_introduced, rule_traits, sort_grants,
 };
 pub(crate) use load::{
     FILE_NAME_RULE, SetAside, Source, TrustBy, apps_using_bundle, bundles, bundles_dir,
@@ -78,9 +78,6 @@ use gate::{Gate, TRUSTED_PROJECT_ONLY, dropped_binds_warning, refuse_untrusted};
 use tools::{
     apply_fresh_releases, apply_packages, apply_tools, upsert_package, warn_mise_nix_packages,
 };
-// The built-in app default a cross-cutting config unit test holds a resolved app layer against.
-#[cfg(test)]
-use apps::builtin_app_default_methods;
 // Reached directly by the (cross-cutting) config unit tests, which exercise the declared-tool folds
 // and the locator grammar a layer below the resolution engine that normally calls them.
 #[cfg(test)]
@@ -5668,7 +5665,7 @@ fn build_net_groups(warnings: &mut Vec<String>, raw: BTreeMap<String, Vec<String
 /// `@reference`, which a group may not hold, or an entry the allowlist grammar refuses, read as a
 /// [`Slot::Allow`] entry for the reason [`build_net_groups`] gives. The one rule the loader and
 /// the write gate of [`manage`] both read, so a write is refused for what a load would drop.
-fn group_rule(entry: &str) -> Result<crate::allowlist::Rule, String> {
+pub(crate) fn group_rule(entry: &str) -> Result<crate::allowlist::Rule, String> {
     let trimmed = entry.trim();
     if trimmed.starts_with('@') {
         return Err(format!(

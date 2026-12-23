@@ -209,9 +209,10 @@ let resolved;
 
 function drawMarks() {
   marks = marks.filter(({ dot }) => dot.isConnected);
-  for (const { dot, reset, slot } of marks) {
+  for (const { dot, reset, turn, slot } of marks) {
     dot.hidden = same(slot.get(), slot.was());
     if (reset) reset.hidden = slot.get() === undefined;
+    if (turn) turn.hidden = !Array.isArray(slot.get()) || !slot.get().length;
   }
   drawCounts();
 }
@@ -252,18 +253,34 @@ function drawField(field, slot, path) {
   const own = childSlot(slot, field.key);
   const titled = field.kind === "table" || field.kind === "tables";
   const holder = h("div", {});
-  const draw = () => holder.replaceChildren(CONTROLS[field.kind](field, own, path, id));
+  const name = titled ? h("h2", { class: "name" }, field.label) : h("label", {}, field.label);
+  const place = path.join(".");
+  const reads = () => isRuleList(field) && Array.isArray(own.get()) && own.get().length > 0 && !editing.has(place);
+  const draw = () => {
+    // An empty list has nothing to read: it opens on the line that adds a first rule.
+    if (isRuleList(field) && !own.get()?.length) editing.add(place);
+    holder.replaceChildren(reads() ? ruleList(field, own.get(), path) : CONTROLS[field.kind](field, own, path, id));
+    // Rules that are read hold no control for the label to name.
+    if (!titled) name.htmlFor = reads() ? "" : id;
+    if (turn) {
+      turn.textContent = reads() ? "Edit" : "Done";
+      turn.setAttribute("aria-label", `${turn.textContent}: ${field.label}`);
+    }
+  };
+  const turn = isRuleList(field) && h("button", {
+    class: "quiet", type: "button", hidden: true,
+    onclick: () => { if (!editing.delete(place)) editing.add(place); draw(); if (!reads()) $(".add input", holder)?.focus(); },
+  });
   const reset = titled ? null : h("button", {
     class: "quiet", type: "button", hidden: true, title: "Take this setting out of the file",
     onclick: () => { own.set(undefined); draw(); drawMarks(); },
   }, "Unset");
-  marks.push({ dot, reset, slot: own });
+  marks.push({ dot, reset, turn, slot: own });
   draw();
   const text = field.help;
-  return h("div", { class: `field${titled ? " block" : ""}`, id: `s-${path.join(".")}`, role: titled ? "group" : null },
+  return h("div", { class: `field${titled ? " block" : ""}`, id: `s-${place}`, role: titled ? "group" : null },
     h("div", { class: "field-head" },
-      titled ? h("h2", { class: "name" }, field.label) : h("label", { for: id }, field.label),
-      dot, reset, h("code", { class: "key" }, field.key)),
+      name, dot, turn, reset, h("code", { class: "key" }, field.key)),
     text && h("p", { class: "help" }, text),
     holder);
 }
@@ -529,6 +546,63 @@ function wordList(field, id, get, set) {
   };
   draw();
   return box;
+}
+
+// ---------------------------------------------------------------- network rules, to read
+
+/** The lists of rules that are open to be changed. The others are there to be read. */
+const editing = new Set();
+/** What sbx said each rule does, by who reads it, its list and its text. */
+let toldRules = new Map();
+
+const isRuleList = (field) => field.rule === "egress" && ["allow", "deny", "mute"].includes(field.key);
+
+/** What each of `rules` does, asked of sbx in one call for those it has not said yet. */
+async function tellRules(who, list, rules) {
+  // An answer that comes once the page is drawn anew speaks of the files as they were before.
+  const known = toldRules;
+  const key = (rule) => JSON.stringify([who, list, rule]);
+  const missing = [...new Set(rules)].filter((rule) => !known.has(key(rule)));
+  if (missing.length) {
+    const { rules: said } = await call("rules", { project, list, ...who, rules: missing });
+    missing.forEach((rule, i) => known.set(key(rule), said[i]));
+  }
+  return rules.map((rule) => known.get(key(rule)));
+}
+
+/** A list of network rules, one line each, that opens on what the rule does. */
+function ruleList(field, rules, path) {
+  const { kind, name } = route.scope;
+  const who = ["app", "here"].includes(kind) ? { app: name } : { shared: kind === "bundle" || path[0] === "apps" };
+  const rows = rules.map((rule) => {
+    const gist = h("span", { class: "gist" });
+    const inside = h("div", { class: "inside" }, h("p", { class: "hint" }, "Reading the rule…"));
+    return { gist, inside, line: h("li", {}, h("details", {}, h("summary", {}, h("code", {}, String(rule)), gist), inside)) };
+  });
+  tellRules(who, field.key, rules.map(String)).then(
+    (said) => rows.forEach((row, i) => { drawGist(row.gist, said[i]); row.inside.replaceChildren(...drawFacts(said[i])); }),
+    (e) => rows.forEach((row) => row.inside.replaceChildren(h("p", { class: "hint" }, `What this rule does could not be read: ${e.message}`))));
+  return h("ul", { class: "rules", "aria-label": field.label }, rows.map((row) => row.line));
+}
+
+function drawGist(gist, told) {
+  gist.classList.toggle("wide", told.wide === true);
+  gist.classList.toggle("bad", told.fault !== undefined);
+  gist.textContent = told.gist;
+}
+
+/** What one rule does, or the rules of the group it stands for. */
+function drawFacts(told) {
+  if (told.fault !== undefined) return [h("p", { class: "bad" }, told.fault)];
+  if (!told.group) return [h("dl", {}, told.facts.map(([name, say]) => [h("dt", {}, name), h("dd", {}, say)]))];
+  return [
+    h("p", {}, "Stands for the destinations of the network group ", h("a", { href: linkTo({ kind: "group", name: told.group }, null) }, told.group), "."),
+    h("ul", { class: "rules" }, told.rules.map((rule) => {
+      const gist = h("span", { class: "gist" });
+      drawGist(gist, rule);
+      return h("li", {}, h("details", {}, h("summary", {}, h("code", {}, rule.rule), gist), h("div", { class: "inside" }, drawFacts(rule))));
+    })),
+  ];
 }
 
 /** What an entry holds, in a few words, for its closed line. */
@@ -859,6 +933,8 @@ async function drawRoute() {
   const turn = ++drawing;
   drawMap();
   resolved = undefined;
+  editing.clear();
+  toldRules = new Map();
   try {
     if (route.page === "edit") {
       const { scope } = route;

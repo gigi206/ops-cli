@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value as Json, json};
 
 use super::http::Response;
-use super::{live, reconcile};
+use super::{live, reconcile, rules};
 use crate::cli::config::LaunchRefusals;
 use crate::cli::trust::{Review, Shown, line_diff};
 use crate::config::manage::{self, ManageError};
@@ -256,7 +256,7 @@ fn grants_json(grants: &[config::Grant]) -> Json {
 }
 
 /// A project directory a call names: an absolute path to a directory that is there.
-fn project_dir(given: &str) -> Result<PathBuf, Response> {
+pub(super) fn project_dir(given: &str) -> Result<PathBuf, Response> {
     let path = Path::new(given);
     if !path.is_absolute() {
         return Err(Response::refusal(
@@ -352,6 +352,7 @@ pub(super) fn call(name: &str, body: &[u8], data_dir: Option<&Path>) -> Option<R
         "approve" => read(body).and_then(|args| approve(&args)),
         "revoke" => read(body).and_then(|args| revoke(&args)),
         "effective" => read(body).and_then(|args| effective(&args)),
+        "rules" => read(body).and_then(|args| rules::describe(&args)),
         "live" => sessions_dir(data_dir).and_then(live::now),
         "inside" => on_sessions(body, data_dir, live::inside),
         "stop" => on_sessions(body, data_dir, live::stop),
@@ -725,6 +726,13 @@ pub(super) mod tests {
             let (status, answer) = self.call(name, args);
             assert_eq!(status, 200, "{name}: {answer}");
             answer
+        }
+
+        /// Put `text` in `file` of the global config directory.
+        pub(in crate::web) fn write_global(&self, file: &str, text: &str) {
+            let file = self.config_dir().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
         }
 
         pub(in crate::web) fn trust_word(&self) -> Json {

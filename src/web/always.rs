@@ -143,7 +143,7 @@ fn planned(session: &Session, allow: bool, asked: &Asked) -> Result<Json, Unsave
 }
 
 /// What a launch of `app`, or of the project itself, runs under.
-fn launched(mut layers: Resolved, app: Option<&str>) -> Resolved {
+pub(super) fn launched(mut layers: Resolved, app: Option<&str>) -> Resolved {
     if let Some(app) = app.and_then(|name| layers.apps.remove(name)) {
         layers.refusals.extend(app.refusals.iter().cloned());
         layers.merge_app(app);
@@ -418,12 +418,6 @@ mod tests {
                 "trust": true,
             });
             self.call("apply", write)
-        }
-
-        fn write_global(&self, file: &str, text: &str) {
-            let file = self.config_dir().join(file);
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(file, text).unwrap();
         }
 
         /// Put `text` in the project's config, and approve it.
