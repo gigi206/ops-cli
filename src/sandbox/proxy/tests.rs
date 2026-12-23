@@ -1328,6 +1328,102 @@ fn an_upstream_cannot_pass_its_answer_off_as_a_refusal_of_sbx() {
     }
 }
 
+/// A tunnel one side of which is closed both ways ends, though the other side stays open and says
+/// nothing. `poll` reports a closed socket on every call, whether or not anything is asked of it,
+/// so a relay that went on waiting for the other side turned without end, one core of the host
+/// taken for as long as that side stayed.
+///
+/// Both ways round: a client that goes while the upstream holds its connection, and an upstream that
+/// goes while the client holds its own and has one more frame to send, which is what makes the
+/// upstream's end reach the relay.
+#[test]
+fn a_tunnel_whose_one_side_is_gone_ends_while_the_other_stays_open() {
+    for client_goes in [true, false] {
+        let ca = Arc::new(Ca::ephemeral().unwrap());
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.ca_cert_der()).unwrap();
+        let server_config = Arc::new(server_tls(ca));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (ended, end) = std::sync::mpsc::channel();
+        let up = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let mut tls = StreamOwned::new(ServerConnection::new(server_config).unwrap(), sock);
+            read_head_until_blank(&mut tls).unwrap();
+            tls.write_all(WS_OPENING).unwrap();
+            tls.flush().unwrap();
+            if client_goes {
+                // The socket itself, past the end of the TLS session the relay announces first: it
+                // is the relay's own close that is waited for.
+                tls.sock.set_read_timeout(Some(UPSTREAM_WAIT)).unwrap();
+                let _ = ended.send(io::copy(&mut tls.sock, &mut io::sink()).is_ok());
+            }
+        });
+        let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
+        let mut client_roots = RootCertStore::empty();
+        client_roots.add(proxy_ca.ca_cert_der()).unwrap();
+        let ctx = Arc::new(
+            ProxyCtx::new(proxy_ca, policy(&["{WS} upstream.test:*"]))
+                .unwrap()
+                .with_upstream(Arc::new(client_tls(roots)))
+                .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
+        );
+        let dir = TmpDir::new();
+        let path = dir.join("proxy.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        thread::spawn(move || {
+            let _ = serve(
+                listener,
+                ctx,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            );
+        });
+        let mut sock = UnixStream::connect(&path).unwrap();
+        write!(
+            sock,
+            "CONNECT upstream.test:{} HTTP/1.1\r\n\r\n",
+            addr.port()
+        )
+        .unwrap();
+        read_until_blank(&mut sock).unwrap();
+        let name = ServerName::try_from("upstream.test").unwrap();
+        let conn = ClientConnection::new(Arc::new(client_tls(client_roots)), name).unwrap();
+        let mut tls = StreamOwned::new(conn, sock);
+        tls.write_all(
+            b"GET /chat HTTP/1.1\r\nHost: upstream.test\r\nUpgrade: websocket\r\n\
+              Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+              Sec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .unwrap();
+        let head = read_head_until_blank(&mut tls).unwrap();
+        assert!(head.starts_with("HTTP/1.1 101"), "{head:?}");
+        if client_goes {
+            // What the upstream pushed is read first: a socket closed on unread bytes is reset, which
+            // ends the relay through its read rather than through what is tested here.
+            tls.read_exact(&mut [0; b"S-FIRST;".len()]).unwrap();
+            drop(tls);
+            assert_eq!(
+                end.recv_timeout(UPSTREAM_WAIT * 2),
+                Ok(true),
+                "the relay keeps an upstream whose client is gone"
+            );
+            up.join().unwrap();
+        } else {
+            up.join().unwrap();
+            // Read to the end of the session, which is the upstream's end passed on, then sent into:
+            // the frame meets a socket nobody holds any more.
+            tls.read_to_end(&mut Vec::new()).unwrap();
+            tls.write_all(b"one more").unwrap();
+            tls.flush().unwrap();
+            tls.sock.set_read_timeout(Some(UPSTREAM_WAIT)).unwrap();
+            assert!(
+                io::copy(&mut tls.sock, &mut io::sink()).is_ok(),
+                "the relay keeps a client whose upstream is gone"
+            );
+        }
+    }
+}
+
 /// The WebSocket plane answers an upgrade the upstream never resolved, like the other three.
 ///
 /// Three shapes, each answered with a `502` naming its own cause, as the request planes name it. An

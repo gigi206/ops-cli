@@ -758,12 +758,20 @@ pub(super) fn relay_websocket(
     let ufd = upstream.sock.as_raw_fd();
     let mut c_read_done = false; // client → upstream: client's read side reached EOF
     let mut u_read_done = false; // upstream → client: upstream's read side reached EOF
+    let mut c_gone = false; // the client's socket is closed both ways: nothing more reaches it
+    let mut u_gone = false; // the upstream's, likewise
     let mut buf = [0u8; 16 * 1024];
 
     loop {
         // Drain pending TLS output on both sides.
         flush_tls(&mut client.conn, &mut client.sock)?;
         flush_tls(&mut upstream.conn, &mut upstream.sock)?;
+
+        // A side that is gone sends nothing and takes nothing, so what it had sent is all the tunnel
+        // still owes the other. The tunnel ends once that has left.
+        if (c_gone && !upstream.conn.wants_write()) || (u_gone && !client.conn.wants_write()) {
+            break;
+        }
 
         // Re-read the shared credential set. The request planes do this once per request; a tunnel
         // has one request and may outlive it by hours, so reading it only at the `101` left this
@@ -791,7 +799,7 @@ pub(super) fn relay_websocket(
         let mut progressed = false;
 
         // client → upstream: read only while the destination can still accept (is not backpressured).
-        if !c_read_done && !upstream.conn.wants_write() {
+        if !c_read_done && !u_gone && !upstream.conn.wants_write() {
             match read_plaintext(&mut client.conn, &mut client.sock, &mut buf)? {
                 Some(0) => {
                     c_read_done = true;
@@ -825,7 +833,7 @@ pub(super) fn relay_websocket(
             }
         }
         // upstream → client: symmetric.
-        if !u_read_done && !client.conn.wants_write() {
+        if !u_read_done && !c_gone && !client.conn.wants_write() {
             match read_plaintext(&mut upstream.conn, &mut upstream.sock, &mut buf)? {
                 Some(0) => {
                     u_read_done = true;
@@ -859,37 +867,29 @@ pub(super) fn relay_websocket(
 
         // A read delivered data — more may be buffered in rustls; drain it before ever blocking. (When
         // both sources are backpressured/closed, nothing progresses and we fall through to `poll` on
-        // `POLLOUT`, so this never spins.)
+        // `POLLOUT`.)
         if progressed {
             continue;
         }
 
+        let c_reads = !c_read_done && !u_gone && !upstream.conn.wants_write();
+        let u_reads = !u_read_done && !c_gone && !client.conn.wants_write();
         let mut fds = [
-            libc::pollfd {
-                fd: cfd,
-                events: 0,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: ufd,
-                events: 0,
-                revents: 0,
-            },
+            watched(
+                cfd,
+                c_reads,
+                client.conn.wants_write(),
+                c_read_done && !c_gone,
+            ),
+            watched(
+                ufd,
+                u_reads,
+                upstream.conn.wants_write(),
+                u_read_done && !u_gone,
+            ),
         ];
-        if !c_read_done && !upstream.conn.wants_write() {
-            fds[0].events |= libc::POLLIN;
-        }
-        if !u_read_done && !client.conn.wants_write() {
-            fds[1].events |= libc::POLLIN;
-        }
-        if client.conn.wants_write() {
-            fds[0].events |= libc::POLLOUT;
-        }
-        if upstream.conn.wants_write() {
-            fds[1].events |= libc::POLLOUT;
-        }
         // Nothing to wait for (each source is backpressured and neither has pending output) — a state
-        // the done-check above normally covers; break rather than spin on a poll with no interest.
+        // the done-check above normally covers; break rather than park on a poll with no interest.
         if fds[0].events == 0 && fds[1].events == 0 {
             break;
         }
@@ -904,14 +904,65 @@ pub(super) fn relay_websocket(
             }
             break;
         }
+        // Asked of a side watched for its end alone: one that is still read, or written to, says so
+        // through the read or the write.
+        let closed = |side: &libc::pollfd| {
+            side.events == 0 && side.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+        };
+        c_gone |= closed(&fds[0]);
+        u_gone |= closed(&fds[1]);
     }
     Ok(())
+}
+
+/// What `poll` watches one side of a tunnel for: input when the relay `reads` it, room when it has
+/// something to `write` to it, and, with neither, its end when the relay has read all it will send
+/// (`ended`).
+///
+/// `poll` reports a closed socket whatever was asked of it, so a side the relay will do nothing
+/// about is left out rather than watched for nothing: it would answer every call at once, and the
+/// relay would turn on it without end. That is a side held back until the other drains, whose close
+/// the read finds when it resumes. One whose reading is over has no read left to find it by, and it
+/// is watched.
+fn watched(fd: std::os::fd::RawFd, reads: bool, writes: bool, ended: bool) -> libc::pollfd {
+    let mut events = 0;
+    if reads {
+        events |= libc::POLLIN;
+    }
+    if writes {
+        events |= libc::POLLOUT;
+    }
+    libc::pollfd {
+        fd: if events != 0 || ended { fd } else { -1 },
+        events,
+        revents: 0,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sandbox::proxy::wsframe::{NEEDLE_VALUE, frame, needle};
+
+    /// A side the relay neither reads nor writes is watched only once its reading is over: `poll`
+    /// answers at once for a closed socket nothing is asked of, so one held back until the other
+    /// side drains would keep the relay turning for as long as that takes.
+    #[test]
+    fn a_side_held_back_is_not_watched() {
+        let (held, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(peer);
+        let ready = |ended| {
+            let mut fds = [watched(held.as_raw_fd(), false, false, ended)];
+            // SAFETY: `fds` is a live one-element array, and the count passed is its own.
+            unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) }
+        };
+        assert_eq!(ready(false), 0, "held back: left out");
+        assert_eq!(
+            ready(true),
+            1,
+            "read to its end: its close is what is waited for"
+        );
+    }
 
     /// The method is part of what makes a head a WebSocket handshake, not an assumption about it.
     ///
