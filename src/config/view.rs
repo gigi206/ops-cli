@@ -2818,6 +2818,7 @@ mod tests {
             home_scope: AppHomeScope::Global,
             env: vec![],
             binds: vec![],
+            bind_sources: vec![],
             packages: vec![flake],
             network: None,
             gui: None,
@@ -3154,6 +3155,7 @@ mod tests {
                 },
             ],
             bind_layer: Default::default(),
+            bind_sources: vec![],
             packages: vec![],
             open: Default::default(),
             service: Default::default(),
@@ -3220,6 +3222,7 @@ mod tests {
             cmd: vec!["demo".into()],
             home_scope: AppHomeScope::Global,
             env: vec![],
+            bind_sources: vec![],
             // Shadows the baseline `/shared` (read-write) and adds a new `/app-only`.
             binds: vec![
                 crate::config::Bind {

@@ -3058,6 +3058,10 @@ pub(super) fn build(
     // against them canonicalized, so a symlinked `$HOME` component would otherwise walk past the
     // containment test.
     let sources = pin_sources(&config_binds, &prep.cwd, project_writable);
+    let closed = |dir: &Path| fs.masks.covering(dir).is_some();
+    for warning in crate::config::repointable_binds(&prep.cfg.bind_sources, &sources, closed) {
+        crate::diag::warn_config(&warning);
+    }
     let wanted = crate::config::control_plane_pins(&sources);
     let pins = match pin_decoy(
         prep.layout.data_dir(),

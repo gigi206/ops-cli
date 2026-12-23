@@ -48,8 +48,8 @@ pub(crate) use load::{
     is_project_config_file, is_read_as_the_project_config, is_valid_bundle_name,
     is_valid_file_name, load, load_approved, load_as, load_scoped, net_groups, net_groups_dir,
     nothing_to_export, profile_path, profiles_dir, read_bundle_fragment, read_net_groups_fragment,
-    sbx_control_plane_roots, trust_by, undeclarable_app, undeclarable_apps, undeclared_use,
-    unloaded_profiles, validate_bundle, validate_group_file, validate_profile,
+    repointable_binds, sbx_control_plane_roots, trust_by, undeclarable_app, undeclarable_apps,
+    undeclared_use, unloaded_profiles, validate_bundle, validate_group_file, validate_profile,
 };
 pub(crate) use overrides::{CliOverrides, Override};
 /// The command form a bundle's install step is written in. Named here only where a test
@@ -568,6 +568,11 @@ pub(crate) struct Resolved {
     /// lists (re-keyed after canonicalization in [`load()`], so the lookup matches the displayed
     /// path). A display affordance for `sbx config`, recorded only at the baseline.
     pub(crate) bind_layer: BTreeMap<PathBuf, Provenance>,
+    /// The bind paths as the layers declare them, `~` expanded, of those that are not the path the
+    /// bind is mounted at: a symbolic link is on the way, or nothing is there yet. A launch resolves
+    /// each again, so it says which ones the cage could lead elsewhere
+    /// ([`repointable_binds`]). Empty in a review, which resolves no path.
+    pub(crate) bind_sources: Vec<PathBuf>,
     /// Declared tools, in declaration order, each tagged with its source's trust.
     ///
     /// Admission (and the nix work it implies) is the launcher's, not decided here.
@@ -968,6 +973,7 @@ impl Resolved {
         for bind in app.binds {
             place_bind(&mut self.binds, bind);
         }
+        self.bind_sources.extend(app.bind_sources);
         if let Some(network) = app.network {
             self.network = network;
         }
@@ -1400,6 +1406,7 @@ impl Resolved {
                 project.as_deref(),
                 self.distro.is_some(),
                 None,
+                &mut self.bind_sources,
                 &mut self.warnings,
             ) {
                 self.bind_layer
@@ -3339,6 +3346,7 @@ fn resolve(
         env_layer,
         binds,
         bind_layer,
+        bind_sources: Vec::new(),
         packages,
         accepts_fresh_releases,
         plugin: plugin_cfg,

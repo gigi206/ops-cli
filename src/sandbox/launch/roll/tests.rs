@@ -155,6 +155,7 @@ fn app_overlay(
         home_scope: scope,
         env: vec![],
         binds: vec![],
+        bind_sources: vec![],
         packages,
         network: None,
         gui: None,

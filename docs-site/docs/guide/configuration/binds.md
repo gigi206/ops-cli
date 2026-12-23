@@ -116,6 +116,13 @@ names.
   `125` and names the bind, and your command does not start. A bind covered by a later
   mount, inside the project for one, is not checked, since what the cage finds there is
   that mount.
+- The declared path is resolved again at every launch. A symbolic link on the way that lies in
+  your project, or in a read-write bind, is one the cage can point elsewhere, and the next launch
+  would mount what it names: any path of your host, in the mode of the bind. The launch warns
+  and names the link, with the path it leads to now. Check that it is the one you meant, since an
+  earlier session may have changed it, and declare that path instead. The bind is still mounted.
+  The launch warns as well when a declared path names nothing yet at a place the cage writes, since
+  the cage could put such a link there.
 - A bubblewrap without `--bind-fd` (upstream releases before 0.10.0) is handed the path
   instead, and the launch warns: there a parent swapped between the resolution and the
   mount still races.

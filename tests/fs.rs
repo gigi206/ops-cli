@@ -1050,6 +1050,37 @@ fn a_read_only_bind_declared_before_the_one_around_it_is_read_only_in_a_real_cag
     assert_eq!(std::fs::read_to_string(inner.join("k")).unwrap(), "HOST");
 }
 
+/// A launch warns about a bind declared through a symbolic link of the project, which the cage can
+/// point elsewhere for the next one, and gives the path to declare. Declared so, it does not.
+#[test]
+fn a_bind_declared_through_a_link_of_the_project_is_named_at_launch() {
+    let tree = BoundTree::new();
+    probe_or_skip!(
+        "a bind declared through a link, in a real cage",
+        sandbox_probe(tree.project.path(), tree.data.path())
+    );
+    let Some(shared) = tree.shared() else {
+        skip_incapable!("the fixture root is under /tmp, which a bind cannot reach in the cage");
+        return;
+    };
+    std::fs::write(shared.join("k"), "DATA").unwrap();
+    let project = tree.project.path().canonicalize().unwrap();
+    let link = project.join("data");
+    std::os::unix::fs::symlink(&shared, &link).unwrap();
+    let script = "cat data/k && echo";
+    let through = tree.run(&project, &[(&link, false)], script);
+    let direct = tree.run(&project, &[(&shared, false)], script);
+    for (out, warned) in [(&through, true), (&direct, false)] {
+        assert!(out.contains("DATA"), "{out}");
+        assert_eq!(
+            out.contains("a symbolic link the cage can replace"),
+            warned,
+            "{out}"
+        );
+    }
+    assert!(through.contains(shared.to_str().unwrap()), "{through}");
+}
+
 /// The directories between a read-write bind and a bind inside it cannot be moved aside in a real
 /// cage, so the inner one's path leads the next launch to the same place.
 #[test]
