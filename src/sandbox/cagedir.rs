@@ -145,10 +145,8 @@ pub(crate) fn hold_beneath(root: &Path, rel: &Path) -> io::Result<OwnedFd> {
 /// sbx's own trees, which a cage writes and `sbx gc` reclaims; the paths held here are anywhere.
 pub(crate) fn hold_entry_beneath(root: &Path, rel: &Path) -> io::Result<OwnedFd> {
     use std::os::fd::AsRawFd;
-    let found_alone = |e: io::Error| match e.get_ref().and_then(|e| e.downcast_ref()) {
-        Some(refused @ WrongKind { .. }) => {
-            io::Error::new(io::ErrorKind::InvalidData, refused.found())
-        }
+    let found_alone = |e: io::Error| match wrong_kind_found(&e) {
+        Some(found) => io::Error::new(e.kind(), found),
         None => e,
     };
     let (Some(name), parent) = (rel.file_name(), rel.parent().unwrap_or(Path::new(""))) else {
@@ -185,6 +183,14 @@ pub(crate) fn hold_entry_beneath(root: &Path, rel: &Path) -> io::Result<OwnedFd>
         ));
     }
     Ok(held)
+}
+
+/// What a walk of this module found and refused for what it is, and where, or `None` when `e` is
+/// another failure. For a caller whose tree is not one a cage writes, which the remedy the refusal
+/// gives does not fit.
+pub(crate) fn wrong_kind_found(e: &io::Error) -> Option<String> {
+    let refused: &WrongKind = e.get_ref()?.downcast_ref()?;
+    Some(refused.found())
 }
 
 /// The path naming `name` inside the directory `dir` holds: `/proc/self/fd/<n>/<name>`.

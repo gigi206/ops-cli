@@ -390,6 +390,7 @@ pub(super) fn create_distro_mountpoints(rootfs: &Path) -> io::Result<()> {
         let (parent_rel, name) = rel.rsplit_once('/').map_or(("", rel), |(p, n)| (p, n));
         let parent =
             crate::sandbox::cagedir::hold_under(rootfs, parent_rel, 0o755).map_err(|e| {
+                let e = put_by_the_image(e);
                 io::Error::new(
                     e.kind(),
                     format!("cannot make the mountpoint `{path}`: {e}"),
@@ -609,7 +610,7 @@ fn writable_anchor(rootfs: &Path, dest: &Path) -> io::Result<PathBuf> {
             let Some(rel) = missing.strip_prefix("/").unwrap_or(missing).to_str() else {
                 return Err(not_creatable_in_the_image(missing));
             };
-            crate::sandbox::cagedir::ensure_under(rootfs, rel, 0o755)?;
+            crate::sandbox::cagedir::ensure_under(rootfs, rel, 0o755).map_err(put_by_the_image)?;
             return Ok(missing.to_path_buf());
         }
         let above = crate::diag::visible_path(ancestor);
@@ -639,8 +640,23 @@ fn writable_anchor(rootfs: &Path, dest: &Path) -> io::Result<PathBuf> {
     let Some(name) = first.as_os_str().to_str() else {
         return Err(not_creatable_in_the_image(&top));
     };
-    crate::sandbox::cagedir::ensure_under(rootfs, name, 0o755)?;
+    crate::sandbox::cagedir::ensure_under(rootfs, name, 0o755).map_err(put_by_the_image)?;
     Ok(top)
+}
+
+/// The refusal `e` of a walk down an image's tree, saying where the entry it met comes from: no cage
+/// writes that tree, so neither the suspicion nor the remedy the walk gives with it applies.
+fn put_by_the_image(e: io::Error) -> io::Error {
+    match crate::sandbox::cagedir::wrong_kind_found(&e) {
+        Some(found) => io::Error::new(
+            e.kind(),
+            format!(
+                "{found}, and it comes from the image: sbx makes a mountpoint there only under a \
+                 real directory"
+            ),
+        ),
+        None => e,
+    }
 }
 
 /// The mounts a cage's **userland** is made of, read off a plan [`cage_mounts`] produced.

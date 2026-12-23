@@ -3684,7 +3684,17 @@ fn a_mountpoint_is_never_created_through_a_link_the_image_put_above_it() {
 
         let err = crate::sandbox::binds::create_distro_mountpoints(&rootfs)
             .expect_err("a link above a mountpoint must be refused");
-        assert!(err.to_string().contains("is a symlink"), "{err}");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+        // Said for what it is: no cage writes this tree, and `sbx gc` brings the link back with it.
+        let said = err.to_string();
+        let expected = format!(
+            "`{}` is a symlink, and it comes from the image",
+            rootfs.join("etc").display()
+        );
+        assert!(said.contains(&expected), "{said}");
+        for unfit in ["writable by the cage", "sbx gc"] {
+            assert!(!said.contains(unfit), "{said}");
+        }
         assert_eq!(
             std::fs::read_dir(&outside).unwrap().count(),
             0,
