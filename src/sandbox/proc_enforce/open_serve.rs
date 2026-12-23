@@ -12,6 +12,9 @@ use super::notify::{notif_id_valid, notif_of, respond_errno, respond_with_fd};
 use super::open_lens::{OpenLens, ends_on_a_link, errno_describes_the_file, vouched_probe};
 use super::target::{open_flags, open_mode, open_resolve};
 
+/// The device number of `/dev/tty`, the terminal of whichever process opens it (`tty(4)`).
+const OPENERS_TERMINAL: u64 = libc::makedev(5, 0);
+
 /// Serve one allowed open from the descriptor the supervisor already holds, rather than letting the
 /// syscall run again.
 ///
@@ -149,14 +152,29 @@ pub(super) fn serve_open(
     let reopen = (flags & !libc::O_CREAT & !libc::O_NOFOLLOW) | libc::O_CLOEXEC;
     let cloexec = flags & libc::O_CLOEXEC != 0;
 
-    use std::os::unix::fs::FileTypeExt;
-    let kind = probe.metadata().map(|m| m.file_type());
-    let Ok(kind) = kind else { return false };
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let Ok(meta) = probe.metadata() else {
+        return false;
+    };
+    let kind = meta.file_type();
 
     // `O_PATH` opens nothing: it hands back a descriptor naming the inode, whatever its type, and
     // never waits. So none of the type-specific answers below applies to it, and the reopen carries
     // the flag as the cage asked.
     let o_path = flags & libc::O_PATH != 0;
+
+    // `/dev/tty` is no file of its own: opening it reaches the controlling terminal of whoever
+    // opens it. Reopened here, that is the terminal sbx was launched from, which the cage runs in a
+    // session of its own to be kept away from: the descriptor handed over would let it read what is
+    // typed there and write to it. So the call runs in the cage, where the kernel answers it with
+    // the cage's own terminal, or with `ENXIO` where it has none.
+    //
+    // Told by the device number, so the name it was reached under does not matter. The answer is
+    // `CONTINUE`, with the second walk of the path that comes with it: the window a caller already
+    // opens by setting a `resolve` bit on an `openat2`, above, and no wider than that one.
+    if kind.is_char_device() && !o_path && meta.rdev() == OPENERS_TERMINAL {
+        return false;
+    }
 
     // A socket inode cannot be opened at all: measured, `open` on one returns `ENXIO` whatever the
     // access mode. Answering it here is both the truthful reply and one less door, since no reopen

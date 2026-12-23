@@ -6,7 +6,8 @@
 //! reports the session's end. A read that waits for that end then waits out its whole deadline.
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::process::{Child, Stdio};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
 use std::time::Instant;
 
 /// A pseudo-terminal: the master this process drives, and the slave a launch is handed until
@@ -174,6 +175,26 @@ impl Pty {
             "resizing the terminal: {}",
             std::io::Error::last_os_error()
         );
+    }
+}
+
+/// Make the terminal on `stream` — one of the standard descriptors `command` was given a slave on —
+/// the controlling terminal of the launch, as the terminal a person types the launch in is.
+///
+/// `setsid` starts a fresh session, which `TIOCSCTTY` then gives the terminal to.
+pub fn controlled_through(command: &mut Command, stream: libc::c_int) {
+    // SAFETY: `setsid` and `ioctl(TIOCSCTTY)` are async-signal-safe. The spawn has moved the slave
+    // onto the standard streams before `pre_exec` runs, so `stream` is the slave by then.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::ioctl(stream, libc::TIOCSCTTY, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
 }
 

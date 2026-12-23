@@ -6,6 +6,7 @@
 #[macro_use]
 mod common;
 use common::fixture::TmpDir;
+use common::pty::{Pty, Reaped, controlled_through};
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -439,6 +440,92 @@ fn fs_scan_never_serves_the_cage_an_object_from_outside_it() {
         "a file that matches nothing must still be readable — a guard that closed everything would \
          satisfy the assertions above without enforcing anything.\nstdout: {stdout}\nstderr: \
          {stderr}"
+    );
+}
+
+/// `/dev/tty` opened under `[fs] scan` is the cage's own terminal, and none where it has none.
+///
+/// Opening it reaches the controlling terminal of whoever opens it, and under a scan it is the
+/// supervisor that answers an open. Its terminal is the one sbx was launched from: handed over, it
+/// lets the cage read what is typed there and write to it, which its own session exists to prevent.
+///
+/// Two launches from one terminal. The first has standard input elsewhere, so the cage has no
+/// terminal: the open must fail, and what the cage would have written must not reach the terminal.
+/// The second is interactive, so the cage has a private one: the open must succeed and reach that
+/// one. The cage gives its own terminal a width the launching one does not have, which is what
+/// tells the two apart.
+#[test]
+fn fs_scan_opens_the_cages_own_terminal_and_never_the_launching_one() {
+    let (project, data) = (TmpDir::new("f"), TmpDir::new("f"));
+    probe_or_skip!(
+        "`[fs] scan` terminal e2e",
+        sandbox_probe(project.path(), data.path())
+    );
+    std::fs::write(
+        project.path().join(".sbx.toml"),
+        "[fs]\nscan = [\"sk-[A-Za-z0-9]{12,}\"]\n",
+    )
+    .expect("write the project config");
+
+    // What a launch controlled by an 80-column terminal said on its standard output, on that
+    // terminal, and as an exit code. The terminal is drained as the launch runs, so nothing sbx
+    // prints there blocks it. It carries sbx's own lines too, so what the cage says is told by a
+    // marker the script assembles, which neither those lines nor the script's own text hold.
+    let launch = |stdin: fn(&Pty) -> Stdio, script: &str| {
+        let mut pty = Pty::open(Some((24, 80)));
+        let mut command = sbx_isolated();
+        command
+            .args(["run", "--", "sh", "-c", script])
+            .current_dir(project.path())
+            .env("XDG_DATA_HOME", data.path())
+            .stdin(stdin(&pty))
+            .stdout(pty.stdio())
+            .stderr(pty.stdio());
+        controlled_through(&mut command, libc::STDERR_FILENO);
+        let mut child = Reaped(command.spawn().expect("run the cage"));
+        pty.release_slave();
+        let mut shown = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        // Ended by the launch's own exit: a copy of the slave another process still holds would
+        // keep the terminal from reporting its end.
+        let status = loop {
+            pty.read_into(&mut shown, 100);
+            if let Some(status) = child.0.try_wait().expect("the launch is waited for") {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the launch did not end: {}",
+                String::from_utf8_lossy(&shown)
+            );
+        };
+        let mut read = usize::MAX;
+        while read != shown.len() {
+            read = shown.len();
+            pty.read_into(&mut shown, 100);
+        }
+        (String::from_utf8_lossy(&shown).into_owned(), status.code())
+    };
+
+    let (shown, code) = launch(
+        |_| Stdio::null(),
+        "if ( exec 3<>/dev/tty && printf 'TTY-%s\\n' REACHED >&3 ) 2>/dev/null; \
+         then printf 'TTY-%s\\n' OPENED; else printf 'TTY-%s\\n' REFUSED; fi",
+    );
+    assert!(
+        shown.contains("TTY-REFUSED") && !shown.contains("TTY-REACHED"),
+        "a cage with no terminal of its own must be told it has none, and must not be handed the \
+         one sbx was launched from: (exit {code:?})\n{shown}"
+    );
+
+    let (shown, code) = launch(
+        Pty::stdio,
+        "stty cols 99 && size=$(stty size < /dev/tty) && printf 'TTY-%s\\n' \"SIZE $size\"",
+    );
+    assert!(
+        shown.contains("TTY-SIZE 24 99"),
+        "an interactive cage must open the terminal sbx made for it, whose width it has just set, \
+         and not the 80-column one sbx was launched from: (exit {code:?})\n{shown}"
     );
 }
 

@@ -623,7 +623,7 @@ shape to name. A pipe, a device and a socket are each served or replied to on th
 path that is not there is answered with the same error the cage would have received, rather than
 being looked up a second time once something has been moved into place behind it.
 
-Two gaps are left, and the second one **is** a shape a cage can arrange.
+Three gaps are left, and the last two **are** shapes a cage can arrange.
 
 The first is a kernel older than 5.14, which does not offer the operation in the form `scan` needs;
 there `scan` behaves as it did before, swap included. (The `ADDFD` ioctl itself arrived in 5.9, but
@@ -644,6 +644,12 @@ window this section otherwise closes. A cage reaches it by choosing the form of 
 which needs no privilege and no race to arrange, and unlike the kernel fallback above it is not
 announced. The scan remains a backstop against a file whose content matches; it is not a guarantee
 about which file arrives when the cage asks in that form.
+
+The third is `/dev/tty`. That name is the terminal of **whoever opens it**, so an open the supervisor
+performed would hand the cage the terminal `sbx` was launched from: what you type there, and a way to
+write to it. `sbx` therefore leaves this one open to the cage's own system call, which reaches the
+cage's private terminal in an interactive session and fails with "no such device" where the cage has
+none. The second walk comes with it, as it does for a restricted `openat2`.
 
 **What it does not do.** A pattern only finds the shapes you wrote: a password that looks like
 ordinary prose is not one of them, and a scan is a backstop rather than a proof. Rewriting a file
