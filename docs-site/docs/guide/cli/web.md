@@ -93,8 +93,7 @@ it:
   `default_methods` of an app. A `tcp://` one also says how the command gets to it: as it would
   outside a sandbox, through ssh alone, or by a tunnel the client has to open;
 - a [program](../tasks/execution#what-the-command-may-run-spawn) named without a path is the one the
-  task's sandbox finds, and the line says who may start it. An interpreter is pointed out, and an
-  entry that stops the task is marked;
+  task's sandbox finds, and the line says who may start it. An interpreter is pointed out;
 - a [closed file](../configuration/fs#opening-a-path-for-one-operation) it may read says which files
   the entry names. It opens only what the unreadable files of the project include.
 

@@ -673,6 +673,12 @@ fn spawn_names(faults: &mut Vec<String>, whose: &str, entries: Vec<String>) -> V
                  `spawn` out already means. One way to say a thing: remove the key, or name the \
                  programs."
             ));
+        } else if pattern_without_a_path(trimmed) {
+            faults.push(format!(
+                "{whose} lists `{trimmed}`, a pattern that is not a path. A name is looked up as \
+                 it is written, so no program answers to this one and the task could never run. \
+                 Name the program, or write the pattern as a path, such as `/nix/store/*/bin/git`."
+            ));
         }
     }
     entries
@@ -680,6 +686,12 @@ fn spawn_names(faults: &mut Vec<String>, whose: &str, entries: Vec<String>) -> V
         .map(|e| e.trim().to_string())
         .filter(|e| !e.is_empty())
         .collect()
+}
+
+/// Whether a `spawn` entry is a pattern where a program name stands: a name is looked up as it is
+/// written, so no program answers to it.
+pub(crate) fn pattern_without_a_path(entry: &str) -> bool {
+    !entry.contains('/') && entry.contains(['*', '?'])
 }
 
 /// What one entry of a `spawn` list is refused for ([`spawn_names`]), for a reader who is shown the
@@ -2458,10 +2470,39 @@ mod tests {
     #[test]
     fn a_node_key_may_not_be_a_pattern() {
         let mut raw = raw_task();
-        raw.spawn = Some(spawn_names(&["git*"]));
-        raw.exec = [("git*".to_string(), node(&["ssh"]))].into_iter().collect();
+        raw.spawn = Some(spawn_names(&["/usr/bin/git*"]));
+        raw.exec = [("/usr/bin/git*".to_string(), node(&["ssh"]))]
+            .into_iter()
+            .collect();
         let e = validate(raw).unwrap_err();
         assert!(e.contains("is a pattern"), "{e}");
+    }
+
+    /// A `spawn` entry that is a pattern has to be a path, in the task's own list and in a node's:
+    /// a bare one is looked up as a name, which no program answers to.
+    #[test]
+    fn a_spawn_pattern_has_to_be_a_path() {
+        for (own, nodes) in [
+            ("git*", "ssh"),
+            ("g?t", "ssh"),
+            ("git", "ssh*"),
+            ("git", "*sh"),
+        ] {
+            let mut raw = raw_task();
+            raw.spawn = Some(spawn_names(&["git", own]));
+            raw.exec = [("git".to_string(), node(&[nodes]))].into_iter().collect();
+            let e = validate(raw).unwrap_err();
+            assert!(
+                e.contains("a pattern that is not a path"),
+                "{own}, {nodes}: {e}"
+            );
+        }
+        let mut raw = raw_task();
+        raw.spawn = Some(spawn_names(&["git", "/nix/store/*/bin/git*"]));
+        raw.exec = [("git".to_string(), node(&["/usr/bin/s?h"]))]
+            .into_iter()
+            .collect();
+        validate(raw).expect("a pattern written as a path is one the list may hold");
     }
 
     // What the command may run is `spawn`. A node for the command itself would be the other half of

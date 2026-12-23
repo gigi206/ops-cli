@@ -17,7 +17,6 @@ use crate::config::fspolicy::validate_entry;
 use crate::config::tasks::{names_an_interpreter, spawn_entry_fault};
 use crate::proc_policy::{ProcRule, basename, glob_match};
 use crate::sandbox::egress::{proxy_exempt, tcp_destinations, unreachable_loopback_rules};
-use crate::sandbox::task::pattern_without_a_path;
 
 /// The list an entry stands in.
 #[derive(Clone, Copy, Deserialize)]
@@ -148,14 +147,6 @@ fn started(text: &str, caller: Option<&str>) -> Json {
         return fault(text, "not saved", &format!("sbx does not save it: {why}."));
     }
     let entry = text.trim();
-    if pattern_without_a_path(entry) {
-        return fault(
-            text,
-            "stops the task",
-            "A name is looked up as it is written, so a pattern has to be a path, such as \
-             /nix/store/*/bin/git. The task does not run while the list holds this entry.",
-        );
-    }
     if matches!(entry, "." | "..") {
         return fault(
             text,
@@ -504,8 +495,8 @@ mod tests {
     fn a_program_entry_that_starts_nothing_is_told_why() {
         let desk = Desk::new();
         for (entry, gist) in [
-            ("git*", "stops the task"),
-            ("ld?", "stops the task"),
+            ("git*", "not saved"),
+            ("ld?", "not saved"),
             (".", "stops the task"),
             ("..", "stops the task"),
             ("./", "matches nothing"),

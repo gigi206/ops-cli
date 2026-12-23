@@ -1744,7 +1744,7 @@ impl TaskEngine {
         }
         // A bare entry is a name, so a glob in one matches no file and would otherwise be reported
         // as simply absent — blaming the lookup for what is really the form.
-        let hint = if pattern_without_a_path(entry) {
+        let hint = if crate::config::tasks::pattern_without_a_path(entry) {
             " — a bare entry is a program name, not a pattern; a glob has to be written as a path \
              (`/nix/store/*/bin/tool`)"
         } else {
@@ -2024,12 +2024,6 @@ impl TaskEngine {
             callers,
         }))
     }
-}
-
-/// Whether a `spawn` entry is a pattern where a program name stands: a name is looked up as it is
-/// written, so no program answers to it, and the task it belongs to is refused.
-pub(crate) fn pattern_without_a_path(entry: &str) -> bool {
-    !entry.contains('/') && entry.contains(['*', '?'])
 }
 
 /// Join a relative symlink target onto its directory, resolving `.` and `..` **lexically** — the

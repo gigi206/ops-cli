@@ -11644,7 +11644,7 @@ mod tests {
             (
                 &layer,
                 format!(
-                    "{task}spawn = [\"*\", \"**\"]\nnetwork = [\"b1!!\", \"b2!!\"]\n\
+                    "{task}spawn = [\"*\", \"**\", \"l*\"]\nnetwork = [\"b1!!\", \"b2!!\"]\n\
                      packages = [\"nix:a\", \"nix:b\"]\nunmask = [\"../a\", \"../b\"]\n\
                      env_allow = [\"A B\", \"C D\"]\nenv = {{ \"E F\" = \"1\" }}\nallow = []\n\
                      [task.t.params]\nx = \"[\"\ny = \"[\"\n"
@@ -11652,6 +11652,7 @@ mod tests {
                 &[
                     ("rm", "task.t.spawn", "*"),
                     ("rm", "task.t.spawn", "**"),
+                    ("rm", "task.t.spawn", "l*"),
                     ("rm", "task.t.network", "b1!!"),
                     ("rm", "task.t.network", "b2!!"),
                     ("rm", "task.t.packages", "nix:a"),
@@ -12259,6 +12260,8 @@ mod tests {
             ("exec.ls.spawn", "[]"),
             ("exec.ls.spawn", "[\"*\"]"),
             ("spawn", "[\"**\"]"),
+            ("spawn", "[\"ls\", \"l*\"]"),
+            ("exec.ls.spawn", "[\"c?t\"]"),
             ("spawn", "[\"cat\"]"),
             ("spawn", "[\"\"]"),
             ("cmd", "[\"ls\"]"),
@@ -12289,7 +12292,10 @@ mod tests {
         for (key, value) in [
             ("task.t.spawn", "[\"ls\", \"bash\"]"),
             ("task.t.exec.ls.spawn", "[\"cat\", \"ls\"]"),
-            ("task.t.exec.cat.spawn", "[\"env\"]"),
+            (
+                "task.t.exec.cat.spawn",
+                "[\"env\", \"/nix/store/*/bin/py*\"]",
+            ),
         ] {
             set(&p, key, value).unwrap_or_else(|e| panic!("{key}: {e}"));
         }
