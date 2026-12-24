@@ -104,9 +104,11 @@ What happens depends on what is already there:
   plain directory, whose store is then downloaded again. When the volume cannot be set up, sbx says
   why, removes the image it had just created, and carries on with the plain directory. The
   directory is checked again right before the volume is recorded, so a launch from another terminal
-  that filled it in the meantime makes sbx stop short of adopting.
-- **An existing data directory**: a single, non-blocking line pointing at `sbx storage migrate`,
-  never an inline copy: migrating is slow and can fail its own checks, and it should not hijack
+  that filled it in the meantime makes sbx stop short of adopting. An image already at the default
+  path is adopted with what it holds, rather than created again: removing the data directory alone
+  does not start over, the image beside it has to go too.
+- **An existing data directory**: a single, non-blocking line pointing at `sbx storage migrate`
+  (which copies into the volume `sbx storage init` creates), never an inline copy: migrating is slow and can fail its own checks, and it should not hijack
   the command you actually ran.
 
 A volume is adopted only where it is genuinely worth it: a mountable host (btrfs, loop devices
@@ -204,18 +206,18 @@ to remove. Two `init`s of one image take turns: the second waits for the
 first, then refuses the image it finds.
 
 Adopting a volume records its path as one quoted line in `storage.toml`, which is read back
-without unescaping. So the path may be anything absolute that carries no quote, no backslash and
-no control character; spaces and accents are fine. A path that carries one is refused the moment
-you pass it, with a message saying which character, rather than being written and read back later
+without unescaping. So the path may be anything absolute that is valid UTF-8 and carries no quote,
+no backslash and no control character; spaces and accents are fine. Any other path is refused the
+moment you pass it, with a message saying why, rather than being written and read back later
 as a different path, or not at all. Edited by hand, the line may end with a `#` comment; any other
-text after the closing quote, a value that is not one double-quoted path, or a relative path, makes
-every launch refuse until the line is fixed. A line removed, commented out or emptied names no volume at all:
+text after the closing quote, a value that is not one double-quoted path, a relative path, or a
+second `image` line, makes every launch refuse until the file is fixed. A line removed, commented out or emptied names no volume at all:
 sbx stops following it, as `sbx storage unuse` does, and moves nothing back.
 
 ## Choosing the size
 
-`--size` is **optional**: `init` defaults to **200 GiB**. Whatever you pass, it is a *logical
-ceiling, not a reservation*: the image is sparse, so it occupies only the bytes actually written.
+`--size` is **optional**: `init` defaults to **200 GiB**, and takes no less than 2 GiB. Whatever you
+pass, it is a *logical ceiling, not a reservation*: the image is sparse, so it occupies only the bytes actually written.
 A fresh 200 GiB volume is a few megabytes on the host and grows as the store does. Set it
 generously and forget it: the number costs nothing until you fill it.
 
@@ -312,7 +314,10 @@ volume, since none was read: it names the pointer to repair, or to remove, which
 
 The mount point is read back rather than assumed: `udisks` decides it, and it varies by version
 (`/run/media` or `/media`) and gains a suffix if the label collides: so always take it from
-`use` or `status`. sbx reads it from the mount table once `udisks` has mounted the volume. If
+`use` or `status`. The label is `sbx-storage` unless `init` was given another with `--label`:
+letters, digits, `-` and `_`, 32 at most. A volume your host mounts `noexec` is refused, since a
+store there could run nothing. sbx reads the mount point from the mount table once `udisks` has
+mounted the volume. If
 that table does not show the mount, because sbx runs in a mount namespace `udisks`' mounts do not
 reach, the mount is undone and refused rather than written beside, on the tmpfs beneath it.
 
@@ -336,7 +341,9 @@ sbx storage — /home/you/.local/share/sbx-storage.btrfs
 
 **type** says what the data directory is backed by right now: `volume (<fs>)` for an sbx-managed
 encapsulated volume, or `local (<fs>)` when it sits directly on a host filesystem (the same line
-[`sbx doctor`](doctor) leads with). A filesystem that cannot be identified reads `unknown`.
+[`sbx doctor`](doctor) leads with). A filesystem that cannot be identified reads `unknown`. `status`
+mounts nothing, so an adopted volume that is not mounted yet, after a reboot for instance, reads
+`local` until another command mounts it, and the closing line says it is adopted.
 
 `$SBX_DATA_DIR` is read in place of the pointer, and `--json` carries the directory it names as
 `overridden_by` whenever it is set. A volume holding that directory is the one in use, adopted or
@@ -456,6 +463,7 @@ Starting with an installation that already has a store, projects, or app homes: 
 refuses, and `migrate` is the command that moves them:
 
 ```sh
+sbx storage init                  # create the image migrate copies into
 sbx session stop --all            # nothing may be running from the data directory
 sbx storage migrate               # copy, verify, then switch over
 ```
