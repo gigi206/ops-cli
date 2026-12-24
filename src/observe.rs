@@ -168,6 +168,73 @@ pub(crate) fn tree(root_pid: u32) -> Option<ProcTree> {
     build_tree(&read_proc_table(), root_pid)
 }
 
+/// Whether `comm` is the name of a program that sets a launch up around its command: bubblewrap,
+/// systemd-run on the scoped path, and the relay that carries a cage's connections.
+///
+/// **Honest limit: `comm` is chosen by the process this is deciding about.** A task can set its own
+/// `comm` with `prctl(PR_SET_NAME)` — the kernel takes any 15 bytes — so anything the cage runs can
+/// name itself `bwrap` and drop out of what is built on it. This is a hole in *observation*, not in
+/// enforcement: nothing here decides whether a command runs, and the seccomp user-notification path
+/// that does (`[proc] mode = "enforce"`) reads the executable through the supervisor's own view of
+/// the caller, never a self-chosen string.
+///
+/// Closing it needs an identity the *launch* holds and the observed process cannot write — the pid
+/// of the bwrap this supervisor spawned, or the systemd-run scope it created — rather than a name
+/// read back out of `/proc`. That is a different shape of filter and it belongs to whoever wires
+/// the observer to the launch it observes; it is named here rather than left for a reader to
+/// discover that a filter on a self-chosen value filters nothing against a process that minds.
+pub(crate) fn is_plumbing(comm: &str) -> bool {
+    matches!(comm, "bwrap" | "systemd-run" | "socat")
+}
+
+/// Which processes of the session rooted at `root` are the launch's own, `root` among them, rather
+/// than what its command runs.
+///
+/// They are read from `root` down, and a process is the launch's only under one that is: past the
+/// first other program, everything is that program's, whatever it runs. Under the launch, its
+/// helpers are told by two readings. A program that sets a launch up is told by its name
+/// ([`is_plumbing`]). One that is sbx again is told by its file, which `same_file` answers for a
+/// pid ([`runs_the_file_of`]), and by its arguments: the verb of a helper, which begins with `__`
+/// and which no one types, or the arguments of its own parent, which a process has between its
+/// fork and the program it is about to run. The file alone would take a command that is sbx,
+/// `sbx run -- sbx version`, for the launch around it.
+pub(crate) fn own(
+    table: &BTreeMap<u32, ProcInfo>,
+    root: u32,
+    same_file: impl Fn(u32) -> bool,
+) -> BTreeSet<u32> {
+    let mut kids: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (&pid, info) in table {
+        kids.entry(info.ppid).or_default().push(pid);
+    }
+    let mut own = BTreeSet::from([root]);
+    let mut stack = vec![root];
+    while let Some(parent) = stack.pop() {
+        let of_parent = table.get(&parent).map(|info| &info.args);
+        for &pid in kids.get(&parent).into_iter().flatten() {
+            let info = &table[&pid];
+            let helper = info.args.get(1).is_some_and(|verb| verb.starts_with("__"));
+            let forked = !info.args.is_empty() && of_parent == Some(&info.args);
+            let of_launch = is_plumbing(&info.comm) || ((helper || forked) && same_file(pid));
+            if of_launch && own.insert(pid) {
+                stack.push(pid);
+            }
+        }
+    }
+    own
+}
+
+/// Whether the process `pid` runs the same file as `other`, by the file itself: a cage has it at
+/// another path. `false` when either cannot be read, so that what is not known is shown.
+pub(crate) fn runs_the_file_of(pid: u32, other: u32) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let file = |pid: u32| {
+        let held = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
+        Some((held.dev(), held.ino()))
+    };
+    file(pid).is_some_and(|it| file(other) == Some(it))
+}
+
 /// Extract field 4 (parent pid) from `/proc/<pid>/stat`. Field 2 (`comm`) is
 /// parenthesised and may contain spaces and `)`, so the clean fields start after
 /// the final `)`: there field 3 (state) is first and field 4 (ppid) second.
@@ -409,6 +476,103 @@ mod tests {
             )),
             "the human view says what it is not showing"
         );
+    }
+
+    #[test]
+    fn what_sets_a_launch_up_is_known_by_its_name() {
+        assert!(is_plumbing("bwrap"));
+        assert!(is_plumbing("systemd-run"));
+        assert!(is_plumbing("socat"));
+        assert!(!is_plumbing("node"));
+        assert!(!is_plumbing("rg"));
+    }
+
+    /// A launch as it stands: the supervisor, the proxy in a cage of its own, the holder of the
+    /// network namespace, and the command's cage with the tap beside the command.
+    fn launched() -> BTreeMap<u32, ProcInfo> {
+        table(&[
+            (10, info(1, "sbx", &["sbx", "run", "--", "make"])),
+            (
+                11,
+                info(10, "bwrap", &["bwrap", "--", "/sbx", "__proxy", "7"]),
+            ),
+            (12, info(11, "sbx", &["/sbx", "__proxy", "7"])),
+            (13, info(10, "38", &["/proc/self/fd/38", "__netns-holder"])),
+            (14, info(13, "bwrap", &["bwrap"])),
+            (15, info(14, "sbx", &["/sbx", "__net-tap", "/egress.sock"])),
+            (16, info(14, "make", &["make", "all"])),
+            (17, info(16, "cc", &["cc", "a.c"])),
+        ])
+    }
+
+    #[test]
+    fn the_launch_is_told_from_what_its_command_runs() {
+        let table = launched();
+        let of_sbx = |pid| [12, 13, 15].contains(&pid);
+        assert_eq!(own(&table, 10, of_sbx), (10..16).collect());
+        // Where a file could not be read, the helper is shown, and what is under it.
+        assert_eq!(own(&table, 10, |_| false), [10, 11].into());
+        // The words of a helper on another file are any program's to have.
+        let tap = |pid| pid != 15 && of_sbx(pid);
+        assert_eq!(own(&table, 10, tap), (10..15).collect());
+    }
+
+    /// The file sbx is run from can be reached from a cage, and so can the names of the launch.
+    #[test]
+    fn a_program_of_the_cage_is_not_taken_for_the_launch() {
+        let mut table = launched();
+        // Started by the command, the launch's own words, name and file hide nothing.
+        table.insert(18, info(16, "bwrap", &["bwrap"]));
+        table.insert(19, info(16, "sbx", &["/sbx", "__net-tap", "/egress.sock"]));
+        // A command that is sbx is a command.
+        table.insert(16, info(14, "sbx", &["sbx", "version"]));
+        assert_eq!(own(&table, 10, |_| true), (10..16).collect());
+    }
+
+    /// Between its fork and the program it is about to run, a helper is its parent again.
+    #[test]
+    fn a_launch_that_has_just_forked_is_still_the_launch() {
+        let mut table = launched();
+        table.insert(18, info(10, "sbx", &["sbx", "run", "--", "make"]));
+        assert!(own(&table, 10, |pid| pid == 18).contains(&18));
+        // One that has exited has no arguments, and is no copy of a parent that has none.
+        let gone = [(10, info(1, "sbx", &[])), (18, info(10, "sbx", &[]))];
+        assert_eq!(own(&gone.into(), 10, |_| true), [10].into());
+    }
+
+    /// The parent graph is read while it changes, and may close on itself.
+    #[test]
+    fn a_launch_read_in_a_loop_is_walked_once() {
+        let table = table(&[
+            (5, info(6, "bwrap", &["bwrap"])),
+            (6, info(5, "bwrap", &["bwrap"])),
+            (7, info(7, "bwrap", &["bwrap"])),
+        ]);
+        assert_eq!(own(&table, 5, |_| true), [5, 6].into());
+        assert_eq!(own(&table, 7, |_| true), [7].into());
+    }
+
+    #[test]
+    fn a_process_is_known_by_the_file_it_runs() {
+        let me = std::process::id();
+        let mut other = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        // Between its fork and its exec it still runs the file of this process.
+        let started = std::time::Instant::now();
+        while runs_the_file_of(other.id(), me) && started.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let told = (
+            runs_the_file_of(me, me),
+            runs_the_file_of(other.id(), other.id()),
+            runs_the_file_of(other.id(), me),
+            runs_the_file_of(0, 0),
+        );
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert_eq!(told, (true, true, false, false));
     }
 
     #[test]

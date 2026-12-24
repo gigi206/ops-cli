@@ -216,7 +216,9 @@ why, and leads to the page where you can act when there is one:
 
 The **Sessions** page lists what [`sbx session ls`](session#ls) lists. A session opens on the
 processes it runs and the rules it was given while it runs, whether from this page or from a
-terminal. **Stop it** does what [`sbx session stop`](session#stop) does, after a confirmation.
+terminal. What `sbx` itself runs around those programs is folded under them, with its number:
+[`sbx proc ls`](proc#ls) shows all of it. **Stop it** does what
+[`sbx session stop`](session#stop) does, after a confirmation.
 
 **Give it this rule** adds one without waiting for the session to ask: an address or a program it
 allows or refuses from then on, or an address it leaves out of its log. It is what

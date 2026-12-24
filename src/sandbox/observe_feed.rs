@@ -33,31 +33,12 @@ use std::time::Duration;
 use super::fs_control::{self, FS_RING_CAP, FsRing, fs_control_dir, fs_control_socket};
 use super::fs_watch::FsWatcher;
 use super::proc_control::{self, EXEC_RING_CAP, ExecRing, proc_control_dir, proc_control_socket};
-use crate::observe::{self, ProcInfo};
+use crate::observe::{self, ProcInfo, is_plumbing};
 
 /// How often the observer polls `/proc` for new cage processes. Short enough to catch most of what an
 /// agent spawns, long enough that the walk's cost is negligible; a command shorter than this between
 /// ticks is missed (the polling limit, closed by the seccomp user-notification path).
 pub(crate) const OBSERVE_POLL_INTERVAL: Duration = Duration::from_millis(300);
-
-/// The launch plumbing (bubblewrap, and systemd-run on the scoped path) between the supervisor and
-/// the agent's command; not "the agent spawning something", so it is filtered out of the feed.
-///
-/// **Honest limit: `comm` is chosen by the process this filter is deciding about.** A task can set
-/// its own `comm` with `prctl(PR_SET_NAME)` — the kernel takes any 15 bytes — so anything the cage
-/// runs can name itself `bwrap` and drop out of the exec feed. This is a hole in *observation*, not
-/// in enforcement: nothing here decides whether a command runs, and the seccomp
-/// user-notification path that does (`[proc] mode = "enforce"`) reads the executable through the
-/// supervisor's own view of the caller, never a self-chosen string.
-///
-/// Closing it needs an identity the *launch* holds and the observed process cannot write — the pid
-/// of the bwrap this supervisor spawned, or the systemd-run scope it created — rather than a name
-/// read back out of `/proc`. That is a different shape of filter and it belongs to whoever wires
-/// the observer to the launch it observes; it is named here rather than left for a reader to
-/// discover that a filter on a self-chosen value filters nothing against a process that minds.
-fn is_plumbing(comm: &str) -> bool {
-    matches!(comm, "bwrap" | "systemd-run" | "socat")
-}
 
 /// The descendant pids of `root` (excluding `root`) from a flat process table. Pure and
 /// cycle-safe, so the diff logic is unit-tested without touching `/proc`.
@@ -250,8 +231,14 @@ impl Drop for ExecObserver {
 }
 
 /// The descendants of `root` in `table` that one tick reports: each one that is new since the
-/// last tick, or that now runs another program, and is not launch plumbing. `seen` holds what the
-/// last tick saw, each live pid with the name it ran under, and is brought up to `table`.
+/// last tick, or that now runs another program, and is not of the launch itself. `seen` holds what
+/// the last tick saw, each live pid with the name it ran under, and is brought up to `table`.
+///
+/// Two readings say what is of the launch, and either is enough. A name does wherever it is met
+/// ([`is_plumbing`]), a relay the command's own shell starts included. A process that runs sbx
+/// itself does by where it stands and what it runs ([`observe::own`], which `own` answers for the
+/// table): the launch's helpers have no name of their own, one started from a descriptor being
+/// named for its number.
 ///
 /// A process that runs another program in place (`execve`, as `exec -- "$@"` in a wrapper does)
 /// keeps its pid, and the kernel renames it after the program: its `comm` is what tells the two
@@ -277,6 +264,7 @@ fn newly_running<'t>(
     table: &'t BTreeMap<u32, ProcInfo>,
     root: u32,
     seen: &mut BTreeMap<u32, String>,
+    own: impl FnOnce() -> BTreeSet<u32>,
 ) -> Vec<(u32, &'t ProcInfo)> {
     let live = descendant_pids(table, root);
     let live_set: BTreeSet<u32> = live.iter().copied().collect();
@@ -297,6 +285,11 @@ fn newly_running<'t>(
             fresh.push((pid, info));
         }
     }
+    // Asked for when something is new alone: it reads which file each process of the launch runs.
+    if !fresh.is_empty() {
+        let own = own();
+        fresh.retain(|(pid, _)| !own.contains(pid));
+    }
     fresh
 }
 
@@ -315,7 +308,8 @@ fn run_loop(
     let mut seen: BTreeMap<u32, String> = BTreeMap::new();
     while !stop.load(Ordering::Relaxed) {
         let table = observe::read_proc_table();
-        for (pid, info) in newly_running(&table, root, &mut seen) {
+        let own = || observe::own(&table, root, |pid| observe::runs_the_file_of(pid, root));
+        for (pid, info) in newly_running(&table, root, &mut seen, own) {
             let cmd = command_of(info);
             ring.push(pid, &cmd);
             if inline {
@@ -535,7 +529,7 @@ mod tests {
     /// One tick of [`newly_running`] over `rows`, under root 1: the pids it reports.
     fn tick(seen: &mut BTreeMap<u32, String>, rows: &[(u32, ProcInfo)]) -> Vec<u32> {
         let table: BTreeMap<u32, ProcInfo> = rows.iter().cloned().collect();
-        newly_running(&table, 1, seen)
+        newly_running(&table, 1, seen, BTreeSet::new)
             .into_iter()
             .map(|(pid, _)| pid)
             .collect()
@@ -569,6 +563,24 @@ mod tests {
             tick(&mut seen, &[(7, info(1, "node", &["node", "agent"]))]),
             vec![7]
         );
+    }
+
+    /// What a launch runs of sbx beside the command is named for a descriptor or for sbx, so no name
+    /// leaves it out: where it stands does, and the command is reported from under it.
+    #[test]
+    fn what_the_launch_runs_of_sbx_itself_is_not_reported() {
+        let holder = ["/proc/self/fd/38", "__netns-holder", "--exe-fd", "38"];
+        let table: BTreeMap<u32, ProcInfo> = [
+            (1, info(0, "sbx", &["sbx", "run"])),
+            (7, info(1, "38", &holder)),
+            (8, info(7, "bwrap", &["bwrap"])),
+            (9, info(8, "sbx", &["/sbx", "__net-tap", "/egress.sock"])),
+            (10, info(8, "node", &["node", "agent"])),
+        ]
+        .into();
+        let own = || observe::own(&table, 1, |pid| [7, 9].contains(&pid));
+        let fresh = newly_running(&table, 1, &mut BTreeMap::new(), own);
+        assert_eq!(fresh.iter().map(|(pid, _)| *pid).collect::<Vec<_>>(), [10]);
     }
 
     /// A process that has exited and is not yet reaped has no command line left, and keeps its
@@ -776,15 +788,6 @@ mod tests {
             .collect();
         let d = descendant_pids(&table, 5);
         assert_eq!(d, vec![6]); // 6 once; the back-edge to 5 does not re-add it
-    }
-
-    #[test]
-    fn plumbing_is_filtered_but_agent_processes_are_not() {
-        assert!(is_plumbing("bwrap"));
-        assert!(is_plumbing("systemd-run"));
-        assert!(is_plumbing("socat"));
-        assert!(!is_plumbing("node"));
-        assert!(!is_plumbing("rg"));
     }
 
     #[test]

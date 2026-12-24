@@ -219,13 +219,20 @@ fn rule_for(listed: &str, width: ProcGranularity) -> Result<&str, String> {
 /// What a session is running, and the rules it was given since it started.
 pub(super) fn inside(data_dir: &Path, args: &OnSession) -> Answer {
     let session = args.found(data_dir)?;
-    let tree = observe::tree(session.pid);
+    let table = observe::read_proc_table();
+    let tree = observe::build_tree(&table, session.pid);
+    // The launch around the command is told apart, never left out: part of what tells it is chosen
+    // by the processes themselves.
+    let own = observe::own(&table, session.pid, |pid| {
+        observe::runs_the_file_of(pid, session.pid)
+    });
     let processes: Vec<Json> = tree
         .iter()
         .flat_map(observe::lines)
         .map(|line| {
             json!({
                 "depth": line.depth, "pid": line.pid, "command": diag::visible(&line.command),
+                "own": own.contains(&line.pid),
             })
         })
         .collect();
@@ -792,6 +799,7 @@ pub(super) mod tests {
     use crate::testutil::TmpDir;
     use std::os::fd::AsRawFd as _;
     use std::os::unix::net::UnixListener;
+    use std::os::unix::process::CommandExt as _;
     use std::path::PathBuf;
     use std::process::Command;
     use std::sync::Arc;
@@ -897,6 +905,40 @@ pub(super) mod tests {
         let me = Session::current(project.to_path_buf(), Kind::Run, runtime).unwrap();
         Registry::at(data_dir).register(&me).unwrap();
         me
+    }
+
+    /// A session of the shell registered under `data_dir`, which stands for a launch: it runs its own
+    /// file again as a helper would, and `sleep` as a command. All of it goes with this.
+    pub(in crate::web) struct Launched(pub(in crate::web) std::process::Child);
+
+    impl Launched {
+        pub(in crate::web) fn under(data_dir: &Path, project: &Path) -> Self {
+            let helper = "i=0; while [ $i -lt 600 ]; do sleep 0.2; i=$((i+1)); done";
+            std::fs::write(data_dir.join("__net-tap"), helper).unwrap();
+            let child = Command::new("sh")
+                .current_dir(data_dir)
+                .args(["-c", "sh __net-tap & sleep 121 & wait"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let runtime = SessionRuntime::Project;
+            let mut session = Session::current(project.to_path_buf(), Kind::Run, runtime).unwrap();
+            session.pid = child.id();
+            session.start_ticks = read_start_ticks(child.id()).unwrap();
+            let launched = Launched(child);
+            Registry::at(data_dir).register(&session).unwrap();
+            launched
+        }
+    }
+
+    impl Drop for Launched {
+        fn drop(&mut self) {
+            // SAFETY: a signal to the group this process gave the child it holds, not reaped yet.
+            unsafe { libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL) };
+            let _ = self.0.wait();
+        }
     }
 
     pub(in crate::web) fn bound(socket: &Path) -> UnixListener {
@@ -1295,6 +1337,39 @@ pub(super) mod tests {
             found["unread"],
             json!(["no answer in time", "no answer in time"])
         );
+    }
+
+    #[test]
+    fn what_a_session_runs_is_told_from_the_launch_around_it() {
+        let data = TmpDir::new();
+        let launched = Launched::under(data.path(), Path::new("/work/shop"));
+        let pid = launched.0.id();
+        let start = read_start_ticks(pid).unwrap().to_string();
+        let asked = Instant::now();
+        // The helper is a shell until it has started, and starts another `sleep` at each turn.
+        loop {
+            let session = OnSession {
+                pid,
+                start: start.clone(),
+            };
+            let Ok(found) = inside(data.path(), &session) else {
+                panic!("a live session is looked into");
+            };
+            let told: Vec<(&str, &Json)> = found["processes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|of| of["command"] != "sleep 0.2")
+                .map(|of| (of["command"].as_str().unwrap(), &of["own"]))
+                .collect();
+            let root = "sh -c sh __net-tap & sleep 121 & wait";
+            let (yes, no) = (json!(true), json!(false));
+            if told == [(root, &yes), ("sh __net-tap", &yes), ("sleep 121", &no)] {
+                break;
+            }
+            assert!(asked.elapsed() < Duration::from_secs(10), "{told:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Each would otherwise be waited for in turn, and the page asks again every few seconds.

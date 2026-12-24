@@ -157,9 +157,10 @@ then reports nothing rather than stalling the prompt).
 
 Under a non-enforcing `--observe` run the feed is populated by a short-interval `/proc` poll, so a
 process that starts and exits within one tick can be missed, and each line's verdict reads
-`observe` (it records what ran, not a decision). Under [`[proc] mode = enforce`/`ask`](../configuration/proc)
-the feed comes from the seccomp user-notification supervisor instead: **every** `execve` is captured
-exactly, and each carries its real verdict: `allow`, `deny`, `ask`, or `absent`.
+`observe` (it records what ran, not a decision). What `sbx` itself runs around the command is left
+out: `ls` and `live` show it. Under [`[proc] mode = enforce`/`ask`](../configuration/proc) the feed
+comes from the seccomp user-notification supervisor instead: **every** `execve` is captured exactly,
+and each carries its real verdict: `allow`, `deny`, `ask`, or `absent`.
 
 ```
 #   14:02:11  deny     12346  /nix/store/…/bin/curl

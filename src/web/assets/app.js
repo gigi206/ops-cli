@@ -2065,6 +2065,25 @@ function drawGive(about, takes, silent, then) {
   return h("div", {}, form, h("p", { class: "hint" }, "It goes when the session ends, and cannot be taken back before."), failed);
 }
 
+/** What a session runs: the programs of its command, then on request what sbx runs around them. Part
+ * of what tells the two apart is chosen by the processes themselves, so what is set aside is counted. */
+function drawProcesses(processes) {
+  const tree = (rows) => h("pre", { class: "toml diff tree" }, rows.map(({ at, pid, command, own }) => h("div", { class: own ? "own" : null }, `${"  ".repeat(at)}${pid}  ${command}`)));
+  // A program starts a tree of its own where the process above it is of sbx.
+  let from = 0;
+  const programs = [];
+  for (const process of processes) {
+    if (process.own) { from = process.depth + 1; continue; }
+    from = Math.min(from, process.depth);
+    programs.push({ ...process, at: process.depth - from });
+  }
+  const around = processes.length - programs.length;
+  return [
+    programs.length ? tree(programs) : h("p", { class: "help" }, "Nothing of its own runs in it now."),
+    around > 0 && h("details", { class: "more" }, h("summary", {}, `With the ${count(around, "process", "processes")} of sbx around ${programs.length === 1 ? "it" : "them"}`), tree(processes.map((process) => ({ ...process, at: process.depth })))),
+  ];
+}
+
 function sessionCard(session) {
   const about = { pid: session.pid, start: session.start };
   const age = h("span", { class: "about" });
@@ -2076,7 +2095,7 @@ function sessionCard(session) {
       const unread = [...new Set(detail.unread)].join(", ");
       found.replaceChildren(...[
         h("h3", {}, "What it runs"),
-        h("pre", { class: "toml diff tree" }, detail.processes.map(({ depth, pid, command }) => h("div", {}, `${"  ".repeat(depth)}${pid}  ${command}`))),
+        ...drawProcesses(detail.processes),
         detail.deeper > 0 && h("p", { class: "hint" }, `${count(detail.deeper, "process", "processes")} deeper than these.`),
         h("h3", {}, "Rules given while it runs"),
         detail.rules.length

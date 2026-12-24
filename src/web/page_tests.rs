@@ -19,7 +19,7 @@ use self::browser::Browser;
 use super::api::tests::Desk;
 use super::counts::tests::counted;
 use super::finished::tests::Was;
-use super::live::tests::Machine;
+use super::live::tests::{Launched, Machine};
 use super::tasks::tests::{offers, task};
 use super::volume::Kept;
 use super::volume::tests::{able, unable, written};
@@ -1110,6 +1110,45 @@ fn what_a_session_does_and_prints_is_read_then_it_is_stopped() {
     stage
         .browser
         .until("document.getElementById('s-observe.record')?.checkVisibility()");
+}
+
+/// A session opens on what its command runs, and what sbx runs around it is counted and shown when
+/// asked for.
+#[test]
+fn what_sbx_runs_around_a_command_is_folded_under_it() {
+    let mut launched = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        let data = desk.data_dir();
+        std::fs::create_dir_all(&data).unwrap();
+        launched = Some(Launched::under(&data, &desk.project()));
+        data
+    }) else {
+        return;
+    };
+    let pid = launched.as_ref().unwrap().0.id();
+    unfolds(&mut stage.browser, pid);
+    let shown = format!(
+        "[...{}.querySelectorAll('.tree')].filter(sbx.shown).map((tree) => tree.innerText).join('/')",
+        card(pid)
+    );
+    // The program stands where a tree begins, whatever is above it.
+    stage
+        .browser
+        .until(&format!("/^\\d+ {{2}}sleep 121/m.test({shown})"));
+    let programs = stage.browser.tells(&shown);
+    assert!(
+        !programs.as_str().unwrap().contains("__net-tap"),
+        "{programs}"
+    );
+    stage
+        .browser
+        .clicks(&format!("{}.querySelector('.more > summary')", card(pid)));
+    stage.browser.until(&format!(
+        "{shown}.includes('  sh __net-tap') && {0}.innerText.includes('With the 2 processes of sbx around') \
+         && {0}.querySelectorAll('.tree .own').length === 2",
+        card(pid)
+    ));
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 }
 
 /// A task of a session is run with what is typed for it, followed until it is over, and stopped.

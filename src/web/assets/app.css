@@ -450,6 +450,7 @@ label.button:has(:focus-visible) { outline: 2px solid var(--ink); outline-offset
 .entry > summary a { color: var(--waiting-strong); font-weight: 600; font-size: 0.9rem; }
 .diff { background: var(--stone); color: var(--stone-ink); border-radius: var(--radius); max-height: 32rem; margin-top: 0.6rem; }
 .tree div { white-space: pre; }
+.tree .own { color: var(--stone-muted); }
 
 /* What a session offers beside what was run of it, where there is room for both. */
 .page > .tasks { max-width: none; }
