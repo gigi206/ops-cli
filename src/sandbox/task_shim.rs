@@ -302,7 +302,7 @@ run_task() {{
     # The whole request is known before any of the answer is, so it is written in one direction and
     # the reply read back from the same connection — no interleaving to get wrong.
     exec 3< <(
-        {{
+        exec "$socat" -t "$wait_for_answer" - "UNIX-CONNECT:$sock" 2>/dev/null < <(
             printf 'RUN %s\n' "$name"
             i=0
             while [ "$i" -lt "${{#pairs[@]}}" ]; do
@@ -313,10 +313,13 @@ run_task() {{
                 i=$((i + 1))
             done
             printf 'run\n'
-        }} | "$socat" -t "$wait_for_answer" - "UNIX-CONNECT:$sock" 2>/dev/null
+        )
     )
-    # The process above, whose status is socat's: read below only when the answer is incomplete.
-    local plane=$!
+    # `$socat` itself, whose status is read below when the answer is incomplete. It holds the
+    # connection, whose end is what tells the plane that nobody waits for the operation any more, so
+    # it ends with this client: a signal that ends this one alone would leave it waiting.
+    plane=$!
+    trap 'kill "$plane" 2>/dev/null' EXIT
 
     local line heard=0 complete=0 code=0 redacted=0 truncated=0 timed_out=0 stopped=0 elapsed=0 nonce='' refused='' output=''
     while IFS= read -r -u 3 line; do
@@ -344,6 +347,7 @@ run_task() {{
         esac
     done
     exec 3<&-
+    trap - EXIT
     # A response that stopped before `ok` was cut short; reporting the command's exit code from a
     # truncated answer would be inventing a result. Unless none of it ever came: `$socat` exits 1 on
     # a connect that does not happen (a missing socket, a refused one, a plane that reset before it

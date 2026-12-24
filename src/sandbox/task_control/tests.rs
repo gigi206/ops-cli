@@ -1411,6 +1411,56 @@ fn a_finishing_foreground_invocation_is_never_reported_as_one_that_never_ran() {
     }
 }
 
+/// An attached invocation ends with its caller. Left to run, it would hold a session's place and
+/// the operation's output directory until its timeout, for an answer nobody is left to read, and
+/// a cage has no way to stop it. The caller here is the cage's own client: killed with all it runs,
+/// as a closed terminal does, and ended alone by the program that started it, where the `socat` it
+/// waits through must end with it.
+#[test]
+fn an_invocation_whose_caller_is_gone_is_stopped() {
+    use std::os::unix::process::CommandExt as _;
+    let Some((_data, plane, script)) = plane_with_launcher("exec sleep 30\n") else {
+        skip_incapable!("skipping: bash, socat or head is not on PATH");
+        return;
+    };
+    let host = plane.log_socket.clone();
+    for (what, whole_group, signal) in [
+        ("its process group is killed", true, libc::SIGKILL),
+        ("it alone is asked to end", false, libc::SIGTERM),
+    ] {
+        let mut command = Command::new(&script);
+        command
+            .args(["task", "run", "probe", "--param"])
+            .arg(format!("sql={AWKWARD}"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0);
+        let mut client = crate::testutil::spawn_past_etxtbsy(&mut command);
+        let started = eventually(|| read_status(&host).expect("status").into_iter().next())
+            .expect("the invocation runs while its caller waits");
+        // The request is written and its direction closed by then: an end of that kind is not a
+        // caller that left, so the invocation is still there a while later.
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(read_status(&host).expect("status").len(), 1, "{what}");
+
+        let pid = i32::try_from(client.id()).expect("a pid");
+        let target = if whole_group { -pid } else { pid };
+        // SAFETY: a signal to the process this test spawned, or to the group it created for it.
+        unsafe { libc::kill(target, signal) };
+        client.wait().expect("the client is reaped");
+        let ended = format!("event seq={} ", started.id);
+        let line = eventually(|| {
+            let lines = read_log(&host).expect("log");
+            lines.into_iter().find(|line| line.starts_with(&ended))
+        });
+        // SAFETY: as above; the group may be gone, which is an error nothing here needs.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+        let line = line.unwrap_or_else(|| panic!("{what}: the invocation ran on"));
+        assert!(line.contains("stopped=1"), "{what}: {line}");
+        assert!(read_status(&host).expect("status").is_empty(), "{what}");
+    }
+}
+
 /// What a command prints need not be text: a dump, an archive, a file in another encoding. It
 /// reaches the caller as the command wrote it, and an output cut at `max_output` ends on the last
 /// byte kept, inside a character or not. Read as text on the way, each invalid byte would arrive

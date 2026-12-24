@@ -30,6 +30,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{self, Read};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1375,12 +1376,25 @@ impl TaskEngine {
         Ok((status, timed_out, stopped))
     }
 
-    /// Whether invocation `id` has been asked to stop.
+    /// Whether invocation `id` has been asked to stop, or its caller has gone, which asks it in its
+    /// stead: the answer has no reader left, and the caller that wants it again is refused the
+    /// output directory, and in time a place, that the one nobody waits for still holds.
     fn stop_requested(&self, id: u64) -> bool {
         // A `false` from a poisoned lock would read as "no stop was asked for", which both callers
         // act on: one starts the command, the other keeps waiting on it. A stopped invocation would
         // run, and go on running.
-        locked(&self.running).get(&id).is_some_and(|e| e.stop)
+        locked(&self.running).get_mut(&id).is_some_and(|e| {
+            e.stop = e.stop || e.caller.as_ref().is_some_and(hung_up);
+            e.stop
+        })
+    }
+
+    /// End invocation `id` when the peer of `caller` closes its end, as [`stop`](Self::stop) would.
+    /// A caller that only finished its request has closed one direction of it and is still there.
+    pub(crate) fn watch_caller(&self, id: u64, caller: UnixStream) {
+        if let Some(entry) = locked(&self.running).get_mut(&id) {
+            entry.caller = Some(caller);
+        }
     }
 
     /// Record the cage's pid against the live invocation, so a reader can see which process a
@@ -1604,6 +1618,7 @@ impl TaskEngine {
                         argv: Vec::new(),
                         pid: None,
                         stop: false,
+                        caller: None,
                         detached,
                     },
                 );
@@ -2295,12 +2310,23 @@ struct Running {
     /// and reused between the read and the signal, and the target of that race is another process
     /// entirely.
     pid: Option<u32>,
-    /// Set by [`TaskEngine::stop`]; read by the runner on its next poll.
+    /// Set by [`TaskEngine::stop`], or by the runner once [`Running::caller`] has gone; read by the
+    /// runner on its next poll.
     stop: bool,
+    /// The connection an attached caller waits for its answer on ([`TaskEngine::watch_caller`]).
+    /// `None` for a detached invocation, which nobody waits for.
+    caller: Option<UnixStream>,
     /// Whether the caller that started this one is no longer waiting for it. Recorded because it is
     /// the only thing a reader cannot infer: a detached invocation looks exactly like an attached one
     /// while it runs, and it is the one whose result nobody is holding a terminal open for.
     detached: bool,
+}
+
+/// Whether the peer of `caller` has closed the whole of its end. Asked of the poll and not of a
+/// read, which reads an end as soon as the peer has sent its request and closed that one direction.
+fn hung_up(caller: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd as _;
+    super::proc_enforce::poll_events(caller.as_raw_fd(), 0) & libc::POLLHUP != 0
 }
 
 /// Render an argv as one readable line, quoting only what needs it — this is for a person to read,

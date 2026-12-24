@@ -302,6 +302,14 @@ the invocation ran.
 Inside a cage the client stays as it is: it prints the same raw fields it always has, one per line.
 An agent parses that; a person reads this.
 
+**A caller that leaves ends its invocation.** Ctrl-C, a closed terminal or a `timeout` around
+`sbx task run` stops the operation on the same terms as [`stop`](#stop), from inside a cage as from
+the host: its answer has no reader left, and it would otherwise keep one of the session's places,
+and its [output directory](../tasks/output#producing-a-file-output), until its `timeout`. An
+operation that must outlive the terminal is what `--detach` is for. One case is left to the
+operation's `timeout`: inside a cage, a `SIGKILL` sent to the client alone gives it no chance to
+close its connection.
+
 ### `--detach`
 
 Start the operation and get its invocation id back instead of its result. The id is the whole of

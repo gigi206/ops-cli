@@ -1211,6 +1211,11 @@ fn serve_run(
     let (ran, live) = match engine.admit(name, &params, &env, id, false) {
         Ok(mut admitted) => {
             let live = admitted.hold_registration();
+            // A connection that cannot be duplicated is not watched, and its invocation then ends
+            // on its command or its timeout.
+            if let Ok(caller) = writer.try_clone() {
+                engine.watch_caller(id, caller);
+            }
             (engine.run_admitted(name, admitted), live)
         }
         Err(e) => (Err(e), None),
