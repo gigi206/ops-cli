@@ -182,43 +182,13 @@ fn run_failing(args: &[&str], home: &Path) -> (i32, String) {
     (code, stderr)
 }
 
-/// Whether a working `git` is on `PATH`: one that runs and answers `--version`. A git that is
-/// there but fails would otherwise fail a test at its first `git_run`, as though the test had.
-fn git_works() -> bool {
-    common::git()
-        .arg("--version")
-        .output()
-        .is_ok_and(|out| out.status.success())
-}
-
-/// Run `git <args>` in `dir`, asserted to have succeeded. A failure shows both streams: git says
-/// why on either, `nothing to commit` on stdout and most errors on stderr.
-fn git_run(dir: &Path, args: &[&str]) {
-    let out = common::git()
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_AUTHOR_NAME", "t")
-        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
-        .env("GIT_COMMITTER_NAME", "t")
-        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed ({}):\n{}{}",
-        out.status,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 /// A stores directory sbx cannot read fails the two verbs that list it, rather than answer that no
 /// store is configured: that is an answer only a directory that was read can give. Both verbs are
 /// checked before the test fails.
 #[test]
 fn an_unreadable_stores_directory_fails_the_listing_rather_than_reporting_none() {
     use std::os::unix::fs::PermissionsExt as _;
-    if !git_works() {
+    if !common::git_works() {
         skip_incapable!("skipping: no working git on PATH");
         return;
     }
@@ -275,7 +245,7 @@ fn the_stores_a_refused_store_name_lists_are_written_out() {
 
 #[test]
 fn adding_a_store_with_no_trust_anchor_shows_the_key_it_ships_and_configures_nothing() {
-    if !git_works() {
+    if !common::git_works() {
         skip_incapable!("skipping: no working git on PATH");
         return;
     }
@@ -347,7 +317,7 @@ fn adding_a_store_with_no_trust_anchor_shows_the_key_it_ships_and_configures_not
 
 #[test]
 fn confirming_a_key_accepted_on_first_use_ends_the_standing_caution() {
-    if !git_works() {
+    if !common::git_works() {
         skip_incapable!("skipping: no working git on PATH");
         return;
     }
@@ -442,10 +412,10 @@ fn signed_store(home: &Path, repo: &Path, key_file: &Path, rev: Option<&str>) ->
         .expect("the published public key")
         .to_string();
     if !repo.join(".git").exists() {
-        git_run(repo, &["init", "-q"]);
+        common::git_run(repo, &["init", "-q"]);
     }
-    git_run(repo, &["add", "-A"]);
-    git_run(repo, &["commit", "-qm", "publish"]);
+    common::git_run(repo, &["add", "-A"]);
+    common::git_run(repo, &["commit", "-qm", "publish"]);
     (common::file_url(repo), key)
 }
 
@@ -478,7 +448,7 @@ fn versioned_plugin(root: &Path, name: &str, scheme: &str, version: &str, body: 
 
 #[test]
 fn upgrading_follows_the_digest_and_keeps_what_is_installed_when_it_cannot() {
-    if !git_works() {
+    if !common::git_works() {
         skip_incapable!("skipping: no working git on PATH");
         return;
     }
@@ -565,7 +535,7 @@ fn upgrading_follows_the_digest_and_keeps_what_is_installed_when_it_cannot() {
 
 #[test]
 fn a_store_that_changes_its_key_is_named_and_rotated_only_deliberately() {
-    if !git_works() {
+    if !common::git_works() {
         skip_incapable!("skipping: no working git on PATH");
         return;
     }
@@ -830,7 +800,7 @@ fn a_publish_flag_without_a_usable_value_is_refused_and_writes_no_key() {
 /// silence. Each question is answered so in a run of its own.
 #[test]
 fn an_answer_the_key_questions_cannot_read_is_said() {
-    if !git_works() {
+    if !common::git_works() {
         skip_incapable!("skipping: no working git on PATH");
         return;
     }
@@ -885,7 +855,7 @@ fn an_answer_the_key_questions_cannot_read_is_said() {
 
 #[test]
 fn the_markers_and_the_installed_filter_agree_on_what_is_in_place() {
-    if !git_works() {
+    if !common::git_works() {
         skip_incapable!("skipping: no working git on PATH");
         return;
     }
@@ -954,7 +924,7 @@ fn the_markers_and_the_installed_filter_agree_on_what_is_in_place() {
 
 #[test]
 fn a_plugin_holding_a_stores_scheme_blocks_that_entry_visibly() {
-    if !git_works() {
+    if !common::git_works() {
         skip_incapable!("skipping: no working git on PATH");
         return;
     }
@@ -1349,7 +1319,7 @@ mkdir -p "$store$out/bin" && : > "$store$out/bin/sbxnosuchprog" && ln -sfn "$out
 /// an upgrade, and `--dry-run` builds nothing. The plugin's private state stays through all of it.
 #[test]
 fn an_upgrade_builds_the_programs_configured_for_the_plugin() {
-    if !git_works() {
+    if !common::git_works() {
         skip_incapable!("skipping: no working git on PATH");
         return;
     }
@@ -2880,7 +2850,7 @@ fn no_listing_shows_what_opens_the_repository_of_a_store() {
 /// cannot.
 #[test]
 fn the_json_listings_say_what_the_human_ones_mark() {
-    if !git_works() {
+    if !common::git_works() {
         skip_incapable!("skipping: no working git on PATH");
         return;
     }

@@ -474,6 +474,7 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
             plugins::known(at, &state.exe, args)
         }),
         "plugin" => read(body).and_then(|args| plugins::detail(&state.exe, &args)),
+        "ahead" => read(body).and_then(|args| plugins::ahead(&args)),
         "act" => read(body).and_then(|args| plugins::act(runs, &args)),
         "acting" => read(body).and_then(|args| runs.follow(Kind::Plugins, &args)),
         "interrupt" => read(body).and_then(|args| runs.stop(&args)),

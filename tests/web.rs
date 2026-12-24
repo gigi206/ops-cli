@@ -241,10 +241,23 @@ fn page(home: &Path) -> Option<(Browser, Reaped)> {
     Some((browser, console))
 }
 
+/// Write the plugin `kp`, which can be installed, in the directory `at`.
+fn write_plugin(at: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::create_dir_all(at).unwrap();
+    std::fs::write(
+        at.join("plugin.toml"),
+        "name = \"kp\"\ntype = \"resolver\"\nscheme = \"kp\"\nexec = \"resolve\"\n",
+    )
+    .unwrap();
+    let resolve = at.join("resolve");
+    std::fs::write(&resolve, "#!/bin/sh\necho secret\n").unwrap();
+    std::fs::set_permissions(&resolve, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// What a page draws is the answer of another verb: one that changes shape shows here.
 #[test]
 fn the_page_reads_what_the_other_verbs_answer() {
-    use std::os::unix::fs::PermissionsExt as _;
     let home = TmpDir::new("w");
     let config = home.path().join("config/sbx");
     std::fs::create_dir_all(config.join("apps")).unwrap();
@@ -259,15 +272,7 @@ fn the_page_reads_what_the_other_verbs_answer() {
     std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
     std::fs::write(&kept, "typed once").unwrap();
     let plugin = home.path().join("kp");
-    std::fs::create_dir_all(&plugin).unwrap();
-    std::fs::write(
-        plugin.join("plugin.toml"),
-        "name = \"kp\"\ntype = \"resolver\"\nscheme = \"kp\"\nexec = \"resolve\"\n",
-    )
-    .unwrap();
-    let resolve = plugin.join("resolve");
-    std::fs::write(&resolve, "#!/bin/sh\necho secret\n").unwrap();
-    std::fs::set_permissions(&resolve, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_plugin(&plugin);
     let Some((mut page, _console)) = page(home.path()) else {
         return;
     };
@@ -348,5 +353,86 @@ fn the_page_reads_what_the_other_verbs_answer() {
     page.reads("SBX_TEST_ABSENT");
     page.presses("Check this machine");
     page.until("/This machine can(not)? run a sandbox/.test(sbx.text('.page'))");
+    assert_eq!(page.wrong(), Vec::<String>::new());
+}
+
+/// A folder is signed, added as a store, then signed with another key. A store takes the key that
+/// signs what it lists, and keeps the one it has when it is given another.
+#[test]
+fn a_store_is_signed_and_its_key_changed_from_the_page() {
+    use std::os::unix::fs::MetadataExt as _;
+    if !common::git_works() {
+        skip_incapable!("skipping: no working git on PATH");
+        return;
+    }
+    let home = TmpDir::new("w");
+    let repo = home.path().join("store");
+    write_plugin(&repo.join("plugins/kp"));
+    let Some((mut page, _console)) = page(home.path()) else {
+        return;
+    };
+    let unfolds = |page: &mut Browser, name: &str| {
+        page.clicks(&format!(
+            "[...document.querySelectorAll('.page summary')].find((el) => el.textContent.startsWith({name:?}))"
+        ));
+    };
+    // Sign the folder with the key at `file`, have git keep it, and answer the key others trust.
+    let signs = |page: &mut Browser, file: &str, revision: u32| {
+        let file = home.path().join(file);
+        page.goes("#/plugins");
+        unfolds(page, "Sign a store of your own");
+        page.fills("Folder of the store", repo.to_str().unwrap());
+        page.fills("Key file", file.to_str().unwrap());
+        page.presses("Sign it…");
+        page.until(&format!(
+            "sbx.text('dialog').includes('It becomes revision {revision}.')"
+        ));
+        page.until("sbx.text('dialog').includes('There is no key yet')");
+        assert!(!file.exists(), "made before it was agreed to");
+        page.agrees("Sign it");
+        page.reads("The store is signed");
+        page.presses("Done");
+        assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
+        if revision == 1 {
+            common::git_run(&repo, &["init", "-q"]);
+        }
+        common::git_run(&repo, &["add", "-A"]);
+        common::git_run(&repo, &["commit", "-qm", "publish"]);
+        std::fs::read_to_string(repo.join("pubkey")).unwrap()
+    };
+    let first = signs(&mut page, "first.key", 1);
+    page.fills("Name", "mine");
+    page.fills("Address", &common::file_url(&repo));
+    page.fills("Key", &first);
+    page.presses("Add the store");
+    page.reads("The store is added");
+    page.presses("Done");
+
+    let second = signs(&mut page, "second.key", 2);
+    page.presses("Look for new versions");
+    page.reads("The store was not updated");
+    page.presses("Back");
+    let gives = |page: &mut Browser, key: &str| {
+        unfolds(page, "Its author changed the key");
+        page.fills("The new key", key);
+        page.presses("Change the key…");
+        page.until(&format!(
+            "sbx.text('dialog').includes('It has: {first}') && sbx.text('dialog').includes('It would have: {key}')"
+        ));
+        page.agrees("Change the key");
+    };
+    gives(&mut page, &"0".repeat(64));
+    page.reads("The key is not changed");
+    page.presses("Back");
+    let has = |page: &mut Browser, key: &str, revision: u32| {
+        page.until(&format!(
+            "sbx.text('.entry .facts').includes({key:?}) && sbx.text('.entry .facts').includes('Revision\\n{revision}')"
+        ));
+    };
+    has(&mut page, &first, 1);
+    gives(&mut page, &second);
+    page.reads("The key is changed");
+    page.presses("Done");
+    has(&mut page, &second, 2);
     assert_eq!(page.wrong(), Vec::<String>::new());
 }

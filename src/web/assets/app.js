@@ -4280,6 +4280,8 @@ const PLUGIN_KINDS = { resolver: ({ scheme }) => `reads ${scheme}:// credentials
 const PLUGIN_CHANGED = { modified: "changed since it was installed", unreadable: "its files cannot be read" };
 /** What was last typed to add a store or a plugin, kept so that what failed is corrected and not typed again. */
 const adding = { from: "store", name: "", url: "", key: "", dir: "" };
+/** What was last typed to sign a store. */
+const signing = { dir: "", keyFile: "", rev: "" };
 
 /** Run the plugin verb `of` from the project `at`, and turn the page to how it goes. */
 const act = (at, of) => turnTo("#/plugins", call("act", { project: at, of }));
@@ -4320,6 +4322,7 @@ async function drawPlugins() {
     unread(stores.unread),
     stores.told && drawStores(stores.told.stores),
     drawAdding(),
+    drawSigning(),
   ];
 }
 
@@ -4415,6 +4418,7 @@ function drawStores(stores) {
       h("dl", { class: "facts" }, h("dt", {}, "Address"), h("dd", { class: "mono" }, store.url), store.locked_rev !== null && [h("dt", {}, "Revision"), h("dd", {}, store.locked_rev)], h("dt", {}, "Key"), h("dd", { class: "mono" }, store.key)),
       store.key_unconfirmed && drawConfirm(store),
       store.catalogue_readable ? h("ul", { class: "offers" }, store.plugins.map(offer(store))) : unread("What it lists could not be read. Look for new versions to fetch it again."),
+      drawNewKey(store),
       h("div", { class: "row end" }, acts("Look for new versions", { what: "update-store", store: store.name }),
         acts("Remove the store…", { what: "remove-store", store: store.name }, { title: `Remove the store ${store.name}?`, text: "What was installed from it stays, and has no new versions until the store is added again.", yes: "Remove it" }, "danger"))));
   return h("div", { class: "entries" }, stores.map(card));
@@ -4427,18 +4431,20 @@ function typed(at, name, label, help, props) {
     h("input", { id, class: "mono", type: "text", autocomplete: "off", autocapitalize: "off", spellcheck: "false", value: at[name], ...props, oninput: (e) => { at[name] = e.target.value; props?.oninput?.(); } }));
 }
 
-/** A form that runs the plugin verb `of()` gives, and says beside itself why it could not. */
+/** A form that runs the plugin verb `of()` gives, if any, and says beside itself why it could not. */
 function actForm(fields, go, of) {
   const failed = h("div", { role: "status" });
   return h("form", { class: "fields", onsubmit: async (e) => {
     e.preventDefault();
     go.disabled = true;
+    failed.replaceChildren();
     try {
-      await act(project, of());
+      const what = await of();
+      if (what) await act(project, what);
     } catch (error) {
-      go.disabled = false;
       failed.replaceChildren(unread(error.message));
     }
+    go.disabled = false;
   } }, fields, failed, h("div", { class: "row" }, go));
 }
 
@@ -4447,6 +4453,48 @@ function drawConfirm(store) {
   const given = { key: "" };
   return h("div", { class: "notice waits" }, h("p", {}, "Nothing outside this store confirms its key. Get it from its author, or from a page the store does not control, and enter it here to compare the two."),
     actForm([typed(given, "key", "The key you obtained", "64 characters, from anywhere but this page.")], h("button", { class: "button" }, "Compare"), () => ({ what: "confirm-key", store: store.name, key: given.key })));
+}
+
+/** Where a store that its author signs with another key is given that key. */
+function drawNewKey(store) {
+  const given = { key: "" };
+  return h("details", { class: "more" }, h("summary", {}, "Its author changed the key"),
+    h("p", { class: "help" }, "A store signed with another key is refused, since one that was taken over is signed with another key too. When its author says that the key changed, somewhere the store does not control, enter the new one."),
+    actForm([typed(given, "key", "The new key", "64 characters, from anywhere but the store.")], h("button", { class: "button" }, "Change the key…"), async () => {
+      const key = given.key.trim();
+      // One that is no key is refused with the reason, and there is nothing to agree to.
+      const sure = !/^[0-9a-f]{64}$/i.test(key) || await ask(`Change the key of ${store.name}?`, [
+        ["It has: ", h("code", {}, store.key)], ["It would have: ", h("code", {}, key.toLowerCase())],
+        "Whoever holds the new key can have you install their plugins. The change is made only if that key signs what the store lists now.",
+      ], "Change the key");
+      return sure && { what: "change-key", store: store.name, key };
+    }));
+}
+
+/** Where the plugins of a folder are signed, for others to add as a store. */
+function drawSigning() {
+  return h("details", { class: "more section-title" }, h("summary", {}, "Sign a store of your own"),
+    h("p", { class: "help" }, "Lists the plugins of a folder and signs the list, so that others can add the folder as a store. Nothing is sent: you then publish the folder as a git repository."),
+    actForm([
+      typed(signing, "dir", "Folder of the store", "Its full path. It holds a folder named plugins, with a folder for each plugin.", { placeholder: "/path/to/the/store" }),
+      typed(signing, "keyFile", "Key file", "Its full path. The same key signs every version of the store, and one is made there when there is none.", { placeholder: "/path/to/store.key" }),
+      typed(signing, "rev", "Revision", "Leave it empty for the one after the last.", { inputmode: "numeric" }),
+    ], h("button", { class: "button" }, "Sign it…"), async () => {
+      const [dir, keyFile] = [signing.dir.trim(), signing.keyFile.trim()];
+      const asked = signing.rev.trim() ? Number(signing.rev) : null;
+      if (asked !== null && !(Number.isSafeInteger(asked) && asked >= 0)) throw new Error("A revision is a whole number.");
+      const now = await call("ahead", { project, dir, key_file: keyFile, rev: asked });
+      const sure = await ask(`Sign ${dir}?`, [
+        `It becomes revision ${now.rev}. A list that is already there is replaced.`,
+        now.past !== null && `The folder is at revision ${now.past} already: those who fetched it refuse an older one.`,
+        now.new_key
+          ? ["There is no key yet, so one is made in ", h("code", {}, keyFile), ". Keep it: without it, no later version of the store is accepted by those who added it. Whoever reads it can sign in your name."]
+          : ["It is signed with the key in ", h("code", {}, keyFile), "."],
+        now.in_dir ? "That file is in the folder itself: whoever gets the store gets the key with it. Keep it elsewhere."
+          : now.in_project && "That file is in the folder of this project, which its sandboxes can read. Keep it elsewhere.",
+      ].filter(Boolean), "Sign it");
+      return sure && { what: "publish", dir, key_file: keyFile, asked, rev: now.rev, new_key: now.new_key };
+    }));
 }
 
 function drawAdding() {
@@ -4479,9 +4527,11 @@ const ACTS = {
   remove: { goes: "Removing it", done: "It is removed", failed: "It was not removed" },
   upgrade: { goes: "Taking the version its store lists", done: "It is done", then: "The next session you start uses what changed.", failed: "A part was left as it was" },
   "add-store": { goes: "Fetching the store", done: "The store is added", then: "Install what it lists from its card.", failed: "The store was not added" },
-  "update-store": { goes: "Looking for new versions", done: "The store is up to date", then: "What it lists now is on its card, beside what is installed.", failed: "The store was not updated", why: "What it said tells why. What was known of it is kept." },
+  "update-store": { goes: "Looking for new versions", done: "The store is up to date", then: "What it lists now is on its card, beside what is installed.", failed: "The store was not updated", why: "What it said tells why. What was known of it is kept. If the key changed, the one the store ships now is only what the store claims: ask its author, elsewhere, and enter the key you are given on the card of the store." },
   "confirm-key": { goes: "Comparing the keys", done: "The key is confirmed", failed: "The key is not confirmed", why: "What it said tells why. When the two keys differ, one of them is not the author's: find out which before you install anything more." },
+  "change-key": { goes: "Changing the key of the store", done: "The key is changed", failed: "The key is not changed", why: "What it said tells why. The store keeps the key it had." },
   "remove-store": { goes: "Removing the store", done: "The store is removed", failed: "The store was not removed" },
+  publish: { goes: "Signing the store", done: "The store is signed", then: "Publish the folder as a git repository. What it said tells the key to give to those who add the store: give it somewhere other than in the store.", failed: "The store was not signed" },
 };
 ACTS.take = ACTS.install;
 
@@ -4507,7 +4557,7 @@ function drawAct(acting) {
     if (code === 0) return [say.done, () => over(run.warned.length ? "waits" : "", say.then ? [say.then] : [], done)];
     return [say.failed, () => over("bad", [`${say.why ?? "What it said tells why."} (${why})`], done)];
   };
-  return drawRun("acting", acting, goes, ["add-store", "update-store"].includes(of.what) && "A store that does not answer is given up after five minutes.");
+  return drawRun("acting", acting, goes, ["add-store", "update-store", "change-key"].includes(of.what) && "A store that does not answer is given up after five minutes.");
 }
 
 // ---------------------------------------------------------------- finding, choosing, telling

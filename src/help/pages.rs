@@ -1629,8 +1629,8 @@ pub(super) const PAGES: &[Page] = &[
             --purge` does it. Moving the data or its volume is left to `sbx storage`.\n\n\
             The plugins are listed with what each may reach, installed from a signed store or\n\
             from a directory, brought to the version their store lists, and removed, as\n\
-            `sbx plugins` does it. A new key for a store, and publishing one, are left to the\n\
-            terminal.\n\n\
+            `sbx plugins` does it. A store is given the new key its author tells, and a\n\
+            directory of your own is signed into one.\n\n\
             What a session waits for you to decide, a network request or a program under\n\
             `mode = \"ask\"`, is allowed or denied for once, for the session or for good. The last\n\
             answers for the session at once, then shows the rule that does so for later launches\n\

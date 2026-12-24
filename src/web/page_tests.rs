@@ -9,7 +9,7 @@
 
 mod browser;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -1567,4 +1567,105 @@ fn an_answer_does_not_bring_back_a_page_that_was_left() {
     holds_back(&mut stage.browser, "roll");
     stage.browser.presses("Check what would move");
     stays_elsewhere(&mut stage.browser);
+}
+
+/// The key of a store, and what a signature makes of a folder, are shown before anything is run: it
+/// is run as it was shown, or not at all.
+#[test]
+fn what_a_store_is_known_by_is_shown_before_it_changes() {
+    const OLD: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    let script = format!(
+        r#"case "$*" in
+  "list --json") echo '{{"resolvers": [], "brokers": [], "signers": [], "conflicts": [], "name_conflicts": [], "builtin_schemes": [], "warnings": []}}' ;;
+  "store list --json") echo '{{"stores": [{{"name": "mine", "url": "https://example.org/x", "key": "{OLD}", "locked_rev": 3, "key_unconfirmed": false, "catalogue_readable": true, "plugins": []}}]}}' ;;
+  *) echo "asked: $*" ;;
+esac"#
+    );
+    let Some(mut stage) = Stage::open(|desk| {
+        std::fs::write(desk.project().join("plugins"), script).unwrap();
+        let store = desk.data_dir().join("work");
+        std::fs::create_dir_all(store.join("plugins")).unwrap();
+        std::fs::write(store.join("catalogue.toml"), "rev = 4\n").unwrap();
+    }) else {
+        return;
+    };
+    let store = stage.desk.data_dir().join("work");
+    let project = stage.desk.project();
+    let page = &mut stage.browser;
+    let unfolds = |page: &mut Browser, name: &str| {
+        page.goes("#/");
+        page.goes("#/plugins");
+        page.clicks(&format!(
+            "[...document.querySelectorAll('.page summary')].find((el) => el.textContent === {name:?})"
+        ));
+    };
+    unfolds(page, "Its author changed the key");
+    page.fills("The new key", "@/etc/hostname");
+    page.presses("Change the key…");
+    page.reads("64 hexadecimal characters");
+    let new = "AB".repeat(32);
+    page.fills("The new key", &new);
+    page.presses("Change the key…");
+    page.until(&format!(
+        "sbx.text('dialog').includes('It has: {OLD}') && sbx.text('dialog').includes('It would have: {}')",
+        new.to_lowercase()
+    ));
+    assert_eq!(page.wrong(), Vec::<String>::new());
+    page.agrees("Cancel");
+    page.until("!sbx.named('Change the key…').disabled");
+    page.presses("Change the key…");
+    page.agrees("Change the key");
+    page.reads("The key is changed");
+    page.reads(&format!(
+        "asked: store rekey mine --key {} --yes",
+        new.to_lowercase()
+    ));
+    page.presses("Done");
+
+    let key = |at: &Path| at.join("k").display().to_string();
+    let asks = |page: &mut Browser, key: &str, revision: &str| {
+        unfolds(page, "Sign a store of your own");
+        page.fills("Folder of the store", store.to_str().unwrap());
+        page.fills("Key file", key);
+        page.fills("Revision", revision);
+        page.presses("Sign it…");
+    };
+    asks(page, "store.key", "");
+    page.reads("the signing key is named by its full path");
+    for revision in ["-1", "1.5", "x"] {
+        asks(page, &key(&project), revision);
+        page.reads("A revision is a whole number.");
+    }
+    for (at, revision, says) in [
+        (&project, "", "It becomes revision 5."),
+        (&project, "", "That file is in the folder of this project"),
+        (&store, "7", "It becomes revision 7."),
+        (&store, "7", "That file is in the folder itself"),
+        (&store, "2", "The folder is at revision 4 already"),
+    ] {
+        asks(page, &key(at), revision);
+        page.until(&format!("sbx.text('dialog').includes({says:?})"));
+        assert_eq!(page.wrong(), Vec::<String>::new());
+        page.agrees("Cancel");
+    }
+    // A key that has come since is not the one that was to be made.
+    let kept = store.parent().unwrap().to_owned();
+    asks(page, &key(&kept), "");
+    page.until("sbx.text('dialog').includes('There is no key yet')");
+    assert_eq!(
+        page.tells("sbx.text('dialog').includes('That file')"),
+        false
+    );
+    std::fs::write(kept.join("k"), "").unwrap();
+    page.agrees("Sign it");
+    page.reads("look again");
+    page.presses("Sign it…");
+    page.until("sbx.text('dialog').includes('It is signed with the key in')");
+    page.agrees("Sign it");
+    page.reads("The store is signed");
+    page.reads(&format!(
+        "asked: store publish {} --key {} --rev 5",
+        store.display(),
+        key(&kept)
+    ));
 }

@@ -537,7 +537,9 @@ asks for.
 | **Take v…** | [`sbx plugins upgrade`](plugins#keep-them-current), for that plugin or for all that differ |
 | **Remove** | [`sbx plugins rm`](plugins#plugins) |
 | **Look for new versions**, on a store | [`sbx plugins store update`](plugins#stores) |
+| **Change the key**, on a store | [`sbx plugins store rekey`](plugins#stores) |
 | **Remove the store** | [`sbx plugins store rm`](plugins#stores) |
+| **Sign it**, under **Sign a store of your own** | [`sbx plugins store publish`](plugins#publish-a-store-operator-side) |
 
 - A store is asked for its versions when you press the button, and not when the page opens.
 - A plugin becomes the version its store lists, which can be an earlier one than yours.
@@ -559,8 +561,24 @@ one its author gives elsewhere. **Trust the key it ships** adds the store withou
 card then says that the key is not confirmed, and has a field for the one you obtain later, which
 [`sbx plugins store verify`](plugins#stores) compares.
 
-What stays in the terminal: `sbx plugins store rekey`, for a store that changed its key, and
-`sbx plugins store publish`, which signs one of your own.
+A store that comes with another key than the one you trust is refused. When its author says that the
+key changed, open **Its author changed the key** on the card of the store and enter the new one. The
+page shows both keys before it changes anything, and the store keeps the key it had unless the new
+one signs what it lists now. The page never takes the new key from the store itself, as
+`sbx plugins store rekey --trust` does.
+
+### Signing a store
+
+**Sign a store of your own** lists the plugins of a folder and signs that list, so that others can
+add the folder as a store once you publish it as a git repository. You give the folder, which holds
+a `plugins` folder, and the file of the key.
+
+- Before anything is written, the page tells the revision the store becomes, and whether the key is
+  there already or a new one is made in that file. If either changed by the time you confirm, nothing
+  is signed.
+- The revision is the one after the last, unless you give another.
+- Keep the key file, and keep it out of the folder and of any project: the page says so when it is in
+  one of them.
 
 ## Who can reach it
 
