@@ -11,8 +11,8 @@ sbx bundle import <file> [--as <name>] [-f|--force]
 sbx bundle rm <name>...
 ```
 
-The reusable-tool-bundle surface. Host-side: no launch, no nix, and read-only except
-`import`.
+The reusable-tool-bundle surface. Host-side: no launch, no nix. `import` and `rm` change the global
+config; the listing and `export` only read it.
 
 A bundle is everything one tool needs to be installed and to reach its own
 services: its `packages`, the `env` it reads, its `allow`/`deny`/`mute` egress rules and
@@ -50,7 +50,8 @@ bindings also say where an app that has none reads its own credentials. They pri
 text: an imported bundle is a file someone else wrote, so a control character, a
 character that reorders a line or a line separator, in any value, is written out as an
 escape (`\x1b`, `\u{202e}`, `\u{2028}`, a line break as `\x0a`) on the line it belongs to.
-`--json` keeps the bytes.
+`--json` keeps the bytes, but gives the credentials as a count and the install step as a boolean:
+read the text form for their hosts and its command.
 
 Environment **values** are not printed here: the listing answers "what does using this
 bring in?", not "what is in it". That is not redaction: `sbx bundle export` writes the
@@ -140,11 +141,13 @@ in `use`.
 The file is copied as its author wrote it, so the import also warns of what a launch will not
 read in it: an egress rule that does not parse, a `deny` rule or a reservation that names an
 [egress group](net#sbx-net-groups) not there yet, a credential with no source, a declared
-operation the launch would drop, a key sbx does not know. Any of these but an unknown key outside
+operation the launch would drop, a key sbx does not know inside one of its tables. (A key it does
+not know at the top level is refused outright, and nothing is written.) Any of these but an unknown key outside
 a `[secret]` entry makes `sbx config` refuse a write to the file that repairs nothing in it; importing the missing group
 repairs it too. The warning names the first one and the commands to repair it with. A file that
 holds several is repaired one at a time, in any order: each write that takes one out is made, and
-names what is left.
+names what is left. Another warning lists every egress group the bundle references that is not there
+yet, an `allow` or a `mute` entry's included, with the command that imports it.
 
 ```
 sbx: warning: ~/.config/sbx/bundles/demo.toml is refused as it stands (`task.build.stdout`:
@@ -260,5 +263,5 @@ is the moment to run `sbx bundle <name>` before wiring it into an app.
 | Code | Meaning |
 |---|---|
 | 0 | success |
-| 1 | the write or the removal failed, or there was nothing to export |
+| 1 | the source file cannot be read, the name exists already and `--force` is not given, the bundle file in place is a link, the write or the removal failed, or there was nothing to export |
 | 2 | usage error, an unknown bundle name, an invalid name, or a file that is not a bundle |
