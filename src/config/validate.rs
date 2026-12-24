@@ -520,23 +520,13 @@ fn replaced_proc_deny_note(
     entries: &[String],
     mode: crate::proc_policy::ProcMode,
 ) -> String {
-    let mode = mode.as_str();
-    let keep = if source_label == OVERRIDE_SOURCE {
-        format!(" for this launch, restate them through `--config`, beside `mode = \"{mode}\"`")
-    } else {
-        format!(
-            ", re-declare them under `deny` in a `[proc]` table here, beside `mode = \"{mode}\"`"
-        )
-    };
+    let whose = "rules the layer below carried";
+    let whom = "what runs here";
     format!(
-        "{}. To keep them{keep}",
-        replaced_deny_fact(
-            source_label,
-            "proc",
-            "rules the layer below carried",
-            "what runs here",
-            entries
-        )
+        "{}. {}, beside `mode = \"{}\"`",
+        replaced_fact(source_label, "proc", "deny", whose, whom, entries),
+        how_to_keep(source_label, "proc", "deny"),
+        mode.as_str()
     )
 }
 
@@ -886,17 +876,65 @@ pub(super) fn deny_rules_replaced(below: &NetworkPolicy, incoming: &NetworkPolic
     let NetworkPolicy::Allowlist(below) = below else {
         return Vec::new();
     };
-    let kept = match incoming {
-        NetworkPolicy::Isolated => return Vec::new(),
-        NetworkPolicy::Shared => &[][..],
-        NetworkPolicy::Allowlist(policy) => policy.deny_rules(),
+    let kept = |rule: &Rule| match incoming {
+        NetworkPolicy::Isolated => true,
+        NetworkPolicy::Shared => false,
+        NetworkPolicy::Allowlist(policy) => denied_by(policy, rule),
     };
     below
         .deny_rules()
         .iter()
-        .filter(|rule| !rule.builtin && !kept.iter().any(|k| k.covers(rule)))
+        .filter(|rule| !rule.builtin && !kept(rule))
         .map(ToString::to_string)
         .collect()
+}
+
+/// The destinations `below` reserves for named programs that `incoming`, the posture laid over it,
+/// no longer keeps from the others, as they render ([`deny_rules_replaced`] for what a reservation
+/// closes). One `incoming` reserves too, for whatever programs, is replaced in the open and not
+/// dropped, and one a `deny` of it covers is closed to every program.
+pub(super) fn reservations_replaced(
+    below: &NetworkPolicy,
+    incoming: &NetworkPolicy,
+) -> Vec<String> {
+    let NetworkPolicy::Allowlist(below) = below else {
+        return Vec::new();
+    };
+    let open = |rule: &Rule| match incoming {
+        NetworkPolicy::Isolated => false,
+        NetworkPolicy::Shared => true,
+        NetworkPolicy::Allowlist(policy) => {
+            !denied_by(policy, rule) && super::grants::reservation_of(policy, rule).is_none()
+        }
+    };
+    let dropped = below.reserved().iter().map(|held| held.rule());
+    dropped
+        .filter(|rule| open(rule))
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Whether a `deny` of `policy` covers `rule` whole ([`Rule::covers`]).
+pub(super) fn denied_by(policy: &crate::allowlist::EgressPolicy, rule: &Rule) -> bool {
+    policy.deny_rules().iter().any(|kept| kept.covers(rule))
+}
+
+/// Every note on what `incoming`, a posture laid over `below`, leaves behind of the rules that
+/// closed something: the `deny` rules, then the reservations. `whom` is what no longer has them.
+pub(super) fn replaced_notes(
+    below: &NetworkPolicy,
+    incoming: &NetworkPolicy,
+    source_label: &str,
+    whom: &str,
+) -> Vec<String> {
+    let deny = deny_rules_replaced(below, incoming);
+    let reserve = reservations_replaced(below, incoming);
+    let whose = "rules the layer below carried";
+    let deny = (!deny.is_empty()).then(|| replaced_deny_note(source_label, whose, whom, &deny));
+    let whose = "entries the layer below carried";
+    let reserve =
+        (!reserve.is_empty()).then(|| replaced_reserve_note(source_label, whose, whom, &reserve));
+    deny.into_iter().chain(reserve).collect()
 }
 
 /// Said where a `[network]` table replaces the layer below, for the settings that layer carried
@@ -933,33 +971,45 @@ pub(super) fn replaced_deny_note(
     entries: &[String],
 ) -> String {
     format!(
-        "{}. To keep them, re-declare them under `deny` in a `[network]` table here",
-        replaced_deny_fact(source_label, "network", whose, whom, entries)
+        "{}. {}",
+        replaced_fact(source_label, "network", "deny", whose, whom, entries),
+        how_to_keep(source_label, "network", "deny")
     )
 }
 
-/// [`replaced_deny_note`] for a one-shot override that brings rules of its own, which replaces
-/// the policy of the configuration it is laid over for this launch. The way to keep the entries
-/// differs: `--net` carries one list at a time, so a `deny` kept beside an `allow` list is
-/// restated through `--config`, as the bare posture's note advises for the rules it counts.
-pub(super) fn override_replaced_deny_note(source_label: &str, entries: &[String]) -> String {
+/// [`replaced_deny_note`] for the destinations a layer below reserved for named programs
+/// ([`reservations_replaced`]), with what losing a reservation means.
+pub(super) fn replaced_reserve_note(
+    source_label: &str,
+    whose: &str,
+    whom: &str,
+    entries: &[String],
+) -> String {
     format!(
-        "{}. To keep them for this launch, restate them through `--config`",
-        replaced_deny_fact(
-            source_label,
-            "network",
-            "rules the layer below carried",
-            "this launch",
-            entries
-        )
+        "{} — one of them this posture allows is open to every program. {}",
+        replaced_fact(source_label, "network", "reserve", whose, whom, entries),
+        how_to_keep(source_label, "network", "reserve")
     )
 }
 
-/// The sentence every note on replaced `deny` entries opens with: the `field` that replaced them,
-/// where they were written, what no longer has them, and each entry, made visible.
-fn replaced_deny_fact(
+/// How the entries of `field`'s `key` a replacing posture left behind are kept. A one-shot override
+/// carries one list at a time as a flag, so what is kept beside another is restated through
+/// `--config`, as the bare posture's note advises for the rules it counts.
+fn how_to_keep(source_label: &str, field: &str, key: &str) -> String {
+    if source_label == OVERRIDE_SOURCE {
+        "To keep them for this launch, restate them through `--config`".to_string()
+    } else {
+        format!("To keep them, re-declare them under `{key}` in a `[{field}]` table here")
+    }
+}
+
+/// The sentence every note on replaced entries opens with: the `field` that replaced them, the
+/// `key` they are under and where they were written, what no longer has them, and each entry, made
+/// visible.
+fn replaced_fact(
     source_label: &str,
     field: &str,
+    key: &str,
     whose: &str,
     whom: &str,
     entries: &[String],
@@ -970,7 +1020,7 @@ fn replaced_deny_fact(
         .collect();
     format!(
         "{source_label}: this `{field}` posture replaces the one below it rather than adding to \
-         it, so `deny` {whose} do not apply to {whom}: {}",
+         it, so `{key}` {whose} do not apply to {whom}: {}",
         list.join(", ")
     )
 }
@@ -1447,8 +1497,8 @@ pub(super) fn validate_network_table(
     // because the layer that loses a setting is usually not the one that wrote it: `sbx net allow
     // --local` writes this table for a user whose settings live in the global config. The rules
     // are left out of that message, but a posture laid over the global config, a trusted
-    // project's or an app profile's, names the `deny` rules it drops where it is laid
-    // (`replaced_deny_note`).
+    // project's or an app profile's, names the `deny` rules and the reservations it drops where it
+    // is laid (`replaced_notes`).
     if let NetworkPolicy::Allowlist(below) = parent
         && !amends_below
     {

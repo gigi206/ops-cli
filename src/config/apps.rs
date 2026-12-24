@@ -631,18 +631,10 @@ fn resolve_app(
                 validate::Layering::Replace,
             );
             if let Some(policy) = resolved {
-                // The profile's posture drops the baseline's `deny` rules it does not keep, the
-                // global config's among them, and each opens a host: named, see
+                // The profile's posture drops the baseline's `deny` rules and reservations it does
+                // not keep, the global config's among them, and each opens a host: named, see
                 // `replaced_deny_note`.
-                let dropped = deny_rules_replaced(parent, &policy);
-                if !dropped.is_empty() {
-                    warnings.push(replaced_deny_note(
-                        &source,
-                        "rules the layer below carried",
-                        "this app",
-                        &dropped,
-                    ));
-                }
+                warnings.extend(replaced_notes(parent, &policy, &source, "this app"));
                 network = Some(policy);
                 network_origin = Provenance::Global;
                 if let Some(m) = resolve_app_default_methods(&mut warnings, &source, raw_dm) {
@@ -893,18 +885,11 @@ fn resolve_app(
                         parent,
                         validate::Layering::Amend,
                     )?;
-                    // A posture of the project's own drops the `deny` rules below it, the profile's
-                    // or the baseline's, and each opens a host: named, see `replaced_deny_note`. An
-                    // amending table keeps them all, so nothing is named there.
-                    let dropped = deny_rules_replaced(parent, &policy);
-                    if !dropped.is_empty() {
-                        w.push(replaced_deny_note(
-                            &source,
-                            "rules the layer below carried",
-                            "this app",
-                            &dropped,
-                        ));
-                    }
+                    // A posture of the project's own drops the `deny` rules and the reservations
+                    // below it, the profile's or the baseline's, and each opens a host: named, see
+                    // `replaced_deny_note`. An amending table keeps them all, so nothing is named
+                    // there.
+                    w.extend(replaced_notes(parent, &policy, &source, "this app"));
                     // Only once the policy stands: the verb posture belongs to a policy that exists.
                     if let Some(m) = resolve_app_default_methods(w, &source, raw_dm) {
                         default_methods = m;

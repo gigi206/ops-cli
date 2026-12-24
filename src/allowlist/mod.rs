@@ -1589,14 +1589,12 @@ impl EgressPolicy {
             // where it is read without one — so naming `capture` names both. The posture is not a
             // setting either, but it is read below: it bounds where two of them mean anything.
             //
-            // One rule is named all the same: a `deny` rule dropped by a posture laid over the
-            // global config, a trusted project's or an app profile's, opens a host, so the layer
-            // that lays it names it on its own (`config::validate::replaced_deny_note`).
+            // Two are named all the same: a `deny` rule or a reservation dropped by a posture laid
+            // over the global config, a trusted project's or an app profile's, opens a host, so the
+            // layer that lays it names it on its own (`config::validate::replaced_notes`).
             allow: _,
             deny: _,
             capture_body_kb: _,
-            // A reservation is a rule too: its destination is one of the `allow` rules a table
-            // replacing this one drops with the rest.
             reserved: _,
             default_action,
             mute,

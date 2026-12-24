@@ -6021,8 +6021,12 @@ fn a_write_says_what_the_network_it_lays_leaves_behind() {
     const PROFILE: &str = "CONFIG/apps/my.toml: ";
     const OVERLAY: &str = "PROJECT/.sbx.toml [app.my]: ";
     const ELSEWHERE: &str = "other/.sbx.toml: ";
+    const HELD: &str =
+        "[network]\nmode = \"ask\"\n[network.reserve.\"held.test\"]\nby = [\"git\"]\n";
     let mode = "names no `mode`";
     let deny = "`deny` rules the layer below carried";
+    let held = "`reserve` entries the layer below carried do not apply to this project: \
+                `https://held.test`";
     let setting = "the setting it carried does not apply here: `capture`";
     let rules = |mode: &str| {
         format!(
@@ -6167,6 +6171,14 @@ fn a_write_says_what_the_network_it_lays_leaves_behind() {
             &[deny],
         ),
         (
+            HELD,
+            "",
+            "",
+            &["config", "set", "network", "ask", "-l"],
+            PROJECT,
+            &[held],
+        ),
+        (
             &allows,
             "",
             "",
@@ -6253,7 +6265,7 @@ fn a_write_says_what_the_network_it_lays_leaves_behind() {
         assert!(out.status.success(), "{at}: {stderr}");
         let notes: Vec<&str> = stderr
             .lines()
-            .filter(|line| [mode, deny, setting].iter().any(|n| line.contains(n)))
+            .filter(|line| [mode, deny, setting, held].iter().any(|n| line.contains(n)))
             .collect();
         assert_eq!(notes.len(), said.len(), "{at}: {stderr}");
         for (note, said) in notes.iter().zip(*said) {

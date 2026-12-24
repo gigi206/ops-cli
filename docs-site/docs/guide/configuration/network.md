@@ -642,7 +642,8 @@ the layer below rather than adding to it, so anything else that layer set revert
 built-in value: `mute`, `http2`, `dns_cache_ttl`, `pool`, `idle_timeout`, `max_connections`,
 `body_max_mb`, `ca_roots`, `capture` (with its `capture_max_kb`), `websocket_secret`,
 `shared_credential`, `reserve`, `ask_timeout` and `ask_notice`. The `allow`/`deny` rules are replaced too, which is what declaring a table is
-for; a posture laid over the global config names the `deny` rules it drops, as shown below.
+for; a posture laid over the global config names the `deny` rules and the reservations it drops, as
+shown below.
 
 This is easy to reach without meaning to, because [`sbx net allow --local`](../cli/net)
 writes a `[network]` table into the project: a `capture` or a `ca_roots = false` set once in
@@ -660,12 +661,22 @@ host that config closed. With `deny = ["tracker.example.com"]` in the global con
 sbx: warning: .sbx.toml: this `network` posture replaces the one below it rather than adding to it, so `deny` rules the layer below carried do not apply to this project: `https://tracker.example.com`. To keep them, re-declare them under `deny` in a `[network]` table here
 ```
 
+A [reservation](#destinations-reserved-for-named-programs-reserve) is named the same way, since
+dropping it opens a destination to every program the new posture allows there. With `reserve` keeping
+`codeload.github.com` for `git` in the global config, and `allow = ["*.github.com"]` in the project's
+table:
+
+```text
+sbx: warning: .sbx.toml: this `network` posture replaces the one below it rather than adding to it, so `reserve` entries the layer below carried do not apply to this project: `https://codeload.github.com` — one of them this posture allows is open to every program. To keep them, re-declare them under `reserve` in a `[network]` table here
+```
+
 An app profile's own `network` replaces that baseline for the app, and is named the same way,
 against the profile and for that app alone: `apps/<name>.toml: … do not apply to this app: …`.
 A one-shot override that brings rules of its own names them for the launch it shapes: see
 [One-shot overrides](overrides#the---net-posture).
 Nothing is said for a rule the replacing table keeps or covers with a wider `deny` of its own
-(`*.example.com` covers `tracker.example.com`), or under `none`, where nothing reaches. A rule
+(`*.example.com` covers `tracker.example.com`), for a destination it reserves too, whatever programs
+it names, or under `none`, where nothing reaches. A rule
 whose host the table's own `allow` does not name is still said: a layer laid over it later, a
 project's `[app.<name>.network]` with no `mode` or a one-shot override, may add one that does.
 

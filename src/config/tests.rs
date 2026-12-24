@@ -9168,6 +9168,98 @@ fn a_global_deny_rule_a_trusted_project_network_drops_is_named() {
     assert!(named(&alone).is_empty(), "{:?}", alone.warnings);
 }
 
+/// A reservation the layer below made keeps a destination from every program but the ones it names,
+/// so a posture that replaces it opens that destination to all it allows: it is named as a dropped
+/// `deny` is, by a trusted project, an app profile and a one-shot override. One the new posture
+/// reserves too, for other programs included, or closes with a `deny`, is not named, nor is
+/// anything under `none` or an untrusted project, nor what a table with no `mode` amends. A bare
+/// override counts it.
+#[test]
+fn a_reservation_a_posture_above_drops_is_named() {
+    let parse = |text: &str| schema::parse(text.as_bytes()).expect("the config parses");
+    const GLOBAL: &str = "[network]\nmode = \"deny\"\nallow = [\"*.example.com\"]\n\
+                          [network.reserve.\"dl.example.com\"]\nby = [\"git\"]\n";
+    let said = |warnings: &[String]| -> Vec<String> {
+        let of_reserve = |w: &&String| w.contains("`reserve` entries the layer below carried");
+        warnings.iter().filter(of_reserve).cloned().collect()
+    };
+    let under = |own: &str, state| {
+        said(&resolve_no_plugins(parse(GLOBAL), Some((parse(own), state))).warnings)
+    };
+    let launched = |blob: &str| {
+        let mut r = resolve_no_plugins(parse(GLOBAL), None);
+        r.apply_override(Override::for_test(parse(blob)), None)
+            .expect("the override applies");
+        r.warnings
+    };
+
+    let mut got = Vec::new();
+    for own in [
+        "[network]\nmode = \"deny\"\nallow = [\"*.example.com\"]\n",
+        "[network]\nallow = [\"x.test\"]\n",
+        "network = \"shared\"\n",
+    ] {
+        got.push((
+            ".sbx.toml: ",
+            "this project",
+            under(own, TrustState::Trusted),
+        ));
+    }
+    let mut raw = parse(GLOBAL);
+    let profile = schema::parse_app(b"cmd = \"demo\"\nnetwork = \"allow\"\n").unwrap();
+    raw.app.insert("demo".to_string(), profile);
+    let app = resolve_no_plugins(raw, None).apps.remove("demo").unwrap();
+    got.push(("apps/demo.toml: ", "this app", said(&app.warnings)));
+    let launch = launched("[network]\nmode = \"allow\"\ndeny = [\"ads.test\"]\n");
+    got.push(("override: ", "this launch", said(&launch)));
+    for (from, whom, said) in &got {
+        let named = format!("do not apply to {whom}: `https://dl.example.com`");
+        assert!(
+            said.len() == 1 && said[0].starts_with(from) && said[0].contains(&named),
+            "{from}{whom}: {said:?}"
+        );
+    }
+
+    let own = "[network]\nmode = \"allow\"\n";
+    for (own, state) in [
+        (own.to_string(), TrustState::Untrusted),
+        (
+            format!("{own}[network.reserve.\"tcp://dl.example.com:443\"]\nby = [\"curl\"]\n"),
+            TrustState::Trusted,
+        ),
+        (
+            format!("{own}deny = [\"*.example.com\"]\n"),
+            TrustState::Trusted,
+        ),
+        ("network = \"none\"\n".to_string(), TrustState::Trusted),
+    ] {
+        let said = under(&own, state);
+        assert!(said.is_empty(), "{own}: {said:?}");
+    }
+    // A table with no `mode` amends the policy below, for a launch and over a profile, and keeps
+    // its reservations.
+    let amended = launched("[network]\nallow = [\"x.test\"]\n");
+    assert!(said(&amended).is_empty(), "{amended:?}");
+    let mut raw = RawConfig::default();
+    let profile = format!("cmd = \"demo\"\n{GLOBAL}");
+    let profile = schema::parse_app(profile.as_bytes()).unwrap();
+    raw.app.insert("demo".to_string(), profile);
+    let own = parse("[app.demo.network]\nallow = [\"x.test\"]\n");
+    let mut r = resolve_no_plugins(raw, Some((own, TrustState::Trusted)));
+    let app = r.apps.remove("demo").unwrap();
+    assert!(said(&app.warnings).is_empty(), "{:?}", app.warnings);
+    let Some(NetworkPolicy::Allowlist(policy)) = &app.network else {
+        panic!("the app keeps its filtering posture: {:?}", app.network);
+    };
+    let held = (policy.allow_rules().len(), policy.reserved().len());
+    assert_eq!(held, (3, 1));
+    let bare = launched("network = \"allow\"\n");
+    assert!(
+        said(&bare).is_empty() && bare.iter().any(|w| w.contains("2 allow, 1 reserve")),
+        "{bare:?}"
+    );
+}
+
 /// A `deny` rule the project drops is not named when the project's own `deny` still covers it,
 /// a wider rule included: declaring it again would change nothing. One its host is merely out of
 /// reach of is still named, under a project that denies by default, since a layer laid over it

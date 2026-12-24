@@ -915,7 +915,7 @@ fn by_change(was: &super::HeaderSecret, now: &super::HeaderSecret) -> Option<ByC
 /// The reservation of `policy` whose destination is `rule`'s, compared by host and port alone: an
 /// app's `default_methods` rewrites the method set of the `allow` rule a reservation added, never
 /// the destination, and a reservation covers its destination on every plane.
-fn reservation_of<'a>(policy: &'a EgressPolicy, rule: &Rule) -> Option<&'a Reservation> {
+pub(super) fn reservation_of<'a>(policy: &'a EgressPolicy, rule: &Rule) -> Option<&'a Reservation> {
     policy
         .reserved()
         .iter()

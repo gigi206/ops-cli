@@ -108,11 +108,10 @@ use secrets::{validate_header_shape, validate_host_secret, validate_secret_targe
 // Reached by the web console too, which says what a device entry gives.
 pub(crate) use validate::validate_device_path;
 use validate::{
-    amends_the_layer_below, deny_rules_replaced, override_replaced_deny_note, replaced_deny_note,
-    validate_contract, validate_distro, validate_forward, validate_gui, validate_home_scope,
-    validate_limits, validate_mise_engine, validate_network, validate_network_amending,
-    validate_nixpkgs, validate_notify, validate_open, validate_proc, validate_redact_min_len,
-    validate_service, validate_timezone,
+    amends_the_layer_below, replaced_deny_note, replaced_notes, validate_contract, validate_distro,
+    validate_forward, validate_gui, validate_home_scope, validate_limits, validate_mise_engine,
+    validate_network, validate_network_amending, validate_nixpkgs, validate_notify, validate_open,
+    validate_proc, validate_redact_min_len, validate_service, validate_timezone,
 };
 // Exercised by a cross-cutting config unit test (profile merge + the shared `raw_app` builders).
 #[cfg(test)]
@@ -1161,6 +1160,7 @@ impl Resolved {
             (had.allow_rules().len(), "allow"),
             (had.deny_rules().len(), "deny"),
             (had.mute_rules().len(), "mute"),
+            (had.reserved().len(), "reserve"),
         ];
         let named: Vec<String> = counts
             .iter()
@@ -1460,17 +1460,18 @@ impl Resolved {
             // mentioned. The refusals that follow then name hosts the app's own rules had covered,
             // which reads as a bug in the app rather than as the consequence of the flag just
             // typed. A replacement that brings its own rules is a deliberate swap, and names only
-            // the `deny` rules it leaves behind, as a config layer's does: each is a host the
-            // configuration closed and this launch may reach. The bare posture's count already
-            // says its `deny` went, so the rules are not named a second time there.
+            // the `deny` rules and the reservations it leaves behind, as a config layer's does:
+            // each closed a host this launch may reach. The bare posture's count already says they
+            // went, so they are not named a second time there.
             if let Some(note) = Self::bare_posture_drops_a_table(&self.network, &policy) {
                 self.warnings.push(note);
             } else {
-                let dropped = deny_rules_replaced(&self.network, &policy);
-                if !dropped.is_empty() {
-                    self.warnings
-                        .push(override_replaced_deny_note(OVERRIDE_SOURCE, &dropped));
-                }
+                self.warnings.extend(replaced_notes(
+                    &self.network,
+                    &policy,
+                    OVERRIDE_SOURCE,
+                    "this launch",
+                ));
             }
             self.network = Self::keep_shared_credential(&self.network, policy);
             self.network_origin = Provenance::Override;
@@ -2878,18 +2879,15 @@ fn resolve(
                         parent,
                     );
                     accepted = policy.is_some();
-                    // A project's posture drops the global `deny` rules it does not keep, and each
-                    // opens a host: named, see `replaced_deny_note`.
+                    // A project's posture drops the global `deny` rules and reservations it does
+                    // not keep, and each opens a host: named, see `replaced_deny_note`.
                     if let Some(policy) = &policy {
-                        let dropped = deny_rules_replaced(parent, policy);
-                        if !dropped.is_empty() {
-                            w.push(replaced_deny_note(
-                                PROJECT_CONFIG,
-                                "rules the layer below carried",
-                                "this project",
-                                &dropped,
-                            ));
-                        }
+                        w.extend(replaced_notes(
+                            parent,
+                            policy,
+                            PROJECT_CONFIG,
+                            "this project",
+                        ));
                     }
                     policy
                 },

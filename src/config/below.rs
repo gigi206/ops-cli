@@ -20,7 +20,10 @@ use toml_edit::{DocumentMut, Item};
 
 use super::apps::app_source;
 use super::load::{ConfigShape, config_shape, is_project_config_file, read_global};
-use super::validate::{deny_rules_replaced, replaced_deny_note, replaced_settings_note};
+use super::validate::{
+    deny_rules_replaced, replaced_deny_note, replaced_reserve_note, replaced_settings_note,
+    reservations_replaced,
+};
 use super::view::shell_word;
 use super::{
     NetworkPolicy, PROJECT_CONFIG, Provenance, Resolved, Source, load, load_as, load_scoped,
@@ -369,6 +372,8 @@ struct LeftBehind {
     settings: Vec<&'static str>,
     /// The `deny` rules below that no longer apply, as they render.
     deny: Vec<String>,
+    /// The destinations below no longer reserved for the programs they were, as they render.
+    reserve: Vec<String>,
 }
 
 impl LeftBehind {
@@ -393,6 +398,7 @@ impl LeftBehind {
             mode: (modeless && was != is).then_some((was, is)),
             settings,
             deny: deny_rules_replaced(below, laid),
+            reserve: reservations_replaced(below, laid),
         }
     }
 
@@ -401,6 +407,7 @@ impl LeftBehind {
         self.mode = self.mode.filter(|_| self.mode != before.mode);
         self.settings.retain(|key| !before.settings.contains(key));
         self.deny.retain(|rule| !before.deny.contains(rule));
+        self.reserve.retain(|rule| !before.reserve.contains(rule));
         self
     }
 
@@ -418,7 +425,11 @@ impl LeftBehind {
             (!self.settings.is_empty()).then(|| replaced_settings_note(source, &self.settings));
         let deny = (!self.deny.is_empty())
             .then(|| replaced_deny_note(source, "rules the layer below carried", whom, &self.deny));
-        mode.into_iter().chain(settings).chain(deny).collect()
+        let whose = "entries the layer below carried";
+        let reserve = (!self.reserve.is_empty())
+            .then(|| replaced_reserve_note(source, whose, whom, &self.reserve));
+        let rules = deny.into_iter().chain(reserve);
+        mode.into_iter().chain(settings).chain(rules).collect()
     }
 }
 

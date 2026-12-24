@@ -2800,9 +2800,10 @@ pub(super) struct BundleFold {
     refusals: BTreeMap<String, Vec<String>>,
     /// The egress entries a bundle carried that found no table to land in.
     lost_egress: BTreeMap<String, Vec<LostEgress>>,
-    /// The `deny` entries among them that a trusted project's posture replaced, set aside by
-    /// [`set_aside_replaced`]: named against the project rather than weighed against the profile.
-    replaced_deny: BTreeMap<String, Vec<String>>,
+    /// The `deny` and the `reserve` entries among them that a trusted project's posture replaced,
+    /// in that order, set aside by [`set_aside_replaced`]: named against the project rather than
+    /// weighed against the profile.
+    replaced: BTreeMap<String, (Vec<String>, Vec<String>)>,
 }
 
 /// The layer an app's `use` was folded in, which is where its `[network]` table would be written.
@@ -2821,9 +2822,9 @@ pub(super) enum FoldLayer {
 /// its own: the resolution rebuilds the app's network from it alone, and would drop the entries of
 /// a table the profile wrote as well. So the profile's shape is not what cost the bundle's entries,
 /// and a table written there, the fix a refusal or a note would name, changes nothing. The `deny`
-/// entries among them are set aside, to be named against the project as the rules a table of the
-/// profile loses are (`replaced_deny_note`); the rest only narrowed. A mode-less table amends the
-/// profile's policy instead ([`amends_the_layer_below`]), and those losses stand.
+/// and `reserve` entries among them are set aside, to be named against the project as the rules a
+/// table of the profile loses are (`replaced_deny_note`); the rest only narrowed. A mode-less table
+/// amends the profile's policy instead ([`amends_the_layer_below`]), and those losses stand.
 fn set_aside_replaced(fold: &mut BundleFold, project_apps: &BTreeMap<String, RawApp>) {
     for (name, app) in project_apps {
         let replaces = app
@@ -2837,12 +2838,10 @@ fn set_aside_replaced(fold: &mut BundleFold, project_apps: &BTreeMap<String, Raw
             .into_iter()
             .partition(|lost| matches!(lost.layer, FoldLayer::Profile));
         *lost = project;
-        let deny: Vec<String> = profile.into_iter().flat_map(|lost| lost.deny).collect();
-        if !deny.is_empty() {
-            fold.replaced_deny
-                .entry(name.clone())
-                .or_default()
-                .extend(deny);
+        for lost in profile {
+            let (deny, reserve) = fold.replaced.entry(name.clone()).or_default();
+            deny.extend(lost.deny);
+            reserve.extend(lost.reserve);
         }
     }
 }
@@ -2878,8 +2877,9 @@ struct LostEgress {
 ///
 /// What a trusted project's posture replaced is no longer weighed here: [`set_aside_replaced`] took
 /// it out, so the posture weighed is the one the app wrote, or one a mode-less table amended. The
-/// `deny` entries it set aside are named against the project instead, unless the app admits
-/// nothing, where no host they closed can be reached.
+/// `deny` and `reserve` entries it set aside are named against the project instead, but for those
+/// the project's posture closes itself and unless the app admits nothing, where no host they closed
+/// can be reached. An entry that names a group is not expanded here, so it is always named.
 fn settle_bundles(resolved: &mut Resolved, fold: BundleFold) {
     for (name, notes) in fold.notes {
         if let Some(app) = resolved.apps.get_mut(&name) {
@@ -2891,18 +2891,33 @@ fn settle_bundles(resolved: &mut Resolved, fold: BundleFold) {
             app.refusals.extend(refusals);
         }
     }
-    for (name, deny) in fold.replaced_deny {
+    for (name, (mut deny, mut reserve)) in fold.replaced {
         let Some(app) = resolved.apps.get_mut(&name) else {
             continue;
         };
         let network = app.network.as_ref().unwrap_or(&resolved.network);
-        if !matches!(network, NetworkPolicy::Isolated) {
-            app.warnings.push(replaced_deny_note(
-                &project_app_source(&name),
-                "entries of a bundle its profile uses",
-                "this app",
-                &deny,
-            ));
+        let closed = |entry: &String, slot: Slot| match (
+            network,
+            crate::allowlist::classify_in(entry, slot),
+        ) {
+            (NetworkPolicy::Isolated, _) => true,
+            (NetworkPolicy::Allowlist(policy), Ok(rule)) => {
+                let reserved = || super::grants::reservation_of(policy, &rule).is_some();
+                validate::denied_by(policy, &rule) || (slot == Slot::Reserve && reserved())
+            }
+            _ => false,
+        };
+        deny.retain(|entry| !closed(entry, Slot::Deny));
+        reserve.retain(|entry| !closed(entry, Slot::Reserve));
+        let source = project_app_source(&name);
+        let whose = "entries of a bundle its profile uses";
+        if !deny.is_empty() {
+            let note = replaced_deny_note(&source, whose, "this app", &deny);
+            app.warnings.push(note);
+        }
+        if !reserve.is_empty() {
+            let note = validate::replaced_reserve_note(&source, whose, "this app", &reserve);
+            app.warnings.push(note);
         }
     }
     for (name, lost) in fold.lost_egress {
@@ -4438,6 +4453,45 @@ mod tests {
             none.refusals,
             none.warnings
         );
+    }
+
+    /// A reservation of a bundle that a trusted project's posture replaced is named against the
+    /// project as a `deny` is. An entry of either kind the project closes itself still holds, and is
+    /// not named.
+    #[test]
+    fn what_a_project_posture_still_closes_of_a_bundle_is_not_named() {
+        let by = |program: &str| schema::RawReserve {
+            by: Some(vec![program.to_string()]),
+            rest: BTreeMap::new(),
+        };
+        let block = RawBundle {
+            deny: vec!["tracker.example.com".to_string()],
+            reserve: BTreeMap::from([("dl.example.com".to_string(), by("git"))]),
+            ..RawBundle::default()
+        };
+        let said = |own: &str| -> Vec<String> {
+            let project = format!("[app.demo.network]\nmode = \"allow\"\n{own}");
+            let app = settle_under("network = \"deny\"\n", &block, Some(&project));
+            assert!(app.refusals.is_empty(), "{:?}", app.refusals);
+            let of_bundle = |w: &String| w.contains("of a bundle its profile uses");
+            app.warnings.into_iter().filter(of_bundle).collect()
+        };
+        let both = said("");
+        assert!(
+            both.len() == 2
+                && both[0].contains(REPLACED_BUNDLE)
+                && both[1].starts_with(".sbx.toml [app.demo]: ")
+                && both[1].contains("`reserve` entries of a bundle")
+                && both[1].contains("`dl.example.com`"),
+            "{both:?}"
+        );
+        let kept = said("deny = [\"*.example.com\"]\n");
+        assert!(kept.is_empty(), "{kept:?}");
+        let reserved = said(
+            "deny = [\"tracker.example.com\"]\n\
+             [app.demo.network.reserve.\"dl.example.com\"]\nby = [\"curl\"]\n",
+        );
+        assert!(reserved.is_empty(), "{reserved:?}");
     }
 
     /// A `deny` rule the profile's own table carries is dropped by a trusted project's posture as a
