@@ -1033,9 +1033,9 @@ pub(super) const PAGES: &[Page] = &[
             \n\
             Read host-side over a socket under the data directory that is never bound into the\n\
             cage, so the agent can neither read the record of what it asked for nor amend it. The\n\
-            ring lives in the launcher's memory for the life of the session and is never written to\n\
-            disk. A session whose config grants no key has no broker, and is reported as such —\n\
-            distinct from a broker nothing has asked anything of.",
+            ring lives in the launcher's memory for the life of the session, and nothing is written\n\
+            to disk unless `[observe] record` is on. A session whose config grants no key has no\n\
+            broker, and is reported as such — distinct from a broker nothing has asked anything of.",
     },
     Page {
         path: &["secret"],
@@ -3576,7 +3576,7 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "-a, --app <name>",
-                "scope to the sessions of that app, not the whole project",
+                "only the sessions of that app; without it, every running session, whatever its project",
             ),
             (
                 "--host <h>",
@@ -3632,17 +3632,17 @@ pub(super) const PAGES: &[Page] = &[
             method, path, verdict, and the reason category. It is read from the same control sockets\n\
             `sbx net pending` uses, and `sbx net log` is an accepted alias.\n\
             \n\
-            LIVE-ONLY: the log lives in the running session's memory and is NEVER written to disk;\n\
-            once the session exits, nothing remains. It shows a session while it runs (watch it\n\
-            from another terminal), not after. Only a filtering posture (`deny`/`allow`/`ask`) has a\n\
-            proxy, so only those sessions have a log. Under `--follow`, a session that ends\n\
-            waits for the follow's next read, at most two seconds, before its log goes, so what\n\
-            arrived since the last read (often the status and traffic of the last exchange) is\n\
-            shown. A session that starts and ends between two polls is never read, and a follow\n\
-            whose next read would come later than that is not waited for. A session that takes\n\
-            the PID of one that ended between two polls shows as that one ending, then is read\n\
-            from the start of its log. A session the opening listing could not read is held to\n\
-            `-n` when a poll first reads it.\n\
+            LIVE-ONLY: the log lives in the running session's memory and goes with it. Nothing is\n\
+            written to disk unless `[observe] record` asked for it, and `sbx logs <id>` reads that\n\
+            record back. This verb shows a session while it runs (watch it from another terminal),\n\
+            not after. Only a filtering posture (`deny`/`allow`/`ask`) has a proxy, so only those\n\
+            sessions have a log. Under `--follow`, a session that ends waits for the follow's next\n\
+            read, at most two seconds, before its log goes, so what arrived since the last read\n\
+            (often the status and traffic of the last exchange) is shown. A session that starts and\n\
+            ends between two polls is never read, and a follow whose next read would come later than\n\
+            that is not waited for. A session that takes the PID of one that ended between two polls\n\
+            shows as that one ending, then is read from the start of its log. A session the opening\n\
+            listing could not read is held to `-n` when a poll first reads it.\n\
             \n\
             Verdicts are a superset of `sbx net stats`: allow, deny, blocked (a security/protocol\n\
             guard), and `error` — a request that was allowed but did not complete (DNS failure, an\n\
@@ -3650,15 +3650,16 @@ pub(super) const PAGES: &[Page] = &[
             stats counters, so the log's lines do not reconcile with `sbx net stats` totals.\n\
             \n\
             `--with-status` adds the upstream HTTP status (200/404/5xx) the server answered — for a\n\
-            completed L7 (inspected `https://`) request only; an L4 (`tcp://`) splice, a refusal, or\n\
-            an error shows `-` (no HTTP response to read). This is the server's answer to a delivered\n\
-            request, distinct from the egress verdict: an allowed request can still get a 404. Under\n\
-            `--follow --with-status`, an event whose response has not yet returned first appears with\n\
-            no status, then reappears once, carrying its status and tagged `update`, when the response\n\
-            lands (a live `tail` cannot un-print a line, so the status arrives as a follow-up); the\n\
-            one-shot listing shows each event's status directly. Under `--json`, each object carries\n\
-            `seq`, the event's number in its session, and under `--follow` also `update`, true on an\n\
-            event shown again: leaving those out counts each request once.\n\
+            completed L7 (inspected `https://` or `http://`) request only; an L4 (`tcp://`) splice,\n\
+            a refusal, or an error shows `-` (no HTTP response to read). This is the server's answer\n\
+            to a delivered request, distinct from the egress verdict: an allowed request can still\n\
+            get a 404. Under `--follow --with-status`, an event whose response has not yet returned\n\
+            first appears with no status, then reappears once, carrying its status and tagged\n\
+            `update`, when the response lands (a live `tail` cannot un-print a line, so the status\n\
+            arrives as a follow-up); the one-shot listing shows each event's status directly. Under\n\
+            `--json`, each object carries `seq`, the event's number in its session, and under\n\
+            `--follow` also `update`, true on an event shown again: leaving those out counts each\n\
+            request once.\n\
             \n\
             A WebSocket is flagged `ws` on its line (it opens with a `101` status, which only an\n\
             upgrade produces) — shown even without `--with-status`, since a long-lived bidirectional\n\
@@ -3714,9 +3715,9 @@ pub(super) const PAGES: &[Page] = &[
             per exchange count, and by a total byte budget past which the OLDEST captures are\n\
             dropped — the drop is reported, and a body that was cut is marked, never trimmed in\n\
             silence (at its cap, or because the exchange was filed while more was still arriving —\n\
-            a prefix is never shown as if it were whole). Like the log itself it lives only in the\n\
-            running session\'s memory: never written to disk, never bound into the cage, gone when\n\
-            the session exits.\n\
+            a prefix is never shown as if it were whole). Unlike the log, which `[observe] record`\n\
+            can keep, it lives only in the running session\'s memory: never written to disk, never\n\
+            bound into the cage, gone when the session exits.\n\
             \n\
             `--follow` prints the current listing, then appends new events as they happen (a\n\
             `tail -f`) until Ctrl-C, polling every `--interval` seconds (default 1). If the ring\n\
@@ -3734,7 +3735,7 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "-a, --app <name>",
-                "scope to the sessions of that app, not the whole project",
+                "only the sessions of that app; without it, every running session, whatever its project",
             ),
             (
                 "-i, --interval <secs>",
