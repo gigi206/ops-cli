@@ -100,9 +100,10 @@ security-relevant fields apply at all, keyed to a hash of the whole file.
 
 **The spec is the only description of exposure.** Everything the cage will see is declared
 in one place, and the translation to a bubblewrap argument list adds no exposure of its
-own. The mandatory hardening (every namespace, dropped capabilities, a cleared environment,
-a fresh session) is emitted unconditionally rather than stored as a toggle, so an
-unhardened cage is not a thing that can be described. A security review therefore has a
+own. The mandatory hardening (every namespace but the network's, dropped capabilities, a cleared
+environment, a fresh session) is emitted unconditionally rather than stored as a toggle, so an
+unhardened cage is not a thing that can be described. The network namespace follows the posture:
+only `shared` goes without one. A security review therefore has a
 single surface to read.
 
 **The environment never travels in the argument list.** A process's arguments are
@@ -121,7 +122,7 @@ absent. What a launch assembles on that empty base:
 | `/nix` | this project's own store, seeded from the shared one | yes |
 | the project | bound at its real host path, so paths in output still mean something | yes |
 | `$HOME` | the project's runtime home, or an [app's isolated home](../apps/home) | yes |
-| a synthetic `/etc` | hosts, passwd, machine-id, locale, time zone, CA bundle | no |
+| a synthetic `/etc` | hosts, passwd, machine-id, locale, time zone, CA bundle, and the host's own `resolv.conf` when no [capture tap](../configuration/network#clients-that-ignore-the-proxy-variables) answers DNS | no |
 | `/dev` | a minimal device tree, never the host's, plus any [granted device](../configuration/devices) | mixed |
 | the sbx furniture | what the postures call for: the session CA, the [in-cage contract](../reference/environment-variables), the task client, the exec shim | no |
 
@@ -185,8 +186,9 @@ and a bare one would let a stranger masquerade as a live session.
 ## Provisioning
 
 A project names its tools by backend, and the backend decides *where* the work happens.
-Anything built from source or fetched from upstream is done host-side, before the agent
-exists; what the agent equips for itself lands in the copy of the store that is its own.
+A `nix:`, `flake:` or prebuilt package is built or fetched host-side, before the agent exists. A
+`mise:` tool and an inline flake are fetched and built inside the cage, under its egress policy,
+into the copy of the store and the home that are its own.
 
 ```mermaid
 flowchart LR
@@ -512,9 +514,10 @@ Of the secret sources in the project, a `sops` file is decrypted only as the byt
 | `src/sandbox/attach.rs` | the environment and `/proc` entries of the process it joins | `sbx session attach` |
 | `src/cli/session.rs`, `src/sandbox/launch/detach.rs`, `src/web/output.rs` | a detached session's log, for the lines that head each run, and in the console for the escape sequences it takes out | `sbx session logs`, `sbx web` |
 | `src/web/runs.rs`, `src/web/output.rs`, `src/web/told.rs` | what the `sbx` commands run from the console say, the output of the steps they run in a cage included, shown as text and, for a launch, searched for the session it announces | `sbx web` |
+| `src/sandbox/caller.rs` | the command lines, socket tables and executables of the cage's processes, to name the program behind a connection | a secret with `by`, or `[network.reserve]` |
 | `src/cli/proc.rs`, `src/observe.rs` | the command lines of the cage's processes | `sbx proc ls`, `sbx proc live` |
 | `src/sandbox/inspect.rs`, `src/cli/app.rs`, `src/sandbox/projects.rs` | the app homes and install pools, their tools and their entries | `sbx app show`, `sbx app list`, `sbx projects show`, `sbx web` |
-| `src/web/http.rs`, `auth.rs`, `src/sandbox/proxy/wire.rs` | the requests that reach its loopback port, which a cage on `network = "shared"` can make too: past the head and the size of the body, nothing is read of one that carries no session | `sbx web` |
+| `src/web/http.rs`, `auth.rs`, `src/sandbox/proxy/wire.rs` | the requests that reach its loopback port, which a cage on `network = "shared"` can make too: the head is parsed and the body received, up to 4 MiB, and without a session the only body parsed is the JSON that carries a link's ticket | `sbx web` |
 | `src/web/live.rs`, `src/web/always.rs`, `src/web/journal.rs`, `src/sandbox/control/`, `src/sandbox/proc_control.rs` | the requests and the programs a session has parked and the events its feeds hold, whose hosts, paths and names the cage chose, and the command lines of its processes | `sbx web`, `sbx net pending`, `sbx proc pending` |
 
 ### In what reads an earlier session's work
@@ -542,7 +545,8 @@ A cage writes the project, its store, its home and its pools, and a later comman
 
 Three host programs run on what a cage wrote: the host's `git`, asked only for configuration
 values; `nix-store`, over the project's store once its state has been checked to be what sbx
-made; and `sops`, over a private copy of the bytes `sbx trust` approved.
+made; and `sops`, over a private copy of the bytes `sbx trust` approved. On WSL, `powershell.exe`
+is handed the text of a notification as well.
 
 ### Outside it, in cages of their own
 
@@ -588,7 +592,7 @@ still start a line of plain text.
 | how much it may consume | the [`[limits]`](../configuration/limits) table, over built-in defaults | a cgroup scope, best-effort |
 | where the agent may connect | the egress policy | the caged proxy for the cage's own traffic, then the supervisor, which judges the host and port again and checks the address before it dials; the same policy admits a [`tcp://` broker](../configuration/broker#the-honest-limits), which it does not inspect |
 | which credential goes where | a host-scoped secret entry | the proxy, on the wire |
-| where a secret's value comes from | a scheme, built-in or plugin | a host-side resolver cage |
+| where a secret's value comes from | a scheme, built-in or plugin | the sbx process for `env`, `file` and `sops`, a host-side cage for a plugin |
 | what a plugin may touch | its signed manifest, plus your own answer | the resolver's cage |
 | what a task may run | the declared command | an ephemeral sibling cage |
 | whether you hear about a refusal | the [`[notify]`](../configuration/notify) policy | the host desktop, or stderr |
