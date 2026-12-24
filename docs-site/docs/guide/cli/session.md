@@ -348,8 +348,9 @@ sbx session stop 12345                       # SIGTERM, then SIGKILL after 10s
 Two things worth separating: `logs` reads what the agent *printed* (plus [the two lines sbx
 writes itself](#the-two-lines-sbx-writes-itself)), which survives on disk for a detached
 session; `fs`/`proc`/`net logs` read what it *did*, which lives in the supervisor's memory
-and is gone when the session exits. If a run needs a durable record of its actions, pipe the
-`--json` feed to a file while it runs.
+and is gone when the session exits, unless [`[observe] record`](../configuration/observe) keeps
+it on disk. If a run needs a durable record of its actions, set that before the launch, or pipe
+the `--json` feed to a file while it runs.
 
 Ending everything at once, for instance before a machine goes to sleep:
 

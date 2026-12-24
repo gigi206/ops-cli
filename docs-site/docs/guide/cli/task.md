@@ -555,4 +555,5 @@ Name an operation to see only its invocations, or an invocation id to see just t
 
 Neither the command nor any parameter value is recorded: the command is fixed by the declaration, and
 a value can carry a secret. The log is in-RAM, bounded (512 invocations, and it says how many older
-ones fell out), and dies with the session.
+ones fell out), and dies with the session, unless [`[observe] record`](../configuration/observe)
+keeps it on disk, where [`sbx logs <id>`](logs) reads it once the session is over.

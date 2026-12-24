@@ -312,9 +312,10 @@ lean on it:
 - it does **not** report writes under `.git`, `node_modules`, `target` or `.venv`, which
   are filtered as build and vendor churn. A git hook, the sharpest form of this vector, is
   precisely what it does not show;
-- it lives in the supervisor's memory for the session's lifetime and nothing survives the
-  session. It is a live account, not an audit trail; redirect `--json` to a file to keep
-  one.
+- it lives in the supervisor's memory and dies with the session, unless
+  [`[observe] record = true`](../configuration/observe) keeps it on disk as well. It is a live
+  account, not an audit trail: a session launched without `record` leaves one only if you
+  redirect `--json` to a file while it runs.
 
 **`sbx` itself runs nothing it finds in the project.** The programs `sbx` runs on the host
 (bubblewrap, nix, `git`, `systemd-run`, the `ssh-askpass` that approves a signature) are found
