@@ -383,7 +383,7 @@ impl Expanded {
 }
 
 /// The two staged sources every mask in a cage is bound from.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Decoys {
     /// An empty, mode-000 regular file: bound over a denied file, it keeps the name in a listing
     /// and answers `EACCES` on open. Mode 000 rather than an empty readable file because "there is

@@ -916,13 +916,21 @@ fn trust_marker(state: &Path) -> PathBuf {
 /// `sbx run -- sh -c <script> sh <args…>` from `cwd`, with sbx's data, state and config homes at
 /// the given paths, in that order. The script reads each argument as `$1`, `$2`…, so a path reaches
 /// it as one word the shell never parses, whatever characters it holds.
-fn sh_with_roots(
+fn sh_with_roots(cwd: &Path, roots: [&Path; 3], script: &str, args: &[&Path]) -> Output {
+    sh_command(cwd, roots, script, args)
+        .output()
+        .expect("spawn sbx run")
+}
+
+/// The command [`sh_with_roots`] runs, for a launch that needs more of its environment set.
+fn sh_command(
     cwd: &Path,
     [data, state, config]: [&Path; 3],
     script: &str,
     args: &[&Path],
-) -> Output {
-    sbx()
+) -> Command {
+    let mut command = sbx();
+    command
         .arg("run")
         .arg("--")
         .arg("sh")
@@ -933,9 +941,8 @@ fn sh_with_roots(
         .current_dir(cwd)
         .env("XDG_DATA_HOME", data)
         .env("XDG_STATE_HOME", state)
-        .env("XDG_CONFIG_HOME", config)
-        .output()
-        .expect("spawn sbx run")
+        .env("XDG_CONFIG_HOME", config);
+    command
 }
 
 /// Whether this host can sandbox at all, asked with sbx's data home at `data` and none of its roots
@@ -1053,6 +1060,79 @@ echo "T:$(ls -A "$H/{s}/sbx/trusted" | wc -l)"
         "REAL",
         "the pinned trust marker was altered or moved aside — the control plane was substituted"
     );
+}
+
+/// Once a storage volume is adopted, sbx's data is read from its mount point, while the pointer
+/// that names the volume stays in the default data directory and the image that holds everything
+/// stays a file of the host. A cage that holds the home reaches neither: not the image the pointer
+/// names, wherever it is, nor one left beside the data directory, which `sbx storage use` would
+/// adopt.
+///
+/// `SBX_DATA_DIR` stands in for the mount point, since a test mounts no volume: sbx reads its data
+/// from it, and the pointer and the images are where an adopted volume leaves them.
+#[test]
+fn a_storage_volume_stays_out_of_reach_of_a_cage_that_holds_the_home() {
+    let (_home, h) = control_plane_home("cpv");
+    let [share, state, config] = [DATA_REL, STATE_REL, CONFIG_REL].map(|rel| h.join(rel));
+    let project = h.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mount = TmpDir::prefixed("r", "cpvm");
+    let pointer = share.join("sbx/storage.toml");
+    let (named, beside) = (h.join("vol/my.btrfs"), share.join("sbx-storage.btrfs"));
+    for file in [&pointer, &named] {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    }
+    let recorded = format!("image = \"{}\"\n", named.display());
+    std::fs::write(&pointer, &recorded).unwrap();
+    for image in [&named, &beside] {
+        std::fs::write(image, b"VOLUME").unwrap();
+    }
+    probe_or_skip!(
+        "storage volume under a home bind",
+        probe_without_pins(&project, mount.path())
+    );
+
+    // For each image: read, written, moved, removed. Then the pointer, read and moved with its
+    // directory, and last a file of the user's own beside them.
+    let script = r#"P=$1; shift
+for i in "$@"; do
+  echo "R:$(cat "$i" 2>/dev/null || echo CLOSED)"
+  echo "W:$( (echo x > "$i") 2>/dev/null && echo BAD || echo REFUSED)"
+  echo "M:$(mv "$i" "$i.bak" 2>/dev/null && echo BAD || echo HELD)"
+  echo "X:$(rm -f "$i" 2>/dev/null && echo BAD || echo HELD)"
+done
+echo "p:$(cat "$P" 2>/dev/null || echo CLOSED)"
+echo "d:$(mv "${P%/*}" "${P%/*}.bak" 2>/dev/null && echo BAD || echo HELD)"
+echo "o:$(touch "${P%/*/*}/own" 2>/dev/null && echo OK || echo FAIL)"
+"#;
+    let closed = "R:CLOSED\nW:REFUSED\nM:HELD\nX:HELD\n";
+    for (shape, bind, cwd, own) in [
+        ("a read-write bind of the home", Some("rw"), &project, "OK"),
+        ("a read-only bind of the home", Some("ro"), &project, "FAIL"),
+        ("a launch from the home", None, &h, "OK"),
+    ] {
+        let binds: Vec<(&Path, &str)> = bind.iter().map(|mode| (h.as_path(), *mode)).collect();
+        global_binds(&config, &binds);
+        let out = sh_command(
+            cwd,
+            [&share, &state, &config],
+            script,
+            &[&pointer, &named, &beside],
+        )
+        .env("SBX_DATA_DIR", mount.path().join("sbx"))
+        .output()
+        .expect("spawn sbx run");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("{closed}{closed}p:CLOSED\nd:HELD\no:{own}\n"),
+            "{shape}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for image in [&named, &beside] {
+            assert_eq!(std::fs::read(image).unwrap(), b"VOLUME", "{shape}");
+        }
+        assert_eq!(std::fs::read_to_string(&pointer).unwrap(), recorded);
+    }
 }
 
 /// A project beside the trust store, under a read-write bind of the home, has a directory above it

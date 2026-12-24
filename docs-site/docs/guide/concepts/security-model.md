@@ -121,7 +121,14 @@ handled fail-closed and warned about; see [`binds`](../configuration/binds).)
 
 ## The control plane is pinned
 
-`sbx`'s own state, its data, trust, and config directories, all under your `$HOME`: is protected even inside a broad read-write bind. On a Lima guest on a Mac it also takes in the two directories the template mounts from the Mac (`/mnt/sbx-mac/theme`, `/mnt/sbx-mac/notify`), wherever they are mounted: a cage that could write the notes directory could leave a link there for `sbx` to follow outside it.
+`sbx`'s own state, its data, trust, and config directories, all under your `$HOME` by default, is protected even inside a broad read-write bind.
+
+A [storage volume](../cli/storage) moves the data directory to its mount point. What stands behind the
+volume is then protected too: the default data directory, whose `storage.toml` says which image
+every command mounts, and the image itself, wherever it is. An image beside the default data
+directory is protected before it is adopted as well.
+
+On a Lima guest on a Mac it also takes in the two directories the template mounts from the Mac (`/mnt/sbx-mac/theme`, `/mnt/sbx-mac/notify`), wherever they are mounted: a cage that could write the notes directory could leave a link there for `sbx` to follow outside it.
 
 - A read-write bind aimed **at or inside** one of `sbx`'s directories is forced
   read-only, with a warning.
@@ -130,7 +137,8 @@ handled fail-closed and warned about; see [`binds`](../configuration/binds).)
   place and shown empty**, so the rest of the tree is writable while the agent still
   cannot alter what `sbx` runs or trusts, nor reach what those directories hold: the
   control sockets of every running session, the other projects' homes, the trust
-  markers. Launching from your home (`cd ~ && sbx run`) is this case.
+  markers. A volume's image is a file, and shows as one that cannot be opened.
+  Launching from your home (`cd ~ && sbx run`) is this case.
 - A **read-only** bind that contains them (e.g. a read-only bind of your whole home,
   for your dotfiles) shows each of `sbx`'s roots empty the same way. Nothing under
   it can be renamed, so the roots are the only paths pinned. A read-write directory

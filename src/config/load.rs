@@ -509,19 +509,29 @@ pub(super) fn place_bind(binds: &mut Vec<Bind>, bind: Bind) {
 /// host-side too), the trust-marker store (a forged marker would approve another project's config),
 /// the global-config directory (trusted by location), and, on a Lima guest on a Mac, the channel
 /// directories the template mounts from the Mac (sbx writes into the notes one outside any cage, see
-/// [`crate::sandbox::lima_mac::mounted_channels`]). Resolved from the environment like every other
-/// sbx path; a component whose base does not resolve, or a channel that is not mounted, is simply
-/// omitted.
+/// [`crate::sandbox::lima_mac::mounted_channels`]). Where the data directory can be a storage
+/// volume, what stands behind the volume counts too ([`storage_volume_roots`]). Resolved from the
+/// environment like every other sbx path; a component whose base does not resolve, a channel that
+/// is not mounted, or an image that is not there is simply omitted.
+///
+/// Every root is a directory but a volume's image, which is a regular file.
 pub(crate) fn sbx_control_plane_roots() -> Vec<PathBuf> {
-    control_plane_roots_with(&std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default())
+    control_plane_roots_with(
+        &std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(),
+        crate::store::Layout::default_data_dir().as_deref(),
+    )
 }
 
 /// [`sbx_control_plane_roots`], with the host's mount table given as the text of
-/// `/proc/self/mountinfo`, so that which channels count is testable on a host that mounts none.
-fn control_plane_roots_with(mountinfo: &str) -> Vec<PathBuf> {
+/// `/proc/self/mountinfo`, so that which channels count is testable on a host that mounts none, and
+/// the default data directory, so that a storage volume's are on a host that adopted one or not.
+fn control_plane_roots_with(mountinfo: &str, default_data_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(layout) = crate::store::Layout::from_env() {
         roots.push(layout.data_dir().to_path_buf());
+    }
+    if let Some(dir) = default_data_dir {
+        roots.extend(storage_volume_roots(dir));
     }
     if let Some(trusted) = trust::default_store_dir() {
         roots.push(trusted);
@@ -542,9 +552,34 @@ fn control_plane_roots_with(mountinfo: &str) -> Vec<PathBuf> {
     // matches neither containment test: `control_plane_mode` would leave a read-write bind over it
     // alone and `control_plane_pins` would emit no pin, handing the cage a writable, unpinned trust
     // store to plant a marker in.
+    let mut seen = std::collections::BTreeSet::new();
     roots
         .into_iter()
         .map(|r| trust::canonicalize_existing_prefix(&r))
+        // Without a volume, the default data directory is the data directory.
+        .filter(|r| seen.insert(r.clone()))
+        .collect()
+}
+
+/// The control-plane roots of the storage volume `default_data_dir` may name: that directory, and
+/// the images that are there, the one its pointer names and the one beside it.
+///
+/// With a volume adopted, sbx's data directory is the volume's mount point, and neither of the two
+/// is inside it. The pointer in the default directory decides which image every later command
+/// mounts, and the image is the whole data directory, byte for byte: the engines the host runs, and
+/// every app's home. The image beside the directory counts without a pointer, since
+/// `sbx storage use` adopts it as it is.
+///
+/// Only read here, never mounted. An image that is not a regular file is left out: a missing one
+/// has nothing to hold, and a pin laid at its path would be what `sbx storage init` finds there. A
+/// pointer that cannot be read names no image, and its directory is a root all the same.
+fn storage_volume_roots(default_data_dir: &Path) -> Vec<PathBuf> {
+    let named = crate::storage::read_pointer(default_data_dir)
+        .ok()
+        .flatten();
+    let beside = default_data_dir.parent().map(crate::storage::default_image);
+    std::iter::once(default_data_dir.to_path_buf())
+        .chain(named.into_iter().chain(beside).filter(|i| i.is_file()))
         .collect()
 }
 
@@ -5469,17 +5504,19 @@ mod tests {
         let link = tmp.path().join("state");
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
-        // The state base is the one under test. The other two are pinned only to keep the root set
-        // out of the environment the suite happens to run in: both are elsewhere, and neither is
-        // created or read here. The data base is named explicitly (rather than derived from a home)
+        // The state base is the one under test. The others are pinned only to keep the root set out
+        // of the environment the suite happens to run in: all are elsewhere, and none is created or
+        // read here. The data directory is named explicitly (rather than derived from a home)
         // because an explicit one is also what stops the layout from following a volume pointer,
         // which would mount a filesystem from inside a unit test; it is short by construction, so
-        // the socket-path bound on that variable cannot refuse it either.
+        // the socket-path bound on that variable cannot refuse it either. The data home is where
+        // that pointer would be looked for.
         let _lock = crate::testutil::env_lock();
         let _state_home = crate::testutil::EnvVar::set("XDG_STATE_HOME", &link);
         let _data_dir = crate::testutil::EnvVar::set("SBX_DATA_DIR", "/sbx-roots-fixture/data");
         let _config_home =
             crate::testutil::EnvVar::set("XDG_CONFIG_HOME", "/sbx-roots-fixture/cfg");
+        let _data_home = crate::testutil::EnvVar::set("XDG_DATA_HOME", "/sbx-roots-fixture/share");
 
         let resolved = real
             .canonicalize()
@@ -5613,7 +5650,7 @@ mod tests {
 42 24 0:38 / /mnt/sbx-mac/theme ro,relatime shared:21 - virtiofs lima-1 ro
 43 24 0:39 / /mnt/sbx-mac/notify rw,relatime shared:22 - virtiofs lima-2 rw
 ";
-        let roots = control_plane_roots_with(mountinfo);
+        let roots = control_plane_roots_with(mountinfo, None);
         for channel in [
             crate::sandbox::lima_mac::THEME_MOUNT,
             crate::sandbox::lima_mac::NOTIFY_MOUNT,
@@ -5624,7 +5661,7 @@ mod tests {
             );
         }
         assert!(
-            !control_plane_roots_with("")
+            !control_plane_roots_with("", None)
                 .iter()
                 .any(|r| r.starts_with("/mnt/sbx-mac")),
             "a channel that is not mounted is no root"
@@ -5651,6 +5688,66 @@ mod tests {
             ),
             "a read-write bind of the notes directory itself is forced read-only"
         );
+    }
+
+    /// With a storage volume adopted, sbx reads its data from the mount point, and the pointer and
+    /// the image stay where they were: both are roots, whatever the data directory is, so a bind
+    /// that holds them has them pinned and one at the image is read-only.
+    #[test]
+    fn what_stands_behind_a_storage_volume_is_control_plane() {
+        let tmp = TmpDir::new();
+        let home = tmp.path().canonicalize().unwrap();
+        let share = home.join("share");
+        let dir = share.join("sbx");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (named, beside) = (home.join("vol/my.btrfs"), share.join("sbx-storage.btrfs"));
+        let point_at = |text: &str| std::fs::write(dir.join(crate::storage::POINTER), text);
+        let roots = || storage_volume_roots(&dir);
+
+        // Nothing adopted and no image: the directory alone, and nothing made of the rest.
+        assert_eq!(roots(), std::slice::from_ref(&dir));
+        point_at(&format!("image = \"{}\"\n", named.display())).unwrap();
+        assert_eq!(
+            roots(),
+            std::slice::from_ref(&dir),
+            "an image that is not there"
+        );
+        std::fs::create_dir_all(&named).unwrap();
+        assert_eq!(
+            roots(),
+            std::slice::from_ref(&dir),
+            "a directory is no image"
+        );
+        std::fs::remove_dir(&named).unwrap();
+
+        std::fs::write(&named, b"").unwrap();
+        assert_eq!(roots(), [dir.clone(), named.clone()]);
+        std::fs::write(&beside, b"").unwrap();
+        assert_eq!(roots(), [dir.clone(), named.clone(), beside.clone()]);
+        point_at("image = relative\n").unwrap();
+        assert_eq!(roots(), [dir.clone(), beside.clone()], "no image is named");
+
+        // The usual volume, named by the pointer and beside the directory: one root, not two.
+        point_at(&format!("image = \"{}\"\n", beside.display())).unwrap();
+        let all = control_plane_roots_with("", Some(&dir));
+        for root in [&dir, &beside] {
+            assert_eq!(all.iter().filter(|r| *r == root).count(), 1, "{all:?}");
+        }
+
+        let mut warnings = Vec::new();
+        assert!(!control_plane_mode(&beside, true, &all, &mut warnings));
+        for writable in [true, false] {
+            let bind = Bind {
+                path: home.clone(),
+                writable,
+            };
+            let pinned: Vec<PathBuf> = control_plane_pins_for(&[bind], &all)
+                .into_iter()
+                .filter(|pin| !pin.writable && pin.path.starts_with(&home))
+                .map(|pin| pin.path)
+                .collect();
+            assert_eq!(pinned, [dir.clone(), beside.clone()], "rw: {writable}");
+        }
     }
 
     #[test]

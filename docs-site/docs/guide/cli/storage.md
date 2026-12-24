@@ -192,6 +192,10 @@ on the volume sbx uses, and on the image beside the data directory while it uses
 The image is owner-only, as the directories `init` creates on the way to it are: it is the whole
 data directory, readable byte for byte by anyone who can read it. One that other accounts can
 read is narrowed to owner-only the next time sbx uses it, and sbx says so.
+An agent does not reach it either: a bind or a project that contains it shows it as a file that
+cannot be opened, as it shows sbx's directories empty. A bind of the image itself shows it,
+read-only. See
+[Security model](../concepts/security-model#the-control-plane-is-pinned).
 `init` formats the volume in a directory it creates beside the image under the same name,
 `x.seed` for `x.btrfs`, and the image gets its own name once it is formatted: an `init` interrupted
 on the way leaves that directory, and no image. A directory already at that name is refused rather

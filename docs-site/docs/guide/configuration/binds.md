@@ -218,7 +218,12 @@ launch from the real path, and use it on the host.
 
 ## The control plane is protected
 
-`sbx`'s own state, its data, trust, and config directories, all under your `$HOME`: is protected regardless of what a bind requests. On a Lima guest on a Mac, the two directories the template mounts from the Mac, `/mnt/sbx-mac/theme` and `/mnt/sbx-mac/notify`, are part of it wherever they are mounted: `sbx` writes notification notes into the second outside any cage.
+`sbx`'s own state, its data, trust, and config directories, all under your `$HOME` by default, is protected regardless of what a bind requests.
+
+With a [storage volume](../cli/storage), that takes in the volume's image and the default data
+directory, whose `storage.toml` names it.
+
+On a Lima guest on a Mac, the two directories the template mounts from the Mac, `/mnt/sbx-mac/theme` and `/mnt/sbx-mac/notify`, are part of it wherever they are mounted: `sbx` writes notification notes into the second outside any cage.
 
 - A read-write bind aimed **at or inside** one of `sbx`'s directories is **forced
   read-only**, with a warning.
