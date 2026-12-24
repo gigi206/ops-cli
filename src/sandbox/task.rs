@@ -2125,6 +2125,18 @@ fn push_sbx_owned_env(
     }
 }
 
+/// The names [`push_sbx_owned_env`] sets for a task that declares `packages` (`pool`) or `output`,
+/// which a declaration is refused for giving to `env` or `env_allow`: the value would be dropped.
+/// The names mise is given for a project whose path it cannot be told are left out, since they are
+/// set for such a project alone.
+pub(crate) fn sbx_owned_env_names(pool: bool, output: bool) -> BTreeSet<String> {
+    let mut env = Vec::new();
+    let dirs: &[PathBuf] = &[];
+    let project = Path::new("/project");
+    push_sbx_owned_env(&mut env, "", pool.then_some(dirs), project, output);
+    env.into_iter().map(|(name, _)| name).collect()
+}
+
 /// Put `dirs` at the front of the environment's `PATH`, preserving the rest. Upserts, so a `PATH`
 /// the base environment did not carry is created rather than silently dropped.
 fn prepend_path(env: &mut Vec<(String, String)>, dirs: &[PathBuf]) {

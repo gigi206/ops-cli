@@ -319,7 +319,18 @@ pub(super) fn own_faults<'a>(name: &str, raw: &'a RawTask) -> Vec<(Vec<&'a str>,
     for (key, var) in plain.clone() {
         faults.extend(validate_env_name(var).err().map(|why| (key, why)));
     }
-    for var in &raw.env_allow {
+    // A name sbx sets in the task's cage, over whatever is written here: refused rather than read
+    // and dropped. `PATH` and `HOME` are among them and already refused above.
+    let owned = crate::sandbox::task::sbx_owned_env_names(!raw.packages.is_empty(), raw.output);
+    let is_owned = |var: &str| owned.contains(var) && validate_env_name(var).is_ok();
+    for (key, var) in plain.clone().filter(|(_, var)| is_owned(var)) {
+        let why = format!(
+            "`{var}` is a name sbx sets in this task's cage itself, so a value given to it here \
+             would never reach the command"
+        );
+        faults.push((key, why));
+    }
+    for var in raw.env_allow.iter().filter(|var| !is_owned(var)) {
         let why = validate_caller_env_name(var).err();
         faults.extend(why.map(|why| (vec!["env_allow"], why)));
     }
@@ -1011,7 +1022,11 @@ fn compile_bound(
             // Built in the form [`check_value`] compiles, so anything the anchoring makes
             // unbuildable is reported here rather than at a live call. The bound keeps the author's
             // own source: it is what a task's contract renders, and what a reader has to recognise.
-            regex::Regex::new(&anchored(pattern))
+            // Built alone first: `a)|(?:b` is no pattern, yet closes the group the anchoring puts
+            // it in and opens another, and what results compiles with neither branch anchored
+            // whole.
+            regex::Regex::new(pattern)
+                .and_then(|_| regex::Regex::new(&anchored(pattern)))
                 .map_err(|e| format!("parameter `{name}` has an invalid `match` regex: {e}"))?;
             Ok(ParamBound::Pattern(pattern.to_string()))
         }
@@ -1111,6 +1126,13 @@ fn check_placeholders_declared(
                     );
                 }
                 continue;
+            }
+            if !declared.contains(name) && !is_param_name(name) {
+                return Err(format!(
+                    "`cmd` uses `{{{name}}}`, which cannot name a parameter — braces in `cmd` hold \
+                     a parameter's name and have no escape, so a program text that carries braces \
+                     of its own goes in a script the `cmd` runs"
+                ));
             }
             if !declared.contains(name) {
                 return Err(format!(
@@ -1863,6 +1885,58 @@ mod tests {
         );
         let e = validate(unused).unwrap_err();
         assert!(e.contains("never used"), "{e}");
+    }
+
+    /// Braces that hold what no parameter can be called are a program's own text, and the refusal
+    /// says what to do with it: naming a parameter to declare leads nowhere.
+    #[test]
+    fn braces_that_name_no_parameter_are_said_to_have_no_escape() {
+        for literal in ["{print $1}", "{\"a\": 1}", "{{.Name}}"] {
+            let mut raw = raw_task();
+            raw.cmd.push(literal.to_string());
+            let e = validate(raw).unwrap_err();
+            assert!(e.contains("have no escape"), "{literal}: {e}");
+        }
+    }
+
+    /// A pattern that is one only inside the group the anchoring adds is refused: it closes that
+    /// group and opens another, and each half is then anchored at one end alone.
+    #[test]
+    fn a_pattern_that_compiles_only_once_anchored_is_refused() {
+        let mut raw = raw_task();
+        raw.params = BTreeMap::from([(
+            "sql".to_string(),
+            RawTaskParam::Pattern("a)|(?:b".to_string()),
+        )]);
+        let e = validate(raw).unwrap_err();
+        assert!(e.contains("invalid `match` regex"), "{e}");
+    }
+
+    /// A name sbx sets in the task's cage is refused in `env` and in `env_allow`, since the value
+    /// would be dropped: those every task has, and those `output` and `packages` bring, which a
+    /// task without them may give as any other.
+    #[test]
+    fn a_name_sbx_sets_in_the_cage_is_refused_rather_than_dropped() {
+        let refused = |var: &str, output: bool, pool: bool| {
+            let mut fixed = raw_task();
+            fixed.output = output;
+            if pool {
+                fixed.packages = vec!["mise:jq".to_string()];
+            }
+            let mut allowed = fixed.clone();
+            fixed.env.insert(var.to_string(), "value".to_string());
+            allowed.env_allow = vec![var.to_string()];
+            [fixed, allowed].map(|raw| {
+                validate(raw).is_err_and(|e| e.contains("a name sbx sets in this task's cage"))
+            })
+        };
+        for var in ["XDG_CACHE_HOME", "SBX_TASK", "MISE_IGNORED_CONFIG_PATHS"] {
+            assert_eq!(refused(var, false, false), [true, true], "{var}");
+        }
+        assert_eq!(refused("SBX_TASK_OUT", true, false), [true, true]);
+        assert_eq!(refused("SBX_TASK_OUT", false, false), [false, false]);
+        assert_eq!(refused("MISE_YES", false, true), [true, true]);
+        assert_eq!(refused("MISE_YES", false, false), [false, false]);
     }
 
     // A default is a value the task ships, so it must satisfy the same bound a caller's value would

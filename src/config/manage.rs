@@ -11349,7 +11349,7 @@ mod tests {
                 "set",
                 "cmd",
                 "[\"sh\", \"{a\\nsbx: note: forged}\"]",
-                "which is not a declared parameter",
+                "which cannot name a parameter",
             ),
             (
                 sh,
