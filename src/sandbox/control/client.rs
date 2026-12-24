@@ -16,12 +16,14 @@ pub(crate) fn control_socket(data_dir: &Path, pid: u32) -> PathBuf {
     control_dir(data_dir).join(format!("control-{pid}.sock"))
 }
 
-/// Connect to a session's control socket, with `timeout` on reads and writes, refusing one whose
+/// Connect to a session's control socket, with `timeout` on the connection itself
+/// ([`crate::sandbox::broker::connect_unix_within`]: a session that stopped accepting would hold it
+/// once its queue is full), on reads and on writes, refusing one whose
 /// server runs outside this PID namespace ([`crate::sandbox::peer`]): every verb below either acts on
 /// the session or reports what it answers, and a socket a cage could put in the egress directory,
 /// should a view of it ever be writable, would otherwise receive the first and write the second.
 fn connect(socket: &Path, timeout: Duration) -> io::Result<UnixStream> {
-    let stream = UnixStream::connect(socket)?;
+    let stream = super::super::broker::connect_unix_within(socket, timeout)?;
     super::super::peer::check_server(&stream)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
@@ -959,6 +961,26 @@ pub(crate) fn query_manual(data_dir: &Path, pid: u32) -> io::Result<Vec<ManualRu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session that stopped accepting, its queue full, is reported as one that did not answer,
+    /// and the sweep goes on to the sessions after it.
+    #[test]
+    fn a_session_that_stopped_accepting_does_not_hold_a_sweep() {
+        let data = crate::testutil::TmpDir::new();
+        std::fs::create_dir_all(control_dir(data.path())).unwrap();
+        let _full =
+            [1, 2].map(|pid| crate::testutil::stopped_accepting(&control_socket(data.path(), pid)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = data.path().to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(list_all_within(&dir, Duration::from_millis(200)).unread);
+        });
+        let unread = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the sweep is still held by a listener that never accepts");
+        let pids: Vec<u32> = unread.iter().map(|(pid, _)| *pid).collect();
+        assert_eq!(pids, [1, 2], "{unread:?}");
+    }
 
     #[test]
     fn parse_answer_reply_reads_count_and_tolerates_its_absence() {

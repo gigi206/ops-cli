@@ -869,14 +869,9 @@ mod tests {
     /// and the `LOG` read every lens shares.
     #[test]
     fn a_session_that_stopped_accepting_does_not_hold_the_reader() {
-        use crate::testutil::TmpDir;
-        use std::os::fd::AsRawFd;
-        let dir = TmpDir::new();
+        let dir = crate::testutil::TmpDir::new();
         let socket = dir.join("full.sock");
-        let listener = UnixListener::bind(&socket).expect("bind");
-        // SAFETY: listen(2) on a listening socket this test owns; it only lowers the backlog.
-        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
-        let _queued = UnixStream::connect(&socket).expect("the first connection fits the backlog");
+        let _full = crate::testutil::stopped_accepting(&socket);
 
         type Reader = fn(&Path) -> io::Result<()>;
         let readers: [(&str, Reader); 2] = [
@@ -902,7 +897,6 @@ mod tests {
                 "{name}: the connect must end on its budget"
             );
         }
-        drop(listener);
     }
 
     /// A session socket served from another PID namespace, as a cage would serve one it put where a

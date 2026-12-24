@@ -226,16 +226,15 @@ impl PendingState {
 
     /// Wait for the answer to a request [`Self::enqueue`] let in, or until `timeout` elapses
     /// (`None` waits indefinitely). A timeout, or an answer that can no longer come, is a deny —
-    /// fail-closed.
+    /// fail-closed. An answer being given as the time runs out is the verdict: the request leaves the
+    /// queue the way [`Self::withdraw`] takes one out.
     pub(crate) fn wait(&self, parked: Parked, timeout: Option<Duration>) -> Verdict {
-        let verdict = match timeout {
-            Some(t) => parked.answer.recv_timeout(t).unwrap_or(Verdict::Deny),
-            None => parked.answer.recv().unwrap_or(Verdict::Deny),
+        let answered = match timeout {
+            Some(t) => parked.answer.recv_timeout(t).ok(),
+            None => parked.answer.recv().ok(),
         };
-        // On a real answer the control side already removed the entry; on a timeout it is still
-        // present.
-        self.forget(parked.seq);
-        verdict
+        // An answered request is out of the queue: the control side takes it out before it answers.
+        answered.unwrap_or_else(|| self.withdraw(parked))
     }
 
     /// Take request `seq` out of the queue without answering it. Idempotent: an answered request
@@ -2614,6 +2613,22 @@ mod tests {
         let parked = state.enqueue("api.test", 443, "GET", "/", 4).unwrap();
         assert_eq!(state.withdraw(parked), Verdict::Deny);
         assert!(state.list().is_empty());
+    }
+
+    /// An answer on its way when the time runs out is the verdict: whoever gave it is told the
+    /// request was let through.
+    #[test]
+    fn an_answer_given_as_the_time_runs_out_is_the_verdict() {
+        let state = PendingState::new();
+        let parked = state.enqueue("api.test", 443, "GET", "/", 4).unwrap();
+        // Out of the queue and not yet answered, as `answer_like` has it under the lock.
+        let taken = locked(&state.inner).entries.remove(&parked.seq).unwrap();
+        thread::scope(|s| {
+            let waited = s.spawn(|| state.wait(parked, Some(Duration::from_millis(1))));
+            thread::sleep(Duration::from_millis(200));
+            let _ = taken.answer.send(Verdict::Allow);
+            assert_eq!(waited.join().unwrap(), Verdict::Allow);
+        });
     }
 
     #[test]

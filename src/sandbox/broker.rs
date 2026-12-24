@@ -4493,15 +4493,9 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
     /// zero holds one connection, so the second is the one that waits.
     #[test]
     fn a_unix_listener_that_stopped_accepting_does_not_hold_the_connect() {
-        use std::os::fd::AsRawFd;
-
         let dir = crate::testutil::TmpDir::new();
         let path = dir.path().join("full.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
-        // SAFETY: listen(2) on a listening socket this test owns; it only lowers the backlog.
-        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
-        let _queued = connect_unix_within(&path, std::time::Duration::from_secs(1))
-            .expect("the first connection fits the backlog");
+        let _full = crate::testutil::stopped_accepting(&path);
 
         let started = std::time::Instant::now();
         let e = connect_unix_within(&path, std::time::Duration::from_millis(200))

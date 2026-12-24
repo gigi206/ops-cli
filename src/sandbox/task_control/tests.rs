@@ -26,6 +26,65 @@ fn read_payloads_of(request: Vec<u8>) -> io::Result<Result<Payloads, &'static st
     out
 }
 
+/// A session that stopped accepting, its queue full, holds none of the plane's clients: each gives
+/// up at the connection, and an invocation is reported as never started.
+#[test]
+fn a_session_that_stopped_accepting_holds_no_client() {
+    let dir = TmpDir::new();
+    let socket = dir.join("full.sock");
+    let _full = crate::testutil::stopped_accepting(&socket);
+    type Client = fn(&Path) -> io::Result<()>;
+    let clients: [(&str, Client); 4] = [
+        ("LIST", |s| client::list(s, client::Reach::Host).map(drop)),
+        ("LOG", |s| read_log(s).map(drop)),
+        ("RUN", |s| {
+            client::run(
+                s,
+                client::Reach::Host,
+                "t",
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )
+            .map(drop)
+        }),
+        ("DETACH", |s| {
+            client::run_detached(s, "t", &BTreeMap::new(), &BTreeMap::new()).map(drop)
+        }),
+    ];
+    let (tx, rx) = std::sync::mpsc::channel();
+    for (name, ask) in clients {
+        let (tx, socket) = (tx.clone(), socket.clone());
+        std::thread::spawn(move || tx.send((name, ask(&socket))));
+    }
+    for _ in 0..clients.len() {
+        let (name, asked) = rx
+            .recv_timeout(3 * PLANE_IO_TIMEOUT)
+            .expect("a client is still held by a listener that never accepts");
+        let e = asked.expect_err(name);
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{name}: {e}");
+        assert!(!client::may_have_run(&e), "{name}");
+    }
+}
+
+/// A plane that takes a `DETACH` and never answers it is given up on, as for any verb answered at
+/// once, and the operation is then one that may have started.
+#[test]
+fn a_detached_start_that_is_never_answered_is_given_up_on() {
+    let dir = TmpDir::new();
+    let socket = dir.join("silent.sock");
+    let _silent = UnixListener::bind(&socket).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        tx.send(client::run_detached(&socket, "t", &BTreeMap::new(), &BTreeMap::new()).map(drop))
+    });
+    let e = rx
+        .recv_timeout(3 * PLANE_IO_TIMEOUT)
+        .expect("the start is still waiting for an answer")
+        .expect_err("nobody answers");
+    assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
+    assert!(client::may_have_run(&e));
+}
+
 /// A request line that never ends is refused instead of being buffered.
 ///
 /// The plane's threads belong to the sbx process, and the socket the cage speaks on is bound

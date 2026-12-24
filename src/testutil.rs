@@ -296,6 +296,23 @@ pub(crate) fn leave_stale_socket(path: &Path) {
     once_refused(path);
 }
 
+/// Bind at `path` a listener that stopped accepting, its queue full: a connect to it waits until the
+/// caller gives up. The queue is full for as long as the pair is held.
+pub(crate) fn stopped_accepting(
+    path: &Path,
+) -> (
+    std::os::unix::net::UnixListener,
+    std::os::unix::net::UnixStream,
+) {
+    use std::os::fd::AsRawFd;
+    let listener = std::os::unix::net::UnixListener::bind(path).expect("bind");
+    // SAFETY: listen(2) on a listening socket this owns; it only lowers the backlog, and one of
+    // zero holds one connection.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let queued = std::os::unix::net::UnixStream::connect(path).expect("the first fits the backlog");
+    (listener, queued)
+}
+
 /// Wait for a connect to the closed listener at `path` to be refused: a copy a neighbour's fork
 /// holds ([`FORK_WINDOW`]) takes one for as long as it lives.
 fn once_refused(path: &Path) {

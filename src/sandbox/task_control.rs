@@ -1640,11 +1640,19 @@ fn serve_host(
 const PLANE_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const _: () = assert!(PLANE_IO_TIMEOUT.as_millis() > super::task::STOP_GRACE.as_millis());
 
-/// Connect to one of the plane's sockets for a verb that executes nothing, both directions bounded
-/// by [`PLANE_IO_TIMEOUT`].
+/// Connect to one of the plane's sockets for a verb that is answered at once, the connection itself
+/// and both directions bounded by [`PLANE_IO_TIMEOUT`].
 fn connect_bounded(socket: &Path) -> io::Result<UnixStream> {
-    let stream = UnixStream::connect(socket)?;
+    let stream = connect_to_send(socket)?;
     stream.set_read_timeout(Some(PLANE_IO_TIMEOUT))?;
+    Ok(stream)
+}
+
+/// Connect to one of the plane's sockets, the connection and the writes bounded by
+/// [`PLANE_IO_TIMEOUT`] and the reads not at all, which is what `RUN` waits by. A session that
+/// stopped accepting would otherwise hold the connection once its queue is full.
+fn connect_to_send(socket: &Path) -> io::Result<UnixStream> {
+    let stream = super::broker::connect_unix_within(socket, PLANE_IO_TIMEOUT)?;
     stream.set_write_timeout(Some(PLANE_IO_TIMEOUT))?;
     Ok(stream)
 }
@@ -1977,7 +1985,7 @@ pub(crate) mod client {
         params: &BTreeMap<String, String>,
         env: &BTreeMap<String, String>,
     ) -> io::Result<RunResult> {
-        let stream = UnixStream::connect(socket)?;
+        let stream = super::connect_to_send(socket)?;
         reach.check(&stream)?;
         invoke(stream, "RUN", name, params, env)
     }
@@ -1993,9 +2001,7 @@ pub(crate) mod client {
         params: &BTreeMap<String, String>,
         env: &BTreeMap<String, String>,
     ) -> io::Result<RunResult> {
-        let stream = UnixStream::connect(socket)?;
-        super::super::peer::check_server(&stream)?;
-        invoke(stream, "DETACH", name, params, env)
+        invoke(super::connect_host(socket)?, "DETACH", name, params, env)
     }
 
     /// Send one invocation request over `stream`, which the caller connected, and parse the answer.
