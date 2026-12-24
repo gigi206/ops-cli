@@ -30,8 +30,8 @@ app profile  ──use──▶  bundle  ──@name──▶  egress group
 
 Profiles are therefore **not self-contained, on purpose**: `sbx app import` alone is not enough.
 Import the bundle too, and every group the profile's header lists under `EGRESS GROUPS` (its
-bundle's header lists the same ones under `REQUIRES`); every header says which, and a test holds
-it to that.
+bundle's header lists the ones the bundle itself references under `REQUIRES`; the profile's list is
+the complete one); every header says which, and a test holds it to that.
 The reason is the failure this layout removes: a hand-copied set of an agent's requirements falls
 behind the agent silently, and the launch that breaks says nothing about why.
 
@@ -39,7 +39,7 @@ behind the agent silently, and the launch that breaks says nothing about why.
 until `sbx app run <name>`, so the references are looked up then, not at import. What order does
 change is only what you are told — import the profile first and it names the bundle file you still
 need; import the bundle first and it names any group *it* references. Skipping one is what breaks:
-the app launches without the tool and egress it named.
+without its bundle the app does not launch, and without a group it reaches less than it names.
 
 `sbx app import <profile> --with-deps` does all of them at once, taking each from the file beside it
 here. It also writes one file per bundle and one per group beside your global config, chosen by the
@@ -113,9 +113,10 @@ change.
 
 **When the install is a command, the bundle carries it too.** Some tools are not finished by
 unpacking a package: a vendor postinstall mise's `--ignore-scripts` skips (`junie`), a native addon
-with no prebuilt binary for this platform (`deepseek-harness`, `openfox`), a source checkout that
+whose prebuilt binary a skipped install script would have fetched (`openfox`), a source checkout that
 has to be cloned and built (`odysseus`, `trae`), a vendor installer script that is the only thing
-the vendor publishes (`muse`, `prime-agent`). Those bundles declare that one-time step as
+the vendor publishes (`muse`, `prime-agent`), or a preference the agent reads at startup (`kiro`,
+`hermes-desktop`). Those bundles declare that one-time step as
 [`provision`](../docs-site/docs/guide/configuration/bundles.md), and sbx runs it in the consuming
 app's own cage, before that app's command and never in its place. So the bundle is complete: name
 it and you get the agent, not a package that cannot start.
@@ -155,11 +156,12 @@ ship as two fragments rather than one.
 The shipped groups cover the install lanes shared by the npm- and GitHub-backed agents, the GitHub
 runtime lanes (same hosts as the install lane, different verbs, hence separate fragments), the
 Python install lane, the npm runtime lane for agents that fetch packages while running, the model
-catalogue, the optional OpenRouter provider, and the Google and GitHub identity-provider lanes.
+catalogue, the optional OpenRouter provider, the Hugging Face hub, the spell-check dictionaries a
+Chromium engine fetches, and the Google and GitHub identity-provider lanes.
 
 The Google sign-in comes as **two** fragments, because the posture decides the reach.
 `google-oauth` serves an agent that prints a URL you open in your HOST browser: the `.com` sign-in
-host and the token endpoints, nothing more. `google-signin-incage` serves the consent rendered
+host, the token endpoints and the account's profile picture host, nothing more. `google-signin-incage` serves the consent rendered
 INSIDE the cage, which needs three things the first does not — the country domain the `/SetSID`
 cookie step redirects to (an anchored regex, so a look-alike is refused), the consent page's fonts
 and static assets, and the JS client it loads. The in-cage sign-in bundles reference that set
@@ -167,9 +169,10 @@ rather than each carrying a copy, and one that needs more names the extra beside
 (wildcard asset hosts, a favicon service, the userinfo endpoint) instead of widening the group for
 every consumer.
 
-One of them is a **mute** group rather than an allow group: `chromium-background`, the background
+Three of them are **mute** groups rather than allow groups: `npm-audit` and `npm-jsr`, the refusals
+an npm install provokes, and `chromium-background`, the background
 services a Chromium engine reaches on its own whatever it is embedded in. The profiles that quiet
-that lane reference it, so it is described once instead of once per app, which is exactly the
+that last lane reference it, so it is described once instead of once per app, which is exactly the
 drift this directory exists to prevent; one that embeds a browser engine and has not needed it
 simply does not reference it.
 
@@ -287,10 +290,9 @@ resolves, which a hermetic cage otherwise could not. These differ in whether nod
 optional dependencies needs node only for the install, while a pure-node CLI needs it to run.
 
 **Offline trade-off:** a `mise:` tool fetches at first launch, which is the price of upstream
-freshness, so a profile's *first* launch in a given project needs the network; a `nix:` tool is
-seeded and reusable offline. With the default `home_scope = "global"` the install is shared across
-projects, but the per-project store means the fetch re-runs the first time you launch the app in
-each new project.
+freshness, so an app's *first* launch needs the network; a `nix:` tool is
+seeded and reusable offline. With the default `home_scope = "global"` the install lives in the app's
+own home, so it is fetched once and reused in every project.
 
 **Distribution hosts and the allowlist:** a `mise:` fetch must reach the tool's distribution host,
 so the bundle or profile lists it. GitHub-distributed tools ride the built-in read-only allow-set
@@ -302,8 +304,8 @@ bucket gets that one bucket path-scoped, not the whole storage host.
 A tool declared through a `[packages]` backend is rolled by `sbx upgrade`, which re-resolves the
 source and rewrites the lock; `sbx upgrade --app <name>` narrows the roll to one app, and `sbx
 upgrade nix` or `sbx upgrade mise` to one channel. A `mise:` tool is equipped at the latest upstream
-version on the **first launch in a project** and then pinned to it: until you upgrade, a long-lived
-project store keeps that version. That is the contract, not a gap. Versions move only on an explicit
+version on the app's **first launch** and then pinned to it in the app's home: until you upgrade, it
+keeps that version. That is the contract, not a gap. Versions move only on an explicit
 upgrade, never on an sbx binary update.
 
 A few profiles install their tool from inside the cage instead, because upstream ships no artifact
