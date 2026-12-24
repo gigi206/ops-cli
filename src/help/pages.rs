@@ -1474,15 +1474,16 @@ pub(super) const PAGES: &[Page] = &[
             The log's bytes go to stdout unchanged, so redirecting captures the agent's output as\n\
             it wrote it; the context line goes to stderr. Unchanged means unescaped: a control\n\
             sequence the agent printed reaches your terminal as it would have in the foreground,\n\
-            and `| cat -v` shows it as text. Two lines are sbx's own, both marked\n\
-            `=== … ===` and both written before the agent's first byte: a header naming the\n\
-            session, and one `=== sbx trust-drop: … ===` per security field the trust gate dropped\n\
-            from this launch. That note is here because a detached session states its dropped\n\
-            fields on the terminal it is about to lose — this is the only record that outlives it.\n\
-            Logs are keyed by PID and appended to, so a PID the kernel later reuses writes into\n\
-            the same file — the header line separates them and only the most recent session is\n\
-            shown unless you pass --all. Host-side: reads a file, launches nothing. The hundred\n\
-            most recent logs are kept, and a running session's log is never removed.",
+            and `| cat -v` shows it as text. Two kinds of line are sbx's own, marked `=== … ===` and\n\
+            written before the agent's first byte: a header naming the session, and one `=== sbx\n\
+            trust-drop: … ===` per security field the trust gate dropped from this launch. That note\n\
+            is here because a detached session states its dropped fields on the terminal it is about\n\
+            to lose — this is the only record that outlives it. What sbx says once the agent runs is\n\
+            an ordinary `sbx: warning:` line among the agent's output. Logs are keyed by PID and\n\
+            appended to, so a PID the kernel later reuses writes into the same file — the header\n\
+            line separates them and only the most recent session is shown unless you pass --all.\n\
+            Host-side: reads a file, launches nothing. The hundred most recent logs are kept, and a\n\
+            running session's log is never removed.",
     },
     Page {
         path: &["session", "attach"],
@@ -1503,9 +1504,10 @@ pub(super) const PAGES: &[Page] = &[
             terminal); with `-- command` it runs that command: through a pty when stdin is a\n\
             terminal (interactive, job control), through inherited stdio when it is a pipe or\n\
             script (clean bytes, so it composes with pipes and redirection). The command's exit\n\
-            status becomes sbx's. Either way it re-applies the cage's confinement — the same\n\
-            seccomp denylist, no_new_privs, and dropped capabilities — so it is never a wider\n\
-            hole than the agent. Provisions nothing and reads no config; needs a live session\n\
+            status becomes sbx's. Either way it re-applies the cage's confinement — the full seccomp\n\
+            denylist (what `[seccomp] allow` re-permits stays refused), no_new_privs, and dropped\n\
+            capabilities. The session's `[proc]` and `[fs] scan` rules and its resource limits do\n\
+            not cover it. Provisions nothing and reads no config; needs a live session\n\
             (run `sbx session ls`). A bare shell keeps running until you type `exit`; the agent\n\
             keeps running either way.",
     },
