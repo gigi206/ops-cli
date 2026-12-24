@@ -556,7 +556,7 @@ fn unpack_into(
     // tree under the digest's name whose files hold zeros, and every later launch of the image
     // would take it as unpacked: its name and a handful of paths are all that is checked. One
     // `syncfs` on the tree's filesystem flushes them all, where a walk would `fsync` each file.
-    if let Err(e) = sync_filesystem_of(&partial) {
+    if let Err(e) = crate::sandbox::atomicfile::sync_filesystem_of(&partial) {
         let _ = crate::sandbox::gc::force_remove_dir_all(&partial);
         return Err(io::Error::other(format!(
             "cannot flush the unpacked root filesystem for {digest}: {e}"
@@ -580,18 +580,6 @@ fn unpack_into(
                 "cannot place the unpacked root filesystem for {digest}: {e}"
             )))
         }
-    }
-}
-
-/// Flush every write pending on the filesystem that holds `path` to its device.
-fn sync_filesystem_of(path: &Path) -> io::Result<()> {
-    use std::os::fd::AsRawFd as _;
-    let dir = std::fs::File::open(path)?;
-    // SAFETY: `syncfs` takes a descriptor this function holds open for the length of the call.
-    if unsafe { libc::syncfs(dir.as_raw_fd()) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
     }
 }
 

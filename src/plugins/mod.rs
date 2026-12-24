@@ -2101,6 +2101,11 @@ fn install_inner(
         }
     }
 
+    if let Err(why) = settle(&staging) {
+        tidy(&staging);
+        return Err(why);
+    }
+
     // From here to the record, no other command places, replaces or removes a plugin: what is
     // checked below is what is placed over.
     let placed = hold(&plugins_dir).and_then(|_held| {
@@ -2138,6 +2143,8 @@ fn install_inner(
                 replace_tree(layout, &name, &stage, &dest, exchange)?;
             }
         }
+        // Before the build it replaced is deleted.
+        crate::sandbox::atomicfile::sync_dir(&plugins_dir);
         // Record the provenance only once the plugin is in place: a record without a plugin
         // would be inherited by a later install of that name, so a wrong origin is worse than
         // no origin. A failure here does not fail the install — the plugin is installed and
@@ -2799,6 +2806,16 @@ pub(super) fn hold(dir: &Path) -> Result<std::fs::File, String> {
         .map_err(|e| format!("cannot lock {shown}: {e}"))
 }
 
+/// Flush the staged `tree` to its device, before the rename that puts it under a name every later
+/// command trusts.
+///
+/// What it replaces is deleted right after, so a power cut that kept the name and lost the contents
+/// would leave neither build of a plugin, or a store with no key and no floor.
+pub(super) fn settle(tree: &Path) -> Result<(), String> {
+    crate::sandbox::atomicfile::sync_filesystem_of(tree)
+        .map_err(|e| format!("cannot flush {}: {e}", crate::diag::visible_path(tree)))
+}
+
 /// Write `bytes` to a file created fresh and readable only by its owner.
 ///
 /// What [`stores`] writes with it is a cache's `store.toml` and `catalogue.lock`, and the signing
@@ -2824,6 +2841,7 @@ pub(super) fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<(), String> 
         .open(path)
         .map_err(|e| format!("cannot create {shown}: {e}"))?;
     f.write_all(bytes)
+        .and_then(|()| f.sync_all())
         .map_err(|e| format!("cannot write {shown}: {e}"))
 }
 

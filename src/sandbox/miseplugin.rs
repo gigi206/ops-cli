@@ -34,8 +34,16 @@ pub(crate) const INCAGE_DIR: &str = "/opt/sbx/mise-nix-plugin";
 /// sbx binary always stages to the same path (idempotent — re-materializing is
 /// skipped) while a different build stages beside it. The tree is written into a
 /// unique temp sibling and `rename`d into place, so a concurrent launch of the
-/// same project never observes a half-written plugin (a lost rename race just
-/// means the other launch staged the identical tree first).
+/// same project never observes a half-written plugin.
+///
+/// The name alone is not taken for the content. The tree there is compared with the
+/// embedded one, a few small files, and staged again when it differs: every launch of
+/// this binary comes back to that name, so a tree damaged under it, as a power cut
+/// that kept the name and not the contents leaves one, would otherwise break the
+/// backend in every project until someone deleted it by hand. One launch at
+/// a time does that ([`STAGE_LOCK`]): a cage keeps its mount of a tree but loses the
+/// files of one deleted under it, so a second launch must not take out the tree the
+/// first has just put there.
 pub(crate) fn stage(data_dir: &Path) -> io::Result<PathBuf> {
     let base = data_dir.join("mise-plugin");
     let dir = base.join(content_hash());
@@ -44,36 +52,50 @@ pub(crate) fn stage(data_dir: &Path) -> io::Result<PathBuf> {
     sweep_dead_temps(&base, stage_temp_pid, |name| {
         let _ = std::fs::remove_dir_all(base.join(name));
     });
-    // The sentinel proves a complete prior materialization (the rename below is
-    // atomic, so its presence means the whole tree is there).
-    if dir.join("metadata.lua").is_file() {
+    if holds_the_embedded_tree(&dir) {
         return Ok(dir);
     }
 
     std::fs::create_dir_all(&base)?;
-    let tmp = base.join(format!(
-        ".tmp-{}-{}",
-        std::process::id(),
-        super::atomicfile::unique()
-    ));
+    let _alone = super::projectstore::flock_at(&base.join(STAGE_LOCK), true, None)?;
+    if holds_the_embedded_tree(&dir) {
+        return Ok(dir);
+    }
+    let temp = || {
+        base.join(format!(
+            ".tmp-{}-{}",
+            std::process::id(),
+            super::atomicfile::unique()
+        ))
+    };
+    let tmp = temp();
     fresh_temp(&tmp)?;
-    if let Err(e) = write_tree(&tmp) {
+    let placed = write_tree(&tmp).and_then(|()| {
+        // A damaged tree leaves the name before the whole one takes it, since a rename does not
+        // replace a directory that holds anything.
+        let damaged = temp();
+        let displaced = std::fs::rename(&dir, &damaged).is_ok();
+        let placed = std::fs::rename(&tmp, &dir);
+        if displaced {
+            let _ = std::fs::remove_dir_all(&damaged);
+        }
+        placed
+    });
+    if let Err(e) = placed {
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(e);
     }
-    match std::fs::rename(&tmp, &dir) {
-        Ok(()) => Ok(dir),
-        // Lost the race (another launch placed the identical tree) or it already
-        // existed: discard the redundant temp and use the winner.
-        Err(_) if dir.join("metadata.lua").is_file() => {
-            let _ = std::fs::remove_dir_all(&tmp);
-            Ok(dir)
-        }
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&tmp);
-            Err(e)
-        }
-    }
+    Ok(dir)
+}
+
+/// The lock, beside the staged trees, a launch holds while it stages one.
+const STAGE_LOCK: &str = "stage.lock";
+
+/// Whether the tree at `dir` holds every embedded file, byte for byte.
+fn holds_the_embedded_tree(dir: &Path) -> bool {
+    PLUGIN_FILES
+        .iter()
+        .all(|(rel, bytes)| std::fs::read(dir.join(rel)).is_ok_and(|held| held == *bytes))
 }
 
 /// Create `tmp` empty and exclusively. A crashed launch whose pid this one reuses can have left a
@@ -394,6 +416,46 @@ mod tests {
             !platform.contains("which nix"),
             "platform.lua must not depend on the absent `which` binary"
         );
+    }
+
+    /// A tree damaged under its name, as a power cut that kept the name and not the contents leaves
+    /// one, is staged again rather than taken for whole by every launch that follows.
+    #[test]
+    fn a_staged_tree_that_lost_its_contents_is_staged_again() {
+        let data = TmpDir::new();
+        let dir = stage(data.path()).expect("stage the plugin");
+        let damages: [(&str, &dyn Fn()); 3] = [
+            ("the manifest emptied", &|| {
+                std::fs::write(dir.join("metadata.lua"), b"").unwrap()
+            }),
+            ("a hook emptied", &|| {
+                std::fs::write(dir.join("hooks/backend_install.lua"), b"").unwrap()
+            }),
+            ("a hook gone", &|| {
+                std::fs::remove_file(dir.join("lib/platform.lua")).unwrap()
+            }),
+        ];
+        for (what, damage) in damages {
+            damage();
+            assert_eq!(stage(data.path()).expect("stage again"), dir, "{what}");
+            for (rel, bytes) in PLUGIN_FILES {
+                assert_eq!(
+                    &std::fs::read(dir.join(rel)).unwrap(),
+                    bytes,
+                    "{what}: {rel}"
+                );
+            }
+            let mut names: Vec<_> = std::fs::read_dir(data.path().join("mise-plugin"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names.sort();
+            assert_eq!(
+                names,
+                [dir.file_name().unwrap(), OsStr::new(STAGE_LOCK)],
+                "{what}"
+            );
+        }
     }
 
     #[test]

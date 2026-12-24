@@ -164,12 +164,15 @@ fn add_inner(
     ensure_owner_only(&layout.stores_dir())?;
     let _held = super::hold(&layout.stores_dir())?;
     match std::fs::rename(&stage.0, &dest) {
-        Ok(()) => Ok(Added {
-            name: name.to_string(),
-            catalogue,
-            pubkey,
-            tofu,
-        }),
+        Ok(()) => {
+            crate::sandbox::atomicfile::sync_dir(&layout.stores_dir());
+            Ok(Added {
+                name: name.to_string(),
+                catalogue,
+                pubkey,
+                tofu,
+            })
+        }
         Err(e) => {
             // A non-empty destination means a store of that name appeared between the check
             // and the rename — refuse rather than overwrite. The stage guard cleans up.
@@ -633,9 +636,14 @@ fn load_or_generate_key(path: &Path) -> Result<Ed25519KeyPair, String> {
 /// final name rather than staged and renamed, so that refusal is the whole guard.
 ///
 /// The wrapper is what keeps the signing key named in the failure: the shared writer reports a path
-/// and an errno, which does not say that the file it could not place is the store's identity.
+/// and an errno, which does not say that the file it could not place is the store's identity. It
+/// also flushes the key's name after its bytes: the public half is published next, and consumers
+/// pin it.
 fn write_private_key(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    write_owner_only(path, bytes).map_err(|e| format!("cannot write the signing key: {e}"))
+    write_owner_only(path, bytes).map_err(|e| format!("cannot write the signing key: {e}"))?;
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    crate::sandbox::atomicfile::sync_dir(dir.unwrap_or(Path::new(".")));
+    Ok(())
 }
 
 /// Write (or overwrite) one of the operator's store-repository files. Unlike the owner-only cache
@@ -1209,7 +1217,10 @@ fn replace_store(
             now.locked_rev
         ));
     }
-    swap_into_place(&stage.0, &layout.store_path(name))
+    swap_into_place(&stage.0, &layout.store_path(name))?;
+    // Before the tree it replaced is deleted.
+    crate::sandbox::atomicfile::sync_dir(&layout.stores_dir());
+    Ok(())
 }
 
 /// Remove a configured store from the cache, deleting its whole directory. A name that is not
@@ -1654,7 +1665,8 @@ fn catalogue_and_signature(checkout: &Path) -> Result<(Vec<u8>, Vec<u8>), String
 /// goes so no git metadata (or hooks) sits in the trusted data dir, and the next update re-clones
 /// from scratch. A `.git` that cannot be dropped refuses the seal, so a cache never carries one; an
 /// absent one is nothing to drop. Both files are written into the stage rather than into the live
-/// cache, so the tree that lands at the real name is complete the instant it becomes visible.
+/// cache, so the tree that lands at the real name is complete the instant it becomes visible, and
+/// the whole of it is flushed to the device, the one step every placement goes through.
 fn seal_stage(
     stage: &Stage,
     url: &str,
@@ -1677,7 +1689,8 @@ fn seal_stage(
         store_toml(url, pubkey, tofu)?.as_bytes(),
     )?;
     let floor = format!("{rev}\n");
-    write_owner_only(&stage.0.join(CATALOGUE_LOCK), floor.as_bytes())
+    write_owner_only(&stage.0.join(CATALOGUE_LOCK), floor.as_bytes())?;
+    crate::plugins::settle(&stage.0)
 }
 
 /// A staging directory removed when it goes out of scope, so a fetch never leaks its tree —

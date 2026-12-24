@@ -234,6 +234,23 @@ pub(crate) fn sync_dir(dir: &Path) {
     }
 }
 
+/// Flush every write pending on the filesystem that holds `path` to its device.
+///
+/// For a tree about to be renamed into place: the rename is atomic against a concurrent reader, but
+/// a filesystem may commit it before the contents of the files under it, and a power cut then
+/// leaves a tree that is there with files that are empty. One `syncfs` covers them all, where a
+/// walk would `fsync` each file.
+pub(crate) fn sync_filesystem_of(path: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    let dir = std::fs::File::open(path)?;
+    // SAFETY: `syncfs` takes a descriptor this function holds open for the length of the call.
+    if unsafe { libc::syncfs(dir.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// A number no other staging in this process will use, for the temp name a content-keyed
 /// materialization renames from.
 ///
