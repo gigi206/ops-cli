@@ -554,9 +554,9 @@ pub(super) const PAGES: &[Page] = &[
         ],
         details: "The exec-event feed — the processes an agent spawns inside its cage, in order, with the\n\
             time each was first seen. Unlike `sbx proc ls`/`live` (which snapshot the tree of any\n\
-            session), this reads a recorded event stream, so the session must have been launched with\n\
-            observation on: `sbx run --observe` (or `sbx app run <name> --observe`). A session without\n\
-            it is reported as unobserved, not empty.\n\
+            session), this reads a recorded event stream, so the session must have been launched\n\
+            with observation on: `--observe`, a `[proc] mode` other than `off`, or an `[fs] scan`. A\n\
+            session with none of them is reported as unobserved, not empty.\n\
             \n\
             It is the way to watch an observed session from another terminal — and the only way to\n\
             watch a detached (`--detach`) one, which has no terminal for the inline feed. With no id\n\
@@ -566,9 +566,10 @@ pub(super) const PAGES: &[Page] = &[
             events are on disk rather than in the supervisor's memory. With none of this project's\n\
             sessions live, this lists the ones it recorded so that one can be named.\n\
             \n\
-            Each line carries a verdict: `observe` for a non-enforcing `--observe` run (a `/proc`\n\
-            poll, so a process shorter than one tick can be missed), or the real `allow`/`deny`/`ask`\n\
-            under `[proc] mode = enforce`/`ask` (the seccomp supervisor captures every exec exactly).",
+            Each line carries a verdict: `observe` for a non-enforcing run (a `/proc` poll, so a\n\
+            process shorter than one tick can be missed), or, under `[proc] mode = enforce`/`ask` or\n\
+            an `[fs] scan`, the real `allow`/`deny`/`ask`, and `absent` for a refused file that was\n\
+            not there (the seccomp supervisor captures every exec exactly).",
     },
     Page {
         path: &["proc", "pending"],
@@ -583,8 +584,9 @@ pub(super) const PAGES: &[Page] = &[
             verb, lists the parked execs across the live sessions, each with its\n\
             `<session-pid>.<notif-id>` id, the cage pid, how long it has waited, and its path;\n\
             `allow <id>` lets one run, `deny <id>` refuses it (EPERM, never running). A parked\n\
-            exec not decided within the ask timeout is auto-denied (fail-closed), so a process\n\
-            tree never hangs on a stalled decision.",
+            exec not decided within two minutes is auto-denied (fail-closed), so a process tree\n\
+            never hangs on a stalled decision. A session holds at most 256 of them, and refuses the\n\
+            next one at once.",
     },
     Page {
         path: &["proc", "pending", "allow"],
@@ -597,7 +599,7 @@ pub(super) const PAGES: &[Page] = &[
         )],
         details: "The parked exec continues as if no rule had stopped it. The answer is for that\n\
             exec alone and writes nothing: `sbx proc allow` writes a rule. An id the session no\n\
-            longer holds, decided already or auto-denied at the ask timeout, is refused.",
+            longer holds, decided already or auto-denied after two minutes, is refused.",
     },
     Page {
         path: &["proc", "pending", "deny"],
@@ -610,7 +612,7 @@ pub(super) const PAGES: &[Page] = &[
         )],
         details: "The parked exec fails with EPERM and never runs. The answer is for that exec\n\
             alone and writes nothing: `sbx proc deny` writes a rule. An id the session no longer\n\
-            holds, decided already or auto-denied at the ask timeout, is refused.",
+            holds, decided already or auto-denied after two minutes, is refused.",
     },
     Page {
         path: &["proc", "allow"],
@@ -809,9 +811,10 @@ pub(super) const PAGES: &[Page] = &[
             \n\
             A feed that is not recording is **named, with the reason**, before the events. That is\n\
             the point: a feed nothing stood up and a feed with nothing to say both come back empty,\n\
-            and only that line tells them apart. Most sessions record two or three — `proc` and `fs`\n\
-            need `--observe`, `net` a filtering `[network] mode`, `ssh` an `[ssh_agent] allow`,\n\
-            `broker` a `[broker.<name>]`, `signer` a `[[secret]]` with `sign`, `task` a `[task]`\n\
+            and only that line tells them apart. Most sessions record two or three — `proc` needs\n\
+            `--observe`, a `[proc] mode` other than `off` or an `[fs] scan`; `fs` needs `--observe`,\n\
+            `net` a filtering `[network] mode`, `ssh` an `[ssh_agent] allow`, `broker` a\n\
+            `[broker.<name>]`, `signer` a `[[secret]]` with `sign`, `task` a `[task]`\n\
             table.\n\
             \n\
             Rows are ordered by when each event **happened**. A task invocation is therefore placed\n\
