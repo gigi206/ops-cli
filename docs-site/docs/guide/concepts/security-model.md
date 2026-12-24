@@ -197,8 +197,8 @@ back.
 An untrusted project's `.sbx.toml` **cannot** touch security-relevant fields: environment
 variables, binds, network, secrets, packages, GUI, limits. The one free field, `timezone`,
 applies from an untrusted project, and so does
-[`[fs]`](../configuration/fs), whose masks can only close a path (its one ceiling,
-`scan_max_kb`, is gated like the rest).
+[`[fs]`](../configuration/fs), whose masks can only close a path (its two settings,
+`scan_max_kb` and `git_writable`, are gated like the rest).
 
 App definitions sit between the two, and the line is the app's provenance rather than the
 field's. An untrusted project defines its **own** app freely, command included: there is
