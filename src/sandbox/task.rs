@@ -687,9 +687,9 @@ impl TaskEngine {
     ///
     /// Split out from [`Self::run_admitted`] because of `--detach`. A detached caller is told its
     /// invocation was admitted and then stops listening, so every refusal it could act on has to have
-    /// happened by then — an unknown operation, a value outside its bound, an unlisted variable, and
-    /// above all the output directory, which is one per *task* and therefore refuses a second
-    /// concurrent invocation of the same one. Deciding that inside the detached thread would hand
+    /// happened by then — an unknown operation, a value outside its bound, an unlisted variable, a
+    /// `spawn` that names no program of the task's cage, and above all the output directory, which is
+    /// one per *task* and therefore refuses a second concurrent invocation of the same one. Deciding that inside the detached thread would hand
     /// back an id for an invocation that died on a refusal its caller never saw.
     pub(crate) fn admit(
         &self,
@@ -744,6 +744,29 @@ impl TaskEngine {
         let mut values = resolve_params(task, params).map_err(TaskError::Refused)?;
         let caller_env = caller_env(task, env).map_err(TaskError::Refused)?;
 
+        // The command's environment short of its credentials and its proxy, which are stood up when
+        // it runs: neither names a program or a place to look for one.
+        let mut cage_env = self.base_env.clone();
+        for (k, v) in &task.env {
+            cage_env.push((k.clone(), v.clone()));
+        }
+        cage_env.extend(caller_env);
+        push_sbx_owned_env(
+            &mut cage_env,
+            name,
+            self.pool_bins(task).as_deref(),
+            &self.project,
+            task.output,
+        );
+        // Read off the files the names resolve to, and nothing is started for it.
+        let spawn = match &task.spawn {
+            None => None,
+            Some(declared) => Some(
+                self.spawn_policy(task, declared, &cage_env)
+                    .map_err(|e| TaskError::refused(format!("task `{name}`: {e}")))?,
+            ),
+        };
+
         // The writable directory, when the task asks for one. Claimed before the command is
         // assembled, because `{out}` substitutes to it — and the claim is what a concurrent
         // invocation of the same task is refused against.
@@ -761,7 +784,8 @@ impl TaskEngine {
             id: invocation,
             live: Some(live),
             values,
-            caller_env,
+            cage_env,
+            spawn,
             output,
         })
     }
@@ -776,7 +800,8 @@ impl TaskEngine {
             id: invocation,
             live: _live,
             values,
-            caller_env,
+            mut cage_env,
+            spawn,
             output,
         } = admitted;
         let task = self
@@ -795,7 +820,6 @@ impl TaskEngine {
 
         // Resolve the credentials for THIS invocation only, host-side. Nothing is cached: a
         // credential lives in this process for the duration of one command and its needles.
-        let mut cage_env = self.base_env.clone();
         let mut needles = Vec::new();
         // Kept apart from the rest of the environment all the way to the cage: these values must not
         // reach bubblewrap's argument list, which is world-readable, so they travel on a descriptor
@@ -808,17 +832,6 @@ impl TaskEngine {
             needles.extend(credential_needles(secret, &plaintext, self.redact_min_len));
             secret_env.push((secret.var.clone(), secret.encode.render(&plaintext)));
         }
-        for (k, v) in &task.env {
-            cage_env.push((k.clone(), v.clone()));
-        }
-        cage_env.extend(caller_env);
-        push_sbx_owned_env(
-            &mut cage_env,
-            name,
-            self.pool_bins(task).as_deref(),
-            &self.project,
-            output.is_some(),
-        );
 
         // Egress, when the task declares any: a proxy of its **own**, for this invocation only.
         //
@@ -838,12 +851,9 @@ impl TaskEngine {
         // reach its proxy. Fail-closed: a supervisor that cannot be stood up refuses the invocation
         // rather than running the command unconfined.
         let mut proc_binds = Vec::new();
-        let enforce = match &task.spawn {
+        let enforce = match spawn {
             None => None,
-            Some(declared) => {
-                let policy = self
-                    .spawn_policy(task, declared, &cage_env)
-                    .map_err(|e| TaskError::refused(format!("task `{name}`: {e}")))?;
+            Some(policy) => {
                 let shim = crate::store::ensure_proc_shim(&self.layout).map_err(TaskError::Io)?;
                 let (guard, wiring) = super::proc_enforce::start_for_task(
                     self.layout.data_dir(),
@@ -2478,8 +2488,11 @@ pub(crate) struct Admission {
     live: Option<RunGuard>,
     /// The parameter values, checked against their declared bounds, with `{out}` already resolved.
     values: BTreeMap<String, String>,
-    /// The caller-supplied variables, checked against `env_allow`.
-    caller_env: Vec<(String, String)>,
+    /// The command's environment, the caller's variables among it, checked against `env_allow`. Not
+    /// its credentials, which resolve when the command runs, nor what its proxy adds.
+    cage_env: Vec<(String, String)>,
+    /// What the command and its descendants may run, when the task declares `spawn`.
+    spawn: Option<crate::proc_policy::ProcPolicy>,
     output: Option<OutputClaim>,
 }
 

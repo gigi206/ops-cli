@@ -1542,6 +1542,30 @@ fn a_detached_invocation_is_refused_before_it_is_given_an_id() {
     );
 }
 
+/// So is one whose `spawn` names a program the task's cage does not have, or names one twice: the
+/// declaration is the author's to correct, and the id of an invocation that never started one
+/// tells its caller to wait for a result.
+#[test]
+fn a_detached_invocation_whose_spawn_does_not_resolve_is_refused_before_it_is_given_an_id() {
+    let mut task = probe_task();
+    task.spawn = Some(vec!["no-such-program".to_string()]);
+    let Some((_data, plane, _script)) = plane_and_client(vec![task]) else {
+        skip_incapable!("skipping: bash, socat or head is not on PATH");
+        return;
+    };
+    let host = plane.log_socket.clone();
+    let started = client::run_detached(
+        &host,
+        "probe",
+        &BTreeMap::from([("sql".to_string(), AWKWARD.to_string())]),
+        &BTreeMap::new(),
+    )
+    .expect("the detached start");
+    let why = started.error.expect("refused synchronously");
+    assert!(why.contains("task `probe`"), "{why}");
+    assert!(read_status(&host).expect("status").is_empty());
+}
+
 /// Detaching is not something a cage can ask for. The verb lives on the host-only socket, and the
 /// crossing socket does not know it — which is the access control itself, not a check that could
 /// be forgotten: a cage that could start an invocation it cannot see or stop would be creating

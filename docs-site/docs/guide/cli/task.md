@@ -323,7 +323,8 @@ wrote 41822 rows
 ```
 
 Everything you could act on is still decided **before** the id comes back: an unknown operation, a
-value outside its bound, a variable not in `env_allow`, or an [output directory](../configuration/task)
+value outside its bound, a variable not in `env_allow`, a [`spawn`](../tasks/execution#what-the-command-may-run-spawn)
+entry that names no program of the task's cage, or an [output directory](../configuration/task)
 another invocation of the same operation is already using. So an id means it is running. What can
 only fail once it is under way, a credential that will not resolve, a proxy that will not start: is held and reported by [`result`](#result), not lost.
 
