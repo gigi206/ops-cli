@@ -909,22 +909,24 @@ some of them:
 ```toml
 [network]
 mode = "deny"
-allow = ["*.github.com"]
+allow = ["*.example.com"]
 
-[network.reserve."codeload.github.com"]
-by = ["git"]
+[network.reserve."git.example.com"]
+by = ["git-remote-http"]
 
-[network.reserve."tcp://github.com:22"]
-by = ["ssh", "git"]
+[network.reserve."tcp://git.example.com:22"]
+by = ["ssh"]
 ```
 
-Here `git` may download from `codeload.github.com`, and `ssh` or `git` may open the raw SSH
-tunnel to `github.com:22`. ssh reaches a privileged port through the `ProxyCommand` sbx writes for
-it, and the program behind that relay is the ssh that launched it, so `by = ["ssh"]` names the
-client you ran. Any other program reaching either is refused with a `403` whose
-`X-Sbx-Egress-Reason` is `by-mismatch`, and [`sbx net logs`](../networking/observability#which-program-made-the-request)
-shows the refusal with the program that made it. The rest of `*.github.com` stays open to every
-program: the wider `allow` does not reopen a reserved destination.
+Here git may clone from `git.example.com` over HTTPS, and `ssh` may open the raw SSH tunnel to its
+port 22. The program to name is the one that holds the connection, which is not always the command
+you typed: git speaks HTTPS through a helper, `git-remote-http`, so `by = ["git"]` would refuse it.
+ssh reaches a privileged port through the `ProxyCommand` sbx writes for it, and the program behind
+that relay is the ssh that launched it, so `by = ["ssh"]` names the client you ran. Any other
+program reaching either is refused with a `403` whose `X-Sbx-Egress-Reason` is `by-mismatch`, and
+[`sbx net logs`](../networking/observability#which-program-made-the-request) shows the refusal with
+the program that made it, which is the name to write. The rest of `*.example.com` stays open to
+every program: the wider `allow` does not reopen a reserved destination.
 
 A reservation is also the rule that opens its destination to the programs it names. Its key
 joins the `allow` list, so the `tcp://` entry above needs no `allow` line of its own. A `deny`
@@ -936,8 +938,8 @@ The key names hosts and ports, in the [rule grammar](../networking/rules): an IP
 `re:` pattern is refused: a reservation is decided on every plane, the raw `tcp://` splice
 included, where there is no path to read. The verb prefix narrows what the named programs may
 send through the `allow` rule; the reservation itself covers the destination whatever the verb, and
-whatever the scheme the request arrives on: `codeload.github.com` reserved over HTTPS stays
-reserved when a `tcp://codeload.github.com:443` rule splices the same host and port raw.
+whatever the scheme the request arrives on: `git.example.com` reserved over HTTPS stays
+reserved when a `tcp://git.example.com:443` rule splices the same host and port raw.
 
 `by` takes the entries [`[secret] by`](secret#held-for-named-programs-by) does: a bare file name,
 an absolute path inside the cage, or `sha256:` and the executable's digest. The program is named
@@ -949,7 +951,7 @@ that does not classify, names a path or a pattern, or whose `by` is missing, emp
 Left out, it would leave its destination open to every program a wider `allow` admits.
 
 A destination holds one reservation, compared by host and port whatever scheme names it:
-`codeload.github.com`, `https://codeload.github.com:443` and `tcp://codeload.github.com:443` are one
+`git.example.com`, `https://git.example.com:443` and `tcp://git.example.com:443` are one
 destination. Two of those spellings in one table stop the launch, since which `by` was meant is not
 sbx's to guess. A project `[app.<name>.network]` with no `mode` adds its reservations to the app
 profile's, as it adds its rules, and one that reserves a destination the profile already reserves
