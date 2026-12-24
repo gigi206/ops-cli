@@ -234,6 +234,8 @@ pub(crate) use proxy::{
     AddrRefusal, ServedRequest, builtin_allow_rules, header_name_eq, ip_refusal, names_exact_host,
     one_writer_a_header, refused_target, rule_destination, served_request, union_with_builtin,
 };
+/// A terminal held by sbx for a program it runs, for the web console, whose page is that terminal.
+pub(crate) use pty::{on_its_own_terminal, pair as terminal_pair, resize as resize_terminal};
 pub(crate) use search::run as search;
 /// The running build's path as the kernel resolves it for the process that asks. Re-exported so
 /// `sbx doctor` runs its capture probe through the same image a launch does, not through a path

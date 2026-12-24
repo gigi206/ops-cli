@@ -1,0 +1,801 @@
+//! The page as a person has it: served by the console, and driven in a real browser.
+//!
+//! What the server answers is tested beside its code. Here is what only a browser tells: that each
+//! page draws, reads out and fits, that what is typed gets where it goes, and that what the page
+//! asks for is what the server knows.
+//!
+//! They run where a Chrome is installed. `SBX_REQUIRE_BROWSER=1` has a machine without one fail them,
+//! which is how the workflow that must run them is held to it.
+
+mod browser;
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, Condvar, Mutex};
+
+use serde_json::Value as Json;
+
+use self::browser::Browser;
+use super::api::tests::Desk;
+use super::live::tests::Machine;
+use super::*;
+use crate::sandbox;
+use crate::sandbox::control::{HttpVer, LogVerdict, Plane, Proto, RpcKind, Verdict};
+use crate::session::{Kind, Registry, Session, SessionRuntime, read_start_ticks};
+use crate::testutil::TmpDir;
+
+/// A console on a project of its own, and the browser its page is open in.
+struct Stage {
+    /// Dropped first: its page asks the console of the project for as long as it is open.
+    browser: Browser,
+    desk: Desk,
+    /// Where the browser keeps what it knows.
+    _profile: TmpDir,
+    /// Given back last, once the browser has ended.
+    _place: Place,
+}
+
+/// How many browsers run at once. More of them than a machine has room for are each too slow for
+/// what a test waits for.
+const AT_ONCE: usize = 4;
+
+/// One of the [`AT_ONCE`] browsers there may be.
+struct Place;
+
+static TAKEN: Mutex<usize> = Mutex::new(0);
+static GIVEN_BACK: Condvar = Condvar::new();
+
+impl Place {
+    /// Wait for one.
+    fn take() -> Self {
+        let taken = TAKEN.lock().unwrap();
+        let full = |taken: &mut usize| *taken >= AT_ONCE;
+        *GIVEN_BACK.wait_while(taken, full).unwrap() += 1;
+        Place
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        *TAKEN.lock().unwrap() -= 1;
+        GIVEN_BACK.notify_one();
+    }
+}
+
+impl Stage {
+    /// Open the page on what `writes` puts in the folders of the desk, or `None` where there is no
+    /// browser. The console runs a script of the project in place of `sbx`, the one named as the verb.
+    fn open(writes: impl FnOnce(&Desk)) -> Option<Self> {
+        Self::on(|desk| {
+            writes(desk);
+            desk.data_dir()
+        })
+    }
+
+    /// [`Self::open`], on the data directory `sets` answers.
+    fn on(sets: impl FnOnce(&Desk) -> PathBuf) -> Option<Self> {
+        let Some(exe) = browser::installed() else {
+            skip_incapable!("skipping a test of the console's page: no Chrome is on PATH");
+            return None;
+        };
+        let place = Place::take();
+        let desk = Desk::new();
+        let data = sets(&desk);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let console = Arc::new(Console {
+            gate: Gate::new(listener.local_addr().unwrap().port()),
+            project: desk.project(),
+            state: api::State::starting_with(Some(data), "/bin/sh".into()),
+            answering: AtomicUsize::new(0),
+            stranger_told: AtomicBool::new(false),
+        });
+        let address = link(&console.gate).unwrap();
+        // It ends with the process: a listener has no end of its own.
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                take(&console, stream);
+            }
+        });
+        let profile = TmpDir::new();
+        let mut browser = Browser::start(&exe, profile.path());
+        browser.opens(&address);
+        browser.settles();
+        Some(Stage {
+            browser,
+            desk,
+            _profile: profile,
+            _place: place,
+        })
+    }
+
+    /// Start `command` in a terminal of the page, and wait until it reads `ready`.
+    fn starts(&mut self, command: &str) {
+        self.browser.goes("#/start");
+        self.browser.fills("Command", command);
+        self.browser.presses("Start it");
+        // It starts at a size of its own, and is then given the one the window has room for.
+        self.browser.until(
+            "sbx.screen().includes('ready') && (sbx.size().rows !== 30 || sbx.size().columns !== 100)",
+        );
+    }
+
+    /// Wait until the terminal reads `text`, whatever rows it is on.
+    #[track_caller]
+    fn reads(&mut self, text: &str) {
+        self.browser
+            .until(&format!("sbx.screen().includes({text:?})"));
+    }
+
+    fn script(&self, verb: &str) -> PathBuf {
+        self.desk.project().join(verb)
+    }
+}
+
+fn lines(told: &Json) -> Vec<&str> {
+    told.as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Json::as_str)
+        .collect()
+}
+
+/// A program for each thing a terminal is tested for. What it is typed is shown as characters.
+const PROGRAMS: &str = r#"
+stty raw -echo
+case "$*" in
+  *keys*) printf 'ready '; exec cat -vT ;;
+  *modes*) printf '\033[?1h\033[?2004h\033[?1000h\033[?1006hready '; exec cat -vT ;;
+  *colours*) printf 'ready \033[1;32mgood\033[0m \033[48;2;10;20;30mdeep\033[0m \346\227\245x\r\n'; exec cat ;;
+  *ends*) printf 'one\r\ntwo\r\nready\r\n'; head -c 1 > /dev/null; exit 7 ;;
+esac
+"#;
+
+fn with_programs(desk: &Desk) {
+    std::fs::write(desk.project().join("run"), PROGRAMS).unwrap();
+}
+
+/// What the sweep below is worth: each of its checks fails on a page that has what it looks for.
+#[test]
+fn the_checks_of_a_page_see_what_is_wrong_with_one() {
+    let Some(mut stage) = Stage::open(|_| {}) else {
+        return;
+    };
+    assert_eq!(stage.browser.tells("sbx.wrong()"), serde_json::json!([]));
+    for (breaks, seen) in [
+        (
+            "el.style.color = '#c9c4bc'; el.textContent = 'pale'",
+            "pale",
+        ),
+        (
+            "el.append(document.createElement('button'))",
+            "no name: button",
+        ),
+        (
+            "el.id = 'one'; el.append(el.cloneNode())",
+            "two elements are one",
+        ),
+        (
+            "el.setAttribute('aria-describedby', 'none')",
+            "names nothing",
+        ),
+        (
+            "el.style.width = '200vw'; el.textContent = 'x'",
+            "scrolls sideways",
+        ),
+        ("Promise.reject('late')", "rejection: late"),
+        ("el.setAttribute('onclick', 'x()'); el.click()", "policy: "),
+    ] {
+        stage.browser.tells(&format!(
+            "(() => {{ document.querySelector('#broken')?.remove(); const el = document.createElement('p'); \
+             const box = document.createElement('div'); box.id = 'broken'; box.append(el); \
+             document.querySelector('.page').append(box); {breaks}; }})()"
+        ));
+        stage
+            .browser
+            .tells("new Promise((then) => setTimeout(then, 50))");
+        let wrong = stage.browser.tells("sbx.wrong()");
+        let wrong = lines(&wrong);
+        assert!(
+            wrong.iter().any(|line| line.contains(seen)),
+            "{breaks}: {wrong:?}"
+        );
+    }
+}
+
+/// Every page the page links to, from the first on: as it is, in the dark, and on a small screen.
+#[test]
+fn every_page_can_be_read() {
+    let Some(mut stage) = Stage::open(|desk| {
+        desk.write_global("sbx.toml", GLOBAL);
+        desk.write_global("apps/agent.toml", APP);
+        desk.write_global("bundles/tools.toml", BUNDLE);
+        desk.write_global("net-groups/hosts.toml", GROUP);
+        desk.approved(PROJECT);
+    }) else {
+        return;
+    };
+    // Each of them is read whole, so that the pages have something to show.
+    for of in [serde_json::json!({}), serde_json::json!({ "app": "agent" })] {
+        let warnings = stage.desk.get("effective", of)["warnings"].clone();
+        assert!(warnings.as_array().is_none_or(Vec::is_empty), "{warnings}");
+    }
+    let mut found = vec!["#/".to_string()];
+    let mut bad = Vec::new();
+    let mut at = 0;
+    while let Some(hash) = found.get(at).cloned() {
+        at += 1;
+        stage.browser.goes(&hash);
+        for link in lines(&stage.browser.tells("sbx.links()")) {
+            if !found.iter().any(|had| had == link) {
+                found.push(link.into());
+            }
+        }
+        // What is folded is read too.
+        stage.browser.tells(
+            "document.querySelectorAll('.page details').forEach((el) => { el.open = true; })",
+        );
+        stage.browser.settles();
+        for (width, dark) in [(1280, false), (1280, true), (375, false)] {
+            stage.browser.sized(width, 820, dark);
+            stage.browser.tells("new Promise(requestAnimationFrame)");
+            for wrong in lines(&stage.browser.tells("sbx.wrong()")) {
+                bad.push(format!(
+                    "{hash} at {width}{}: {wrong}",
+                    if dark { " in the dark" } else { "" }
+                ));
+            }
+        }
+        stage.browser.sized(1280, 820, false);
+    }
+    assert!(at > 60, "{at} pages: {found:#?}");
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+const GLOBAL: &str = r#"
+timezone = "Europe/Paris"
+
+[network]
+mode = "deny"
+allow = ["api.example.com", "{GET} https://cdn.example.com/v1/*", "@hosts", "tcp://db.example.com:5432"]
+deny = ["*.ads.example.com"]
+mute = ["telemetry.example.com"]
+
+[proc]
+mode = "ask"
+allow = ["git"]
+deny = ["curl", "ssh*"]
+
+[limits]
+memory_max = "8G"
+
+[env]
+EDITOR = "vi"
+"#;
+const APP: &str = r#"
+cmd = ["agent", "--fast"]
+use = ["tools"]
+
+[network]
+mode = "deny"
+allow = ["agent.example.com"]
+default_methods = ["GET"]
+"#;
+const BUNDLE: &str = "[packages]\njq = \"nix:jq\"\n";
+const GROUP: &str = "entries = [\"a.example.com\", \"b.example.com\"]\n";
+const PROJECT: &str = r#"
+[fs]
+deny = ["secrets/*.key"]
+
+[seccomp]
+allow = ["ptrace"]
+
+[task.build]
+description = "Build it"
+cmd = ["make", "{what}"]
+params = { what = "^[a-z]+$" }
+network = ["registry.example.com"]
+"#;
+
+/// A setting changed in its form: shown, saved as shown, and never over what someone else wrote.
+#[test]
+fn a_change_is_shown_then_saved_and_never_over_another() {
+    let Some(mut stage) = Stage::open(|desk| desk.approved("# Ours.\n\n[env]\nA = \"1\"\n")) else {
+        return;
+    };
+    let held = |stage: &Stage| std::fs::read_to_string(stage.desk.config()).unwrap();
+    stage.browser.goes("#/edit/project/-/environment");
+    stage.browser.fills("Time zone", "Europe/Paris");
+    stage.browser.press("Tab");
+    stage
+        .browser
+        .until("sbx.text('.ink-pane').includes('timezone = \"Europe/Paris\"')");
+    assert!(
+        !held(&stage).contains("Paris"),
+        "written before it was saved"
+    );
+    stage.browser.presses("Save and trust");
+    stage
+        .browser
+        .until("sbx.text('body').includes('Saved and trusted')");
+    let saved = held(&stage);
+    assert!(
+        saved.starts_with("# Ours.\n\n") && saved.contains("timezone = \"Europe/Paris\""),
+        "{saved}"
+    );
+    assert_eq!(stage.desk.trust_word(), "trusted");
+
+    stage.browser.fills("Time zone", "Asia/Tokyo");
+    stage.browser.press("Tab");
+    stage
+        .browser
+        .until("sbx.text('.ink-pane').includes('Asia/Tokyo')");
+    let theirs = saved.replace("Paris", "Rome");
+    std::fs::write(stage.desk.config(), &theirs).unwrap();
+    stage.browser.presses("Save and trust");
+    stage.browser.until("sbx.named('Load the file again')");
+    assert_eq!(held(&stage), theirs);
+    stage.browser.presses("Load the file again");
+    stage
+        .browser
+        .until("sbx.field('Time zone').value === 'Europe/Rome'");
+}
+
+#[test]
+fn a_setting_is_found_by_its_name() {
+    let Some(mut stage) = Stage::open(|_| {}) else {
+        return;
+    };
+    stage.browser.press("Ctrl+k");
+    stage.browser.until("sbx.field('Find')");
+    stage.browser.types("time zone");
+    stage.browser.press("Enter");
+    stage
+        .browser
+        .until("location.hash === '#/edit/project/-/environment/timezone'");
+}
+
+/// What a session waits for is counted wherever the page is, answered from it, and kept as a rule
+/// once the person has read it.
+#[test]
+fn a_request_is_answered_and_its_rule_kept_from_the_page() {
+    let mut machine = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        desk.write_global("apps/demo.toml", "cmd = \"demo\"\n");
+        desk.approved("[network]\nmode = \"ask\"\n");
+        machine
+            .insert(Machine::on(&desk.project()))
+            .data
+            .path()
+            .into()
+    }) else {
+        return;
+    };
+    let machine = machine.unwrap();
+    let parked = machine.request("POST", "/v1");
+    machine.program(1, "/usr/bin/git");
+    stage.browser.until("document.title.includes('2')");
+    stage.browser.goes("#/requests");
+    // What just came under the pointer is not answered by a press meant for something else.
+    stage
+        .browser
+        .tells("new Promise((then) => setTimeout(then, 700))");
+    let of = |name: &str, button: &str| {
+        format!("sbx.named({button:?}, document.querySelector('.parked[aria-label={name:?}]'))")
+    };
+    stage.browser.clicks(&of("git", "Deny"));
+    stage
+        .browser
+        .until("!document.querySelector('.parked[aria-label=git]')");
+    assert_eq!(machine.waiting(), Vec::<u64>::new());
+
+    stage
+        .browser
+        .tells("new Promise((then) => setTimeout(then, 700))");
+    stage.browser.clicks(&of("api.test:443", "Always"));
+    stage.browser.clicks(&of("api.test:443", "Allow"));
+    stage.browser.until("sbx.named('Save the rule')");
+    assert_eq!(machine.requests.wait(parked, None), Verdict::Allow);
+    stage.browser.presses("Save the rule");
+    stage.browser.until("!document.querySelector('dialog')");
+    let kept = std::fs::read_to_string(stage.desk.config()).unwrap();
+    assert!(kept.contains("api.test"), "{kept}");
+    assert_eq!(stage.desk.trust_word(), "trusted");
+}
+
+#[test]
+fn a_terminal_sends_each_key_as_a_terminal_does() {
+    let Some(mut stage) = Stage::open(with_programs) else {
+        return;
+    };
+    stage.starts("keys");
+    let mut sent = String::new();
+    for (chord, shown) in [
+        ("a", "a"),
+        ("é", "M-CM-)"),
+        ("Enter", "^M"),
+        ("Shift+Enter", "^[^M"),
+        ("Tab", "^I"),
+        ("Shift+Tab", "^[[Z"),
+        ("Backspace", "^?"),
+        ("Ctrl+Backspace", "^H"),
+        ("Escape", "^["),
+        ("ArrowUp", "^[[A"),
+        ("Shift+ArrowUp", "^[[1;2A"),
+        ("Ctrl+ArrowLeft", "^[[1;5D"),
+        ("Home", "^[[H"),
+        ("Delete", "^[[3~"),
+        ("PageUp", "^[[5~"),
+        ("F1", "^[OP"),
+        ("F5", "^[[15~"),
+        ("Alt+b", "^[b"),
+        ("Ctrl+c", "^C"),
+        // The browser's, which pastes.
+        ("Ctrl+v", ""),
+        // The page has a meaning for it anywhere else.
+        ("Ctrl+k", "^K"),
+        ("Ctrl+[", "^["),
+        ("Ctrl+_", "^_"),
+    ] {
+        stage.browser.press(chord);
+        sent += shown;
+        stage.reads(&format!("ready {sent}"));
+    }
+    assert_eq!(
+        stage.browser.tells("document.querySelector('dialog')"),
+        Json::Null
+    );
+
+    // The way out for a keyboard, which goes back to the page and to the page's own keys.
+    stage.browser.press("Ctrl+Shift+ArrowUp");
+    stage
+        .browser
+        .until("document.activeElement.closest('.titled')");
+    stage.browser.press("Ctrl+k");
+    stage
+        .browser
+        .until("document.querySelector('dialog[open]')");
+}
+
+#[test]
+fn a_terminal_gives_a_program_the_forms_it_asks_for() {
+    let Some(mut stage) = Stage::open(with_programs) else {
+        return;
+    };
+    stage.starts("modes");
+    stage.browser.press("ArrowUp");
+    stage.reads("ready ^[OA");
+    // The mark that ends what is pasted is not taken from what is pasted.
+    stage.browser.tells(
+        "(() => { const held = new DataTransfer(); held.setData('text/plain', 'a\\nb\\x1b[201~c'); \
+         document.activeElement.dispatchEvent(new ClipboardEvent('paste', { clipboardData: held, \
+         bubbles: true, cancelable: true })); })()",
+    );
+    stage.reads("^[OA^[[200~a^Mbc^[[201~");
+    let place = stage.browser.tells(
+        "(() => { const { x, y, width, height } = document.querySelector('.sheet').getBoundingClientRect(); \
+         const { columns, rows } = sbx.size(); \
+         return [x + (width / columns) * 3.5, y + (height / rows) * 2.5]; })()",
+    );
+    let (x, y) = (place[0].as_f64().unwrap(), place[1].as_f64().unwrap());
+    stage.browser.clicks_at((x, y));
+    stage.reads("^[[201~^[[<0;4;3M^[[<0;4;3m");
+}
+
+#[test]
+fn a_terminal_draws_what_a_program_wrote_and_finds_it_again() {
+    let Some(mut stage) = Stage::open(with_programs) else {
+        return;
+    };
+    stage.starts("colours");
+    stage.reads("\u{65e5}x");
+    let look = "(() => { const run = (text) => [...document.querySelectorAll('.sheet span')].find((el) => el.textContent === text); \
+                const good = getComputedStyle(run('good')); \
+                return [good.fontWeight, good.color !== getComputedStyle(document.querySelector('.terminal')).color, \
+                getComputedStyle(run('deep')).backgroundColor, \
+                Math.round(run('\u{65e5}').getBoundingClientRect().width / run('good').getBoundingClientRect().width * 4)]; })()";
+    let looks = serde_json::json!(["700", true, "rgb(10, 20, 30)", 2]);
+    assert_eq!(stage.browser.tells(look), looks);
+
+    // The console holds the screen, and not the page.
+    stage.browser.reloads();
+    stage.reads("\u{65e5}x");
+    assert_eq!(stage.browser.tells(look), looks);
+    stage.browser.press("x");
+    stage.reads("x");
+
+    // The program is told of the size of the window.
+    let before = stage.browser.tells("sbx.size()");
+    stage.browser.sized(700, 500, false);
+    stage
+        .browser
+        .until(&format!("sbx.size().columns < {}", before["columns"]));
+
+    stage.browser.presses("Close it");
+    stage.browser.presses("Close it");
+    stage.browser.until("location.hash === '#/sessions'");
+}
+
+#[test]
+fn a_terminal_takes_the_whole_window_and_gives_it_back() {
+    let Some(mut stage) = Stage::open(with_programs) else {
+        return;
+    };
+    stage.starts("keys");
+    let before = stage.browser.tells("sbx.size()");
+    let wider = format!(
+        "sbx.size().columns > {} && sbx.size().rows > {}",
+        before["columns"], before["rows"]
+    );
+    stage.browser.presses("Full screen");
+    stage.browser.until(&wider);
+    stage.browser.until(
+        "!sbx.shown(document.querySelector('.map')) && !sbx.shown(document.querySelector('.bar'))",
+    );
+    assert_eq!(stage.browser.tells("sbx.wrong()"), serde_json::json!([]));
+    // The keyboard is still the program's, Escape among its keys.
+    stage.browser.press("Escape");
+    stage.reads("ready ^[");
+    stage.browser.press("Ctrl+Shift+F");
+    let same = format!("sbx.size().columns === {}", before["columns"]);
+    stage.browser.until(&same);
+
+    // A page that is not a terminal has its top and its menu.
+    stage.browser.press("Ctrl+Shift+F");
+    stage.browser.until(&wider);
+    stage.browser.goes("#/sessions");
+    stage
+        .browser
+        .until("sbx.shown(document.querySelector('.map'))");
+}
+
+#[test]
+fn a_terminal_whose_program_has_ended_says_how_and_keeps_what_it_wrote() {
+    let Some(mut stage) = Stage::open(with_programs) else {
+        return;
+    };
+    stage.starts("ends");
+    stage.browser.press("Enter");
+    stage
+        .browser
+        .until("sbx.text('.state').includes('exit status: 7')");
+    stage.reads("two");
+    // Nothing is left under the last line, which would push it out of view.
+    let last = "document.querySelector('.sheet').lastElementChild.textContent";
+    assert_eq!(stage.browser.tells(last), "ready");
+    stage.browser.goes("#/sessions");
+    stage.browser.until("sbx.named('See what it left')");
+}
+
+#[test]
+fn a_launch_in_the_background_is_cancelled_from_the_page() {
+    let Some(mut stage) = Stage::open(|desk| {
+        let script = "echo fetching; sleep 60 & wait; echo ran > ran";
+        std::fs::write(desk.project().join("run"), script).unwrap();
+    }) else {
+        return;
+    };
+    stage.browser.goes("#/start");
+    stage.browser.presses("In the background");
+    stage.browser.fills("Command", "npm run dev");
+    stage
+        .browser
+        .until("sbx.text('.page').includes('sbx run --detach --observe -- npm run dev')");
+    stage.browser.presses("Start it");
+    stage
+        .browser
+        .until("sbx.text('.journal').includes('fetching')");
+    stage.browser.presses("Cancel it");
+    stage
+        .browser
+        .until("sbx.text('h1') === 'The start was cancelled'");
+    stage.browser.presses("Change it");
+    stage.browser.until("sbx.named('Start it')");
+    assert!(!stage.script("ran").exists());
+}
+
+/// What a project asks for is read before it is approved, and the approval can be taken back.
+#[test]
+fn a_project_is_approved_and_the_approval_taken_back() {
+    let Some(mut stage) = Stage::open(|desk| {
+        std::fs::write(desk.config(), "binds = [\"/srv/media\"]\n").unwrap();
+    }) else {
+        return;
+    };
+    stage.browser.presses("Settings not approved");
+    stage.browser.reads("/srv/media");
+    stage.browser.presses("Trust these contents");
+    stage.browser.until("sbx.text('.chip').includes('Trusted')");
+    assert_eq!(stage.desk.trust_word(), "trusted");
+    stage.browser.presses("Take back your approval");
+    stage.browser.agrees("Take it back");
+    stage
+        .browser
+        .until("sbx.text('.chip').includes('Settings not approved')");
+    assert_eq!(stage.desk.trust_word(), "untrusted");
+}
+
+/// An app, a bundle and a group are each a file of their own, made from the page and deleted there.
+#[test]
+fn what_the_library_holds_is_created_and_deleted_from_the_page() {
+    let Some(mut stage) = Stage::open(|desk| {
+        desk.write_global("bundles/spare.toml", "[packages]\njq = \"nix:jq\"\n");
+        desk.write_global("net-groups/hosts.toml", GROUP);
+    }) else {
+        return;
+    };
+    let app = stage.desk.config_dir().join("apps/helper.toml");
+    stage.browser.goes("#/apps");
+    stage.browser.fills("Filter, or name a new app", "helper");
+    stage.browser.presses("Create");
+    stage.browser.presses("Command");
+    stage.browser.until("sbx.field('Add to Command')");
+    assert!(!app.exists(), "a name alone makes no file");
+    for word in ["helper", "--serve"] {
+        stage.browser.fills("Add to Command", word);
+        stage.browser.press("Enter");
+    }
+    stage
+        .browser
+        .until("sbx.text('.ink-pane').includes('--serve')");
+    stage.browser.presses("Save");
+    stage.browser.until("sbx.named('Delete')");
+    let held = std::fs::read_to_string(&app).unwrap();
+    assert!(held.contains("cmd = [\"helper\", \"--serve\"]"), "{held}");
+
+    for (page, file) in [
+        ("#/edit/app/helper/", "apps/helper.toml"),
+        ("#/edit/bundle/spare/", "bundles/spare.toml"),
+        ("#/edit/group/hosts/", "net-groups/hosts.toml"),
+    ] {
+        let file = stage.desk.config_dir().join(file);
+        stage.browser.goes(page);
+        stage.browser.presses("Delete");
+        stage
+            .browser
+            .until("document.querySelector('dialog[open]')");
+        assert!(file.exists(), "{page}: gone before it was agreed to");
+        stage.browser.agrees("Delete");
+        stage.browser.reads("Deleted");
+        assert!(!file.exists(), "{page}: still there");
+        stage.browser.reloads();
+    }
+}
+
+/// A session in the background, which is `sleep`, and what it is said to have printed.
+fn asleep(data: &std::path::Path, project: PathBuf, printed: &str) -> std::process::Child {
+    let child = Command::new("sleep").arg("120").spawn().expect("sleep");
+    let session = Session {
+        project,
+        pid: child.id(),
+        start_ticks: read_start_ticks(child.id()).unwrap(),
+        kind: Kind::Run,
+        runtime: SessionRuntime::Project,
+        detached: true,
+    };
+    Registry::at(data).register(&session).unwrap();
+    let log = sandbox::detach_log_path(data, child.id());
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let header = format!("=== sbx session {} started=2 ===\n", child.id());
+    std::fs::write(log, header + printed).unwrap();
+    child
+}
+
+/// The card of the session `pid` among the ones of the page.
+fn card(pid: u32) -> String {
+    format!("document.querySelector('.entry:has(a[href*=\"/{pid}/\"])')")
+}
+
+/// Press `name` in the card of the session `pid`, which is closed until then.
+fn within(browser: &mut Browser, pid: u32, name: &str) {
+    let card = card(pid);
+    browser.goes("#/sessions");
+    browser.clicks(&format!("{card}?.querySelector('summary')"));
+    browser.clicks(&format!("sbx.named({name:?}, {card})"));
+}
+
+#[test]
+fn what_a_session_does_and_prints_is_read_then_it_is_stopped() {
+    let (mut machine, mut child) = (None, None);
+    let Some(mut stage) = Stage::on(|desk| {
+        let machine = machine.insert(Machine::on(&desk.project()));
+        let data = machine.data.path();
+        child = Some(asleep(
+            data,
+            desk.project(),
+            "\u{1b}[32mlistening\u{1b}[0m on 3000\n",
+        ));
+        data.into()
+    }) else {
+        return;
+    };
+    let (machine, mut child) = (machine.unwrap(), child.unwrap());
+    let to = |verdict| {
+        machine.log.push(
+            false,
+            "api.test",
+            443,
+            Some("GET"),
+            Some(&format!("/{verdict:?}")),
+            verdict,
+            "no-rule",
+            Proto::Https,
+            HttpVer::H1,
+            RpcKind::None,
+            Plane::Agent,
+        );
+    };
+    within(
+        &mut stage.browser,
+        std::process::id(),
+        "Follow what it does",
+    );
+    to(LogVerdict::Deny);
+    stage.browser.reads("/Deny");
+    to(LogVerdict::Allow);
+    stage.browser.reads("/Allow");
+    stage.browser.clicks("sbx.field('Refused or asked only')");
+    stage.browser.until(
+        "!sbx.text('.journal').includes('/Allow') && sbx.text('.journal').includes('/Deny')",
+    );
+
+    within(&mut stage.browser, child.id(), "Read what it prints");
+    stage.browser.reads("listening on 3000");
+
+    within(&mut stage.browser, child.id(), "Stop it");
+    stage.browser.agrees("Stop it");
+    assert!(!child.wait().unwrap().success());
+    stage.browser.until(&format!("!{}", card(child.id())));
+}
+
+/// Looked at first, then done, with what it says on the page all along, and stopped when asked.
+#[test]
+fn an_upgrade_is_checked_run_and_stopped_from_the_page() {
+    let script = "echo \"asked: $*\"; case \"$*\" in *--dry-run*) exit 0 ;; esac; sleep 60 & wait";
+    let Some(mut stage) = Stage::open(|desk| {
+        std::fs::write(desk.project().join("upgrade"), script).unwrap();
+    }) else {
+        return;
+    };
+    stage.browser.goes("#/upgrade");
+    stage.browser.presses("Check what would move");
+    stage.browser.reads("What an upgrade would move");
+    stage.browser.reads("asked: all --dry-run");
+    stage.browser.presses("Upgrade");
+    stage
+        .browser
+        .until("sbx.text('h1') === 'Upgrading' && sbx.text('.journal').includes('asked: all')");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+    // It is told of wherever the page is meanwhile.
+    stage.browser.goes("#/");
+    stage.browser.goes("#/upgrade");
+    stage.browser.presses("Stop it");
+    stage.browser.reads("Stopped before its end");
+    stage.browser.presses("Done");
+    stage.browser.until("sbx.named('Check what would move')");
+}
+
+/// What a page asked for may be answered once the person has gone to another, where they stay.
+#[test]
+fn an_answer_does_not_bring_back_a_page_that_was_left() {
+    let Some(mut stage) = Stage::open(|desk| {
+        std::fs::write(desk.project().join("upgrade"), "echo asked").unwrap();
+    }) else {
+        return;
+    };
+    stage.browser.goes("#/upgrade");
+    stage.browser.tells(
+        "(() => { const real = fetch; globalThis.fetch = (address, ...rest) => address.endsWith('/roll') \
+         ? new Promise((then) => { globalThis.answers = () => then(real(address, ...rest)); }) \
+         : real(address, ...rest); })()",
+    );
+    stage.browser.presses("Check what would move");
+    stage.browser.until("globalThis.answers");
+    stage.browser.goes("#/trust");
+    stage.browser.tells("answers()");
+    stage.browser.until("sbx.settled()");
+    stage
+        .browser
+        .tells("new Promise((then) => setTimeout(then, 300))");
+    assert_eq!(stage.browser.tells("location.hash"), "#/trust");
+    assert_eq!(stage.browser.tells("sbx.text('h1')"), "Trust");
+}

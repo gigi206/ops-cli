@@ -3,9 +3,11 @@
 //! The launch is a command of its own and not a call into it: the daemon is forked, which takes a
 //! process of a single thread.
 //!
-//! Nothing here ends a launch, as an interrupt at a terminal would not: its daemon left the
-//! terminal before it began to build.
+//! A launch in the background is cancelled as a run is stopped ([`Runs::stop`]): its daemon is among
+//! the processes the command has started, and ends with them before it has run anything. One in a
+//! terminal ends with its terminal.
 
+use std::ffi::OsString;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -14,9 +16,11 @@ use serde_json::{Value as Json, json};
 
 use super::api::{Answer, project_dir};
 use super::http::Response;
+use super::live::OnSession;
 use super::runs::{Asked, Ended, Kind, Runs, Seen};
+use super::terminal::{self, Size, Terminals};
 use super::{live, output};
-use crate::cli::app::detached_launch;
+use crate::cli::app::launch_args;
 use crate::cli::session::last_header_at;
 use crate::config::view::display_argv;
 use crate::{config, diag, sandbox, session};
@@ -31,10 +35,20 @@ pub(super) struct Start {
     words: Vec<String>,
     /// Whether the session records the programs it starts and the files of the project it writes.
     observe: bool,
+    /// The size of the terminal to run it in. Without one it runs in the background.
+    terminal: Option<Size>,
+}
+
+/// A running session to open a shell in, and the size of the terminal it is given.
+#[derive(Deserialize)]
+pub(super) struct Attach {
+    #[serde(flatten)]
+    session: OnSession,
+    terminal: Size,
 }
 
 /// Start a session, or say why nothing was run.
-pub(super) fn start(runs: &Runs, args: &Start) -> Answer {
+pub(super) fn start(runs: &Runs, terminals: &Terminals, args: &Start) -> Answer {
     let unfit = |why: &str| Err(Response::refusal(422, why));
     let project = project_dir(&args.project)?;
     let first = args.words.first();
@@ -44,22 +58,62 @@ pub(super) fn start(runs: &Runs, args: &Start) -> Answer {
         let name = diag::visible(name);
         return unfit(&format!("no app is named `{name}`: {}", config::NAME_RULE));
     }
-    if args.app.is_none() && first.is_none_or(|word| word.is_empty()) {
+    // With no command, `sbx run` opens a shell, which takes a terminal.
+    let no_program = first.map_or(args.terminal.is_none(), |word| word.is_empty());
+    if args.app.is_none() && no_program {
         return unfit("a command begins with the program to run");
     }
     if args.words.iter().any(|word| word.contains('\0')) {
         return unfit("a word of a command cannot hold a NUL character");
     }
     let named = args.app.iter().chain(&args.words).cloned();
+    let what = match args.app.is_none() && first.is_none() {
+        true => "A shell".into(),
+        false => diag::visible(&display_argv(&named.collect::<Vec<_>>())),
+    };
+    let of = json!({ "app": args.app });
+    let background = args.terminal.is_none();
+    let words = launch_args(args.app.as_deref(), &args.words, background, args.observe);
+    if let Some(size) = args.terminal {
+        let id = terminals.open(terminal::Asked {
+            project,
+            what,
+            of,
+            args: words,
+            size,
+        })?;
+        return Ok(json!({ "terminal": id }));
+    }
     let id = runs.run(Asked {
         kind: Kind::Launch,
         project,
-        of: json!({ "app": args.app }),
-        what: diag::visible(&display_argv(&named.collect::<Vec<_>>())),
-        args: detached_launch(args.app.as_deref(), &args.words, args.observe),
-        may_stop: false,
+        of,
+        what,
+        args: words,
+        may_stop: true,
     })?;
     Ok(json!({ "id": id }))
+}
+
+/// Open a shell in a running session, in a terminal of its own: the session goes on when it closes.
+pub(super) fn attach(data_dir: &Path, terminals: &Terminals, args: &Attach) -> Answer {
+    let session = args.session.found(data_dir)?;
+    let name = sandbox::cage_name(session.app(), &session.project);
+    // The shell is opened from the folder of the project when it is still there, and from any other
+    // when it is not: the session is named by its pid alone.
+    let project = match session.project.is_dir() {
+        true => session.project.clone(),
+        false => "/".into(),
+    };
+    let pid = session.pid.to_string();
+    let id = terminals.open(terminal::Asked {
+        project,
+        what: format!("A shell in {name}"),
+        of: json!({ "session": session.pid, "start": session.start_ticks.to_string() }),
+        args: ["session", "attach", &pid].map(OsString::from).into(),
+        size: args.terminal,
+    })?;
+    Ok(json!({ "terminal": id }))
 }
 
 /// How the last launch goes: what it said past what the page has, and what came of it.
@@ -69,6 +123,9 @@ pub(super) fn progress(data_dir: &Path, runs: &Runs, args: &Seen) -> Answer {
     };
     launch.progress(args, |ended| match ended {
         None => Ok(json!({ "state": "starting" })),
+        Some(Ended { session: None, .. }) if launch.is_stopped() => {
+            Ok(json!({ "state": "cancelled" }))
+        }
         Some(ended) => came_of(data_dir, &launch.project, ended),
     })
 }
@@ -79,6 +136,7 @@ pub(super) fn last(runs: &Runs) -> Json {
     runs.last(Kind::Launch).map_or(Json::Null, |launch| {
         let state = match launch.ended() {
             None => "starting",
+            Some(Ended { session: None, .. }) if launch.is_stopped() => "cancelled",
             Some(Ended { session: None, .. }) => "failed",
             Some(_) => "started",
         };
@@ -214,6 +272,30 @@ mod tests {
         assert_eq!(bench.call("starting", json!({})).1["run"]["id"], *id);
         bench.call("leave", json!({ "id": id }));
         assert_eq!(bench.call("starting", json!({})).1["run"], Json::Null);
+    }
+
+    /// The daemon of a launch is a session of its own, and is what sets the sandbox up.
+    #[test]
+    fn a_launch_is_cancelled_with_the_daemon_it_forked() {
+        let bench = Bench::new(&format!(
+            "echo one; setsid sh -c '{}; echo ran > ran' & {}; echo late",
+            wait_for("go"),
+            wait_for("never"),
+        ));
+        let (_, begun) = bench.start(Some("claude"), &[]);
+        let id = &begun["id"];
+        bench.goes(id, &json!(0), |now| now["text"] != "");
+        let (status, stopped) = bench.call("interrupt", json!({ "id": id }));
+        assert_eq!(status, 200, "{stopped}");
+        bench.came(id, "cancelled");
+        let listed = json!({ "what": "claude", "state": "cancelled" });
+        assert_eq!(bench.call("live", json!({})).1["starting"], listed);
+
+        bench.let_go("go");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!bench.project().join("ran").exists(), "its daemon went on");
+        bench.call("leave", json!({ "id": id }));
+        assert_eq!(bench.start(None, &["true"]).0, 200);
     }
 
     /// The command is over when it ends, and not when all it started has let go of its output.

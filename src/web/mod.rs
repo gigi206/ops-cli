@@ -14,6 +14,8 @@ mod http;
 mod journal;
 mod live;
 mod output;
+#[cfg(test)]
+mod page_tests;
 mod plugins;
 mod reconcile;
 mod reports;
@@ -22,6 +24,7 @@ mod rules;
 mod runs;
 mod start;
 mod storage;
+mod terminal;
 mod told;
 
 use std::io::{BufRead as _, IsTerminal as _};

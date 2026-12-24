@@ -63,7 +63,7 @@ impl OnSession {
     }
 
     /// [`Self::find`], for a call that has nothing to say about a session that has ended.
-    fn found(&self, data_dir: &Path) -> Result<Session, Response> {
+    pub(super) fn found(&self, data_dir: &Path) -> Result<Session, Response> {
         self.find(data_dir)?
             .ok_or_else(|| Response::refusal(409, "this session has ended"))
     }
@@ -672,8 +672,8 @@ pub(super) mod tests {
     /// A data directory with one session in it, which is this process: its control sockets are
     /// served by the servers a launch serves them with.
     pub(in crate::web) struct Machine {
-        data: TmpDir,
-        requests: Arc<control::PendingState>,
+        pub(in crate::web) data: TmpDir,
+        pub(in crate::web) requests: Arc<control::PendingState>,
         programs: Arc<PendingExec>,
         overlay: Arc<ProcOverlay>,
         /// What the session records of its connections, and of the programs it starts.
@@ -687,7 +687,7 @@ pub(super) mod tests {
         }
 
         /// [`Self::new`], with the session in `project`.
-        fn on(project: &Path) -> Self {
+        pub(in crate::web) fn on(project: &Path) -> Self {
             let machine = Machine {
                 data: TmpDir::new(),
                 requests: Arc::new(control::PendingState::new()),
@@ -719,14 +719,14 @@ pub(super) mod tests {
         }
 
         /// Park a request, and give what its answer arrives on.
-        fn request(&self, method: &str, path: &str) -> control::Parked {
+        pub(in crate::web) fn request(&self, method: &str, path: &str) -> control::Parked {
             self.requests
                 .enqueue("api.test", 443, method, path, 16)
                 .expect("the queue has room")
         }
 
         /// Park a program under `id`. Its answer goes nowhere: no process waits for it.
-        fn program(&self, id: u64, path: &str) {
+        pub(in crate::web) fn program(&self, id: u64, path: &str) {
             let nobody = std::fs::File::open("/dev/null").unwrap();
             self.programs.park(nobody.as_raw_fd(), id, 1, path);
         }
@@ -757,7 +757,7 @@ pub(super) mod tests {
         }
 
         /// The ids of the programs still parked.
-        fn waiting(&self) -> Vec<u64> {
+        pub(in crate::web) fn waiting(&self) -> Vec<u64> {
             self.programs.list().iter().map(|(id, ..)| *id).collect()
         }
     }

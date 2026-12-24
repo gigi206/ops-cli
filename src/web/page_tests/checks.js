@@ -1,0 +1,112 @@
+// What the tests of the page read from it, set up before its own script.
+
+const wrong = [];
+addEventListener("error", (e) => wrong.push(`error: ${e.message}`));
+addEventListener("unhandledrejection", (e) => wrong.push(`rejection: ${e.reason}`));
+document.addEventListener("securitypolicyviolation", (e) => wrong.push(`policy: ${e.violatedDirective} ${e.blockedURI}`));
+
+const shown = (el) => el.checkVisibility({ visibilityProperty: true, opacityProperty: true });
+const listed = (el, attribute) => (el.getAttribute(attribute) ?? "").split(" ").filter(Boolean);
+const briefly = (el) => `${el.tagName.toLowerCase()}.${el.className} "${el.textContent.trim().slice(0, 40)}"`;
+
+/** The text of `el`, without what is there for the eye alone. */
+const spoken = (el) => [...el.childNodes].map((node) => (node.nodeType === Node.TEXT_NODE ? node.data : node.nodeType === Node.ELEMENT_NODE && node.getAttribute("aria-hidden") !== "true" ? spoken(node) : "")).join("");
+/** The name an assistive technology gives `el`. */
+function nameOf(el) {
+  const labels = listed(el, "aria-labelledby").map((id) => document.getElementById(id)?.textContent ?? "").join(" ");
+  return (labels || el.getAttribute("aria-label") || [...(el.labels ?? [])].map((label) => label.textContent).join(" ")
+    || (el.matches("button, a, summary") ? spoken(el) || [...el.querySelectorAll("img")].map((img) => img.alt).join(" ") : "")).trim();
+}
+
+/** What a screen reader could not make sense of. */
+function unread() {
+  const bad = [];
+  const ids = [...document.querySelectorAll("[id]")].map((el) => el.id);
+  for (const id of new Set(ids.filter((id, at) => ids.indexOf(id) !== at))) bad.push(`two elements are ${id}`);
+  for (const attribute of ["aria-labelledby", "aria-describedby", "aria-controls", "aria-activedescendant", "for"])
+    for (const el of document.querySelectorAll(`[${attribute}]`))
+      for (const id of listed(el, attribute)) if (!document.getElementById(id)) bad.push(`${attribute}=${id} names nothing, on ${briefly(el)}`);
+  for (const el of document.querySelectorAll("input, select, textarea, button, a, summary, dialog, [role=group], [role=radiogroup]"))
+    if (shown(el) && !nameOf(el)) bad.push(`no name: ${briefly(el)}`);
+  return bad;
+}
+
+const drawing = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+/** A colour as red, green, blue and opacity, whatever form the style gives it in. */
+function parts(colour) {
+  drawing.clearRect(0, 0, 1, 1);
+  drawing.fillStyle = colour;
+  drawing.fillRect(0, 0, 1, 1);
+  const [r, g, b, a] = drawing.getImageData(0, 0, 1, 1).data;
+  return [r, g, b, a / 255];
+}
+const over = ([r, g, b, a], [R, G, B]) => [r * a + R * (1 - a), g * a + G * (1 - a), b * a + B * (1 - a), 1];
+function groundOf(el) {
+  const layers = [];
+  for (let up = el; up; up = up.parentElement) {
+    const layer = parts(getComputedStyle(up).backgroundColor);
+    if (layer[3] > 0) layers.unshift(layer);
+    if (layer[3] > 0.99) break;
+  }
+  return layers.reduce((ground, layer) => over(layer, ground), [255, 255, 255, 1]);
+}
+const light = (colour) => colour.slice(0, 3).map((c) => c / 255).map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4)).reduce((sum, c, at) => sum + c * [0.2126, 0.7152, 0.0722][at], 0);
+/** The text whose colour stands out from its ground less than WCAG 2 asks for at level AA. */
+function faint() {
+  const bad = new Set();
+  const texts = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while (texts.nextNode()) {
+    const el = texts.currentNode.parentElement;
+    if (!texts.currentNode.data.trim() || !shown(el) || el.closest(":disabled, [aria-disabled=true], .terminal, .held")) continue;
+    const { color, fontSize, fontWeight } = getComputedStyle(el);
+    const ground = groundOf(el);
+    const [a, b] = [light(over(parts(color), ground)), light(ground)].sort((x, y) => y - x);
+    const large = parseFloat(fontSize) >= 24 || (parseFloat(fontSize) >= 18.66 && Number(fontWeight) >= 700);
+    const ratio = (a + 0.05) / (b + 0.05);
+    if (ratio < (large ? 3 : 4.5)) bad.add(`${ratio.toFixed(2)}: ${briefly(el)}`);
+  }
+  return [...bad];
+}
+
+/** What sticks out of the window, which the page would scroll sideways for. */
+function wide() {
+  const { scrollWidth, clientWidth } = document.documentElement;
+  const page = document.querySelector(".page");
+  return [
+    scrollWidth > clientWidth && `the window scrolls sideways: ${scrollWidth} in ${clientWidth}`,
+    page && page.scrollWidth > page.clientWidth && `the page scrolls sideways: ${page.scrollWidth} in ${page.clientWidth}`,
+  ].filter(Boolean);
+}
+
+/** The calls the page waits for, but for the ones the server holds until something happens. */
+const calls = new Set();
+const real = globalThis.fetch;
+globalThis.fetch = async (address, ...rest) => {
+  const asked = {};
+  if (!/\/api\/(live|screen|type)$/.test(address)) calls.add(asked);
+  try {
+    return await real(address, ...rest);
+  } finally {
+    // What is drawn from the answer is drawn by then.
+    setTimeout(() => calls.delete(asked), 30);
+  }
+};
+
+globalThis.sbx = {
+  shown,
+  settled: () => document.readyState === "complete" && !calls.size && Boolean(document.querySelector(".page")?.childElementCount),
+  links: () => [...new Set([...document.querySelectorAll('a[href^="#/"]')].map((el) => el.getAttribute("href")))],
+  /** What a terminal on the page reads, its rows joined as one line that wraps. */
+  screen: () => [...document.querySelectorAll(".terminal .past > div, .terminal .sheet > div")].map((row) => row.textContent).join(""),
+  size: () => ({
+    columns: Number(getComputedStyle(document.querySelector(".terminal")).getPropertyValue("--columns")),
+    rows: document.querySelectorAll(".sheet > div").length,
+  }),
+  /** What is wrong with the page as it is now. */
+  wrong: () => [...wrong.splice(0), ...unread(), ...faint(), ...wide()],
+  /** The button, link or tab that reads `name`, in the dialog when there is one. */
+  named: (name, within = document.querySelector("dialog[open]") ?? document) => [...within.querySelectorAll("button, a, summary")].find((el) => shown(el) && nameOf(el) === name),
+  /** The field labelled `name`. */
+  field: (name, within = document.querySelector("dialog[open]") ?? document) => [...within.querySelectorAll("input, select, textarea")].find((el) => nameOf(el).startsWith(name)),
+  text: (selector) => document.querySelector(selector)?.innerText ?? "",
+};

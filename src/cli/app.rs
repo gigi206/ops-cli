@@ -556,18 +556,29 @@ struct AppLaunch {
     learn: Option<Learning>,
 }
 
-/// The arguments that start `app`, or the command `words` without one, as a detached session, for a
-/// process that runs sbx to start it. [`parse_app_launch`] and [`crate::cli::parse_run_launch`] read
-/// them back: `words` stand after the `--`, where none of them is an option of sbx.
-pub(crate) fn detached_launch(app: Option<&str>, words: &[String], observe: bool) -> Vec<OsString> {
+/// The arguments that start `app`, or the command `words` without one, for a process that runs sbx
+/// to start it, `detached` or in the terminal it gives it. [`parse_app_launch`] and
+/// [`crate::cli::parse_run_launch`] read them back: `words` stand after the `--`, where none of them
+/// is an option of sbx.
+pub(crate) fn launch_args(
+    app: Option<&str>,
+    words: &[String],
+    detached: bool,
+    observe: bool,
+) -> Vec<OsString> {
     let verb = match app {
         Some(name) => vec!["app", "run", name],
         None => vec!["run"],
     };
-    let observed = observe.then_some("--observe");
-    let head = verb.into_iter().chain(["--detach"]).chain(observed);
-    head.chain(["--"])
-        .chain(words.iter().map(String::as_str))
+    let flags = [(detached, "--detach"), (observe, "--observe")];
+    let flags = flags
+        .into_iter()
+        .filter_map(|(on, flag)| on.then_some(flag));
+    let words = words.iter().map(String::as_str);
+    // With no word at all, the `--` would ask for a command that is not there.
+    let end = (words.len() > 0).then_some("--");
+    (verb.into_iter().chain(flags).chain(end))
+        .chain(words)
         .map(OsString::from)
         .collect()
 }
@@ -4160,22 +4171,26 @@ mod tests {
     #[test]
     fn what_starts_a_session_for_a_person_is_read_back_as_they_asked() {
         let words = ["--detach=no", "--", "-c", "", "--net=allow", "a b"].map(String::from);
-        for observe in [true, false] {
-            let mut line = detached_launch(Some("demo-app"), &words, observe);
+        for (detached, observe) in [(true, true), (true, false), (false, false), (false, true)] {
+            let mut line = launch_args(Some("demo-app"), &words, detached, observe);
             assert_eq!(line.drain(..2).collect::<Vec<_>>(), ["app", "run"]);
             let app = parse_app_launch(&line).unwrap();
             assert_eq!(app.name, "demo-app");
-            assert_eq!((app.detach, app.observe), (true, observe));
+            assert_eq!((app.detach, app.observe), (detached, observe));
             assert_eq!(app.tail, words.each_ref().map(OsString::from));
             assert!(app.learn.is_none() && app.cli.config.is_empty());
 
-            let mut line = detached_launch(None, &words, observe);
+            let mut line = launch_args(None, &words, detached, observe);
             assert_eq!(line.remove(0), "run");
             let run = crate::cli::parse_run_launch(line).unwrap();
-            assert_eq!((run.detach, run.observe), (true, observe));
+            assert_eq!((run.detach, run.observe), (detached, observe));
             assert_eq!(run.cmd, words.each_ref().map(OsString::from));
             assert!(run.cli.config.is_empty());
         }
+        // With no word it is the shell of the project, and an app as its profile starts it.
+        assert_eq!(launch_args(None, &[], false, false), ["run"]);
+        let app = launch_args(Some("demo-app"), &[], true, false);
+        assert_eq!(app, ["app", "run", "demo-app", "--detach"]);
     }
 
     #[test]

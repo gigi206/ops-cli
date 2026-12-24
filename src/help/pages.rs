@@ -1603,11 +1603,12 @@ pub(super) const PAGES: &[Page] = &[
             `sbx doctor` do: whether an address, a file or a program is allowed, whether the\n\
             credentials are found, which reads them, and whether this machine can run a\n\
             sandbox.\n\n\
-            A command or an app is started there as a detached session of the project, which goes\n\
-            on when the console stops. The sessions of the machine are listed, with what each\n\
-            runs, and can be stopped. What one does is followed as it happens, in the lines\n\
-            `sbx logs` shows, and so is what a detached one prints, without its colours and\n\
-            cursor moves.\n\n\
+            A command or an app is started there, in a terminal of the page that ends with the\n\
+            console, or as a detached session of the project, which goes on when the console\n\
+            stops. The sessions of the machine are listed, with what each runs, and can be\n\
+            stopped, and a shell is opened in one as `sbx session attach` does it. What one\n\
+            does is followed as it happens, in the lines `sbx logs` shows, and so is what a\n\
+            detached one prints, without its colours and cursor moves.\n\n\
             `sbx upgrade` is run there too, for the project or for one app, or as a dry run\n\
             first. What it says is shown as it goes, and it can be stopped. `self` is left to\n\
             the terminal.\n\n\

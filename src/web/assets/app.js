@@ -1138,6 +1138,9 @@ async function drawSaved() {
     mark.stood = stands;
   }
   $(".page .waiting-trust")?.replaceWith(drawWaits(currentDraft()));
+  // An app that was only a name has a file from its first save.
+  const deletes = $(".page .deletes");
+  if (deletes) deletes.hidden = !currentDraft().file.exists;
   drawMarks();
   drawFile();
 }
@@ -1151,6 +1154,7 @@ function readRoute() {
   const [, page, kind, name, section, field] = location.hash.split("/").map(decodeURIComponent);
   if (page === "activity") return { page, pid: Number(kind), start: name, view: section };
   if (page === "start" || page === "upgrade") return { page, app: kind };
+  if (page === "terminal") return { page, id: kind };
   if (page === "checks") return { page, about: kind, app: name };
   if (page !== "edit") return { page: page || "home" };
   const scope = name === "-" ? { kind } : { kind, name };
@@ -1221,7 +1225,7 @@ function drawMap() {
       link("#/upgrade", "Upgrades", route.page === "upgrade", h("span", { class: "count", "data-live": "rolling" })),
       link("#/storage", "Storage", route.page === "storage", h("span", { class: "count", "data-live": "cleaning" }))),
     h("section", {}, h("h2", {}, "Running"),
-      link("#/sessions", "Sessions", ["sessions", "activity", "start"].includes(route.page), h("span", { class: "count", "data-live": "sessions" })),
+      link("#/sessions", "Sessions", ["sessions", "activity", "start", "terminal"].includes(route.page), h("span", { class: "count", "data-live": "sessions" })),
       link("#/requests", "Requests", route.page === "requests", h("span", { class: "count", "data-live": "requests" }))),
     ...[...groups].map(([group, sections]) => h("section", {}, h("h2", {}, group),
       sections.map((section) => link(linkTo(scope, section.id), section.title, route.page === "edit" && route.section === section.id)))),
@@ -1251,6 +1255,7 @@ async function drawRoute() {
   const turn = ++drawing;
   // A launch is waited for by the page it was asked on.
   if (route.page !== "start") begun = undefined;
+  if (route.page !== "terminal") fill(false);
   showMap(false);
   showFile(false);
   $(".toasts")?.replaceChildren();
@@ -1296,7 +1301,7 @@ async function drawPage(stays = false) {
   marks = [];
   const page = $(".page");
   if (!page) return;
-  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, start: drawStart, upgrade: drawUpgrade, storage: drawStorage, checks: drawChecks, plugins: drawPlugins, activity: () => (route.view === "output" ? drawOutput() : drawActivity()), requests: drawRequests, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
+  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, start: drawStart, upgrade: drawUpgrade, storage: drawStorage, checks: drawChecks, plugins: drawPlugins, activity: () => (route.view === "output" ? drawOutput() : drawActivity()), terminal: drawTerminal, requests: drawRequests, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
   const turn = drawing;
   const content = await draw();
   // The person has gone to another page since, which this one must not take the place of.
@@ -1335,7 +1340,7 @@ function drawScope() {
       h("div", { class: "segments", role: "group", "aria-label": "Where" }, option({ kind: "app", name: scope.name }, "Everywhere"), option({ kind: "here", name: scope.name }, "In this project")),
       h("a", { class: "button", href: `#/start/${enc(scope.name)}` }, "Start it"),
       h("a", { class: "button", href: `#/upgrade/${enc(scope.name)}` }, "Upgrade it"),
-      scope.kind === "app" && drafts.get(keyOf(scope))?.file.exists && h("button", { class: "quiet", type: "button", onclick: () => removeEntry(scope) }, "Delete"),
+      scope.kind === "app" && h("button", { class: "quiet deletes", type: "button", hidden: !drafts.get(keyOf(scope))?.file.exists, onclick: () => removeEntry(scope) }, "Delete"),
     ]);
 }
 
@@ -1577,6 +1582,7 @@ let steadyFrom = 0;
 
 function drawLive() {
   drawWaiting();
+  terminalHead?.();
   const box = $(".live");
   if (!box) return;
   if (!live) {
@@ -1609,7 +1615,7 @@ function drawLive() {
   }
   if (moved) steadyFrom = performance.now() + 500;
   const above = $(".above", box);
-  const whole = JSON.stringify([!live.unread.length, live.starting]);
+  const whole = JSON.stringify([!live.unread.length, live.starting, live.terminals.map(({ id, over }) => [id, over])]);
   if (moved || above.dataset.whole !== whole) {
     above.dataset.whole = whole;
     above.replaceChildren(...[ofSessions ? aboveSessions(now) : aboveRequests(now)].flat().filter(Boolean));
@@ -1788,6 +1794,16 @@ function aboveRequests(now) {
   return h("div", { class: "row" }, all(`Deny all ${now.size}`, false), all(`Allow all ${now.size}, this once`, true));
 }
 
+/** The terminal of this console that `session` runs in. */
+const terminalOf = (session) => live?.terminals.find(({ pid, start }) => pid === session.pid && start === session.start);
+
+/** Open a shell in a running session, in a terminal of this page. */
+async function openShell(about) {
+  const { terminal } = await call("attach", { ...about, terminal: SIZE });
+  location.hash = `#/terminal/${terminal}`;
+  listen();
+}
+
 function drawSessions() {
   drawn.clear();
   return [h("div", { class: "titled" }, h("h1", {}, "Sessions"), h("a", { class: "button", href: "#/start" }, "Start a session")), h("p", { class: "lead" }, "The sandboxes running on this machine, of every project."), h("div", { class: "live", "data-of": "sessions" })];
@@ -1797,7 +1813,10 @@ function aboveSessions(now) {
   return [
     state === "starting" && h("div", { class: "notice" }, h("p", {}, "Starting ", h("code", {}, what), ". It shows here once it runs."), h("a", { class: "button", href: "#/start" }, "See how it goes")),
     state === "failed" && h("div", { class: "notice bad" }, h("p", {}, h("code", {}, what), " did not start."), h("a", { class: "button", href: "#/start" }, "See why")),
-    !now.size && state !== "starting" && h("div", { class: "notice" }, h("p", {}, "No sandbox is running."), h("p", { class: "help" }, "Start one here, or with ", h("code", {}, "sbx run"), " in the folder of a project.")),
+    // The terminals no session below is in: a shell in one of them, one that is being set up or is over.
+    ...live.terminals.filter((one) => !live.sessions.some((session) => terminalOf(session) === one)).map(({ id, what: of, over, project: at }) =>
+      h("div", { class: "notice" }, h("p", {}, h("code", {}, of), ` in ${at.split("/").pop() || "/"} ${over ? "has ended." : "is in a terminal of this page."}`), h("a", { class: "button", href: `#/terminal/${id}` }, over ? "See what it left" : "Go to it"))),
+    !now.size && !live.terminals.length && state !== "starting" && h("div", { class: "notice" }, h("p", {}, "No sandbox is running."), h("p", { class: "help" }, "Start one here, or with ", h("code", {}, "sbx run"), " in the folder of a project.")),
   ];
 }
 
@@ -1838,6 +1857,17 @@ function sessionCard(session) {
     button.disabled = false;
     await listen();
   };
+  const its = h("a", { class: "button", hidden: true }, "Go to its terminal");
+  const shell = async (e) => {
+    const button = e.target;
+    button.disabled = true;
+    try {
+      await openShell(about);
+    } catch (error) {
+      button.disabled = false;
+      inform("No shell was opened", [error.message]);
+    }
+  };
   const el = h("details", { class: "entry", ontoggle: (e) => { if (e.target === el && el.open) show(); } },
     h("summary", {}, h("b", {}, session.name), asks, age),
     h("div", { class: "inside" },
@@ -1849,6 +1879,7 @@ function sessionCard(session) {
       h("div", { class: "row end" },
         h("a", { class: "button", href: `#/activity/${session.pid}/${enc(session.start)}` }, "Follow what it does"),
         session.detached && h("a", { class: "button", href: `#/activity/${session.pid}/${enc(session.start)}/output` }, "Read what it prints"),
+        its, h("button", { class: "button", type: "button", onclick: shell }, "Open a shell in it"),
         h("button", { class: "button", type: "button", onclick: show }, "Read again"), h("button", { class: "button danger", type: "button", onclick: stop }, "Stop it"))));
   return {
     el,
@@ -1857,6 +1888,9 @@ function sessionCard(session) {
       asks.hidden = !waiting;
       asks.textContent = `${waiting} waiting`;
       age.textContent = next.age === null ? "" : `for ${span(next.age)}`;
+      const terminal = terminalOf(next);
+      its.hidden = !terminal;
+      if (terminal) its.href = `#/terminal/${terminal.id}`;
       return false;
     },
   };
@@ -2172,19 +2206,373 @@ function followRun(name, id, box, take, fail) {
   }, fail);
 }
 
-/** Be done with the run `id`: `href` is then the page for another. */
-async function leaveRun(id, href) {
-  await call("leave", { id });
-  history.replaceState(null, "", href);
-  route = readRoute();
-  await drawPage();
+/** Turn the page to `href` once `answer` has come, unless the person went to another meanwhile. */
+async function turnTo(href, answer) {
+  const from = location.hash;
+  await answer;
+  if (location.hash === from) {
+    history.replaceState(null, "", href);
+    route = readRoute();
+    await drawPage();
+  }
   listen();
 }
+
+/** Be done with the run `id`, after what there is to do `first`: `href` is then the page for another. */
+const leaveRun = (id, href, first) => turnTo(href, Promise.resolve(first?.()).then(() => call("leave", { id })));
+
+// ---------------------------------------------------------------- a terminal
+
+/** The keys that move, by the letter a terminal sends for each. */
+const MOVES = { ArrowUp: "A", ArrowDown: "B", ArrowRight: "C", ArrowLeft: "D", End: "F", Home: "H", F1: "P", F2: "Q", F3: "R", F4: "S" };
+/** The other keys with no character, by the number a terminal sends for each. */
+const NUMBERED = { Insert: 2, Delete: 3, PageUp: 5, PageDown: 6, F5: 15, F6: 17, F7: 18, F8: 19, F9: 20, F10: 21, F12: 24 };
+/** The characters that Ctrl makes a control of, and that are no letter. */
+const CONTROL_KEYS = { " ": 0, "@": 0, "2": 0, "[": 27, "3": 27, "\\": 28, "4": 28, "]": 29, "5": 29, "^": 30, "6": 30, "_": 31, "/": 31, "7": 31, "?": 127, "8": 127 };
+
+/** What a terminal sends for the key `e`, whose arrows are the ones of an `application` when it asked
+ * for them. Nothing for a key whose character the field receives, or that the browser is to have. */
+function keySent(e, application) {
+  if (e.isComposing || e.metaKey || e.getModifierState?.("AltGraph")) return undefined;
+  const { key, shiftKey: shift, altKey: alt, ctrlKey: ctrl } = e;
+  const held = 1 + shift + 2 * alt + 4 * ctrl;
+  if (key in MOVES) {
+    if (held > 1) return `\x1b[1;${held}${MOVES[key]}`;
+    return `\x1b${application || key.startsWith("F") ? "O" : "["}${MOVES[key]}`;
+  }
+  if (key in NUMBERED) return `\x1b[${NUMBERED[key]}${held > 1 ? `;${held}` : ""}~`;
+  const escape = alt ? "\x1b" : "";
+  switch (key) {
+    // A new line that is not the end of what is typed is the same key with Alt, which is what the
+    // programs that tell the two apart read.
+    case "Enter": return shift || alt ? "\x1b\r" : "\r";
+    case "Tab": return shift ? "\x1b[Z" : ctrl ? undefined : `${escape}\t`;
+    case "Backspace": return escape + (ctrl ? "\b" : "\x7f");
+    case "Escape": return `${escape}\x1b`;
+  }
+  if (key.length !== 1 || (ctrl && shift && key !== "_" && key !== "?" && key !== "@" && key !== "^")) return undefined;
+  if (ctrl) {
+    const letter = key.toLowerCase();
+    // The browser pastes, and what it pastes is sent.
+    if (letter === "v") return undefined;
+    const code = letter >= "a" && letter <= "z" ? letter.charCodeAt(0) - 96 : CONTROL_KEYS[key];
+    return code === undefined ? undefined : escape + String.fromCharCode(code);
+  }
+  // A keyboard that writes another character with Alt means that character.
+  return alt && key >= " " && key <= "~" ? escape + key : undefined;
+}
+
+/** What a terminal sends for a move of the mouse on the cell at `row` and `column`. */
+function mouseSent(e, button, row, column, released) {
+  const held = 4 * e.shiftKey + 8 * e.altKey + 16 * e.ctrlKey;
+  return `\x1b[<${button + held};${column + 1};${row + 1}${released ? "m" : "M"}`;
+}
+
+/** What a terminal sends for `text` that is pasted, which a program that asked for it is told from
+ * what is typed. The end of that mark in the text itself would have the rest taken for keys. */
+function pasted(text, marked) {
+  const lines = text.replace(/\r?\n/g, "\r");
+  return marked ? `\x1b[200~${lines.replaceAll("\x1b[201~", "")}\x1b[201~` : lines;
+}
+
+/** The colour `of` a character: the sixteen of the page, the cube and the greys, or one given whole. */
+function colourOf(of) {
+  if (typeof of !== "number") return of;
+  if (of < 16) return `var(--t${of})`;
+  if (of >= 232) { const grey = 8 + 10 * (of - 232); return `rgb(${grey} ${grey} ${grey})`; }
+  const part = (n) => (n ? 55 + 40 * n : 0);
+  const at = of - 16;
+  return `rgb(${part(Math.floor(at / 36))} ${part(Math.floor(at / 6) % 6)} ${part(at % 6)})`;
+}
+const MARKS = [[1, "bold"], [2, "faint"], [4, "italic"], [8, "underlined"], [32, "hidden"], [64, "struck"]];
+
+/** A part of a line of a terminal: its text, its colours and marks, and the columns it is held to. */
+function runOf([text, style, columns]) {
+  if (!style && !columns) return document.createTextNode(visible(text));
+  const run = h("span", {}, text);
+  if (style) {
+    const [ink, ground, marks] = style;
+    const reversed = marks & 16;
+    let [front, back] = reversed ? [ground ?? "var(--stone)", ink ?? "var(--stone-ink)"] : [ink, ground];
+    // The sixteen are light enough to be read on stone, so what is written on one of them in the
+    // light of the text, or in none, is written in stone.
+    const light = (of) => of === null || of === 7 || of === 15 || of === "var(--stone-ink)";
+    if (typeof back === "number" && back < 16 && back % 8 && light(front)) front = "var(--stone)";
+    if (front !== null) run.style.color = colourOf(front);
+    if (back !== null) run.style.background = colourOf(back);
+    for (const [mark, name] of MARKS) if (marks & mark) run.classList.add(name);
+  }
+  if (columns) {
+    run.classList.add("held");
+    run.style.width = `${columns}ch`;
+  }
+  return run;
+}
+
+/** Whether the terminal has the window to itself. */
+const isFull = () => "full" in document.documentElement.dataset;
+/** Give the terminal the whole window, or the page its place back. It is given the whole screen too
+ * where the browser can leave Escape to the program: anywhere else that key would end it. */
+async function fill(on) {
+  if (on === isFull()) return;
+  document.documentElement.toggleAttribute("data-full", on);
+  terminalHead?.();
+  if (!on) {
+    navigator.keyboard?.unlock?.();
+    if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
+    return;
+  }
+  if (!navigator.keyboard?.lock) return;
+  // Refused, it is the window alone that is filled.
+  await navigator.keyboard.lock(["Escape"]).then(() => document.documentElement.requestFullscreen()).catch(() => {});
+}
+document.addEventListener("fullscreenchange", () => { if (!document.fullscreenElement) fill(false); });
+
+/** The terminal `id`, for as long as it is on the page. */
+function drawTerminal() {
+  const id = Number(route.id);
+  const title = h("h1", {}, "Terminal");
+  const lead = h("p", { class: "lead" }, "Opening it.");
+  const buttons = h("div", { class: "row" });
+  const state = h("div", { class: "state", role: "status" });
+  const past = h("div", { class: "past" });
+  const sheet = h("div", { class: "sheet" });
+  const cursor = h("i", { class: "cursor", "aria-hidden": "true", hidden: true });
+  const hint = h("p", { class: "hint", id: freshId() }, h("kbd", {}, "Ctrl Shift ↑"), " leaves the terminal for the page, ", h("kbd", {}, "Ctrl Shift F"), " gives it the whole screen.");
+  const field = h("textarea", { class: "keys", "aria-label": "Type in the terminal", "aria-describedby": hint.id, autocomplete: "off", autocapitalize: "off", autocorrect: "off", spellcheck: "false", rows: 1 });
+  // The keys a touch keyboard has not.
+  const press = (label, name, sent) => h("button", { class: "button", type: "button", "aria-label": name, onclick: () => { toEnd(); type(sent()); field.focus({ preventScroll: true }); } }, label);
+  const arrow = (letter) => () => `\x1b${now.arrows ? "O" : "["}${letter}`;
+  const touch = h("div", { class: "row touch", role: "group", "aria-label": "Keys" },
+    press("Esc", "Escape", () => "\x1b"), press("Tab", "Tab", () => "\t"), press("Ctrl C", "Control C", () => "\x03"),
+    press("↑", "Up", arrow("A")), press("↓", "Down", arrow("B")), press("←", "Left", arrow("D")), press("→", "Right", arrow("C")));
+  const probe = h("span", { class: "probe", "aria-hidden": "true" }, "0".repeat(100));
+  const box = h("div", { class: "terminal", role: "group", "aria-label": "Terminal" }, past, h("div", { class: "screen" }, sheet, cursor, field), probe);
+
+  let now = { seen: 0, past: { next: 0 }, mouse: 0 };
+  let over = false;
+  let lost;
+  let bells;
+
+  // ---- what is typed goes one call after another, in the order it was typed
+  let typing = "";
+  let sending = false;
+  const type = async (text) => {
+    if (over || !text) return;
+    typing += text;
+    if (sending) return;
+    sending = true;
+    while (typing) {
+      const part = typing;
+      typing = "";
+      try {
+        await call("type", { id, text: part });
+      } catch (e) {
+        typing = "";
+        if (!over) tell(e.message);
+      }
+    }
+    sending = false;
+  };
+  const chosen = () => { const of = getSelection(); return !of.isCollapsed && box.contains(of.anchorNode) ? of.toString() : ""; };
+  const copy = () => { navigator.clipboard.writeText(chosen()).then(() => getSelection().removeAllRanges(), () => toast("The browser did not let it be copied.")); };
+
+  field.addEventListener("keydown", (e) => {
+    if (e.ctrlKey && e.shiftKey && e.key === "ArrowUp") { e.preventDefault(); e.stopPropagation(); $("a, button", buttons)?.focus(); return; }
+    if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "f") { e.preventDefault(); e.stopPropagation(); fill(!isFull()); return; }
+    if (e.ctrlKey && !e.altKey && e.key.toLowerCase() === "c" && chosen()) { e.preventDefault(); copy(); return; }
+    const sent = over ? undefined : keySent(e, now.arrows);
+    // What the program reads is not for the page: Ctrl+K and Escape have a meaning in both.
+    if (!over) e.stopPropagation();
+    if (sent === undefined) return;
+    e.preventDefault();
+    toEnd();
+    type(sent);
+  });
+  // A character comes by the field, which composes the ones made of several keys.
+  const written = () => { const text = field.value; field.value = ""; type(text.replace(/\n/g, "\r")); };
+  field.addEventListener("input", (e) => { if (!e.isComposing) { toEnd(); written(); } });
+  field.addEventListener("compositionend", written);
+  field.addEventListener("paste", (e) => { e.preventDefault(); toEnd(); type(pasted(e.clipboardData.getData("text"), now.paste)); });
+  for (const [event, sent] of [["focus", "\x1b[I"], ["blur", "\x1b[O"]]) field.addEventListener(event, () => { box.classList.toggle("on", event === "focus"); if (now.focus) type(sent); });
+
+  // ---- the mouse is the program's when it asks for it, and the person's with Shift
+  const cellAt = (e) => {
+    const { left, top, width, height } = sheet.getBoundingClientRect();
+    const at = (from, size, count) => Math.max(0, Math.min(count - 1, Math.floor((from / size) * count)));
+    return [at(e.clientY - top, height, now.height), at(e.clientX - left, width, now.columns)];
+  };
+  let button;
+  let last = "";
+  box.addEventListener("mousedown", (e) => {
+    if (e.target === box && e.offsetX > box.clientWidth) return;
+    if (!now.mouse || e.shiftKey || over) return;
+    e.preventDefault();
+    field.focus({ preventScroll: true });
+    button = e.button;
+    type(mouseSent(e, button, ...cellAt(e)));
+  });
+  box.addEventListener("mousemove", (e) => {
+    if (!now.mouse || now.mouse === 1000 || over || (e.shiftKey && button === undefined)) return;
+    if (button === undefined && now.mouse !== 1003) return;
+    const sent = mouseSent(e, 32 + (button ?? 3), ...cellAt(e));
+    if (sent !== last) type(sent);
+    last = sent;
+  });
+  const released = (e) => {
+    if (!box.isConnected) return removeEventListener("mouseup", released);
+    if (button !== undefined && now.mouse) type(mouseSent(e, button, ...cellAt(e), true));
+    button = undefined;
+  };
+  addEventListener("mouseup", released);
+  box.addEventListener("contextmenu", (e) => { if (now.mouse && !e.shiftKey && !over) e.preventDefault(); });
+  // A click that chose no text is for typing.
+  box.addEventListener("click", () => { if (!chosen()) field.focus({ preventScroll: true }); });
+  let turned = 0;
+  box.addEventListener("wheel", (e) => {
+    if (over || e.shiftKey || !(now.mouse || now.whole)) return;
+    e.preventDefault();
+    turned += e.deltaMode === 1 ? e.deltaY : e.deltaY / (sheet.offsetHeight / now.height);
+    const lines = Math.trunc(turned);
+    if (!lines) return;
+    turned -= lines;
+    const up = lines < 0;
+    const once = now.mouse ? mouseSent(e, up ? 64 : 65, ...cellAt(e)) : `\x1b${now.arrows ? "O" : "["}${up ? "A" : "B"}`;
+    type(once.repeat(Math.min(Math.abs(lines), now.height)));
+  }, { passive: false });
+
+  // ---- its size is the one of its place on the page
+  let fitted = "";
+  const fit = async () => {
+    const wide = probe.getBoundingClientRect().width / 100;
+    const high = probe.getBoundingClientRect().height;
+    const style = getComputedStyle(box);
+    const room = (of, ...sides) => of - sides.reduce((sum, side) => sum + parseFloat(style[side]), 0);
+    const columns = Math.floor(room(box.clientWidth, "paddingLeft", "paddingRight") / wide);
+    const rows = Math.floor(room(box.clientHeight, "paddingTop", "paddingBottom") / high);
+    if (!(columns > 1 && rows > 0) || over || fitted === `${columns} ${rows}`) return;
+    fitted = `${columns} ${rows}`;
+    await call("fit", { id, columns, rows }).catch(() => { fitted = ""; });
+  };
+  let resizing;
+  new ResizeObserver(() => { clearTimeout(resizing); resizing = setTimeout(() => { if (box.isConnected) { fit(); if (!away) toEnd(); } }, 60); }).observe(box);
+
+  // ---- the last line stays in view until the person scrolls up from it
+  let away = false;
+  const latest = h("button", { class: "button latest", type: "button", hidden: true, onclick: () => { toEnd(); field.focus({ preventScroll: true }); } }, "Back to the end");
+  const toEnd = () => { box.scrollTop = box.scrollHeight; away = false; latest.hidden = true; };
+  box.addEventListener("scroll", () => { away = box.scrollHeight - box.scrollTop - box.clientHeight > 4; latest.hidden = !away; });
+
+  const tell = (why) => { lost = why; say(state, unread(lost), over && ended()); };
+  const line = (runs) => h("div", {}, runs.map(runOf));
+  const drawPast = ({ first, from, next, lines }) => {
+    const had = now.past.next;
+    // Lines went by that this page was not given, or it is a page loaded anew.
+    if (from > had) past.replaceChildren();
+    past.append(...lines.map(line));
+    while (past.children.length > next - first) past.firstElementChild.remove();
+  };
+  const draw = (next) => {
+    drawPast(next.past);
+    while (sheet.children.length > next.height) sheet.lastElementChild.remove();
+    while (sheet.children.length < next.height) sheet.append(h("div", {}));
+    for (const [at, runs] of next.rows) sheet.children[at].replaceChildren(...runs.map(runOf));
+    // The rows a program that has ended left blank would hide what is above them.
+    while (next.over && sheet.lastElementChild && !sheet.lastElementChild.textContent.trim()) sheet.lastElementChild.remove();
+    past.hidden = next.whole;
+    box.style.setProperty("--columns", next.columns);
+    cursor.hidden = !next.cursor || Boolean(next.over);
+    if (next.cursor) {
+      const [row, column] = next.cursor;
+      box.style.setProperty("--row", row);
+      box.style.setProperty("--column", column);
+    }
+    if (bells !== undefined && next.bells > bells) { box.classList.remove("rung"); requestAnimationFrame(() => box.classList.add("rung")); }
+    bells = next.bells;
+    now = next;
+    if (!away) toEnd();
+  };
+
+  /** What can be done with it, which changes when its session is listed and when it ends. */
+  let about;
+  const drawAbout = () => {
+    const { project: at, of, what, title: named } = now;
+    if (!of) return;
+    const session = sessionOf(of.session ?? now.pid);
+    const waits = isFull() ? $(".asks")?.dataset.words : "";
+    const is = JSON.stringify([over, session?.pid, named, what, isFull(), waits]);
+    if (is === about) return;
+    about = is;
+    const start = session && enc(session.start);
+    const held = buttons.contains(document.activeElement);
+    title.textContent = visible(what);
+    lead.replaceChildren(...[
+      named && named !== what && [h("b", {}, visible(named)), ". "], "In ", h("code", {}, at.split("/").pop() || "/"), ". ",
+      over ? "" : of.session ? "The session goes on when this closes." : "It goes on when you leave this page, and ends with the console.",
+    ].flat().filter(Boolean).map((part) => (part instanceof Node ? part : document.createTextNode(part))));
+    buttons.replaceChildren(...[
+      // The page tells of it at its top, which is out of sight by then.
+      waits && h("a", { class: "button waits", href: "#/requests" }, waits),
+      h("button", { class: "button", type: "button", title: "Ctrl Shift F", onclick: () => { fill(!isFull()); field.focus({ preventScroll: true }); } }, isFull() ? "Leave full screen" : "Full screen"),
+      session && h("a", { class: "button", href: `#/activity/${session.pid}/${start}` }, "Follow what it does"),
+      h("button", { class: `button${over ? "" : " danger"}`, type: "button", onclick: close }, over ? "Done" : "Close it"),
+    ].filter(Boolean));
+    if (held) $("a, button", buttons).focus();
+  };
+  const ended = () => h("div", { class: "notice" }, h("p", {}, now.over.code === 0 ? "It has ended." : `It has ended (${now.over.why}).`));
+  const close = async (e) => {
+    const { target } = e;
+    if (!over && !now.of.session && !(await ask("Close this terminal?", "What runs in it is asked to end, and killed if it is still there after 10 seconds.", "Close it"))) return;
+    target.disabled = true;
+    try {
+      await call("close", { id });
+      location.hash = "#/sessions";
+      listen();
+    } catch (error) {
+      target.disabled = false;
+      tell(error.message);
+    }
+  };
+
+  const follow = async () => {
+    // What it holds is asked for whole at first, and then as it changes.
+    let waits = false;
+    while (box.isConnected || !waits) {
+      try {
+        const next = await call("screen", { id, seen: now.seen, past: now.past.next, waits: waits && !document.hidden });
+        if (waits && !box.isConnected) return;
+        waits = true;
+        over = Boolean(next.over);
+        draw(next);
+        drawAbout();
+        if (lost || over) tell(undefined);
+        if (over) { field.disabled = hint.hidden = touch.hidden = true; return listen(); }
+        if (document.hidden) await pause(5000);
+      } catch (e) {
+        if (!token || (waits && !box.isConnected)) return;
+        if (e.status === 404) { over = true; box.hidden = hint.hidden = touch.hidden = true; lead.replaceChildren(h("a", { href: "#/sessions" }, "All sessions")); return say(state, h("div", { class: "notice" }, h("p", {}, "This terminal is closed."))); }
+        tell(e.message);
+        waits = true;
+        await pause(3000);
+      }
+    }
+  };
+  follow();
+  // The keyboard goes to it, as to a window that opens.
+  setTimeout(() => { if (box.isConnected) { fit(); field.focus({ preventScroll: true }); } });
+  terminalHead = () => box.isConnected && drawAbout();
+
+  return h("section", { class: "activity" }, h("div", { class: "titled" }, title, buttons), lead, h("div", { class: "lines" }, box, latest), touch, hint, state);
+}
+/** Draws the top of the terminal on the page again, once the sessions were read. */
+let terminalHead;
 
 // ---------------------------------------------------------------- starting a session
 
 /** What was last asked for, kept so that a start that failed is corrected and not typed again. */
-const wanted = { app: undefined, command: "", args: "", observe: true };
+const wanted = { app: undefined, command: "", args: "", observe: true, terminal: true };
+/** The size a terminal has until it is on the page, which gives it its own. */
+const SIZE = { columns: 100, rows: 30 };
 /** The launch this page asked for: its session opens once it runs. */
 let begun;
 
@@ -2251,6 +2639,7 @@ async function drawStartForm() {
   const stops = overview.trust === "changed";
 
   const what = h("div", { class: "field" });
+  const where = h("div", { class: "field" });
   const line = h("div", { class: "field" });
   const gets = h("div", {});
   const runs = h("div", {});
@@ -2263,14 +2652,16 @@ async function drawStartForm() {
     const command = wanted.app === undefined;
     const typed = command ? wanted.command : wanted.args;
     const verb = command ? ["sbx", "run"] : ["sbx", "app", "run", wanted.app];
+    const flags = [!wanted.terminal && "--detach", wanted.observe && "--observe"].filter(Boolean);
+    const shell = command && wanted.terminal && !words.length;
     const sets = command && /^\w+=/.test(words[0] ?? "");
-    go.disabled = stops || Boolean(open) || !(command ? words[0] : apps.find(({ name }) => name === wanted.app).cmd);
+    go.disabled = stops || Boolean(open) || !(command ? shell || words[0] : apps.find(({ name }) => name === wanted.app).cmd);
     runs.replaceChildren(...[
       open && h("p", { class: "hint" }, "A quote is open: close it with ", h("code", {}, open), "."),
       !open && acts.length > 0 && h("p", { class: "hint" }, "No shell reads this line: the program is given ", acts.map((c, i) => [i > 0 && " ", h("code", {}, c)]), " as written. ",
         command && h("button", { class: "quiet", type: "button", onclick: () => { wanted.command = `sh -c ${quoted(typed.trim())}`; drawLine(true); } }, "Have a shell read it")),
       !open && sets && h("p", { class: "hint" }, h("code", {}, words[0]), " is taken for the program here. To set a variable, begin with ", h("code", {}, "env"), "."),
-      (!command || words[0]) && h("p", { class: "hint" }, "Runs ", h("code", {}, [...verb, "--detach", ...(wanted.observe ? ["--observe"] : []), ...(words.length ? ["--"] : []), ...words].map((word) => quoted(word)).join(" "))),
+      (!command || words[0] || shell) && h("p", { class: "hint" }, "Runs ", h("code", {}, [...verb, ...flags, ...(words.length ? ["--"] : []), ...words].map((word) => quoted(word)).join(" "))),
     ].filter(Boolean));
   };
   const drawLine = (focus) => {
@@ -2282,7 +2673,7 @@ async function drawStartForm() {
     });
     line.replaceChildren(
       h("div", { class: "field-head" }, h("label", { for: id }, command ? "Command" : "Arguments")),
-      h("p", { class: "help" }, command ? "The program and its arguments, as in a terminal. Quotes keep the words of one together." : "Given to the app after its own. Most need none."),
+      h("p", { class: "help" }, command ? `The program and its arguments, as in a terminal. Quotes keep the words of one together.${wanted.terminal ? " Leave it empty for a shell." : ""}` : "Given to the app after its own. Most need none."),
       input, runs);
     drawRuns();
     if (focus) input.focus();
@@ -2315,29 +2706,40 @@ async function drawStartForm() {
     go.disabled = true;
     failed.replaceChildren();
     try {
-      ({ id: begun } = await call("start", { project, app: wanted.app ?? null, words, observe: wanted.observe }));
+      const { id, terminal } = await call("start", { project, app: wanted.app ?? null, words, observe: wanted.observe, terminal: wanted.terminal ? SIZE : null });
+      if (terminal) { location.hash = `#/terminal/${terminal}`; return listen(); }
+      begun = id;
       await drawPage();
     } catch (error) {
       go.disabled = false;
       failed.replaceChildren(unread(error.message));
     }
   };
+  const drawWhere = () => {
+    const place = (label, on) => h("button", { type: "button", "aria-pressed": String(wanted.terminal === on), onclick: () => { wanted.terminal = on; drawWhere(); drawLine(); $(`[aria-pressed="true"]`, where).focus(); } }, label);
+    where.replaceChildren(
+      h("div", { class: "segments", role: "group", "aria-label": "Where to run it" }, place("In a terminal here", true), place("In the background", false)),
+      h("p", { class: "hint" }, wanted.terminal
+        ? "For an agent, a shell, or anything that draws or asks questions. It goes on when you leave the page, and ends when the console stops."
+        : "For what needs nobody. It has no terminal, and goes on when the console stops."));
+  };
   if (apps.length) drawWhat();
+  drawWhere();
   drawLine();
   drawGets();
   return [
     h("h1", {}, "Start a session"),
-    h("p", { class: "lead" }, "In the background, in the folder of this project. It goes on when this page is closed, and when the console stops."),
+    h("p", { class: "lead" }, "In the folder of this project, with what its settings give it."),
     overview.trust && overview.trust !== "trusted" && h("div", { class: "notice waits" },
       h("p", {}, stops ? "This project's settings changed since you approved them: nothing starts until you approve them again." : "This project's settings wait for your approval: until then a session starts without most of what they ask for."),
       h("a", { class: "button", href: "#/trust" }, "Review them")),
     h("form", { onsubmit: submit },
       h("div", { class: "fields" },
-        apps.length > 0 && what, line,
+        apps.length > 0 && what, where, line,
         h("div", { class: "field" },
           h("label", { class: "switch" }, h("input", { type: "checkbox", role: "switch", checked: wanted.observe, onchange: (e) => { wanted.observe = e.target.checked; drawRuns(); } }), "Record the programs it starts and the project files it writes"),
           h("p", { class: "hint" }, "They show under its activity, but for a program too short to be seen. It cannot be turned on once the session runs."))),
-      h("div", { class: "row section-title" }, go, h("p", { class: "hint" }, "It has no terminal. A program that needs one, to draw on or to ask questions in, is started with ", h("code", {}, "sbx"), " in a terminal.")),
+      h("div", { class: "row section-title" }, go),
       failed),
     gets,
   ];
@@ -2362,9 +2764,21 @@ function drawLaunch(launch) {
       box.tell();
     }
   };
+  const cancel = async (e) => {
+    const button = e.target;
+    button.disabled = true;
+    try {
+      await call("interrupt", { id });
+    } catch (error) {
+      button.disabled = false;
+      lost = error.message;
+      box.tell();
+    }
+  };
   const over = (kind, words, label, ...rest) => h("div", { class: `notice ${kind}` }, words.map((line) => h("p", {}, line)), rest, h("button", { class: "button", type: "button", onclick: leave }, label));
   const NEXT = {
-    starting: () => h("p", { class: "hint" }, "It goes on without this page, and shows under ", h("a", { href: "#/sessions" }, "Sessions"), " once it runs."),
+    starting: () => h("div", { class: "row" }, h("button", { class: "button", type: "button", onclick: cancel }, "Cancel it"), h("p", { class: "hint" }, "It goes on without this page, and shows under ", h("a", { href: "#/sessions" }, "Sessions"), " once it runs.")),
+    cancelled: () => over("", ["Nothing runs. What was installed for it before that is kept for the next start."], "Change it"),
     running: () => h("div", { class: "notice waits" }, h("p", {}, "It runs, with a warning to read first."), launch.warned.map((warning) => h("p", { class: "help" }, coded(warning))), h("div", { class: "row" }, h("button", { class: "button", type: "button", onclick: () => openLaunched(launch) }, "Read what it prints"), h("button", { class: "button", type: "button", onclick: leave }, "Start another"))),
     failed: ({ why }) => over("bad", [`What it said tells why (${why}).`], "Change it"),
     unlisted: ({ pid }) => over("bad", [["It runs, and could not be recorded, so it is not listed under Sessions. Its process is ", h("code", {}, String(pid)), "."]], "Start another"),
@@ -2380,7 +2794,7 @@ function drawLaunch(launch) {
   };
   box.tell = () => {
     const { came, age } = launch;
-    title.textContent = { starting: "Starting the session", failed: "The session did not start", running: "The session runs", over: "The session started, and is over" }[came.state] ?? "The session is not listed";
+    title.textContent = { starting: "Starting the session", failed: "The session did not start", cancelled: "The start was cancelled", running: "The session runs", over: "The session started, and is over" }[came.state] ?? "The session is not listed";
     tally.replaceChildren(box.count(), came.state === "starting" ? h("p", { class: "hint" }, `For ${span(age)}. A first start fetches what the sandbox is made of, which can take minutes.`) : "");
     say(state, unread(lost));
     if (drew === came.state) return;
@@ -2682,13 +3096,7 @@ async function drawUpgrade() {
 }
 
 /** Run the upgrade `of` in the project `at`, and turn the page to how it goes. */
-async function upgrade(at, of) {
-  await call("roll", { project: at, ...of });
-  history.replaceState(null, "", "#/upgrade");
-  route = readRoute();
-  await drawPage();
-  listen();
-}
+const upgrade = (at, of) => turnTo("#/upgrade", call("roll", { project: at, ...of }));
 
 async function drawUpgradeForm() {
   const { targets, apps } = await call("upgrades", { project });
@@ -3036,13 +3444,7 @@ function drawSweeps() {
 }
 
 /** Run the cleaning `of` in the project `at`, and turn the page to how it goes. */
-async function clean(at, check, of) {
-  await call("clean", { project: at, check, of });
-  history.replaceState(null, "", "#/storage");
-  route = readRoute();
-  await drawPage();
-  listen();
-}
+const clean = (at, check, of) => turnTo("#/storage", call("clean", { project: at, check, of }));
 
 /** A button that looks at what a cleaning would take. */
 function check(label, of) {
@@ -3085,12 +3487,11 @@ function drawCleaning(cleaning) {
   const { id, project: at, of: { check: checks, of } } = cleaning;
   const say = CLEANINGS[of.what];
   const goes = ({ state: how, code, why }, run, { button, over, going }) => {
-    const done = button(checks ? "Back" : "Done", async () => {
+    const done = button(checks ? "Back" : "Done", () => leaveRun(id, "#/storage", async () => {
       // What it freed is known once it is measured again, which is left to the person when nothing was.
       const measured = !checks && (await call("measured", {}).catch(() => undefined));
       if (measured && Object.keys(measured.made).length) await call("measure", { project }).catch(() => {});
-      await leaveRun(id, "#/storage");
-    });
+    }));
     const again = button("Check again", () => clean(at, true, of));
     const apply = button(`${say.yes}…`, async () => {
       if (await ask(of.app ? `${of.app}: ${say.title.toLowerCase()}` : say.title, say.loses, say.yes)) await clean(at, false, of);
@@ -3117,13 +3518,7 @@ const PLUGIN_CHANGED = { modified: "changed since it was installed", unreadable:
 const adding = { from: "store", name: "", url: "", key: "", dir: "" };
 
 /** Run the plugin verb `of` from the project `at`, and turn the page to how it goes. */
-async function act(at, of) {
-  await call("act", { project: at, of });
-  history.replaceState(null, "", "#/plugins");
-  route = readRoute();
-  await drawPage();
-  listen();
-}
+const act = (at, of) => turnTo("#/plugins", call("act", { project: at, of }));
 
 /** A button that runs the plugin verb `of`, once the person agrees when there is something to `lose`. */
 function acts(label, of, lose, kind = "") {

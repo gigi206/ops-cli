@@ -20,6 +20,7 @@ use super::checks::Checks;
 use super::http::Response;
 use super::reports::Reports;
 use super::runs::{Kind, Runs};
+use super::terminal::Terminals;
 use super::{clean, plugins, roll, start, storage};
 use super::{journal, live, output, reconcile, rules};
 use crate::cli::config::LaunchRefusals;
@@ -363,6 +364,7 @@ pub(super) struct State {
     runs: Runs,
     reports: Reports,
     checks: Checks,
+    terminals: Terminals,
 }
 
 impl State {
@@ -378,6 +380,7 @@ impl State {
             runs: Runs::with(exe.clone()),
             reports: Reports::with(exe.clone()),
             checks: Checks::with(&exe),
+            terminals: Terminals::with(exe.clone()),
             exe,
         }
     }
@@ -387,6 +390,7 @@ impl State {
 pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
     let data_dir = state.data_dir.as_deref();
     let (runs, reports, checks) = (&state.runs, &state.reports, &state.checks);
+    let terminals = &state.terminals;
     let answer = match name {
         "overview" => read(body).and_then(|args| overview(&args, data_dir)),
         "document" => read(body).and_then(|args| document(&args)),
@@ -404,6 +408,7 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
             now["rolling"] = runs.in_a_word(Kind::Roll);
             now["cleaning"] = runs.in_a_word(Kind::Clean);
             now["acting"] = runs.in_a_word(Kind::Plugins);
+            now["terminals"] = terminals.listed();
             now
         }),
         "inside" => on_data(body, data_dir, live::inside),
@@ -411,8 +416,15 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
         "output" => on_data(body, data_dir, output::past),
         "stop" => on_data(body, data_dir, live::stop),
         "answer" => on_data(body, data_dir, live::answer),
-        "start" => read(body).and_then(|args| start::start(runs, &args)),
+        "start" => read(body).and_then(|args| start::start(runs, terminals, &args)),
         "starting" => on_data(body, data_dir, |at, seen| start::progress(at, runs, seen)),
+        "attach" => on_data(body, data_dir, |at, args| {
+            start::attach(at, terminals, args)
+        }),
+        "screen" => read(body).and_then(|args| terminals.told(&args)),
+        "type" => read(body).and_then(|args| terminals.typed(&args)),
+        "fit" => read(body).and_then(|args| terminals.fit(&args)),
+        "close" => read(body).and_then(|args| terminals.close(&args)),
         "upgrades" => read(body).and_then(|args| roll::choices(&args)),
         "roll" => read(body).and_then(|args| roll::roll(runs, &args)),
         "rolling" => read(body).and_then(|args| runs.follow(Kind::Roll, &args)),
@@ -832,6 +844,10 @@ pub(super) mod tests {
         /// The directory of the global config.
         pub(in crate::web) fn config_dir(&self) -> PathBuf {
             self.tmp.path().join("config/sbx")
+        }
+
+        pub(in crate::web) fn data_dir(&self) -> PathBuf {
+            self.tmp.path().join("data/sbx")
         }
 
         pub(in crate::web) fn config(&self) -> PathBuf {

@@ -421,7 +421,7 @@ mod tests {
         }
 
         /// Put `text` in the project's config, and approve it.
-        fn approved(&self, text: &str) {
+        pub(in crate::web) fn approved(&self, text: &str) {
             std::fs::write(self.config(), text).unwrap();
             let shown = self.get("review", json!({}));
             self.get("approve", json!({ "digest": shown["digest"] }));

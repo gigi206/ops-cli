@@ -209,14 +209,17 @@ waiting.
 ### Start a session
 
 **Start a session**, on the overview and on the **Sessions** page, runs a command or an app in the
-folder of the project of the top bar. An app also has **Start it** on its own page. The session runs
-in the background, as with [`sbx run --detach`](run) or [`sbx app run --detach`](app): it goes on
-when the page is closed and when the console stops.
+folder of the project of the top bar. An app also has **Start it** on its own page.
+
+| Where it runs | What for |
+|---|---|
+| **In a terminal here** | an agent, a shell, or anything that draws on a [terminal](#terminals) or asks questions in one. It goes on when you leave the page, and ends when the console stops. |
+| **In the background** | what needs nobody, as with [`sbx run --detach`](run) or [`sbx app run --detach`](app). It has no terminal, and goes on when the console stops. |
 
 The command is typed on one line, as in a terminal: quotes keep words together. No shell reads that
 line, so a `|`, a `>` or a `$HOME` reaches the program as it is written. The page points them out, and
-**Have a shell read it** turns the line into an `sh -c`. For an app, the line holds the arguments
-given after its own.
+**Have a shell read it** turns the line into an `sh -c`. In a terminal, an empty line opens a shell in
+the sandbox. For an app, the line holds the arguments given after its own.
 
 Before you start it, the page shows the `sbx` command it runs, what the session gets once every
 setting is put together, and whether the project's config is approved. One that changed since its
@@ -226,23 +229,53 @@ approval stops every launch, so it is [reviewed](#trust) first.
 [`--observe`](run#observing-a-run---observe), on unless you turn it off, since a session cannot be
 recorded once it runs. A program that lasts less than about 300 ms can be missed.
 
-The page then shows what the launch says, and opens the [output](#output) of the session once it
-runs. It waits for you first when the launch gave a warning. A first launch downloads what the
-sandbox is made of, which can take minutes. When nothing starts, the page keeps the message that
-says why, and **Change it** goes back to the line you typed. When the session is over by then, the
-page shows what it printed.
+A first launch downloads what the sandbox is made of, which can take minutes. In a terminal, it shows
+there. In the background, the page shows what the launch says, and opens the [output](#output) of the
+session once it runs. It waits for you first when the launch gave a warning. When nothing starts, the
+page keeps the message that says why, and **Change it** goes back to the line you typed. When the
+session is over by then, the page shows what it printed.
 
 You can leave the page meanwhile: the **Sessions** page says that a session is starting, or that it
-did not start.
+did not start. **Cancel it** ends a start that is under way, with what it was downloading or
+installing. What was installed by then is kept for the next one.
 
-- A session started here has no terminal. A program that needs one, such as an agent with a
-  full-screen interface, is started from a terminal, without `--detach`.
 - It gets the environment `sbx web` was run in, which is where a credential such as
   `env://GITHUB_TOKEN` is looked for.
-- The console starts one session at a time, and none while an [upgrade](#upgrades), a
-  [cleaning](#free-room) or a change to a [plugin](#plugins) or its store is under way. A start under
-  way cannot be cancelled. If one never ends, run `sbx web` again to start another.
+- The console starts one session at a time in the background, and none there while an
+  [upgrade](#upgrades), a [cleaning](#free-room) or a change to a [plugin](#plugins) or its store is
+  under way.
 - One-shot [overrides](../configuration/overrides) and the learning options are used from the terminal.
+
+### Terminals
+
+A terminal of the console is one like any other: colours, full-screen interfaces, the mouse and the
+size of the window are the program's. The **Sessions** page leads back to each, and **Open a shell in
+it**, in any running session, opens a shell beside what runs there, as
+[`sbx session attach`](session#attach) does.
+
+The console holds the screen, so a page that is loaded again, or opened in another tab, finds it as
+it was, with the last 5000 lines that went by. **Close it** asks what runs there to end, and kills it
+if it is still there after 10 seconds. A shell opened in a session closes alone, and the session goes
+on.
+
+**Full screen** leaves the terminal and one row above it, which also says when a
+[request](#requests) waits for you. In a browser that can leave `Escape` to the program,
+such as Chrome or Edge, it takes the whole screen, and `Ctrl+W`, `Ctrl+T` and `Ctrl+N` reach the
+program too. In another it fills the window, and those three keys stay the browser's.
+
+| Keys | What they do |
+|---|---|
+| `Ctrl+Shift+F` | enter full screen, or leave it |
+| `Ctrl+Shift+↑` | leave the terminal for the buttons of the page |
+| `Ctrl+C` | copy the text you selected; with none, interrupt the program |
+| `Ctrl+V` | paste, in one piece for a program that asks for it |
+| `Shift+Enter` | a new line, in the agents that tell it from `Enter` |
+| `Shift` with the mouse | select text, or scroll, where the program uses the mouse |
+
+- The console holds 16 terminals. One whose program has ended gives its place to a new one.
+- What a program sets as its title shows above its terminal. It cannot read what you copied, nor
+  what you typed elsewhere.
+- Pictures are not drawn, and a link is opened by selecting its address.
 
 ### Activity
 
@@ -271,8 +304,7 @@ the search keeps the lines that hold a text.
 
 **Read what it prints**, in a [detached session](session#logs), shows its output as it comes, with
 the same search and the same limit of lines. A long output opens on its end, and the page says that
-earlier output is not shown. A session started without `--detach` prints on its own terminal, and
-has no output here.
+earlier output is not shown. A session that has a terminal prints on it, and has no output here.
 
 The page shows text. Colours, cursor moves and window titles are left out, and a line the program
 writes again, such as a progress bar, is shown as it was written last. The screen of a full-screen

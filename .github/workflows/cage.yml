@@ -275,11 +275,13 @@ jobs:
           # this resolves to the empty string, which the skip macro reads as unset since
           # `src/testskip.rs` requires a value that is neither empty nor `0`.
           SBX_REQUIRE_CAPABLE: ${{ inputs.require-capable && '1' || '' }}
+          # Both images ship the Chrome the page of the console is tested in.
+          SBX_REQUIRE_BROWSER: "1"
         run: |
           set -uo pipefail
           mkdir -p "$(dirname "$SBX_SKIP_LOG")"
           : > "$SBX_SKIP_LOG"
-          # The seventeen suites that carry a cage skip, named rather than globbed so a new one is a
+          # The eighteen suites that carry a cage skip, named rather than globbed so a new one is a
           # deliberate addition. Kept in step with `mise run test-cage`, which runs the same list.
           # NOT run inside a user scope, deliberately. Placing the suites under
           # `user@<uid>.service` gives `sbx` the delegation root it looks for, so every launch would
@@ -292,7 +294,7 @@ jobs:
           # a pass. The dollar report above keeps measuring the same thing without asserting it, so
           # the day a systemd default moves again, this says so either way.
           rc=0
-          for suite in app attach completion config detach doctor fs netns plugins proc projects run sessions shell stop storage upgrade; do
+          for suite in app attach completion config detach doctor fs netns plugins proc projects run sessions shell stop storage upgrade web; do
             cargo test --test "$suite" --no-fail-fast || rc=$?
           done
           # The unit tests too, and on a capable host they are not a formality: the guards that need a real

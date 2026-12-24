@@ -128,6 +128,9 @@ jobs:
           # green check below says nothing about whether the sandbox was ever exercised. Each skip
           # appends one line here, and the summary step reports the total.
           SBX_SKIP_LOG: ${{ github.workspace }}/target/test-skips.log
+          # The page of the console (`src/web/assets`) is tested in the Chrome this image ships. An
+          # image that stops shipping one fails here, rather than leaving the page untested.
+          SBX_REQUIRE_BROWSER: "1"
           # For the base lookup below.
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -172,7 +175,7 @@ jobs:
           if ! git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
             echo "::warning::base '$BASE' is not in this clone — running the full test suite"
             CORE_CHANGED=1
-          elif ! DIFF=$(git diff --name-only "$BASE" HEAD -- '*.rs' 'Cargo.toml' 'Cargo.lock' 'build.rs' '.cargo/**' 'proc-shim/**'); then
+          elif ! DIFF=$(git diff --name-only "$BASE" HEAD -- '*.rs' 'Cargo.toml' 'Cargo.lock' 'build.rs' '.cargo/**' 'proc-shim/**' 'src/web/assets/**'); then
             echo "::warning::cannot diff against '$BASE' — running the full test suite"
             CORE_CHANGED=1
           else

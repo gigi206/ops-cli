@@ -96,9 +96,8 @@ pub(super) struct Asked {
     /// What the page asked for, given back to it with the progress.
     pub(super) of: Json,
     pub(super) args: Vec<OsString>,
-    /// Whether the page may end it before its end. Not a launch: its daemon left the command before
-    /// it began to build, and the end of the command would not be its end. Nor what removes a tree,
-    /// which would be left neither whole nor gone.
+    /// Whether the page may end it before its end. Not what removes a tree, which would be left
+    /// neither whole nor gone.
     pub(super) may_stop: bool,
 }
 
@@ -296,7 +295,7 @@ impl Run {
     }
 
     /// Whether the page asked for the end of this run.
-    fn is_stopped(&self) -> bool {
+    pub(super) fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
     }
 
