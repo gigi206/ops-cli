@@ -51,8 +51,10 @@ the command has to tunnel itself.
 A **port below 1024** gets no listener either (binding one needs a capability the cage does not
 have), but it is not left to the command: that covers ssh's port 22, and for it the task's cage gets
 its own `/etc/ssh/ssh_config` with a `ProxyCommand` toward this task's proxy. So a declared
-`ssh deploy@host …` on the default port works as written, routed through the task's own egress
-policy: not the agent session's.
+`ssh deploy@host …` on the default port reaches its host as written, routed through the task's own
+egress policy: not the agent session's. What it authenticates with is yours to supply: a task cage
+has a fresh `$HOME`, no `known_hosts` and no terminal to accept a host key on, and the session's
+[`[ssh_agent]`](../configuration/ssh-agent) does not reach it.
 
 ## Examples by protocol
 
@@ -89,11 +91,13 @@ network = ["tcp://localhost:6379"]
 ```
 
 **ssh on port 22.** Below 1024 there is no listener, and the cage instead gets an
-`ssh_config` with a `ProxyCommand` toward this task's proxy.
+`ssh_config` with a `ProxyCommand` toward this task's proxy. The server's host key comes from a
+`known_hosts` file of the project, since the cage has none of its own, and the key the task signs
+in with is still to supply, as above.
 
 ```toml
 [task.deploy]
-cmd     = ["ssh", "deploy@build.internal", "/srv/deploy.sh", "{tag}"]
+cmd     = ["ssh", "-o", "UserKnownHostsFile=known_hosts", "deploy@build.internal", "/srv/deploy.sh", "{tag}"]
 params  = { tag = "^v[0-9]+\\.[0-9]+\\.[0-9]+$" }
 network = ["tcp://build.internal:22"]
 ```

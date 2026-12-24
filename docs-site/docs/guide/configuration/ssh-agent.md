@@ -233,6 +233,7 @@ There is no field for one, in either direction:
   [task.deploy]
   cmd     = ["sshpass", "-e", "ssh", "-o", "PubkeyAuthentication=no",
              "-o", "PreferredAuthentications=password",
+             "-o", "UserKnownHostsFile=known_hosts",
              "-p", "2222", "deploy@localhost", "{action}"]
   params  = { action = "^(systemctl restart myapp|id -un)$" }
   network = ["tcp://localhost:2222"]
@@ -241,9 +242,13 @@ There is no field for one, in either direction:
   SSHPASS = "env://DEPLOY_PASSWORD"
   ```
 
-  Verified against a real sshd: the password is resolved host-side and materialised only
-  in the ephemeral task cage, the agent's own cage holds no trace of it, and an
-  invocation whose credential cannot be resolved is refused before anything runs. The
+  A task cage starts with a fresh `$HOME` and knows no host key, and `sshpass` stops there
+  without a word. Keep the server's line in a `known_hosts` file of the project, checked
+  against the server's own fingerprint; `UserKnownHostsFile` above names it.
+
+  The password is resolved host-side and materialised only in the ephemeral task cage, the
+  agent's own cage holds no trace of it, and an invocation whose credential cannot be resolved
+  is refused before anything runs. The
   `PubkeyAuthentication=no` pair is not decoration: without it ssh burns its
   authentication attempts offering keys and the server disconnects on `Too many
   authentication failures` before password auth is ever tried. This is the template tier,
@@ -267,7 +272,7 @@ openssh = "nix:openssh"
 allow = ["deploy@example"]
 
 [network]
-mode  = "allow"
+mode  = "deny"
 allow = ["tcp://github.com:22"]
 ```
 
@@ -294,7 +299,9 @@ sbx: note: tcp://github.com:22 is a privileged port, which the cage cannot liste
 The generated file is read-only and contains nothing but a `Host` block per declared
 destination. It is the **system-wide** config, the last file ssh reads, so a `~/.ssh/config`
 you write inside the cage takes precedence over it: measured both ways. Nothing about the
-fence changes: an undeclared host or port is refused whether or not a client reads this file.
+fence changes: an undeclared ssh host or port is refused whether or not a client reads this
+file. The rest of the egress follows `mode`: `deny` opens nothing else, where `allow` would open
+every public HTTPS host to a cage that can sign with your key.
 
 Verified end to end: the cage reaches `github.com:22` through the generated `ProxyCommand`,
 completes the key exchange, binds the agent to the server's host key, and offers the granted

@@ -202,8 +202,10 @@ mean "never told about this", which is the exact failure this field exists to pr
   a thousand different hostnames is a thousand different problems, under `once` exactly as under
   `always`, because a problem never seen before is not a repeat. A session therefore announces at
   most 1024 distinct problems and says at the end how many more it stopped announcing. The
-  cap is on the announcing only: `sbx net logs` and `sbx proc logs` hold every event either way, so
-  a flood cannot bury what it is hiding.
+  cap is on the announcing only, but the logs have one of their own: `sbx net logs` and
+  `sbx proc logs` keep the last 1000 events of a session and say how many older ones they lost. A
+  flood can therefore push an earlier refusal out of both. [`[observe] record`](observe) keeps the
+  events on disk.
 
 ## When a fix is suggested
 

@@ -539,14 +539,17 @@ The rules, and why each one is there:
 - **An absolute path is refused.** What the cage sees of the host outside the project is
   [`binds`](binds), a trusted field with its own gate. An `[fs]` mask is honored from any source, so
   letting it name a path outside the project would make it a second way to reach one.
-- **A `..` component is refused**, and so is a path that resolves outside the project through
-  a symlink.
+- **A `..` component is refused.**
+- **An entry that resolves outside the project through a symlink is warned about, not
+  refused.** The launch goes on and that path stays open to the cage, so read the warning and
+  fix the entry.
 - **A control character, or a character that reorders a line, is refused.** An entry is printed
   back by `sbx config show` and by the launch warnings, and such a character there rewrites what
   the terminal shows: a newline forges a line, an escape sequence erases one, and a right-to-left
   override lays the entry out as another path.
 - **A trailing `/` means "this is a directory"**, and an entry that ends in one but names a
-  file is refused rather than guessed at.
+  file closes nothing. It is warned about in the same way, and the file stays open until the
+  entry drops its `/`.
 - **An entry matching nothing is a warning**, never a failed launch: a profile may name a
   file only some checkouts carry.
 - **An entry that cannot be looked at stops the launch**, which is a different answer from
@@ -790,6 +793,11 @@ whatever appears inside; **[`scan`](#scan-closing-a-file-by-what-it-holds)**, wh
 every open instead of at launch and so covers a file that appears or changes mid-session, for
 the content it recognises; or **relaunch** the session after adding a secret the pattern should
 have caught.
+
+`scan` has a limit of its own: it covers the agent's cage only. A
+[declared operation](../tasks/) runs in a cage of its own, where the `deny` and `readonly` masks
+hold but no scan runs, so a file `scan` closes to the agent can be read by a task and reach the
+agent through the task's output. Name the file in `deny` to close it there too.
 
 ## git
 

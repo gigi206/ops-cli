@@ -7,13 +7,13 @@ description: "Exposing a host device node inside the otherwise minimal `/dev` a 
 
 Every cage gets a **minimal, hostless `/dev`**: `null`, `zero`, `full`, `random`,
 `urandom`, `tty`, `ptmx`/`pts`, `shm`, and the standard descriptor symlinks, and nothing
-else. No real host device is present, so a tool that needs the GPU, a VPN tunnel, hardware
-virtualization, or a userspace filesystem cannot reach one. `[devices] allow` lets a
+else. No real host device is present, so a tool that needs hardware virtualization or another
+device cannot reach one. `[devices] allow` lets a
 **trusted** config bind a specific host device node into the cage.
 
 ```toml
 [devices]
-allow = ["/dev/dri", "/dev/net/tun"]
+allow = ["/dev/kvm"]
 ```
 
 `[devices]` is a **security field**: honored from the global config or a trusted project,
@@ -27,11 +27,13 @@ See also: [Enforcement stack](../concepts/enforcement) · [The trust gate](../co
 
 | Tool / need | Device | `allow` entry |
 |---|---|---|
-| GPU compute / rendering (CUDA, VA-API, WebGPU) | `/dev/dri` | `"/dev/dri"` |
-| a VPN / tunnel client (`wg`, `openvpn`) | `/dev/net/tun` | `"/dev/net/tun"` |
 | hardware-accelerated VMs (QEMU/KVM) | `/dev/kvm` | `"/dev/kvm"` |
-| a FUSE filesystem | `/dev/fuse` | `"/dev/fuse"` |
-| sound | `/dev/snd` | `"/dev/snd"` |
+| a serial adapter or a development board | `/dev/ttyUSB0` | `"/dev/ttyUSB0"` |
+
+For the GPU (rendering, WebGPU, CUDA) use [`gpu = true`](gpu), not `[devices]`: it grants the
+render nodes without the `card*` primary nodes, and adds the driver, the `/sys` entries it reads
+and the NVIDIA devices, none of which a bare `/dev/dri` brings. For sound, use
+[`audio = true`](audio).
 
 ## The grammar
 
@@ -57,11 +59,10 @@ device is bound at its own path **with device access**, over the minimal `/dev`.
 - It **binds the device node** into the cage. Whether a process may then *use* it is still
   governed by the device's own file permissions and the host uid the cage runs as
   (same-uid): exactly as on the host. `sbx` grants visibility, not new privilege.
-- Some devices need more than the node. **`/dev/fuse`** additionally needs the `mount`
-  syscall, which the mandatory [seccomp](seccomp) denylist refuses: so a FUSE tool
-  needs `[seccomp] allow = ["mount"]` as well. **`/dev/net/tun`** is most useful under
-  `network = "shared"` (an isolated/allowlist posture gives the cage an empty network
-  namespace).
+- The cage holds no Linux capability, so a node whose use needs one is not made usable by
+  binding it. Mounting a filesystem through **`/dev/fuse`** is refused, even with the `mount`
+  syscall re-permitted through [`[seccomp]`](seccomp), and so is creating a tunnel on
+  **`/dev/net/tun`**.
 
 ## Why it is trusted-only
 
@@ -79,19 +80,20 @@ An untrusted project's app `[devices]` is dropped: so a globally-declared app's 
 grant cannot be widened by an untrusted project.
 
 ```toml
-[app.render.devices]
-allow = ["/dev/dri"]
+[app.emulator.devices]
+allow = ["/dev/kvm"]
 ```
 
 ## Viewing the effective grant
 
 ```sh
 sbx config show               # a `devices:` line only when a device is granted
-sbx config show --app render            # tagged default, inherited or set by the app
-sbx config show --app render --details  # plus the grants no layer set (folded by default)
+sbx config show --app emulator            # tagged default, inherited or set by the app
+sbx config show --app emulator --details  # plus the grants no layer set (folded by default)
 ```
 
-The paths render sorted, the same set the cage binds.
+The paths render sorted. The nodes [`gpu = true`](gpu) adds at launch (render nodes, NVIDIA
+devices, `/dev/dxg`) are not in the list: they are read off the host when the cage starts.
 
 ## Scope
 
