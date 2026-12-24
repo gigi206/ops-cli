@@ -490,7 +490,7 @@ const OPEN_ENDED: &[&str] = &[
 /// ([`crate::proc_policy::glob_match`], the matcher the entry is enforced with) or when the text
 /// before its first wildcard is one's name, versioned or not: `py*` admits `python`, and
 /// `python3.*` admits `python3.14`.
-fn names_an_interpreter(base: &str) -> bool {
+pub(crate) fn names_an_interpreter(base: &str) -> bool {
     let is_one = |name: &str| {
         let stem = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
         OPEN_ENDED.contains(&name) || OPEN_ENDED.contains(&stem)
@@ -684,6 +684,17 @@ fn spawn_names(faults: &mut Vec<String>, whose: &str, entries: Vec<String>) -> V
                  `spawn` out already means. One way to say a thing: remove the key, or name the \
                  programs."
             ));
+        } else if pattern_without_a_path(trimmed) {
+            faults.push(format!(
+                "{whose} lists `{trimmed}`, a pattern that is not a path. A name is looked up as \
+                 it is written, so no program answers to this one and the task could never run. \
+                 Name the program, or write the pattern as a path, such as `/nix/store/*/bin/git`."
+            ));
+        } else if matches!(trimmed, "." | "..") {
+            faults.push(format!(
+                "{whose} lists `{trimmed}`, which is a directory and not a program, so the task \
+                 could never run. Name the program, or write its path."
+            ));
         }
     }
     entries
@@ -691,6 +702,20 @@ fn spawn_names(faults: &mut Vec<String>, whose: &str, entries: Vec<String>) -> V
         .map(|e| e.trim().to_string())
         .filter(|e| !e.is_empty())
         .collect()
+}
+
+/// Whether a `spawn` entry is a pattern where a program name stands: a name is looked up as it is
+/// written, so no program answers to it.
+pub(crate) fn pattern_without_a_path(entry: &str) -> bool {
+    !entry.contains('/') && entry.contains(['*', '?'])
+}
+
+/// What one entry of a `spawn` list is refused for ([`spawn_names`]), for a reader who is shown the
+/// entry rather than the task.
+pub(crate) fn spawn_entry_fault(entry: &str) -> Option<String> {
+    let mut faults = Vec::new();
+    spawn_names(&mut faults, ROOT_SPAWN, vec![entry.to_string()]);
+    faults.into_iter().next()
 }
 
 /// Read the `[task.<name>.exec.<program>]` sections against the root `spawn` list, and return them
@@ -2515,10 +2540,59 @@ mod tests {
     #[test]
     fn a_node_key_may_not_be_a_pattern() {
         let mut raw = raw_task();
-        raw.spawn = Some(spawn_names(&["git*"]));
-        raw.exec = [("git*".to_string(), node(&["ssh"]))].into_iter().collect();
+        raw.spawn = Some(spawn_names(&["/usr/bin/git*"]));
+        raw.exec = [("/usr/bin/git*".to_string(), node(&["ssh"]))]
+            .into_iter()
+            .collect();
         let e = validate(raw).unwrap_err();
         assert!(e.contains("is a pattern"), "{e}");
+    }
+
+    /// A `spawn` entry that is a pattern has to be a path, in the task's own list and in a node's:
+    /// a bare one is looked up as a name, which no program answers to.
+    #[test]
+    fn a_spawn_pattern_has_to_be_a_path() {
+        for (own, nodes) in [
+            ("git*", "ssh"),
+            ("g?t", "ssh"),
+            ("git", "ssh*"),
+            ("git", "*sh"),
+        ] {
+            let mut raw = raw_task();
+            raw.spawn = Some(spawn_names(&["git", own]));
+            raw.exec = [("git".to_string(), node(&[nodes]))].into_iter().collect();
+            let e = validate(raw).unwrap_err();
+            assert!(
+                e.contains("a pattern that is not a path"),
+                "{own}, {nodes}: {e}"
+            );
+        }
+        let mut raw = raw_task();
+        raw.spawn = Some(spawn_names(&["git", "/nix/store/*/bin/git*"]));
+        raw.exec = [("git".to_string(), node(&["/usr/bin/s?h"]))]
+            .into_iter()
+            .collect();
+        validate(raw).expect("a pattern written as a path is one the list may hold");
+    }
+
+    /// A `spawn` list names programs, and a bare `.` or `..` is a directory wherever it is looked
+    /// up. It is refused in the task's own list and in a node's; every place that takes one is
+    /// reported together.
+    #[test]
+    fn a_directory_is_no_program_a_spawn_list_may_name() {
+        let mut taken = Vec::new();
+        for (own, nodes) in [(".", "ssh"), ("..", "ssh"), ("git", "."), ("git", " .. ")] {
+            let mut raw = raw_task();
+            raw.spawn = Some(spawn_names(&["git", own]));
+            raw.exec = [("git".to_string(), node(&[nodes]))].into_iter().collect();
+            if !validate(raw).is_err_and(|e| e.contains("a directory and not a program")) {
+                taken.push((own, nodes));
+            }
+        }
+        assert!(taken.is_empty(), "taken: {taken:?}");
+        let mut raw = raw_task();
+        raw.spawn = Some(spawn_names(&[".git", "..x"]));
+        validate(raw).expect("a name that opens on a dot is still a name");
     }
 
     // What the command may run is `spawn`. A node for the command itself would be the other half of

@@ -116,8 +116,8 @@ Reports **ALLOWED / DENIED / PARKED** against the effective [`[proc]`](../config
 exec policy a launch enforces, and names the mode that decides a program no rule matches.
 Reflects the [trust gate](../concepts/trust) the same way: an untrusted project's `[proc]` is
 dropped, so the tester reports the baseline rather than the policy the file asks for. Under
-`mode = "off"` one line says nothing is enforced and every program runs, and the command exits 0
-without a verdict.
+`mode = "off"` and `mode = "observe"` one line says that every program runs, and the command exits 0
+without a verdict: nothing is refused there, a program a `deny` rule names included.
 
 | Option | Meaning |
 |---|---|

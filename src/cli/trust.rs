@@ -195,33 +195,29 @@ pub(crate) fn review_and_trust(
             diag::note(stop);
         }
     };
-    let read = crate::config::safety::read_safe_bytes(path).and_then(|sbx| {
-        let covered = trust::trust_inputs_for(path, &sbx)?;
-        Ok((sbx, covered))
-    });
-    let (sbx_bytes, mise) = match read {
-        Ok(read) => read,
+    let review = match Review::of(store_dir, path) {
+        Ok(review) => review,
         Err(e) => {
             note_but(&[]);
             return TrustOutcome::Failed(e);
         }
     };
-    let current = trust::content_hash(&sbx_bytes, &mise);
-    if trust::verdict_for_hash(store_dir, path, &current) != trust::TrustState::Trusted {
+    if review.state != trust::TrustState::Trusted {
+        let shown = review.shown(store_dir, path);
         let epal = style::Palette::for_stream(std::io::stderr().is_terminal());
-        let before = trust::approved(store_dir, path);
-        let now = contents_of(path, &sbx_bytes, &mise);
-        let was = before
-            .as_ref()
-            .map(|(sbx, mise)| contents_of(path, sbx, mise));
-        let approval = approval_of(path, before.as_ref(), &sbx_bytes, &mise);
-        note_but(match &approval {
+        note_but(match &shown.approval {
             Some(Ok(approval)) => &approval.stops,
             _ => &[],
         });
         err!(
             "{}",
-            render_trust_review(path, was.as_deref(), &now, approval.as_ref(), &epal)
+            render_trust_review(
+                path,
+                shown.was.as_deref(),
+                &shown.now,
+                shown.approval.as_ref(),
+                &epal
+            )
         );
         if !yes && !crate::cli::confirm::ask("trust these contents?", "these contents are intended")
         {
@@ -230,20 +226,75 @@ pub(crate) fn review_and_trust(
     } else {
         note_but(&[]);
     }
-    match trust::trust_written(store_dir, path, &sbx_bytes, &mise) {
+    match review.record(store_dir, path) {
         Ok(()) => TrustOutcome::Recorded,
         Err(e) => TrustOutcome::Failed(e),
     }
 }
 
+/// One read of a config and of the files its trust covers: the bytes an approval is about.
+pub(crate) struct Review {
+    /// The verdict over what was read.
+    pub(crate) state: trust::TrustState,
+    /// The hash of what was read, the one a marker would hold: two reviews of the same contents
+    /// carry the same one, so an answer can name the contents it was given for.
+    pub(crate) digest: String,
+    sbx: Vec<u8>,
+    covered: trust::TrustInputs,
+}
+
+/// What a person is shown of a [`Review`] before they answer.
+pub(crate) struct ShownReview {
+    /// The contents last approved, when a copy is on record.
+    pub(crate) was: Option<Vec<Shown>>,
+    /// The contents read.
+    pub(crate) now: Vec<Shown>,
+    /// What approving them brings ([`approval_of`]).
+    pub(crate) approval: Option<Result<Approval, String>>,
+}
+
+impl Review {
+    /// Read `path` and the files its trust covers, once.
+    pub(crate) fn of(store_dir: &Path, path: &Path) -> std::io::Result<Self> {
+        let sbx = crate::config::safety::read_safe_bytes(path)?;
+        let covered = trust::trust_inputs_for(path, &sbx)?;
+        let digest = trust::content_hash(&sbx, &covered);
+        Ok(Review {
+            state: trust::verdict_for_hash(store_dir, path, &digest),
+            digest,
+            sbx,
+            covered,
+        })
+    }
+
+    /// What there is to show of what was read. The configuration is resolved twice for it, so a
+    /// caller that shows nothing asks for nothing.
+    pub(crate) fn shown(&self, store_dir: &Path, path: &Path) -> ShownReview {
+        let before = trust::approved(store_dir, path);
+        ShownReview {
+            was: before
+                .as_ref()
+                .map(|(sbx, covered)| contents_of(path, sbx, covered)),
+            now: contents_of(path, &self.sbx, &self.covered),
+            approval: approval_of(path, before.as_ref(), &self.sbx, &self.covered),
+        }
+    }
+
+    /// Record trust over the bytes this review read ([`trust::trust_written`]): what changed since
+    /// no longer matches the marker, and is not approved with them.
+    pub(crate) fn record(&self, store_dir: &Path, path: &Path) -> std::io::Result<()> {
+        trust::trust_written(store_dir, path, &self.sbx, &self.covered)
+    }
+}
+
 /// What approving a config brings, as [`render_approval`] shows it.
-struct Approval {
+pub(crate) struct Approval {
     /// What it grants ([`config::grants`]), and the tools the mise files it covers declare
     /// ([`config::mise_grants`]).
-    grants: Vec<config::Grant>,
+    pub(crate) grants: Vec<config::Grant>,
     /// What a launch stops on once it is given, and does not without it
     /// ([`config::refusals_introduced`]).
-    stops: Vec<String>,
+    pub(crate) stops: Vec<String>,
 }
 
 /// What approving `now` and the files its trust covers brings, read off the resolved configuration:
@@ -288,7 +339,7 @@ fn approval_of(
 }
 
 /// One file of what a trust covers: the name it is shown under, and its text.
-type Shown = (String, String);
+pub(crate) type Shown = (String, String);
 
 /// The files a trust covers, named for display: the config as it was given, then each mise file
 /// by its path relative to the project, then each sops file the config names, under `sops:`. A
@@ -407,13 +458,23 @@ fn render_approval(approval: &Result<Approval, String>, pal: &style::Palette) ->
     out
 }
 
-/// A line diff of `old` against `new`: removed lines under `-`, added ones under `+`, each run of
-/// changes introduced by the line numbers it starts at, unchanged lines left out. A pure presenter.
+/// One changed line of a diff ([`line_diff`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChangedLine<'a> {
+    /// The line numbers, in the old text and in the new one, of the run of changes this line
+    /// opens; `None` for a line that carries a run on.
+    pub(crate) opens: Option<(usize, usize)>,
+    /// Whether the line is added, or removed.
+    pub(crate) added: bool,
+    pub(crate) text: &'a str,
+}
+
+/// The lines `new` changes of `old`, in order, unchanged ones left out.
 ///
 /// The common head and tail are set aside first, and the middle is matched by longest common
-/// subsequence. A middle too large for that table is shown as removed in full and added in full:
+/// subsequence. A middle too large for that table is given as removed in full and added in full:
 /// more than the change, never less, which is the direction a review may err in.
-fn render_line_diff(old: &str, new: &str, pal: &style::Palette) -> String {
+pub(crate) fn line_diff<'a>(old: &'a str, new: &'a str) -> Vec<ChangedLine<'a>> {
     let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
     let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
     let tail = a[head..]
@@ -423,30 +484,42 @@ fn render_line_diff(old: &str, new: &str, pal: &style::Palette) -> String {
         .take_while(|(x, y)| x == y)
         .count();
     let (am, bm) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
-    let ops = diff_ops(am, bm);
-    let (mut out, mut i, mut j, mut in_run) = (String::new(), 0, 0, false);
-    for op in ops {
+    let (mut out, mut i, mut j, mut in_run) = (Vec::new(), 0, 0, false);
+    for op in diff_ops(am, bm) {
         if op == Op::Same {
             (i, j, in_run) = (i + 1, j + 1, false);
             continue;
         }
-        if !in_run {
-            out.push_str(&format!(
-                "{}@@ -{} +{} @@{}\n",
-                pal.dim,
-                head + i + 1,
-                head + j + 1,
-                pal.reset
-            ));
-            in_run = true;
-        }
-        if op == Op::Del {
-            out.push_str(&format!("{}-{}{}\n", pal.err, visible(am[i]), pal.reset));
-            i += 1;
-        } else {
-            out.push_str(&format!("{}+{}{}\n", pal.ok, visible(bm[j]), pal.reset));
+        let added = op == Op::Add;
+        out.push(ChangedLine {
+            opens: (!in_run).then_some((head + i + 1, head + j + 1)),
+            added,
+            text: if added { bm[j] } else { am[i] },
+        });
+        in_run = true;
+        if added {
             j += 1;
+        } else {
+            i += 1;
         }
+    }
+    out
+}
+
+/// [`line_diff`] as the terminal shows it: removed lines under `-`, added ones under `+`, each run
+/// of changes introduced by the line numbers it starts at. A pure presenter.
+fn render_line_diff(old: &str, new: &str, pal: &style::Palette) -> String {
+    let mut out = String::new();
+    for line in line_diff(old, new) {
+        if let Some((was, now)) = line.opens {
+            out.push_str(&format!("{}@@ -{was} +{now} @@{}\n", pal.dim, pal.reset));
+        }
+        let (mark, hue) = if line.added {
+            ('+', pal.ok)
+        } else {
+            ('-', pal.err)
+        };
+        out.push_str(&format!("{hue}{mark}{}{}\n", visible(line.text), pal.reset));
     }
     out
 }
@@ -1024,5 +1097,24 @@ mod tests {
                 .contains(&format!("{}nothing to revoke{}", p.dim, p.reset)),
             "a no-op revocation must dim the note"
         );
+    }
+
+    #[test]
+    fn a_line_diff_opens_each_run_with_the_lines_it_starts_at() {
+        let lines = |old, new| {
+            line_diff(old, new)
+                .iter()
+                .map(|line| (line.opens, line.added, line.text.to_string()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lines("a\nb\n", "a\nb\n"), []);
+        assert_eq!(
+            lines("a\nb\nc\n", "a\nc\nd\n"),
+            [
+                (Some((2, 2)), false, "b".to_string()),
+                (Some((4, 3)), true, "d".to_string()),
+            ]
+        );
+        assert_eq!(lines("", "a\n"), [(Some((1, 1)), true, "a".to_string())]);
     }
 }

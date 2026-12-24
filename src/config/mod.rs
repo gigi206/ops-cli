@@ -34,22 +34,23 @@ pub(crate) mod view;
 pub(crate) use types::*;
 
 pub(crate) use apps::{
-    AppContract, AppHomeScope, NAME_RULE, ResolvedApp, app_table, ends_with_shell_payload,
-    is_valid_app_name,
+    AppContract, AppHomeScope, NAME_RULE, ResolvedApp, app_table, builtin_app_default_methods,
+    ends_with_shell_payload, is_valid_app_name,
 };
 pub(crate) use below::LayersBelow;
 pub(crate) use gate::{applies_untrusted, is_trust_drop, untrusted_reason};
 pub(crate) use grants::{
-    Grant, Introduced, Risk, grants, mise_grants, refusals_introduced, sort_grants,
+    Grant, Introduced, Risk, grants, mise_grants, refusals_introduced, rule_traits, sort_grants,
 };
 pub(crate) use load::{
     BindSource, FILE_NAME_RULE, Repointable, SetAside, Source, TrustBy, apps_using_bundle, bundles,
-    bundles_dir, control_plane_pins, control_plane_root_of, export_profile, held_parents,
-    is_project_config_file, is_read_as_the_project_config, is_valid_bundle_name,
-    is_valid_file_name, load, load_approved, load_as, load_scoped, net_groups, net_groups_dir,
-    nothing_to_export, profile_path, profiles_dir, read_bundle_fragment, read_net_groups_fragment,
-    repointable_binds, sbx_control_plane_roots, trust_by, undeclarable_app, undeclarable_apps,
-    undeclared_use, unloaded_profiles, validate_bundle, validate_group_file, validate_profile,
+    bundles_dir, config_file_names, control_plane_pins, control_plane_root_of, export_profile,
+    held_parents, is_project_config_file, is_read_as_the_project_config, is_valid_bundle_name,
+    is_valid_file_name, load, load_approved, load_as, load_scoped, naming_net_group, net_groups,
+    net_groups_dir, nothing_to_export, profile_path, profiles_dir, read_bundle_fragment,
+    read_net_groups_fragment, repointable_binds, sbx_control_plane_roots, trust_by,
+    undeclarable_app, undeclarable_apps, undeclared_use, unloaded_profiles, validate_bundle,
+    validate_group_file, validate_profile,
 };
 pub(crate) use overrides::{CliOverrides, Override};
 /// The command form a bundle's install step is written in. Named here only where a test
@@ -78,9 +79,6 @@ use gate::{Gate, TRUSTED_PROJECT_ONLY, dropped_binds_warning, refuse_untrusted};
 use tools::{
     apply_fresh_releases, apply_packages, apply_tools, upsert_package, warn_mise_nix_packages,
 };
-// The built-in app default a cross-cutting config unit test holds a resolved app layer against.
-#[cfg(test)]
-use apps::builtin_app_default_methods;
 // Reached directly by the (cross-cutting) config unit tests, which exercise the declared-tool folds
 // and the locator grammar a layer below the resolution engine that normally calls them.
 #[cfg(test)]
@@ -102,17 +100,19 @@ use secrets::{
 pub(crate) use tasks::{check_value, is_env_name, is_param_name};
 // The trust gate folds the sops files a project names into its hash, and reads the names with the
 // same split a source is parsed with.
-pub(crate) use secrets::sops_ref_file;
+pub(crate) use secrets::{sops_ref_file, split_ref};
 // Leaf secret validators the (cross-cutting) config unit tests exercise directly; the resolution
 // engine reaches them only through `apply_secret_section`.
 #[cfg(test)]
 use secrets::{validate_header_shape, validate_host_secret, validate_secret_target};
+// Reached by the web console too, which says what a device entry gives.
+pub(crate) use validate::validate_device_path;
 use validate::{
     amends_the_layer_below, deny_rules_replaced, override_replaced_deny_note, replaced_deny_note,
-    validate_contract, validate_device_path, validate_distro, validate_forward, validate_gui,
-    validate_home_scope, validate_limits, validate_mise_engine, validate_network,
-    validate_network_amending, validate_nixpkgs, validate_notify, validate_open, validate_proc,
-    validate_redact_min_len, validate_service, validate_timezone,
+    validate_contract, validate_distro, validate_forward, validate_gui, validate_home_scope,
+    validate_limits, validate_mise_engine, validate_network, validate_network_amending,
+    validate_nixpkgs, validate_notify, validate_open, validate_proc, validate_redact_min_len,
+    validate_service, validate_timezone,
 };
 // Exercised by a cross-cutting config unit test (profile merge + the shared `raw_app` builders).
 #[cfg(test)]
@@ -5789,7 +5789,7 @@ fn build_net_groups(warnings: &mut Vec<String>, raw: BTreeMap<String, Vec<String
 /// `@reference`, which a group may not hold, or an entry the allowlist grammar refuses, read as a
 /// [`Slot::Allow`] entry for the reason [`build_net_groups`] gives. The one rule the loader and
 /// the write gate of [`manage`] both read, so a write is refused for what a load would drop.
-fn group_rule(entry: &str) -> Result<crate::allowlist::Rule, String> {
+pub(crate) fn group_rule(entry: &str) -> Result<crate::allowlist::Rule, String> {
     let trimmed = entry.trim();
     if trimmed.starts_with('@') {
         return Err(format!(

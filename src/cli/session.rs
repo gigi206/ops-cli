@@ -61,6 +61,18 @@ fn session_mode(s: &session::Session) -> &'static str {
     if s.detached { "detached" } else { "foreground" }
 }
 
+/// How long ago `s` started, in seconds, or `None` where this machine does not say.
+pub(crate) fn age_seconds(s: &session::Session) -> Option<u64> {
+    // SAFETY: `sysconf` takes a single integer name and returns a process-wide configuration value;
+    // no pointer is passed and nothing is mutated.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if ticks <= 0 {
+        return None;
+    }
+    let started = s.start_ticks as f64 / ticks as f64;
+    Some((uptime_seconds()? - started).max(0.0) as u64)
+}
+
 /// `sbx session ls [--json]`: list the live sandbox sessions from the on-disk registry. Reading
 /// the registry re-validates and prunes dead records as a side effect, so the
 /// list is always current without a daemon.
@@ -79,19 +91,7 @@ fn list_sessions(json: bool) -> ExitCode {
         Ok(s) => s,
         Err(code) => return code,
     };
-    let uptime = uptime_seconds();
-    // SAFETY: `sysconf` takes a single integer name and returns a process-wide configuration value;
-    // no pointer is passed and nothing is mutated.
-    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     if json {
-        let age_secs = |s: &session::Session| -> Option<u64> {
-            let up = uptime?;
-            if ticks <= 0 {
-                return None;
-            }
-            let started = s.start_ticks as f64 / ticks as f64;
-            Some((up - started).max(0.0) as u64)
-        };
         let rows: Vec<serde_json::Value> = sessions
             .iter()
             .map(|s| {
@@ -101,7 +101,7 @@ fn list_sessions(json: bool) -> ExitCode {
                     "app": s.app(),
                     "detached": s.detached,
                     "pid": s.pid,
-                    "age_seconds": age_secs(s),
+                    "age_seconds": age_seconds(s),
                     "project": s.project.display().to_string(),
                 })
             })
@@ -117,29 +117,19 @@ fn list_sessions(json: bool) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let ticks_per_sec = ticks;
     // Each row is materialized first so the column widths can flex to the widest value: an
     // app session's KIND is `app:<name>` and a cage name is `sbx-<slug>`, either of which can
     // exceed a fixed width and shift every following column out of alignment.
     let rows: Vec<Row> = sessions
         .iter()
-        .map(|s| {
-            let age = match uptime {
-                Some(up) if ticks_per_sec > 0 => {
-                    let started = s.start_ticks as f64 / ticks_per_sec as f64;
-                    format_age((up - started).max(0.0) as u64)
-                }
-                _ => "?".to_string(),
-            };
-            Row {
-                name: sandbox::cage_name(s.app(), &s.project),
-                kind: s.label(),
-                mode: session_mode(s).to_string(),
-                pid: s.pid.to_string(),
-                age,
-                // As text: a directory name is any bytes, and the table is read on a terminal.
-                project: diag::visible_path(&s.project),
-            }
+        .map(|s| Row {
+            name: sandbox::cage_name(s.app(), &s.project),
+            kind: s.label(),
+            mode: session_mode(s).to_string(),
+            pid: s.pid.to_string(),
+            age: age_seconds(s).map_or_else(|| "?".to_string(), format_age),
+            // As text: a directory name is any bytes, and the table is read on a terminal.
+            project: diag::visible_path(&s.project),
         })
         .collect();
 
@@ -221,7 +211,7 @@ fn attach_cmd(args: &[OsString]) -> ExitCode {
 
 /// The default grace period between SIGTERM and SIGKILL for `sbx session stop`: long enough for an agent to
 /// finish writing and shut down cleanly, short enough not to hang. `--delay` overrides it.
-const STOP_DEFAULT_DELAY: Duration = Duration::from_secs(10);
+pub(crate) const STOP_DEFAULT_DELAY: Duration = Duration::from_secs(10);
 
 /// `sbx session stop <id>... [--delay <secs>]` / `sbx session stop --all [--delay <secs>]`: stop
 /// running sessions. With ids, stop the named ones (the pids `sbx session ls` shows); with `--all`,
@@ -424,7 +414,7 @@ const LOG_CHUNK: u64 = 64 * 1024;
 /// That length is returned rather than asked for again later because a `--follow` resumes from it: a
 /// second `metadata` after this read would name a different end for a session still writing, and the
 /// bytes in between would be printed by nobody and followed by nobody.
-fn tail_bytes(path: &Path, want: u64) -> std::io::Result<(Vec<u8>, bool, u64)> {
+pub(crate) fn tail_bytes(path: &Path, want: u64) -> std::io::Result<(Vec<u8>, bool, u64)> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
@@ -477,7 +467,9 @@ fn tail_window(
 /// than either being truncated or buffered. A line longer than [`LOG_CHUNK`] cannot be a header, so
 /// the carry is dropped and the scan picks up at the next break — which keeps this pass bounded
 /// whatever the log holds.
-fn last_header_at(path: &Path) -> std::io::Result<(Option<sandbox::SessionHeader>, u64)> {
+pub(crate) fn last_header_at(
+    path: &Path,
+) -> std::io::Result<(Option<sandbox::SessionHeader>, u64)> {
     use std::io::Read as _;
     let mut file = std::fs::File::open(path)?;
     let mut chunk = vec![0u8; LOG_CHUNK as usize];
@@ -519,7 +511,7 @@ fn last_header_at(path: &Path) -> std::io::Result<(Option<sandbox::SessionHeader
 /// predecessor left. Taking everything after the *last* header is what keeps a listing honest:
 /// without it, a reused pid's log would present a dead session's output as this one's. A log with
 /// no header at all (written before headers existed) is returned whole — degraded, never wrong.
-fn last_session(log: &[u8]) -> (Option<sandbox::SessionHeader>, &[u8]) {
+pub(crate) fn last_session(log: &[u8]) -> (Option<sandbox::SessionHeader>, &[u8]) {
     let mut found: Option<(sandbox::SessionHeader, usize)> = None;
     let mut pos = 0usize;
     while pos < log.len() {

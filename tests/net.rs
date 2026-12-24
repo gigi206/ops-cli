@@ -2496,10 +2496,10 @@ fn a_saved_rule_that_could_not_be_trusted_is_not_left_to_write() {
 #[test]
 fn a_rule_saved_for_an_unknown_project_names_the_command_to_run_there() {
     for (scope, host, port, rule) in [
-        (&[][..], "a.test", 80, "http://a.test"),
+        (&[][..], "a.test", 80, "a.test:80"),
         (&[], "::1", 8443, "'[::1]:8443'"),
         (&[], "*", 443, ""),
-        (&["-g"], "a.test", 80, "http://a.test"),
+        (&["-g"], "a.test", 80, "a.test:80"),
     ] {
         let fx = Project::new("net");
         let data = fx.data_home.path().join("sbx");
@@ -5851,6 +5851,86 @@ fn a_save_into_another_project_recommends_commands_that_reach_it() {
             "{at}: the project the user stands in was written"
         );
     }
+}
+
+/// A saved answer decides the request it answered in the launches to come. An app reads a rule that
+/// names no method as its `default_methods`, whether the rule is its own or its project's, so one
+/// saved for another method names them all. A request parks inside TLS whatever its port, so a rule
+/// for port 80 names that port, and not the `http://` plane. A save that is refused names the
+/// command that writes the same rule.
+#[test]
+fn a_saved_answer_decides_its_request_in_the_launches_to_come() {
+    let pid = std::process::id();
+    let own = "cmd = \"demo\"\nnetwork = \"ask\"\n";
+    let reads_all = "cmd = \"demo\"\n[network]\nmode = \"ask\"\ndefault_methods = [\"*\"]\n";
+    let under_project = "cmd = \"demo\"\n";
+    let mut missed = Vec::new();
+    for (app, verb, method, port, rule) in [
+        (None, "allow", "POST", 443, "api.test"),
+        (None, "allow", "GET", 80, "api.test:80"),
+        (None, "deny", "GET", 80, "api.test:80"),
+        (Some(own), "allow", "GET", 443, "api.test"),
+        (Some(own), "allow", "POST", 443, "{*} api.test"),
+        (Some(own), "allow", "POST", 80, "{*} api.test:80"),
+        (Some(own), "deny", "POST", 443, "api.test"),
+        (Some(reads_all), "allow", "POST", 443, "api.test"),
+        (Some(under_project), "allow", "POST", 443, "{*} api.test"),
+    ] {
+        for trusted in [true, false] {
+            let at = format!("{verb} {method} on {port} for {app:?}, trusted: {trusted}");
+            let fx = Project::new("net");
+            fx.write_project("network = \"ask\"\n");
+            if trusted {
+                fx.run_ok(&["trust", "--yes"]);
+            }
+            let runtime = match app {
+                Some(profile) => {
+                    fx.write_profile("demo", profile);
+                    "global-app:demo"
+                }
+                None => "project",
+            };
+            let project = fx.proj.path().canonicalize().unwrap();
+            common::write_session_record(fx.data_home.path(), pid, runtime, &project);
+            let parked = format!(
+                "pending seq=1 port={port} waiting=3 host=api.test method={method} path=/v1\nok\n"
+            );
+            let session = StandIn::serve(&fx, pid, &[&parked, "ok host=api.test count=1\n"]);
+            let id = format!("{pid}.1");
+            // The rule of an app that runs under its project's policy is saved there.
+            let scope: &[&str] = match app {
+                Some(profile) if profile != under_project => &["-a", "demo"],
+                _ => &[],
+            };
+            let out = fx.run(&[&["net", "pending", verb, &id, "--save"], scope].concat());
+            session.asked();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.success(), trusted, "{at}: {err}");
+            if !trusted {
+                let command = err
+                    .split('`')
+                    .skip(1)
+                    .step_by(2)
+                    .find(|span| span.starts_with("sbx net "))
+                    .unwrap_or_else(|| panic!("{at}: no command in {err}"));
+                fx.run_ok(&["trust", "--yes"]);
+                run_as_a_shell_reads_it(&fx, command, "", &at);
+            }
+            let written = std::fs::read_to_string(project.join(".sbx.toml")).unwrap();
+            let url = format!("https://api.test:{port}/v1");
+            let mut test = vec!["test", "net", "--method", method, &url];
+            if app.is_some() {
+                test.extend(["--app", "demo"]);
+            }
+            let tested = fx.run(&test);
+            let said = String::from_utf8_lossy(&tested.stdout);
+            let decided = if verb == "allow" { "ALLOWED" } else { "DENIED" };
+            if !written.contains(&format!("{verb} = [\"{rule}\"]")) || !said.contains(decided) {
+                missed.push(format!("{at}:\n{written}{said}"));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{}", missed.join("\n---\n"));
 }
 
 /// `sbx config edit` names each value the edit left that the load drops for its type, as a write of

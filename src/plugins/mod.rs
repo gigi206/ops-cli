@@ -2358,6 +2358,18 @@ pub(crate) enum Integrity {
     Unreadable(String),
 }
 
+impl Integrity {
+    /// The word a document says the state by.
+    pub(crate) fn token(&self) -> &'static str {
+        match self {
+            Integrity::Intact => "unchanged",
+            Integrity::Modified => "modified",
+            Integrity::Unrecorded => "unrecorded",
+            Integrity::Unreadable(_) => "unreadable",
+        }
+    }
+}
+
 /// Compare an installed plugin's tree against the digest its origin record holds. `dir_name` is the
 /// plugin's directory name — the token `rm` takes — not the manifest's `name`.
 pub(crate) fn integrity(layout: &crate::store::Layout, dir_name: &str) -> Integrity {

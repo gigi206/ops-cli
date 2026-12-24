@@ -579,30 +579,63 @@ fn record_view<E: crate::sandbox::lens::Event>(
 /// already the same shape — a stamp, a short fixed token, and one field of free text — because each
 /// was built to put its verbatim field last on the wire. This is that shape named, so every feed can
 /// be sorted into one column of time.
-struct Row {
+pub(crate) struct Row {
     /// When the event **happened**, in epoch milliseconds. The merge key, and the reason every feed
     /// was brought to one unit first: sorting a second-resolution stamp against millisecond ones
     /// misplaces rows silently. For a task invocation this is when it *began*, not when its entry
     /// was written — an invocation is recorded at its end, and filing it there would put a slow one
     /// after everything that ran while it was still going.
-    at_epoch_ms: u128,
+    pub(crate) at_epoch_ms: u128,
     /// Which feed saw it, as the column prints it.
-    feed: &'static str,
+    pub(crate) feed: &'static str,
     /// The feed's own short verdict/kind token, unchanged: `deny`, `exec`, `write`, `sign`, `exit=0`.
-    token: String,
+    pub(crate) token: String,
     /// The feed's verbatim field: a host, a command, a path, a key comment, an operation name.
-    subject: String,
+    pub(crate) subject: String,
 }
 
-/// Read one feed past a cursor: its new rows, the head to come back with, and how many events it
-/// evicted before this read could see them.
+/// What the token of a [`Row`] says of the event, whichever feed wrote it: a refusal has to read as
+/// one at a glance in a column mixing every source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tone {
+    /// It was let through.
+    Let,
+    /// It was refused, or failed.
+    Refused,
+    /// It waits, or waited, for a person.
+    Asked,
+    /// It is what happened, and nothing was decided about it.
+    Seen,
+}
+
+impl Row {
+    /// What this row's token says of its event. The decision feeds share their verdict words, so one
+    /// reading serves them all.
+    pub(crate) fn tone(&self) -> Tone {
+        match self.token.as_str() {
+            "allow" => Tone::Let,
+            "deny" | "blocked" | "error" | "refuse" | "refused" => Tone::Refused,
+            "ask" => Tone::Asked,
+            _ => Tone::Seen,
+        }
+    }
+}
+
+/// Read one feed past a cursor, its session given a time to answer: its new rows, the head to come
+/// back with, and how many events it evicted before this read could see them.
 ///
 /// The head is `None` when this feed cannot be followed — it answered, and its rows are good, but it
 /// handed back no cursor to come back with. Reading that as zero would re-ask for everything on
 /// every poll and print the same rows again; declining to follow shows them once and stops polling
 /// it, which is the honest reading of a source that cannot tell us what is new. It is not the feed
 /// ending, and the view says so: see [`FollowEnd`].
-type FeedRead = fn(&Path, Option<u64>) -> std::io::Result<(Vec<Row>, Option<u64>, u64)>;
+type FeedRead = fn(&Path, Option<u64>, Duration) -> std::io::Result<FeedRows>;
+
+/// What a feed that answered hands back: its rows, the head and the evicted count of [`FeedRead`].
+type FeedRows = (Vec<Row>, Option<u64>, u64);
+
+/// How long a feed is given to answer the command line, which a person can interrupt.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
 
 /// How a feed answers for a session that has ended: where its records live, and how to turn one into
 /// merged rows plus whether it was cut short by the size cap.
@@ -612,13 +645,13 @@ type RecordRead = (
 );
 
 /// One feed of the merged view, and where it stands.
-struct Feed {
-    name: &'static str,
+pub(crate) struct Feed {
+    pub(crate) name: &'static str,
     socket: PathBuf,
     /// Why this feed might not be there — the sentence that separates "nothing happened" from
     /// "nothing was ever watching", which is the single most misleading thing a merged view can get
     /// wrong. Each feed keeps its own wording, because the remedy differs.
-    absent: &'static str,
+    pub(crate) absent: &'static str,
     read: FeedRead,
     /// Why this feed has nothing for a session that has **ended** — a different sentence from
     /// [`absent`](Feed::absent), which explains a live session with no such lens. A feed that keeps
@@ -630,6 +663,42 @@ struct Feed {
     /// The cursor to read past, or `None` once this feed is gone: either it was never stood up, or
     /// it ended while the others ran on. A gone feed is never polled again.
     cursor: Option<u64>,
+}
+
+/// What one feed of a running session answered.
+pub(crate) enum Answered {
+    /// It answered whole.
+    Whole(FeedRows),
+    /// Nobody serves it: nothing stood it up, or it ended.
+    Gone,
+    /// It was reached and did not answer in full. Its events past the cursor are still to be read.
+    Cut(std::io::Error),
+}
+
+impl Feed {
+    /// Ask this feed for what is past `after`, or for its whole window, giving its session `within`
+    /// to answer.
+    pub(crate) fn ask(&self, after: Option<u64>, within: Duration) -> Answered {
+        match (self.read)(&self.socket, after, within) {
+            Ok(rows) => Answered::Whole(rows),
+            // Whoever stood a feed up unlinks its socket as it goes, and a connect on this machine
+            // does not fail in passing.
+            Err(e) if crate::sandbox::control::session_gone(&e) => Answered::Gone,
+            Err(e) => Answered::Cut(e),
+        }
+    }
+}
+
+/// One lens feed of a running session as merged rows, read over its control socket.
+fn lens_rows<E: crate::sandbox::lens::Event>(
+    socket: &Path,
+    after: Option<u64>,
+    within: Duration,
+    map: fn(E) -> Row,
+) -> std::io::Result<FeedRows> {
+    let snap = crate::sandbox::lens::read_log_within::<E>(socket, after, within)?;
+    let rows = snap.events.into_iter().map(map).collect();
+    Ok((rows, Some(snap.head), snap.dropped))
 }
 
 /// One feed's session record read into merged rows: the same mapping its socket read makes, over
@@ -658,17 +727,7 @@ fn fs_row(e: crate::sandbox::fs_control::FsEvent) -> Row {
     }
 }
 
-/// A running session's `fs` feed (the files it wrote), read over its control socket.
-fn read_fs_rows(
-    socket: &Path,
-    after: Option<u64>,
-) -> std::io::Result<(Vec<Row>, Option<u64>, u64)> {
-    let snap = crate::sandbox::fs_control::read_fs_log(socket, after)?;
-    let rows = snap.events.into_iter().map(fs_row).collect();
-    Ok((rows, Some(snap.head), snap.dropped))
-}
-
-/// The same feed for a session that has ended, read from the record it left behind.
+/// The `fs` feed of a session that has ended, read from the record it left behind.
 fn record_fs_rows(path: &Path) -> std::io::Result<(Vec<Row>, bool)> {
     record_rows(path, fs_row)
 }
@@ -685,17 +744,7 @@ fn proc_row(e: crate::sandbox::proc_control::ExecEvent) -> Row {
     }
 }
 
-/// A running session's `proc` feed (the processes it execd), read over its control socket.
-fn read_proc_rows(
-    socket: &Path,
-    after: Option<u64>,
-) -> std::io::Result<(Vec<Row>, Option<u64>, u64)> {
-    let snap = crate::sandbox::proc_control::read_exec_log(socket, after)?;
-    let rows = snap.events.into_iter().map(proc_row).collect();
-    Ok((rows, Some(snap.head), snap.dropped))
-}
-
-/// The same feed for a session that has ended, read from the record it left behind.
+/// The `proc` feed of a session that has ended, read from the record it left behind.
 fn record_proc_rows(path: &Path) -> std::io::Result<(Vec<Row>, bool)> {
     record_rows(path, proc_row)
 }
@@ -712,17 +761,7 @@ fn ssh_row(e: crate::sandbox::sshagent_control::AgentEvent) -> Row {
     }
 }
 
-/// A running session's `ssh` feed (what its ssh-agent broker decided), read over its control socket.
-fn read_ssh_rows(
-    socket: &Path,
-    after: Option<u64>,
-) -> std::io::Result<(Vec<Row>, Option<u64>, u64)> {
-    let snap = crate::sandbox::sshagent_control::read_agent_log(socket, after)?;
-    let rows = snap.events.into_iter().map(ssh_row).collect();
-    Ok((rows, Some(snap.head), snap.dropped))
-}
-
-/// The same feed for a session that has ended, read from the record it left behind.
+/// The `ssh` feed of a session that has ended, read from the record it left behind.
 fn record_ssh_rows(path: &Path) -> std::io::Result<(Vec<Row>, bool)> {
     record_rows(path, ssh_row)
 }
@@ -739,17 +778,7 @@ fn broker_row(e: crate::sandbox::broker_control::BrokerEvent) -> Row {
     }
 }
 
-/// A running session's `broker` feed (what a broker plugin ruled on), read over its control socket.
-fn read_broker_rows(
-    socket: &Path,
-    after: Option<u64>,
-) -> std::io::Result<(Vec<Row>, Option<u64>, u64)> {
-    let snap = crate::sandbox::broker_control::read_broker_log(socket, after)?;
-    let rows = snap.events.into_iter().map(broker_row).collect();
-    Ok((rows, Some(snap.head), snap.dropped))
-}
-
-/// The same feed for a session that has ended, read from the record it left behind.
+/// The `broker` feed of a session that has ended, read from the record it left behind.
 fn record_broker_rows(path: &Path) -> std::io::Result<(Vec<Row>, bool)> {
     record_rows(path, broker_row)
 }
@@ -766,17 +795,7 @@ fn signer_row(e: crate::sandbox::signer_control::SignerEvent) -> Row {
     }
 }
 
-/// A running session's `signer` feed (what a signer plugin formed), read over its control socket.
-fn read_signer_rows(
-    socket: &Path,
-    after: Option<u64>,
-) -> std::io::Result<(Vec<Row>, Option<u64>, u64)> {
-    let snap = crate::sandbox::signer_control::read_signer_log(socket, after)?;
-    let rows = snap.events.into_iter().map(signer_row).collect();
-    Ok((rows, Some(snap.head), snap.dropped))
-}
-
-/// The same feed for a session that has ended, read from the record it left behind.
+/// The `signer` feed of a session that has ended, read from the record it left behind.
 fn record_signer_rows(path: &Path) -> std::io::Result<(Vec<Row>, bool)> {
     record_rows(path, signer_row)
 }
@@ -814,14 +833,12 @@ fn record_net_rows(path: &Path) -> std::io::Result<(Vec<Row>, bool)> {
     ))
 }
 
-fn read_net_rows(
-    socket: &Path,
-    after: Option<u64>,
-) -> std::io::Result<(Vec<Row>, Option<u64>, u64)> {
+fn read_net_rows(socket: &Path, after: Option<u64>, within: Duration) -> std::io::Result<FeedRows> {
     // Muted refusals and captured traffic stay out: this view is the shape of a session's activity,
     // and `sbx net logs --all --with-body` is where one request is opened up. Asking for neither
     // keeps the read cheap and the column honest about what the default egress view shows.
-    let snap = crate::sandbox::control::read_log(socket, after, None, false, false, None)?;
+    let snap =
+        crate::sandbox::control::read_log_within(socket, after, None, false, false, None, within)?;
     let rows = snap.events.into_iter().map(net_row).collect();
     Ok((rows, Some(snap.head), snap.dropped))
 }
@@ -854,8 +871,10 @@ fn record_task_rows(path: &Path) -> std::io::Result<(Vec<Row>, bool)> {
 fn read_task_rows(
     socket: &Path,
     after: Option<u64>,
-) -> std::io::Result<(Vec<Row>, Option<u64>, u64)> {
-    let (entries, head, dropped) = crate::sandbox::task_control::read_entries(socket, after)?;
+    within: Duration,
+) -> std::io::Result<FeedRows> {
+    let (entries, head, dropped) =
+        crate::sandbox::task_control::read_entries_within(socket, after, within)?;
     let rows: Vec<Row> = entries.into_iter().map(task_row).collect();
     // A plane that predates the append cursor answers with no `head=`, and rows all the same. Zero
     // with nothing to show is simply an empty log and follows fine; zero *with* rows is that older
@@ -883,13 +902,13 @@ pub(crate) const FEED_NAMES: &[&str] = &["proc", "signer", "net", "fs", "ssh", "
 /// planes, and a refusal to form one is recorded before the `blocked` it causes. Two events of the
 /// same request can share a millisecond, and the pair must not read as the effect preceding its
 /// cause.
-fn feeds_for(data_dir: &Path, pid: u32) -> Vec<Feed> {
+pub(crate) fn feeds_for(data_dir: &Path, pid: u32) -> Vec<Feed> {
     vec![
         Feed {
             name: "proc",
             socket: crate::sandbox::proc_control::proc_control_socket(data_dir, pid),
             absent: "not observed — relaunch with `--observe` to record what it execs",
-            read: read_proc_rows,
+            read: |socket, after, within| lens_rows(socket, after, within, proc_row),
             no_record: "no record — the exec lens did not run (`--observe`, or a `[proc] mode`), or the launch had no `[observe] record`",
             record: Some((
                 crate::sandbox::proc_control::proc_control_dir,
@@ -901,7 +920,7 @@ fn feeds_for(data_dir: &Path, pid: u32) -> Vec<Feed> {
             name: "signer",
             socket: crate::sandbox::signer_control::signer_control_socket(data_dir, pid),
             absent: "no signer plugin — no credential in this config declares `sign`",
-            read: read_signer_rows,
+            read: |socket, after, within| lens_rows(socket, after, within, signer_row),
             no_record: "no record — no credential in that config declared `sign`, or the launch had no `[observe] record`",
             record: Some((
                 crate::sandbox::signer_control::signer_control_dir,
@@ -923,7 +942,7 @@ fn feeds_for(data_dir: &Path, pid: u32) -> Vec<Feed> {
             name: "fs",
             socket: crate::sandbox::fs_control::fs_control_socket(data_dir, pid),
             absent: "not observed — relaunch with `--observe` to record what it writes",
-            read: read_fs_rows,
+            read: |socket, after, within| lens_rows(socket, after, within, fs_row),
             no_record: "no record — the file lens did not run (`--observe`), or the launch had no `[observe] record`",
             record: Some((crate::sandbox::fs_control::fs_control_dir, record_fs_rows)),
             cursor: Some(0),
@@ -932,7 +951,7 @@ fn feeds_for(data_dir: &Path, pid: u32) -> Vec<Feed> {
             name: "ssh",
             socket: crate::sandbox::sshagent_control::agent_control_socket(data_dir, pid),
             absent: "no ssh-agent broker — this config has no `[ssh_agent] allow`",
-            read: read_ssh_rows,
+            read: |socket, after, within| lens_rows(socket, after, within, ssh_row),
             no_record: "no record — that config granted no key (`[ssh_agent] allow`), or the launch had no `[observe] record`",
             record: Some((
                 crate::sandbox::sshagent_control::agent_control_dir,
@@ -944,7 +963,7 @@ fn feeds_for(data_dir: &Path, pid: u32) -> Vec<Feed> {
             name: "broker",
             socket: crate::sandbox::broker_control::broker_control_socket(data_dir, pid),
             absent: "no broker plugin — this config has no `[broker.<name>]`",
-            read: read_broker_rows,
+            read: |socket, after, within| lens_rows(socket, after, within, broker_row),
             no_record: "no record — that config declared no `[broker.<name>]`, or the launch had no `[observe] record`",
             record: Some((
                 crate::sandbox::broker_control::broker_control_dir,
@@ -998,13 +1017,11 @@ fn write_row(
     } else {
         let (dim, r) = (pal.dim, pal.reset);
         let time = crate::format_log_time(row.at_epoch_ms);
-        // The verdict tokens the decision feeds share, coloured the same way each of them colours
-        // its own: a refusal must read as one at a glance in a column mixing every source.
-        let hue = match row.token.as_str() {
-            "allow" => pal.ok,
-            "deny" | "blocked" | "error" | "refuse" | "refused" => pal.err,
-            "ask" => pal.warn,
-            _ => pal.dim,
+        let hue = match row.tone() {
+            Tone::Let => pal.ok,
+            Tone::Refused => pal.err,
+            Tone::Asked => pal.warn,
+            Tone::Seen => pal.dim,
         };
         writeln!(
             out,
@@ -1156,12 +1173,22 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
         // A running session is read from its ring, which holds what its record does and what has
         // not reached the disk yet; a finished one only exists as a file.
         let read = if live {
-            (feed.read)(&feed.socket, None).map(|(batch, head, dropped)| {
-                if dropped > 0 {
-                    evicted.push((feed.name, dropped));
+            match feed.ask(None, ANSWERS_WITHIN) {
+                Answered::Whole((batch, head, dropped)) => {
+                    if dropped > 0 {
+                        evicted.push((feed.name, dropped));
+                    }
+                    if head.is_none() {
+                        unfollowable.push(feed.name);
+                    }
+                    Some((batch, head))
                 }
-                (batch, head)
-            })
+                Answered::Gone => None,
+                Answered::Cut(e) => {
+                    cut.push((feed.name, e));
+                    continue;
+                }
+            }
         } else {
             match &feed.record {
                 // Every feed opens the *same* session: the incarnation was resolved once over all
@@ -1189,7 +1216,7 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
                                 truncated.push(feed.name);
                             }
                             // No cursor: a record nobody is writing has nothing to poll for.
-                            Ok((batch, None))
+                            Some((batch, None))
                         }
                         // A record that is there and cannot be read is not one the lens never
                         // wrote: it is named, with what failed, as the single-feed view names it.
@@ -1205,24 +1232,18 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
                             feed.cursor = None;
                             continue;
                         }
-                        Err(_) => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                        Err(_) => None,
                     }
                 }
-                None => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                None => None,
             }
         };
         match read {
-            Ok((batch, head)) => {
+            Some((batch, head)) => {
                 rows.extend(batch);
                 feed.cursor = head;
-                if head.is_none() && live {
-                    unfollowable.push(feed.name);
-                }
             }
-            Err(e) if live && !crate::sandbox::control::session_gone(&e) => {
-                cut.push((feed.name, e));
-            }
-            Err(_) => {
+            None => {
                 absent.push((feed.name, if live { feed.absent } else { feed.no_record }));
                 feed.cursor = None;
             }
@@ -1589,22 +1610,21 @@ fn follow_round(
     let mut stalled = Vec::new();
     for feed in feeds.iter_mut() {
         let Some(cursor) = feed.cursor else { continue };
-        match (feed.read)(&feed.socket, Some(cursor)) {
-            Ok((batch, head, dropped)) => {
+        match feed.ask(Some(cursor), ANSWERS_WITHIN) {
+            Answered::Whole((batch, head, dropped)) => {
                 unanswering.answered(&feed.name);
                 rows.extend(batch);
                 evicted += dropped;
                 lost_cursor |= head.is_none();
                 feed.cursor = head;
             }
-            // A feed whose session is gone stops being followed; any other failure is a stall,
-            // asked again from the same cursor next round.
-            Err(e) if !crate::sandbox::control::session_gone(&e) => {
+            // Asked again from the same cursor next round.
+            Answered::Cut(e) => {
                 if unanswering.stalled(feed.name) {
                     stalled.push((feed.name, e));
                 }
             }
-            Err(_) => feed.cursor = None,
+            Answered::Gone => feed.cursor = None,
         }
     }
     rows.sort_by_key(|r| r.at_epoch_ms);
@@ -1667,7 +1687,8 @@ mod tests {
         fn answers_without_a_cursor(
             _socket: &Path,
             _after: Option<u64>,
-        ) -> std::io::Result<(Vec<Row>, Option<u64>, u64)> {
+            _within: Duration,
+        ) -> std::io::Result<FeedRows> {
             Ok((
                 vec![Row {
                     at_epoch_ms: 7,
@@ -1706,7 +1727,8 @@ mod tests {
         fn refuses(
             _socket: &Path,
             _after: Option<u64>,
-        ) -> std::io::Result<(Vec<Row>, Option<u64>, u64)> {
+            _within: Duration,
+        ) -> std::io::Result<FeedRows> {
             Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
         }
         let mut feeds = vec![Feed {
@@ -1727,7 +1749,8 @@ mod tests {
         fn answers_with_a_cursor(
             _socket: &Path,
             _after: Option<u64>,
-        ) -> std::io::Result<(Vec<Row>, Option<u64>, u64)> {
+            _within: Duration,
+        ) -> std::io::Result<FeedRows> {
             Ok((Vec::new(), Some(3), 0))
         }
         let mut feeds = vec![
@@ -1760,9 +1783,8 @@ mod tests {
     /// session that closed the connection before reading the request is one such answer.
     #[test]
     fn a_cut_follow_read_keeps_the_feeds_cursor() {
-        type Read = fn(&Path, Option<u64>) -> std::io::Result<(Vec<Row>, Option<u64>, u64)>;
-        let cut_short: Read = |_, _| Err(std::io::ErrorKind::UnexpectedEof.into());
-        let refused: Read = |_, _| Err(std::io::ErrorKind::ConnectionReset.into());
+        let cut_short: FeedRead = |_, _, _| Err(std::io::ErrorKind::UnexpectedEof.into());
+        let refused: FeedRead = |_, _, _| Err(std::io::ErrorKind::ConnectionReset.into());
         for (shape, read) in [("cut short", cut_short), ("refused", refused)] {
             let mut feeds = vec![Feed {
                 name: "proc",
@@ -1803,7 +1825,7 @@ mod tests {
     fn a_feed_that_answers_and_then_stops_again_is_named_again() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static READS: AtomicUsize = AtomicUsize::new(0);
-        fn read(_: &Path, after: Option<u64>) -> std::io::Result<(Vec<Row>, Option<u64>, u64)> {
+        fn read(_: &Path, after: Option<u64>, _: Duration) -> std::io::Result<FeedRows> {
             match READS.fetch_add(1, Ordering::SeqCst) {
                 1 => Ok((Vec::new(), after, 0)),
                 _ => Err(std::io::ErrorKind::ConnectionReset.into()),

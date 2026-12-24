@@ -255,7 +255,7 @@ pub(super) fn contract_ignored(app: &RawApp, source: &str) -> Option<String> {
 /// The built-in app default: a Mode-B agent's unscoped allow rules default to `{GET,HEAD}` (read by
 /// default; declare `{*}`/`{POST}` per host, or `default_methods` per app, to write). The baseline
 /// `sbx run` (Mode A) never gets this — it stays all-verbs.
-pub(super) fn builtin_app_default_methods() -> crate::allowlist::Methods {
+pub(crate) fn builtin_app_default_methods() -> crate::allowlist::Methods {
     crate::allowlist::Methods::Only(vec!["GET".to_string(), "HEAD".to_string()])
 }
 

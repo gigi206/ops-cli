@@ -23,6 +23,8 @@ collection (see
 Removing whole per-project runtime **trees** (a project whose directory is gone, or a
 markerless legacy tree) is a separate command: [`sbx projects rm`](projects).
 
+The [web console](web#free-room) runs the same sweeps from a page.
+
 See also: [`sbx store`](store) · [`sbx projects`](projects) · [Garbage collection](../housekeeping/gc) · [Directory layout](../concepts/directory-layout) · [Provisioning](../concepts/provisioning).
 
 ## Behavior

@@ -1379,12 +1379,13 @@ mod tests {
         const HASHES_THE_PATH: &[(&str, usize)] = &[];
         /// The files that attest to bytes they hold, and how many such calls each holds: the
         /// egress, proc and `[fs]` mask add paths, the proc-learn write, the shared removal path,
-        /// the tail of the four key-writing `sbx config` verbs, and the review `sbx trust` and
-        /// `sbx config edit --trust` share, over the contents it showed.
+        /// the tail of the four key-writing `sbx config` verbs, the review `sbx trust` and
+        /// `sbx config edit --trust` share, over the contents it showed, and the console's save.
         const HASHES_ITS_OWN_TEXT: &[(&str, usize)] = &[
             ("src/main.rs", 5),
             ("src/cli/config/edit.rs", 1),
             ("src/cli/trust.rs", 1),
+            ("src/web/api.rs", 1),
         ];
 
         let root = format!("{}/", env!("CARGO_MANIFEST_DIR"));

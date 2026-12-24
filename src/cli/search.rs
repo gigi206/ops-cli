@@ -4,15 +4,14 @@ use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 
-use crate::{diag, help, layout_or_fail, sandbox, store, style};
+use crate::{diag, help, layout_or_fail, print_json, sandbox, store, style};
 
-/// Parse `sbx search`'s arguments: exactly one query word.
+/// Parse `sbx search`'s arguments: exactly one query word, and whether `--json` asks for the
+/// document.
 ///
-/// This verb declares no options at all — its page lists none — so a `-`-prefixed token can only be
-/// a mistake, and it is refused rather than skipped. Dropped in silence it answered a different
-/// question than the one asked, at exit 0: `sbx search --json ripgrep` printed the human report a
-/// script then failed to parse, and `sbx search --limit 5 ripgrep` searched for `5`. It is the rule
-/// every sibling reader already applies.
+/// Any other `-`-prefixed token can only be a mistake, and it is refused rather than skipped: in
+/// silence, `sbx search --limit 5 ripgrep` would search for `5` and exit 0. It is the rule every
+/// sibling reader applies.
 ///
 /// Further *words* are still ignored, which is a different decision and a deliberate one: nixhub
 /// matches a single token, so a multi-word search has nothing to carry — quote a phrase to pass it
@@ -22,11 +21,13 @@ use crate::{diag, help, layout_or_fail, sandbox, store, style};
 ///
 /// `Err` carries the lines to print, in order, so the grammar is unit-tested without capturing
 /// output.
-fn parse_search_args(args: &[OsString]) -> Result<&str, Vec<String>> {
+fn parse_search_args(args: &[OsString]) -> Result<(&str, bool), Vec<String>> {
     let usage = || format!("sbx: usage: {}", help::synopsis("search"));
     let mut query: Option<&str> = None;
+    let mut json = false;
     for arg in args {
         match arg.to_str() {
+            Some("--json") => json = true,
             Some(flag) if flag.starts_with('-') => {
                 return Err(vec![
                     format!("sbx: search: unknown flag `{}`", diag::visible(flag)),
@@ -43,12 +44,14 @@ fn parse_search_args(args: &[OsString]) -> Result<&str, Vec<String>> {
             }
         }
     }
-    query.ok_or_else(|| vec![usage()])
+    query
+        .map(|query| (query, json))
+        .ok_or_else(|| vec![usage()])
 }
 
 pub(crate) fn run(args: &[OsString]) -> ExitCode {
-    let query = match parse_search_args(args) {
-        Ok(query) => query,
+    let (query, json) = match parse_search_args(args) {
+        Ok(asked) => asked,
         Err(lines) => {
             for line in lines {
                 diag::error(&line);
@@ -72,10 +75,14 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
-    match sandbox::search(&nix, &layout, query, &sandbox::current_system(), &pal) {
-        Ok(report) => {
-            out!("{report}");
+    match sandbox::search(&nix, &layout, query, &sandbox::current_system()) {
+        Ok(found) if json => match print_json("search", &found.document()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => code,
+        },
+        Ok(found) => {
+            let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
+            out!("{}", found.report(&pal));
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -103,22 +110,23 @@ mod tests {
         assert!(err[1].contains("sbx search"), "{err:?}");
     }
 
-    /// A flag this verb does not take is refused, not dropped. `search` declares no options, so
-    /// every flag reaching it is a typo — and a dropped one answers a different question than the
-    /// one asked with a zero exit and output that looks right: `sbx search --json ripgrep` returned
-    /// the human report to a caller waiting for JSON, and `sbx search --limit 5 ripgrep` searched
-    /// for `5`.
+    /// A flag this verb does not take is refused, not dropped: a dropped one answers a different
+    /// question than the one asked, with a zero exit and output that looks right.
     #[test]
     fn a_flag_this_verb_does_not_take_is_refused_rather_than_dropped() {
         let v = |xs: &[&str]| -> Vec<OsString> { xs.iter().map(OsString::from).collect() };
 
-        assert_eq!(parse_search_args(&v(&["ripgrep"])), Ok("ripgrep"));
+        let plain = Ok(("ripgrep", false));
+        assert_eq!(parse_search_args(&v(&["ripgrep"])), plain);
         // Further words are still ignored — nixhub matches one token, and that is documented.
-        assert_eq!(parse_search_args(&v(&["ripgrep", "fast"])), Ok("ripgrep"));
+        assert_eq!(parse_search_args(&v(&["ripgrep", "fast"])), plain);
+        for asked in [v(&["--json", "ripgrep"]), v(&["ripgrep", "--json"])] {
+            assert_eq!(parse_search_args(&asked), Ok(("ripgrep", true)));
+        }
 
-        for bad in [v(&["--json", "ripgrep"]), v(&["ripgrep", "--json"])] {
+        for bad in [v(&["--yaml", "ripgrep"]), v(&["ripgrep", "--yaml"])] {
             let err = parse_search_args(&bad).expect_err("an unknown flag is a usage error");
-            assert!(err[0].contains("--json"), "{err:?}");
+            assert!(err[0].contains("--yaml"), "{err:?}");
             assert!(
                 err.iter().any(|l| l.contains("sbx search")),
                 "the refusal shows the verb's own grammar: {err:?}"
@@ -130,6 +138,7 @@ mod tests {
 
         // No query at all is still the usage error it was.
         assert!(parse_search_args(&v(&[])).is_err());
+        assert!(parse_search_args(&v(&["--json"])).is_err());
     }
 
     /// An empty word, or one of blanks only, names no package, and is read as no query rather than
@@ -142,6 +151,9 @@ mod tests {
             .filter(|blank| parse_search_args(&v(&[blank])).is_ok())
             .collect();
         assert!(taken.is_empty(), "taken as a query: {taken:?}");
-        assert_eq!(parse_search_args(&v(&["", "ripgrep"])), Ok("ripgrep"));
+        assert_eq!(
+            parse_search_args(&v(&["", "ripgrep"])),
+            Ok(("ripgrep", false))
+        );
     }
 }

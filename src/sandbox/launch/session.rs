@@ -564,32 +564,41 @@ fn render_stop_outcome(
 }
 
 /// Stop one resolved session and, when it is accounted for, reap its record: SIGTERM, then
-/// SIGKILL after `grace`, report the outcome by pid and label, and drop the record so the stopped
-/// session leaves no record behind (its log stays: that is what `sbx session logs` reads). The
-/// listing does not wait on the record either: it filters what it reads through liveness, and a
-/// process that has been killed stops reading as live whoever reaps it.
+/// SIGKILL after `grace`, and drop the record so the stopped session leaves no record behind (its
+/// log stays: that is what `sbx session logs` reads). The listing does not wait on the record
+/// either: it filters what it reads through liveness, and a process that has been killed stops
+/// reading as live whoever reaps it.
 ///
-/// Returns whether the session is accounted for — stopped, or already gone. One that is neither
-/// keeps its record: when the host refused a handle on the process nothing was signalled, and when
-/// SIGKILL did not end it in time the kernel still holds it, so the cage may be up and the record is
-/// what still names it to a listing and to a second attempt. Dropping it there would trade a stop
-/// that failed for a cage nothing can address.
+/// An outcome that leaves the session unaccounted for keeps its record: when the host refused a
+/// handle on the process nothing was signalled, and when SIGKILL did not end it in time the kernel
+/// still holds it, so the cage may be up and the record is what still names it to a listing and to a
+/// second attempt. Dropping it there would trade a stop that failed for a cage nothing can address.
+pub(crate) fn end_session(
+    registry: &crate::session::Registry,
+    target: &crate::session::Session,
+    grace: Duration,
+) -> crate::session::StopOutcome {
+    let outcome = target.stop(grace);
+    if accounted_for(&outcome) {
+        registry.reap(target);
+    }
+    outcome
+}
+
+/// [`end_session`], its outcome reported by pid and label. Returns whether the session is
+/// accounted for: stopped, or already gone.
 fn stop_session(
     registry: &crate::session::Registry,
     target: &crate::session::Session,
     grace: Duration,
     pal: &crate::style::Palette,
 ) -> bool {
-    let outcome = target.stop(grace);
+    let outcome = end_session(registry, target, grace);
     errln!(
         "{}",
         render_stop_outcome(target.pid, &target.label(), &outcome, grace, pal)
     );
-    if !accounted_for(&outcome) {
-        return false;
-    }
-    registry.reap(target);
-    true
+    accounted_for(&outcome)
 }
 
 /// Whether `outcome` leaves nothing running, so the session's record can go.

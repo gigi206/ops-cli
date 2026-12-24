@@ -2781,3 +2781,221 @@ fn is_reordering(c: char) -> bool {
         '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
     )
 }
+
+/// Run a listing verb and read the document it answers.
+fn document(args: &[&str], home: &Path) -> serde_json::Value {
+    let out = run(args, home);
+    serde_json::from_str(&out)
+        .unwrap_or_else(|e| panic!("`sbx {}` answers no document ({e}):\n{out}", args.join(" ")))
+}
+
+/// `info --json` answers a document whatever the key reaches: the grant, for every kind, and what
+/// a launch acts on for the kind that has it.
+#[test]
+fn info_answers_a_document_for_every_kind_of_plugin() {
+    let home = TmpDir::new("plugins");
+    let src = TmpDir::new("plugins");
+    install(&local_plugin(src.path(), "vault", "kp"), home.path());
+    let broker = local_broker(
+        src.path(),
+        "agent",
+        "[sandbox]\nallow_env=[\"DEMO_HOME\"]\n",
+    );
+    install(&broker, home.path());
+    let signer = local_signer(src.path(), "stamp", "authorization", "");
+    install(&signer, home.path());
+
+    for (key, name, kind) in [
+        ("kp", "vault", "resolver"),
+        ("agent", "agent", "broker"),
+        ("stamp", "stamp", "signer"),
+    ] {
+        let told = document(&["plugins", "info", key, "--json"], home.path());
+        assert_eq!(told["name"], name, "{told:#}");
+        assert_eq!(told["kind"], kind, "{told:#}");
+        assert_eq!(told["dir"], name, "{told:#}");
+        assert_eq!(told["healthy"], true, "{told:#}");
+        assert_eq!(told["origin"]["kind"], "local", "{told:#}");
+        assert_eq!(told["integrity"], "unchanged", "{told:#}");
+        assert_eq!(told["grant"]["network"], false, "{told:#}");
+        assert_eq!(told["broker"].is_object(), kind == "broker", "{told:#}");
+        assert_eq!(told["signer"].is_object(), kind == "signer", "{told:#}");
+    }
+    let broker = document(&["plugins", "info", "agent", "--json"], home.path());
+    assert_eq!(broker["broker"]["framing"], "line");
+    assert_eq!(broker["broker"]["max_frame"], 1024);
+    assert_eq!(broker["broker"]["socket_name"], "agent.sock");
+    assert!(broker["broker"]["host_deadline"].is_u64(), "{broker:#}");
+    assert_eq!(broker["broker"]["bound"], serde_json::Value::Null);
+    assert_eq!(broker["grant"]["allow_env"][0], "DEMO_HOME");
+    let signer = document(&["plugins", "info", "stamp", "--json"], home.path());
+    assert_eq!(signer["signer"]["sets_headers"][0], "authorization");
+    let builtin = document(&["plugins", "info", "env", "--json"], home.path());
+    assert_eq!(
+        builtin,
+        serde_json::json!({ "name": "env", "kind": "built-in", "scheme": "env" })
+    );
+}
+
+/// What opens the repository of a store stands in its address, and no listing hands it on.
+#[test]
+fn no_listing_shows_what_opens_the_repository_of_a_store() {
+    let home = TmpDir::new("plugins");
+    let data = home.path().join("sbx");
+    let write = |path: &str, text: &str| {
+        let path = data.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let url = "https://me:t0ken@git.example.org/x.git";
+    let key = "0".repeat(64);
+    write(
+        "stores/mine/store.toml",
+        &format!("url = \"{url}\"\npubkey = \"{key}\"\ntrust = \"tofu\"\n"),
+    );
+    local_plugin(&data.join("plugins"), "vault", "kp");
+    write(
+        "plugins/.origins/vault.toml",
+        &format!("kind = \"store\"\nstore = \"mine\"\nurl = \"{url}\"\n"),
+    );
+    let mut wrong = Vec::new();
+    for args in [
+        &["plugins", "store", "list", "--json"][..],
+        &["plugins", "store", "info", "mine"],
+        &["plugins", "list"],
+        &["plugins", "list", "--json"],
+        &["plugins", "info", "kp"],
+        &["plugins", "info", "kp", "--json"],
+    ] {
+        let out = run(args, home.path());
+        if out.contains("t0ken") || !out.contains("https://git.example.org/x.git") {
+            wrong.push(format!("sbx {}:\n{out}", args.join(" ")));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The JSON listings say what the human ones mark: where a plugin came from and whether it changed
+/// since, and of each entry of a store whether it can be installed, and what is in its way when it
+/// cannot.
+#[test]
+fn the_json_listings_say_what_the_human_ones_mark() {
+    if !git_works() {
+        skip_incapable!("skipping: no working git on PATH");
+        return;
+    }
+    let home = TmpDir::new("plugins");
+    let repo = TmpDir::new("plugins");
+    let src = TmpDir::new("plugins");
+    let listed = repo.path().join("plugins");
+    for name in ["free", "held", "kept", "moved", "torn"] {
+        versioned_plugin(&listed, name, name, "1.0.0", "one");
+    }
+    let key_file = home.path().join("signing-key");
+    let (url, key) = signed_store(home.path(), repo.path(), &key_file, None);
+    run(
+        &[
+            "plugins", "store", "add", "--name", "mine", "--url", &url, "--key", &key,
+        ],
+        home.path(),
+    );
+    for name in ["kept", "moved"] {
+        run(&["plugins", "store", "install", "mine", name], home.path());
+    }
+    versioned_plugin(&listed, "moved", "moved", "1.1.0", "two");
+    signed_store(home.path(), repo.path(), &key_file, None);
+    run(&["plugins", "store", "update"], home.path());
+    install(&local_plugin(src.path(), "held", "other"), home.path());
+    let placed = home.path().join("sbx/plugins");
+    local_plugin(&placed, "torn-a", "torn");
+    local_plugin(&placed, "torn-b", "torn");
+    // Placed by hand, under a directory that is not the name its manifest gives.
+    let by_hand = local_plugin(&placed, "by-hand", "hand");
+    let manifest = std::fs::read_to_string(by_hand.join("plugin.toml")).unwrap();
+    std::fs::write(
+        by_hand.join("plugin.toml"),
+        manifest.replace("\"by-hand\"", "\"palm\""),
+    )
+    .unwrap();
+    std::fs::write(placed.join("held/resolve"), "#!/bin/sh\necho changed\n").unwrap();
+
+    let stores = document(&["plugins", "store", "list", "--json"], home.path());
+    let store = &stores["stores"][0];
+    assert_eq!(store["url"], url.as_str(), "{store:#}");
+    assert_eq!(store["key"], key.as_str(), "{store:#}");
+    let kept = document(
+        &["plugins", "store", "list", "--installed", "--json"],
+        home.path(),
+    );
+    let kept: Vec<&str> = kept["stores"][0]["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .collect();
+    assert_eq!(kept, ["kept", "moved"], "only what is in place is kept");
+    let states: Vec<(&str, &str, Option<&str>)> = store["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            let text = |field: &str| entry[field].as_str();
+            (text("name").unwrap(), text("state").unwrap(), text("why"))
+        })
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("free", "free", None),
+            ("held", "taken", Some("name taken by a local install")),
+            ("kept", "installed", None),
+            (
+                "moved",
+                "other-build",
+                Some("update available: v1.0.0 → v1.1.0")
+            ),
+            (
+                "torn",
+                "contested",
+                Some("scheme torn:// in conflict between `torn-a`, `torn-b`")
+            ),
+        ]
+    );
+
+    let list = document(&["plugins", "list", "--json"], home.path());
+    let told: Vec<(&str, &str, &str, &str)> = list["resolvers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["name"].as_str().unwrap(),
+                p["dir"].as_str().unwrap(),
+                p["origin"]["kind"].as_str().unwrap(),
+                p["integrity"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [
+            ("palm", "by-hand", "unknown", "unrecorded"),
+            ("kept", "kept", "store", "unchanged"),
+            ("moved", "moved", "store", "unchanged"),
+            ("held", "held", "local", "modified"),
+        ]
+    );
+    assert_eq!(list["resolvers"][1]["origin"]["store"], "mine", "{list:#}");
+    assert_eq!(list["resolvers"][1]["origin"]["url"], url.as_str());
+    assert_eq!(list["conflicts"][0]["plugins"][1], "torn-b", "{list:#}");
+    assert_eq!(list["name_conflicts"], serde_json::json!([]));
+    let by_hand = document(&["plugins", "info", "hand", "--json"], home.path());
+    assert_eq!(by_hand["name"], "palm", "{by_hand:#}");
+    assert_eq!(by_hand["dir"], "by-hand", "{by_hand:#}");
+    // The names a conflict gives are the ones `rm` takes, whatever the manifests call themselves.
+    let torn = placed.join("torn-b/plugin.toml");
+    let manifest = std::fs::read_to_string(&torn).unwrap();
+    std::fs::write(&torn, manifest.replace("\"torn-b\"", "\"rent\"")).unwrap();
+    let list = document(&["plugins", "list", "--json"], home.path());
+    assert_eq!(list["conflicts"][0]["plugins"][1], "torn-b", "{list:#}");
+}

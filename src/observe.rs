@@ -220,7 +220,10 @@ pub(crate) fn command_line(comm: &str, args: &[String]) -> String {
 /// though the last line it printed were a leaf.
 pub(crate) fn render_human(tree: &ProcTree) -> String {
     let mut out = String::new();
-    render_node(&tree.root, 0, &mut out);
+    for line in lines(tree) {
+        let indent = "  ".repeat(line.depth + 1);
+        out.push_str(&format!("{indent}{}  {}\n", line.pid, line.command));
+    }
     if tree.deeper > 0 {
         out.push_str(&format!(
             "  … {} process(es) deeper than {MAX_DEPTH} are not shown\n",
@@ -230,7 +233,15 @@ pub(crate) fn render_human(tree: &ProcTree) -> String {
     out
 }
 
-/// One line per process, `pid` then command, indented by depth.
+/// One process of a tree as a person reads it: how far below the root it stands, its pid, and its
+/// command.
+pub(crate) struct TreeLine {
+    pub(crate) depth: usize,
+    pub(crate) pid: u32,
+    pub(crate) command: String,
+}
+
+/// The processes of `tree` from its root down, each above the ones it started.
 ///
 /// The command is sanitised before it is placed on a line, because none of it is ours: `argv` is
 /// whatever the process set, and `comm` is 16 bytes `prctl(PR_SET_NAME)` accepts without inspecting
@@ -238,12 +249,22 @@ pub(crate) fn render_human(tree: &ProcTree) -> String {
 /// process chose, and an escape would drive the terminal reading it. The same treatment the exec and
 /// filesystem feeds give their own free-form field, through the same definition; `to_json` needs
 /// none, since the serialiser escapes what it emits.
-fn render_node(n: &ProcNode, depth: usize, out: &mut String) {
-    let indent = "  ".repeat(depth + 1);
+pub(crate) fn lines(tree: &ProcTree) -> Vec<TreeLine> {
+    let mut out = Vec::new();
+    push_lines(&tree.root, 0, &mut out);
+    out
+}
+
+/// The lines of `n` and of what it started, for [`lines`].
+fn push_lines(n: &ProcNode, depth: usize, out: &mut Vec<TreeLine>) {
     let cmd = crate::sandbox::sanitize(&command_line(&n.comm, &n.args));
-    out.push_str(&format!("{indent}{}  {}\n", n.pid, truncate(&cmd, 120)));
+    out.push(TreeLine {
+        depth,
+        pid: n.pid,
+        command: truncate(&cmd, 120),
+    });
     for c in &n.children {
-        render_node(c, depth + 1, out);
+        push_lines(c, depth + 1, out);
     }
 }
 
@@ -319,10 +340,11 @@ mod tests {
             to_json(&kept)["args"],
             serde_json::json!(["grep", "", "file"])
         );
-        let mut shown = String::new();
-        render_node(&kept, 0, &mut shown);
-        render_node(&node(b""), 0, &mut shown);
-        assert_eq!(shown, "  7  grep '' file\n  7  [grep]\n");
+        let mut shown = Vec::new();
+        push_lines(&kept, 0, &mut shown);
+        push_lines(&node(b""), 0, &mut shown);
+        let shown: Vec<&str> = shown.iter().map(|line| line.command.as_str()).collect();
+        assert_eq!(shown, ["grep '' file", "[grep]"]);
     }
 
     #[test]

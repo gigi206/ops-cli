@@ -476,8 +476,17 @@ pub(crate) struct OverlayRule {
 /// This answer has no ceiling of its own: the overlay holds every rule the host loaded into it, as
 /// many as were loaded, so any bound would be one a real listing could run past.
 pub(crate) fn read_overlay_rules(socket: &Path) -> io::Result<Vec<OverlayRule>> {
+    read_overlay_rules_within(socket, QUERY_TIMEOUT)
+}
+
+/// [`read_overlay_rules`] with the session given `timeout` to answer, for a caller that must not
+/// wait as long on a slow one.
+pub(crate) fn read_overlay_rules_within(
+    socket: &Path,
+    timeout: Duration,
+) -> io::Result<Vec<OverlayRule>> {
     let mut out = Vec::new();
-    for line in read_within(socket, "RULES", QUERY_TIMEOUT, u64::MAX)? {
+    for line in read_within(socket, "RULES", timeout, u64::MAX)? {
         if let Some(rest) = line.strip_prefix("rule allow ") {
             out.push(OverlayRule {
                 verdict: "allow",
@@ -865,20 +874,28 @@ mod tests {
     /// that stopped accepting (stopped by a signal, or wedged) never drains it: through a plain
     /// connect, `sbx proc pending`, `sbx proc logs` and the completion oracle would wait there for
     /// good, whatever timeout they asked for. A backlog of zero holds one connection, so every
-    /// reader after it is the one that waits. Both doors are tried: the verbs this module sends,
-    /// and the `LOG` read every lens shares.
+    /// reader after it is the one that waits. Every door is tried: the verbs this module sends, the
+    /// `LOG` read every lens shares, and the connects of the egress plane and of the task plane.
     #[test]
     fn a_session_that_stopped_accepting_does_not_hold_the_reader() {
         let dir = crate::testutil::TmpDir::new();
         let socket = dir.join("full.sock");
         let _full = crate::testutil::stopped_accepting(&socket);
 
+        use crate::sandbox::{control, lens, task_control};
         type Reader = fn(&Path) -> io::Result<()>;
-        let readers: [(&str, Reader); 2] = [
-            ("LIST", |s| {
-                read_pending_within(s, Duration::from_millis(200)).map(drop)
+        const SOON: Duration = Duration::from_millis(200);
+        let readers: [(&str, Reader); 4] = [
+            ("LIST", |s| read_pending_within(s, SOON).map(drop)),
+            ("LOG", |s| {
+                lens::read_log_within::<ExecEvent>(s, None, SOON).map(drop)
             }),
-            ("LOG", |s| read_exec_log(s, None).map(drop)),
+            ("egress LOG", |s| {
+                control::read_log_within(s, None, None, false, false, None, SOON).map(drop)
+            }),
+            ("task LOG", |s| {
+                task_control::read_entries_within(s, None, SOON).map(drop)
+            }),
         ];
         let (tx, rx) = std::sync::mpsc::channel();
         for (name, read) in readers {

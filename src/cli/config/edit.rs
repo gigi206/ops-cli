@@ -577,7 +577,7 @@ pub(super) fn config_set(args: &[OsString]) -> ExitCode {
 /// project the verb runs from. Every read goes through the safety gate the load reads through
 /// ([`config::safety::read_safe_bytes`]), whose open does not wait on a FIFO: a file it refuses is
 /// compared not at all.
-struct LaunchRefusals {
+pub(crate) struct LaunchRefusals {
     cwd: PathBuf,
     /// Whether the write lands in the project config a launch from `cwd` reads.
     project: bool,
@@ -596,7 +596,7 @@ impl LaunchRefusals {
     /// [`Self::before`] over `read`, what a read of `path` through the safety gate found, when the
     /// verb read the file for itself before writing: it hands that read over, so that both weigh
     /// the same bytes. Without one, `path` is read here.
-    fn over(cwd: &Path, path: &Path, read: Option<&std::io::Result<Vec<u8>>>) -> Self {
+    pub(crate) fn over(cwd: &Path, path: &Path, read: Option<&std::io::Result<Vec<u8>>>) -> Self {
         let project = config::is_read_as_the_project_config(cwd, path);
         let own;
         let read = match read {
@@ -656,6 +656,20 @@ impl LaunchRefusals {
             diag::note(note);
         }
         self.note_below(written, key);
+    }
+
+    /// The notes [`Self::note_introduced`] prints, handed back for a caller that shows them
+    /// elsewhere: the refusals a launch now stops on apart from the rest.
+    pub(crate) fn notes_introduced(
+        &self,
+        written: &str,
+        said: &[String],
+    ) -> (Vec<String>, Vec<String>) {
+        let introduced = self.introduced(written);
+        let mut notes = introduced.left_out_beyond(said);
+        notes.extend(self.below.replaced(written));
+        notes.extend(self.below.unbound_brokers(written, None));
+        (introduced.stops, notes)
     }
 
     /// Note what a `network` the write laid leaves behind of the layers below the file, and each

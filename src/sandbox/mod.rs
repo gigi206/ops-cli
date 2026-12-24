@@ -179,10 +179,11 @@ pub(crate) use gc::{
     tree_usage_parts,
 };
 pub(crate) use launch::{
-    Brokered, CredentialProbe, Learned, RollMode, SessionHeader, app, app_rolls_project_tools,
-    attach, detach_log_path, distro_lock_path, effective_lock_target, gc, parse_session_header,
-    run, run_mise, shell_quote, stop, superseded_reclaimable_hint, upgrade_mise_packages,
-    upgrade_project_tools, upgrade_provision_steps,
+    Brokered, CredentialProbe, Learned, OBSERVE_FEED_ABSENT, RollMode, SessionHeader,
+    announced_session, app, app_rolls_project_tools, attach, away_from_the_terminal,
+    detach_log_path, distro_lock_path, effective_lock_target, end_session, gc,
+    parse_session_header, run, run_mise, shell_quote, stop, superseded_reclaimable_hint,
+    upgrade_mise_packages, upgrade_project_tools, upgrade_provision_steps,
 };
 pub(crate) use learn::Synthesis;
 pub(crate) use naming::cage_name;
@@ -204,6 +205,8 @@ pub(crate) use packages::flake_packages;
 /// upgrade --app` can ask the same question the roll asks rather than a lookalike of its own.
 pub(crate) use packages::mise_packages;
 
+/// Who holds the client's end of a loopback connection, for the server that has to ask.
+pub(crate) use caller::uid_of_client;
 pub(crate) use mise::FILE_ENV_KEYS as MISE_FILE_ENV_KEYS;
 pub(crate) use prebuilt::prefetch_file;
 /// The one outcome type the three prebuilt backends share. `DebUpgrade` and its siblings are
@@ -228,8 +231,8 @@ pub(crate) use projectstore::reflink_verdict;
 pub(crate) use projectstore::{ProjectStoreLock, hold_store_of_lock};
 pub(crate) use proxy::child::main as run_proxy;
 pub(crate) use proxy::{
-    AddrRefusal, builtin_allow_rules, header_name_eq, ip_refusal, names_exact_host,
-    one_writer_a_header, refused_target, union_with_builtin,
+    AddrRefusal, ServedRequest, builtin_allow_rules, header_name_eq, ip_refusal, names_exact_host,
+    one_writer_a_header, refused_target, rule_destination, served_request, union_with_builtin,
 };
 pub(crate) use search::run as search;
 /// The running build's path as the kernel resolves it for the process that asks. Re-exported so

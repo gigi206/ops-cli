@@ -339,7 +339,7 @@ impl Ports {
     }
 
     /// Whether `port` falls in the set.
-    fn admits(&self, port: u16) -> bool {
+    pub(crate) fn admits(&self, port: u16) -> bool {
         match self {
             Ports::Any => true,
             Ports::Ranges(rs) => rs.iter().any(|(lo, hi)| port >= *lo && port <= *hi),

@@ -280,6 +280,16 @@ fn warning_line(msg: &str, pal: &Palette) -> String {
     )
 }
 
+/// What a [`warning_line`] written where no terminal is says, or `None` for any other line.
+pub(crate) fn warning_in(line: &str) -> Option<&str> {
+    line.strip_prefix("sbx: warning: ")
+}
+
+/// What a [`note_line`] written where no terminal is says, or `None` for any other line.
+pub(crate) fn note_in(line: &str) -> Option<&str> {
+    line.strip_prefix("sbx: note: ")
+}
+
 /// The `sbx: note: <msg>` line. Pure (see [`warning_line`]).
 fn note_line(msg: &str, pal: &Palette) -> String {
     format!(
@@ -509,6 +519,10 @@ mod tests {
         let plain = Palette::plain();
         assert_eq!(highlight(msg, &plain), shown);
         assert_eq!(warning_line(msg, &plain), format!("sbx: warning: {shown}"));
+        assert_eq!(warning_in(&warning_line(msg, &plain)), Some(&*shown));
+        assert_eq!(warning_in(&note_line(msg, &plain)), None);
+        assert_eq!(note_in(&note_line(msg, &plain)), Some(&*shown));
+        assert_eq!(note_in(&warning_line(msg, &plain)), None);
         assert_eq!(note_line(msg, &plain), format!("sbx: note: {shown}"));
         assert_eq!(hued_line(msg, Hue::Err, &plain), shown);
 

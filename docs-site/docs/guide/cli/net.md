@@ -237,7 +237,8 @@ verb, lists what is parked (method, target, and id `<pid>.<seq>@<ticks>`, the ta
 belongs to, so a later session given the same pid cannot apply the answer; an older session's
 untagged `<pid>.<seq>` is still accepted; identical retries collapse to `×N`).
 `allow <id>`/`deny <id>` answer a request and its identical retries; `--all` drains; `--session`
-remembers its host and port for the live session, whatever the method; `--save` persists a rule;
+remembers its host and port for the live session, whatever the method; `--save` persists a rule
+that decides the same request in later launches;
 `watch` redraws live. See
 [Ask mode](../networking/ask). `watch` needs a terminal: in a pipe, use the one-shot
 listing, with `--json` to script it. The listing names a session that does not answer in full and exits 1

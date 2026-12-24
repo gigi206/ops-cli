@@ -18,6 +18,8 @@ removes them. Bare `sbx projects` prints this page. `sbx project` is an alias.
 Removing a tree is host-side only (no sandbox, no nix). Its nix store closures are left for
 [`sbx gc`](gc) to reclaim, or add `--gc` to do both at once.
 
+The [web console](web#storage) lists the trees with their sizes, and removes them.
+
 See also: [`sbx gc`](gc) · [`sbx path`](path) · [Garbage collection](../housekeeping/gc) · [Directory layout](../concepts/directory-layout).
 
 ## `list`

@@ -73,8 +73,7 @@ pub(crate) struct PendingRow {
     pub(crate) seq: u64,
     pub(crate) host: String,
     pub(crate) port: u16,
-    /// The verb the request is judged under, `WS` for a WebSocket upgrade. `None` when the session
-    /// that listed it does not say.
+    /// The verb the request is judged under. `None` when the session that listed it does not say.
     pub(crate) method: Option<String>,
     pub(crate) path: String,
     pub(crate) waiting_secs: u64,

@@ -1,0 +1,3538 @@
+// The console's page. It draws a form from the catalogue of settings, keeps what was changed as
+// plain values, and asks the server what writing them would do. Whatever comes from a file is put
+// in the page as text, never as markup.
+
+const $ = (selector, within = document) => within.querySelector(selector);
+
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  for (const [name, value] of Object.entries(props ?? {})) {
+    if (value === undefined || value === null || value === false) continue;
+    if (name.startsWith("on")) el.addEventListener(name.slice(2), value);
+    else if (name === "class") el.className = value;
+    else if (name === "value") el.value = value;
+    else if (name === "checked" || name === "open") el[name] = value;
+    else el.setAttribute(name, value === true ? "" : value);
+  }
+  el.append(...kids.flat(Infinity).filter((kid) => kid !== undefined && kid !== null && kid !== false)
+    .map((kid) => (kid instanceof Node ? kid : visible(String(kid)))));
+  return el;
+}
+
+/** Text as a person is to read it: a character that would hide, or reorder what is around it, is
+ * written out. A field holds the text as it is, since it is edited there. */
+function visible(text) {
+  return text.replace(/[^\P{Cc}\t\n]|[\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu, (c) => `\\u{${c.codePointAt(0).toString(16).padStart(4, "0")}}`);
+}
+
+const isTable = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+const same = (a, b) => {
+  if (a === b) return true;
+  if (Array.isArray(a)) return Array.isArray(b) && a.length === b.length && a.every((v, i) => same(v, b[i]));
+  if (!isTable(a) || !isTable(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((key) => key in b && same(a[key], b[key]));
+};
+const count = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+let serial = 0;
+const freshId = () => `c${++serial}`;
+
+/** Have `box` hold `kids`, unless it does already: what a screen reader reads out as it changes is
+ * read out once. */
+function say(box, ...kids) {
+  const next = [...h("div", {}, ...kids).childNodes];
+  const same = next.length === box.childNodes.length && next.every((kid, i) => kid.isEqualNode(box.childNodes[i]));
+  if (!same) box.replaceChildren(...next);
+}
+
+// ---------------------------------------------------------------- the server
+
+let token = sessionStorage.getItem("sbx-session");
+
+async function call(name, body) {
+  let answer;
+  try {
+    answer = await fetch(`/api/${name}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new Error("The console has stopped. Run `sbx web` again and open its link.");
+  }
+  const data = await answer.json();
+  if (answer.status === 401) showSignIn(data.error);
+  if (!answer.ok) throw Object.assign(new Error(data.error), { status: answer.status });
+  return data;
+}
+
+function showSignIn(why) {
+  sessionStorage.removeItem("sbx-session");
+  token = null;
+  drafts.clear();
+  document.body.replaceChildren(
+    h("main", { class: "signin" },
+      h("img", { src: "/mark.svg", alt: "" }),
+      h("h1", {}, "Open the console from your terminal"),
+      h("p", {}, why ?? "The console is opened by the link `sbx web` prints."),
+      h("p", { class: "help" }, "In the terminal where ", h("code", {}, "sbx web"), " runs, press Enter to print a new link, then open it here."),
+    ),
+  );
+}
+
+// ---------------------------------------------------------------- what is being edited
+
+let catalogue;
+let overview;
+let project = sessionStorage.getItem("sbx-project");
+let route = { page: "home" };
+
+/** The files with something unsaved or already read, by target. */
+const drafts = new Map();
+const keyOf = (target) => `${target.kind}/${target.name ?? ""}`;
+
+/** One config file: what the server read of it, and what the page would write. */
+class Draft {
+  constructor(target) {
+    this.target = target;
+  }
+
+  async load() {
+    this.file = await call("document", { project, target: this.target });
+    this.drop();
+    this.outcome = undefined;
+    this.problem = undefined;
+    this.told = true;
+    return this;
+  }
+
+  get touched() {
+    return this.asText !== undefined
+      ? this.asText !== this.file.text
+      : this.laidOn !== undefined || !same(this.value, this.file.value ?? {});
+  }
+
+  set(value) {
+    this.value = value;
+    this.changed();
+  }
+
+  changed() {
+    this.told = false;
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.preview(), 180);
+    drawMarks();
+  }
+
+  /** Read the file again. What was changed here is kept, on the file as it is now when it holds what
+   * it held, and is told as refused when it does not. */
+  async look() {
+    const now = await call("document", { project, target: this.target });
+    const { file } = this;
+    if (now.base === file.base && now.trust === file.trust) return;
+    const kept = this.touched;
+    if (!kept || now.base === file.base) this.file = now;
+    if (!kept) this.drop();
+    await this.preview();
+  }
+
+  /** Have the outcome be the one of the last change, whatever came while it was asked for. */
+  async settle() {
+    while (!this.told) await this.preview();
+  }
+
+  /** Take the file's own values back. */
+  drop() {
+    this.value = this.file.value ?? {};
+    this.laidOn = undefined;
+    this.asText = this.file.value === null ? this.file.text : undefined;
+  }
+
+  async preview() {
+    clearTimeout(this.timer);
+    const turn = (this.turn = (this.turn ?? 0) + 1);
+    this.told = false;
+    if (!this.touched) {
+      this.outcome = this.problem = undefined;
+      this.told = true;
+      return drawFile();
+    }
+    const edit = { project, target: this.target, base: this.file.base };
+    if (this.asText !== undefined) edit.text = this.asText;
+    else Object.assign(edit, { value: this.value, text: this.laidOn });
+    try {
+      const outcome = await call("preview", edit);
+      if (turn !== this.turn) return;
+      this.outcome = outcome;
+      this.problem = undefined;
+    } catch (e) {
+      if (turn !== this.turn) return;
+      this.outcome = undefined;
+      this.problem = e;
+    }
+    this.told = true;
+    drawFile();
+  }
+}
+
+async function draftOf(target) {
+  const key = keyOf(target);
+  if (drafts.has(key)) await drafts.get(key).look();
+  else drafts.set(key, await new Draft(target).load());
+  return drafts.get(key);
+}
+
+/** Where the settings of a scope live: a file, a place in it, and the kind of table found there. */
+function placeOf(scope) {
+  switch (scope.kind) {
+    case "global": return { target: { kind: "global" }, path: [], type: "RawConfig" };
+    case "app": return { target: { kind: "app", name: scope.name }, path: [], type: "RawApp" };
+    case "bundle": return { target: { kind: "bundle", name: scope.name }, path: [], type: "RawBundle" };
+    case "group": return { target: { kind: "group", name: scope.name }, path: [], type: "RawGroupFile" };
+    case "here": return { target: { kind: "project" }, path: ["app", scope.name], type: "RawApp" };
+    default: return { target: { kind: "project" }, path: [], type: "RawConfig" };
+  }
+}
+
+/** A place in a draft: what it holds, what the file holds there, and how to change it. */
+function rootSlot(draft) {
+  return {
+    get: () => draft.value,
+    was: () => draft.file.value ?? {},
+    set: (value) => draft.set(value ?? {}),
+  };
+}
+function childSlot(slot, key, keep = false) {
+  const at = (value) => (isTable(value) ? value[key] : undefined);
+  return {
+    get: () => at(slot.get()),
+    was: () => at(slot.was()),
+    set(value) {
+      const held = isTable(slot.get()) ? { ...slot.get() } : {};
+      if (value === undefined && !keep) delete held[key];
+      else held[key] = value ?? {};
+      slot.set(Object.keys(held).length ? held : undefined);
+    },
+  };
+}
+/** A table that may be written as its main setting alone: `network = "deny"`. */
+function openSlot(slot, shorthand) {
+  if (!shorthand) return slot;
+  const open = (value) => (value === undefined || isTable(value) ? value : { [shorthand]: value });
+  return {
+    get: () => open(slot.get()),
+    was: () => open(slot.was()),
+    set(value) {
+      const alone = value && Object.keys(value).length === 1 && shorthand in value;
+      slot.set(alone && !isTable(slot.get()) ? value[shorthand] : value);
+    },
+  };
+}
+/** The saved entry the one at `index` of `held` comes from: the same one wherever it stood, or else
+ * the one of that place when no other entry is it. */
+function savedOf(held, saved, index) {
+  const twin = saved.find((was) => same(was, held[index]));
+  return twin ?? (held.some((other) => same(other, saved[index])) ? undefined : saved[index]);
+}
+function itemSlot(list, index) {
+  return {
+    get: () => list.get()[index],
+    was: () => savedOf(list.get(), list.was(), index),
+    set: (value) => list.set(list.get().map((held, i) => (i === index ? value ?? {} : held))),
+  };
+}
+
+// ---------------------------------------------------------------- one setting
+
+/** The settings on screen, to mark the ones whose change is not saved. */
+let marks = [];
+/** What a launch resolves where nothing is set here, for the scope on screen. */
+let resolved;
+
+function drawMarks() {
+  // One that is not in the page yet is on its way there.
+  marks = marks.filter((mark) => { mark.seen ||= mark.dot.isConnected; return mark.dot.isConnected || !mark.seen; });
+  for (const { dot, reset, turn, slot, rules, retell } of marks) {
+    dot.hidden = same(slot.get(), slot.was());
+    if (reset) reset.hidden = slot.get() === undefined;
+    if (turn) turn.hidden = !rules();
+    retell();
+  }
+  drawCounts();
+}
+
+const ORIGINS = { Default: "default", Global: "set for every project", Project: "set by the project", Inherited: "set for every app" };
+
+/** The value a launch takes for `path` when it is not set here, and who set it. */
+function inherited(field, slot, path) {
+  const view = resolved;
+  const rules = view?.network?.Allowlist;
+  const events = [...new Set(view?.notify?.events.map(([, mode]) => mode))];
+  /** Of these only the whole table is told who set it, and what it leaves out is told as nothing. */
+  const ofTable = (value, origin) => [value ?? field.default, same(value ?? field.default, field.default) ? "Default" : origin === "Default" ? "Global" : origin];
+  const known = view && {
+    "network.mode": () => [networkMode(view.network), view.network_origin],
+    "proc.mode": () => [view.proc.mode, view.proc_origin],
+    "limits.memory_high": () => [view.limits.memory_high.value, view.limits.memory_high.origin],
+    "limits.memory_max": () => [view.limits.memory_max.value, view.limits.memory_max.origin],
+    "limits.tasks_max": () => [view.limits.tasks_max.value, view.limits.tasks_max.origin],
+    "redact.min_len": () => [view.redact_min_len, view.redact_min_len_origin],
+    "observe.record": () => [view.observe_record, view.observe_record_origin],
+    "nixpkgs": () => [view.nixpkgs.source, view.nixpkgs.origin === "default" ? "Default" : "Global"],
+    "gui": () => [String(view.gui).toLowerCase(), view.gui_origin],
+    "home_scope": () => [view.home_scope?.split(" ")[0], view.home_scope_origin],
+    "ssh_agent.confirm": () => ofTable(view.ssh_agent_confirm, view.ssh_agent_confirm_origin ?? "elsewhere"),
+    "fs.git_writable": () => ofTable(view.fs_git_writable, view.fs_origin === "Inherited" ? "Inherited" : "elsewhere"),
+    "fs.scan_max_kb": () => ofTable(view.fs_scan_max_kb, view.fs_origin === "Inherited" ? "Inherited" : "elsewhere"),
+    "notify.mode": () => (events.length === 1 ? ofTable(events[0], view.notify_origin) : []),
+    "notify.repeat_after": () => ofTable(view.notify?.repeat_after || undefined, view.notify_origin),
+    "network.stats": () => [view.egress_stats, view.egress_stats_origin],
+    "network.idle_timeout": () => ofTable(rules?.idle_timeout && `${rules.idle_timeout}s`, view.network_origin),
+    ...Object.fromEntries(["ask_timeout", "ask_notice", "capture", "capture_max_kb", "websocket_secret", "dns_cache_ttl", "pool", "max_connections", "body_max_mb", "ca_roots"]
+      .map((key) => [`network.${key}`, () => ofTable(rules?.[key], view.network_origin)])),
+  }[path.join(".")];
+  const [value, origin] = known?.() ??
+    (view && path.length === 1 && `${path[0]}_origin` in view ? [view[path[0]], view[`${path[0]}_origin`]] : []);
+  if (value === undefined || value === null || typeof value === "object") {
+    return { value: field.default, from: field.default === undefined ? "" : "default" };
+  }
+  // The saved file sets it here, so what stands below is not known before the change is saved.
+  if (slot.was() !== undefined) return slot.get() === undefined ? { value, from: "as saved", passing: true } : { from: "" };
+  // Under a project stand the settings of every project alone: what its own table leaves out is
+  // theirs, or the default. What an app takes from its own side is resolved as one, whichever of its
+  // files says it.
+  if (route.scope.kind === "project") return { value, from: ORIGINS[origin === "Default" || (origin === "Project" && same(value, field.default)) ? "Default" : "Global"] };
+  const ofTheApp = origin === "Global";
+  return { value, from: ofTheApp ? "set by the app or a bundle it uses" : ORIGINS[origin] ?? "set elsewhere" };
+}
+function networkMode(view) {
+  if (typeof view === "string") return view.toLowerCase();
+  return String(view?.Allowlist?.default_action ?? "deny").toLowerCase();
+}
+
+/** The settings made of several controls, which their title names as a group: it is not one more way
+ * to press the first of them. */
+const GROUPS = ["choice", "groups", "programs", "events", "entries", "onetable", "table", "tables"];
+/** The id of the words under the title of `field`, drawn under `id`, when it has some. */
+const helpOf = (field, id) => id && field.help && `${id}-help`;
+
+function drawField(field, slot, path) {
+  const id = freshId();
+  const dot = h("span", { class: "dot", title: "Not saved yet", hidden: true });
+  const own = childSlot(slot, field.key);
+  const titled = field.kind === "table" || field.kind === "tables";
+  const holder = h("div", {});
+  const grouped = GROUPS.includes(field.kind);
+  const name = titled ? h("h2", { class: "name", id: `${id}-name` }, field.label) : grouped ? h("span", { class: "name", id: `${id}-name` }, field.label) : h("label", { id: `${id}-name` }, field.label);
+  const place = path.join(".");
+  let retell;
+  const rules = () => rulesOf(field, own.get());
+  const reads = () => rules() && !editing.has(place);
+  const draw = () => {
+    // An empty list has nothing to read: it opens on the line that adds a first rule.
+    if (isRuleList(field) && !rules()) editing.add(place);
+    const read = reads() && ruleList(field, rules(), () => readBy(field, slot, path));
+    retell = read?.tell;
+    holder.replaceChildren(read ? read.list : CONTROLS[field.kind](field, own, path, id));
+    if (!grouped) {
+      // Rules that are read, and a list that holds tables, are no one control for the label to name.
+      const one = $(`#${id}`, holder);
+      name.htmlFor = one ? id : "";
+      for (const [as, is] of [["role", "group"], ["aria-labelledby", `${id}-name`]]) one ? holder.removeAttribute(as) : holder.setAttribute(as, is);
+    }
+    if (turn) {
+      turn.textContent = reads() ? "Edit" : "Done";
+      turn.setAttribute("aria-label", `${turn.textContent}: ${field.label}`);
+    }
+  };
+  const turn = isRuleList(field) && h("button", {
+    class: "quiet", type: "button", hidden: true,
+    onclick: () => { if (!editing.delete(place)) editing.add(place); draw(); if (!reads()) $(".add input", holder)?.focus(); },
+  });
+  const reset = titled ? null : h("button", {
+    class: "quiet", type: "button", hidden: true, title: "Take this setting out of the file",
+    onclick: () => { own.set(undefined); draw(); drawMarks(); goOn(holder); },
+  }, "Unset");
+  const rest = () => JSON.stringify(inherited(field, own, path));
+  marks.push({ dot, reset, turn, slot: own, rules, retell: () => retell?.(), rest, stood: rest(), draw });
+  draw();
+  // A radio group is told as one where it is, with the same name.
+  const radios = field.kind === "choice" && field.options.some((option) => option.help);
+  return h("div", { class: `field${titled ? " block" : ""}`, id: `s-${place}`, ...(grouped && !radios && { role: "group", "aria-labelledby": `${id}-name`, "aria-describedby": helpOf(field, id) }) },
+    h("div", { class: "field-head" },
+      name, field.required && h("span", { class: "needed" }, "has to be filled"), dot, turn, reset, h("code", { class: "key" }, field.key)),
+    field.help && h("p", { class: "help", id: helpOf(field, id) }, field.help),
+    holder);
+}
+
+/** The settings of one table. The ones few people need stand apart, closed until one is set. */
+function drawFields(type, slot, path, only) {
+  const inApp = route.scope && ["app", "here"].includes(route.scope.kind);
+  const shown = catalogue.types[type].fields.filter((field) =>
+    (!only || only.includes(field.key)) &&
+    (!field.only || field.only === route.scope.kind) &&
+    (field.in !== "app" || inApp) && (field.in !== "base" || !route.scope || ["project", "global"].includes(route.scope.kind)));
+  const drawn = (field) => field.key === "*"
+    ? drawNamed(field, slot, path)
+    : drawField(field, slot, [...path, field.key]);
+  const groups = new Map();
+  for (const field of shown) {
+    const group = field.group ?? (field.advanced ? "More settings" : "");
+    groups.set(group, [...(groups.get(group) ?? []), field]);
+  }
+  const plain = groups.get("") ?? [];
+  groups.delete("");
+  return h("div", { class: "fields" },
+    plain.map((field, i) => (only && i === 0 && field.kind === "table"
+      ? h("div", { id: `s-${field.key}` }, CONTROLS.table(field, childSlot(slot, field.key), [field.key]))
+      : drawn(field))),
+    groups.size > 0 && h("div", {}, [...groups].map(([title, fields]) => {
+      const set = fields.some((field) => slot.get()?.[field.key] !== undefined);
+      return h("details", { class: "more", open: set }, h("summary", {}, title), h("div", { class: "fields" }, fields.map(drawn)));
+    })),
+    unknownKeys(type, slot, only));
+}
+function unknownKeys(type, slot, only) {
+  const fields = catalogue.types[type].fields;
+  if (only || fields.some((field) => field.key === "*") || !isTable(slot.get())) return null;
+  const strange = Object.keys(slot.get()).filter((key) => !fields.some((field) => field.key === key));
+  return strange.length > 0 && h("p", { class: "hint" },
+    "Also in the file, and not something this page knows: ", h("code", {}, strange.join(", ")), ". It is kept as it is.");
+}
+
+// ---------------------------------------------------------------- controls
+
+const parseLimit = (text) => (/^\d+$/.test(text) ? Number(text) : text);
+const isPlain = (value) => typeof value !== "object" || value === null;
+
+/** Whether a mouse button or a finger is down. */
+let pressed = false;
+addEventListener("pointerdown", () => { pressed = true; }, true);
+for (const over of ["pointerup", "pointercancel"]) addEventListener(over, () => { pressed = false; }, true);
+/** Do `act` once a press under way has reached what it is on: a line put in the page before that
+ * would move it from under the pointer. */
+function afterPress(act) {
+  if (!pressed) return act();
+  const over = () => { removeEventListener("pointerup", over, true); removeEventListener("pointercancel", over, true); setTimeout(act); };
+  addEventListener("pointerup", over, true);
+  addEventListener("pointercancel", over, true);
+}
+/** Run `take` when the focus leaves `box`, and not when it leaves the window alone. */
+function onLeaving(box, take) {
+  box.addEventListener("focusout", (e) => { if (document.hasFocus() && !box.contains(e.relatedTarget)) take(); });
+}
+
+function lineInput(props, get, set) {
+  return h("input", { type: "text", autocomplete: "off", spellcheck: "false", ...props, value: get() ?? "", oninput: (e) => set(e.target.value) });
+}
+
+const CONTROLS = {
+  text(field, slot, path, id) {
+    if (slot.get() !== undefined && typeof slot.get() === "object") return elsewhere();
+    const rest = inherited(field, slot, path);
+    return h("div", {},
+      lineInput({ id, "aria-describedby": helpOf(field, id), class: "mono", placeholder: field.placeholder }, () => slot.get(), (text) => slot.set(text === "" ? undefined : text)),
+      rest.value !== undefined && h("p", { class: "hint" }, `Unset: ${rest.value} (${rest.from})`));
+  },
+  limit(field, slot, path, id) {
+    if (!isPlain(slot.get())) return elsewhere();
+    const rest = inherited(field, slot, path);
+    return h("div", {},
+      lineInput({ id, "aria-describedby": helpOf(field, id), class: "mono", placeholder: field.placeholder }, () => slot.get(), (text) => slot.set(text === "" ? undefined : parseLimit(text.trim()))),
+      rest.value !== undefined && h("p", { class: "hint" }, `Unset: ${rest.value} (${rest.from})`));
+  },
+  number(field, slot, path, id) {
+    if (!["undefined", "number"].includes(typeof slot.get())) return elsewhere();
+    const rest = inherited(field, slot, path);
+    return h("div", {},
+      h("input", {
+        id, "aria-describedby": helpOf(field, id), type: "number", class: "mono", min: field.min, max: field.max, step: 1, placeholder: field.placeholder ?? rest.value, value: slot.get() ?? "",
+        oninput: (e) => slot.set(e.target.value === "" ? undefined : Math.trunc(Number(e.target.value))),
+      }),
+      rest.value !== undefined && h("p", { class: "hint" }, `Unset: ${rest.value} (${rest.from})`));
+  },
+  code(field, slot, path, id) {
+    if (!isPlain(slot.get())) return elsewhere();
+    return h("textarea", { id, "aria-describedby": helpOf(field, id), class: "mono", spellcheck: "false", value: slot.get() ?? "", oninput: (e) => slot.set(e.target.value === "" ? undefined : e.target.value) });
+  },
+  switch(field, slot, path, id) {
+    if (!["undefined", "boolean"].includes(typeof slot.get())) return elsewhere();
+    const rest = inherited(field, slot, path);
+    const box = h("div", {});
+    const draw = () => {
+      const held = slot.get();
+      const on = held ?? rest.value ?? false;
+      box.replaceChildren(h("label", { class: `switch${held === undefined ? " unset" : ""}` },
+        h("input", { id, "aria-describedby": helpOf(field, id), type: "checkbox", role: "switch", checked: on === true, onchange: (e) => { slot.set(e.target.checked); draw(); $("input", box).focus(); } }),
+        h("span", {}, on ? "On" : "Off", held === undefined && rest.from && h("span", { class: "hint" }, ` (${rest.from})`))));
+    };
+    draw();
+    return box;
+  },
+  choice(field, slot, path, id) {
+    if (!isPlain(slot.get())) return elsewhere();
+    const rest = inherited(field, slot, path);
+    const wordy = field.options.some((option) => option.help);
+    const box = h("div", {});
+    const pick = (value) => { slot.set(value); draw(); };
+    const draw = () => {
+      const held = slot.get();
+      const from = (option) => held === undefined && option.value === rest.value;
+      const known = held === undefined || field.options.some((option) => option.value === held);
+      box.replaceChildren(
+        wordy
+          ? h("div", { class: "options", role: "radiogroup", "aria-labelledby": `${id}-name`, "aria-describedby": helpOf(field, id) }, field.options.map((option, i) =>
+              h("label", { class: `option${option.value === held ? " chosen" : ""}` },
+                h("input", { type: "radio", name: id, "aria-labelledby": `${id}-${i}`, "aria-describedby": `${id}-${i}-from${option.help ? ` ${id}-${i}-help` : ""}`, checked: option.value === held, onchange: () => { pick(option.value); $("input:checked", box).focus(); } }),
+                h("b", { id: `${id}-${i}` }, option.label),
+                h("span", { class: "from", id: `${id}-${i}-from` }, from(option) && `In effect, ${rest.from}`),
+                option.help && h("small", { id: `${id}-${i}-help` }, option.help))))
+          : h("div", { class: "segments" }, field.options.map((option) =>
+              h("button", {
+                type: "button", "aria-pressed": String(option.value === held), "data-inherited": from(option), title: from(option) ? `In effect, ${rest.from}` : null,
+                onclick: () => { pick(option.value); $(`[aria-pressed="true"]`, box).focus(); },
+              }, option.label))),
+        known ? "" : h("p", { class: "hint" }, "The file holds ", h("code", {}, String(held)), ", which is none of these."));
+    };
+    draw();
+    return box;
+  },
+  words(field, slot, path, id) {
+    return wordList(field, id, () => slot.get(), (list) => slot.set(list.length ? list : undefined));
+  },
+  argv(field, slot, path, id) {
+    const held = () => (typeof slot.get() === "string" ? [slot.get()] : slot.get());
+    return wordList({ ...field, ordered: true, long: true }, id, held, (list) =>
+      slot.set(!list.length ? undefined : list.length === 1 && !Array.isArray(slot.get()) && !field.listOnly ? list[0] : list));
+  },
+  oneormany(field, slot, path, id) {
+    const held = () => (typeof slot.get() === "string" ? [slot.get()] : slot.get());
+    return wordList({ ...field, ordered: true }, id, held, (list) =>
+      slot.set(!list.length ? undefined : list.length === 1 && !Array.isArray(slot.get()) ? list[0] : list));
+  },
+  ports(field, slot, path, id) {
+    const held = () => (Array.isArray(slot.get()) && slot.get().every(isPlain) ? slot.get().map(String) : slot.get());
+    return wordList(field, id, held, (list) => slot.set(list.length ? list.map(parseLimit) : undefined));
+  },
+  programs(field, slot, path, id) {
+    const box = h("div", {});
+    const draw = () => {
+      const held = slot.get();
+      if (held !== undefined && typeof held !== "string" && !(Array.isArray(held) && held.every((v) => typeof v === "string"))) return box.replaceChildren(elsewhere());
+      box.replaceChildren(
+        h("label", { class: "switch" },
+          h("input", { type: "checkbox", role: "switch", checked: held !== undefined, onchange: (e) => { slot.set(e.target.checked ? [] : undefined); draw(); goOn(box); } }),
+          h("span", {}, "Only the programs listed here")),
+        held !== undefined && h("div", { class: "end" }, wordList(field, id, () => (typeof held === "string" ? [slot.get()].flat() : slot.get()), (list) => slot.set(list))));
+    };
+    draw();
+    return box;
+  },
+  groups(field, slot, path, id) {
+    if (slot.get() !== undefined && !Array.isArray(slot.get())) return elsewhere();
+    const box = h("div", { class: "entries" });
+    const draw = () => box.replaceChildren(
+      ...(slot.get() ?? []).map((_, i) => wordList(field, null, () => slot.get()[i], (list) => {
+        const groups = slot.get().map((group, at) => (at === i ? list : group)).filter((group) => group.length);
+        const gone = groups.length !== slot.get().length;
+        slot.set(groups.length ? groups : undefined);
+        if (gone) { draw(); goOn(box.lastElementChild); }
+      })),
+      h("div", {}, h("button", { class: "button", id, type: "button", onclick: () => { slot.set([...(slot.get() ?? []), [""]]); draw(); goOn(box.children[slot.get().length - 1]); } }, "Add a group")));
+    draw();
+    return box;
+  },
+  pairs(field, slot, path, id) {
+    if (slot.get() !== undefined && !isTable(slot.get())) return elsewhere();
+    const pairs = () => Object.entries(slot.get() ?? {});
+    const write = (pairs) => slot.set(pairs.length ? Object.fromEntries(pairs) : undefined);
+    const key = h("input", { id, class: "mono", "aria-label": field.keyLabel, "aria-describedby": helpOf(field, id), placeholder: field.keyPlaceholder ?? field.keyLabel, spellcheck: "false", "data-adds": "" });
+    const value = h("input", { class: "mono", "aria-label": field.valueLabel, placeholder: field.placeholder ?? field.valueLabel, spellcheck: "false", "data-adds": "" });
+    const lines = h("ul", {});
+    const line = (name, held) => {
+      const first = h("input", {
+        class: "mono", "aria-label": field.keyLabel, spellcheck: "false", value: name,
+        onchange: (e) => {
+          const renamed = e.target.value.trim();
+          if (renamed && !pairs().some(([other]) => other === renamed)) {
+            write(pairs().map((pair) => (pair[0] === name ? [renamed, pair[1]] : pair)));
+            name = renamed;
+          }
+          e.target.value = name;
+          call();
+        },
+      });
+      const second = isPlain(held)
+        ? lineInput({ class: "mono" }, () => held, (text) => write(pairs().map((pair) => (pair[0] === name ? [name, text] : pair))))
+        : elsewhere();
+      const remove = h("button", { class: "quiet", type: "button", onclick: () => { write(pairs().filter(([other]) => other !== name)); takeOut(li, key); } }, "Remove");
+      const li = Object.assign(h("li", {}, first, second, remove), { named: () => name });
+      const call = () => { second.setAttribute("aria-label", visible(`${field.valueLabel} of ${name}`)); remove.setAttribute("aria-label", visible(`Remove ${name}`)); };
+      call();
+      return li;
+    };
+    const add = () => {
+      const [name, text] = [key.value.trim(), value.value];
+      if (!name) return;
+      key.value = value.value = "";
+      write([...pairs().filter(([held]) => held !== name), [name, text]]);
+      afterPress(() => {
+        [...lines.children].find((li) => li.named() === name)?.remove();
+        lines.append(line(name, text));
+      });
+    };
+    const adding = h("div", { class: "add" }, key, value, h("button", { class: "quiet", type: "button", onclick: () => { add(); key.focus(); } }, "Add"));
+    for (const input of [key, value]) input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); add(); key.focus(); } });
+    // A name alone is left there: its value may be on its way, and saving asks for it.
+    onLeaving(adding, () => { if (value.value) add(); });
+    lines.append(...pairs().map(([name, held]) => line(name, held)));
+    return h("div", { class: "list pairs" }, lines, adding);
+  },
+  table(field, slot, path) {
+    const type = catalogue.types[field.type];
+    if (slot.get() !== undefined && !isTable(slot.get()) && !type.shorthand) return elsewhere();
+    return drawFields(field.type, openSlot(slot, type.shorthand), path);
+  },
+  tables(field, slot, path) {
+    return namedEntries(field, slot, path, []);
+  },
+  entries(field, slot, path) {
+    if (slot.get() !== undefined && !Array.isArray(slot.get())) return elsewhere();
+    return itemEntries(field, { get: () => slot.get() ?? [], was: () => listed(slot.was()), set: (list) => slot.set(list.length ? list : undefined) }, path);
+  },
+  onetable(field, slot, path) {
+    if (slot.get() !== undefined && isPlain(slot.get())) return elsewhere();
+    return itemEntries(field, { get: () => listed(slot.get()), was: () => listed(slot.was()), set: (list) => slot.set(!list.length ? undefined : list.length === 1 && !Array.isArray(slot.get()) ? list[0] : list) }, path);
+  },
+  events(field, slot) {
+    if (slot.get() !== undefined && isPlain(slot.get())) return elsewhere();
+    const modeOf = (event) => {
+      const held = slot.get();
+      if (Array.isArray(held)) return held.includes(event) ? undefined : "off";
+      return held?.[event];
+    };
+    return h("div", { class: "options" }, field.options.map(({ value: event, label }) =>
+      h("label", { class: "option" }, h("span", {}), h("b", {}, label),
+        h("select", {
+          onchange: (e) => {
+            const modes = {};
+            for (const { value } of field.options) if (modeOf(value)) modes[value] = modeOf(value);
+            if (e.target.value) modes[event] = e.target.value;
+            else delete modes[event];
+            slot.set(Object.keys(modes).length ? modes : undefined);
+          },
+        }, h("option", { value: "" }, "As above"), field.modes.map((mode) => h("option", { value: mode.value, selected: modeOf(event) === mode.value }, mode.label))))));
+  },
+};
+
+const elsewhere = () => h("p", { class: "hint" }, "This is written in a form this page does not edit. Change it in the text of the file.");
+/** The entries a setting holds, which one alone may be written without a list around it. */
+const listed = (value) => (Array.isArray(value) ? value : isTable(value) ? [value] : []);
+/** Have the keyboard go on from the first control of `el`, when the one it was on was drawn again. */
+const goOn = (el) => $("input, select, textarea, summary, .button, .segments button", el)?.focus();
+/** Take `li` out of its list, and have the keyboard go on from the line next to it, or from `add`. */
+function takeOut(li, add) {
+  const next = li.nextElementSibling ?? li.previousElementSibling;
+  li.remove();
+  (next?.querySelector("button:last-child") ?? add).focus();
+}
+
+/** A list of short texts: one per line, a last line to add one, and as many as are pasted. */
+function wordList(field, id, get, set) {
+  const list = () => (Array.isArray(get()) ? get() : []);
+  if (get() !== undefined && !(Array.isArray(get()) && get().every(isPlain))) return elsewhere();
+  const names = field.suggest === "bundles" ? overview.bundles : null;
+  const options = names && freshId();
+  // A line stands where its word does in the list, so each finds its word by where it is.
+  const lines = h("ul", {});
+  const at = (li) => [...lines.children].indexOf(li);
+  const line = (held) => {
+    const change = (e) => set(list().map((word, i) => (i === at(li) ? e.target.value : word)));
+    const drop = () => { set(list().filter((_, i) => i !== at(li))); takeOut(li, add); };
+    const up = () => {
+      const [i, next] = [at(li), list().slice()];
+      if (!i) return;
+      [next[i - 1], next[i]] = [next[i], next[i - 1]];
+      set(next);
+      li.previousElementSibling.before(li);
+      number();
+      // The first line has nowhere to go up to, and shows no button for it.
+      li.querySelector(at(li) ? ".up" : "button:last-child").focus();
+    };
+    const word = typeof held === "string" && held.includes("\n")
+      ? h("textarea", { class: "mono", spellcheck: "false", value: held, oninput: change })
+      : h("input", { class: "mono", spellcheck: "false", value: held, oninput: change });
+    // A word taken out letter by letter takes its line with it.
+    word.addEventListener("focusout", () => {
+      if (document.hasFocus()) afterPress(() => { if (li.isConnected && !word.value) { set(list().filter((_, i) => i !== at(li))); li.remove(); number(); } });
+    });
+    const li = h("li", {}, word,
+      field.ordered && h("button", { class: "quiet up", type: "button", onclick: up }, "Up"),
+      h("button", { class: "quiet", type: "button", onclick: () => { drop(); number(); } }, "Remove"));
+    return li;
+  };
+  /** Name what each line holds and does, by its place. */
+  const number = () => {
+    [...lines.children].forEach((li, i) => {
+      const [word, ...buttons] = li.children;
+      word.setAttribute("aria-label", `${field.label}, ${i + 1}`);
+      for (const button of buttons) button.setAttribute("aria-label", visible(button.matches(".up") ? `Move ${word.value} up` : `Remove ${word.value}`));
+    });
+    add.placeholder = lines.children.length ? "Add another" : field.placeholder ? `Add, for example ${field.placeholder}` : "Add";
+  };
+  const put = (words) => {
+    set([...list(), ...words]);
+    afterPress(() => {
+      lines.append(...words.map(line));
+      number();
+      lines.lastElementChild.scrollIntoView({ block: "nearest" });
+    });
+  };
+  const add = h("input", { id, class: "mono", "aria-label": `Add to ${field.label}`, "aria-describedby": helpOf(field, id), spellcheck: "false", list: options, "data-adds": "" });
+  const take = () => {
+    const word = field.long ? add.value : add.value.trim();
+    // Emptied first: a field taken out of the page tells once more that it changed.
+    add.value = "";
+    if (word) put([word]);
+  };
+  add.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); take(); } });
+  onLeaving(add, take);
+  add.addEventListener("paste", (e) => {
+    const words = e.clipboardData.getData("text").split(/\r?\n/).map((word) => word.trim()).filter(Boolean);
+    if (words.length > 1 && !add.value) { e.preventDefault(); put(words); }
+  });
+  lines.append(...list().map(line));
+  number();
+  return h("div", { class: "list" }, lines, h("div", { class: "add" }, add), names && h("datalist", { id: options }, names.map((name) => h("option", { value: name }))));
+}
+
+// ---------------------------------------------------------------- rules, to read
+
+/** The lists of rules that are open to be changed. The others are there to be read. */
+const editing = new Set();
+/** What sbx said each rule does, by its list, what the list is read by, and its text. */
+let toldRules = new Map();
+
+const isRuleList = (field) => field.rule !== undefined;
+/** The entries of a list that are there to read, or none: a shape that is no list of words is left to the control. */
+function rulesOf(field, held) {
+  const list = field.kind === "programs" && typeof held === "string" ? [held] : held;
+  return isRuleList(field) && Array.isArray(list) && list.length && list.every((rule) => typeof rule === "string") ? list : null;
+}
+
+/** What decides how the rules of a list are read, besides their text. */
+function readBy(field, table, path) {
+  const { kind, name } = route.scope;
+  if (field.rule === "network") {
+    return ["app", "here"].includes(kind) ? { app: name } : { shared: kind === "bundle" || path[0] === "apps" };
+  }
+  if (field.rule === "tasks" && path.at(-3) === "exec") return { caller: path.at(-2) };
+  if (field.rule === "programs") {
+    const slot = childSlot(table, "mode");
+    if (slot.get() !== undefined) return { mode: String(slot.get()) };
+    const choice = catalogue.types.ProcTable.fields.find((held) => held.key === "mode");
+    const rest = inherited(choice, slot, [...path.slice(0, -1), "mode"]);
+    return rest.passing ? {} : { mode: rest.value };
+  }
+  return {};
+}
+
+/** What each of `rules` does, asked of sbx in one call for those it has not said yet. */
+async function tellRules(field, by, rules) {
+  // An answer that comes once the page is drawn anew speaks of the files as they were before.
+  const known = toldRules;
+  const key = (rule) => JSON.stringify([field.rule, field.key, by, rule]);
+  const missing = [...new Set(rules)].filter((rule) => !known.has(key(rule)));
+  if (missing.length) {
+    const { rules: said } = await call("rules", { project, about: field.rule, list: field.key, ...by, rules: missing });
+    missing.forEach((rule, i) => known.set(key(rule), said[i]));
+  }
+  return rules.map((rule) => known.get(key(rule)));
+}
+
+/**
+ * A list of rules, one line each, that opens on what the rule does. `tell` says it anew, on the
+ * lines as they stand, once what the rules are read by has changed.
+ */
+function ruleList(field, rules, by) {
+  const rows = rules.map((rule) => {
+    const gist = h("span", { class: "gist" });
+    const inside = h("div", { class: "inside" }, h("p", { class: "hint" }, "Reading the rule…"));
+    return { gist, inside, line: h("li", {}, h("details", {}, h("summary", {}, h("code", {}, rule), gist), inside)) };
+  });
+  let asked;
+  const tell = () => {
+    const under = by();
+    const turn = JSON.stringify(under);
+    if (turn === asked) return;
+    asked = turn;
+    const draw = (each) => { if (turn === asked) rows.forEach(each); };
+    tellRules(field, under, rules).then(
+      (said) => draw((row, i) => { drawGist(row.gist, said[i]); row.inside.replaceChildren(...drawFacts(said[i])); }),
+      (e) => draw((row) => row.inside.replaceChildren(h("p", { class: "hint" }, `What this rule does could not be read: ${e.message}`))));
+  };
+  tell();
+  return { list: h("ul", { class: "rules", "aria-label": field.label }, rows.map((row) => row.line)), tell };
+}
+
+function drawGist(gist, told) {
+  gist.classList.toggle("wide", told.wide === true);
+  gist.classList.toggle("bad", told.fault !== undefined);
+  gist.textContent = told.gist;
+}
+
+/** What one rule does, or the rules of the group it stands for. */
+function drawFacts(told) {
+  if (told.fault !== undefined) return [h("p", { class: "bad" }, told.fault)];
+  if (!told.group) return [h("dl", {}, told.facts.map(([name, say]) => [h("dt", {}, name), h("dd", {}, say)]))];
+  return [
+    h("p", {}, "Stands for the destinations of the network group ", h("a", { href: linkTo({ kind: "group", name: told.group }, null) }, told.group), "."),
+    h("ul", { class: "rules" }, told.rules.map((rule) => {
+      const gist = h("span", { class: "gist" });
+      drawGist(gist, rule);
+      return h("li", {}, h("details", {}, h("summary", {}, h("code", {}, rule.rule), gist), h("div", { class: "inside" }, drawFacts(rule))));
+    })),
+  ];
+}
+
+/** What an entry holds, in a few words, for its closed line. */
+function about(value) {
+  const held = Array.isArray(value) && value.every(isTable) ? value[0] : value;
+  if (typeof held === "string") return held;
+  if (Array.isArray(held)) return held.join(" ").split("\n")[0];
+  if (!isTable(held)) return "";
+  const main = held.description ?? held.cmd ?? held.from ?? held.path ?? held.key ?? held.by ?? held.match ?? held.use ?? held.socket;
+  return main === undefined ? Object.keys(held).join(", ") : [main].flat().join(" ").split("\n")[0];
+}
+
+/** The entries of a table whose names the writer chooses. */
+function namedEntries(field, slot, path, reserved) {
+  if (slot.get() !== undefined && !isTable(slot.get())) return elsewhere();
+  const box = h("div", { class: "entries" });
+  const { shorthand } = catalogue.types[field.type];
+  const names = () => Object.keys(slot.get() ?? {}).filter((name) => !reserved.includes(name));
+  const draw = (opened) => {
+    const input = h("input", { class: "mono", "aria-label": field.keyLabel, placeholder: field.keyPlaceholder ?? field.keyLabel, spellcheck: "false", "data-adds": "" });
+    const add = (e) => {
+      e.preventDefault();
+      const name = input.value.trim();
+      if (!name || reserved.includes(name)) return input.focus();
+      if (!names().includes(name)) slot.set({ ...(slot.get() ?? {}), [name]: {} });
+      draw(name);
+      goOn($("details[open] > .inside", box));
+    };
+    box.replaceChildren(
+      ...names().map((name) => {
+        const own = childSlot(slot, name, true);
+        const line = h("span", { class: "about" }, about(own.get()));
+        const inside = h("div", { class: "inside" });
+        const entry = h("details", { class: "entry", open: name === opened, ontoggle: () => {
+          if (entry.open && !inside.firstChild) fill();
+          if (!entry.open) line.textContent = about(own.get());
+        } }, h("summary", {}, h("code", {}, name), line), inside);
+        const fill = () => {
+          const held = own.get();
+          inside.replaceChildren(
+            field.many && !isPlain(held) ? credentials(field, own, [...path, name])
+              : isTable(held) || shorthand ? drawFields(field.type, openSlot(own, shorthand), [...path, name])
+                : elsewhere(),
+            h("div", { class: "row end" },
+              h("button", { class: "button danger", type: "button", onclick: () => {
+                const { [name]: _, ...rest } = slot.get();
+                const at = names().indexOf(name);
+                slot.set(Object.keys(rest).length ? rest : undefined);
+                draw();
+                goOn(box.children[at]);
+              } }, `Remove ${name}`)));
+          drawMarks();
+        };
+        if (name === opened) fill();
+        return entry;
+      }),
+      h("form", { class: "row", onsubmit: add }, input, h("button", { class: "button" }, field.add ?? "Add")));
+    if (box.isConnected) drawMarks();
+  };
+  draw();
+  return box;
+}
+
+/** The named entries that stand in a table beside its own settings, as hosts do in `[secret]`. */
+function drawNamed(field, slot, path) {
+  return h("div", { class: "field" },
+    h("div", { class: "field-head" }, h("span", { class: "name" }, field.label)),
+    field.help && h("p", { class: "help" }, field.help),
+    namedEntries(field, slot, path, field.reserved ?? []));
+}
+
+/** The credentials of one host: one, or several. */
+function credentials(field, slot, path) {
+  const box = h("div", {});
+  const list = () => (Array.isArray(slot.get()) ? slot.get() : [slot.get() ?? {}]);
+  const items = {
+    get: list,
+    was: () => listed(slot.was()),
+    set: (held) => slot.set(held.length === 1 && !Array.isArray(slot.get()) ? held[0] : held),
+  };
+  const draw = () => {
+    box.replaceChildren(
+      ...list().map((_, i) => h("div", { class: "credential" },
+        drawFields(field.type, itemSlot(items, i), [...path, i]),
+        list().length > 1 && h("div", { class: "row end" }, h("button", { class: "button", type: "button", onclick: () => { items.set(list().filter((_, at) => at !== i)); draw(); goOn(box.children[i]); } }, "Remove this credential")))),
+      h("div", { class: "row end" }, h("button", { class: "button", type: "button", onclick: () => { slot.set([...list(), {}]); draw(); goOn(box.children[list().length - 1]); } }, "Add another for this host")));
+    if (box.isConnected) drawMarks();
+  };
+  draw();
+  return box;
+}
+
+/** A list of small tables. */
+function itemEntries(field, items, path) {
+  const { get, set } = items;
+  const box = h("div", { class: "entries" });
+  const { shorthand } = catalogue.types[field.type];
+  const draw = () => {
+    box.replaceChildren(
+      ...get().map((_, i) => h("div", { class: "entry" }, h("div", { class: "inside" },
+        drawFields(field.type, openSlot(itemSlot(items, i), shorthand), [...path, i]),
+        h("div", { class: "row end" }, h("button", { class: "button danger", type: "button", onclick: () => { set(get().filter((_, at) => at !== i)); draw(); goOn(box.children[i]); } }, "Remove"))))),
+      h("div", {}, h("button", { class: "button", type: "button", onclick: () => { set([...get(), shorthand ? "" : {}]); draw(); goOn(box.children[get().length - 1]); } }, field.add ?? "Add")));
+    if (box.isConnected) drawMarks();
+  };
+  draw();
+  return box;
+}
+
+// ---------------------------------------------------------------- the file beside the form
+
+/** The view of the file the person chose, or none: its changes once there are any. */
+let fileTab;
+
+function tomlLine(text) {
+  const line = h("div", {});
+  if (/^\s*#/.test(text)) line.append(h("span", { class: "comment" }, text));
+  else if (/^\s*\[/.test(text) && /\]\s*(#.*)?$/.test(text)) line.append(h("span", { class: "table" }, text));
+  else {
+    let at = 0;
+    for (const found of text.matchAll(/"(?:\\.|[^"\\])*"|'[^']*'|#.*$/g)) {
+      line.append(text.slice(at, found.index), h("span", { class: found[0][0] === "#" ? "comment" : "string" }, found[0]));
+      at = found.index + found[0].length;
+    }
+    line.append(text.slice(at));
+  }
+  return line;
+}
+
+/** Each run of changed lines, what it takes out before what it puts in. */
+function drawDiff(lines) {
+  const runs = [];
+  for (const line of lines) {
+    if (line.at) runs.push({ at: line.at, removed: [], added: [] });
+    runs.at(-1)[line.added ? "added" : "removed"].push(line.text);
+  }
+  return runs.flatMap(({ at, removed, added }) => [
+    h("div", { class: "at" }, `line ${removed.length ? at[0] : at[1]}`),
+    removed.map((text) => h("div", { class: "removed" }, text)),
+    added.map((text) => h("div", { class: "added" }, text)),
+  ]).flat();
+}
+
+const RISKS = { high: "High", notable: "Notable", info: "Plain" };
+function drawGrants(grants) {
+  return h("ul", { class: "grants" }, grants.map((grant) => h("li", { class: grant.risk },
+    h("span", { class: "risk" }, RISKS[grant.risk]),
+    h("span", { class: "what" }, h("code", {}, grant.field), " ", grant.what, grant.app && ` for ${grant.app}`),
+    grant.why && h("small", {}, grant.why))));
+}
+const told = (title, lines, bad) => lines?.length > 0 && h("div", { class: bad ? "bad" : "" }, h("h3", {}, title), h("ul", {}, lines.map((line) => h("li", {}, line))));
+
+function currentDraft() {
+  return route.scope && drafts.get(keyOf(placeOf(route.scope).target));
+}
+
+function drawCounts() {
+  const draft = currentDraft();
+  const button = $(".sheet-button");
+  if (button) button.textContent = draft?.touched ? "Review and save" : "Show the file";
+}
+
+/** Slide the file over the page or away, where there is no room for the two. */
+function showFile(open) {
+  const pane = $(".ink-pane");
+  if (!pane || pane.classList.contains("open") === open) return;
+  pane.classList.toggle("open", open);
+  $(".sheet-button").setAttribute("aria-expanded", String(open));
+  $(open ? ".close-sheet" : ".sheet-button").focus();
+}
+
+/** Draw the file beside the form, and leave the keyboard on the button it was on there. */
+function drawFile() {
+  const pane = $(".ink-pane");
+  if (!pane) return;
+  const on = pane.contains(document.activeElement) && document.activeElement.textContent;
+  drawPane(pane);
+  if (on && document.activeElement === document.body) [...pane.querySelectorAll("button")].find((button) => button.textContent === on)?.focus();
+}
+
+function drawPane(pane) {
+  const draft = currentDraft();
+  $(".shell").classList.toggle("no-file", !draft);
+  pane.hidden = !draft;
+  $(".sheet-button").hidden = !draft;
+  drawCounts();
+  if (!draft) return;
+  const { file, outcome } = draft;
+  const writing = draft.asText !== undefined;
+  const view = fileTab ?? (draft.touched ? "changes" : "whole");
+  const tab = (id, label) => h("button", { type: "button", "aria-pressed": String(!writing && view === id), onclick: async () => { if (!writing || (await leaveText(draft))) { fileTab = id; drawFile(); } } }, label);
+  const held = $("textarea", pane);
+  if (writing && held?.dataset.of === keyOf(draft.target)) {
+    $(".verdict", pane).replaceWith(drawVerdict(draft));
+    $("footer", pane).replaceWith(drawActions(draft));
+    return;
+  }
+  const text = outcome?.text ?? file.text;
+  pane.replaceChildren(
+    h("header", {},
+      h("button", { class: "button close-sheet", type: "button", onclick: () => showFile(false) }, "Close"),
+      h("h2", {}, file.path.split("/").pop()),
+      h("p", { class: "where" }, file.path, file.link && `, a link to ${file.link}`),
+      h("div", { class: "tabs" },
+        tab("changes", "Changes"), tab("whole", "Whole file"),
+        h("button", { type: "button", "aria-pressed": String(writing), onclick: () => writing || editText(draft) }, "Edit as text"))),
+    writing
+      ? h("textarea", { "data-of": keyOf(draft.target), "aria-label": "Text of the file", spellcheck: "false", value: draft.asText, oninput: (e) => { draft.asText = e.target.value; draft.changed(); } })
+      : view === "whole"
+        ? (text ? h("pre", { class: "toml" }, text.replace(/\n$/, "").split("\n").map(tomlLine)) : h("p", { class: "toml empty" }, "The file does not exist yet."))
+        : outcome?.diff.length
+          ? h("pre", { class: "toml" }, drawDiff(outcome.diff))
+          : h("p", { class: "toml empty" }, draft.problem ? "" : draft.touched ? "Working out the change…" : "Nothing changed yet. What you change on the left shows here as it will be written."),
+    drawVerdict(draft),
+    drawActions(draft));
+}
+
+function drawVerdict(draft) {
+  const { outcome, problem, file } = draft;
+  if (problem) {
+    // What the server did not refuse, it may take at the next try: a save that failed has its button.
+    const again = problem.status === 409 ? ["Load the file again", () => reload(draft)] : !outcome && !(problem.status < 500) && ["Try again", () => draft.preview()];
+    return h("div", { class: "verdict" }, told("This cannot be written", [problem.message], true),
+      again && h("div", {}, h("button", { class: "button", type: "button", onclick: again[1] }, again[0])));
+  }
+  return h("div", { class: "verdict" },
+    !outcome && file.unreadable && told("The file does not read as TOML", [file.unreadable], true),
+    outcome && [
+      told("This cannot be saved", outcome.refused, true),
+      told("A launch would stop", outcome.stops, true),
+      told("Wrong before this change too", outcome.faults),
+      told("Note", outcome.notes),
+      !outcome.refused.length && outcome.grants?.length > 0 && (outcome.may_trust
+        ? h("div", {}, h("h3", {}, "What this change grants"), drawGrants(outcome.grants))
+        : h("details", { class: "more" }, h("summary", {}, `What the file grants once approved: ${count(outcome.grants.length, "item")}`), drawGrants(outcome.grants))),
+    ]);
+}
+
+function drawActions(draft) {
+  const { outcome, problem, file } = draft;
+  // While a change is looked at, saving waits for what is told of it.
+  const ready = draft.touched && (!problem || (outcome && problem.status !== 409)) && !outcome?.refused.length;
+  const save = (label, trust, primary) => h("button", { class: `button${primary ? " primary" : ""}`, type: "button", disabled: !ready, onclick: (e) => write(draft, trust, e.target) }, label);
+  const others = [...drafts.values()].filter((other) => other !== draft && other.touched);
+  return h("footer", {},
+    file.gated && outcome?.may_trust ? [save("Save and trust", true, true), save("Save only", false)] : save("Save", false, true),
+    draft.touched && h("button", { class: "button", type: "button", onclick: () => { draft.drop(); $("textarea", $(".ink-pane"))?.remove(); draft.preview(); drawPage(); } }, "Discard"),
+    file.gated && draft.touched && outcome && !outcome.may_trust && h("p", { class: "others" }, `Saved without trust: ${outcome.why_untrusted}. You can review and trust it after.`),
+    others.length > 0 && h("p", { class: "others" }, "Also changed and not saved: ", others.flatMap((other, i) => [i > 0 && ", ", h("a", { href: linkTo(scopeOf(other.target), null) }, other.target.name ?? other.file.path.split("/").pop())])));
+}
+const scopeOf = (target) => (target.kind === "project" ? { kind: "project" } : target);
+
+/** Have the file be edited as text, with what the forms changed in it. */
+async function editText(draft) {
+  await draft.settle();
+  if (draft.touched && !draft.outcome) return toast("What you changed cannot be written yet. Correct it, or discard it.");
+  draft.asText = draft.outcome?.text ?? draft.file.text;
+  drawFile();
+  await drawPage();
+  $(".ink-pane textarea")?.focus();
+}
+
+/** Go back to the forms: they are laid on the text as it was edited. */
+async function leaveText(draft) {
+  await draft.settle();
+  if (draft.asText === draft.file.text && draft.file.value !== null) {
+    draft.drop();
+  } else {
+    if (!draft.outcome?.value || draft.outcome.text !== draft.asText) {
+      toast("The forms come back once the text reads as TOML.");
+      return false;
+    }
+    draft.value = draft.outcome.value;
+    draft.laidOn = draft.asText;
+    draft.asText = undefined;
+  }
+  $("textarea", $(".ink-pane"))?.remove();
+  draft.preview();
+  drawPage();
+  return true;
+}
+
+async function reload(draft) {
+  await draft.load();
+  $("textarea", $(".ink-pane"))?.remove();
+  drawFile();
+  drawPage();
+}
+
+/** What is typed in a line of the page that adds something, and was not added. */
+const unadded = () => [...document.querySelectorAll(".page [data-adds]")].find((input) => input.value.trim());
+
+/** What a person was shown of a change before it is trusted with it. */
+const shownOf = (outcome) => outcome && [outcome.refused, outcome.stops, outcome.grants];
+
+async function write(draft, trust, button) {
+  const typed = unadded();
+  if (typed) {
+    showFile(false);
+    typed.focus();
+    return inform("Nothing is saved yet", [`“${typed.value.trim()}” is typed and not added. Add it, or clear it, then save.`]);
+  }
+  button.disabled = true;
+  const shown = shownOf(draft.outcome);
+  await draft.settle();
+  const { outcome } = draft;
+  if (!draft.touched || !outcome || outcome.refused.length) return drawFile();
+  if (trust && !same(shown, shownOf(outcome))) {
+    drawFile();
+    return toast("Your last change is in what this grants now. Read it, then save.", true);
+  }
+  // Nothing is typed in a form that is about to be read again.
+  const shell = $(".shell");
+  shell.inert = true;
+  try {
+    const text = draft.asText !== undefined;
+    const done = await call("apply", { project, target: draft.target, base: draft.file.base, text: outcome.text, trust });
+    await draft.load();
+    $("textarea", $(".ink-pane"))?.remove();
+    await readOverview();
+    if (text) await drawRoute();
+    else await drawSaved();
+    const said = [...done.stops.map((stop) => `A launch now stops: ${stop}`), ...done.notes.filter((note) => !outcome.notes.includes(note))];
+    if (said.length) inform(done.trusted ? "Saved and trusted" : "Saved", said);
+    else if (done.trusted || !draft.file.gated) toast(done.trusted ? "Saved and trusted" : "Saved");
+    else toast(overview.trust === "changed" ? "Saved. A launch stops until you approve it." : "Saved. Review it to trust it.", true);
+  } catch (e) {
+    draft.problem = e;
+    drawFile();
+  } finally {
+    shell.inert = false;
+  }
+  // The button is drawn anew: the keyboard goes on from the page.
+  if (document.activeElement === document.body) $(".page")?.focus({ preventScroll: true });
+}
+
+/** Draw what a save changes of the page on screen, and leave the rest where it is. */
+async function drawSaved() {
+  await resolve();
+  for (const mark of marks) {
+    const stands = mark.rest();
+    if (stands !== mark.stood) mark.draw();
+    mark.stood = stands;
+  }
+  $(".page .waiting-trust")?.replaceWith(drawWaits(currentDraft()));
+  drawMarks();
+  drawFile();
+}
+
+// ---------------------------------------------------------------- pages
+
+const enc = encodeURIComponent;
+const linkTo = (scope, section) => `#/edit/${scope.kind}/${enc(scope.name ?? "-")}/${section ?? ""}`;
+
+function readRoute() {
+  const [, page, kind, name, section, field] = location.hash.split("/").map(decodeURIComponent);
+  if (page === "activity") return { page, pid: Number(kind), start: name, view: section };
+  if (page === "start" || page === "upgrade") return { page, app: kind };
+  if (page === "checks") return { page, about: kind, app: name };
+  if (page !== "edit") return { page: page || "home" };
+  const scope = name === "-" ? { kind } : { kind, name };
+  return { page, scope, section: section || sectionsOf(scope)[0].id, field };
+}
+function sectionsOf(scope) {
+  const fields = catalogue.types[placeOf(scope).type].fields;
+  return catalogue.sections.filter((section) => fields.some((field) =>
+    section.fields.includes(field.key) && (!field.only || field.only === scope.kind)));
+}
+
+/** Read again what the bar, the map and the lists of names stand on: whether any of it moved. */
+async function readOverview() {
+  const now = await call("overview", { project });
+  if (same(now, overview)) return false;
+  overview = now;
+  drawTrustChip();
+  drawMap();
+  return true;
+}
+
+function drawTrustChip() {
+  const words = { untrusted: "Settings not approved", changed: "Changed since you approved it", trusted: "Trusted" }[overview.trust];
+  $(".chip")?.replaceChildren(...(words ? [h("button", { class: `trust${overview.trust === "trusted" ? "" : " waits"}`, type: "button", onclick: () => (location.hash = "#/trust") }, h("span", {}, words), h("b", { "aria-hidden": "true" }, "Review"))] : []));
+}
+
+/** Slide the map over the page or away, in a narrow window. */
+function showMap(open) {
+  const map = $(".map");
+  if (map.classList.contains("open") === open) return;
+  map.classList.toggle("open", open);
+  $(".menu-button").setAttribute("aria-expanded", String(open));
+}
+
+function drawFrame() {
+  const pane = h("aside", { class: "ink-pane", id: "file", "aria-label": "The file" });
+  document.body.replaceChildren(h("div", { class: "shell no-file" },
+    h("header", { class: "bar" },
+      h("button", { class: "button menu-button", type: "button", "aria-expanded": "false", "aria-controls": "map", onclick: () => showMap(!$(".map").classList.contains("open")) }, "Menu"),
+      h("a", { class: "brand", href: "#/" }, h("img", { src: "/mark.svg", alt: "" }), h("span", {}, "sbx")),
+      h("button", { class: "button project", type: "button", title: `Project: ${project}`, onclick: chooseProject }, h("span", {}, h("bdi", { dir: "ltr" }, project))),
+      h("a", { class: "trust waits asks", href: "#/requests", hidden: true }),
+      h("span", { class: "chip" }),
+      h("div", { class: "spacer" }),
+      h("button", { class: "button finder", type: "button", onclick: find, "aria-label": "Find a setting" }, h("b", { "aria-hidden": "true" }, "Find"), h("span", {}, "Find a setting"), h("kbd", {}, "Ctrl K")),
+      themeButton()),
+    h("nav", { class: "map", id: "map", "aria-label": "Settings" }),
+    h("main", { class: "page", tabindex: "-1" }),
+    pane),
+    h("button", { class: "button primary sheet-button", type: "button", hidden: true, "aria-expanded": "false", "aria-controls": "file", onclick: () => showFile(!pane.classList.contains("open")) }),
+    h("div", { class: "toasts", role: "status" }));
+  drawTrustChip();
+  drawLive();
+}
+
+const themeButton = () => h("button", { class: "quiet theme", type: "button", onclick: switchTheme, "aria-label": "Switch between light and dark" }, "Theme");
+
+function drawMap() {
+  const scope = route.scope ?? { kind: "project" };
+  const link = (href, label, here, extra) => h("a", { href, "aria-current": here ? "page" : null }, label, extra);
+  const groups = Map.groupBy(sectionsOf(scope), (section) => section.group);
+  const number = (n) => h("span", { class: "count" }, n);
+  $(".map").replaceChildren(
+    h("section", {},
+      link("#/", "Overview", route.page === "home"),
+      link("#/trust", "Trust", route.page === "trust", overview.trust && overview.trust !== "trusted" && h("span", { class: "dot", title: "Waits for you" })),
+      link("#/checks", "Checks", route.page === "checks"),
+      link("#/upgrade", "Upgrades", route.page === "upgrade", h("span", { class: "count", "data-live": "rolling" })),
+      link("#/storage", "Storage", route.page === "storage", h("span", { class: "count", "data-live": "cleaning" }))),
+    h("section", {}, h("h2", {}, "Running"),
+      link("#/sessions", "Sessions", ["sessions", "activity", "start"].includes(route.page), h("span", { class: "count", "data-live": "sessions" })),
+      link("#/requests", "Requests", route.page === "requests", h("span", { class: "count", "data-live": "requests" }))),
+    ...[...groups].map(([group, sections]) => h("section", {}, h("h2", {}, group),
+      sections.map((section) => link(linkTo(scope, section.id), section.title, route.page === "edit" && route.section === section.id)))),
+    h("section", {}, h("h2", {}, "Library"),
+      link("#/apps", "Apps", route.page === "apps", number(allApps().length)),
+      link("#/bundles", "Bundles", route.page === "bundles", number(overview.bundles.length)),
+      link("#/groups", "Network groups", route.page === "groups", number(overview.groups.length)),
+      link("#/plugins", "Plugins", route.page === "plugins", h("span", { class: "count", "data-live": "acting" }))),
+    h("section", { class: "in-map" }, themeButton()));
+  drawWaiting();
+}
+
+/** Read what a launch resolves for the scope on screen, now that its file is read. */
+async function resolve() {
+  const { scope } = route;
+  const turn = drawing;
+  const known = overview.apps.includes(scope.name) || (scope.kind === "here" && isTable(currentDraft()?.file.value?.app?.[scope.name]));
+  const seen = scope.kind === "project" ? {} : known && ["app", "here"].includes(scope.kind) ? { app: scope.name } : undefined;
+  const view = seen && (await call("effective", { project, ...seen }).catch(() => undefined));
+  if (turn === drawing) resolved = view;
+}
+
+let drawing = 0;
+async function drawRoute() {
+  if (!token) return;
+  route = readRoute();
+  const turn = ++drawing;
+  // A launch is waited for by the page it was asked on.
+  if (route.page !== "start") begun = undefined;
+  showMap(false);
+  showFile(false);
+  $(".toasts")?.replaceChildren();
+  drawMap();
+  resolved = undefined;
+  editing.clear();
+  toldRules = new Map();
+  try {
+    await Promise.all([readOverview(), route.page === "edit" && draftOf(placeOf(route.scope).target)]);
+    if (turn !== drawing) return;
+    if (route.page === "edit") await resolve();
+    if (turn !== drawing) return;
+    await drawPage();
+  } catch (e) {
+    if (turn !== drawing || !token) return;
+    $(".page")?.replaceChildren(h("div", { class: "notice bad" }, h("h2", {}, "This page could not be read"), h("p", {}, e.message)));
+  }
+  if (turn === drawing) drawFile();
+}
+
+/** The pages that stand on what is read once, and keep what was typed in them. */
+const STANDING = ["home", "trust", "apps", "bundles", "groups", "start", "upgrade"];
+/** Read again what may have moved while the person was at another window, and draw the page if it did. */
+async function lookAgain() {
+  const turn = drawing;
+  const draft = currentDraft();
+  const before = draft?.file;
+  try {
+    const moved = await readOverview();
+    await draft?.look();
+    if (turn !== drawing || $("dialog[open]")) return;
+    if (draft && draft.file.base === before.base) {
+      if (moved || draft.file !== before) await drawSaved();
+    } else if (draft || (moved && STANDING.includes(route.page))) {
+      if (draft) await resolve();
+      await drawPage(true);
+    }
+  } catch { /* What is on screen stays, and the next call tells what is wrong. */ }
+}
+
+/** Draw the page of the route, from its top unless it `stays` where it is read. */
+async function drawPage(stays = false) {
+  marks = [];
+  const page = $(".page");
+  if (!page) return;
+  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, start: drawStart, upgrade: drawUpgrade, storage: drawStorage, checks: drawChecks, plugins: drawPlugins, activity: () => (route.view === "output" ? drawOutput() : drawActivity()), requests: drawRequests, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
+  const turn = drawing;
+  const content = await draw();
+  // The person has gone to another page since, which this one must not take the place of.
+  if (turn !== drawing) return;
+  const { scrollTop } = page;
+  page.replaceChildren(...[content].flat(Infinity).filter(Boolean));
+  drawMarks();
+  drawLive();
+  // What the keyboard was on went with the page before: it goes on from this one.
+  if (document.activeElement === document.body) page.focus({ preventScroll: true });
+  const aim = route.field ? `s-${route.field}` : route.about === "credentials" && "check-credentials";
+  if (stays) page.scrollTop = scrollTop;
+  else if (aim) {
+    const found = document.getElementById(aim);
+    for (let up = found; up; up = up.parentElement) if (up.tagName === "DETAILS") up.open = true;
+    found?.scrollIntoView({ block: "center" });
+    found?.classList.add("found");
+  } else page.scrollTop = 0;
+}
+
+function drawScope() {
+  const { scope, section } = route;
+  const kept = (to) => linkTo(to, sectionsOf(to).some(({ id }) => id === section) ? section : null);
+  const option = (to, label) => h("a", { href: kept(to), "aria-current": scope.kind === to.kind ? "true" : null }, label);
+  if (scope.kind === "bundle" || scope.kind === "group") {
+    return h("div", { class: "scope" }, h("a", { href: `#/${scope.kind}s` }, scope.kind === "bundle" ? "Bundles" : "Network groups"), h("strong", { class: "mono" }, scope.name), h("button", { class: "quiet", type: "button", onclick: () => removeEntry(scope) }, "Delete"));
+  }
+  const isApp = scope.kind === "app" || scope.kind === "here";
+  return h("div", { class: "scope" },
+    h("div", { class: "segments", role: "group", "aria-label": "Whose settings" },
+      option({ kind: "project" }, "This project"), option({ kind: "global" }, "Every project"),
+      h("a", { href: isApp ? null : "#/apps", "aria-current": isApp ? "true" : null }, "One app")),
+    isApp && [
+      h("select", { "aria-label": "App", onchange: (e) => (location.hash = kept(scopeOfApp(e.target.value))) },
+        [...new Set([scope.name, ...allApps()])].sort().map((name) => h("option", { value: name, selected: name === scope.name }, name))),
+      h("div", { class: "segments", role: "group", "aria-label": "Where" }, option({ kind: "app", name: scope.name }, "Everywhere"), option({ kind: "here", name: scope.name }, "In this project")),
+      h("a", { class: "button", href: `#/start/${enc(scope.name)}` }, "Start it"),
+      h("a", { class: "button", href: `#/upgrade/${enc(scope.name)}` }, "Upgrade it"),
+      scope.kind === "app" && drafts.get(keyOf(scope))?.file.exists && h("button", { class: "quiet", type: "button", onclick: () => removeEntry(scope) }, "Delete"),
+    ]);
+}
+
+/** What the forms of a file that is not approved say above them. */
+function drawWaits({ file }) {
+  const waits = file.gated && file.trust && file.trust !== "trusted";
+  return h("div", { class: "waiting-trust" }, waits && h("div", { class: "notice waits" }, h("p", {}, file.trust === "changed" ? "This project changed since you approved it: a launch stops until you approve it again." : "sbx sets aside most of what this project's file asks for until you approve it."), h("a", { class: "button", href: "#/trust" }, "Review it")));
+}
+
+function drawSection() {
+  const section = catalogue.sections.find(({ id }) => id === route.section);
+  const { target, path, type } = placeOf(route.scope);
+  const draft = drafts.get(keyOf(target));
+  const slot = path.reduce((at, key) => childSlot(at, key), rootSlot(draft));
+  const listed = section.id === "command" && type === "RawConfig" ? [] : section.fields;
+  return [
+    drawScope(),
+    h("h1", {}, section.title),
+    h("p", { class: "lead" }, section.summary),
+    section.id === "plugins" && h("p", { class: "hint" }, "To install one or remove one, go to ", h("a", { href: "#/plugins" }, "Plugins"), "."),
+    leadToChecks(section.id),
+    drawWaits(draft),
+    draft.asText !== undefined
+      ? h("div", { class: "notice" }, h("p", {}, draft.file.value === null ? "The file does not read as TOML, so its settings cannot be shown. Correct its text on the right." : "You are editing the file as text."), draft.file.value !== null && h("button", { class: "button", type: "button", onclick: async () => { if (await leaveText(draft)) drawFile(); } }, "Back to the forms"))
+      : [
+        section.id === "packages" && h("div", { class: "row section-title" },
+          h("button", { class: "button", type: "button", onclick: () => findTool(childSlot(slot, "packages")) }, "Find a tool…"),
+          h("p", { class: "hint" }, "Looks it up among the nix packages, and adds it to the list below.")),
+        drawFields(type, slot, [], listed),
+      ],
+  ];
+}
+
+/** What a sandbox gets, a line for each kind of thing, from what a launch resolves for the project or
+ * for one app. Of an app, what it adds is told apart from what it takes from the project. */
+function drawSums(view, scope) {
+  const all = (name) => view[name].length + (view[`${name}_inherited`] ?? 0);
+  const rules = view.network?.Allowlist;
+  const mode = networkMode(view.network);
+  const say = {
+    none: "No network", shared: "This machine's network, unfiltered",
+    deny: `Only what is allowed: ${count(rules?.allow.length ?? 0, "rule")}`,
+    ask: `Asks you, past ${count(rules?.allow.length ?? 0, "allowed rule")}`,
+    allow: `Everything but ${count(rules?.deny.length ?? 0, "refused rule")}`,
+  }[mode];
+  const closed = view.fs_deny.length + view.fs_scan.length;
+  const desktop = [{ None: null, Offscreen: "hidden display", Wayland: "windows on your desktop" }[view.gui], view.gpu && "graphics card", view.audio && "sound and microphone", view.dbus && "desktop services"].filter(Boolean);
+  const sums = [
+    ["Network", "network", say + (view.forward.length ? `, ${count(view.forward.length, "port")} opened to this machine` : "")],
+    ["Files", "files", `The project, ${all("binds") ? count(all("binds"), "shared path") : "nothing else of this machine"}${closed ? `, ${count(closed, "closed path")}` : ""}`],
+    ["Programs", "programs", { off: "Any program may run", observe: "Any program may run, and is listed", enforce: `Any but ${count(view.proc.deny.length, "refused program")}`, ask: "Asks you before a new program runs" }[view.proc.mode] ?? view.proc.mode],
+    ["Credentials", "credentials", [all("secrets") && count(all("secrets"), "credential") + " added to requests", view.ssh_agent.length && count(view.ssh_agent.length, "SSH key")].filter(Boolean).join(", ") || "None"],
+    ["Packages", "packages", all("packages") ? count(all("packages"), "package") : "None of its own"],
+    ["Desktop", "desktop", desktop.length ? desktop.join(", ").replace(/^./, (c) => c.toUpperCase()) : "None"],
+    view.tasks && ["Tasks", "tasks", view.tasks.length ? count(view.tasks.length, "task") : "None"],
+  ].filter(Boolean);
+  return h("div", { class: "sums" }, sums.map(([label, section, text]) => h("a", { href: linkTo(scope, section) }, h("b", {}, label), h("span", {}, text))));
+}
+
+async function drawHome() {
+  const view = await call("effective", { project });
+  const warnings = [...new Set([...overview.warnings, ...view.warnings])];
+  return [
+    h("div", { class: "titled" }, h("h1", {}, project.split("/").pop() || "/"), h("a", { class: "button", href: "#/start" }, "Start a session")),
+    h("p", { class: "lead" }, "What a sandbox started from this folder gets, once the settings of this project and of every project are put together."),
+    overview.trust && overview.trust !== "trusted" && h("div", { class: "notice waits" },
+      h("h2", {}, overview.trust === "changed" ? "This project's settings changed since you approved them" : "This project's settings wait for your approval"),
+      h("p", {}, overview.trust === "changed" ? "A launch stops until you approve them again. Below is what applies without them." : "Until then sbx sets aside what they ask for. Below is what applies without them."),
+      h("a", { class: "button", href: "#/trust" }, "Review them")),
+    drawSums(view, { kind: "project" }),
+    warnings.length > 0 && h("details", { class: "more section-title" }, h("summary", {}, count(warnings.length, "warning")), h("ul", { class: "notice" }, warnings.map((line) => h("li", {}, line)))),
+    h("h2", { class: "section-title" }, "Apps"),
+    allApps().length
+      ? h("div", { class: "names" }, allApps().map((name) => nameLink(scopeOfApp(name))))
+      : h("p", { class: "lead" }, "No app is installed yet. ", h("a", { href: "#/apps" }, "Add the first one")),
+  ];
+}
+
+/** The apps the project's own file declares, with the ones added there and not saved. */
+const appsHere = () => [...overview.here, ...Object.keys(drafts.get("project/")?.value.app ?? {})];
+const allApps = () => [...new Set([...overview.apps, ...appsHere()])].sort();
+/** Where the settings of an app are: in its own file, or in the one of the project when that is all there is. */
+const scopeOfApp = (name) => ({ kind: !overview.apps.includes(name) && appsHere().includes(name) ? "here" : "app", name });
+const nameLink = (scope) => h("a", { href: linkTo(scope, null) }, scope.name, scope.kind === "here" && h("small", {}, " in this project alone"));
+
+const LIBRARY = {
+  app: { title: "Apps", lead: "A program sbx starts by its name, in a sandbox of its own: sbx app run name.", names: allApps, one: "app", placeholder: "my-app" },
+  bundle: { title: "Bundles", lead: "Packages, network rules and settings that several apps share. An app names the ones it uses.", names: () => overview.bundles, one: "bundle", placeholder: "my-tool" },
+  group: { title: "Network groups", lead: "Destinations under one name. A rule reaches them all as @name.", names: () => overview.groups, one: "network group", placeholder: "my-hosts" },
+};
+function drawLibrary(kind) {
+  const { title, lead, names, one, placeholder } = LIBRARY[kind];
+  const list = h("div", { class: "names" });
+  const at = (name) => (kind === "app" ? scopeOfApp(name) : { kind, name });
+  const input = h("input", { class: "mono", "aria-label": `Filter, or name a new ${one}`, placeholder: names().length ? `Filter, or name a new ${one}` : placeholder, spellcheck: "false", oninput: () => draw() });
+  const create = h("button", { class: "button" }, "Create");
+  const draw = () => {
+    const wanted = input.value.trim().toLowerCase();
+    list.replaceChildren(...names().filter((name) => name.toLowerCase().includes(wanted)).map((name) => nameLink(at(name))));
+    create.disabled = !wanted || names().includes(input.value.trim());
+  };
+  draw();
+  return [
+    h("h1", {}, title), h("p", { class: "lead" }, lead),
+    h("form", { class: "row section-title", onsubmit: (e) => { e.preventDefault(); const name = input.value.trim(); if (name) location.hash = linkTo(at(name), null); } }, input, create),
+    list,
+  ];
+}
+
+async function removeEntry(scope) {
+  const draft = drafts.get(keyOf(placeOf(scope).target));
+  const { one } = LIBRARY[scope.kind];
+  if (draft.file.exists) {
+    const { notes } = await call("leaves", { project, target: draft.target }).catch((e) => ({ notes: [`What still uses it could not be told: ${e.message}`] }));
+    if (!(await ask(`Delete the ${one} ${scope.name}?`, [`This deletes ${draft.file.path}. It cannot be undone.`, ...notes.map((note) => coded(note[0].toUpperCase() + note.slice(1)))], "Delete"))) return;
+  }
+  try {
+    draft.file.exists && (await call("remove", { project, target: draft.target, base: draft.file.base }));
+    drafts.delete(keyOf(draft.target));
+    location.hash = `#/${scope.kind}s`;
+    await readOverview();
+    toast("Deleted");
+  } catch (e) {
+    inform("Nothing was deleted", [e.message]);
+  }
+}
+
+async function drawTrust() {
+  let review;
+  if (overview.trust) review = await call("review", { project });
+  if (!review) {
+    return [h("h1", {}, "Trust"), h("p", { class: "lead" }, "This project has no settings file, so there is nothing to approve. What you save from here is approved as you save it.")];
+  }
+  const unsaved = drafts.get("project/")?.touched;
+  const approve = async (e) => {
+    e.target.disabled = true;
+    try {
+      await call("approve", { project, digest: review.digest });
+      await refreshTrust();
+      toast("Trusted");
+    } catch (error) {
+      inform("Nothing was trusted", [error.message]);
+      drawPage();
+    }
+  };
+  const revoke = async () => {
+    if (!(await ask("Take back your approval?", "sbx will set this project's settings aside again until you approve them.", "Take it back"))) return;
+    await call("revoke", { project }).then(refreshTrust, (error) => inform("Nothing changed", [error.message]));
+  };
+  if (review.state === "trusted") {
+    return [
+      h("h1", {}, "Trust"),
+      h("p", { class: "lead" }, "You approved the settings of this project as they are. After a change made outside this page, a launch stops until you approve them again."),
+      h("ul", { class: "notice" }, review.files.map(({ name }) => h("li", {}, h("code", {}, name)))),
+      h("div", { class: "row end" }, h("button", { class: "button", type: "button", onclick: revoke }, "Take back your approval")),
+    ];
+  }
+  return [
+    h("h1", {}, review.approved_before ? "Changed since you approved it" : "Approve this project's settings"),
+    h("p", { class: "lead" }, review.approved_before ? "A launch stops until you approve these files again. Approving lets a sandbox started from this project have what is below." : "Whoever wrote these files chose what is below. Approving lets a sandbox started from this project have it."),
+    review.fault && h("div", { class: "notice bad" }, h("h2", {}, "What it grants cannot be told"), h("p", {}, review.fault)),
+    review.stops.length > 0 && h("div", { class: "notice bad" }, h("h2", {}, "Once approved, a launch would stop"), h("ul", {}, review.stops.map((stop) => h("li", {}, stop)))),
+    h("h2", { class: "section-title" }, "What it grants"),
+    review.grants?.length ? drawGrants(review.grants) : h("p", { class: "lead" }, review.fault ? "Read the text below." : "Nothing more than what applies today."),
+    h("h2", { class: "section-title" }, review.approved_before ? "What changed" : "What is in the files"),
+    review.files.map((file) => h("div", { class: "end" }, h("h3", { class: "mono" }, file.name),
+      file.diff.length
+        ? h("pre", { class: "toml diff" }, file.known ? drawDiff(file.diff) : file.text.replace(/\n$/, "").split("\n").map(tomlLine))
+        : h("p", { class: "help" }, "The same as when you approved it."))),
+    unsaved && h("p", { class: "hint end" }, "The changes you have not saved are not part of this."),
+    h("div", { class: "row end" }, h("button", { class: "button primary", type: "button", onclick: approve }, "Trust these contents")),
+  ];
+}
+async function refreshTrust() {
+  await Promise.all([readOverview(), drafts.get("project/")?.look()]);
+  if (route.page === "edit" || STANDING.includes(route.page)) await drawRoute();
+}
+
+// ---------------------------------------------------------------- what runs, and what waits
+
+/** What the sessions said last, and why they could not be asked since. */
+let live;
+let lost;
+let listening;
+let turnOfLive = 0;
+
+/** Ask the sessions what they run and hold, now and again after a while. */
+async function listen() {
+  clearTimeout(listening);
+  const turn = ++turnOfLive;
+  try {
+    const now = await call("live", {});
+    if (turn !== turnOfLive) return;
+    live = now;
+    lost = undefined;
+  } catch (e) {
+    if (turn !== turnOfLive || !token) return;
+    lost = e.message;
+  }
+  drawLive();
+  listening = setTimeout(listen, lost || document.hidden ? 10000 : 2000);
+}
+
+const span = (seconds) => {
+  const [n, unit] = seconds < 60 ? [seconds, "s"] : seconds < 3600 ? [seconds / 60, "min"] : seconds < 86400 ? [seconds / 3600, "h"] : [seconds / 86400, "d"];
+  return `${Math.floor(n)} ${unit}`;
+};
+
+function drawWaiting() {
+  const waiting = live ? parkedCards().size : 0;
+  // A session that does not answer may have something waiting, so it is told wherever a count is.
+  const silent = live?.unread.length ?? 0;
+  const number = (name, n) => { const at = $(`[data-live="${name}"]`); if (at) at.replaceChildren(n ? String(n) : ""); };
+  number("sessions", live?.sessions.length);
+  for (const run of ["rolling", "cleaning", "acting"]) number(run, live?.[run] && (live[run].ended ? "ended" : "under way"));
+  number("requests", waiting || (silent && "?"));
+  $('[data-live="requests"]')?.classList.toggle("waits", waiting + silent > 0);
+  const chip = $(".asks");
+  const words = [
+    waiting && (waiting === 1 ? "1 request waits for you" : `${waiting} requests wait for you`),
+    silent && (silent === 1 ? "1 session does not answer" : `${silent} sessions do not answer`),
+  ].filter(Boolean).join(", ");
+  if (chip && chip.dataset.words !== words) {
+    chip.dataset.words = words;
+    chip.hidden = !words;
+    chip.replaceChildren(h("span", {}, words), h("b", { "aria-hidden": "true" }, waiting ? `${waiting} waiting` : `${silent} silent`));
+  }
+  // Said by the page once it is drawn, for the tabs and the history to be told apart.
+  const whose = { global: "every project", here: `${route.scope?.name} in this project` }[route.scope?.kind] ?? route.scope?.name;
+  const page = [...new Set([$(".page h1")?.textContent, whose, project.split("/").pop()])].filter(Boolean).join(", ");
+  document.title = `${waiting || silent ? `(${waiting || "?"}) ` : ""}${page ? `${page} (sbx)` : "sbx"}`;
+}
+
+/** The parts of a live page already drawn, by what each is about. They are changed in place, so
+ * that what a person is reading, or about to press, stays where it is. */
+const drawn = new Map();
+/** When what is on screen has stood still long enough to be what a click was meant for. */
+let steadyFrom = 0;
+
+function drawLive() {
+  drawWaiting();
+  const box = $(".live");
+  if (!box) return;
+  if (!live) {
+    box.replaceChildren(h("p", { class: "lead" }, lost ?? "Asking the sessions…"));
+    return;
+  }
+  // The route is of the next page before that page is drawn.
+  const ofSessions = box.dataset.of === "sessions";
+  const now = ofSessions ? new Map(live.sessions.map((s) => [`${s.pid}/${s.start}`, s])) : parkedCards();
+  const make = ofSessions ? sessionCard : parkedCard;
+  let moved = !$(".cards", box);
+  if (moved) box.replaceChildren(h("div", { class: "above" }), h("div", { class: "cards" }), h("div", { class: "below" }));
+  const cards = $(".cards", box);
+  for (const [key, card] of drawn) {
+    if (now.has(key)) continue;
+    if (card.el.contains(document.activeElement)) $(".page").focus({ preventScroll: true });
+    card.el.remove();
+    drawn.delete(key);
+    moved = true;
+  }
+  for (const [key, of] of now) {
+    let card = drawn.get(key);
+    if (!card) {
+      card = make(of);
+      drawn.set(key, card);
+      cards.append(card.el);
+      moved = true;
+    }
+    moved = card.update(of) || moved;
+  }
+  if (moved) steadyFrom = performance.now() + 500;
+  const above = $(".above", box);
+  const whole = JSON.stringify([!live.unread.length, live.starting]);
+  if (moved || above.dataset.whole !== whole) {
+    above.dataset.whole = whole;
+    above.replaceChildren(...[ofSessions ? aboveSessions(now) : aboveRequests(now)].flat().filter(Boolean));
+  }
+  $(".below", box).replaceChildren(...[
+    lost && h("div", { class: "notice bad" }, h("p", {}, `This may be out of date. ${lost}`)),
+    ...live.unread.map(({ session, why }) => h("div", { class: "notice bad" }, h("p", {}, `${nameOf(session)} did not say what it has waiting (${why}). It may be stopped or stuck.`))),
+  ].filter(Boolean));
+}
+
+const sessionOf = (pid) => live?.sessions.find((s) => s.pid === pid);
+const nameOf = (pid) => sessionOf(pid)?.name ?? `Session ${pid}`;
+
+function drawRequests() {
+  drawn.clear();
+  return [h("h1", {}, "Requests"), h("p", { class: "lead" }, "What a sandbox has stopped on until you answer."), h("div", { class: "live", "data-of": "requests" })];
+}
+
+/** What waits, one card per destination of a session and one per program. */
+function parkedCards() {
+  const cards = new Map();
+  for (const request of live.requests) {
+    const to = `${request.host.includes(":") ? `[${request.host}]` : request.host}:${request.port}`;
+    const key = `${request.session}/${to}`;
+    if (!cards.has(key)) cards.set(key, { session: request.session, to, requests: [] });
+    cards.get(key).requests.push(request);
+  }
+  for (const program of live.programs) cards.set(`${program.session}/${program.start}/${program.id}`, { session: program.session, to: program.rules.name ?? program.path, program });
+  return cards;
+}
+const idsOf = (parked) => (parked.program ? [parked.program.id] : parked.requests.map(({ id }) => id));
+
+/** What answering `parked` sends: the ids on screen, and what the session is to remember. */
+function answersTo(parked, hold, width) {
+  const { program } = parked;
+  if (program) return [{ kind: "program", pid: program.session, start: program.start, id: program.id, remember: hold === "once" ? null : width }];
+  return parked.requests.map(({ id }) => ({ kind: "request", id, remember: hold !== "once" }));
+}
+
+async function decide(parked, allow, hold, buttons, width) {
+  if (performance.now() < steadyFrom) return;
+  for (const button of buttons) button.disabled = true;
+  const sent = parked.flatMap((of) => answersTo(of, hold, width).map((item) => ({ item, about: of.to })));
+  const session = sessionOf(parked[0].session);
+  try {
+    const { outcomes, rule } = await call("answer", { allow, always: hold === "always", parked: sent.map(({ item }) => item) });
+    const missed = [...new Set(outcomes.map(({ why }, i) => why && `${sent[i].about}: ${why}.`).filter(Boolean))];
+    if (rule && !rule.already) offerRule(rule, { to: parked[0].program?.rules[width] ?? parked[0].to, allow, session, missed });
+    else if (missed.length) inform(outcomes.some(({ answered }) => answered) ? "Not everything was answered" : "Nothing was answered", missed);
+    else toast(`${allow ? "Allowed" : "Denied"} ${parked.length === 1 ? parked[0].to : `all ${parked.length}`}${rule ? ". Later launches already answer this way." : ""}`);
+  } catch (e) {
+    inform("The answer did not go through", [e.message]);
+  }
+  for (const button of buttons) button.disabled = false;
+  await listen();
+}
+
+/** The rule that has later launches answer as was just done, shown before it is written, or why there is none. */
+function offerRule(rule, { to, allow, session, missed }) {
+  const until = `${allow ? "allowed" : "denied"} until this session ends.`;
+  const close = (label) => h("button", { class: "button", type: "button", onclick: () => box.close() }, label);
+  const act = (label, does) => h("button", { class: "button primary", type: "button", onclick: async (e) => { e.target.disabled = true; await does(); box.close(); } }, label);
+  const save = async () => {
+    try {
+      const written = await call("apply", { project: rule.project, target: { kind: "project" }, base: rule.base, text: rule.text, trust: true });
+      const said = [...written.stops.map((stop) => `A launch now stops: ${stop}`), ...written.notes.filter((note) => !rule.notes.includes(note))];
+      if (!written.trusted) said.unshift("A launch stops until you approve the project's config.");
+      if (rule.project === project) {
+        if (drafts.get("project/")?.touched) said.push("What you changed on this project's pages and did not save was made from the file as it was. Load the file again there before you save.");
+        await refreshTrust();
+      }
+      if (said.length) inform(written.trusted ? "The rule is saved" : "The rule is saved, and not trusted", said);
+      else toast(`Saved. Later launches ${allow ? "allow" : "deny"} ${to}.`);
+    } catch (e) {
+      inform("The rule was not saved", [e.message, `${to} is ${until}`]);
+    }
+  };
+  const go = async () => {
+    const { trust, scope, section } = rule.at;
+    try {
+      if (trust && !(await openProject(session.project))) return;
+      location.hash = trust ? "#/trust" : linkTo(scope, section);
+    } catch (e) {
+      inform("This project could not be opened", [e.message]);
+    }
+  };
+  const id = freshId();
+  const box = h("dialog", { class: "rule", "aria-labelledby": id, onclose: () => box.remove() }, h("div", { class: "ask" }, rule.why
+    ? [
+      h("h2", { id }, "Not saved for later launches"),
+      h("p", {}, `${to} is ${until}`),
+      h("p", {}, `No rule was offered: ${rule.why}.`),
+      missed.length > 0 && h("ul", {}, missed.map((line) => h("li", {}, line))),
+      h("div", { class: "row" }, close("Close"), rule.at && (!rule.at.trust || session) && act(rule.at.trust ? "Review the project" : "Open those settings", go)),
+    ]
+    : [
+      h("h2", { id }, `Always ${allow ? "allow" : "deny"} ${to}?`),
+      h("p", {}, `It is ${until} Save this rule for later launches${session ? ` of ${session.name}` : ""} to answer the same way.`),
+      missed.length > 0 && h("ul", {}, missed.map((line) => h("li", {}, line))),
+      h("p", { class: "mono" }, rule.path),
+      h("pre", { class: "toml diff" }, drawDiff(rule.diff)),
+      told("A launch would stop", rule.stops, true),
+      told("Note", rule.notes),
+      rule.grants?.length > 0 && h("div", {}, h("h3", {}, "What this change grants"), drawGrants(rule.grants)),
+      h("div", { class: "row" }, close("Not now"), act("Save the rule", save)),
+    ]));
+  document.body.append(box);
+  box.showModal();
+}
+
+function parkedCard(first) {
+  let parked = first;
+  let hold = "once";
+  const { rules } = first.program ?? {};
+  const widths = [rules?.path && ["path", "This file"], rules?.name && ["name", `Any ${rules.name}`]].filter(Boolean);
+  let width = widths[0]?.[0];
+  const holds = [["once", "Just this once"], ...(!first.program || width ? [["session", "For this session"], ["always", "Always"]] : [])];
+  const meaning = () => {
+    if (hold === "once") {
+      if (!parked.program) return `Answers ${parked.requests.length === 1 ? "this request" : `these ${parked.requests.length} requests`} alone. The next one asks again.`;
+      return width ? "Answers this start alone. The next one asks again." : "No rule names it alone, so it can only be answered this once.";
+    }
+    const until = hold === "session" ? "until the session ends." : "until the session ends, then shows you the rule to save for later launches.";
+    if (!parked.program) return `Answers every request to ${parked.to} the same way, whatever its method or path, ${until} A WebSocket still needs a rule of its own.`;
+    return width === "path" ? `Answers every start of ${rules.path} the same way ${until}` : `Answers every program named ${rules.name} the same way, wherever its file is, ${until}`;
+  };
+  const asked = h("ul", { class: "asked" });
+  const means = h("p", { class: "hint" });
+  const choice = (label, options, picked, pick) => {
+    const group = h("div", { class: "segments", role: "group", "aria-label": label }, options.map(([id, text]) =>
+      h("button", { type: "button", "aria-pressed": String(id === picked), onclick: (e) => {
+        for (const button of group.children) button.setAttribute("aria-pressed", String(button === e.currentTarget));
+        pick(id);
+        which.hidden = hold === "once";
+        means.textContent = visible(meaning());
+      } }, text)));
+    return group;
+  };
+  const which = h("div", { class: "which", hidden: true }, widths.length > 1 && choice("What the answer is for", widths, width, (id) => { width = id; }));
+  const session = sessionOf(first.session);
+  const answer = (allow) => decide([parked], allow, hold, el.querySelectorAll(".row button"), width);
+  const el = h("section", { class: "parked", "aria-label": first.to },
+    h("h2", { class: "mono" }, first.to),
+    h("p", { class: "where" }, first.program ? "A program wants to start in " : "Asked by ", h("b", {}, nameOf(first.session)), session && [", ", h("span", { class: "mono" }, session.project)]),
+    asked,
+    h("div", { class: "answers" },
+      choice("How long the answer holds", holds, hold, (id) => { hold = id; }),
+      h("div", { class: "row" },
+        h("button", { class: "button", type: "button", onclick: () => answer(false) }, "Deny"),
+        h("button", { class: "button primary", type: "button", onclick: () => answer(true) }, "Allow"))),
+    which, means);
+  return {
+    el,
+    update(next) {
+      const grew = idsOf(next).some((id) => !idsOf(parked).includes(id));
+      parked = next;
+      asked.replaceChildren(...(next.program
+        ? [h("li", {}, h("code", {}, next.program.path), h("span", {}, `refused in ${next.program.left} s without an answer`))]
+        : next.requests.map((request) => h("li", {},
+            h("code", {}, request.method && `${request.method} `, request.path),
+            h("span", {}, request.count > 1 && `${request.count} times, `, `waiting ${span(request.waiting)}`)))));
+      means.textContent = visible(meaning());
+      return grew;
+    },
+  };
+}
+
+function aboveRequests(now) {
+  if (!now.size) {
+    const at = (section) => linkTo({ kind: "project" }, section);
+    return h("div", { class: "notice" }, h("p", {}, live.unread.length ? "Nothing is waiting in the sessions that answered." : "Nothing is waiting."),
+      h("p", { class: "help" }, "A sandbox asks here once its ", h("a", { href: at("network") }, "network"), " or its ", h("a", { href: at("programs") }, "programs"), " are set to ask you."));
+  }
+  if (now.size === 1) return null;
+  const all = (label, allow) => h("button", { class: "button", type: "button", onclick: (e) => decide([...parkedCards().values()], allow, "once", e.target.parentElement.children) }, label);
+  return h("div", { class: "row" }, all(`Deny all ${now.size}`, false), all(`Allow all ${now.size}, this once`, true));
+}
+
+function drawSessions() {
+  drawn.clear();
+  return [h("div", { class: "titled" }, h("h1", {}, "Sessions"), h("a", { class: "button", href: "#/start" }, "Start a session")), h("p", { class: "lead" }, "The sandboxes running on this machine, of every project."), h("div", { class: "live", "data-of": "sessions" })];
+}
+function aboveSessions(now) {
+  const { what, state } = live.starting ?? {};
+  return [
+    state === "starting" && h("div", { class: "notice" }, h("p", {}, "Starting ", h("code", {}, what), ". It shows here once it runs."), h("a", { class: "button", href: "#/start" }, "See how it goes")),
+    state === "failed" && h("div", { class: "notice bad" }, h("p", {}, h("code", {}, what), " did not start."), h("a", { class: "button", href: "#/start" }, "See why")),
+    !now.size && state !== "starting" && h("div", { class: "notice" }, h("p", {}, "No sandbox is running."), h("p", { class: "help" }, "Start one here, or with ", h("code", {}, "sbx run"), " in the folder of a project.")),
+  ];
+}
+
+const VERDICTS = { allow: "Allows", deny: "Refuses", mute: "Leaves out of the log" };
+function sessionCard(session) {
+  const about = { pid: session.pid, start: session.start };
+  const age = h("span", { class: "about" });
+  const asks = h("a", { href: "#/requests", hidden: true });
+  const found = h("div", {}, h("p", { class: "help" }, "Reading what it runs…"));
+  const show = async () => {
+    try {
+      const detail = await call("inside", about);
+      const unread = [...new Set(detail.unread)].join(", ");
+      found.replaceChildren(...[
+        h("h3", {}, "What it runs"),
+        h("pre", { class: "toml diff tree" }, detail.processes.map(({ depth, pid, command }) => h("div", {}, `${"  ".repeat(depth)}${pid}  ${command}`))),
+        detail.deeper > 0 && h("p", { class: "hint" }, `${count(detail.deeper, "process", "processes")} deeper than these.`),
+        h("h3", {}, "Rules given while it runs"),
+        detail.rules.length
+          ? h("ul", { class: "given" }, detail.rules.map(({ about: on, verdict, rule }) => h("li", {}, h("span", {}, `${VERDICTS[verdict]}${on === "programs" ? " the program" : ""}`), h("code", {}, rule))))
+          : !unread && h("p", { class: "help" }, "None. An answer given for the session shows here."),
+        unread && h("p", { class: "help" }, `The session did not say all of them (${unread}).`),
+      ].filter(Boolean));
+    } catch (e) {
+      found.replaceChildren(h("p", {}, e.message));
+    }
+  };
+  const stop = async (e) => {
+    const button = e.target;
+    if (!(await ask(`Stop ${session.name}?`, "It is asked to end, and killed if it is still there after 10 seconds.", "Stop it"))) return;
+    button.disabled = true;
+    try {
+      const { ended } = await call("stop", about);
+      toast({ stopped: `Stopped ${session.name}`, killed: `${session.name} did not end by itself, and was killed`, gone: `${session.name} had already ended` }[ended]);
+    } catch (error) {
+      inform("It was not stopped", [error.message]);
+    }
+    button.disabled = false;
+    await listen();
+  };
+  const el = h("details", { class: "entry", ontoggle: (e) => { if (e.target === el && el.open) show(); } },
+    h("summary", {}, h("b", {}, session.name), asks, age),
+    h("div", { class: "inside" },
+      h("dl", { class: "facts" },
+        h("dt", {}, "Project"), h("dd", { class: "mono" }, session.project),
+        h("dt", {}, "Runs"), h("dd", {}, session.app ? `The app ${session.app}` : session.kind === "shell" ? "A shell" : "A command", session.detached ? ", in the background" : ", in a terminal"),
+        h("dt", {}, "Process"), h("dd", { class: "mono" }, session.pid)),
+      found,
+      h("div", { class: "row end" },
+        h("a", { class: "button", href: `#/activity/${session.pid}/${enc(session.start)}` }, "Follow what it does"),
+        session.detached && h("a", { class: "button", href: `#/activity/${session.pid}/${enc(session.start)}/output` }, "Read what it prints"),
+        h("button", { class: "button", type: "button", onclick: show }, "Read again"), h("button", { class: "button danger", type: "button", onclick: stop }, "Stop it"))));
+  return {
+    el,
+    update(next) {
+      const waiting = [...parkedCards().values()].filter((of) => of.session === next.pid).length;
+      asks.hidden = !waiting;
+      asks.textContent = `${waiting} waiting`;
+      age.textContent = next.age === null ? "" : `for ${span(next.age)}`;
+      return false;
+    },
+  };
+}
+
+// ---------------------------------------------------------------- what a session does, and prints
+
+/** What each feed of a session is about, by the name it is given in the lines of `sbx logs`. */
+const FEEDS = { proc: "Programs", net: "Network", fs: "Files", ssh: "SSH keys", broker: "Brokers", signer: "Signatures", task: "Tasks" };
+/** The most lines kept on screen: past them, the oldest leave. */
+const LINES_MAX = 2000;
+
+/** Words sbx wrote for a terminal, with what it puts between backticks as code. */
+const coded = (text) => text.split("`").map((part, i) => (i % 2 ? h("code", {}, part) : part));
+
+/** The top of the pages about one session, which name each other when there are two. */
+function sessionHead(here, lead) {
+  const { pid, start } = route;
+  const title = h("h1", {}, nameOf(pid));
+  const views = h("div", { class: "segments", role: "group", "aria-label": "What to read of it" },
+    [["", "Activity"], ["/output", "Output"]].map(([view, label]) => h("a", { href: `#/activity/${pid}/${enc(start)}${view}`, "aria-current": here === label ? "page" : null }, label)));
+  const update = () => {
+    const session = sessionOf(pid);
+    if (session) title.textContent = visible(session.name);
+    // What a session prints is read here only when it has no terminal of its own.
+    views.hidden = here === "Activity" && !session?.detached;
+  };
+  update();
+  return { update, el: [h("div", { class: "titled" }, title, views), h("p", { class: "lead" }, lead, " ", h("a", { href: "#/sessions" }, "All sessions"))] };
+}
+
+/** A column of lines, of which `fits` chooses the ones shown. The last one is kept in view until a
+ * person scrolls up from it; what comes then is counted on a button that goes back down. */
+function lineBox(label, fits, empty) {
+  let end = 0;
+  let unseen = 0;
+  let earlier = 0;
+  let words = "";
+  const log = h("div", { class: "diff journal", role: "log", "aria-live": "off", "aria-label": label, tabindex: 0, onscroll: () => { if (!away()) seen(); } });
+  const latest = h("button", { class: "button latest", type: "button", hidden: true, onclick: () => toEnd() });
+  const away = () => log.scrollTop < end - 4 && log.scrollHeight - log.scrollTop - log.clientHeight > 4;
+  const seen = () => { unseen = 0; latest.hidden = true; };
+  const toEnd = () => {
+    log.scrollTop = log.scrollHeight;
+    end = log.scrollTop;
+    seen();
+  };
+  new ResizeObserver(() => away() || toEnd()).observe(log);
+  const show = (line) => {
+    line.hidden = !fits(line) || !line.textContent.toLowerCase().includes(words);
+    return !line.hidden;
+  };
+  const box = {
+    log,
+    el: h("div", { class: "lines" }, log, latest),
+    find: h("input", { type: "search", placeholder: "Find in these lines", "aria-label": "Find in these lines", oninput: (e) => { words = e.target.value.trim().toLowerCase(); box.filter(); } }),
+    /** Choose the lines shown again. */
+    filter() {
+      for (const line of log.children) show(line);
+      toEnd();
+      box.tell();
+    },
+    /** Take what `put` adds to the lines, which it gives back, and `left`, the count of the ones
+     * known to come before them that are not here. */
+    add(put, left = 0) {
+      const held = away();
+      // A line written again, as a progress bar is, is no other line.
+      for (const line of put()) {
+        if (show(line) && !line.counted) unseen += 1;
+        line.counted = true;
+      }
+      earlier += left;
+      while (log.children.length > LINES_MAX) {
+        earlier += log.firstElementChild.holds ?? 1;
+        log.firstElementChild.remove();
+      }
+      if (!held) toEnd();
+      else if (unseen) { latest.hidden = false; latest.textContent = count(unseen, "new line"); }
+    },
+    /** How many lines are shown, and why there are not more. */
+    count() {
+      const all = log.children.length;
+      const visibleLines = [...log.children].filter((line) => !line.hidden).length;
+      log.dataset.empty = visibleLines ? "" : all ? "No line matches." : empty;
+      return h("p", { class: "hint" }, [
+        all > 0 && (visibleLines === all ? count(all, "line") : `${visibleLines} of ${count(all, "line")}`),
+        earlier > 0 && `${earlier === Infinity ? "earlier lines" : count(earlier, "earlier line")} not shown`,
+      ].filter(Boolean).join(", "));
+    },
+    tell() {},
+  };
+  return box;
+}
+
+/** A line that says some are missing where it is: `holds` of them. */
+const gap = (words, holds) => Object.assign(h("div", { class: "gap" }, words), { holds });
+const unread = (why) => why && h("div", { class: "notice bad" }, h("p", {}, why));
+
+/** Wait for `ms`, or until the person looks at the page again. */
+function pause(ms) {
+  return new Promise((done) => {
+    const end = () => { clearTimeout(timer); document.removeEventListener("visibilitychange", seen); done(); };
+    const seen = () => { if (!document.hidden) end(); };
+    const timer = setTimeout(end, ms);
+    document.addEventListener("visibilitychange", seen);
+  });
+}
+
+/** Ask for what is new of what `args` name, for as long as `log` is on the page and there is more to
+ * come: `take` is given each answer, and says when it was the last. What may come at once is asked
+ * for `soon` times without a pause to notice. */
+function keepAsking(name, log, args, take, lost, soon = 0) {
+  const next = async () => {
+    let wait = soon-- > 0 ? 100 : 1000;
+    try {
+      const answer = await call(name, args());
+      if (!log.isConnected) return;
+      if (take(answer)) return;
+    } catch (e) {
+      if (!log.isConnected || !token) return;
+      const refused = e.status === 400 || e.status === 409;
+      lost(refused ? `There is nothing to read here: ${e.message}.` : `This may be out of date. ${e.message}`, refused);
+      if (refused) return;
+      wait = 5000;
+    }
+    await pause(document.hidden ? 10000 : wait);
+    next();
+  };
+  next();
+}
+
+/** What a session does: its feeds in one column of time. */
+function drawActivity() {
+  const { pid, start } = route;
+  const head = sessionHead("Activity", "What it does, as it happens.");
+  /** What was read of each feed, as the server is to be told it. */
+  const after = {};
+  const absent = {};
+  const silent = {};
+  let only = "all";
+  let refused = false;
+  let ended = false;
+  let lost;
+
+  const box = lineBox(`What ${nameOf(pid)} does`,
+    (line) => (only === "all" || line.dataset.feed === only) && (!refused || ["refused", "asked"].includes(line.dataset.tone)),
+    "Nothing yet. What it does shows here as it happens.");
+  const { log } = box;
+  const which = h("div", { class: "segments", role: "group", "aria-label": "What to show", hidden: true });
+  const tools = h("div", { class: "tools", hidden: true }, which,
+    h("label", { class: "switch" }, h("input", { type: "checkbox", onchange: (e) => { refused = e.target.checked; box.filter(); } }), "Refused or asked only"),
+    box.find);
+  const tally = h("div", { class: "tally" });
+  const state = h("div", { class: "state", role: "status" });
+  const others = h("div", {});
+
+  const today = new Date().toDateString();
+  const lineOf = (row) => {
+    const at = new Date(row.at);
+    if (at.toDateString() !== today) log.classList.add("days");
+    const line = h("div", { "data-feed": row.feed, "data-tone": row.tone },
+      h("time", { datetime: at.toISOString() }, h("i", {}, at.toLocaleDateString([], { day: "numeric", month: "short" }), " "), at.toLocaleTimeString([], { hourCycle: "h23" })),
+      h("span", {}, FEEDS[row.feed] ?? row.feed), h("b", {}, row.token), h("span", { class: "what" }, row.subject));
+    return Object.assign(line, { at: row.at });
+  };
+  /** Put a line where it happened: an operation is told once it ends, at the time it began. */
+  const place = (line) => {
+    let next = null;
+    for (let last = log.lastElementChild; last?.at > line.at; last = last.previousElementSibling) next = last;
+    log.insertBefore(line, next);
+    return line;
+  };
+
+  box.tell = () => {
+    const read = Object.keys(after).length;
+    const lines = log.children.length;
+    box.el.hidden = tools.hidden = !lines && !read;
+    const mute = Object.entries(silent).map(([feed, reason]) => `${FEEDS[feed]} (${reason})`);
+    tally.replaceChildren(box.count());
+    say(state,
+      mute.length > 0 && !ended && h("div", { class: "notice bad" }, h("p", {}, `It did not answer for: ${mute.join(", ")}. It may be stopped or stuck, and is asked again.`)),
+      unread(lost),
+      ended && h("div", { class: "notice" }, h("p", {}, "This session has ended.", lines > 0 && " What it did just before may be missing here."),
+        h("p", { class: "help" }, "If it ran with ", h("code", {}, "[observe] record"), ", ", h("code", {}, `sbx logs ${pid}`), " still reads what it did, from the folder of its project.")));
+    const reasons = Object.entries(absent);
+    others.replaceChildren(...(reasons.length && !ended ? [
+      h("details", { class: "more", open: others.querySelector("details")?.open ?? !read },
+        h("summary", {}, read ? `${count(reasons.length, "other thing")} this session does not record` : "This session records nothing of what it does"),
+        h("dl", { class: "facts" }, reasons.map(([feed, reason]) => [h("dt", {}, FEEDS[feed]), h("dd", {}, coded(reason))]))),
+    ] : []));
+  };
+
+  const drawWhich = () => {
+    const read = Object.keys(FEEDS).filter((feed) => feed in after);
+    which.hidden = read.length < 2;
+    if (which.dataset.of === `${read} ${only}`) return;
+    which.dataset.of = `${read} ${only}`;
+    which.replaceChildren(...["all", ...read].map((feed) => h("button", { type: "button", "aria-pressed": String(only === feed), onclick: () => { only = feed; drawWhich(); box.filter(); $(`[aria-pressed="true"]`, which).focus(); } }, FEEDS[feed] ?? "All")));
+  };
+
+  keepAsking("journal", log, () => ({ pid, start, after }), (answer) => {
+    for (const feed of answer.feeds) {
+      delete absent[feed.name];
+      delete silent[feed.name];
+      if (feed.state === "read") after[feed.name] = feed.cursor;
+      else if (feed.state === "absent") absent[feed.name] = feed.why;
+      else if (feed.state === "silent") silent[feed.name] = feed.why;
+    }
+    box.add(() => {
+      const missed = answer.missed > 0 && gap(`${count(answer.missed, "event")} went by before this page could read ${answer.missed === 1 ? "it" : "them"}`, answer.missed);
+      if (missed) place(Object.assign(missed, { at: answer.rows[0]?.at ?? log.lastElementChild?.at ?? 0 }));
+      const lines = answer.rows.map((row) => place(lineOf(row)));
+      return missed ? [missed, ...lines] : lines;
+    }, answer.left);
+    ({ ended } = answer);
+    lost = undefined;
+    head.update();
+    drawWhich();
+    box.tell();
+    return ended;
+  }, (why) => { lost = why; box.tell(); });
+
+  return h("section", { class: "activity" }, head.el, tools, box.el, tally, state, others);
+}
+
+/** Writes text at the end of `log`, line by line. A carriage return has the line written again, as a
+ * progress bar asks for; the text comes in parts, which may end anywhere. */
+function lineWriter(log) {
+  let line;
+  let again = false;
+  return {
+    /** The lines `text` adds, or writes on. */
+    write(text) {
+      const put = new Set();
+      const open = () => { if (!line) log.append(line = h("div", {})); put.add(line); };
+      text.split("\n").forEach((part, i) => {
+        if (i) { open(); line = undefined; again = false; }
+        part.split("\r").forEach((piece, j) => {
+          if (j) again = true;
+          if (!piece) return;
+          open();
+          line.textContent = (again ? "" : line.textContent) + visible(piece);
+          again = false;
+        });
+      });
+      return put;
+    },
+    /** What comes next does not follow what was written. */
+    skip() {
+      log.append(gap("Earlier output is not shown here", Infinity));
+      line = undefined;
+      again = false;
+    },
+  };
+}
+
+/** What a detached session prints, as text: a page has no terminal to act on the rest. */
+function drawOutput() {
+  const { pid, start } = route;
+  const head = sessionHead("Output", "What it prints, as it comes.");
+  const box = lineBox(`What ${nameOf(pid)} prints`, () => true, "Nothing yet. What it prints shows here as it comes.");
+  const { log } = box;
+  const tools = h("div", { class: "tools" }, box.find);
+  const tally = h("div", { class: "tally" });
+  const state = h("div", { class: "state", role: "status" });
+  let from = null;
+  let ended = false;
+  let refused = false;
+  let lost;
+  const lines = lineWriter(log);
+
+  box.tell = () => {
+    box.el.hidden = tools.hidden = (ended || refused) && !log.children.length;
+    tally.replaceChildren(box.count());
+    say(state,
+      unread(lost),
+      ended && h("div", { class: "notice" }, h("p", {}, "This session has ended."),
+        h("p", { class: "help" }, h("code", {}, `sbx session logs ${pid}`), " still reads what it printed.")));
+  };
+
+  keepAsking("output", log, () => ({ pid, start, from }), (answer) => {
+    box.add(() => {
+      if (answer.cut) lines.skip();
+      return lines.write(answer.text);
+    });
+    from = answer.next;
+    ({ ended } = answer);
+    lost = undefined;
+    head.update();
+    box.tell();
+    return ended;
+  }, (why, no) => { lost = why; refused = no; box.tell(); });
+
+  return h("section", { class: "activity" }, head.el, tools, box.el, tally, state);
+}
+
+// ---------------------------------------------------------------- a command run here
+
+/** Put what the run `id` says into `box`, as the call `name` tells it, for as long as the page shows
+ * it. `take` is given the run each time, and says when nothing more comes. */
+function followRun(name, id, box, take, fail) {
+  const lines = lineWriter(box.log);
+  let from = 0;
+  keepAsking(name, box.log, () => ({ id, from }), (answer) => {
+    // It was left, or followed by another, from another page of this console.
+    if (answer.run?.id !== id) { drawPage(); return true; }
+    box.add(() => {
+      if (answer.cut) lines.skip();
+      return lines.write(answer.text);
+    });
+    from = answer.next;
+    return take(answer.run);
+  }, fail);
+}
+
+/** Be done with the run `id`: `href` is then the page for another. */
+async function leaveRun(id, href) {
+  await call("leave", { id });
+  history.replaceState(null, "", href);
+  route = readRoute();
+  await drawPage();
+  listen();
+}
+
+// ---------------------------------------------------------------- starting a session
+
+/** What was last asked for, kept so that a start that failed is corrected and not typed again. */
+const wanted = { app: undefined, command: "", args: "", observe: true };
+/** The launch this page asked for: its session opens once it runs. */
+let begun;
+
+/** The words of `line` as a shell splits them, the quote it leaves open, and what stands in it that
+ * a shell would act on, where nothing does here. */
+function wordsOf(line) {
+  const words = [];
+  const acts = new Set();
+  let word;
+  let open = "";
+  for (let i = 0; i < line.length; i += 1) {
+    const c = line[i];
+    const next = line[i + 1];
+    if (open) {
+      if (c === open) open = "";
+      else if (open === '"' && c === "\\" && next !== undefined && '"\\$`'.includes(next)) { word += next; i += 1; }
+      else {
+        if (open === '"' && "$`".includes(c)) acts.add(c);
+        word += c;
+      }
+    } else if (/\s/.test(c)) {
+      if (word !== undefined) words.push(word);
+      word = undefined;
+    } else {
+      if ("|&;<>()$`*?".includes(c) || (word === undefined && "~#".includes(c))) acts.add(c);
+      word ??= "";
+      if (c === "'" || c === '"') open = c;
+      else if (c === "\\" && next !== undefined) { word += next; i += 1; }
+      else word += c;
+    }
+  }
+  if (word !== undefined) words.push(word);
+  return { words, open, acts: [...acts] };
+}
+const quoted = (word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`);
+
+async function drawStart() {
+  const { run: launch } = await call("starting", {});
+  if (!launch) return drawStartForm();
+  // What it warned of is told by its own page alone.
+  if (launch.came.state !== "running" || launch.id === begun || launch.warned.length) return drawLaunch(launch);
+  // Its session is listed with the others: this page is for the next one.
+  await call("leave", { id: launch.id });
+  return drawStartForm();
+}
+
+/** Turn the page to what the session of `launch` prints. */
+async function openLaunched({ id, came }) {
+  await call("leave", { id });
+  location.replace(`#/activity/${came.pid}/${enc(came.start)}/output`);
+  listen();
+}
+
+async function drawStartForm() {
+  const view = await call("effective", { project });
+  const { apps } = view;
+  // The arguments of one app are not meant for another.
+  const choose = (name) => {
+    if (name !== undefined && name !== wanted.app) wanted.args = "";
+    wanted.app = name;
+  };
+  if (route.app !== undefined) choose(route.app);
+  if (!apps.some(({ name }) => name === wanted.app)) wanted.app = undefined;
+  const stops = overview.trust === "changed";
+
+  const what = h("div", { class: "field" });
+  const line = h("div", { class: "field" });
+  const gets = h("div", {});
+  const runs = h("div", {});
+  const go = h("button", { class: "button primary" }, "Start it");
+  const failed = h("div", { role: "status" });
+
+  const asked = () => wordsOf(wanted.app === undefined ? wanted.command : wanted.args);
+  const drawRuns = () => {
+    const { words, open, acts } = asked();
+    const command = wanted.app === undefined;
+    const typed = command ? wanted.command : wanted.args;
+    const verb = command ? ["sbx", "run"] : ["sbx", "app", "run", wanted.app];
+    const sets = command && /^\w+=/.test(words[0] ?? "");
+    go.disabled = stops || Boolean(open) || !(command ? words[0] : apps.find(({ name }) => name === wanted.app).cmd);
+    runs.replaceChildren(...[
+      open && h("p", { class: "hint" }, "A quote is open: close it with ", h("code", {}, open), "."),
+      !open && acts.length > 0 && h("p", { class: "hint" }, "No shell reads this line: the program is given ", acts.map((c, i) => [i > 0 && " ", h("code", {}, c)]), " as written. ",
+        command && h("button", { class: "quiet", type: "button", onclick: () => { wanted.command = `sh -c ${quoted(typed.trim())}`; drawLine(true); } }, "Have a shell read it")),
+      !open && sets && h("p", { class: "hint" }, h("code", {}, words[0]), " is taken for the program here. To set a variable, begin with ", h("code", {}, "env"), "."),
+      (!command || words[0]) && h("p", { class: "hint" }, "Runs ", h("code", {}, [...verb, "--detach", ...(wanted.observe ? ["--observe"] : []), ...(words.length ? ["--"] : []), ...words].map((word) => quoted(word)).join(" "))),
+    ].filter(Boolean));
+  };
+  const drawLine = (focus) => {
+    const command = wanted.app === undefined;
+    const id = freshId();
+    const input = h("input", {
+      id, class: "mono", type: "text", autocomplete: "off", autocapitalize: "off", spellcheck: "false", value: command ? wanted.command : wanted.args, placeholder: command ? "npm run dev" : null,
+      oninput: (e) => { wanted[command ? "command" : "args"] = e.target.value; drawRuns(); },
+    });
+    line.replaceChildren(
+      h("div", { class: "field-head" }, h("label", { for: id }, command ? "Command" : "Arguments")),
+      h("p", { class: "help" }, command ? "The program and its arguments, as in a terminal. Quotes keep the words of one together." : "Given to the app after its own. Most need none."),
+      input, runs);
+    drawRuns();
+    if (focus) input.focus();
+  };
+  let turn = 0;
+  const drawGets = async () => {
+    const mine = ++turn;
+    const name = wanted.app;
+    const scope = name === undefined ? { kind: "project" } : scopeOfApp(name);
+    try {
+      const seen = name === undefined ? view : await call("effective", { project, app: name });
+      if (mine === turn) gets.replaceChildren(h("h2", { class: "section-title" }, "What it gets"), drawSums(seen, scope));
+    } catch (e) {
+      if (mine === turn) gets.replaceChildren(unread(e.message));
+    }
+  };
+  const pick = (name) => { choose(name); drawWhat(); drawLine(); drawGets(); };
+  const drawWhat = () => {
+    const held = apps.find(({ name }) => name === wanted.app);
+    const kind = (label, on, name) => h("button", { type: "button", "aria-pressed": String(on), onclick: () => { pick(name); $(`[aria-pressed="true"]`, what).focus(); } }, label);
+    what.replaceChildren(
+      h("div", { class: "row" },
+        h("div", { class: "segments", role: "group", "aria-label": "What to start" }, kind("A command", !held, undefined), kind("An app", Boolean(held), wanted.app ?? (apps.find(({ cmd }) => cmd) ?? apps[0]).name)),
+        held && h("select", { "aria-label": "App", onchange: (e) => pick(e.target.value) }, apps.map(({ name }) => h("option", { value: name, selected: name === held.name }, name)))),
+      !held ? "" : h("p", { class: "hint" }, held.cmd ? ["Its command: ", h("code", {}, held.cmd)] : ["It has no command to start. ", h("a", { href: linkTo(scopeOfApp(held.name), "command") }, "Give it one")]));
+  };
+  const submit = async (e) => {
+    e.preventDefault();
+    const { words } = asked();
+    go.disabled = true;
+    failed.replaceChildren();
+    try {
+      ({ id: begun } = await call("start", { project, app: wanted.app ?? null, words, observe: wanted.observe }));
+      await drawPage();
+    } catch (error) {
+      go.disabled = false;
+      failed.replaceChildren(unread(error.message));
+    }
+  };
+  if (apps.length) drawWhat();
+  drawLine();
+  drawGets();
+  return [
+    h("h1", {}, "Start a session"),
+    h("p", { class: "lead" }, "In the background, in the folder of this project. It goes on when this page is closed, and when the console stops."),
+    overview.trust && overview.trust !== "trusted" && h("div", { class: "notice waits" },
+      h("p", {}, stops ? "This project's settings changed since you approved them: nothing starts until you approve them again." : "This project's settings wait for your approval: until then a session starts without most of what they ask for."),
+      h("a", { class: "button", href: "#/trust" }, "Review them")),
+    h("form", { onsubmit: submit },
+      h("div", { class: "fields" },
+        apps.length > 0 && what, line,
+        h("div", { class: "field" },
+          h("label", { class: "switch" }, h("input", { type: "checkbox", role: "switch", checked: wanted.observe, onchange: (e) => { wanted.observe = e.target.checked; drawRuns(); } }), "Record the programs it starts and the project files it writes"),
+          h("p", { class: "hint" }, "They show under its activity, but for a program too short to be seen. It cannot be turned on once the session runs."))),
+      h("div", { class: "row section-title" }, go, h("p", { class: "hint" }, "It has no terminal. A program that needs one, to draw on or to ask questions in, is started with ", h("code", {}, "sbx"), " in a terminal.")),
+      failed),
+    gets,
+  ];
+}
+
+/** How a launch goes, until its session runs or it is known why there is none. */
+function drawLaunch(launch) {
+  const { id } = launch;
+  const box = lineBox("What starting it says", () => true, "Nothing yet. What is set up for it shows here.");
+  const title = h("h1", {});
+  const tally = h("div", { class: "tally" });
+  const state = h("div", { class: "state", role: "status" });
+  const next = h("div", {});
+  let lost;
+  let drew;
+
+  const leave = async () => {
+    try {
+      await leaveRun(id, "#/start");
+    } catch (e) {
+      lost = e.message;
+      box.tell();
+    }
+  };
+  const over = (kind, words, label, ...rest) => h("div", { class: `notice ${kind}` }, words.map((line) => h("p", {}, line)), rest, h("button", { class: "button", type: "button", onclick: leave }, label));
+  const NEXT = {
+    starting: () => h("p", { class: "hint" }, "It goes on without this page, and shows under ", h("a", { href: "#/sessions" }, "Sessions"), " once it runs."),
+    running: () => h("div", { class: "notice waits" }, h("p", {}, "It runs, with a warning to read first."), launch.warned.map((warning) => h("p", { class: "help" }, coded(warning))), h("div", { class: "row" }, h("button", { class: "button", type: "button", onclick: () => openLaunched(launch) }, "Read what it prints"), h("button", { class: "button", type: "button", onclick: leave }, "Start another"))),
+    failed: ({ why }) => over("bad", [`What it said tells why (${why}).`], "Change it"),
+    unlisted: ({ pid }) => over("bad", [["It runs, and could not be recorded, so it is not listed under Sessions. Its process is ", h("code", {}, String(pid)), "."]], "Start another"),
+    over: ({ pid, printed, cut }) => {
+      const text = h("div", { class: "diff journal printed", role: "group", "aria-label": "What it printed", tabindex: 0 });
+      const writer = lineWriter(text);
+      if (cut) writer.skip();
+      writer.write(printed ?? "");
+      return over("", [], "Start another",
+        text.children.length > 0 ? text : h("p", { class: "help" }, "It printed nothing."),
+        h("p", { class: "help" }, "A program that waits for a terminal ends at once without one. ", h("code", {}, `sbx session logs ${pid}`), " still reads what it printed."));
+    },
+  };
+  box.tell = () => {
+    const { came, age } = launch;
+    title.textContent = { starting: "Starting the session", failed: "The session did not start", running: "The session runs", over: "The session started, and is over" }[came.state] ?? "The session is not listed";
+    tally.replaceChildren(box.count(), came.state === "starting" ? h("p", { class: "hint" }, `For ${span(age)}. A first start fetches what the sandbox is made of, which can take minutes.`) : "");
+    say(state, unread(lost));
+    if (drew === came.state) return;
+    drew = came.state;
+    next.replaceChildren(NEXT[drew](came));
+    box.el.classList.toggle("short", drew !== "starting");
+    // What the session printed matters more by then than what starting it said.
+    if (drew === "over") box.el.before(next);
+  };
+
+  followRun("starting", id, box, (now) => {
+    launch = now;
+    lost = undefined;
+    // What was set aside on the way is said here and nowhere else, so it is not passed by.
+    if (launch.came.state === "running" && !launch.warned.length) { openLaunched(launch); return true; }
+    box.tell();
+    return launch.came.state !== "starting";
+  }, (why) => { lost = why; box.tell(); });
+
+  return h("section", { class: "activity" },
+    title,
+    h("p", { class: "lead" }, launch.of.app && "The app ", h("code", {}, launch.what), " in ", h("code", {}, launch.project)),
+    box.el, tally, state, next);
+}
+
+// ---------------------------------------------------------------- asking before anything starts
+
+/** What was last asked, kept so that a question is changed and not typed again. */
+const asked = { app: undefined, about: "site", site: "", method: "GET", file: "", program: "", callers: "", reference: "" };
+
+/**
+ * The last question of a `kind`, and what comes of it in `box`: `waits` says what is waited for,
+ * `draw` is given what was told, and `fits` says whether the answer is still about what is on screen.
+ */
+function asker(kind, waits, draw, fits = () => true) {
+  const box = h("div", { class: "answer", role: "status" });
+  let last;
+  let turn = 0;
+  const show = () => {
+    if (last?.asking) return;
+    const answer = last?.answer;
+    box.replaceChildren(...(answer && fits(answer.of) ? [
+      unread(answer.unread),
+      answer.told && draw(answer.told, answer.of.asked),
+      answer.told && answer.said.length > 0 && h("div", { class: "notice waits" }, answer.said.map((line) => h("p", {}, coded(line)))),
+      answer.age >= 60 && h("p", { class: "hint" }, `Asked ${ago(answer.age)}.`),
+    ] : []).flat().filter(Boolean));
+  };
+  const take = (now) => {
+    const waited = last?.asking;
+    last = now;
+    if (!now.asking) show();
+    else if (!waited) {
+      const stop = h("button", { class: "quiet", type: "button", onclick: () => { stop.disabled = true; call("unask", { kind }).catch((e) => toast(e.message)); } }, "Stop");
+      box.replaceChildren(h("div", { class: "row" }, h("p", { class: "hint" }, waits), stop));
+    }
+    return !now.asking;
+  };
+  const follow = () => {
+    const mine = ++turn;
+    keepAsking("asked", box, () => ({ kind }), (now) => mine !== turn || take(now), (why) => { if (mine === turn) box.replaceChildren(unread(why)); }, 10);
+  };
+  return {
+    box, show,
+    /** Ask `of`, in the place of what was asked before. */
+    async ask(of) {
+      last = undefined;
+      try {
+        await call("ask", { project, of });
+        take({ asking: true });
+        follow();
+      } catch (e) {
+        turn += 1;
+        box.replaceChildren(unread(e.message));
+      }
+    },
+    /** Take up the last question where it is, on a page that opens: what follows it, once `box` is
+     * in the page, when its answer has not come. */
+    async resume() {
+      return take(await call("asked", { kind })) ? undefined : follow;
+    },
+    /** Wait for nothing more. */
+    drop() {
+      turn += 1;
+      if (last?.asking) call("unask", { kind }).catch(() => {});
+    },
+  };
+}
+
+/** Where a page of settings leads to have what it sets checked. */
+function leadToChecks(section) {
+  const leads = {
+    network: ["site", "To ask whether an address would be let through, go to "],
+    files: ["file", "To ask whether a file is open to the sandbox, go to "],
+    programs: ["program", "To ask whether a program may run, go to "],
+    credentials: ["credentials", "To see whether they are found, go to "],
+  }[section];
+  if (!leads || ["bundle", "group"].includes(route.scope.kind)) return null;
+  const app = ["app", "here"].includes(route.scope.kind) ? `/${enc(route.scope.name)}` : "";
+  return h("p", { class: "hint" }, leads[1], h("a", { href: `#/checks/${leads[0]}${app}` }, "Checks"), ".");
+}
+
+/** What each verdict of `sbx test` comes to, by the word that begins its line. */
+const ANSWERS = {
+  "ALLOWED": ["let", "It is allowed"],
+  "SPLICED": ["let", "It is allowed, and not looked into"],
+  "OPEN": ["let", "No rule closes it"],
+  "READ-ONLY": ["asked", "It can be read, and not written"],
+  "WOULD ASK": ["asked", "It waits for your answer"],
+  "PARKED": ["asked", "It waits for your answer"],
+  "DENIED": ["refused", "It is refused"],
+  "NOT SPLICED": ["refused", "It gets no raw connection"],
+};
+
+function drawVerdictOf(lines) {
+  let headline;
+  const drawn = lines.map((line) => {
+    const word = Object.keys(ANSWERS).find((word) => new RegExp(`^\\s*${word}\\s`).test(line));
+    if (!word) return h("div", {}, line);
+    const [tone, says] = ANSWERS[word];
+    headline = h("h3", { class: "says", "data-tone": tone }, says);
+    const at = line.indexOf(word);
+    return h("div", { "data-tone": tone }, line.slice(0, at), h("b", {}, word), line.slice(at + word.length));
+  });
+  // Where nothing is decided of programs, there is no verdict to begin a line with.
+  if (!headline && lines.some((line) => /^proc[^:]*: (off|observe) /.test(line))) headline = h("h3", { class: "says", "data-tone": "let" }, "It runs");
+  return [headline, h("div", { class: "diff journal printed", role: "group", "aria-label": "What sbx answers", tabindex: 0 }, drawn)];
+}
+
+/** Where a credential goes. */
+function goesTo({ kind, scope, to }) {
+  const [, task] = /^task (.*)$/s.exec(scope ?? "") ?? [];
+  if (kind === "wire") return `added to the requests to ${to}${task ? `, for the task ${task}` : ""}`;
+  if (kind === "task-env") return `given to the task ${task}`;
+  if (kind === "broker") return `used by the ${scope}`;
+  if (kind === "registry") return "for the registry of the base image";
+  return "";
+}
+
+function drawCredentials({ credentials }) {
+  if (!credentials.length) return h("p", { class: "help" }, "No credential is declared here.");
+  const found = credentials.filter(({ ok }) => ok).length;
+  const costs = ({ kind, optional, scope }) => (kind === "reference" ? "" : optional ? "It is optional: a session goes on, and its destination is refused." : scope?.startsWith("task ") ? "The task stops without it." : "A session does not start without it.");
+  return [
+    credentials.length > 1 && h("p", { class: "help" }, `${found} of ${credentials.length} found.`),
+    h("ul", { class: "grants" }, credentials.map((held) => h("li", { class: held.ok ? "good" : held.optional ? "notable" : "high" },
+      h("span", { class: "risk" }, held.ok ? "Found" : "Not found"),
+      h("span", { class: "what" }, h("code", {}, held.name)),
+      goesTo(held) && h("small", {}, goesTo(held)),
+      h("small", {}, held.ok ? `from ${held.source}` : coded(held.error)),
+      !held.ok && costs(held) && h("small", {}, costs(held))))),
+  ];
+}
+
+function drawMachine({ checks, ok, remediation }) {
+  const words = { ok: ["good", "Good"], warn: ["notable", "Look at it"], fail: ["high", "Fix it"] };
+  return [
+    h("h3", { class: "says", "data-tone": ok ? "let" : "refused" }, ok ? "This machine can run a sandbox" : "This machine cannot run a sandbox yet"),
+    !ok && h("div", { class: "notice bad" }, h("p", {}, "What to do:"), h("ul", {}, remediation.map((line) => h("li", {}, coded(line))))),
+    h("ul", { class: "grants" }, checks.map(({ name, status, detail, notes }) => h("li", { class: words[status][0] },
+      h("span", { class: "risk" }, words[status][1]),
+      h("span", { class: "what" }, h("b", {}, name)),
+      detail && h("small", {}, coded(detail)),
+      notes.map((note) => h("small", { class: "note" }, coded(note)))))),
+  ];
+}
+
+const METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+
+async function drawChecks() {
+  const { apps } = await call("effective", { project });
+  if (route.about) {
+    asked.app = route.app;
+    if (["site", "file", "program"].includes(route.about)) asked.about = route.about;
+  }
+  if (!apps.some(({ name }) => name === asked.app)) asked.app = undefined;
+
+  const same = (of) => of.project === project && (of.asked.app ?? undefined) === asked.app;
+  const access = asker("access", "Asking…", drawVerdictOf, (of) => same(of) && of.asked.what === asked.about);
+  const credentials = asker("credentials", "Looking for them. One kept in a vault may ask you to unlock it, outside this page.", drawCredentials, same);
+  const machine = asker("machine", "Checking…", drawMachine);
+
+  const form = h("div", {});
+  const segment = (label, about) => h("button", { type: "button", "aria-pressed": String(asked.about === about), onclick: () => { asked.about = about; drawForm(); access.show(); $(`[aria-pressed="true"]`, form).focus(); } }, label);
+  const drawForm = () => {
+    const fields = {
+      site: () => [
+        typed(asked, "site", "Address", ["With no scheme, https is meant. ", h("code", {}, "tcp://host:port"), " asks for a raw connection."], { placeholder: "https://api.github.com/user" }),
+        h("div", { class: "field" }, h("div", { class: "field-head" }, h("span", { class: "name" }, "Method")),
+          h("select", { "aria-label": "Method", onchange: (e) => { asked.method = e.target.value; } }, METHODS.map((name) => h("option", { value: name, selected: name === asked.method }, name)))),
+      ],
+      file: () => [typed(asked, "file", "File or folder", "Its path from the folder of the project, or in full. It need not exist.", { placeholder: "secrets/token" })],
+      program: () => [
+        typed(asked, "program", "Program", "Its name, or its full path in the sandbox. For a script, the answer is about its own file: ask about the program that reads it too.", { placeholder: "curl" }),
+        typed(asked, "callers", "Started by", "The programs that lead to it, the first one first, with a space between them. It counts only where your rules depend on who starts a program.", { placeholder: "/bin/sh" }),
+      ],
+    }[asked.about]();
+    form.replaceChildren(
+      h("div", { class: "segments choice", role: "group", "aria-label": "What to ask about" }, segment("An address", "site"), segment("A file", "file"), segment("A program", "program")),
+      h("form", { class: "fields", onsubmit: (e) => {
+        e.preventDefault();
+        const app = asked.app ?? null;
+        access.ask({
+          site: () => ({ what: "site", app, method: asked.method, url: asked.site.trim() }),
+          file: () => ({ what: "file", app, path: asked.file }),
+          program: () => ({ what: "program", app, program: asked.program.trim(), callers: wordsOf(asked.callers).words }),
+        }[asked.about]());
+      } }, fields, h("div", { class: "row" }, h("button", { class: "button primary" }, "Ask"))));
+  };
+  drawForm();
+  const under = await Promise.all([access, credentials, machine].map((each) => each.resume()));
+  setTimeout(() => under.forEach((follow) => follow?.()));
+
+  const lookFor = (reference) => credentials.ask({ what: "credentials", app: asked.app ?? null, reference });
+  return [
+    h("h1", {}, "Checks"),
+    h("p", { class: "lead" }, "What a sandbox would allow, and whether what it needs is there. No session is started."),
+    [...drafts.values()].some((draft) => draft.touched) && h("div", { class: "notice waits" }, h("p", {}, "The answers are about the files as they are saved. What you changed and did not save does not count.")),
+    apps.length > 0 && h("div", { class: "field section-title" },
+      h("div", { class: "field-head" }, h("span", { class: "name" }, "With the settings of")),
+      h("select", { "aria-label": "With the settings of", onchange: (e) => { asked.app = e.target.value || undefined; access.show(); credentials.show(); } },
+        h("option", { value: "", selected: asked.app === undefined }, "This project"),
+        apps.map(({ name }) => h("option", { value: name, selected: name === asked.app }, `The app ${name}`)))),
+    h("h2", { class: "section-title" }, "Would it be allowed?"), form, access.box,
+    h("h2", { class: "section-title", id: "check-credentials" }, "Credentials"),
+    h("p", { class: "help" }, "Whether each one is found where the settings say it is. It is read on this machine, as at the start of a session: a vault can ask to be unlocked. Its value is neither shown nor kept."),
+    h("div", { class: "row" }, h("button", { class: "button", type: "button", onclick: () => lookFor(null) }, "Look for all of them")),
+    h("form", { class: "fields", onsubmit: (e) => { e.preventDefault(); lookFor(asked.reference.trim()); } },
+      typed(asked, "reference", "Or try one reference", "Before you write it in the settings. Enter where the credential is, never the credential.", { placeholder: "env://GITHUB_TOKEN" }),
+      h("div", { class: "row" }, h("button", { class: "button" }, "Try it"))),
+    credentials.box,
+    h("h2", { class: "section-title" }, "This machine"),
+    h("p", { class: "help" }, "Whether it has what sbx needs to run a sandbox."),
+    h("div", { class: "row" }, h("button", { class: "button", type: "button", onclick: () => machine.ask({ what: "machine" }) }, "Check this machine")),
+    machine.box,
+  ];
+}
+
+/** Look a tool up among the nix packages, and put the one chosen in the packages `slot` holds. */
+function findTool(slot) {
+  const input = h("input", { type: "search", "aria-label": "Name of the tool", placeholder: "Name of the tool, for example ripgrep", spellcheck: "false", autocapitalize: "off" });
+  const search = (word) => tools.ask({ what: "tool", word });
+  const names = (found) => h("div", { class: "results" }, found.map(({ name, summary }) => h("button", { type: "button", onclick: () => { input.value = name; search(name); } }, h("span", { class: "mono" }, name), h("small", {}, summary))));
+  const drawPackage = ({ name, versions, unread: why }, summary, system) => {
+    if (why) return [unread(`The versions of ${name} could not be read: ${why}`), h("button", { class: "button", type: "button", onclick: () => search(name) }, "Try again")];
+    if (!versions.length) return h("p", {}, h("code", {}, name), ` has no version built for this machine (${system}).`);
+    const source = `nix:${versions[0].attr}`;
+    const held = slot.get()?.[name];
+    const pin = h("code", {});
+    const choose = (version) => { pin.textContent = `"nix:${name}" = "${version}"`; };
+    choose(versions[0].version);
+    return [
+      h("div", {}, h("h2", {}, name), summary && h("p", { class: "help" }, summary)),
+      held === source
+        ? h("p", {}, "It is in the packages already.")
+        : [h("div", { class: "row" },
+          h("button", { class: "button primary", type: "button", onclick: () => {
+            slot.set({ ...(slot.get() ?? {}), [name]: source });
+            box.close();
+            drawPage();
+            toast(`${name} is added. Save to keep it.`);
+          } }, held === undefined ? "Add to the packages" : "Use it instead"),
+          held !== undefined && h("p", { class: "hint" }, "That name stands for ", h("code", {}, String(held)), " now.")),
+        h("p", { class: "hint" }, "The version you get is the one of the nixpkgs source in use. Adding it accepts its licence, free or not.")],
+      h("details", { class: "more" }, h("summary", {}, "To have one version exactly"),
+        h("div", { class: "row" }, h("select", { "aria-label": "Version", onchange: (e) => choose(e.target.value) }, versions.map(({ version }) => h("option", { value: version }, version)))),
+        h("p", { class: "hint" }, "Write this line under ", h("code", {}, "[tools]"), " in the ", h("code", {}, "mise.toml"), " of the project, in place of a package here:"),
+        h("p", {}, pin)),
+    ];
+  };
+  const tools = asker("tools", "Asking nixhub…", ({ matches, exact, system }) => {
+    if (!matches.length) return h("div", { class: "ask" }, h("p", {}, "Nothing by that name."));
+    const named = exact && matches.find(({ name }) => name === exact.name);
+    const others = matches.filter((found) => found !== named);
+    return [
+      exact && h("div", { class: "ask" }, drawPackage(exact, named?.summary, system)),
+      exact && others.length > 0 ? h("details", { class: "more others" }, h("summary", {}, `${count(others.length, "other")} by that name`), names(others)) : names(others),
+    ];
+  });
+  const box = h("dialog", { class: "finder-box tools-box", "aria-label": "Find a tool", onclose: () => { tools.drop(); box.remove(); }, onclick: (e) => { if (e.target === box) box.close(); } },
+    h("form", { onsubmit: (e) => { e.preventDefault(); search(input.value.trim()); } }, input, h("button", { class: "button" }, "Search")),
+    tools.box,
+    h("p", { class: "hint" }, "The name is sent to nixhub, an index of the nix packages, when you press Search."));
+  document.body.append(box);
+  box.showModal();
+}
+
+// ---------------------------------------------------------------- upgrading
+
+/** What was last chosen to be upgraded. */
+const chosen = { target: "all", app: undefined };
+
+async function drawUpgrade() {
+  const { run } = await call("rolling", {});
+  if (!run) return drawUpgradeForm();
+  // One that has ended does not stand in the way of an app the person comes for.
+  const another = route.app !== undefined && route.app !== run.of.app;
+  return run.came.state !== "under way" && another ? drawUpgradeForm() : drawRoll(run);
+}
+
+/** Run the upgrade `of` in the project `at`, and turn the page to how it goes. */
+async function upgrade(at, of) {
+  await call("roll", { project: at, ...of });
+  history.replaceState(null, "", "#/upgrade");
+  route = readRoute();
+  await drawPage();
+  listen();
+}
+
+async function drawUpgradeForm() {
+  const { targets, apps } = await call("upgrades", { project });
+  if (route.app !== undefined) chosen.app = route.app;
+  if (!apps.some(({ name }) => name === chosen.app)) chosen.app = undefined;
+
+  const whose = h("div", { class: "field" });
+  const which = h("div", { class: "field" });
+  const runs = h("div", {});
+  const failed = h("div", { role: "status" });
+  const go = h("button", { class: "button primary" }, "Upgrade");
+  const check = h("button", { class: "button", type: "button", onclick: () => submit(true) }, "Check what would move");
+
+  const drawRuns = () => {
+    const app = apps.find(({ name }) => name === chosen.app);
+    const target = targets.find(({ name }) => name === chosen.target);
+    const refused = app?.refused[target.name];
+    go.disabled = Boolean(refused);
+    check.disabled = Boolean(refused || target.uncheckable);
+    const words = ["sbx", "upgrade", target.name, ...(app ? ["--app", app.name] : [])];
+    runs.replaceChildren(...[
+      (!app || target.name !== "all") && h("p", { class: "hint" }, coded(`${target.about[0].toUpperCase()}${target.about.slice(1)}.`)),
+      (refused || target.uncheckable) && h("p", { class: "hint" }, coded(refused ?? `It cannot be checked: ${target.uncheckable}`)),
+      !refused && app?.installs && ["all", "provision"].includes(target.name) && h("p", { class: "hint" }, "Its install step runs again even when nothing moved, which downloads the app again."),
+      !refused && h("p", { class: "hint" }, "Runs ", h("code", {}, words.map(quoted).join(" "))),
+    ].filter(Boolean));
+  };
+  const drawWhich = () => {
+    const app = apps.find(({ name }) => name === chosen.app);
+    if (app?.refused[chosen.target]) chosen.target = "all";
+    const id = freshId();
+    which.replaceChildren(
+      h("div", { class: "field-head" }, h("label", { for: id }, "What to upgrade")),
+      h("select", { id, onchange: (e) => { chosen.target = e.target.value; drawRuns(); } }, targets.map(({ name }) =>
+        h("option", { value: name, selected: name === chosen.target, disabled: name !== "all" && Boolean(app?.refused[name]) }, name === "all" ? "Everything" : name))),
+      runs);
+    drawRuns();
+  };
+  const pick = (name) => { chosen.app = name; drawWhose(); drawWhich(); };
+  const drawWhose = () => {
+    const kind = (label, on, name) => h("button", { type: "button", "aria-pressed": String(on), onclick: () => { pick(name); $(`[aria-pressed="true"]`, whose).focus(); } }, label);
+    const app = chosen.app;
+    whose.replaceChildren(h("div", { class: "row" },
+      h("div", { class: "segments", role: "group", "aria-label": "Whose versions" }, kind("The project and its apps", !app, undefined), kind("One app", Boolean(app), app ?? (apps.find(({ refused }) => !refused.all) ?? apps[0]).name)),
+      app && h("select", { "aria-label": "App", onchange: (e) => pick(e.target.value) }, apps.map(({ name }) => h("option", { value: name, selected: name === app }, name)))));
+  };
+  const submit = async (checks) => {
+    go.disabled = check.disabled = true;
+    failed.replaceChildren();
+    try {
+      await upgrade(project, { target: chosen.target, app: chosen.app ?? null, check: checks });
+    } catch (error) {
+      drawRuns();
+      failed.replaceChildren(unread(error.message));
+    }
+  };
+  if (apps.length) drawWhose();
+  drawWhich();
+  return [
+    h("h1", {}, "Upgrades"),
+    h("p", { class: "lead" }, "Versions move only when you upgrade. What this project shares with your others moves for them too."),
+    overview.trust && overview.trust !== "trusted" && h("div", { class: "notice waits" },
+      h("p", {}, overview.trust === "changed" ? "This project's settings changed since you approved them: what they decide is left as it is until you approve them again." : "This project's settings wait for your approval: until then an upgrade leaves out most of what they ask for."),
+      h("a", { class: "button", href: "#/trust" }, "Review them")),
+    h("form", { onsubmit: (e) => { e.preventDefault(); submit(false); } },
+      h("div", { class: "fields" }, apps.length > 0 && whose, which),
+      h("div", { class: "row section-title" }, go, check),
+      h("p", { class: "hint" }, "A check installs nothing. Both ask every source again, and GitHub answers a limited number of requests an hour."),
+      failed),
+    h("p", { class: "hint section-title" }, "sbx itself is upgraded from a terminal, with ", h("code", {}, "sbx upgrade self"), "."),
+  ];
+}
+
+/** How a command run for the person goes, until they are done with it. `goes` tells, for a way it
+ * goes, its title and what follows it; `name` is the call that follows it, and `meanwhile` a line to
+ * read while it is under way. */
+function drawRun(name, run, goes, meanwhile) {
+  const { id, project: at, what } = run;
+  const box = lineBox("What it says", () => true, "Nothing yet. What it does shows here as it goes.");
+  const title = h("h1", {});
+  const tally = h("div", { class: "tally" });
+  const state = h("div", { class: "state", role: "status" });
+  const next = h("div", {});
+  let lost;
+  let drew;
+
+  const attempt = (act) => async (e) => {
+    const button = e.currentTarget;
+    button.disabled = true;
+    try {
+      await act();
+    } catch (error) {
+      lost = error.message;
+      box.tell();
+    }
+    button.disabled = false;
+  };
+  const parts = {
+    button: (label, act, kind = "") => h("button", { class: `button ${kind}`, type: "button", onclick: attempt(act) }, label),
+    over: (kind, words, ...buttons) => h("div", { class: `notice ${kind}` },
+      words.map((line) => h("p", {}, line)),
+      kind && run.warned.map((warning) => h("p", { class: "help" }, coded(warning))),
+      h("div", { class: "row" }, buttons)),
+    /** What stands under one that is under way, which `stops` says can be ended. */
+    going: (stops) => h("div", { class: "row" }, stops && parts.button("Stop it", () => call("interrupt", { id })), h("p", { class: "hint" }, "It goes on without this page.")),
+  };
+  box.tell = () => {
+    const { came, age } = run;
+    const [words, follows] = goes(came, run, parts);
+    title.textContent = words;
+    tally.replaceChildren(box.count(), came.state === "under way" ? h("p", { class: "hint" }, `For ${span(age)}.${meanwhile ? ` ${meanwhile}` : ""}`) : "");
+    say(state, unread(lost));
+    if (drew === came.state) return;
+    drew = came.state;
+    next.replaceChildren(follows());
+  };
+
+  followRun(name, id, box, (now) => {
+    run = now;
+    lost = undefined;
+    box.tell();
+    if (run.came.state === "under way") return false;
+    listen();
+    return true;
+  }, (why) => { lost = why; box.tell(); });
+
+  return h("section", { class: "activity" },
+    title,
+    h("p", { class: "lead" }, h("code", {}, what), " in ", h("code", {}, at)),
+    box.el, tally, state, next);
+}
+
+/** How an upgrade goes, or what a check of one finds. */
+function drawRoll(roll) {
+  const { id, project: at, of } = roll;
+  const goes = ({ state: how, code, why }, run, { button, over, going }) => {
+    const again = (label, check) => button(label, () => upgrade(at, { ...of, check }), "primary");
+    const done = button(of.check ? "Back" : "Done", () => leaveRun(id, "#/upgrade"));
+    if (how === "under way") return [of.check ? "Checking what would move" : "Upgrading", () => going(true)];
+    if (how === "stopped") return ["Stopped before its end", () => over("", of.check ? [] : ["What had moved by then stays moved, and an install cut short is left unfinished. Upgrade again for the rest."], again(of.check ? "Check again" : "Upgrade again", of.check), done)];
+    if (code === 0) return of.check
+      ? ["What an upgrade would move", () => over("", ["Nothing was changed. What moves is decided again when you upgrade."], again("Upgrade", false), done)]
+      : ["The upgrade is done", () => over(run.warned.length ? "waits" : "", ["The next session you start uses what moved."], done)];
+    if (code === 1) return of.check
+      ? ["A part could not be checked", () => over("bad", ["What it said tells which, and why."], again("Check again", true), done)]
+      : ["A part was not upgraded", () => over("bad", ["What it said tells which, and why. What the others moved stays moved."], again("Upgrade again", false), done)];
+    return [of.check ? "Nothing was checked" : "The upgrade did not end as it should", () => over("bad", [`What it said tells why (${why}).`], done)];
+  };
+  return drawRun("rolling", roll, goes, of.check ? "" : "What is installed inside a sandbox is told once that part has ended.");
+}
+
+// ---------------------------------------------------------------- what takes room, and freeing it
+
+/** A size as sbx prints one. */
+function size(bytes) {
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let unit = 0;
+  while (bytes >= 1024 && unit < units.length - 1) { bytes /= 1024; unit += 1; }
+  return `${unit ? bytes.toFixed(1) : bytes} ${units[unit]}`;
+}
+/** A size a part of which could not be read is a minimum. */
+const sizeRead = (bytes, unreadable) => `${unreadable ? "at least " : ""}${size(bytes)}`;
+
+/** The places of the data directory a person has a word for. */
+const PLACES = { "apps/": "Homes of your apps", "projects/": "Your projects", "store/": "Programs all projects share" };
+/** What is known of the project of a tree, by the state it was listed in. */
+const TREES = { live: "in use", dead: "project gone", markerless: "project unknown", unreadable: "project unknown", unknown: "may be in use" };
+/** How many of a list are shown before a person asks for the others. */
+const FIRST = 8;
+
+async function drawStorage() {
+  const { run } = await call("cleaning", {});
+  if (run) return drawCleaning(run);
+  const [place, measured] = await Promise.all([call("storage", {}), call("measured", {})]);
+  const { dir, free, volume, image, trim } = place;
+  const parts = { whole: h("div", {}), trees: h("div", {}), apps: h("div", {}) };
+  const draws = { whole: drawPlaces, trees: drawTrees, apps: drawHomes };
+  const known = {};
+  const status = h("div", { role: "status" });
+  const again = h("button", { class: "button", type: "button", onclick: () => measure(again) });
+  let following = false;
+
+  const take = ({ asking: measuring, made }) => {
+    for (const [name, now] of Object.entries(made)) {
+      const was = known[name];
+      if (was && same([was.told, was.unread, was.said], [now.told, now.unread, now.said])) continue;
+      known[name] = now;
+      parts[name].replaceChildren(...[
+        unread(now.unread),
+        now.told && draws[name](now.told, place),
+        now.told && now.said.length > 0 && h("div", { class: "notice waits" }, now.said.map((line) => h("p", {}, coded(line)))),
+      ].flat().filter(Boolean));
+    }
+    const ages = Object.values(made).map(({ age }) => age);
+    again.textContent = measuring ? "Stop measuring" : ages.length ? "Measure again" : "Measure what takes room";
+    again.dataset.measuring = measuring ?? "";
+    say(status, h("p", { class: "hint" }, measuring
+      ? `Measuring ${{ trees: "your projects", apps: "your apps", whole: "everything sbx keeps" }[measuring]}. It goes on without this page.`
+      : ages.length ? `Measured ${ago(Math.max(...ages))}.` : "Every file is read for it, which can take minutes when there is a lot."));
+    return !measuring;
+  };
+  const follow = () => {
+    if (following) return;
+    following = true;
+    keepAsking("measured", status, () => ({}), (now) => { following = !take(now); return !following; }, (why) => status.replaceChildren(unread(why)));
+  };
+  const measure = async (button) => {
+    button.disabled = true;
+    try {
+      await call(button.dataset.measuring ? "unmeasure" : "measure", { project });
+      take(await call("measured", {}));
+      follow();
+    } catch (error) {
+      status.replaceChildren(unread(error.message));
+    }
+    button.disabled = false;
+  };
+  if (!take(measured)) setTimeout(follow);
+
+  return [
+    h("h1", {}, "Storage"),
+    h("p", { class: "lead" }, "What sbx keeps on this machine for all your projects, and what of it can go."),
+    h("dl", { class: "facts wide" },
+      h("dt", {}, "Kept in"), h("dd", { class: "mono" }, dir),
+      volume && [h("dt", {}, "On the disk"), h("dd", {}, `${size(volume.host_bytes)}, in a volume that can grow to ${size(volume.capacity_bytes)}${volume.compression ? ` (compressed, ${volume.compression})` : ""}`),
+        h("dt", {}, "Volume"), h("dd", { class: "mono" }, image)],
+      free !== null && [h("dt", {}, "Free"), h("dd", {}, `${size(free)} on that disk`)]),
+    unread(place.unread),
+    trim && h("p", { class: "hint" }, `The volume holds ${size(volume.reclaimable_bytes)} on the disk that nothing in it uses any more. `, h("code", {}, trim), " in a terminal gives it back."),
+    h("div", { class: "row section-title" }, again), status,
+    parts.whole,
+    drawSweeps(),
+    parts.trees,
+    parts.apps,
+    h("p", { class: "hint section-title" }, "Where sbx keeps its data is changed from a terminal, with ", h("code", {}, "sbx storage"), "."),
+  ];
+}
+
+const ago = (seconds) => (seconds < 60 ? "just now" : `${span(seconds)} ago`);
+
+/** Rows of what each thing takes, next to one another: the longest bar is the largest. */
+function drawBars(rows) {
+  const most = Math.max(1, ...rows.map(({ bytes }) => bytes));
+  return h("ul", { class: "bars" }, rows.map(({ name, about, bytes }) => {
+    const bar = h("i", { "aria-hidden": "true" });
+    bar.style.setProperty("--part", `${(100 * bytes) / most}%`);
+    return h("li", {}, h("span", {}, h("b", {}, name), about && h("small", {}, about)), bar, h("span", { class: "size" }, size(bytes)));
+  }));
+}
+
+function drawPlaces({ bytes, subtrees, unreadable, shares_storage: shares }, { volume }) {
+  const large = subtrees.filter((of) => of.bytes >= bytes / 100);
+  const rest = subtrees.filter((of) => !large.includes(of));
+  const rows = large.map((of) => ({ name: PLACES[of.label] ?? of.label, about: PLACES[of.label] ? "" : of.purpose, bytes: of.bytes }));
+  if (rest.length) rows.push({ name: "Everything else", bytes: rest.reduce((sum, of) => sum + of.bytes, 0) });
+  return [
+    h("h2", { class: "section-title" }, "What takes room"),
+    drawBars(rows),
+    h("p", { class: "hint" }, `${sizeRead(bytes, unreadable)} in all.`,
+      volume ? " The volume compresses it and stores once what several files share, so it takes less on the disk." : shares !== false && " Files can share what they hold, so it may take less on the disk."),
+  ];
+}
+
+/** The first of `cards`, and a button for the others. */
+function firstOf(cards, one, many) {
+  const box = h("div", { class: "entries" }, cards.slice(0, FIRST));
+  const others = cards.slice(FIRST);
+  return [box, others.length > 0 && h("div", { class: "row more-of" }, h("button", { class: "button", type: "button", onclick: (e) => { e.currentTarget.parentElement.remove(); box.append(...others); others[0].querySelector("summary").focus(); } }, `Show ${count(others.length, `other ${one}`, `other ${many ?? `${one}s`}`)}`))];
+}
+
+function drawTrees(trees) {
+  if (!trees.length) return [h("h2", { class: "section-title" }, "Projects"), h("p", { class: "lead" }, "Nothing is kept for any project yet.")];
+  const sorted = trees.toSorted((a, b) => b.own_bytes - a.own_bytes);
+  const gone = sorted.filter((tree) => tree.state === "dead");
+  const named = (tree) => tree.project ?? `Tree ${tree.id}`;
+  const short = (tree) => named(tree).split("/").pop() || "/";
+  const remove = (of) => async (e) => {
+    const [first] = of;
+    const lost = "What a sandbox there kept in its home goes for good, the history and the logins of its apps included.";
+    const text = first.state === "dead"
+      ? `${of.map(named).join(", ")}: ${of.length === 1 ? "this folder is" : "these folders are"} not there any more. If ${of.length === 1 ? "it is" : "one is"} on a disk that is only unplugged, keep it. ${lost}`
+      : first.project
+        ? `The folder ${named(first)} is not touched. ${lost} The rest is set up again when you next start a session there, which may download it.`
+        : `sbx does not know which project it was made for. ${lost}`;
+    await cleanAsked(e.currentTarget, of.length === 1 ? `Remove what sbx keeps for ${short(first)}?` : `Remove what sbx keeps for ${of.length} projects?`, text, "Remove it",
+      { what: "trees", trees: of.map(({ id, state }) => ({ id, state })) });
+  };
+  const button = (label, of) => h("button", { class: "button danger", type: "button", onclick: remove(of) }, label);
+  const about = (tree) => [tree.project === project ? "this project" : TREES[tree.state], tree.project].filter(Boolean).join(", ");
+  const card = (tree) => h("details", { class: "entry" },
+    h("summary", {}, h("b", {}, short(tree)), h("span", { class: "about" }, about(tree)), h("span", { class: "size" }, sizeRead(tree.own_bytes, tree.unreadable))),
+    h("div", { class: "inside" },
+      h("dl", { class: "facts" },
+        tree.project && [h("dt", {}, "Folder"), h("dd", { class: "mono" }, tree.project)],
+        h("dt", {}, "Last used"), h("dd", {}, tree.last_used),
+        h("dt", {}, "Holds"), h("dd", {}, tree.bytes > tree.own_bytes ? `${size(tree.bytes)}, of which ${size(tree.own_bytes)} is its own` : size(tree.bytes)),
+        h("dt", {}, "Tree"), h("dd", { class: "mono" }, tree.id)),
+      tree.state === "live" ? h("p", { class: "help" }, "A session is using it. Stop the session to remove this.")
+        : tree.project === project ? h("p", { class: "help" }, "This page is on this project. Open another one to remove what is kept for this one.")
+          : h("div", { class: "row end" }, button("Remove what is kept for it", [tree]))));
+  return [
+    h("h2", { class: "section-title" }, "Projects"),
+    h("p", { class: "help" }, "What sbx keeps for each project, outside its folder: its programs, and what its sandboxes have in their home. The size is what the project does not share."),
+    ...firstOf(sorted.map(card), "project"),
+    gone.length > 1 && h("div", { class: "row more-of" }, button(`Remove the ${gone.length} whose project is gone`, gone)),
+  ];
+}
+
+function drawHomes({ apps, total_bytes: total }) {
+  const homes = apps.filter((app) => app.home_bytes !== null).toSorted((a, b) => b.home_bytes - a.home_bytes);
+  if (!homes.length) return [h("h2", { class: "section-title" }, "Apps"), h("p", { class: "lead" }, "No app has a home yet.")];
+  const card = (app) => h("details", { class: "entry" },
+    h("summary", {}, h("b", {}, app.name), h("span", { class: "about" }, !app.profile && "not in your apps"), h("span", { class: "size" }, sizeRead(app.home_bytes, app.unreadable))),
+    h("div", { class: "inside" },
+      h("p", { class: "help" }, `Kept in: ${app.home_locations}.`),
+      h("p", { class: "help" }, "What each part of it takes is told by ", h("code", {}, `sbx app show ${quoted(app.name)}`), "."),
+      h("div", { class: "row end" },
+        check("Check for unused tools", { what: "tools", app: app.name }),
+        check("Empty its home…", { what: "home", app: app.name }))));
+  return [
+    h("h2", { class: "section-title" }, "Apps"),
+    h("p", { class: "help" }, `The home of each app holds its tools, its settings and its logins: ${size(total)} in all.`),
+    ...firstOf(homes.map(card), "app"),
+    h("div", { class: "row more-of" }, check("Check every app for unused tools", { what: "tools", app: null })),
+    h("p", { class: "hint" }, "A tool is unused when neither this project nor the settings of every project ask for it. One that another project alone asks for counts as unused, and is installed again there when it is needed."),
+  ];
+}
+
+/** What a store holds that nothing uses, and what it holds twice. */
+function drawSweeps() {
+  let all = false;
+  const about = h("div", {});
+  const segment = (label, on) => h("button", { type: "button", "aria-pressed": String(all === on), onclick: (e) => { all = on; for (const other of e.currentTarget.parentElement.children) other.setAttribute("aria-pressed", String(other === e.currentTarget)); draw(); } }, label);
+  const draw = () => about.replaceChildren(
+    h("p", { class: "help" }, all ? "Also the programs all projects share, the images nothing names any more, and the files sessions left behind when they were cut short." : "The programs of this project that its settings no longer ask for, and the builds a newer one replaced."),
+    h("div", { class: "row" }, check("Check what can go", { what: "unused", all }),
+      h("button", { class: "button", type: "button", onclick: (e) => cleanAsked(e.currentTarget, "Merge identical files?", "Files that hold the same thing are replaced by one copy with several names. Nothing is lost, and it cannot be taken back.", "Merge them", { what: "copies", all }) }, "Merge identical files")),
+    h("p", { class: "hint" }, "A check only tells what can go. It gets this project ready first, as starting a session does, which may download."));
+  draw();
+  return [
+    h("h2", { class: "section-title" }, "What nothing uses any more"),
+    h("div", { class: "segments choice", role: "group", "aria-label": "Where to look" }, segment("In this project", false), segment("Everywhere", true)),
+    about,
+  ];
+}
+
+/** Run the cleaning `of` in the project `at`, and turn the page to how it goes. */
+async function clean(at, check, of) {
+  await call("clean", { project: at, check, of });
+  history.replaceState(null, "", "#/storage");
+  route = readRoute();
+  await drawPage();
+  listen();
+}
+
+/** A button that looks at what a cleaning would take. */
+function check(label, of) {
+  return h("button", { class: "button", type: "button", onclick: async (e) => {
+    const button = e.currentTarget;
+    button.disabled = true;
+    try {
+      await clean(project, true, of);
+    } catch (error) {
+      button.disabled = false;
+      inform("It was not checked", [coded(error.message)]);
+    }
+  } }, label);
+}
+
+/** Run the cleaning `of` once the person agrees to it. */
+async function cleanAsked(button, title, text, yes, of) {
+  if (!(await ask(title, text, yes))) return;
+  button.disabled = true;
+  try {
+    await clean(project, false, of);
+  } catch (error) {
+    button.disabled = false;
+    inform("Nothing was removed", [coded(error.message)]);
+  }
+}
+
+/** What is said of each cleaning: while it is looked for, what a check found, what it takes when it
+ * is not a check, and what is asked before that. */
+const CLEANINGS = {
+  unused: { looks: "Looking for what nothing uses", found: "What nothing uses any more", goes: "Freeing room", yes: "Remove it", title: "Remove what nothing uses?", loses: "It cannot be taken back. What turns out to be needed is downloaded or built again." },
+  copies: { goes: "Merging identical files" },
+  trees: { goes: "Removing what is kept for projects" },
+  tools: { looks: "Looking for unused tools", found: "Tools nothing asks for", goes: "Removing unused tools", yes: "Remove them", title: "Remove the tools nothing asks for?", loses: "It cannot be taken back. A tool that turns out to be needed is installed again." },
+  home: { looks: "Looking at what its home holds", found: "What its home holds", goes: "Emptying its home", yes: "Empty it", title: "Empty its home?", loses: "Its settings, its history and its logins go for good, in every project. The file that describes the app is not touched." },
+};
+
+/** How a cleaning goes, or what a check of one finds. */
+function drawCleaning(cleaning) {
+  const { id, project: at, of: { check: checks, of } } = cleaning;
+  const say = CLEANINGS[of.what];
+  const goes = ({ state: how, code, why }, run, { button, over, going }) => {
+    const done = button(checks ? "Back" : "Done", async () => {
+      // What it freed is known once it is measured again, which is left to the person when nothing was.
+      const measured = !checks && (await call("measured", {}).catch(() => undefined));
+      if (measured && Object.keys(measured.made).length) await call("measure", { project }).catch(() => {});
+      await leaveRun(id, "#/storage");
+    });
+    const again = button("Check again", () => clean(at, true, of));
+    const apply = button(`${say.yes}…`, async () => {
+      if (await ask(of.app ? `${of.app}: ${say.title.toLowerCase()}` : say.title, say.loses, say.yes)) await clean(at, false, of);
+    }, "danger");
+    if (how === "under way") return [checks ? say.looks : say.goes, () => going(checks)];
+    if (how === "stopped") return ["Stopped before its end", () => over("", ["None of what it found is gone."], again, done)];
+    if (checks && code === 0) return [say.found, () => over("", ["What it said tells what can go, and what would be left alone. None of it is gone yet, and it is worked out again when you remove it."], apply, done)];
+    // What stopped the look at one store or one home would stop its removal; among all the apps, the
+    // others can still go.
+    if (checks) return ["Not everything could be looked at", () => over("bad", [`What it said tells what, and why (${why}).`], again, of.what === "tools" && !of.app && apply, done)];
+    if (code === 0) return ["The cleaning has ended", () => over(run.warned.length ? "waits" : "", ["What it said tells what was freed, and what was left alone."], done)];
+    return ["A part was left as it was", () => over("bad", [`What it said tells which, and why (${why}).`], done)];
+  };
+  return drawRun("cleaning", cleaning, goes);
+}
+
+// ---------------------------------------------------------------- plugins, and the stores they come from
+
+/** What a plugin of each kind is for, in a few words. */
+const PLUGIN_KINDS = { resolver: ({ scheme }) => `reads ${scheme}:// credentials`, broker: () => "stands in front of a service", signer: () => "signs requests" };
+/** What is wrong with a plugin whose files are not as they were installed. */
+const PLUGIN_CHANGED = { modified: "changed since it was installed", unreadable: "its files cannot be read" };
+/** What was last typed to add a store or a plugin, kept so that what failed is corrected and not typed again. */
+const adding = { from: "store", name: "", url: "", key: "", dir: "" };
+
+/** Run the plugin verb `of` from the project `at`, and turn the page to how it goes. */
+async function act(at, of) {
+  await call("act", { project: at, of });
+  history.replaceState(null, "", "#/plugins");
+  route = readRoute();
+  await drawPage();
+  listen();
+}
+
+/** A button that runs the plugin verb `of`, once the person agrees when there is something to `lose`. */
+function acts(label, of, lose, kind = "") {
+  return h("button", { class: `button ${kind}`, type: "button", onclick: async (e) => {
+    const button = e.currentTarget;
+    if (lose && !(await ask(lose.title, lose.text, lose.yes))) return;
+    button.disabled = true;
+    try {
+      await act(project, of);
+    } catch (error) {
+      button.disabled = false;
+      inform("Nothing was done", [coded(error.message)]);
+    }
+  } }, label);
+}
+
+const removes = (plugin) => acts("Remove…", { what: "remove", plugin }, { title: `Remove ${plugin}?`, text: "Its files go for good, with all it kept: a login it holds is lost. A setting that names it stops working.", yes: "Remove it" }, "danger");
+
+async function drawPlugins() {
+  const { run } = await call("acting", {});
+  if (run) return drawAct(run);
+  const { dir, installed, stores } = await call("plugins", { project });
+  const said = [...new Set([...(installed.told?.warnings ?? []), ...(installed.told ? installed.said : []), ...(stores.told ? stores.said : [])])];
+  const settings = h("a", { href: linkTo({ kind: "global" }, "plugins") }, "Plugin settings");
+  return [
+    h("h1", {}, "Plugins"),
+    h("p", { class: "lead" }, "Programs that work beside sbx, outside the sandboxes: they read a credential where you keep it, stand in front of a service of this machine, or sign requests."),
+    h("dl", { class: "facts wide" }, h("dt", {}, "Kept in"), h("dd", { class: "mono" }, dir)),
+    said.length > 0 && h("div", { class: "notice waits" }, said.map((line) => h("p", {}, coded(line)))),
+    unread(installed.unread),
+    installed.told && drawInstalled(installed.told, stores.told?.stores ?? []),
+    h("p", { class: "hint" }, "A plugin runs only once a setting names it. What each is given is in ", settings, "."),
+    h("h2", { class: "section-title" }, "Stores"),
+    h("p", { class: "help" }, "A store lists plugins and signs what it lists. sbx installs from it only what that signature covers."),
+    unread(stores.unread),
+    stores.told && drawStores(stores.told.stores),
+    drawAdding(),
+  ];
+}
+
+function drawInstalled({ resolvers, brokers, signers, conflicts, name_conflicts: names }, stores) {
+  const listed = (plugin) => plugin.origin.kind === "store" && stores.find(({ name }) => name === plugin.origin.store)?.plugins.find(({ name }) => name === plugin.dir);
+  const other = (plugin) => { const entry = listed(plugin); return entry && entry.state === "other-build" && entry; };
+  const all = [["resolver", resolvers], ["broker", brokers], ["signer", signers]].flatMap(([kind, plugins]) => plugins.map((plugin) => ({ kind, ...plugin })));
+  const moved = all.filter(other);
+  const card = (plugin) => {
+    const entry = other(plugin);
+    const wrong = [!plugin.healthy && "cannot run", PLUGIN_CHANGED[plugin.integrity]].filter(Boolean);
+    const inside = h("div", { class: "inside" });
+    const read = async (e) => {
+      if (!e.currentTarget.open) {
+        // What could not be read is asked again when the card opens next.
+        if (inside.dataset.failed) inside.replaceChildren();
+        return;
+      }
+      if (inside.childElementCount) return;
+      delete inside.dataset.failed;
+      inside.append(h("p", { class: "help" }, "Reading what it may reach."));
+      try {
+        const { told: about, unread: why, said } = await call("plugin", { project, key: plugin.scheme ?? plugin.name });
+        if (why) inside.dataset.failed = "true";
+        inside.replaceChildren(...[why ? unread(why) : drawDetail(plugin, about, said), h("div", { class: "row end" }, entry && takes(entry, { what: "upgrade", plugin: plugin.dir }), removes(plugin.dir))].flat(Infinity).filter(Boolean));
+      } catch (error) {
+        inside.dataset.failed = "true";
+        inside.replaceChildren(unread(error.message));
+      }
+    };
+    return h("details", { class: "entry", ontoggle: read },
+      h("summary", {}, h("b", {}, plugin.name), h("span", { class: `about${wrong.length ? " bad" : ""}` }, wrong.join(", ") || entry?.why || PLUGIN_KINDS[plugin.kind](plugin))), inside);
+  };
+  const contested = (what, plugins) => h("div", { class: "notice bad" },
+    h("p", {}, `${plugins.length} plugins claim `, h("code", {}, what), ". None of them is used until one is left."),
+    h("ul", { class: "offers" }, plugins.map((plugin) => h("li", {}, h("b", {}, plugin), removes(plugin)))));
+  return [
+    h("h2", { class: "section-title" }, "Installed"),
+    ...conflicts.map(({ scheme, plugins }) => contested(`${scheme}://`, plugins)),
+    ...names.map(({ name, plugins }) => contested(name, plugins)),
+    all.length ? h("div", { class: "entries" }, all.map(card)) : h("p", { class: "lead" }, `No plugin is installed yet. ${stores.length ? "Install one a store below lists." : "Add a store below, then install one it lists."}`),
+    moved.length > 1 && h("div", { class: "row more-of" }, acts(`Take the version the store lists for all ${moved.length}`, { what: "upgrade", plugin: null }, { title: `Change ${moved.length} plugins?`, text: "Each becomes the version its store lists, which can be an earlier one. What it kept stays.", yes: "Change them" })),
+  ];
+}
+
+const takes = ({ version }, of) => acts(version ? `Take v${version}` : "Take the store's version", of, undefined, "primary");
+
+/** All that a plugin declares, in the words of the person who lets it in. */
+function drawDetail(plugin, about, said) {
+  const { grant, broker, signer } = about;
+  const names = (words) => words.map((word, i) => [i > 0 && ", ", h("code", {}, word)]);
+  const row = (label, value) => value && [h("dt", {}, label), h("dd", {}, value)];
+  const some = (label, words) => words.length > 0 && row(label, names(words));
+  const from = { local: () => (about.origin.path ? h("code", {}, about.origin.path) : "A folder of this machine"), store: () => ["The store ", h("b", {}, about.origin.store), about.origin.url && [", ", h("code", {}, about.origin.url)]], unknown: () => "Not known: it was put there by hand" }[about.origin.kind]();
+  return [
+    about.description && h("p", {}, about.description),
+    PLUGIN_CHANGED[about.integrity] && h("div", { class: "notice bad" }, h("p", {}, about.integrity === "modified" ? "Its files are not the ones that were installed. Unless you changed them yourself, remove it and install it again." : "Its files cannot all be read, so nothing tells whether they are the ones that were installed.")),
+    !about.healthy && h("div", { class: "notice bad" }, h("p", {}, "Its program cannot run as it is. ", h("code", {}, `sbx plugins info ${quoted(plugin.scheme ?? plugin.name)}`), " tells why.")),
+    said.length > 0 && h("div", { class: "notice waits" }, said.map((line) => h("p", {}, coded(line)))),
+    h("dl", { class: "facts reach" },
+      row("Version", about.version), row("From", from),
+      plugin.dir !== plugin.name && row("Folder", h("code", {}, plugin.dir)),
+      about.integrity === "unrecorded" && row("Files", "Nothing was kept to compare them with")),
+    h("h3", {}, "What it may reach"),
+    h("dl", { class: "facts reach" },
+      row("Network", grant.network ? "Yes" : "No"),
+      some("Programs it runs", grant.programs), some("Files it reads", grant.allow_paths), some("Hidden in them", grant.mask_paths),
+      some("Variables it reads", grant.allow_env), some("Files named by", grant.allow_env_paths), some("Goes through", grant.brokers),
+      grant.state && row("Keeps files in", grant.state_dir ? h("code", {}, grant.state_dir) : "No place could be given to it")),
+    broker && [h("h3", {}, "The service it stands in front of"), h("dl", { class: "facts reach" },
+      row("Service", broker.bound ? h("code", {}, broker.bound.socket) : broker.bound_known ? "None: no setting names it, so it is not in use" : "Not known: the settings could not be read"),
+      broker.bound && row("Allows", broker.bound.allow.length ? names(broker.bound.allow) : "What it decides with an empty list"),
+      row("Answers", broker.inspect_replies ? "It rules on them too" : "They pass without it seeing them"),
+      row("Credential", broker.uses_secret ? "It may be handed a stand-in for one, never the credential" : "It is never handed one"))],
+    signer && [h("h3", {}, "What it signs"), h("dl", { class: "facts reach" },
+      row("Sets", names(signer.sets_headers)),
+      row("Sees", ["The method, the host and the address of a request", signer.sees_headers.length > 0 && [", and ", names(signer.sees_headers)], signer.body_digest && `, and the ${signer.body_digest} digest of its body`]),
+      row("Credential", signer.reads_secret ? "It is handed the credential itself" : "It is handed a stand-in, never the credential"))],
+  ];
+}
+
+function drawStores(stores) {
+  if (!stores.length) return h("p", { class: "lead" }, "No store is configured.");
+  const offer = (store) => (entry) => h("li", {},
+    h("div", {}, h("b", {}, entry.name), " ", h("small", {}, [PLUGIN_KINDS[entry.kind](entry), entry.version && `v${entry.version}`].filter(Boolean).join(", ")), entry.description && h("p", { class: "help" }, entry.description),
+      entry.why && h("p", { class: `hint${["disabled", "contested"].includes(entry.state) ? " bad" : ""}` }, entry.state === "disabled" ? `Installed and not used: ${entry.why}` : entry.why)),
+    entry.state === "free" ? acts("Install", { what: "take", store: store.name, plugin: entry.name })
+      : entry.state === "other-build" ? takes(entry, { what: "upgrade", plugin: entry.name })
+        : entry.state === "installed" && h("span", { class: "hint" }, "Installed"));
+  const card = (store) => h("details", { class: "entry", open: stores.length === 1 },
+    h("summary", {}, h("b", {}, store.name), h("span", { class: "about" }, [count(store.plugins.length, "plugin"), store.key_unconfirmed && "key not confirmed"].filter(Boolean).join(", "))),
+    h("div", { class: "inside" },
+      h("dl", { class: "facts" }, h("dt", {}, "Address"), h("dd", { class: "mono" }, store.url), store.locked_rev !== null && [h("dt", {}, "Revision"), h("dd", {}, store.locked_rev)], h("dt", {}, "Key"), h("dd", { class: "mono" }, store.key)),
+      store.key_unconfirmed && drawConfirm(store),
+      store.catalogue_readable ? h("ul", { class: "offers" }, store.plugins.map(offer(store))) : unread("What it lists could not be read. Look for new versions to fetch it again."),
+      h("div", { class: "row end" }, acts("Look for new versions", { what: "update-store", store: store.name }),
+        acts("Remove the store…", { what: "remove-store", store: store.name }, { title: `Remove the store ${store.name}?`, text: "What was installed from it stays, and has no new versions until the store is added again.", yes: "Remove it" }, "danger"))));
+  return h("div", { class: "entries" }, stores.map(card));
+}
+
+/** A text field of a form, with what is typed in it kept in `at`. */
+function typed(at, name, label, help, props) {
+  const id = freshId();
+  return h("div", { class: "field" }, h("div", { class: "field-head" }, h("label", { for: id }, label)), h("p", { class: "help" }, help),
+    h("input", { id, class: "mono", type: "text", autocomplete: "off", autocapitalize: "off", spellcheck: "false", value: at[name], ...props, oninput: (e) => { at[name] = e.target.value; props?.oninput?.(); } }));
+}
+
+/** A form that runs the plugin verb `of()` gives, and says beside itself why it could not. */
+function actForm(fields, go, of) {
+  const failed = h("div", { role: "status" });
+  return h("form", { class: "fields", onsubmit: async (e) => {
+    e.preventDefault();
+    go.disabled = true;
+    try {
+      await act(project, of());
+    } catch (error) {
+      go.disabled = false;
+      failed.replaceChildren(unread(error.message));
+    }
+  } }, fields, failed, h("div", { class: "row" }, go));
+}
+
+/** Where the key of a store trusted by the one it ships is confirmed: that key is not offered as the answer. */
+function drawConfirm(store) {
+  const given = { key: "" };
+  return h("div", { class: "notice waits" }, h("p", {}, "Nothing outside this store confirms its key. Get it from its author, or from a page the store does not control, and enter it here to compare the two."),
+    actForm([typed(given, "key", "The key you obtained", "64 characters, from anywhere but this page.")], h("button", { class: "button" }, "Compare"), () => ({ what: "confirm-key", store: store.name, key: given.key })));
+}
+
+function drawAdding() {
+  const box = h("div", {});
+  const segment = (label, from) => h("button", { type: "button", "aria-pressed": String(adding.from === from), onclick: () => { adding.from = from; draw(); $(`[aria-pressed="true"]`, box).focus(); } }, label);
+  const draw = () => {
+    const store = adding.from === "store";
+    const go = h("button", { class: "button primary" }, store ? "" : "Install it");
+    const word = () => { go.textContent = adding.key.trim() ? "Add the store" : "Look at its key"; };
+    if (store) word();
+    box.replaceChildren(
+      h("div", { class: "segments choice", role: "group", "aria-label": "Where from" }, segment("A store", "store"), segment("A plugin in a folder", "folder")),
+      store
+        ? actForm([
+          typed(adding, "name", "Name", "What you call it here: letters, digits, dots, dashes.", { placeholder: "team" }),
+          typed(adding, "url", "Address", "The git repository it is published in.", { placeholder: "https://example.org/plugins.git" }),
+          typed(adding, "key", "Key", "64 characters, given by its author. Leave it empty to see the key the store ships, and decide then.", { oninput: word }),
+        ], go, () => ({ what: "add-store", name: adding.name.trim(), url: adding.url.trim(), key: adding.key.trim() || null, shipped: false }))
+        : actForm([
+          typed(adding, "dir", "Folder", "Its full path. It holds a plugin.toml. No signature covers it: install what you wrote, or read.", { placeholder: "/path/to/the/plugin" }),
+        ], go, () => ({ what: "install", dir: adding.dir.trim() })));
+  };
+  draw();
+  return [h("h2", { class: "section-title" }, "Add"), box];
+}
+
+/** What is said of each plugin verb: while it runs, once it is done, and when it did not end well. */
+const ACTS = {
+  install: { goes: "Installing it", done: "It is installed", then: "Open it below to read what it may reach. It runs once a setting names it.", failed: "It did not all go through", why: "What it said tells why. One installed without a program it needs is listed all the same." },
+  remove: { goes: "Removing it", done: "It is removed", failed: "It was not removed" },
+  upgrade: { goes: "Taking the version its store lists", done: "It is done", then: "The next session you start uses what changed.", failed: "A part was left as it was" },
+  "add-store": { goes: "Fetching the store", done: "The store is added", then: "Install what it lists from its card.", failed: "The store was not added" },
+  "update-store": { goes: "Looking for new versions", done: "The store is up to date", then: "What it lists now is on its card, beside what is installed.", failed: "The store was not updated", why: "What it said tells why. What was known of it is kept." },
+  "confirm-key": { goes: "Comparing the keys", done: "The key is confirmed", failed: "The key is not confirmed", why: "What it said tells why. When the two keys differ, one of them is not the author's: find out which before you install anything more." },
+  "remove-store": { goes: "Removing the store", done: "The store is removed", failed: "The store was not removed" },
+};
+ACTS.take = ACTS.install;
+
+/** How a plugin verb goes. */
+function drawAct(acting) {
+  const { id, project: at, of } = acting;
+  const say = ACTS[of.what];
+  const looks = of.what === "add-store" && !of.key && !of.shipped;
+  const goes = ({ state: how, code, why }, run, { button, over, going }) => {
+    const done = button(code === 0 ? "Done" : "Back", async () => {
+      if (code === 0 && of.what === "add-store") Object.assign(adding, { name: "", url: "", key: "" });
+      if (code === 0 && of.what === "install") adding.dir = "";
+      await leaveRun(id, "#/plugins");
+    });
+    if (how === "under way") return [looks ? "Asking the store for its key" : say.goes, () => going(false)];
+    if (looks) {
+      // The command shows the key and configures nothing, which is a refusal, as is a store it cannot reach.
+      const trust = button("Trust the key it ships…", async () => {
+        if (await ask("Trust the key this store ships?", "Nothing outside the store confirms it: whoever holds that address could have you install their plugins. Once it is trusted, a store that comes with another key is refused, and you can still confirm it later.", "Trust it")) await act(at, { ...of, shipped: true });
+      }, "danger");
+      return ["The store is not added yet", () => over("", ["What it said tells the key the store ships, or why it could not be read. Compare that key with the one its author gives elsewhere, then go back and enter the one you obtained."], done, trust)];
+    }
+    if (code === 0) return [say.done, () => over(run.warned.length ? "waits" : "", say.then ? [say.then] : [], done)];
+    return [say.failed, () => over("bad", [`${say.why ?? "What it said tells why."} (${why})`], done)];
+  };
+  return drawRun("acting", acting, goes, ["add-store", "update-store"].includes(of.what) && "A store that does not answer is given up after five minutes.");
+}
+
+// ---------------------------------------------------------------- finding, choosing, telling
+
+let index;
+function settingsIndex() {
+  if (index) return index;
+  index = [];
+  const seen = new Set();
+  const walk = (type, path, section, home) => {
+    for (const field of catalogue.types[type].fields) {
+      const at = [...path, field.key];
+      const where = path.length ? section : catalogue.sections.find((candidate) => candidate.fields.includes(field.key));
+      const key = at.join(".");
+      const elsewhere = { app: home !== "RawApp", base: home !== "RawConfig" }[field.in];
+      if (field.key === "*" || !where || elsewhere || seen.has(`${home}${key}`)) continue;
+      seen.add(`${home}${key}`);
+      index.push({ label: field.label, path: key, section: where, home, only: field.only, words: `${field.label} ${field.help ?? ""} ${key} ${where.title} ${(field.options ?? []).map((option) => option.label).join(" ")}`.toLowerCase() });
+      if (field.kind === "table") walk(field.type, at, where, home);
+    }
+  };
+  walk("RawConfig", [], null, "RawConfig");
+  walk("RawApp", [], null, "RawApp");
+  walk("RawBundle", [], null, "RawBundle");
+  return index;
+}
+
+function find() {
+  const scope = route.scope ?? { kind: "project" };
+  const type = placeOf(scope).type;
+  const home = type === "RawGroupFile" ? "RawConfig" : type;
+  const input = h("input", { type: "search", "aria-label": "Find a setting, an app or a bundle", placeholder: "Find a setting, an app or a bundle", role: "combobox", "aria-expanded": "true", "aria-autocomplete": "list", "aria-controls": "found" });
+  const results = h("div", { class: "results", id: "found", role: "listbox", "aria-label": "What is found" });
+  const none = h("p", { class: "ask", role: "status" });
+  const box = h("dialog", { class: "finder-box", "aria-label": "Find a setting", onclose: () => box.remove(), onclick: (e) => { if (e.target === box) box.close(); } }, input, results, none);
+  const go = (href) => { box.close(); if (location.hash === href) drawPage(); else location.hash = href; };
+  const target = type === "RawGroupFile" ? { kind: "project" } : scope;
+  let at = 0;
+  const draw = () => {
+    const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
+    const fits = (text) => words.every((word) => text.includes(word));
+    const settings = settingsIndex().filter((entry) => entry.home === home && fits(entry.words) && (!entry.only || entry.only === target.kind));
+    const near = (entry) => entry.label.toLowerCase().startsWith(words[0]) || entry.path.split(".").pop().split("_").includes(words[0]);
+    const first = (entry) => (words.length && near(entry) ? 0 : 1);
+    settings.sort((a, b) => first(a) - first(b));
+    const named = words.length ? Object.entries(LIBRARY).flatMap(([kind, library]) => library.names().filter((name) => fits(`${name} ${library.one}`)).map((name) => ({ label: name, about: library.one, href: linkTo(kind === "app" ? scopeOfApp(name) : { kind, name }, null) }))) : [];
+    const all = [...named.slice(0, 6), ...settings.map((entry) => ({ label: entry.label, about: entry.section.title, href: `${linkTo(target, entry.section.id)}/${enc(entry.path)}` })), ...named.slice(6)].slice(0, 40);
+    at = Math.min(at, Math.max(all.length - 1, 0));
+    // The keyboard stays in the field, which says what it is on.
+    results.replaceChildren(...all.map((entry, i) => h("button", { type: "button", role: "option", id: `found-${i}`, tabindex: -1, "aria-selected": String(i === at), onclick: () => go(entry.href) }, h("span", {}, entry.label), h("small", {}, entry.about))));
+    results.hidden = !all.length;
+    none.textContent = all.length ? "" : "Nothing by that name.";
+    if (all.length) input.setAttribute("aria-activedescendant", `found-${at}`);
+    else input.removeAttribute("aria-activedescendant");
+    results.children[at]?.scrollIntoView({ block: "nearest" });
+  };
+  input.addEventListener("input", () => { at = 0; draw(); });
+  input.addEventListener("keydown", (e) => {
+    const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+    if (step) { e.preventDefault(); at = Math.max(0, Math.min(results.children.length - 1, at + step)); draw(); }
+    if (e.key === "Enter") { e.preventDefault(); results.children[at]?.click(); }
+  });
+  document.body.append(box);
+  draw();
+  box.showModal();
+}
+
+/** Turn the page to the project at `path`: whether it did, the person having a say where a change is unsaved. */
+async function openProject(path) {
+  if (path === project) return true;
+  const waiting = [...drafts.values()].filter((draft) => draft.touched && draft.target.kind === "project");
+  if (waiting.length && !(await ask("Leave without saving?", "The changes to this project's file are not saved.", "Leave"))) return false;
+  const next = await call("overview", { project: path });
+  overview = next;
+  project = next.project;
+  sessionStorage.setItem("sbx-project", project);
+  drafts.delete("project/");
+  drawFrame();
+  await drawRoute();
+  return true;
+}
+
+function chooseProject() {
+  const input = h("input", { class: "mono", "aria-label": "Folder of the project", placeholder: "/path/to/a/project", spellcheck: "false", value: "" });
+  const results = h("div", { class: "results" });
+  const said = h("p", { class: "hint", role: "status", hidden: true });
+  // A part of a name stands for the first of what it leaves in the list.
+  const named = () => { const text = input.value.trim(); return text && !text.startsWith("/") ? results.firstChild?.dataset.path ?? text : text; };
+  const box = h("dialog", { class: "finder-box", "aria-label": "Open a project", onclose: () => box.remove(), onclick: (e) => { if (e.target === box) box.close(); } },
+    h("form", { onsubmit: (e) => { e.preventDefault(); go(named()); } }, input), results, h("div", { class: "ask" }, said, h("p", { class: "help" }, "A folder not listed is opened by its full path.")));
+  const go = async (path) => {
+    if (!path) return;
+    try {
+      if (await openProject(path)) box.close();
+    } catch (e) {
+      said.textContent = e.message;
+      said.hidden = false;
+    }
+  };
+  const draw = () => results.replaceChildren(...overview.projects.filter((path) => path.toLowerCase().includes(input.value.trim().toLowerCase())).map((path) =>
+    h("button", { type: "button", "data-path": path, "aria-current": path === project ? "true" : null, onclick: () => go(path) }, h("span", { class: "mono" }, path), path === project && h("small", {}, "open"))));
+  input.addEventListener("input", draw);
+  document.body.append(box);
+  draw();
+  box.showModal();
+}
+
+function ask(title, text, yes) {
+  return new Promise((answer) => {
+    const id = freshId();
+    const box = h("dialog", { "aria-labelledby": id, onclose: () => { box.remove(); answer(box.returnValue === "yes"); } },
+      h("form", { class: "ask", method: "dialog" }, h("h2", { id }, title), [text].flat().map((line) => h("p", {}, line)),
+        h("div", { class: "row" }, h("button", { class: "button", value: "no", autofocus: true }, "Cancel"), h("button", { class: "button danger", value: "yes" }, yes))));
+    document.body.append(box);
+    box.showModal();
+  });
+}
+function inform(title, lines) {
+  const id = freshId();
+  const box = h("dialog", { "aria-labelledby": id, onclose: () => box.remove() },
+    h("form", { class: "ask", method: "dialog" }, h("h2", { id }, title), h("ul", {}, lines.map((line) => h("li", {}, line))), h("div", { class: "row" }, h("button", { class: "button" }, "Close"))));
+  document.body.append(box);
+  box.showModal();
+}
+/** Tell what was done, for a while, or until it is closed when it leaves something to do. */
+function toast(text, stays = false) {
+  const box = h("div", { class: "toast" }, h("span", {}, text), stays && h("button", { class: "quiet", type: "button", onclick: () => { box.remove(); $(".page").focus({ preventScroll: true }); } }, "Close"));
+  $(".toasts")?.replaceChildren(box);
+  if (!stays) setTimeout(() => box.remove(), 5000);
+}
+
+// ---------------------------------------------------------------- start
+
+const dark = matchMedia("(prefers-color-scheme: dark)");
+function setTheme() {
+  document.documentElement.dataset.theme = localStorage.getItem("sbx-theme") ?? (dark.matches ? "dark" : "light");
+}
+function switchTheme() {
+  localStorage.setItem("sbx-theme", document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+  setTheme();
+}
+
+async function start() {
+  setTheme();
+  dark.addEventListener("change", setTheme);
+  const ticket = location.hash.match(/^#ticket=(\w+)$/)?.[1];
+  if (ticket) {
+    history.replaceState(null, "", "/");
+    const answer = await fetch("/api/session", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ticket }) });
+    const data = await answer.json();
+    if (!answer.ok) return showSignIn(data.error);
+    token = data.token;
+    project = data.project;
+    sessionStorage.setItem("sbx-session", token);
+    sessionStorage.setItem("sbx-project", project);
+    sessionStorage.setItem("sbx-started-in", project);
+  }
+  if (!token || !project) return showSignIn();
+  catalogue = await (await fetch("/catalogue.json")).json();
+  let lostProject;
+  overview = await call("overview", { project }).catch((e) => {
+    // The folder it was on may be gone: the one the console was started in is there to go back to.
+    const back = sessionStorage.getItem("sbx-started-in");
+    if (e.status !== 422 || !back || back === project) throw e;
+    lostProject = e.message;
+    return call("overview", { project: back });
+  });
+  project = overview.project;
+  sessionStorage.setItem("sbx-project", project);
+  drawFrame();
+  await drawRoute();
+  listen();
+  if (lostProject) inform("The project this page was on could not be opened", [lostProject, `The page is on ${project} now.`]);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && token) listen(); });
+  addEventListener("focus", () => { if (token) lookAgain(); });
+  addEventListener("hashchange", drawRoute);
+  addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k" && token) { e.preventDefault(); if (!$("dialog[open]")) find(); }
+    if (e.key !== "Escape" || $("dialog[open]") || !token) return;
+    if ($(".map.open")) { showMap(false); $(".menu-button").focus(); }
+    showFile(false);
+  });
+  addEventListener("beforeunload", (e) => { if ([...drafts.values()].some((draft) => draft.touched)) e.preventDefault(); });
+}
+// A link pasted over an open console changes the fragment alone, which loads nothing.
+addEventListener("hashchange", () => { if (location.hash.startsWith("#ticket=")) location.reload(); });
+start().catch((e) => { if (token) document.body.replaceChildren(h("main", { class: "signin" }, h("h1", {}, "The console did not open"), h("p", {}, e.message), e.status === 422 && h("p", { class: "help" }, "Run ", h("code", {}, "sbx web"), " in a folder that is there, and open its link."))); });

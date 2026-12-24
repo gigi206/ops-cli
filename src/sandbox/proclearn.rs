@@ -127,24 +127,33 @@ pub(crate) fn synthesize(record: &Record, policy: &ProcPolicy, gran: Granularity
             }
             Verdict::Ask => {}
         }
-        let rule = match gran {
-            Granularity::Name => proc_policy::basename(target),
-            Granularity::Path => target.as_str(),
-        };
         // A target with no usable basename (a path ending in `/`, which the fold does not produce
         // but the record does not promise either) has nothing to write a rule about. Said out loud,
         // because dropping the one program a run cared about in silence is how an allowlist ends up
         // one rule short.
-        if let Err(why) = proc_policy::validate_rule(rule).and_then(|()| literal_rule(rule, gran)) {
-            notes.push(format!(
+        match rule_naming(target, gran) {
+            Ok(rule) => {
+                rules.insert(rule.to_string());
+            }
+            Err(why) => notes.push(format!(
                 "proc-learn: `{target}` produced no rule at `{}` granularity ({why})",
                 gran.as_str()
-            ));
-            continue;
+            )),
         }
-        rules.insert(rule.to_string());
     }
     Synthesis::new(rules.into_iter().collect(), notes)
+}
+
+/// The rule that names the program `target` at the width `gran`, or why none does: one the write
+/// path refuses, or one that would admit more than the program ([`literal_rule`]).
+pub(crate) fn rule_naming(target: &str, gran: Granularity) -> Result<&str, String> {
+    let rule = match gran {
+        Granularity::Name => proc_policy::basename(target),
+        Granularity::Path => target,
+    };
+    proc_policy::validate_rule(rule)?;
+    literal_rule(rule, gran)?;
+    Ok(rule)
 }
 
 /// Refuse a candidate rule that, written to a config file, would not name exactly the target it

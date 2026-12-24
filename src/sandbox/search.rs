@@ -15,6 +15,9 @@
 //! unreserved set becomes `%XX`, so the value carries no quote, `$`, backslash, or
 //! space that could escape the nix string literal or break the URL. Pure parsing and
 //! rendering are split from the single impure fetch so the policy is testable offline.
+//!
+//! What was found ([`Found`]) is told as a report or, for `--json`, as a document, from the
+//! same answers. The report is cut to what a terminal shows at once; the document is whole.
 
 use crate::store::Layout;
 use crate::style::Palette;
@@ -38,7 +41,7 @@ const NAME_COL: usize = 28;
 const RELATED: usize = 8;
 
 /// A fuzzy-search hit: a package name and its one-line summary.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 struct Match {
     name: String,
     summary: String,
@@ -46,7 +49,7 @@ struct Match {
 
 /// One release of an exact-match package, as a pin candidate: the version and the
 /// nixpkgs commit/attribute that shipped it for the host system.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 struct VersionRow {
     version: String,
     commit: String,
@@ -71,16 +74,55 @@ enum Exact {
     Unavailable { pkg: String, why: String },
 }
 
+/// What a search found for one system.
+pub(crate) struct Found {
+    query: String,
+    system: String,
+    matches: Vec<Match>,
+    /// The package the query names, when it names one.
+    exact: Option<Exact>,
+}
+
+impl Found {
+    /// The report a terminal shows.
+    pub(crate) fn report(&self, pal: &Palette) -> String {
+        render(
+            &self.query,
+            &self.matches,
+            self.exact.as_ref(),
+            &self.system,
+            pal,
+        )
+    }
+
+    /// The document `--json` prints. `exact` is null when the query names no package, and its
+    /// `unread` tells why its versions could not be fetched, when they could not.
+    pub(crate) fn document(&self) -> serde_json::Value {
+        let exact = self.exact.as_ref().map(|exact| match exact {
+            Exact::Resolved { pkg, versions, .. } => serde_json::json!({
+                "name": pkg,
+                "versions": versions,
+                "unread": null,
+            }),
+            Exact::Unavailable { pkg, why } => serde_json::json!({
+                "name": pkg,
+                "versions": [],
+                "unread": why,
+            }),
+        });
+        serde_json::json!({
+            "query": self.query,
+            "system": self.system,
+            "matches": self.matches,
+            "exact": exact,
+        })
+    }
+}
+
 /// Run a search: fetch the fuzzy matches, and when the query names a package exactly,
-/// its versions too, then render the report. The only impure steps are the two GETs,
-/// both through the shared nix fetcher.
-pub(crate) fn run(
-    nix: &Path,
-    layout: &Layout,
-    query: &str,
-    system: &str,
-    pal: &Palette,
-) -> io::Result<String> {
+/// its versions too. The only impure steps are the two GETs, both through the shared nix
+/// fetcher.
+pub(crate) fn run(nix: &Path, layout: &Layout, query: &str, system: &str) -> io::Result<Found> {
     let url = format!(
         "{}{}",
         super::nixhub::NIXHUB_SEARCH_BASE,
@@ -111,7 +153,12 @@ pub(crate) fn run(
             },
         );
 
-    Ok(render(query, &matches, exact.as_ref(), system, pal))
+    Ok(Found {
+        query: query.to_string(),
+        system: system.to_string(),
+        matches,
+        exact,
+    })
 }
 
 /// Percent-encode a free-form query for a URL query value: keep the RFC 3986 unreserved
@@ -410,6 +457,54 @@ mod tests {
     }
 
     #[test]
+    fn the_document_holds_what_the_report_is_made_of() {
+        let found = |exact| {
+            Found {
+                query: "JQ".into(),
+                system: "x86_64-linux".into(),
+                matches: parse_matches(&search_json()),
+                exact,
+            }
+            .document()
+        };
+        let none = found(None);
+        assert_eq!(none["query"], "JQ");
+        assert_eq!(none["system"], "x86_64-linux");
+        assert_eq!(none["matches"].as_array().map(Vec::len), Some(3));
+        assert_eq!(
+            none["matches"][2],
+            serde_json::json!({ "name": "gojq", "summary": "Pure Go implementation of jq" })
+        );
+        assert_eq!(none["exact"], serde_json::Value::Null);
+
+        let exact = found(Some(Exact::Resolved {
+            pkg: "jq".into(),
+            summary: String::new(),
+            versions: parse_versions(&metadata(), "x86_64-linux"),
+        }));
+        assert_eq!(
+            exact["exact"],
+            serde_json::json!({
+                "name": "jq",
+                "versions": [
+                    { "version": "1.8.1", "commit": "a".repeat(40), "attr": "jq" },
+                    { "version": "1.6", "commit": "c".repeat(40), "attr": "jq" },
+                ],
+                "unread": null,
+            })
+        );
+
+        let unread = found(Some(Exact::Unavailable {
+            pkg: "jq".into(),
+            why: "offline".into(),
+        }));
+        assert_eq!(
+            unread["exact"],
+            serde_json::json!({ "name": "jq", "versions": [], "unread": "offline" })
+        );
+    }
+
+    #[test]
     fn nixhubs_answer_reaches_the_report_as_text_that_drives_nothing() {
         // A JSON string carries any character: an escape sequence, a right-to-left override, a
         // line break that would forge a line of the report.
@@ -455,18 +550,32 @@ mod tests {
             summary: matches[0].summary.clone(),
             versions,
         };
-        let report = render(
-            "jq",
-            &matches,
-            Some(&exact),
-            "x86_64-linux",
-            &Palette::plain(),
-        );
+        let found = Found {
+            query: "jq".into(),
+            system: "x86_64-linux".into(),
+            matches,
+            exact: Some(exact),
+        };
+        let report = found.report(&Palette::plain());
         assert!(
             !report
                 .chars()
                 .any(|c| (c.is_control() && c != '\n') || crate::diag::reorders(c)),
             "{report:?}"
+        );
+        // The document holds the same text: what reads it may write it in a config.
+        assert_eq!(
+            found.document(),
+            serde_json::json!({
+                "query": "jq",
+                "system": "x86_64-linux",
+                "matches": [{ "name": "jq", "summary": "JSON [2Jprocessor gojq forged" }],
+                "exact": {
+                    "name": "jq",
+                    "versions": [{ "version": "1.6", "commit": "c".repeat(40), "attr": "jq" }],
+                    "unread": null,
+                },
+            })
         );
     }
 
@@ -658,14 +767,9 @@ mod search_tests {
         let data = TmpDir::new();
         let layout = Layout::under(data.path());
 
-        let out = match run(
-            &nix,
-            &layout,
-            "jq",
-            &super::super::nixhub::current_system(),
-            &Palette::plain(),
-        ) {
-            Ok(o) => o,
+        let system = super::super::nixhub::current_system();
+        let out = match run(&nix, &layout, "jq", &system) {
+            Ok(found) => found.report(&Palette::plain()),
             Err(e) => {
                 skip_unreachable!("skipping nixhub search: {e}");
                 return;

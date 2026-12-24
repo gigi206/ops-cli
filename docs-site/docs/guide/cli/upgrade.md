@@ -39,6 +39,8 @@ with the project's tools and task pool, and the distribution image. Plus `provis
 which is not a backend at all but the forcing of an install step, and `self`, which is
 not a channel.
 
+The [web console](web#upgrades) runs the same command from a page, `self` excepted.
+
 See also: [Upgrading toolchains](../housekeeping/upgrade) · [Provisioning](../concepts/provisioning) · [`nixpkgs`](../configuration/nixpkgs) · [`packages`](../configuration/packages).
 
 ## Behavior

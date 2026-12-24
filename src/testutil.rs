@@ -1790,6 +1790,12 @@ mod fixture_root_tests {
                  the binary to `sh` for `proc rules`, which reads neither",
             ),
             ("session_logs.rs", 1, NEITHER),
+            (
+                "web.rs",
+                2,
+                "both run through the suite's `in_terminal`, which sets the global config and the \
+                 trust store, one of them handed to `bash` with that environment",
+            ),
         ];
         let found = counted_outside_common("CARGO_BIN_EXE_sbx");
         let table: std::collections::BTreeMap<String, usize> = accounted

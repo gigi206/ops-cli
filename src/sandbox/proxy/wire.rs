@@ -107,6 +107,49 @@ pub(super) fn parse_head(bytes: &[u8]) -> io::Result<Head> {
     })
 }
 
+/// A request made to a server of sbx's own, not to the proxy: its line, its headers, and how many
+/// body bytes follow.
+#[derive(Debug)]
+pub(crate) struct ServedRequest {
+    pub(crate) method: String,
+    pub(crate) target: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body_len: u64,
+}
+
+impl ServedRequest {
+    /// The value of a header by case-insensitive name, or `None` when it is absent or given more
+    /// than once: a server deciding on a header it was sent twice would be choosing which to
+    /// believe.
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        let mut held = self
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name));
+        match (held.next(), held.next()) {
+            (Some((_, value)), None) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+/// Read `head` as a request to a server of sbx's own ([`ServedRequest`]), by the rules the proxy
+/// reads one by: [`parse_head`] for its spelling, [`inspect_framing`] for a framing two parsers
+/// could read apart. A body is framed by its length alone, so a chunked one is refused.
+pub(crate) fn served_request(head: &[u8]) -> Result<ServedRequest, &'static str> {
+    let head = parse_head(head).map_err(|_| "the request head does not read")?;
+    let framing =
+        inspect_framing(&head, false).map_err(|_| "the request's framing is not accepted")?;
+    let (method, target) =
+        request_line_parts(&head.request_line).ok_or("the request line does not read")?;
+    Ok(ServedRequest {
+        method,
+        target,
+        headers: head.headers,
+        body_len: framing.body_len,
+    })
+}
+
 /// Strip the optional whitespace a field value may be surrounded by: SP and HTAB, as RFC 9112 §5
 /// defines `OWS`, and nothing else.
 ///
@@ -3053,6 +3096,33 @@ mod tests {
             let read = response_framing(&head, method);
             let want = response_framing_by_the_rules(code, method, &fields);
             proptest::prop_assert_eq!(read, want, "{:?}", head);
+        }
+    }
+
+    #[test]
+    fn a_request_served_here_is_read_with_the_proxys_strictness() {
+        let read = served_request(
+            b"POST /api/apply HTTP/1.1\r\nHost: 127.0.0.1:1\r\nContent-Length: 12\r\n\r\n",
+        )
+        .expect("a plain request reads");
+        assert_eq!(
+            (read.method.as_str(), read.target.as_str()),
+            ("POST", "/api/apply")
+        );
+        assert_eq!(read.body_len, 12);
+        assert_eq!(
+            read.header("hOsT"),
+            Some("127.0.0.1:1"),
+            "a name has no case"
+        );
+        assert_eq!(read.header("origin"), None);
+
+        for refused in [
+            "GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "GET /\r\n\r\n",
+        ] {
+            assert!(served_request(refused.as_bytes()).is_err(), "{refused:?}");
         }
     }
 }

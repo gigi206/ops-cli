@@ -27,6 +27,8 @@ supervisor's memory. All seven feeds answer from their records, and the header n
 none. With none of this project's sessions live, the ones it recorded are listed so one can be
 named.
 
+The [web console](web#activity) shows the same feeds of a running session, as they come.
+
 ## What it shows
 
 ```
