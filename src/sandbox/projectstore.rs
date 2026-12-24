@@ -629,11 +629,18 @@ pub(crate) fn prepare(
     // shared base, and atomically so a crash or a concurrent seed never leaves a
     // partial at a real store-path name.
     let shared_paths = shared_store.join("nix").join("store");
-    let mut all_cloned = reflink_ok;
-    for path in &closure {
-        let name = store_path_name(path)?;
-        all_cloned &= seed_path(&shared_paths, &project_paths, name, reflink_ok)?;
-    }
+    let names = closure
+        .iter()
+        .map(|path| store_path_name(path))
+        .collect::<io::Result<Vec<_>>>()?;
+    let all_cloned = reflink_ok
+        & seed_paths(
+            &shared_paths,
+            &project_paths,
+            &names,
+            reflink_ok,
+            &sync_filesystem_holding,
+        )?;
     record_seed_mode(&store_dir, all_cloned)?;
 
     // Register exactly that closure in the project store's own database, through the `nix/` this
@@ -729,64 +736,135 @@ fn store_path_name(path: &Path) -> io::Result<&OsStr> {
     }
 }
 
-/// Place one store path `name` from `shared_paths` into the store directory
-/// `project_paths` holds, as a physically independent, atomically-placed copy. A path
-/// already present is left untouched (top-up only); otherwise it is copied into a unique
-/// temporary sibling and moved into place by [`place_atomically`], so a half-written tree
-/// only ever exists under the temporary name and a crash or a racing seed cannot leave a
-/// partial at the real store-path name.
+/// How many store paths [`seed_paths`] copies before it flushes them and puts them in place. A flush
+/// costs a few milliseconds however little it writes, so one for each path would be felt on a
+/// closure of hundreds; one for all of them would leave an interrupted seed with nothing done, and
+/// the whole copy under temporary names.
+const SEED_BATCH: usize = 32;
+
+/// Place the store paths `names` from `shared_paths` into the store directory `project_paths` holds,
+/// each as a physically independent, atomically-placed copy. A path already present is left
+/// untouched (top-up only); otherwise it is copied into a unique temporary sibling and moved into
+/// place by [`place_atomically`], so a half-written tree only ever exists under the temporary name
+/// and a crash or a racing seed cannot leave a partial at the real store-path name.
+///
+/// A power cut is a crash too, and a rename may reach the disk before what it renames: the path
+/// would then be there with files that are empty, and every later seed would skip it for being
+/// there. So what was copied is handed to `flush` before any of it takes its name, a batch at a time
+/// ([`SEED_BATCH`]). A batch that was all cloned needs none: the kernel writes a file's data back
+/// before it clones it.
 ///
 /// Returns whether every file placed was cloned rather than copied ([`place_file`]); a path
-/// already present places nothing, and answers `true`.
-fn seed_path(
+/// already present places nothing, and counts as cloned.
+fn seed_paths(
     shared_paths: &Path,
     project_paths: &OwnedFd,
-    name: &OsStr,
+    names: &[&OsStr],
     reflink_ok: bool,
+    flush: &dyn Fn(&OwnedFd) -> io::Result<()>,
 ) -> io::Result<bool> {
-    if super::cagedir::entry(project_paths, name)?
-        .symlink_metadata()
-        .is_ok()
-    {
-        return Ok(true);
+    let mut all_cloned = true;
+    let mut swept = false;
+    for batch in names.chunks(SEED_BATCH) {
+        let mut staged = Staged {
+            dir: project_paths,
+            waiting: Vec::new(),
+        };
+        let mut cloned = true;
+        for &name in batch {
+            if super::cagedir::entry(project_paths, name)?
+                .symlink_metadata()
+                .is_ok()
+            {
+                continue;
+            }
+            if !swept {
+                discard_abandoned(project_paths);
+                swept = true;
+            }
+            let mut tmp = std::ffi::OsString::from(format!(".tmp-{}-", unique()));
+            tmp.push(name);
+            cloned &= stage(&shared_paths.join(name), project_paths, &tmp, reflink_ok)?;
+            staged.waiting.push((tmp, name));
+        }
+        if !cloned {
+            flush(project_paths)?;
+        }
+        staged.place()?;
+        all_cloned &= cloned;
     }
-    let mut tmp = std::ffi::OsString::from(format!(".tmp-{}-", unique()));
-    tmp.push(name);
-    copy_into_place(
-        &shared_paths.join(name),
-        project_paths,
-        name,
-        &tmp,
-        reflink_ok,
-    )
+    Ok(all_cloned)
 }
 
-/// Copy `src` into the entry `dest` of the directory `dir` holds, via the temporary sibling `tmp`,
-/// atomically. Any stale `tmp` a crashed seed left behind is cleared first: `unique()` is
-/// process-local, so two processes reuse temp names, and a leftover store-path temp is a
+/// [`super::atomicfile::sync_filesystem_of`] for the directory `dir` holds.
+fn sync_filesystem_holding(dir: &OwnedFd) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    super::atomicfile::sync_filesystem_of(Path::new(&format!("/proc/self/fd/{}", dir.as_raw_fd())))
+}
+
+/// Store paths copied whole into the directory `dir` holds, each under its temporary name and with
+/// the one it is waiting for. What is still waiting when this goes is discarded: a seed that ran out
+/// of space would otherwise leave it taking that space until `sbx gc`.
+struct Staged<'a> {
+    dir: &'a OwnedFd,
+    waiting: Vec<(std::ffi::OsString, &'a OsStr)>,
+}
+
+impl Staged<'_> {
+    /// Give each its name ([`place_atomically`]).
+    fn place(mut self) -> io::Result<()> {
+        while let Some((tmp, name)) = self.waiting.pop() {
+            place_atomically(self.dir, &tmp, name)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Staged<'_> {
+    fn drop(&mut self) {
+        for (tmp, _) in &self.waiting {
+            discard(self.dir, tmp);
+        }
+    }
+}
+
+/// Discard what a seed that is gone left under temporary names in the directory `dir` holds: one
+/// killed part-way leaves up to a batch of copies ([`SEED_BATCH`]), which nothing but `sbx gc` would
+/// take away. One still running keeps its own, since the name carries its process ([`unique`]).
+fn discard_abandoned(dir: &OwnedFd) {
+    use std::os::fd::AsRawFd as _;
+    let Ok(entries) = fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let left_by: Option<u32> = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(".tmp-")?.split('-').next()?.parse().ok());
+        if left_by.is_some_and(|pid| !crate::session::pid_is_live(pid)) {
+            discard(dir, &name);
+        }
+    }
+}
+
+/// Copy `src` into the entry `tmp` of the directory `dir` holds, a temporary name. Any stale `tmp` a
+/// crashed seed left behind is cleared first: the system gives a process id again, and `unique()`
+/// starts from it, so the name can be one that seed used, and a leftover store-path temp is a
 /// *directory tree*. So it goes through the recursive `discard` (a no-op when absent), or
 /// `copy_recursive`'s exclusive `mkdir` would fail EEXIST.
 ///
-/// A copy that fails part-way is discarded too, as a placement that fails is: a seed that ran out
-/// of space would otherwise leave the half-copied tree taking that space under a name no later
-/// launch reuses, until `sbx gc`. Except where the copy met an entry already at a name it creates:
-/// that entry is one the cage made, and the error says it is left for the user to see
-/// ([`already_there`]).
-fn copy_into_place(
-    src: &Path,
-    dir: &OwnedFd,
-    dest: &OsStr,
-    tmp: &OsStr,
-    reflink_ok: bool,
-) -> io::Result<bool> {
+/// A copy that fails part-way is discarded too, as a placement that fails is ([`Staged`]). Except
+/// where the copy met an entry already at a name it creates: that entry is one the cage made, and
+/// the error says it is left for the user to see ([`already_there`]).
+///
+/// Returns whether every file was cloned rather than copied.
+fn stage(src: &Path, dir: &OwnedFd, tmp: &OsStr, reflink_ok: bool) -> io::Result<bool> {
     discard(dir, tmp);
-    let cloned = copy_recursive(src, dir, tmp, reflink_ok).inspect_err(|e| {
+    copy_recursive(src, dir, tmp, reflink_ok).inspect_err(|e| {
         if e.kind() != io::ErrorKind::AlreadyExists {
             discard(dir, tmp);
         }
-    })?;
-    place_atomically(dir, tmp, dest)?;
-    Ok(cloned)
+    })
 }
 
 /// Move the fully-copied `tmp` tree into place at its real store-path name `dest`, both entries of
@@ -2981,7 +3059,7 @@ mod tests {
     }
 
     #[test]
-    fn seed_path_skips_an_existing_path_and_tops_up_a_missing_one() {
+    fn a_seed_skips_an_existing_path_and_tops_up_a_missing_one() {
         let base = TmpDir::new();
         let shared = base.join("shared");
         let project = base.join("project");
@@ -2997,8 +3075,8 @@ mod tests {
         let pre = ino(&project.join("aaa-old/file"));
 
         let held = hold(&project);
-        seed_path(&shared, &held, OsStr::new("aaa-old"), true).unwrap();
-        seed_path(&shared, &held, OsStr::new("bbb-new"), true).unwrap();
+        let names = ["aaa-old", "bbb-new"].map(OsStr::new);
+        seed_paths(&shared, &held, &names, true, &|_| Ok(())).unwrap();
 
         // the pre-existing path was left untouched (same inode, same content),
         // never overwritten — protecting whatever the project's nix has written
@@ -3029,7 +3107,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_into_place_clears_a_stale_temp_dir_before_copying() {
+    fn stage_clears_a_stale_temp_dir_before_copying() {
         // A crashed/SIGKILL'd seed can leave a directory tree at the temp name a later seed reuses
         // (the temp name is process-local). The copy must clear it first — `copy_recursive`'s
         // non-recursive dir-create would otherwise fail EEXIST and brick the re-seed.
@@ -3037,25 +3115,26 @@ mod tests {
         let src = base.join("src");
         std::fs::create_dir_all(src.join("sub")).unwrap();
         std::fs::write(src.join("sub/file"), b"content").unwrap();
-        let dest = base.join("dest");
         let tmp = base.join(".tmp-stale-dest");
         // the leftover from a crashed seed: a non-empty directory tree at the temp name
         std::fs::create_dir_all(tmp.join("leftover")).unwrap();
 
-        copy_into_place(
+        stage(
             &src,
             &hold(base.path()),
-            OsStr::new("dest"),
             OsStr::new(".tmp-stale-dest"),
             false,
         )
         .expect("a stale temp must be cleared, not fail EEXIST");
-        assert_eq!(std::fs::read(dest.join("sub/file")).unwrap(), b"content");
-        assert!(!tmp.exists(), "the temp was consumed by the atomic rename");
+        assert_eq!(std::fs::read(tmp.join("sub/file")).unwrap(), b"content");
+        assert!(
+            !tmp.join("leftover").exists(),
+            "the leftover was merged into"
+        );
     }
 
     #[test]
-    fn copy_into_place_clears_a_stale_temp_dir_that_was_already_sealed() {
+    fn stage_clears_a_stale_temp_dir_that_was_already_sealed() {
         // The stale temp a crash actually leaves: one `copy_recursive` had finished, so
         // its directories are sealed read-only and a plain `remove_dir_all` cannot empty
         // them. Clearing it has to add write back, or the re-seed of that path meets its
@@ -3064,7 +3143,6 @@ mod tests {
         let src = base.join("src");
         std::fs::create_dir_all(src.join("sub")).unwrap();
         std::fs::write(src.join("sub/file"), b"content").unwrap();
-        let dest = base.join("dest");
         let tmp = base.join(".tmp-sealed-dest");
         std::fs::create_dir_all(tmp.join("leftover")).unwrap();
         std::fs::write(tmp.join("leftover/half"), b"partial").unwrap();
@@ -3072,32 +3150,33 @@ mod tests {
             std::fs::set_permissions(tmp.join(d), std::fs::Permissions::from_mode(0o555)).unwrap();
         }
 
-        copy_into_place(
+        stage(
             &src,
             &hold(base.path()),
-            OsStr::new("dest"),
             OsStr::new(".tmp-sealed-dest"),
             false,
         )
         .expect("a sealed stale temp must be cleared, not fail EEXIST");
-        assert_eq!(std::fs::read(dest.join("sub/file")).unwrap(), b"content");
-        assert!(!tmp.exists(), "the temp was consumed by the atomic rename");
+        assert_eq!(std::fs::read(tmp.join("sub/file")).unwrap(), b"content");
+        assert!(
+            !tmp.join("leftover").exists(),
+            "the leftover was merged into"
+        );
     }
 
     /// A copy that fails part-way leaves no half-copied tree behind: its temporary carries a name
     /// no later launch reuses, so nothing but `sbx gc` would ever take the space back.
     #[test]
-    fn copy_into_place_discards_a_copy_that_failed_part_way() {
+    fn stage_discards_a_copy_that_failed_part_way() {
         let base = TmpDir::new();
         let src = base.join("src");
         std::fs::create_dir_all(src.join("sub")).unwrap();
         std::fs::write(src.join("sub/file"), b"content").unwrap();
         crate::testutil::make_fifo(&src.join("sub/fifo"));
 
-        let err = copy_into_place(
+        let err = stage(
             &src,
             &hold(base.path()),
-            OsStr::new("dest"),
             OsStr::new(".tmp-failed-dest"),
             false,
         )
@@ -3107,7 +3186,6 @@ mod tests {
             std::fs::symlink_metadata(base.join(".tmp-failed-dest")).is_err(),
             "the half-copied temp was left behind"
         );
-        assert!(!base.join("dest").exists(), "a failed copy was placed");
     }
 
     #[test]
@@ -3283,6 +3361,78 @@ mod tests {
         }
     }
 
+    /// Nothing copied takes its name before it is flushed: a power cut between the two would leave a
+    /// path every later seed skips for being there, with files that are empty. A path already there
+    /// is not copied, so there is nothing to flush.
+    #[test]
+    fn a_copy_is_flushed_before_it_takes_its_name() {
+        let base = TmpDir::new();
+        let (shared, project) = (base.join("shared"), base.join("project"));
+        std::fs::create_dir_all(&project).unwrap();
+        let names: Vec<String> = (0..SEED_BATCH + 1).map(|n| format!("{n:03}-pkg")).collect();
+        for name in &names {
+            std::fs::create_dir_all(shared.join(name)).unwrap();
+            std::fs::write(shared.join(name).join("file"), name).unwrap();
+        }
+        let named: Vec<&OsStr> = names.iter().map(OsStr::new).collect();
+        let held = hold(&project);
+        let there = || -> (usize, usize) {
+            let all: Vec<String> = std::fs::read_dir(&project)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            let staged = all.iter().filter(|n| n.starts_with(".tmp-")).count();
+            (staged, all.len() - staged)
+        };
+        // What the directory holds at each flush: how many are staged, and how many named.
+        let seen = std::cell::RefCell::new(Vec::new());
+        let flush = |_: &OwnedFd| {
+            seen.borrow_mut().push(there());
+            Ok(())
+        };
+        seed_paths(&shared, &held, &named, false, &flush).unwrap();
+        assert_eq!(seen.take(), [(SEED_BATCH, 0), (1, SEED_BATCH)]);
+        assert_eq!(there(), (0, names.len()));
+
+        seed_paths(&shared, &held, &named, false, &flush).unwrap();
+        assert!(seen.take().is_empty(), "nothing was copied");
+
+        // A flush that fails names nothing, and leaves no copy behind.
+        std::fs::create_dir_all(shared.join("late-pkg")).unwrap();
+        std::fs::write(shared.join("late-pkg/file"), "late").unwrap();
+        let late = [OsStr::new("late-pkg")];
+        seed_paths(&shared, &held, &late, false, &|_| {
+            Err(io::Error::other("the disk is gone"))
+        })
+        .expect_err("a copy that is not on the disk is not placed");
+        assert_eq!(there(), (0, names.len()));
+        sync_filesystem_holding(&held).expect("the directory a seed holds can be flushed");
+    }
+
+    /// A seed that copies something first takes away what a seed that is gone left half done, and
+    /// leaves the copies of one still running, and what is not a seed's.
+    #[test]
+    fn a_seed_discards_what_a_dead_one_left_behind() {
+        let base = TmpDir::new();
+        let (shared, project) = (base.join("shared"), base.join("project"));
+        std::fs::create_dir_all(shared.join("aaa-pkg")).unwrap();
+        let mut gone = std::process::Command::new("/bin/true").spawn().unwrap();
+        gone.wait().unwrap();
+        let abandoned = project.join(format!(".tmp-{}-7-bbb-pkg", gone.id()));
+        let running = project.join(format!(".tmp-{}-7-bbb-pkg", std::process::id()));
+        let not_ours = project.join(".tmp-link-1-2");
+        for tree in [&abandoned, &running, &not_ours] {
+            std::fs::create_dir_all(tree.join("bin")).unwrap();
+        }
+        std::fs::set_permissions(&abandoned, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let names = [OsStr::new("aaa-pkg")];
+        seed_paths(&shared, &hold(&project), &names, false, &|_| Ok(())).unwrap();
+        assert!(project.join("aaa-pkg").is_dir());
+        assert!(!abandoned.exists(), "a dead seed's copy was left");
+        assert!(running.exists(), "a running seed lost its copy");
+        assert!(not_ours.exists(), "a file no seed made was removed");
+    }
+
     /// A store directory the cage swaps for a link after the walk checked it does not redirect the
     /// seed: what is placed lands in the directory the walk reached.
     ///
@@ -3303,8 +3453,14 @@ mod tests {
         std::fs::rename(store_dir.join("nix/store"), &real).unwrap();
         symlink(&elsewhere, store_dir.join("nix/store")).unwrap();
 
-        seed_path(&shared, &held, OsStr::new("aaa-pkg"), false)
-            .expect("the seed places the path in the directory it holds");
+        seed_paths(
+            &shared,
+            &held,
+            &[OsStr::new("aaa-pkg")],
+            false,
+            &sync_filesystem_holding,
+        )
+        .expect("the seed places the path in the directory it holds");
 
         let landed: Vec<_> = std::fs::read_dir(&elsewhere)
             .unwrap()
