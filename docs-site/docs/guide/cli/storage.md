@@ -97,16 +97,16 @@ layout.
 
 What happens depends on what is already there:
 
-- **A fresh install (empty data directory)**: sbx creates and mounts a volume on the spot (there is
-  nothing to copy) and uses it from that launch on. It says where the volume is mounted, that after
-  a reboot your desktop session should be open before the first sbx command (see
-  [Mounting is automatic](#mounting-is-automatic)), and that `sbx storage unuse` goes back to a
-  plain directory, whose store is then downloaded again. When the volume cannot be set up, sbx says
-  why, removes the image it had just created, and carries on with the plain directory. The
-  directory is checked again right before the volume is recorded, so a launch from another terminal
-  that filled it in the meantime makes sbx stop short of adopting. An image already at the default
-  path is adopted with what it holds, rather than created again: removing the data directory alone
-  does not start over, the image beside it has to go too.
+- **A fresh install (a data directory with no store, project, app home or plugin)**: sbx creates and
+  mounts a volume on the spot (there is nothing to copy) and uses it from that launch on. It says
+  where the volume is mounted, that after a reboot your desktop session should be open before the
+  first sbx command (see [Mounting is automatic](#mounting-is-automatic)), and that
+  `sbx storage unuse` goes back to a plain directory, whose store is then downloaded again. When the
+  volume cannot be set up, sbx says why, removes the image it had just created, and carries on with
+  the plain directory. The directory is checked again right before the volume is recorded, so a
+  launch from another terminal that filled it in the meantime makes sbx stop short of adopting. An
+  image already at the default path is adopted with what it holds, rather than created again:
+  removing the data directory alone does not start over, the image beside it has to go too.
 - **An existing data directory**: a single, non-blocking line pointing at `sbx storage migrate`
   (which copies into the volume `sbx storage init` creates), never an inline copy: migrating is slow and can fail its own checks, and it should not hijack
   the command you actually ran.
@@ -157,7 +157,7 @@ volume and its contents untouched.
 ### `use` will not strand your data
 
 Adopting a volume does not move what is already in the data directory: it hides it. So `use`
-**refuses** when it finds a store, projects or app homes there:
+**refuses** when it finds a store, projects, app homes or plugins there:
 
 ```console
 $ sbx storage use

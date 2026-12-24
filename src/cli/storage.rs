@@ -94,17 +94,36 @@ fn image_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     Ok(image)
 }
 
-/// The subtrees whose presence means the default data directory holds real data — exactly what
-/// adopting a volume would strand.
-const DATA_SUBTREES: &[&str] = &["store", "projects", "apps"];
+/// The subtrees a launch fills, which hold real data: exactly what adopting a volume would strand.
+/// One counts as soon as it is there, since a launch in another terminal makes `store` before it
+/// downloads anything into it.
+const LAUNCH_SUBTREES: &[&str] = &["store", "projects", "apps"];
 
-/// What the default data directory already holds, so adoption can refuse to orphan it.
+/// The other subtrees a volume would strand: what a user installed or configured, before any launch
+/// for some, so a data directory with no `store` may hold it. The rest of the directory is sockets,
+/// records and copies of what the binary embeds, which the next launch makes again.
+///
+/// One counts by what is in it. A verb leaves it behind emptied, with its lock and its records,
+/// whose names start with a dot, and that is nothing to strand.
+const KEPT_SUBTREES: &[&str] = &["plugins", "stores", "plugin-state", "apt-keys"];
+
+/// What the default data directory already holds, so adoption can refuse to orphan it. A subtree of
+/// [`KEPT_SUBTREES`] that cannot be read is held to hold something: not knowing must not hide it.
 fn occupied_subtrees(dir: &Path) -> Vec<&'static str> {
-    DATA_SUBTREES
-        .iter()
-        .copied()
-        .filter(|n| dir.join(n).is_dir())
-        .collect()
+    let filled = |name: &&str| match std::fs::read_dir(dir.join(name)) {
+        Ok(mut entries) => entries.any(|entry| {
+            entry.map_or(true, |e| {
+                !e.file_name().as_encoded_bytes().starts_with(b".")
+            })
+        }),
+        Err(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
+    };
+    let launched = LAUNCH_SUBTREES.iter().filter(|n| dir.join(n).is_dir());
+    let kept = KEPT_SUBTREES.iter().filter(|n| filled(n));
+    launched.chain(kept).copied().collect()
 }
 
 pub(crate) fn storage_cmd(args: &[OsString]) -> ExitCode {
@@ -941,7 +960,7 @@ fn volume_already_holds(mount_point: &Path, occupied: &[&str]) -> String {
 /// [`migrate`] must answer before it deletes everything in there.
 ///
 /// Asked of the directory rather than of `occupied_subtrees`, which is a different question wearing
-/// a similar name. That one tests exactly three entries (`store`, `projects`, `apps`) because its
+/// a similar name. That one tests the entries of [`LAUNCH_SUBTREES`] and [`KEPT_SUBTREES`] alone because its
 /// job is "would adopting this strand a data directory". A volume holding anything else — `engine/`,
 /// `sessions/`, a `gcroots/` from an older layout, or files with nothing to do with sbx because the
 /// user mounted a filesystem of their own at that path — answered *empty* to it, and the sweep then
@@ -2100,7 +2119,7 @@ mod tests {
     }
 
     /// The failure sweep clears the **whole** volume, so what it needs is real emptiness — not the
-    /// three-name check `occupied_subtrees` performs for a different question. A volume holding
+    /// check of a few names `occupied_subtrees` performs for a different question. A volume holding
     /// anything outside that list answered "empty" and was wiped on a copy failure, including files
     /// the user put there themselves.
     #[test]
@@ -2122,7 +2141,7 @@ mod tests {
             );
             assert!(
                 occupied_subtrees(vol).is_empty(),
-                "`{entry}` is outside DATA_SUBTREES — which is exactly why that check cannot \
+                "`{entry}` is not one it names — which is exactly why that check cannot \
                  answer this question"
             );
             std::fs::remove_dir(vol.join(entry)).unwrap();
@@ -2547,20 +2566,65 @@ mod tests {
         let dir = base.path().join("sbx");
         std::fs::create_dir_all(&dir).unwrap();
 
-        // A fresh installation has nothing to lose, so adoption is unobstructed.
+        // A fresh installation has nothing to lose, so adoption is unobstructed. Neither has one
+        // whose plugins are gone: `sbx plugins rm` leaves these behind the last one.
+        assert!(occupied_subtrees(&dir).is_empty());
+        std::fs::create_dir_all(dir.join("plugins/.origins")).unwrap();
+        std::fs::write(dir.join("plugins/.lock"), "").unwrap();
         assert!(occupied_subtrees(&dir).is_empty());
 
         // Each of these is data a volume would hide rather than move — the whole reason
-        // `use` refuses without --force.
+        // `use` refuses without --force. A plugin installed before the first launch is.
+        std::fs::create_dir_all(dir.join("plugins/vault")).unwrap();
+        assert_eq!(occupied_subtrees(&dir), ["plugins"]);
+        assert!(adopt_refusal(&dir).is_some_and(|said| said.contains("now holds plugins")));
+        // A `store` a launch has only just made counts as it is.
         std::fs::create_dir_all(dir.join("store")).unwrap();
         std::fs::create_dir_all(dir.join("apps")).unwrap();
-        assert_eq!(occupied_subtrees(&dir), vec!["store", "apps"]);
+        for held in KEPT_SUBTREES {
+            std::fs::create_dir_all(dir.join(held).join("x")).unwrap();
+        }
+        let held = [&["store", "apps"], KEPT_SUBTREES].concat();
+        assert_eq!(occupied_subtrees(&dir), held);
 
         // A pointer file alone is not data: re-adopting an already-adopted volume must not
         // trip the guard.
         let fresh = base.path().join("other");
         storage::write_pointer(&fresh, Path::new("/vol/a.btrfs")).unwrap();
         assert!(occupied_subtrees(&fresh).is_empty());
+    }
+
+    /// Every directory `sbx path` lists is sorted here, so one added later is asked whether a volume
+    /// would strand it rather than passed over.
+    #[test]
+    fn every_data_directory_is_sorted_into_what_a_volume_would_strand() {
+        const MADE_AGAIN: &[&str] = &[
+            "engine",
+            "distro",
+            "sessions",
+            "egress",
+            "mise",
+            "gcroots",
+            "mise-plugin",
+            "fontconfig",
+            "audio",
+            "portal",
+            "forward",
+            "proc",
+            "fs",
+            "tasks",
+            "broker",
+            "signer",
+            "ssh-agent",
+            "mise-stage",
+            "flake-inline",
+            "logs",
+        ];
+        let mut listed: Vec<&str> = crate::paths::data_entry_names().collect();
+        let mut sorted = [LAUNCH_SUBTREES, KEPT_SUBTREES, MADE_AGAIN].concat();
+        listed.sort_unstable();
+        sorted.sort_unstable();
+        assert_eq!(sorted, listed);
     }
 
     #[test]

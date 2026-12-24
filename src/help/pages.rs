@@ -2394,8 +2394,8 @@ pub(super) const PAGES: &[Page] = &[
                  (never while a sandbox runs)",
             ),
         ],
-        details: "`use` refuses when the data directory already holds a store, projects or app\n\
-            homes: adopting a volume does not move them, it hides them. It refuses for the same\n\
+        details: "`use` refuses when the data directory already holds a store, projects, app homes\n\
+            or plugins: adopting a volume does not move them, it hides them. It refuses for the same\n\
             reason when sbx already follows another volume — there the data directory holds only\n\
             the pointer, so nothing looks at risk, yet the adopted volume's store would be hidden\n\
             just as silently and `unuse` would return to the plain directory rather than to it.\n\
