@@ -57,12 +57,20 @@ The tokens are each feed's own, not a vocabulary invented here:
 | Feed | Tokens |
 |---|---|
 | `proc` | `allow`, `deny`, `ask` under enforcement, and `absent` for a refused exec of a file that was not there (one per `PATH` entry a name lookup passes through); `observe` for the poll observer, which records what ran rather than a decision |
-| `net` | `allow`, `deny`, `blocked`, `error`; `resolved` for a name the cage asked the transparent-capture tap for, which is a question rather than a decision |
+| `net` | `allow`, `deny`, `blocked`, `error`; `resolved` for a name the cage asked the transparent-capture tap for, which is a question rather than a decision; `secret` for a [configured secret seen crossing a WebSocket](../networking/observability#a-secret-crossing-a-websocket) |
 | `fs` | `write`, `create`, `remove`, `rename` |
 | `ssh` | `list`, `sign`, `refuse` |
 | `broker` | `forward`, `answer`, `refuse`, `withhold`: what `sbx` observed, with the plugin's own reason appended; a `withhold` was sent to the host resource and its answer kept from the cage, a `refuse` was never sent, except for [an answer stopped on its way into the cage](../configuration/broker#the-honest-limits) |
 | `signer` | `sign`, `refuse`: what `sbx` observed of one request's credential, with the plugin's own account appended |
 | `task` | `exit=<n>`, or `refused` |
+
+A `net` line ends with what is known by then of what followed the decision: the HTTP status the
+upstream answered, and, where a launch asks who holds a connection, `by` and the program. A `secret`
+line names the credential and which way it went, never its value, and nothing was blocked or masked.
+It carries the time of the request that opened the WebSocket. Under `--follow`, as in the web
+console, a secret that crosses after that request's line was shown has no line of its own, unless the
+request has left the live log since: [`sbx net logs --follow`](net#sbx-net-logs) shows each as it
+crosses, and a finished session's record holds them all.
 
 ### The two plugin feeds
 
@@ -94,8 +102,10 @@ credential that could not be formed refuses the request rather than letting it l
 
 The lines above the events are the point of this view. A feed nothing stood up and a feed with
 nothing to say both come back empty, and only that line tells them apart. `--json` does not write
-these lines: a feed that is not recording, and a finished session's record that stopped at its size
-cap, are not named there. Read the view once without `--json` to know which feeds answered.
+these lines. What would make its rows read as more than they are is said on standard error instead:
+a finished session's record that stopped at its size cap, a PID that names more than one recorded
+session, and a feed `--feed` asked for that is not recording. Any other feed that is not recording
+is not named there; read the view once without `--json` to know which feeds answered.
 
 Most sessions record two or three. Each feed needs something to have been decided at launch:
 

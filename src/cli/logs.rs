@@ -487,6 +487,23 @@ fn live_view<E>(
     }
 }
 
+/// Say on standard error what the header of a finished session's view says of its record, for a read
+/// under `--json`, which writes no header: that `pid` names more than one session and this is the
+/// latest, and that the record stopped at its size cap. The objects alone read as the whole of the
+/// one session there is.
+fn warn_of_record(verb: &str, pid: u32, reused: bool, truncated: bool) {
+    if reused {
+        diag::warn(&format!(
+            "{verb}: more than one session recorded under pid {pid}; showing the most recent"
+        ));
+    }
+    if truncated {
+        diag::warn(&format!(
+            "{verb}: session {pid} outran the record's size cap, so its last events are missing"
+        ));
+    }
+}
+
 /// Say on standard error that `n` events of session `pid` were evicted before a read under `--json`
 /// could see them, and nothing when there are none. The human view says it in the stream; an object
 /// stream has no line for it, and one that starts late or skips reads as the whole record.
@@ -566,6 +583,9 @@ fn record_view<E: crate::sandbox::lens::Event>(
         crate::cli::note_output_failure(&e);
         return ExitCode::SUCCESS;
     }
+    if json {
+        warn_of_record(view.verb, pid, reused, record.truncated);
+    }
     ExitCode::SUCCESS
 }
 
@@ -602,11 +622,14 @@ pub(crate) enum Tone {
     Let,
     /// It was refused, or failed.
     Refused,
-    /// It waits, or waited, for a person.
+    /// It waits, or waited, for a person, or it is for one to look into.
     Asked,
     /// It is what happened, and nothing was decided about it.
     Seen,
 }
+
+/// The token of a configured secret seen crossing a WebSocket: a report, not a decision.
+const SECRET: &str = "secret";
 
 impl Row {
     /// What this row's token says of its event. The decision feeds share their verdict words, so one
@@ -615,7 +638,7 @@ impl Row {
         match self.token.as_str() {
             "allow" => Tone::Let,
             "deny" | "blocked" | "error" | "refuse" | "refused" => Tone::Refused,
-            "ask" => Tone::Asked,
+            "ask" | SECRET => Tone::Asked,
             _ => Tone::Seen,
         }
     }
@@ -800,11 +823,21 @@ fn record_signer_rows(path: &Path) -> std::io::Result<(Vec<Row>, bool)> {
     record_rows(path, signer_row)
 }
 
-/// One egress decision as a merged row. Named rather than inlined for the reason the lens feeds'
-/// twins are: the socket read and the record read make the same mapping, and a view where the two
-/// diverged would show one session two ways depending on whether it was still running.
-fn net_row(e: crate::sandbox::control::LogEvent) -> Row {
-    let mut subject = format!("{}:{}", e.host, e.port);
+/// One egress decision as merged rows: its own, then one for each configured secret seen crossing
+/// its WebSocket. Named rather than inlined for the reason the lens feeds' twins are: the socket
+/// read and the record read make the same mapping, and a view where the two diverged would show one
+/// session two ways depending on whether it was still running.
+///
+/// A secret has a row of its own because the decision's says nothing of it: an `allow` in its
+/// column of allows is where nobody looks for a leak. It carries the decision's time, the only one
+/// known of it, and its destination, since a view of the last rows can hold it without the other.
+///
+/// The decision's row ends with what arrived after it was made and is known by the time of this
+/// read: the upstream status, then the program that held the connection. A finished session's
+/// record is read through this view alone, so what it carries is shown here or nowhere.
+fn net_rows(e: crate::sandbox::control::LogEvent) -> Vec<Row> {
+    let destination = format!("{}:{}", e.host, e.port);
+    let mut subject = destination.clone();
     if let (Some(method), Some(path)) = (&e.method, &e.path) {
         subject.push_str(&format!("  {method} {path}"));
     }
@@ -815,12 +848,39 @@ fn net_row(e: crate::sandbox::control::LogEvent) -> Row {
     if !e.verdict.reason_restates_verdict() {
         subject.push_str(&format!("  ({})", e.reason));
     }
-    Row {
+    if let Some(status) = e.status {
+        subject.push_str(&format!("  {status}"));
+    }
+    if let Some(exe) = &e.caller {
+        subject.push_str(&format!("  by {exe}"));
+    }
+    let row = |token: &str, subject| Row {
         at_epoch_ms: e.at_epoch_ms,
         feed: "net",
-        token: e.verdict.as_str().to_string(),
+        token: token.to_string(),
         subject,
-    }
+    };
+    let mut rows = vec![row(e.verdict.as_str(), subject)];
+    rows.extend(
+        e.secrets_seen
+            .iter()
+            .map(|seen| row(SECRET, format!("{destination}  {}", secret_crossing(seen)))),
+    );
+    rows
+}
+
+/// What every view says of a configured secret seen crossing a WebSocket. It names the credential,
+/// never its value, and says what was not done: unlike the two HTTP tripwires, nothing was refused
+/// or masked.
+pub(crate) fn secret_crossing(seen: &crate::sandbox::control::SecretSighting) -> String {
+    let way = match seen.way {
+        crate::sandbox::control::SecretWay::Out => "cage → upstream",
+        crate::sandbox::control::SecretWay::Back => "upstream → cage",
+    };
+    format!(
+        "secret `{}` crossed this websocket ({way}); it was NOT blocked or masked",
+        seen.name
+    )
 }
 
 /// A finished session's egress decisions, read from the record the proxy left behind. Muted refusals
@@ -828,7 +888,7 @@ fn net_row(e: crate::sandbox::control::LogEvent) -> Row {
 fn record_net_rows(path: &Path) -> std::io::Result<(Vec<Row>, bool)> {
     let record = crate::sandbox::control::read_record(path)?;
     Ok((
-        record.events.into_iter().map(net_row).collect(),
+        record.events.into_iter().flat_map(net_rows).collect(),
         record.truncated,
     ))
 }
@@ -839,7 +899,7 @@ fn read_net_rows(socket: &Path, after: Option<u64>, within: Duration) -> std::io
     // keeps the read cheap and the column honest about what the default egress view shows.
     let snap =
         crate::sandbox::control::read_log_within(socket, after, None, false, false, None, within)?;
-    let rows = snap.events.into_iter().map(net_row).collect();
+    let rows = snap.events.into_iter().flat_map(net_rows).collect();
     Ok((rows, Some(snap.head), snap.dropped))
 }
 
@@ -1410,9 +1470,28 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
             return ExitCode::SUCCESS;
         }
     }
-    // `--json` writes no header, so a feed that did not answer in full is named on standard error
-    // instead: an object stream with none of its rows reads as a quiet feed.
+    // `--json` writes no header, so what the header says is missing is named on standard error
+    // instead: an object stream with none of a feed's rows reads as a quiet feed. A feed that is
+    // not there is named when `--feed` asked for it; most sessions stand up two or three of them,
+    // and naming the others at every read would bury the rest.
     if json {
+        warn_of_record("logs", pid, reused, false);
+        for name in &truncated {
+            warn_of_record(&format!("logs: {name}"), pid, false, true);
+        }
+        if only.is_some() {
+            for (name, why) in &absent {
+                diag::warn(&format!("logs: {name}: {why}"));
+            }
+        }
+        if follow {
+            for name in &unfollowable {
+                diag::warn(&format!(
+                    "logs: {name}: session {pid} was launched by an earlier sbx, whose answer \
+                     carries no cursor, so it is shown once and not followed"
+                ));
+            }
+        }
         for (name, n) in &evicted {
             warn_evicted(&format!("logs: {name}"), pid, *n);
         }
@@ -1643,6 +1722,76 @@ fn follow_round(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A finished session's egress record is read through this view alone, so everything it carries
+    /// is in the rows: the decision, what arrived after it, and a secret that crossed its
+    /// WebSocket, which stands on a row of its own with a tone that is not the one of an allow.
+    #[test]
+    fn a_finished_sessions_egress_shows_all_its_record_carries() {
+        use crate::sandbox::control::{
+            Filed, HttpVer, LogRing, LogVerdict, Plane, Proto, RpcKind, SecretWay,
+        };
+        let dir = crate::testutil::TmpDir::new();
+        let wiring = crate::sandbox::lens::RecordWiring::new(
+            Path::new("/work/shop"),
+            None,
+            Default::default(),
+        )
+        .expect("a path that is text has a record");
+        let ring = LogRing::new(8).with_record(wiring.open(dir.path()));
+        let push = |host, method, path, verdict, reason| {
+            Filed::under(ring.push(
+                false,
+                host,
+                443,
+                Some(method),
+                Some(path),
+                verdict,
+                reason,
+                Proto::Https,
+                HttpVer::H1,
+                RpcKind::None,
+                Plane::Agent,
+            ))
+        };
+        let mut chat = push("chat.test", "WS", "/socket", LogVerdict::Allow, "allowed");
+        ring.set_status(chat.seq, 101);
+        ring.set_caller(chat.seq, "/usr/bin/node");
+        ring.secret_seen(&mut chat, "demo token", SecretWay::Out);
+        push("b.test", "GET", "/x", LogVerdict::Deny, "no-rule");
+
+        let record = crate::sandbox::lens::records_in(dir.path());
+        let (rows, truncated) = record_net_rows(&record[0].path).expect("the record reads back");
+        let told: Vec<_> = rows
+            .iter()
+            .map(|r| (r.token.as_str(), r.tone(), r.subject.as_str()))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (
+                    "allow",
+                    Tone::Let,
+                    "chat.test:443  WS /socket  101  by /usr/bin/node"
+                ),
+                (
+                    "secret",
+                    Tone::Asked,
+                    "chat.test:443  secret `demo token` crossed this websocket (cage → upstream); \
+                     it was NOT blocked or masked"
+                ),
+                ("deny", Tone::Refused, "b.test:443  GET /x  (no-rule)"),
+            ]
+        );
+        assert!(!truncated);
+        // The ring answers with the same rows, so a session reads alike before and after it ends.
+        let live = ring.snapshot(None, None, false).events;
+        let live: Vec<_> = live.into_iter().flat_map(net_rows).collect();
+        assert_eq!(
+            live.iter().map(|r| &r.subject).collect::<Vec<_>>(),
+            rows.iter().map(|r| &r.subject).collect::<Vec<_>>()
+        );
+    }
 
     /// The vocabulary completion offers and the feeds this command actually reads are one list.
     /// Held together here because they cannot be one expression: a feed carries a socket path,

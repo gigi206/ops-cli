@@ -930,14 +930,9 @@ fn render_sightings(e: &sandbox::control::LogEvent, pal: &style::Palette) -> Str
     let (warn, r) = (pal.warn, pal.reset);
     let mut out = String::new();
     for seen in &e.secrets_seen {
-        let way = match seen.way {
-            sandbox::control::SecretWay::Out => "cage → upstream",
-            sandbox::control::SecretWay::Back => "upstream → cage",
-        };
         out.push_str(&format!(
-            "      {warn}! secret `{}` crossed this websocket ({way}); it was NOT blocked or \
-             masked{r}\n",
-            seen.name
+            "      {warn}! {}{r}\n",
+            crate::cli::logs::secret_crossing(seen)
         ));
     }
     out

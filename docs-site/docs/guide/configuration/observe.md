@@ -74,7 +74,8 @@ live session with its project beside it, so that is one you were shown and chose
 `--follow` on a finished session says there is nothing writing the record any more and shows it
 once. A record that hit the size cap says its last events are missing, the way a live view says how
 many events fell off the ring. A PID the kernel wrapped round onto names more than one record; the
-newest is shown, and the view says that a choice was made.
+newest is shown, and the view says that a choice was made. Under `--json` both are said on standard
+error.
 
 `sbx logs` looks a session up across **every** feed's records, not just one: a launch with a broker
 and no `--observe` writes a broker record and no exec record, and resolving on a single feed would
@@ -85,8 +86,8 @@ make that session unnameable.
 The **egress plane** is the one feed that revises what it already said: a request's upstream status
 arrives after the decision was recorded, and an append-only file cannot rewrite the line it landed
 on. It writes a second `amend` line instead, which the reader replays onto the event it names; a
-credential noticed crossing an open tunnel is written the same way, the moment it is noticed. The
-traffic capture is not in the record: it lives in its own store and stays there.
+credential noticed crossing an open tunnel is written the same way, the moment it is noticed, and
+reads back as a [`secret` line](../cli/logs#what-it-shows). The traffic capture is not in the record: it lives in its own store and stays there.
 
 A **muted** refusal (`mute`, the `dontaudit` rule) is counted and never written. In memory a muted
 flood is kept in a ring of its own so it cannot evict a real event; on disk it would evict nothing

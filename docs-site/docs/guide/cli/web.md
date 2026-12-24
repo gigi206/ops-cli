@@ -261,8 +261,8 @@ are the ones [`sbx logs`](logs#what-it-shows) uses.
 
 New lines arrive every second and the last one stays in view. Scroll up and the page stays where
 you are, with a button that counts what came since and goes back to the end. The buttons above the
-lines keep one feed, **Refused or asked only** keeps what was refused or waited for an answer, and
-the search keeps the lines that hold a text.
+lines keep one feed, **Refused or asked only** keeps what was refused or waited for an answer, and a
+secret seen crossing a WebSocket, and the search keeps the lines that hold a text.
 
 - A session records only what its launch set up. What it does not record is listed under the lines,
   each with [what it needs](logs#a-feed-that-is-not-recording-says-so).
