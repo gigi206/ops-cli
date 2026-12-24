@@ -1742,7 +1742,7 @@ fn plugins_store_info(name: Option<&str>) -> ExitCode {
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
     let (h, n, dim, r) = (pal.head, pal.name, pal.dim, pal.reset);
     outln!("{h}store{r} {n}'{}'{r}", cfg.name);
-    outln!("  url:      {}", cfg.url);
+    outln!("  url:      {}", stores::shown_url(&cfg.url));
     outln!("  key:      {}", catalogue::to_hex(&cfg.pubkey));
     if cfg.tofu {
         // Three facts a user has to hold together, so none is left implied: the catalogue *is*
@@ -2274,7 +2274,7 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
             };
             stores_out.push(serde_json::json!({
                 "name": name,
-                "url": cfg.url,
+                "url": stores::shown_url(&cfg.url),
                 "key": catalogue::to_hex(&cfg.pubkey),
                 "locked_rev": cfg.locked_rev,
                 // The human listing marks this `[key not confirmed elsewhere]`; the field says the

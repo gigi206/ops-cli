@@ -2663,6 +2663,44 @@ fn info_answers_a_document_for_every_kind_of_plugin() {
     );
 }
 
+/// What opens the repository of a store stands in its address, and no listing hands it on.
+#[test]
+fn no_listing_shows_what_opens_the_repository_of_a_store() {
+    let home = TmpDir::new("plugins");
+    let data = home.path().join("sbx");
+    let write = |path: &str, text: &str| {
+        let path = data.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let url = "https://me:t0ken@git.example.org/x.git";
+    let key = "0".repeat(64);
+    write(
+        "stores/mine/store.toml",
+        &format!("url = \"{url}\"\npubkey = \"{key}\"\ntrust = \"tofu\"\n"),
+    );
+    local_plugin(&data.join("plugins"), "vault", "kp");
+    write(
+        "plugins/.origins/vault.toml",
+        &format!("kind = \"store\"\nstore = \"mine\"\nurl = \"{url}\"\n"),
+    );
+    let mut wrong = Vec::new();
+    for args in [
+        &["plugins", "store", "list", "--json"][..],
+        &["plugins", "store", "info", "mine"],
+        &["plugins", "list"],
+        &["plugins", "list", "--json"],
+        &["plugins", "info", "kp"],
+        &["plugins", "info", "kp", "--json"],
+    ] {
+        let out = run(args, home.path());
+        if out.contains("t0ken") || !out.contains("https://git.example.org/x.git") {
+            wrong.push(format!("sbx {}:\n{out}", args.join(" ")));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The JSON listings say what the human ones mark: where a plugin came from and whether it changed
 /// since, and of each entry of a store whether it can be installed, and what is in its way when it
 /// cannot.

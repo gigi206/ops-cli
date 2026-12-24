@@ -56,10 +56,10 @@ the reason that verb exists, and for a broker or a signer what its own page adds
 digest was kept, `unreadable` when the tree cannot be hashed.
 
 `store list` gives each store's `url` and pinned `key`, and marks an unconfirmed key as a field
-rather than as the `[key not confirmed elsewhere]` bracket. It lists no stores as an empty array
-rather than as the line telling you how to add one, and `--installed` keeps the entries the listing
-keeps. Each entry carries a `state`, and in `why` the
-words the listing shows in brackets:
+rather than as the `[key not confirmed elsewhere]` bracket. As in every listing, the `url` leaves out
+a user name or a password it holds. It lists no stores as an empty array rather than as the line
+telling you how to add one, and `--installed` keeps the entries the listing keeps. Each entry carries
+a `state`, and in `why` the words the listing shows in brackets:
 
 | `state` | The entry |
 |---|---|
