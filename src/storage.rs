@@ -704,10 +704,13 @@ fn state_in(image: &Path, sys_block: &Path, mount_table: &Path) -> io::Result<St
 /// carries it, mounted at `mount_point` or not mounted.
 ///
 /// The commands are left to the user: releasing the device is what destroys the volume's last copy,
-/// so no verb of sbx does it on the way to something else.
+/// so no verb of sbx does it on the way to something else. udisks no longer knows who attached a
+/// device whose file changed name under it, so the release is an administrator's to authorize.
 fn held_after_deletion(image: &Path, loop_dev: &str, mount_point: Option<&Path>) -> String {
     let image = crate::diag::visible_path(image);
-    let release = format!("`udisksctl loop-delete -b {loop_dev}`");
+    let release = format!(
+        "`udisksctl loop-delete -b {loop_dev}`, which asks for an administrator's password"
+    );
     match mount_point {
         Some(mount_point) => format!(
             "the image at {image} was deleted while its volume was mounted: {} still shows what it \
@@ -717,7 +720,7 @@ fn held_after_deletion(image: &Path, loop_dev: &str, mount_point: Option<&Path>)
         ),
         None => format!(
             "the image at {image} was deleted while {loop_dev} still carries it, and nothing else \
-             holds what was in it — `udisksctl mount -b {loop_dev}` shows it, {release} drops it"
+             holds what was in it — `udisksctl mount -b {loop_dev}` shows it; to drop it, {release}"
         ),
     }
 }
@@ -1924,6 +1927,39 @@ pub(crate) fn init(
     made
 }
 
+/// Why a `udisksctl mount` gives no mount point, which decides what there is to undo.
+#[derive(Debug, PartialEq, Eq)]
+enum NotMounted {
+    /// It was refused, and the volume is not mounted.
+    Refused(String),
+    /// It succeeded, and what it answered names no mount point.
+    Unread(String),
+}
+
+/// Where the volume is mounted once `udisksctl mount` has given `answer`, `now` reading the state of
+/// its image.
+///
+/// A refusal is weighed against the state rather than its message: a desktop mounts by itself a loop
+/// device its user attaches, and one that comes first has the mount asked for here refused over a
+/// volume that is up.
+fn mounted_at(
+    answer: Result<String, String>,
+    now: impl FnOnce() -> io::Result<State>,
+) -> Result<PathBuf, NotMounted> {
+    match answer {
+        Ok(out) => parse_mount(&out).ok_or_else(|| {
+            NotMounted::Unread(format!(
+                "cannot read the mount point from: {}",
+                crate::diag::one_line(&out)
+            ))
+        }),
+        Err(refused) => match now() {
+            Ok(State::Mounted { mount_point, .. }) => Ok(mount_point),
+            _ => Err(NotMounted::Refused(refused)),
+        },
+    }
+}
+
 /// Where `loop_dev` is mounted, and with which options, as this process's mount table shows it
 /// once udisks has reported mounting it at `reported`.
 ///
@@ -2016,18 +2052,18 @@ pub(crate) fn up(image: &Path) -> Result<PathBuf, String> {
             .arg(&loop_dev));
         release();
     };
-    // A mount that failed is no mount of this call's, and may be someone else's: only the loop
-    // device goes.
-    let out =
-        run(Command::new(&udisks).arg("mount").arg("-b").arg(&loop_dev)).inspect_err(|_| {
+    let answer = run(Command::new(&udisks).arg("mount").arg("-b").arg(&loop_dev));
+    let reported = match mounted_at(answer, || state(image)) {
+        Ok(reported) => reported,
+        // Nothing is mounted: only the loop device goes.
+        Err(NotMounted::Refused(why)) => {
             release();
-        })?;
-    let Some(reported) = parse_mount(&out) else {
-        unmount_and_release();
-        return Err(format!(
-            "cannot read the mount point from: {}",
-            crate::diag::one_line(&out)
-        ));
+            return Err(why);
+        }
+        Err(NotMounted::Unread(why)) => {
+            unmount_and_release();
+            return Err(why);
+        }
     };
 
     // A volume mounted `noexec` would host a store whose binaries cannot run — a failure that
@@ -2072,71 +2108,133 @@ pub(crate) fn down(image: &Path) -> Result<(), String> {
     let _lock = lock_image(image)
         .map_err(|e| format!("cannot lock {}: {e}", crate::diag::visible_path(image)))?;
     let udisks = tool("udisksctl", "udisks2")?;
-    let delete = |loop_dev: &str| {
-        let deleted = run(Command::new(&udisks)
-            .arg("loop-delete")
-            .arg("-b")
-            .arg(loop_dev));
-        loop_released(
-            deleted,
-            || state(image),
-            RELEASE_CHECKS,
-            std::time::Duration::from_millis(100),
-        )
-    };
-    match state(image).map_err(|e| e.to_string())? {
-        State::Absent => Err(format!(
-            "{} does not exist",
-            crate::diag::visible_path(image)
-        )),
-        State::Detached => Ok(()),
-        State::Attached { loop_dev } => delete(&loop_dev),
-        State::Mounted { loop_dev, .. } => {
-            run(Command::new(&udisks)
-                .arg("unmount")
-                .arg("-b")
-                .arg(&loop_dev))?;
-            // The device may already be gone once the unmount completes, and there is then nothing
-            // left to delete.
-            if matches!(state(image), Ok(State::Detached)) {
-                return Ok(());
-            }
-            delete(&loop_dev)
-        }
-    }
+    take_down(
+        || state(image),
+        |loop_dev| run(Command::new(&udisks).arg("unmount").arg("-b").arg(loop_dev)).map(|_| ()),
+        |loop_dev| release_loop(&udisks, loop_dev),
+        RELEASE_CHECKS,
+        RELEASE_PAUSE,
+    )
+    .map_err(|stands| match stands {
+        Standing::NoImage => format!("{} does not exist", crate::diag::visible_path(image)),
+        Standing::Because(why) => why,
+    })
 }
 
-/// How many times [`loop_released`] reads the state again before a failed `loop-delete` stands.
+/// How many times a volume is found still up, or its device still attached, before that stands.
 const RELEASE_CHECKS: u32 = 10;
 
-/// What a `loop-delete` amounts to, given how the image stands after it.
+/// How long to wait between two of those reads.
+const RELEASE_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Release through udisks a loop device [`state`] has just found attached, unless it goes by itself.
+fn release_loop(udisks: &Path, loop_dev: &str) -> Result<(), String> {
+    let name = loop_dev.strip_prefix("/dev/").unwrap_or(loop_dev);
+    let sysfs = Path::new("/sys/block").join(name).join("loop");
+    if goes_by_itself(&sysfs, RELEASE_CHECKS, RELEASE_PAUSE) {
+        return Ok(());
+    }
+    run(Command::new(udisks)
+        .arg("loop-delete")
+        .arg("-b")
+        .arg(loop_dev))
+    .map(|_| ())
+}
+
+/// Whether the loop device described under `sysfs` lets go of its file without being asked, which is
+/// waited for: `checks` reads of it, `pause` apart. One that is not there has gone already, which
+/// holds only of a device that was read there before.
 ///
-/// A `loop-delete` can fail with "No such device or address" over a device that is already gone,
-/// which is what `down` was asked for. Not through autoclear: the loop devices udisks attaches here
-/// carry none (measured: `loop/autoclear` reads 0 on a mounted volume). So a failure is weighed
-/// against the state rather than its message: the image no longer backing any loop device
-/// is success, read again up to `checks` times `pause` apart while a release may still be under
-/// way. Anything else, an unreadable state included, leaves the failure standing. That rests on
-/// [`state`] answering [`State::Detached`] only when no loop device backs the image, and an error
-/// when it cannot tell.
-fn loop_released(
-    deleted: Result<String, String>,
+/// A desktop that mounts a loop device by itself sets autoclear on it, and the kernel then detaches
+/// it once it is unmounted. Asked to release one that has just gone, udisks no longer knows whose it
+/// was, and has the user authenticate as an administrator to release another's: a dialog over
+/// nothing. A device without autoclear is answered for at once, and one that stays attached all the
+/// same is left to be released.
+fn goes_by_itself(sysfs: &Path, checks: u32, pause: std::time::Duration) -> bool {
+    let read = |name: &str| std::fs::read(sysfs.join(name)).ok();
+    let carried = read("backing_file");
+    for _ in 0..checks {
+        // Another file there is another attachment, made since.
+        if carried.is_none() || read("backing_file") != carried {
+            return true;
+        }
+        if read("autoclear").is_none_or(|flag| flag.trim_ascii() != b"1") {
+            return false;
+        }
+        std::thread::sleep(pause);
+    }
+    false
+}
+
+/// Why [`take_down`] did not leave the image detached.
+#[derive(Debug, PartialEq, Eq)]
+enum Standing {
+    /// There is no image at the path.
+    NoImage,
+    /// What a step was refused for, or what still holds the volume.
+    Because(String),
+}
+
+/// Unmount a volume and release its loop device, through `unmount` and `delete`, each given the
+/// device. `now` reads the state of the image, and nothing but [`State::Detached`] is success.
+///
+/// The state is read again after each unmount that went through and after the release, whatever it
+/// answered, since neither settles it:
+///
+/// - A desktop mounts by itself a loop device its user attaches, and can do so between the two
+///   steps. `loop-delete` succeeds all the same, over a device the kernel then keeps for as long as
+///   it is mounted. That mount is undone like the first, and the device goes with it.
+/// - `loop-delete` can fail with "No such device or address" over a device that is already gone,
+///   which is what was asked for.
+///
+/// The release is asked for once: a refusal can be the user's own, who declined to authenticate.
+/// After it the state is read up to `checks` times, `pause` apart, while the release may still be
+/// under way. That rests on [`state`] answering [`State::Detached`] only when no loop device backs
+/// the image, and an error when it cannot tell.
+fn take_down(
     mut now: impl FnMut() -> io::Result<State>,
+    mut unmount: impl FnMut(&str) -> Result<(), String>,
+    mut delete: impl FnMut(&str) -> Result<(), String>,
     checks: u32,
     pause: std::time::Duration,
-) -> Result<(), String> {
-    let Err(failure) = deleted else {
-        return Ok(());
-    };
-    for check in 0..checks {
-        if check > 0 {
-            std::thread::sleep(pause);
+) -> Result<(), Standing> {
+    let mut deleted: Option<Result<(), String>> = None;
+    let mut left = checks;
+    loop {
+        let holds = match now() {
+            Ok(State::Detached) => return Ok(()),
+            Ok(State::Absent) => return Err(Standing::NoImage),
+            Ok(State::Mounted { loop_dev, .. }) if left > 0 => {
+                left -= 1;
+                unmount(&loop_dev).map_err(Standing::Because)?;
+                continue;
+            }
+            Ok(State::Mounted { mount_point, .. }) => format!(
+                "the volume is still mounted at {}: another program mounts it again each time it \
+                 is unmounted",
+                crate::diag::visible_path(&mount_point)
+            ),
+            Ok(State::Attached { loop_dev }) => {
+                if deleted.is_none() {
+                    deleted = Some(delete(&loop_dev));
+                    continue;
+                }
+                format!(
+                    "{} still carries the volume: another program holds it open",
+                    crate::diag::visible(&loop_dev)
+                )
+            }
+            Err(e) => e.to_string(),
+        };
+        let Some(answer) = &deleted else {
+            return Err(Standing::Because(holds));
+        };
+        if left == 0 {
+            return Err(Standing::Because(answer.clone().err().unwrap_or(holds)));
         }
-        if matches!(now(), Ok(State::Detached)) {
-            return Ok(());
-        }
+        left -= 1;
+        std::thread::sleep(pause);
     }
-    Err(failure)
 }
 
 /// The host bytes the image actually occupies, as opposed to the size it declares.
@@ -3480,60 +3578,230 @@ this line has no separator at all
         );
     }
 
-    /// A `loop-delete` that fails over a device already released did what `down` was asked for, so
-    /// it is a success once the image backs no loop device, including when the release lands a
-    /// moment later. A device still attached, or
-    /// a state that cannot be read, leaves the failure as it was.
+    /// A volume is down once its image backs no loop device, whatever the steps answered: one a
+    /// desktop mounted again between the unmount and the release is unmounted again, and a release
+    /// refused over a device already gone is no failure. Anything still up, or a state that cannot
+    /// be read, is one, and says what a step was refused for before what is left to see.
     #[test]
-    fn a_loop_delete_over_a_device_already_released_is_not_a_failure() {
-        let pause = std::time::Duration::ZERO;
-        let attached = || State::Attached {
-            loop_dev: "/dev/loop7".to_string(),
-        };
-        let enxio = || Err("No such device or address".to_string());
-
-        let mut reads = 0;
-        let ok = loop_released(
-            Ok(String::new()),
-            || {
-                reads += 1;
-                Ok(attached())
-            },
-            3,
-            pause,
+    fn a_volume_is_down_only_once_its_image_backs_no_device() {
+        fn mounted() -> io::Result<State> {
+            Ok(State::Mounted {
+                loop_dev: "/dev/loop7".to_string(),
+                mount_point: PathBuf::from("/run/media/u/vol"),
+                options: "rw".to_string(),
+            })
+        }
+        fn attached() -> io::Result<State> {
+            Ok(State::Attached {
+                loop_dev: "/dev/loop7".to_string(),
+            })
+        }
+        fn detached() -> io::Result<State> {
+            Ok(State::Detached)
+        }
+        fn unread() -> io::Result<State> {
+            Err(io::Error::other("no table"))
+        }
+        type Reads = &'static [fn() -> io::Result<State>];
+        type Case = (
+            &'static str,
+            Reads,
+            Result<(), &'static str>,
+            Result<(), &'static str>,
+            &'static str,
+            Result<(), &'static str>,
         );
-        assert_eq!(
-            (ok, reads),
-            (Ok(()), 0),
-            "a delete that succeeded reads nothing"
-        );
-
-        assert_eq!(
-            loop_released(enxio(), || Ok(State::Detached), 3, pause),
-            Ok(()),
-            "the device was already gone"
-        );
-        let mut later = [Ok(attached()), Ok(attached()), Ok(State::Detached)].into_iter();
-        assert_eq!(
-            loop_released(enxio(), || later.next().unwrap(), 3, pause),
-            Ok(()),
-            "the release landed while it was being read"
-        );
-        assert_eq!(
-            loop_released(enxio(), || Ok(attached()), 3, pause),
-            enxio().map(|_: String| ()),
-            "the device is still attached"
-        );
-        assert_eq!(
-            loop_released(
-                enxio(),
-                || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
-                3,
-                pause
+        // The last state of each list is the one every later read gives.
+        let cases: [Case; 11] = [
+            ("not attached", &[detached], Ok(()), Ok(()), "", Ok(())),
+            (
+                "mounted",
+                &[mounted, attached, detached],
+                Ok(()),
+                Ok(()),
+                "ud",
+                Ok(()),
             ),
-            enxio().map(|_: String| ()),
-            "a state that cannot be read is not a released device"
+            (
+                "gone with its mount",
+                &[mounted, detached],
+                Ok(()),
+                Ok(()),
+                "u",
+                Ok(()),
+            ),
+            (
+                "mounted again before the release",
+                &[mounted, attached, mounted, detached],
+                Ok(()),
+                Ok(()),
+                "udu",
+                Ok(()),
+            ),
+            (
+                "mounted again each time",
+                &[mounted],
+                Ok(()),
+                Ok(()),
+                "uuu",
+                Err("still mounted at /run/media/u/vol"),
+            ),
+            (
+                "in use",
+                &[mounted],
+                Err("target is busy"),
+                Ok(()),
+                "u",
+                Err("target is busy"),
+            ),
+            (
+                "already gone when released",
+                &[attached, attached, detached],
+                Ok(()),
+                Err("No such device"),
+                "d",
+                Ok(()),
+            ),
+            (
+                "not released",
+                &[attached],
+                Ok(()),
+                Err("Not authorized"),
+                "d",
+                Err("Not authorized"),
+            ),
+            (
+                "released, and held open",
+                &[attached],
+                Ok(()),
+                Ok(()),
+                "d",
+                Err("/dev/loop7 still carries the volume"),
+            ),
+            (
+                "not read at first",
+                &[unread],
+                Ok(()),
+                Ok(()),
+                "",
+                Err("no table"),
+            ),
+            (
+                "not read once released",
+                &[attached, unread],
+                Ok(()),
+                Err("Not authorized"),
+                "d",
+                Err("Not authorized"),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (shape, reads, unmount, delete, steps, wanted) in cases {
+            let (mut read, taken) = (0, std::cell::RefCell::new(String::new()));
+            let step = |name: char, answer: Result<(), &str>| {
+                taken.borrow_mut().push(name);
+                answer.map_err(str::to_string)
+            };
+            let got = take_down(
+                || {
+                    read += 1;
+                    reads[(read - 1).min(reads.len() - 1)]()
+                },
+                |_| step('u', unmount),
+                |_| step('d', delete),
+                3,
+                std::time::Duration::ZERO,
+            );
+            let met = match (&got, wanted) {
+                (Ok(()), Ok(())) => true,
+                (Err(Standing::Because(why)), Err(wanted)) => why.contains(wanted),
+                _ => false,
+            };
+            if !met || *taken.borrow() != steps {
+                wrong.push(format!("{shape}: {got:?} after {:?}", taken.borrow()));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+        let no_image = take_down(
+            || Ok(State::Absent),
+            |_| Ok(()),
+            |_| Ok(()),
+            3,
+            std::time::Duration::ZERO,
         );
+        assert_eq!(no_image, Err(Standing::NoImage));
+    }
+
+    /// A loop device that detaches by itself is waited for, not asked for: gone, taken by another file
+    /// since, or going while it is read. One without autoclear, or that stays, is left to be asked
+    /// for.
+    #[test]
+    fn a_device_that_goes_by_itself_is_not_asked_for() {
+        let ms = std::time::Duration::from_millis;
+        let base = crate::testutil::TmpDir::new();
+        let device = |name: &str, autoclear: &str| {
+            let dir = base.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("backing_file"), "/vol/a.btrfs\n").unwrap();
+            std::fs::write(dir.join("autoclear"), autoclear).unwrap();
+            dir
+        };
+        assert!(goes_by_itself(&base.path().join("none"), 3, ms(0)));
+        assert!(!goes_by_itself(&device("kept", "0\n"), 1000, ms(1000)));
+        assert!(!goes_by_itself(&device("held", "1\n"), 3, ms(0)));
+
+        for (name, taken) in [("going", false), ("taken", true)] {
+            let dir = device(name, "1\n");
+            let gone = std::thread::scope(|s| {
+                s.spawn(|| {
+                    std::thread::sleep(ms(30));
+                    if taken {
+                        std::fs::write(dir.join("next"), "/vol/b.btrfs\n").unwrap();
+                        std::fs::rename(dir.join("next"), dir.join("backing_file")).unwrap();
+                    } else {
+                        std::fs::rename(&dir, base.path().join("gone")).unwrap();
+                    }
+                });
+                goes_by_itself(&dir, 1000, ms(10))
+            });
+            assert!(gone, "{name}");
+        }
+    }
+
+    /// A mount refused because a desktop mounted the volume first is a volume that is up. Refused
+    /// over one that is not, or that cannot be told, it stays a refusal, and an answer that names no
+    /// mount point is told apart, since there is then a mount to undo.
+    #[test]
+    fn a_mount_another_program_made_first_is_taken() {
+        let refused = || Err("AlreadyMounted".to_string());
+        let up = || {
+            Ok(State::Mounted {
+                loop_dev: "/dev/loop7".to_string(),
+                mount_point: PathBuf::from("/run/media/u/vol"),
+                options: "rw".to_string(),
+            })
+        };
+        let there = Ok(PathBuf::from("/run/media/u/vol"));
+        assert_eq!(mounted_at(refused(), up), there);
+        let said = "Mounted /dev/loop7 at /run/media/u/vol\n".to_string();
+        assert_eq!(mounted_at(Ok(said), || Ok(State::Detached)), there);
+
+        let still = Err(NotMounted::Refused("AlreadyMounted".to_string()));
+        let attached = || {
+            Ok(State::Attached {
+                loop_dev: "/dev/loop7".to_string(),
+            })
+        };
+        assert_eq!(mounted_at(refused(), attached), still);
+        assert_eq!(
+            mounted_at(refused(), || Err(io::Error::other("no table"))),
+            still
+        );
+        assert!(matches!(
+            mounted_at(Ok("what".to_string()), up),
+            Err(NotMounted::Unread(_))
+        ));
     }
 
     /// A command waiting on another sbx's lock says what that one may be doing: formatting or
