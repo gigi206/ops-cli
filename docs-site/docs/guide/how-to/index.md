@@ -20,7 +20,7 @@ is linked at every step, not repeated.
 - [Give an agent a credential it can use but never read](inject-a-credential): a
   `[secret]` block from nothing to a verified injection, and what then watches it.
 - [Run an agent in the background and check on it](background-agent): `--detach`, the
-  four observation feeds, attaching to a live cage, and ending it.
+  views of what it prints and does, attaching to a live cage, and ending it.
 - [Choose the tools an agent cage needs](recommended-tools): the recommended set, where
   to declare each tier, and how to pin versions.
 
