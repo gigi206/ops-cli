@@ -617,6 +617,38 @@ fn net_allow_persists_a_tcp_rule_that_reloads_as_a_splice() {
     );
 }
 
+/// `test net` names the programs a reserved destination is held for, over HTTPS and for a raw
+/// splice: the proxy refuses it to any other, which `ALLOWED` or `SPLICED` alone does not say.
+#[test]
+fn test_net_names_the_programs_a_reserved_destination_is_held_for() {
+    let fx = Project::new("net");
+    fx.write_global(
+        "[network]\nmode = \"deny\"\nallow = [\"*.example.com\"]\n\
+         [network.reserve.\"git.example.com\"]\nby = [\"git-remote-http\"]\n\
+         [network.reserve.\"tcp://git.example.com:22\"]\nby = [\"ssh\"]\n",
+    );
+    for (target, verdict, programs) in [
+        (
+            "https://git.example.com/x",
+            "ALLOWED",
+            Some("git-remote-http"),
+        ),
+        ("tcp://git.example.com:22", "SPLICED", Some("ssh")),
+        ("https://www.example.com/x", "ALLOWED", None),
+    ] {
+        let out = fx.run_ok(&["test", "net", target]);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains(verdict), "{target}: {said}");
+        match programs {
+            Some(by) => assert!(
+                said.contains(&format!("for: {by}\n  any other program is refused")),
+                "{target}: {said}"
+            ),
+            None => assert!(!said.contains("reserved"), "{target}: {said}"),
+        }
+    }
+}
+
 #[test]
 fn net_allow_rejects_a_portless_tcp_rule() {
     // A raw splice must name the port it opens — a port-less `tcp://` rule is refused at the CLI

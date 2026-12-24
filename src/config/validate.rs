@@ -1381,7 +1381,9 @@ pub(super) fn validate_network_table(
         groups,
     );
     // `reserve` opens each destination it names, to the programs its `by` names only: its rules
-    // join `allow`, and the reservations ride the policy for the proxy to ask after an allow.
+    // join `allow`, and the reservations ride the policy for the proxy to ask after an allow. A
+    // destination an entry of `allow` opens already, here or in the layer added to, is not opened
+    // twice: every listing would show the rule as many times.
     let reserved = parse_reservations(
         warnings,
         refusals,
@@ -1390,7 +1392,15 @@ pub(super) fn validate_network_table(
         table.reserve,
         groups,
     );
-    allow.extend(reserved.iter().map(|r| r.rule().clone()));
+    let below: &[crate::allowlist::Rule] = match parent {
+        NetworkPolicy::Allowlist(below) if amends_below => below.allow_rules(),
+        _ => &[],
+    };
+    for rule in reserved.iter().map(|r| r.rule()) {
+        if !allow.contains(rule) && !below.contains(rule) {
+            allow.push(rule.clone());
+        }
+    }
     let deny = classify_entries(
         warnings,
         refusals,

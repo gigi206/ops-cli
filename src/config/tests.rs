@@ -17510,6 +17510,66 @@ fn an_amending_overlay_adds_its_reservations_to_the_layer_below() {
     assert_eq!(p.reserved().len(), 2);
 }
 
+/// A reservation joins its rule to `allow`, once: a destination an entry opens already, in the same
+/// table or in the layer below, is listed as it was. One written for other verbs is another rule.
+#[test]
+fn a_reservation_of_a_destination_already_allowed_lists_it_once() {
+    let rules = |policy: &crate::allowlist::EgressPolicy| -> Vec<String> {
+        policy.allow_rules().iter().map(|r| r.to_string()).collect()
+    };
+    let (both, _, _) = reserve_policy(
+        "mode = \"deny\"\nallow = [\"a.example.com\", \"{GET} b.example.com\"]\n\
+         [reserve.\"https://a.example.com\"]\nby = [\"git\"]\n\
+         [reserve.\"b.example.com\"]\nby = [\"git\"]\n",
+        &NetGroups::new(),
+    );
+    assert_eq!(
+        rules(&both),
+        [
+            "https://a.example.com",
+            "{GET} https://b.example.com",
+            "https://b.example.com"
+        ]
+    );
+    assert_eq!(both.reserved().len(), 2);
+
+    let table: NetworkTable =
+        toml::from_str("[reserve.\"a.example.com\"]\nby = [\"gh\"]\n").unwrap();
+    let policy = super::validate_network_amending(
+        &mut Vec::new(),
+        &mut Vec::new(),
+        "app `demo`",
+        NetworkField::Table(table),
+        &NetGroups::new(),
+        &NetworkPolicy::Allowlist(Box::new(both.clone())),
+    )
+    .expect("the overlay validates");
+    let NetworkPolicy::Allowlist(amended) = policy else {
+        panic!("an amending overlay stays a filtering policy");
+    };
+    assert_eq!(rules(&amended), rules(&both));
+    let held: Vec<_> = amended.reserved_for("a.example.com", 443).collect();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].by(), ["gh"]);
+
+    // A table with a `mode` replaces the layer below, so the rule it reserves is its own to list.
+    let table: NetworkTable =
+        toml::from_str("mode = \"deny\"\n[reserve.\"a.example.com\"]\nby = [\"gh\"]\n").unwrap();
+    let policy = super::validate_network_amending(
+        &mut Vec::new(),
+        &mut Vec::new(),
+        "app `demo`",
+        NetworkField::Table(table),
+        &NetGroups::new(),
+        &NetworkPolicy::Allowlist(Box::new(both)),
+    )
+    .expect("the table validates");
+    let NetworkPolicy::Allowlist(replaced) = policy else {
+        panic!("a table with a mode is a filtering policy");
+    };
+    assert_eq!(rules(&replaced), ["https://a.example.com"]);
+}
+
 /// One destination holds one reservation: two spellings of it in one table are refused, and a
 /// mode-less overlay reserving it again replaces the layer below's rather than adding to it.
 #[test]

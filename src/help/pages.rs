@@ -2950,7 +2950,8 @@ pub(super) const PAGES: &[Page] = &[
         details: "Reports ALLOWED/DENIED/WOULD ASK and the rule that decides it, against the effective\n\
             egress policy a launch serves: the built-in self-equip allow-set is included, and a\n\
             declared credential injection is noted (by header and source, never the value, and not\n\
-            resolved). A `tcp://host:port` target instead reports SPLICED/NOT SPLICED — whether a\n\
+            resolved). A destination `[network.reserve]` holds is reported with the programs it is\n\
+            held for. A `tcp://host:port` target instead reports SPLICED/NOT SPLICED — whether a\n\
             `tcp://` rule would tunnel it raw (uninspected) or it would take the inspected L7 path.\n\
             Reflects the trust gate (an untrusted project's policy is dropped). No nix.",
     },

@@ -294,7 +294,11 @@ fn net_test(args: &[OsString]) -> ExitCode {
                     );
                     return ExitCode::SUCCESS;
                 }
-                crate::cli::print_document(&render_l4_decision(target, &l4, &pal));
+                let mut verdict = render_l4_decision(target, &l4, &pal);
+                if matches!(l4, allowlist::L4Decision::Splice(_)) {
+                    verdict.push_str(&render_reservations(&effective, &host, port, &pal));
+                }
+                crate::cli::print_document(&verdict);
                 return ExitCode::SUCCESS;
             }
             // The whole verdict is assembled by one presenter, so what this command prints for a
@@ -435,6 +439,11 @@ fn render_sent_url_verdict(
         return Ok(o);
     }
     o.push_str(&render_net_decision(&shown, &decision, builtin, pal));
+    // The proxy asks who holds the connection once the request is let through, by a rule or by the
+    // answer to a prompt.
+    if allowed || matches!(decision, allowlist::Decision::Ask) {
+        o.push_str(&render_reservations(effective, &host, port, pal));
+    }
     if allowed
         && host.parse::<std::net::IpAddr>().is_err()
         && !sandbox::names_exact_host(&host, deciding)
@@ -556,6 +565,41 @@ fn render_net_decision(
             );
         }
     }
+    o
+}
+
+/// Who may have a destination that `[network.reserve]` holds for named programs: a line for each
+/// reservation covering it, whatever the plane, and what they come to together, since the proxy
+/// wants a program every one of them names. Without it, the verdict reads as an answer for every
+/// program in the cage.
+fn render_reservations(
+    policy: &allowlist::EgressPolicy,
+    host: &str,
+    port: u16,
+    pal: &style::Palette,
+) -> String {
+    use std::fmt::Write as _;
+    let (n, dim, r) = (pal.name, pal.dim, pal.reset);
+    let mut o = String::new();
+    for held in policy.reserved_for(host, port) {
+        let by: Vec<String> = held
+            .by()
+            .iter()
+            .map(|program| diag::visible(program))
+            .collect();
+        let _ = writeln!(
+            o,
+            "  {dim}reserved by{r} {n}{}{r} {dim}for:{r} {n}{}{r}",
+            shown_rule(held.rule()),
+            by.join(", ")
+        );
+    }
+    let together = match o.lines().count() {
+        0 => return o,
+        1 => "any other program is refused",
+        _ => "a program is refused unless every reservation above names it",
+    };
+    let _ = writeln!(o, "  {dim}{together}{r}");
     o
 }
 
@@ -1747,6 +1791,81 @@ mod tests {
         assert!(
             out.contains("note: the fragment `#frag` stays with the client and is not sent"),
             "the line names what was left out: {out}"
+        );
+    }
+
+    /// A destination held for named programs is reported with them, on every plane and whichever
+    /// rule or prompt lets it through: the proxy refuses it to any other program. A denied one is
+    /// not.
+    #[test]
+    fn a_reserved_destination_is_reported_with_the_programs_it_is_held_for() {
+        let p = style::Palette::plain();
+        let rule = |raw: &str| allowlist::classify(raw).unwrap();
+        let held = |raw: &str, by: &str| {
+            allowlist::Reservation::new(rule(raw), vec![by.to_string()]).unwrap()
+        };
+        let policy = allowlist::EgressPolicy::new(
+            vec![
+                rule("*.example.com"),
+                rule("http://git.example.com"),
+                rule("tcp://git.example.com:22"),
+            ],
+            vec![rule("shut.example.com")],
+        )
+        .with_reserved(vec![
+            held("git.example.com", "git-remote-http"),
+            held("http://git.example.com", "gi\x1b[31mt"),
+            held("tcp://git.example.com:22", "ssh"),
+            held("shut.example.com", "curl"),
+        ]);
+        let said = |url: &str| render_url_verdict(url, &policy, &policy, "GET", &[], &p).unwrap();
+        let line = "  reserved by https://git.example.com for: git-remote-http\n  \
+                    any other program is refused\n";
+        let https = said("https://git.example.com/x");
+        assert!(https.starts_with("ALLOWED"), "{https}");
+        assert!(https.contains(line), "{https}");
+        let clear = said("http://git.example.com/x");
+        assert!(clear.contains("for: gi\\x1b[31mt\n"), "{clear}");
+        for free in ["https://other.example.com/", "https://shut.example.com/"] {
+            assert!(!said(free).contains("reserved"), "{}", said(free));
+        }
+        assert!(
+            render_reservations(&policy, "git.example.com", 22, &p).contains("for: ssh\n"),
+            "a raw splice is held as well"
+        );
+
+        // Reserved for a raw splice alone, the destination is prompted for over HTTPS, and the
+        // answer opens it to the same programs only.
+        let asking = allowlist::EgressPolicy::new(vec![rule("tcp://git.example.com:443")], vec![])
+            .with_default(allowlist::DefaultAction::Ask)
+            .with_reserved(vec![held("tcp://git.example.com:443", "ssh")]);
+        let asked = render_url_verdict(
+            "https://git.example.com/x",
+            &asking,
+            &asking,
+            "GET",
+            &[],
+            &p,
+        )
+        .unwrap();
+        assert!(asked.starts_with("WOULD ASK"), "{asked}");
+        assert!(asked.contains("for: ssh\n"), "{asked}");
+
+        // Of two reservations covering one destination, each has to name the program.
+        let both =
+            allowlist::EgressPolicy::new(vec![rule("*.example.com")], vec![]).with_reserved(vec![
+                held("*.example.com", "git"),
+                held("api.example.com", "curl"),
+            ]);
+        assert_eq!(
+            render_reservations(&both, "api.example.com", 443, &p),
+            "  reserved by https://*.example.com for: git\n  \
+             reserved by https://api.example.com for: curl\n  \
+             a program is refused unless every reservation above names it\n"
+        );
+        assert!(
+            render_reservations(&both, "www.example.com", 443, &p)
+                .ends_with("for: git\n  any other program is refused\n"),
         );
     }
 

@@ -954,7 +954,8 @@ ssh reaches a privileged port through the `ProxyCommand` sbx writes for it, and 
 that relay is the ssh that launched it, so `by = ["ssh"]` names the client you ran. Any other
 program reaching either is refused with a `403` whose `X-Sbx-Egress-Reason` is `by-mismatch`, and
 [`sbx net logs`](../networking/observability#which-program-made-the-request) shows the refusal with
-the program that made it, which is the name to write. The rest of `*.example.com` stays open to
+the program that made it, which is the name to write. [`sbx test net`](../cli/test#sbx-test-net)
+names the programs a destination is reserved for. The rest of `*.example.com` stays open to
 every program: the wider `allow` does not reopen a reserved destination.
 
 A reservation is also the rule that opens its destination to the programs it names. Its key
