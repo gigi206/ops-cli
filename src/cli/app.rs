@@ -1395,8 +1395,8 @@ fn app_rm_purge(names: &[&str], gc: bool) -> ExitCode {
         outln!(
             "{}",
             style::dim_prose(
-                "note: `--gc` swept this project's store; run `sbx gc --prune` in the apps' other \
-                 projects to reclaim their copies too.",
+                "note: `--gc` reaches this project's store only; run `sbx gc --prune` in the apps' \
+                 other projects to reclaim their copies too.",
                 &pal
             )
         );
@@ -2810,6 +2810,29 @@ fn project_tool_specs(
     Ok(Some(specs))
 }
 
+/// What activation records asked for before a prune removed anything, by their path, or why one
+/// could not be read.
+type ActivationsBefore =
+    std::collections::BTreeMap<std::path::PathBuf, Result<sandbox::ToolSpecs, String>>;
+
+/// The file of the app home `home` that records the mise tools the app activated in it.
+fn activation_record(home: &Path) -> std::path::PathBuf {
+    home.join(".config/mise/config.toml")
+}
+
+/// What the activation record at `record` asks for, with what it asked for before this prune
+/// changed it when `before` holds that.
+fn activation_specs(
+    before: &ActivationsBefore,
+    record: &Path,
+) -> std::io::Result<sandbox::ToolSpecs> {
+    let mut specs = sandbox::mise_tool_specs(record)?;
+    if let Some(before) = before.get(record) {
+        specs.extend(before.clone().map_err(std::io::Error::other)?);
+    }
+    Ok(specs)
+}
+
 /// `sbx app prune <name>|--all [--stale] [--drop <entry>]... [--reset] [--yes]`: remove the mise
 /// tools an app's home(s) carry that the app's config does **not** declare — the `installed
 /// (undeclared)` leftovers `sbx app show` surfaces (a former profile's tool, or one added by hand).
@@ -2879,6 +2902,11 @@ fn app_prune(args: &[OsString]) -> ExitCode {
     // cannot be read whole as it stands.
     let mut held: Vec<String> = Vec::new();
     let mut had_error = false;
+    // What the activation record of each app pruned so far asked for before anything was removed,
+    // by its path. A sweep of undeclared tools rewrites that record and `--drop` can take it, so a
+    // sweep of stale versions that read it afterwards would keep less than the preview says. Held
+    // across the apps, since the record of one also governs the pools of its neighbours.
+    let mut asked: ActivationsBefore = std::collections::BTreeMap::new();
 
     // The live-session guard below reads the registry here for the whole sweep, and again for each
     // app once it holds that app's project store locks. An error reading it refuses the run rather
@@ -3009,11 +3037,19 @@ fn app_prune(args: &[OsString]) -> ExitCode {
         }
         let declared = declared_mise_tokens(&resolved, app_name);
         let declared: Vec<&str> = declared.iter().map(String::as_str).collect();
-        for home in &homes {
+        if stale {
+            for home in &homes {
+                let record = activation_record(&home.dir);
+                let specs = sandbox::mise_tool_specs(&record).map_err(|e| e.to_string());
+                asked.insert(record, specs);
+            }
+        }
+        let mut swept: Vec<sandbox::Swept> = homes.iter().map(|_| Default::default()).collect();
+        for (home, swept) in homes.iter().zip(&mut swept) {
             // `--reset` stands instead of the tool sweep rather than beside it: it takes the
             // directory the sweep would have worked through.
             let pruned = if sweep {
-                sandbox::prune_app_tools(&home.dir, &declared, apply)
+                sandbox::prune_app_tools(&home.dir, &declared, apply, swept)
             } else {
                 sandbox::Taken::nothing()
             };
@@ -3022,7 +3058,7 @@ fn app_prune(args: &[OsString]) -> ExitCode {
             } else if drop.is_empty() {
                 sandbox::Taken::nothing()
             } else {
-                sandbox::drop_home_entries(&home.dir, &drop, apply)
+                sandbox::drop_home_entries(&home.dir, &drop, apply, swept)
             };
             let location = home_location(home);
             for failed in [&pruned.failed, &taken.failed] {
@@ -3105,10 +3141,9 @@ fn app_prune(args: &[OsString]) -> ExitCode {
         // them in it, and every project a global app was launched in, whose cages take a tool from
         // the app's home before they install it. One that is there but cannot be read leaves the pool
         // alone: an unknown answer is not an empty one.
-        for home in &homes {
+        for (home, swept) in homes.iter().zip(&swept) {
             let wanted = || -> std::io::Result<Option<sandbox::ToolSpecs>> {
-                let mut specs =
-                    sandbox::mise_tool_specs(&home.dir.join(".config/mise/config.toml"))?;
+                let mut specs = activation_specs(&asked, &activation_record(&home.dir))?;
                 if let Some(id) = &home.project_id {
                     let Some(asked) = project_tool_specs(&layout, id)? else {
                         return Ok(None);
@@ -3141,6 +3176,7 @@ fn app_prune(args: &[OsString]) -> ExitCode {
                 Path::new(".local/share/mise/installs"),
                 &specs,
                 apply,
+                swept,
             );
             let where_ = home_location(home);
             report_failed(&stale_versions.failed, app_name, &where_, &mut had_error);
@@ -3152,11 +3188,7 @@ fn app_prune(args: &[OsString]) -> ExitCode {
         // `-g` writes. Reading only the first would call stale a version the project asks for.
         for pool in &pools {
             let activation_of = |app: &str| {
-                layout
-                    .data_dir()
-                    .join("apps")
-                    .join(app)
-                    .join("home/.config/mise/config.toml")
+                activation_record(&layout.data_dir().join("apps").join(app).join("home"))
             };
             // Every file below is read or the pool is left alone: the specs are a union, so one file
             // that was there and not read would narrow it, and the sweep would delete a version
@@ -3165,7 +3197,7 @@ fn app_prune(args: &[OsString]) -> ExitCode {
                 let Some(mut specs) = project_tool_specs(&layout, &pool.project_id)? else {
                     return Ok(None);
                 };
-                specs.extend(sandbox::mise_tool_specs(&activation_of(app_name))?);
+                specs.extend(activation_specs(&asked, &activation_of(app_name))?);
                 // And the other apps of this project, because `[apps] share_install_pools` lets one
                 // resolve out of another's pool: a tool this app equipped once and no longer asks
                 // for may be the one a neighbour found here and therefore never installed itself,
@@ -3178,7 +3210,7 @@ fn app_prune(args: &[OsString]) -> ExitCode {
                 for neighbour in
                     sandbox::inspect::project_apps(layout.data_dir(), &pool.project_id, app_name)?
                 {
-                    specs.extend(sandbox::mise_tool_specs(&activation_of(&neighbour))?);
+                    specs.extend(activation_specs(&asked, &activation_of(&neighbour))?);
                 }
                 Ok(Some(specs))
             };
@@ -3193,8 +3225,14 @@ fn app_prune(args: &[OsString]) -> ExitCode {
                     continue;
                 }
             };
-            let stale_versions =
-                sandbox::prune_stale_versions(&pool.dir, Path::new("installs"), &specs, apply);
+            // Neither of the steps above takes anything from a pool, which is outside the homes.
+            let stale_versions = sandbox::prune_stale_versions(
+                &pool.dir,
+                Path::new("installs"),
+                &specs,
+                apply,
+                &sandbox::Swept::default(),
+            );
             let where_ = pool_location(&pool.project_id);
             report_failed(&stale_versions.failed, app_name, &where_, &mut had_error);
             let stale_versions = stale_versions.gone;

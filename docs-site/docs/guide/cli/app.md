@@ -683,6 +683,10 @@ names is asking for it. `prefix:2` is read as `2`. A version written in a form t
 which entry of the pool it means (`ref:main`, `sub-1:27`, a `path`, a template) keeps every version
 of that tool.
 
+Plain `prune` takes an undeclared tool out of the activation record, and `--drop` can take the
+record itself. It is read before either, so a version it names is kept by this run, applied or
+previewed, and a version inside a tool or an entry already taken is not counted a second time.
+
 A third source joins them for a per-project pool: the activation record of every other app that
 has run in the same project, whether or not it installed anything there. Where the project sets
 [`[apps] share_install_pools`](../configuration/packages#apps-share_install_pools-when-two-apps-in-one-project-equip-the-same-tool),
