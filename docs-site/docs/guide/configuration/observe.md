@@ -116,10 +116,10 @@ Two reasons, and the first is about credentials.
 The process lens records the cage's own command lines. A secret passed as an argument is in one,
 and in memory that secret died when the session did. On disk it does not, so every line is
 substituted against the credentials this launch knows before it is written: a header credential
-the launch resolved appears as `${NAME}`. Three values are not covered: one shorter than the
-[`[redact] min_len`](../secrets/redaction#the-length-floor) floor (8 bytes by default), the secret
-of a [`[broker.<name>]`](broker), and one that the 512-character cap on a command line cuts in two,
-whose first part is then written as it is.
+the launch resolved, or the secret of a [`[broker.<name>]`](broker), appears as `${NAME}`. A value
+that the length cap on a line cuts in two is named the same way when four bytes of it or more are
+left. A value shorter than the [`[redact] min_len`](../secrets/redaction#the-length-floor) floor
+(8 bytes by default) is not covered.
 
 That substitution is against what is known **at the moment of the write**. A credential the launch
 resolves later cannot reach back into a line already on disk. The window is small (secrets are

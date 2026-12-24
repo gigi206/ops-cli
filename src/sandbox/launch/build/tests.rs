@@ -2294,6 +2294,68 @@ fn the_socket_a_standing_broker_note_names_is_written_out() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// A broker's credential joins the set the launch's lines are redacted against, under the broker's
+/// name, as long as the length floor lets it be watched for.
+#[test]
+fn a_brokers_credential_joins_what_the_launchs_lines_are_redacted_against() {
+    let dir = TmpDir::new();
+    let layout = crate::store::Layout::under(&dir.path().join("data"));
+    crate::store::ensure(&layout).unwrap();
+    let plugin = layout.plugins_dir().join("fence");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        "name = \"fence\"\ntype = \"broker\"\nexec = \"broker\"\n[broker]\n\
+         cage_env = [\"FENCE_SOCK\"]\nframing = \"line\"\nmax_frame = 64\nuses_secret = true\n",
+    )
+    .unwrap();
+    std::fs::write(plugin.join("broker"), "").unwrap();
+    std::fs::set_permissions(
+        plugin.join("broker"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    // Beside the project, never in it: a credential the cage could write is refused.
+    let held = dir.path().join("credential");
+    std::fs::write(&held, "fence value==\n").unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    for (floor, joins) in [(8, true), (64, false)] {
+        let mut cfg = crate::testutil::resolved(Vec::new(), Vec::new());
+        cfg.redact_min_len = floor;
+        cfg.brokers = vec![crate::config::BrokerBinding {
+            name: "fence".to_string(),
+            socket: crate::config::BrokerTarget::Unix(PathBuf::from("/dev/null")),
+            allow: Vec::new(),
+            secret: vec![crate::config::SecretSource::File(held.clone())],
+            host: crate::plugins::HostConfig::default(),
+            origin: crate::config::Provenance::Global,
+        }];
+        let needles = crate::sandbox::notify_sink::Needles::default();
+        let host = BrokerHost {
+            layout: &layout,
+            cfg: &cfg,
+            cwd: &project,
+            bwrap: Path::new("/nonexistent/bwrap"),
+            quiet: true,
+            needles: Some(&needles),
+        };
+        assert!(broker_plugins(&host, None).is_ok(), "the broker stands");
+        let line = "cmd=curl fence value== by=fence_value__";
+        let (shown, _) = crate::sandbox::redact::redact_string(
+            line,
+            &needles.read().unwrap(),
+            &crate::sandbox::redact::Placeholder::Plain,
+        );
+        let want = match joins {
+            true => "cmd=curl ${fence} by=${fence}",
+            false => line,
+        };
+        assert_eq!(shown, want, "under a floor of {floor}");
+    }
+}
+
 /// The services the contract is told of are the ones that stand, each with the `allow` its own table
 /// holds. A variable is named where the cage's environment still leads to that service's socket: not
 /// for the earlier of two brokers that claim it, nor where the configuration's `[env]` sets it.

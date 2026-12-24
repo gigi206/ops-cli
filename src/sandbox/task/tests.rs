@@ -354,6 +354,33 @@ fn a_credential_spelled_into_an_exec_path_comes_back_substituted() {
     assert_eq!(out[1].target, "/nix/store/demo/bin/curl");
 }
 
+/// The paths of a refusal are read off the supervisor's feed, which makes the caller one token of a
+/// line: a credential it respelled is still substituted. The beginning of one, left before the cut
+/// of a long target, is not named. A refusal is read inside a cage, and `${NAME}` in place of a
+/// guess at the end of a path that long would say the guess is right.
+#[test]
+fn a_credential_the_feed_respelled_is_substituted_out_of_a_refusal_and_a_guess_is_not_confirmed() {
+    use crate::sandbox::lens::head_field;
+    let needles = vec![SecretNeedle::named(
+        "DEMO_API_KEY",
+        b"s3cr3t value==".to_vec(),
+    )];
+    let long = format!(
+        "/{}s3cr3t value==",
+        "x".repeat(crate::sandbox::SANITIZED_CHARS - 8)
+    );
+    let out = TaskEngine::substituted_refusals(
+        vec![crate::sandbox::proc_enforce::Refusal {
+            caller: head_field("/tmp/s3cr3t value=="),
+            target: crate::sandbox::sanitize(&long),
+        }],
+        &needles,
+        &Placeholder::Plain,
+    );
+    assert_eq!(out[0].caller, "/tmp/${DEMO_API_KEY}");
+    assert!(out[0].target.ends_with("xs3cr3t…"), "{:?}", out[0].target);
+}
+
 // An empty caller is the policy deciding by target alone; scanning must not invent a value for
 // it, because the wire writes `-` for empty and a fabricated one would change the field count.
 #[test]

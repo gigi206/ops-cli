@@ -1064,16 +1064,23 @@ impl TaskEngine {
     /// reported as values substituted out of the *output*, and a path is not output; the caller can
     /// see the substitution in the refusal line it is already reading, so a number would restate what
     /// it is looking at.
+    ///
+    /// The paths come from the supervisor's own feed, which cleaned them, so a value is also looked
+    /// for as a line of it spells one. The feed cuts a long path too, and the beginning of a value
+    /// left before that cut stays as it is ([`super::redact::redact_cut_string`] would name it): this
+    /// text goes back into a cage, where naming a beginning would confirm a guessed one.
     fn substituted_refusals(
         refusals: Vec<super::proc_enforce::Refusal>,
         needles: &[super::proxy::SecretNeedle],
         placeholder: &Placeholder,
     ) -> Vec<super::proc_enforce::Refusal> {
+        let needles = super::redact::as_lines_spell(needles);
+        let shown = |path: &str| super::redact::redact_string(path, &needles, placeholder).0;
         refusals
             .into_iter()
             .map(|r| super::proc_enforce::Refusal {
-                caller: super::redact::redact_string(&r.caller, needles, placeholder).0,
-                target: super::redact::redact_string(&r.target, needles, placeholder).0,
+                caller: shown(&r.caller),
+                target: shown(&r.target),
             })
             .collect()
     }

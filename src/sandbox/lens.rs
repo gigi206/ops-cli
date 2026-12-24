@@ -70,7 +70,10 @@ pub(crate) fn sanitize_detail(s: &str) -> String {
     cut(&super::sanitize(s), DETAIL_MAX)
 }
 
-/// `text` cut by its end to at most `max` characters, the last of them `…` when anything was
+/// What a text [`cut`] shortened ends on.
+pub(crate) const CUT: char = '…';
+
+/// `text` cut by its end to at most `max` characters, the last of them [`CUT`] when anything was
 /// cut. The cut falls between two characters, never inside one.
 pub(crate) fn cut(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
@@ -80,7 +83,7 @@ pub(crate) fn cut(text: &str, max: usize) -> String {
         return String::new();
     }
     let mut out: String = text.chars().take(max - 1).collect();
-    out.push('…');
+    out.push(CUT);
     out
 }
 
@@ -623,7 +626,7 @@ impl Recorder {
     pub(crate) fn record(&self, line: &str) {
         let line = {
             let needles = crate::sandbox::locks::read_locked(&self.needles);
-            crate::sandbox::redact::redact_string(
+            crate::sandbox::redact::redact_cut_string(
                 line,
                 &needles,
                 &crate::sandbox::redact::Placeholder::Plain,
@@ -1837,6 +1840,49 @@ mod tests {
         assert_eq!(
             ring.snapshot(None).events[0].tail,
             "curl -H authorization:sk-abcdefghijklmnop https://api"
+        );
+    }
+
+    /// A lens cleans and cuts its text before the record sees it, so a credential reaches this
+    /// writer spelled as the line spells it, or with its end gone. Neither is written.
+    #[test]
+    fn a_recorded_line_names_a_credential_it_respelled_or_cut() {
+        let value = "sk\tab cd==";
+        let set = needles(&[]);
+        crate::sandbox::notify_sink::publish_needles(
+            &set,
+            &[crate::sandbox::proxy::SecretNeedle::named(
+                "API_TOKEN",
+                value.as_bytes().to_vec(),
+            )],
+        );
+        let dir = crate::testutil::TmpDir::new();
+        let path = dir.path().join("record-1-2.log");
+        let record = Recorder::create(&path, "/p", None, set).unwrap();
+        let ring = Ring::<TestEvent>::new(10).with_record(Some(record));
+        // As the free text of a line, as a token of its head, and cut after its seventh character.
+        let cut_at_seven = format!("{}{value}", "x".repeat(DETAIL_MAX - 8));
+        push_tail(
+            &ring,
+            &super::super::sanitize(&format!("curl {value} https://api")),
+        );
+        push_tail(&ring, &head_field(&super::super::sanitize(value)));
+        push_tail(&ring, &sanitize_detail(&cut_at_seven));
+
+        let body = std::fs::read_to_string(&path).unwrap();
+        let tails: Vec<&str> = body
+            .lines()
+            .filter_map(|l| l.split_once("tail="))
+            .map(|t| t.1)
+            .collect();
+        let cut = format!("{}${{API_TOKEN}}…", "x".repeat(DETAIL_MAX - 8));
+        assert_eq!(
+            tails,
+            [
+                "curl ${API_TOKEN} https://api",
+                "${API_TOKEN}",
+                cut.as_str()
+            ]
         );
     }
 

@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use crate::notify::{Block, Coalescer, NotifyPolicy, Speak};
 use crate::sandbox::proxy::SecretNeedle;
-use crate::sandbox::redact::{Placeholder, redact_string};
+use crate::sandbox::redact::{Placeholder, redact_cut_string};
 
 /// How many pending announcements the queue holds before it starts dropping.
 ///
@@ -139,7 +139,8 @@ const URGENCY_NORMAL: u8 = 1;
 /// Shared and interior-mutable because the notifier is stood up **before** the egress proxy resolves
 /// the launch's credentials — the exec supervisor needs it earlier — so the set is filled in once,
 /// after the fact, rather than making the notifier's construction wait on a resolution it does not
-/// otherwise depend on. Read only on the delivery thread.
+/// otherwise depend on. The session record, the portal's relay and the header of a detached session's
+/// log redact against the same set.
 pub(crate) type Needles = Arc<RwLock<Vec<SecretNeedle>>>;
 
 /// Add `needles` to the set the notifier redacts its announcements against, skipping any it already
@@ -151,23 +152,28 @@ pub(crate) type Needles = Arc<RwLock<Vec<SecretNeedle>>>;
 /// unredacted. The union is bounded by the number of *distinct* credentials declared rather than by
 /// the number of invocations, because an identical needle is recognised and skipped.
 ///
-/// One definition, because two callers publish: the launch, once the credentials first resolve, and
-/// a refresh, when an upstream refusal produces a new value. A set seeded once and never added to is
-/// a notifier redacting against a superseded value.
+/// One definition, because three callers publish: a broker, as its own credential resolves, the
+/// egress proxy, once its credentials first do, and a refresh, when an upstream refusal produces a
+/// new value. A set seeded once and never added to is a notifier redacting against a superseded
+/// value.
 ///
 /// A poisoned lock publishes nothing rather than failing the caller. The alternative would be to end
 /// a launch, or a refresh, over an announcement's redaction: the notifier still holds every needle
 /// published before the poisoning, and what is lost is a value no announcement may yet carry.
+///
+/// Each is added with the spellings a line shows it under ([`super::redact::as_lines_spell`]): what
+/// redacts against this set reads lines, and a line is cleaned as its event is made, ahead of the
+/// redaction.
 pub(crate) fn publish_needles(shared: &Needles, needles: &[SecretNeedle]) {
     let Ok(mut held) = shared.write() else {
         return;
     };
-    for needle in needles {
+    for needle in super::redact::as_lines_spell(needles) {
         let known = held
             .iter()
             .any(|n| n.name() == needle.name() && n.as_bytes() == needle.as_bytes());
         if !known {
-            held.push(needle.clone());
+            held.push(needle);
         }
     }
 }
@@ -1073,8 +1079,8 @@ impl Notifier {
                 // refused. The set is filled once, when the proxy resolves the launch's credentials.
                 let (summary, body) = match needles.read() {
                     Ok(n) => (
-                        redact_string(&summary, &n, &Placeholder::Plain).0,
-                        redact_string(&body, &n, &Placeholder::Plain).0,
+                        redact_cut_string(&summary, &n, &Placeholder::Plain).0,
+                        redact_cut_string(&body, &n, &Placeholder::Plain).0,
                     ),
                     // A poisoned lock means a writer panicked mid-update. The needle set is then of
                     // unknown completeness, so the only safe move is to say nothing rather than emit
@@ -1691,6 +1697,26 @@ mod tests {
             "no part of the credential reaches the toast: {summary:?}"
         );
         assert!(summary.contains("${gh_token}"), "{summary:?}");
+    }
+
+    /// A subject comes from a feed that already cut it to a length. A credential the cut fell inside
+    /// has left its beginning there, which is withheld as the whole would be.
+    #[test]
+    fn the_beginning_of_a_credential_a_feed_cut_is_withheld() {
+        let token = "super-secret-token-value";
+        let needles = vec![SecretNeedle::named("gh_token", token.as_bytes().to_vec())];
+        let subject = crate::sandbox::lens::cut(&format!("host/{token}"), 18);
+        assert_eq!(subject, "host/super-secret…");
+        let out = deliveries(
+            NotifyPolicy::uniform(NotifyMode::Once),
+            needles,
+            true,
+            vec![net_block(&subject, "denied-default")],
+        );
+        assert_eq!(out.len(), 1);
+        let (summary, body, _) = &out[0];
+        assert!(summary.contains("host/${gh_token}…"), "{summary:?}");
+        assert!(!body.contains("super"), "{body:?}");
     }
 
     /// The session label rides the application name, which a desktop shows on a line of its own,

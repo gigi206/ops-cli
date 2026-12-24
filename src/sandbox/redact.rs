@@ -89,6 +89,56 @@ pub(crate) fn redact_named<N: Borrow<SecretNeedle>>(
     needles: &[N],
     placeholder: &Placeholder,
 ) -> (Vec<u8>, usize) {
+    substitute(buf, needles, placeholder, &[])
+}
+
+/// The fewest bytes of a value left before a cut that are named as it. Fewer say next to nothing of
+/// the value, and naming them would name the end of many a text that was cut on something else.
+const CUT_PREFIX_MIN: usize = 4;
+
+/// What the walk of [`substitute`] takes next: where it starts, how many bytes it covers, and which
+/// needle names it.
+#[derive(Clone, Copy)]
+struct Found {
+    at: usize,
+    len: usize,
+    needle: usize,
+}
+
+impl Found {
+    /// Whether the walk takes this one rather than `other`: it starts first, or on the same byte
+    /// and is the longer.
+    fn before(self, other: Option<Found>) -> bool {
+        other.is_none_or(|o| self.at < o.at || (self.at == o.at && self.len > o.len))
+    }
+}
+
+/// The longest beginning of a needle that ends `buf[from..cut]`, from [`CUT_PREFIX_MIN`] bytes.
+fn begun_before(needles: &[&SecretNeedle], buf: &[u8], from: usize, cut: usize) -> Option<Found> {
+    let mut best: Option<Found> = None;
+    for (needle, n) in needles.iter().enumerate() {
+        let len = n.prefix_suffix_len(&buf[from..cut]);
+        let found = Found {
+            at: cut - len,
+            len,
+            needle,
+        };
+        if len >= CUT_PREFIX_MIN && found.before(best) {
+            best = Some(found);
+        }
+    }
+    best
+}
+
+/// The walk behind [`redact_named`], which documents it. `cuts` holds, in order, where `buf` may
+/// have been cut short: what stands just before one is also matched against the beginning of each
+/// needle, and competes with the whole occurrences under the same rule.
+fn substitute<N: Borrow<SecretNeedle>>(
+    buf: &[u8],
+    needles: &[N],
+    placeholder: &Placeholder,
+    cuts: &[usize],
+) -> (Vec<u8>, usize) {
     let needles: Vec<&SecretNeedle> = needles.iter().map(Borrow::borrow).collect();
     let rendered: Vec<Vec<u8>> = needles
         .iter()
@@ -97,32 +147,49 @@ pub(crate) fn redact_named<N: Borrow<SecretNeedle>>(
     // Each needle's next occurrence at or after the walk, searched for again only once the walk has
     // gone past it. An empty needle has none: `find_in` declines it, so the walk cannot stall on it.
     let mut ahead: Vec<Option<usize>> = needles.iter().map(|n| n.find_in(buf, 0)).collect();
+    // The value the next cut left the beginning of. A cut that has none is not asked about again:
+    // the walk only shortens what stands before it.
+    let mut cuts = cuts.iter().copied().peekable();
+    let mut begun: Option<Found> = None;
     let mut out = Vec::with_capacity(buf.len());
     let mut count = 0;
     let mut i = 0;
     loop {
-        let mut best: Option<(usize, usize)> = None;
+        if begun.is_none_or(|b| b.at < i) {
+            begun = None;
+            while let Some(&cut) = cuts.peek() {
+                if cut >= i {
+                    begun = begun_before(&needles, buf, i, cut);
+                }
+                if begun.is_some() {
+                    break;
+                }
+                cuts.next();
+            }
+        }
+        let mut best: Option<Found> = None;
         for (k, needle) in needles.iter().enumerate() {
             if ahead[k].is_some_and(|at| at < i) {
                 ahead[k] = needle.find_in(buf, i);
             }
             let Some(at) = ahead[k] else { continue };
-            let first = match best {
-                None => true,
-                Some((best_at, best_k)) => {
-                    at < best_at
-                        || (at == best_at
-                            && needle.as_bytes().len() > needles[best_k].as_bytes().len())
-                }
+            let found = Found {
+                at,
+                len: needle.as_bytes().len(),
+                needle: k,
             };
-            if first {
-                best = Some((at, k));
+            if found.before(best) {
+                best = Some(found);
             }
         }
-        let Some((at, k)) = best else { break };
-        out.extend_from_slice(&buf[i..at]);
-        out.extend_from_slice(&rendered[k]);
-        i = at + needles[k].as_bytes().len();
+        // Last, so that of two that cover the same bytes the value printed whole is the one named.
+        if let Some(begun) = begun.filter(|b| b.before(best)) {
+            best = Some(begun);
+        }
+        let Some(found) = best else { break };
+        out.extend_from_slice(&buf[i..found.at]);
+        out.extend_from_slice(&rendered[found.needle]);
+        i = found.at + found.len;
         count += 1;
     }
     out.extend_from_slice(&buf[i..]);
@@ -138,6 +205,56 @@ pub(crate) fn redact_string<N: Borrow<SecretNeedle>>(
 ) -> (String, usize) {
     let (bytes, count) = redact_named(text.as_bytes(), needles, placeholder);
     (String::from_utf8_lossy(&bytes).into_owned(), count)
+}
+
+/// [`redact_string`] over a text a feed may already have cut to its length
+/// ([`crate::sandbox::sanitize`], [`crate::sandbox::lens::cut`]). A value the cut fell inside has
+/// left its beginning there and matches no needle, so the beginning of one, from
+/// [`CUT_PREFIX_MIN`] bytes and standing right before a cut's mark, is named as the whole would be.
+///
+/// Every mark in the text counts as a cut. A cut value may stand anywhere in a line that is made of
+/// several, and a mark that was in the text to begin with costs at most a few of its bytes shown
+/// as a name. That is no price for a line somebody reads, and it is one for a command's output, which
+/// nothing cut and whose bytes a caller goes on to use: a task's goes through [`redact_named`].
+///
+/// For a text only the host reads. Where the cage reads it back and can shape it, a name in place
+/// of a beginning would tell it that a guessed one is right, a byte at a time.
+pub(crate) fn redact_cut_string<N: Borrow<SecretNeedle>>(
+    text: &str,
+    needles: &[N],
+    placeholder: &Placeholder,
+) -> (String, usize) {
+    let cuts: Vec<usize> = text
+        .match_indices(crate::sandbox::lens::CUT)
+        .map(|(at, _)| at)
+        .collect();
+    let (bytes, count) = substitute(text.as_bytes(), needles, placeholder, &cuts);
+    (String::from_utf8_lossy(&bytes).into_owned(), count)
+}
+
+/// `needles`, each followed by the other spellings a line of a feed shows it under: with the
+/// characters [`crate::sandbox::sanitize`] blanks made spaces, and as each of the two kinds of head
+/// token keeps it ([`crate::sandbox::lens::head_field`], [`crate::sandbox::lens::trailing_field`]).
+/// Under any of them the value is still legible and the needle no longer matches it. A value made of
+/// plain characters has no other: every line shows it as it is.
+pub(crate) fn as_lines_spell(needles: &[SecretNeedle]) -> Vec<SecretNeedle> {
+    use crate::sandbox::{lens, observe_feed};
+    let mut all: Vec<SecretNeedle> = Vec::with_capacity(needles.len());
+    for needle in needles {
+        let blank = observe_feed::blank(&String::from_utf8_lossy(needle.as_bytes()));
+        let (head, trailing) = (lens::head_field(&blank), lens::trailing_field(&blank));
+        let own = all.len();
+        all.push(needle.clone());
+        for spelled in [blank, head, trailing] {
+            if all[own..]
+                .iter()
+                .all(|n| n.as_bytes() != spelled.as_bytes())
+            {
+                all.push(SecretNeedle::named(needle.name(), spelled.into_bytes()));
+            }
+        }
+    }
+    all
 }
 
 #[cfg(test)]
@@ -276,6 +393,54 @@ mod tests {
         want.extend_from_slice(b"${gh_token}");
         want.push(0x80);
         assert_eq!(out, want);
+    }
+
+    // A value the end of a line was cut inside is named like the whole of it, the mark kept: what
+    // is left of it is its beginning, which is as much of the credential as anyone would need to
+    // recognise it by. Only right before a mark, and only from a few bytes on.
+    #[test]
+    fn the_beginning_of_a_value_before_a_cut_is_named() {
+        let needles = vec![
+            needle("short", "abcdefgh"),
+            needle("long", "abcdefgh-with-more"),
+        ];
+        for (text, want, n) in [
+            ("v=abcdefgh-wi…", "v=${long}…", 1),
+            ("v=abcd…", "v=${short}…", 1),
+            ("v=abc…", "v=abc…", 0),
+            ("v=abcdef", "v=abcdef", 0),
+            (
+                "abcd at=1 v=abcdef… reason=abcde…",
+                "abcd at=1 v=${short}… reason=${short}…",
+                2,
+            ),
+            ("v=abcdefgh-with-more… abcdefgh…", "v=${long}… ${short}…", 2),
+            ("v=abcdefghabcde…", "v=${short}${short}…", 2),
+        ] {
+            let (out, count) = redact_cut_string(text, &needles, &Placeholder::Plain);
+            assert_eq!((out.as_str(), count), (want, n), "{text}");
+        }
+        // Nothing cut a command's output, so a mark in it says nothing about what stands before.
+        let (out, count) = redact_string("v=abcdef…", &needles, &Placeholder::Plain);
+        assert_eq!((out.as_str(), count), ("v=abcdef…", 0));
+    }
+
+    // Each spelling is one a line really holds: made by the functions that write the lines, not by
+    // a second description of them.
+    #[test]
+    fn a_value_is_also_named_as_the_lines_spell_it() {
+        use crate::sandbox::lens::{head_field, trailing_field};
+        let value = "to\tken a=\u{202e}b==";
+        let needles = as_lines_spell(&[needle("api_key", value)]);
+        let clean = crate::sandbox::sanitize(value);
+        for shown in [&clean, &head_field(&clean), &trailing_field(&clean)] {
+            let (out, count) = redact_string(shown, &needles, &Placeholder::Plain);
+            assert_eq!((out.as_str(), count), ("${api_key}", 1), "{shown:?}");
+        }
+        assert_eq!(
+            as_lines_spell(&[needle("gh_token", "ghp-abcdefgh")]).len(),
+            1
+        );
     }
 
     // The string front-end is the same substitution for the sinks that are already text.

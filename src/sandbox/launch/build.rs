@@ -1673,17 +1673,21 @@ pub(super) struct BrokerHost<'a> {
     /// Whether the note naming each standing broker is left out: [`Prepared::in_batch`] for a
     /// launch, and always for a check, whose brokers stand in front of no cage.
     pub(super) quiet: bool,
+    /// The credential set the launch's lines are redacted against, which each broker's own
+    /// credential joins. `None` for a check, which writes no such line.
+    pub(super) needles: Option<&'a crate::sandbox::notify_sink::Needles>,
 }
 
 impl<'a> BrokerHost<'a> {
-    /// What `prep` answers for its own launch.
-    fn of(prep: &'a Prepared) -> Self {
+    /// What `prep` answers for its own launch, whose lines are redacted against `needles`.
+    fn of(prep: &'a Prepared, needles: &'a crate::sandbox::notify_sink::Needles) -> Self {
         Self {
             layout: &prep.layout,
             cfg: &prep.cfg,
             cwd: &prep.cwd,
             bwrap: &prep.bwrap,
             quiet: prep.in_batch,
+            needles: Some(needles),
         }
     }
 }
@@ -1849,6 +1853,14 @@ pub(super) fn broker_plugins(
                                 value.len(),
                                 given.cfg.redact_min_len
                             ));
+                        } else if let Some(needles) = given.needles {
+                            crate::sandbox::notify_sink::publish_needles(
+                                needles,
+                                &[crate::sandbox::proxy::SecretNeedle::named(
+                                    name.as_str(),
+                                    value.clone().into_bytes(),
+                                )],
+                            );
                         }
                         Some((value, given.cfg.redact_min_len))
                     }
@@ -2899,7 +2911,10 @@ pub(super) fn build(
     let forward_up = forward_ports(prep, &mut wraps)?;
 
     // The broker plugins, stood up ahead of the egress proxy that may resolve through one.
-    let brokers_up = broker_plugins(&BrokerHost::of(prep), record.as_ref())?;
+    let brokers_up = broker_plugins(
+        &BrokerHost::of(prep, &notify_wiring.needles),
+        record.as_ref(),
+    )?;
 
     // Where each `tcp://` destination lives inside the cage.
     let tcp_plan = tcp_plan(prep);

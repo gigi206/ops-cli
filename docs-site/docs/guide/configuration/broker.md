@@ -167,6 +167,10 @@ recognises, and the plugin could then pass that form on. A credential shorter th
 [`[redact] min_len`](../secrets/redaction#the-length-floor) floor is placed but **not** watched, and the
 launch says so: a scan that short refuses innocent traffic more often than it catches a leak.
 
+A credential that reaches the floor is also kept out of what the launch writes about itself: a
+[session record](observe) or a [notification](notify) that would carry it shows `${NAME}` instead,
+`NAME` being the broker's.
+
 ### What this does and does not cover
 
 It covers secrets that are **transmitted**: a password sent in the clear under TLS, a token,

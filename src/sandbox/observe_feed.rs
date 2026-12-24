@@ -147,18 +147,13 @@ pub(crate) fn blanked(c: char) -> bool {
 /// reason as this leaves them, so a cap that went away would let each of its keys grow back to
 /// whatever length a lens let through.
 pub(crate) fn sanitize(s: &str) -> String {
-    const MAX: usize = SANITIZED_CHARS;
-    let cleaned: String = s
-        .chars()
-        .map(|c| if blanked(c) { ' ' } else { c })
-        .collect();
-    if cleaned.chars().count() <= MAX {
-        cleaned
-    } else {
-        let mut out: String = cleaned.chars().take(MAX - 1).collect();
-        out.push('…');
-        out
-    }
+    super::lens::cut(&blank(s), SANITIZED_CHARS)
+}
+
+/// `s` with each character [`blanked`] names made a space, at its full length: what [`sanitize`]
+/// shows of a value before it cuts it.
+pub(crate) fn blank(s: &str) -> String {
+    s.replace(blanked, " ")
 }
 
 /// The most bytes of one line [`relay_lines`] reads at a time; a longer line is relayed in pieces,

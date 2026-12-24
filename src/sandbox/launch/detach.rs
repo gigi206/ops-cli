@@ -605,9 +605,9 @@ fn note_trust_drops(
 /// this writer without anyone revisiting it. A launch that needs no guard carries no needle set,
 /// and then the note goes out as the terminal already had it.
 ///
-/// The lock is taken through [`crate::sandbox::locks::read_locked`], not `read().ok()`. This is the second
-/// reader of a set whose [`Needles`](crate::sandbox::notify_sink::Needles) doc calls the delivery thread its
-/// only one, and a panic on that thread poisons the `RwLock` for this one. `read().ok()` turned that
+/// The lock is taken through [`crate::sandbox::locks::read_locked`], not `read().ok()`. This is one of
+/// several readers of the set ([`Needles`](crate::sandbox::notify_sink::Needles)), and a panic on a
+/// thread that writes to it poisons the `RwLock` for this one. `read().ok()` turned that
 /// into `None` — the branch that writes the warning **unredacted** — so the one event most likely to
 /// leave a half-finished credential set behind would also have been the event that stopped redacting
 /// against it. Recovering the set is what the rest of the crate does with a poisoned lock, and it is
