@@ -149,8 +149,9 @@ otherwise have nowhere to read: the CA bundle above, a compiled UTF-8 **locale a
 (so accented text and filenames render instead of being byte-escaped), and the IANA
 **zone database** with an `/etc/localtime` pointing into it (so a program that resolves
 the local zone gets an answer rather than an error). None of them puts anything on the
-cage's `PATH`, and none discloses anything about the host: which zone the link names is
-the [`timezone`](../configuration/timezone) field's answer, and it reads `UTC` until you
+cage's `PATH`. The locale archive carries the host's own language beside English (see
+[`env`](../configuration/env)). The other two disclose nothing about the host: which zone the link
+names is the [`timezone`](../configuration/timezone) field's answer, and it reads `UTC` until you
 set it.
 
 ## A curated base toolset
