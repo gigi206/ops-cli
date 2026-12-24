@@ -911,11 +911,10 @@ pub(crate) fn is_request_host(host: &str) -> bool {
 ///
 /// **`::` and `::1` are deliberately not unwrapped**, though they match the IPv4-compatible shape.
 /// They denote the unspecified and loopback addresses in their own right, and the guard's IPv6
-/// classifier already answers for both (`Blocked` and `Private`). Unwrapping them is not a wash:
-/// `::1` becomes `0.0.0.1`, which is not loopback, not private and not unspecified, so the IPv4
-/// classifier calls it `Public` and the loopback guard comes off for the one spelling most likely
-/// to be tried. This is why the check below is written out rather than delegated to
-/// `Ipv6Addr::to_ipv4`, which unwraps those two along with everything else.
+/// classifier already answers for both (`Blocked` and `Private`). Unwrapped, `::1` would read as
+/// `0.0.0.1`, which is no loopback address, and a request to `[::1]`, which a rule may name, would be
+/// refused as an address written in another's form. This is why the check below is written out
+/// rather than delegated to `Ipv6Addr::to_ipv4`, which unwraps those two along with everything else.
 pub(crate) fn embedded_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
     if let Some(v4) = v6.to_ipv4_mapped() {
         return Some(v4);

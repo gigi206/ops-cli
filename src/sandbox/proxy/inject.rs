@@ -643,6 +643,13 @@ impl SecretNeedle {
         !self.observed || !self.scanned_for(host)
     }
 
+    /// Whether this needle masks what `other` does, in the record of every exchange `other` masks:
+    /// the same bytes, for the same service. A value learned on two services is two needles, since
+    /// each masks the record of its own ([`Self::masks_record_for`]).
+    fn masks_as(&self, other: &Self) -> bool {
+        self.bytes == other.bytes && self.observed == other.observed && self.dest == other.dest
+    }
+
     /// The needle bytes — used by the scan, and by the egress tests to confirm a needle was
     /// derived. Deliberately a named method, never `Debug`, so it is only ever read explicitly.
     pub(crate) fn as_bytes(&self) -> &[u8] {
@@ -1034,15 +1041,12 @@ fn masking_after(
 ) -> std::sync::Arc<[SecretNeedle]> {
     // The ordinary case, a set that introduces nothing new, costs one comparison per needle and no
     // allocation.
-    if live
-        .iter()
-        .all(|n| history.iter().any(|h| h.as_bytes() == n.as_bytes()))
-    {
+    if live.iter().all(|n| history.iter().any(|h| h.masks_as(n))) {
         return history.clone();
     }
     let mut merged: Vec<SecretNeedle> = history.to_vec();
     for n in live {
-        if !merged.iter().any(|h| h.as_bytes() == n.as_bytes()) {
+        if !merged.iter().any(|h| h.masks_as(n)) {
             merged.push(n.clone());
         }
     }
@@ -1060,7 +1064,7 @@ fn masking_after(
     // cost, while dropping a live needle is a disclosure.
     let (retired, live): (Vec<SecretNeedle>, Vec<SecretNeedle>) = merged
         .into_iter()
-        .partition(|h| !live.iter().any(|n| n.as_bytes() == h.as_bytes()));
+        .partition(|h| !live.iter().any(|n| n.masks_as(h)));
     // The retired half holds two unlike things, and the cage decides how much of one there is. A
     // retired *declared* value is one sbx issued and the cage never held: a capture filed after the
     // re-resolution that retired it still contains it, which is the disclosure this history exists

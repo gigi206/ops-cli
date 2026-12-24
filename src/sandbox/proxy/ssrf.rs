@@ -169,16 +169,14 @@ pub(crate) fn ip_refusal(ip: IpAddr, host: &str, deciding: Option<&Rule>) -> Opt
 /// Whether the rule that permitted this request may reach a **private** address for `host`: it names
 /// the exact host ([`names_exact_host`]) *and* somebody wrote it.
 ///
-/// The origin half is the one the contract above always claimed and the code did not have. The
-/// built-in self-equip allow set ([`builtin_allow_rules`](super::builtin_allow_rules)) is unioned
-/// into every policy in every posture, and six of its eight entries are bare hosts — `github.com`,
-/// `api.github.com`, `codeload.github.com`, `cache.nixos.org`, `search.devbox.sh`,
-/// `mise-versions.jdx.dev` — which classify as `RuleKind::Host` and therefore satisfied the
-/// exact-host test. (The two `*.` entries are `Subdomain` and were correctly excluded, which is what
-/// made the asymmetry invisible on a casual read.) So a cage with an empty allowlist reached a
-/// private address for a name no user ever wrote down, whenever the host's own resolver mapped one
-/// of those six somewhere internal — split-horizon DNS pointing `github.com` at an appliance on
-/// 10.x, a `address=/github.com/127.0.0.1` blocklist entry, an NXDOMAIN-hijacking resolver.
+/// The origin half answers for the built-in self-equip allow set
+/// ([`builtin_allow_rules`](super::builtin_allow_rules)), which is unioned into every policy in every
+/// posture. Its entries for one host, `github.com` among them, classify as `RuleKind::Host` and pass
+/// the exact-host test, where a `*.` entry does not. On the name alone, a cage with an empty
+/// allowlist would reach a private address for a name no user ever wrote down, whenever the host's
+/// own resolver maps one of them somewhere internal: split-horizon DNS pointing `github.com` at an
+/// appliance on 10.x, an `address=/github.com/127.0.0.1` blocklist entry, an NXDOMAIN-hijacking
+/// resolver.
 ///
 /// The exception exists for a target the operator deliberately named; a rule nobody wrote names
 /// nothing, so the built-in lane can only ever reach a public address.

@@ -3010,6 +3010,36 @@ fn a_learned_needle_masks_a_logged_path_for_its_own_service_only() {
     );
 }
 
+/// A value the cage signed in with on one service, pushed out of the live set by newer ones, then
+/// used on another masks the record of both: the history holds it for each.
+#[test]
+fn a_value_learned_on_two_services_masks_the_record_of_each() {
+    const TOKEN: &str = "learned-first-token-abcdef";
+    let credentials = Credentials::new(
+        Vec::new(),
+        Vec::new(),
+        crate::sandbox::redact::MIN_LEN_DEFAULT,
+        Vec::new(),
+    );
+    let sign_in = |token: &str, host: &str| {
+        credentials.observe("Authorization", &format!("Bearer {token}"), host)
+    };
+    assert!(sign_in(TOKEN, "one.test"));
+    for later in 0..16 {
+        sign_in(&format!("later-token-{later:04}-abcdefgh"), "one.test");
+    }
+    assert!(sign_in(TOKEN, "two.test"), "it had left the live set");
+    for host in ["one.test", "two.test", "other.test"] {
+        let mut record = TOKEN.as_bytes().to_vec();
+        super::redact_record_in_place(&mut record, &credentials.masking_needles(), host);
+        assert_eq!(
+            record != TOKEN.as_bytes(),
+            host != "other.test",
+            "masked in the record of {host}"
+        );
+    }
+}
+
 /// A logged or parked path is masked with every value the launch has carried, as a capture is, not
 /// with the live set alone. What a cage can produce is a token it signed in with that newer learned
 /// tokens pushed out of the live set. A declared value a re-resolution replaced is one sbx issued
