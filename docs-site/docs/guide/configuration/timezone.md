@@ -102,7 +102,9 @@ sbx config show    # a `timezone:` line, tagged with its layer, only when a laye
 ```
 
 The line is absent when no layer set it, exactly like `gui: none`, because a cage that reads
-`UTC` is the default state rather than something the configuration did.
+`UTC` is the default state rather than something the configuration did. It shows the field as
+declared: a `TZ` set in [`[env]`](env) outranks it, and a name the database does not carry falls
+back to `UTC` at launch. `sbx run -- date` is what answers for the cage.
 
 ## Checking it from inside
 
