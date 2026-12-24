@@ -3224,6 +3224,44 @@ fn net_stats_aggregates_a_projects_sessions_and_filters_by_app() {
         "another project's file must survive --reset"
     );
 
+    // A file that cannot be removed is named and the reset is a failure, never a success that
+    // cleared nothing; one that cannot be read is named the same way, beside what the others count.
+    let mode = |mode| {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&egress, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    std::fs::write(
+        egress.join("stats-4"),
+        format!("project={proj}\nkept.test\t1\t0\t0\n"),
+    )
+    .unwrap();
+    mode(0o500);
+    let out = fx.run(&["net", "stats", "--reset"]);
+    mode(0o700);
+    let (said, err) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(out.status.code(), Some(1), "{said}{err}");
+    assert!(said.contains("reset 0"), "{said}");
+    assert!(
+        err.contains("stats-4") && err.contains("not reset"),
+        "{err}"
+    );
+    std::fs::create_dir(egress.join("stats-5")).unwrap();
+    for args in [&["net", "stats"][..], &["net", "stats", "--json"]] {
+        let out = fx.run(args);
+        let (said, err) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {said}{err}");
+        assert!(said.contains("kept.test"), "{args:?}: {said}");
+        assert!(err.contains("stats-5"), "{args:?}: {err}");
+        assert!(!err.contains("stats-4"), "{args:?}: {err}");
+    }
+    std::fs::remove_dir(egress.join("stats-5")).unwrap();
+
     // The scope `--reset` names is written out: an app name carrying a newline stays on the one
     // line the report is.
     let out = fx.run(&["net", "stats", "--reset", "--app", "x\ny"]);

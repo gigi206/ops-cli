@@ -261,7 +261,9 @@ Per destination host, how many requests this project's launches **allowed**, **d
 outbound-secret tripwire, a host mismatch). Persist after the session (owner-only);
 recording is on by default (a trusted `[network] stats = false` disables it). A project
 whose path is not UTF-8 text records none, and the command run there says so and exits 1.
-`--reset` does not combine with `--json` (exit 2). See [Egress observability](../networking/observability).
+A stat file that cannot be read, or that `--reset` cannot remove, is named on standard error beside
+the answer the others give, and the command exits 1. `--reset` does not combine with `--json`
+(exit 2). See [Egress observability](../networking/observability).
 
 ## `sbx net logs`
 
@@ -284,7 +286,7 @@ listing exits 1 ([exit codes](../reference/exit-codes#a-listing-that-could-not-r
 | `-a`, `--app <name>` | the sessions of one app profile; without it, every running session, whatever its project |
 | `--host <h>` | only the events whose destination host is `<h>`, in any case |
 | `--verdict <v>` | only `allow`, `deny`, `blocked`, `error` or `resolved` events. The last is a name the cage asked for rather than a decision, so it is the one value that selects questions instead of answers |
-| `-n <N>` | the last `N` events (the listing is chronological, so this is a tail) |
+| `-n <N>` | the last `N` events of each session (the listing is chronological, so this is a tail) |
 | `--all` | also show refusals a [`[network] mute`](../configuration/network) rule suppressed, tagged `muted`; they are counted in `stats` either way |
 | `--with-query` | keep the URL query in the shown path. Dropped by default because a token can ride in one; what is shown is already redacted, the proxy masking configured secret values before an event enters the log, and a token the cage signed in with on the service it sent it to, even once newer tokens have replaced it |
 | `--with-status` | add the upstream HTTP status the server answered, for a completed inspected request (`https` or `http`) only: an L4 (`tcp://`) splice, a refusal or an `error` shows `-`, having no HTTP response to read. Distinct from the verdict: an allowed request can still get a 404. Under `--follow`, an event whose response has not returned yet prints once without a status and again carrying it, tagged `update`, since a live tail cannot un-print a line |
@@ -294,11 +296,11 @@ listing exits 1 ([exit codes](../reference/exit-codes#a-listing-that-could-not-r
 | `-i <secs>` | the poll interval under `--follow` |
 | `--json` | one JSON document, `{"logs": […], "evicted": […]}`, whose `evicted` counts, per session, the older events its log no longer holds; under `--follow`, one object per event (NDJSON). Each event carries `seq`, its number in its session; under `--follow`, each also carries `update`, `true` when it shows an event again, and one object `{"pid": …, "dropped": N}`, with neither key, says that the log overflowed between two polls |
 
-The four verdicts are a **superset** of the `stats` counters: `allow`, `deny` and
-`blocked` are the three `stats` records, and `error` is the extra one, a request
-allowed but which did not complete (a DNS failure, an unreachable upstream, a rejected
-certificate). Transport failures are not policy verdicts, so a log's lines do not
-reconcile with `sbx net stats` totals, deliberately.
+The verdicts are a **superset** of the `stats` counters: `allow`, `deny` and `blocked` are the
+three `stats` records, and two more are the log's alone. `error` is a request allowed but which did
+not complete (a DNS failure, an unreachable upstream, a rejected certificate), and `resolved` is a
+name the cage asked for. Neither is a policy verdict, so a log's lines do not reconcile with
+`sbx net stats` totals, deliberately.
 
 `--with-headers` / `--with-body` show what actually crossed (request and response
 heads, then the leading bytes of each body), for a session launched with

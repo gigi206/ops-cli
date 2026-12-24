@@ -206,11 +206,11 @@ $ sbx task secrets
 session 318106 — /home/you/work/api
 NAME        OPERATION  DELIVERY               DESCRIPTION
 PGPASSWORD  db-query   env (raw)              staging database password
-gh_token    gh-issue   wire -> api.github.com
+gh_token    gh-issue   wire -> https://api.github.com
 ```
 
 `DELIVERY` is the field to read: `env (…)` means the command's own environment carries the value,
-while `wire -> <host>` means sbx attaches it to the request and the command never holds it at all.
+while `wire -> <destination>` means sbx attaches it to the request and the command never holds it at all.
 
 A credential's name is what a substituted value is reported as (`${PGPASSWORD}`) if it ever reaches
 the output, so keep names non-sensitive.

@@ -825,14 +825,17 @@ fn report_apparmor_profile(rep: &mut Report<'_>) {
 /// and confines it no further: `unconfined` keeps every other permission it has today.
 ///
 /// `None` when the path cannot be written between the profile's double quotes as it stands: a
-/// quote or a backslash would change what the profile says, and a character
+/// quote or a backslash would change what the profile says, one of `*?[]{}` is a pattern there,
+/// quotes or not (`apparmor.d(5)`, "Globbing"), so the profile would attach to other files, or not
+/// to this one, and a character
 /// [`crate::diag::visible`] writes out (a line break, an escape sequence, a mark that reorders the
 /// line) would reach the terminal or name another file once escaped, since these lines are printed
 /// to be copied as they stand. The caller then names the remedy without writing it out, in a note
 /// that writes the path out.
 fn apparmor_profile(exe: &Path) -> Option<Vec<String>> {
     let path = exe.to_str()?;
-    if path.contains(['"', '\\']) || crate::diag::visible(path) != path {
+    const NOT_LITERAL: [char; 8] = ['"', '\\', '*', '?', '[', ']', '{', '}'];
+    if path.contains(NOT_LITERAL) || crate::diag::visible(path) != path {
         return None;
     }
     Some(vec![
@@ -974,6 +977,11 @@ mod tests {
             "/a\x1b[31mb/sbx",
             "/a\u{2028}b/sbx",
             "/a\u{202e}b/sbx",
+            "/a*/sbx",
+            "/a?/sbx",
+            "/[a]/sbx",
+            "/{a,b}/sbx",
+            "/@{HOME}/sbx",
         ] {
             assert_eq!(apparmor_profile(Path::new(path)), None, "{path:?}");
         }
