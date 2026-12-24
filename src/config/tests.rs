@@ -10919,6 +10919,26 @@ fn a_secrets_by_other_is_bare_or_deny_and_needs_a_by() {
     assert!(e.contains("`by_other` without `by`"), "{e}");
 }
 
+/// A `by` that lists nothing costs the entry, `by_other` or not: read as an absent one, the list
+/// emptied to withhold a credential from its last program would hand it to every one.
+#[test]
+fn a_secret_whose_by_is_empty_is_left_out() {
+    for by_other in ["", "by_other = \"deny\"\n"] {
+        let secret = format!(
+            "[secret.\"a.test\"]\nfrom = \"env://GH_TOKEN\"\nheader = \"Authorization\"\n\
+             type = \"bearer\"\nby = []\n{by_other}"
+        );
+        let r = resolve_no_plugins(toml::from_str(&secret).unwrap(), None);
+        assert!(r.declared_secrets.is_empty(), "{:?}", r.declared_secrets);
+        let said: Vec<&String> = r.warnings.iter().filter(|w| w.contains("a.test")).collect();
+        assert!(
+            said.len() == 1 && said[0].contains("its `by` names no program"),
+            "{by_other:?}: {:?}",
+            r.warnings
+        );
+    }
+}
+
 /// `by` names programs in three forms, each checked as it is written; one that matches no form is
 /// refused rather than kept as a program no executable could be.
 #[test]

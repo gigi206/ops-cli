@@ -88,7 +88,7 @@ host ``) and in the `sbx config show --json` view, so the two spellings meet the
 | `prefix` | override the type's default prefix (`Bearer ` / `Basic ` / empty) |
 | `sign` | a [signer plugin](../plugins/signer) that forms the credential **per request** |
 | `optional` | whether a launch may proceed when this credential does not resolve, its destination denied for the run; default `false`, which refuses the launch |
-| `by` | the programs the credential is injected for (a name, an absolute in-cage path, or `sha256:<hex>`); absent, every program of the cage; see [Held for named programs](#held-for-named-programs-by) |
+| `by` | the programs the credential is injected for (a name, an absolute in-cage path, or `sha256:<hex>`); absent, every program of the cage; an empty list is refused; see [Held for named programs](#held-for-named-programs-by) |
 | `by_other` | what a request from any other program gets: `"bare"` (default) forwards it without the header, `"deny"` refuses it with a `403` (`by-mismatch`); only beside `by` |
 
 A secret must have **exactly one** of `key` or `from`. It must have a `header` and a
@@ -338,6 +338,10 @@ meant to reach the host with the credential does not reach it at all; `sbx net l
 refusal under that reason. The [contract](#what-the-agent-is-told) the cage reads lists the
 destination without the restriction, so a program that is not named may expect a credential it does
 not get.
+
+An empty list is refused rather than read as an absent one, which would send the credential to every
+program: the entry is dropped when the config loads, and `sbx config rm` does not take the last
+program out of a `by`. To withhold a credential from every program, take its entry out.
 
 Each entry names a program one of three ways:
 

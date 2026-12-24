@@ -13838,6 +13838,7 @@ mod tests {
             ),
             (held, r#"secret."a.test".name"#, "a b", "`name` contains"),
             (held, r#"secret."a.test".by"#, "[\"a/b\"]", "relative path"),
+            (held, r#"secret."a.test".by"#, "[]", "names no program"),
             (held, r#"secret."a.test".by_other"#, "deny", "without `by`"),
             (
                 "[secret.\"a.test\"]\nfrom = \"env://Y\"\nheader = \"A\"\n",
