@@ -678,6 +678,11 @@ Two that each fit and do not fit together stop the launch the same way: `sbx con
 and so does the write that brings it about, which succeeds since the file it leaves is right on its
 own. Shorten either list.
 
+The lists of every app are read by every command, so those that are long to build are checked only
+up to an amount, whatever number of apps a project declares. Past it, `sbx config show` says that
+some lists were not checked. Launching an app always builds the scanner it runs with, and is refused
+without one.
+
 **What it costs you.** Every open of a project file goes through the supervisor, so a build is
 slower than it is without a scan. `scan` also brings that supervisor up on its own, without
 `[proc]`, because it is the same notification listener read for a different syscall.

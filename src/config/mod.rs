@@ -1321,8 +1321,16 @@ impl Resolved {
         // on would leave open the path it names. Its notes join the others where the table is
         // folded in, below.
         let (mut fs_notes, mut unapplied) = (Vec::new(), Vec::new());
-        let over_fs =
-            fs.map(|raw| apply_fs(&mut fs_notes, &mut unapplied, OVERRIDE_SOURCE, Some(raw)));
+        let mut scans = ScanChecks::every();
+        let over_fs = fs.map(|raw| {
+            apply_fs(
+                &mut fs_notes,
+                &mut unapplied,
+                OVERRIDE_SOURCE,
+                Some(raw),
+                &mut scans,
+            )
+        });
         if !unapplied.is_empty() {
             unapplied.extend(refused_override_notes(notes));
             return Err(unapplied);
@@ -2584,7 +2592,14 @@ fn resolve(
     };
     // The `[fs]` masks from the global layer. Ungated (they only close paths), and layered like the
     // device grant: a project's set unions onto this, so a layer can close more and never less.
-    let mut fs = apply_fs(&mut warnings, &mut refusals, GLOBAL_CONFIG, global.fs);
+    let mut scans = ScanChecks::every();
+    let mut fs = apply_fs(
+        &mut warnings,
+        &mut refusals,
+        GLOBAL_CONFIG,
+        global.fs,
+        &mut scans,
+    );
     let mut scans_fit = true;
     let mut fs_origin = if fs.declares_nothing() {
         Provenance::Default
@@ -3079,7 +3094,13 @@ fn resolve(
         // a layer whose only key was one of these contributes nothing and does not move the
         // provenance.
         if let Some(raw) = proj.fs {
-            let mut project_fs = apply_fs(&mut warnings, &mut refusals, PROJECT_CONFIG, Some(raw));
+            let mut project_fs = apply_fs(
+                &mut warnings,
+                &mut refusals,
+                PROJECT_CONFIG,
+                Some(raw),
+                &mut scans,
+            );
             if !gate.trusted && project_fs.scan_max_kb.take().is_some() {
                 gate.refuse("`[fs] scan_max_kb`", &mut warnings);
             }
@@ -3097,6 +3118,7 @@ fn resolve(
                 PROJECT_CONFIG,
                 &mut fs,
                 project_fs,
+                &mut scans,
             );
         }
         // `[ssh_agent]` is a security field — a trusted project may grant a key the cage can sign
@@ -3215,8 +3237,10 @@ fn resolve(
     enforce_secret_posture(&network, &mut secrets, &mut warnings);
     warn_l4_l7_conflicts(&network, &mut warnings);
 
+    let mut app_scans = ScanChecks::of_apps();
     let mut apps = resolve_apps(
         &mut warnings,
+        &mut app_scans,
         global_apps,
         project_apps,
         &secret_defaults,
@@ -3316,8 +3340,8 @@ fn resolve(
     // here. Lists that already build none on one side are refused there, which stops the app too:
     // the two sides together would only be blamed for it again.
     for app in apps.values_mut().filter(|_| scans_fit) {
-        if let Some(reason) = joined_scan_refusal(&fs.scan, &app.fs.scan)
-            && layer_scan_set(app.fs.scan.clone()).is_ok()
+        if let Some(reason) = joined_scan_refusal(&fs.scan, &app.fs.scan, &mut app_scans)
+            && app_scans.refusal(&app.fs.scan).is_none()
         {
             let said = format!(
                 "cannot apply `[fs] scan` with the patterns of the configuration it runs under \
@@ -3327,6 +3351,14 @@ fn resolve(
             app.warnings.push(said.clone());
             app.refusals.push(said);
         }
+    }
+    if app_scans.skipped {
+        warnings.push(
+            "the `[fs] scan` lists of the apps take long to build, and not all of them were \
+             checked: launching an app builds its own, and is refused if it does not fit one \
+             scanner"
+                .to_string(),
+        );
     }
 
     let resolved = Resolved {
@@ -3651,26 +3683,103 @@ pub(super) fn unknown_fs_key(key: &str) -> String {
 
 /// One layer's `[fs] scan` list as [`apply_fs`] keeps it, `kept` being its patterns that are each
 /// valid, built into one scanner: the list once each, or why no scanner is built. The set has a
-/// ceiling, and only building it answers whether a list fits under it. The write gate asks it of the
-/// list a write leaves, so the two cannot disagree.
-///
-/// The scan ceiling passed is the built-in one: it bounds how many bytes a scan *reads* and has no
-/// bearing on whether the set compiles, which is the only question asked.
-pub(super) fn layer_scan_set(kept: Vec<String>) -> Result<Vec<String>, String> {
+/// ceiling, and only building it answers whether a list fits under it.
+fn layer_scan_set(kept: Vec<String>, scans: &mut ScanChecks) -> Result<Vec<String>, String> {
     let mut set = Vec::new();
     fspolicy::union_entries(&mut set, kept);
-    crate::open_policy::OpenPolicy::compile(&set, crate::open_policy::MAX_SCAN_DEFAULT)?;
-    Ok(set)
+    match scans.refusal(&set) {
+        Some(reason) => Err(reason),
+        None => Ok(set),
+    }
+}
+
+/// [`layer_scan_set`]'s refusal of the list a write leaves in one layer, for the write gate, so the
+/// two cannot disagree.
+pub(super) fn written_scan_refusal(kept: Vec<String>) -> Option<String> {
+    layer_scan_set(kept, &mut ScanChecks::every()).err()
+}
+
+/// The building of `[fs] scan` lists that reading a configuration does, to name the layer whose
+/// list builds no scanner.
+///
+/// Every command reads every app, an untrusted project's file declares as many as it likes, and one
+/// list takes up to a second to build. So the lists of apps share an amount of building, and those
+/// past it are left to the launch of their app, which builds the scanner it runs with and is
+/// refused without one.
+pub(super) struct ScanChecks {
+    /// The program ceilings still to build under, in bytes, or `None` for no bound: the layers of
+    /// the baseline are a fixed few.
+    left: Option<usize>,
+    /// Whether a list was left unbuilt.
+    skipped: bool,
+}
+
+impl ScanChecks {
+    /// What the lists of the apps are built under, all told: four that fill a scanner, or forty apps
+    /// with an ordinary list in each layer.
+    const OF_APPS: usize = 4 * crate::open_policy::SET_SIZE_LIMIT;
+
+    /// The ceiling a list is tried under first. A few hundred ordinary shapes fit it.
+    const ORDINARY: usize = crate::open_policy::SET_SIZE_LIMIT / 32;
+
+    fn every() -> Self {
+        Self {
+            left: None,
+            skipped: false,
+        }
+    }
+
+    fn of_apps() -> Self {
+        Self {
+            left: Some(Self::OF_APPS),
+            skipped: false,
+        }
+    }
+
+    /// Why the patterns `set` build no scanner, or `None` when they do or were left unbuilt.
+    fn refusal(&mut self, set: &[String]) -> Option<String> {
+        use crate::open_policy::{MAX_SCAN_DEFAULT, OpenPolicy, SET_SIZE_LIMIT};
+        if set.is_empty() {
+            return None;
+        }
+        let ceilings: &[usize] = match self.left {
+            Some(_) => &[Self::ORDINARY, SET_SIZE_LIMIT],
+            None => &[SET_SIZE_LIMIT],
+        };
+        let mut refused = None;
+        for &size in ceilings {
+            if let Some(left) = &mut self.left {
+                let Some(rest) = left.checked_sub(size) else {
+                    self.skipped = true;
+                    return None;
+                };
+                *left = rest;
+            }
+            // The scan ceiling is the built-in one: it bounds how many bytes a scan *reads* and has
+            // no bearing on whether the set compiles, which is the only question asked.
+            refused = OpenPolicy::compile_under(size, set, MAX_SCAN_DEFAULT).err();
+            if refused.is_none() {
+                break;
+            }
+        }
+        refused
+    }
 }
 
 /// Why the `[fs] scan` patterns of two layers build no scanner together, or `None` when they do or
 /// when one of the two lists none. It blames the two lists, so it is for a pair that each build one
-/// ([`layer_scan_set`]).
-fn joined_scan_refusal(below: &[String], above: &[String]) -> Option<String> {
+/// ([`ScanChecks::refusal`]).
+fn joined_scan_refusal(
+    below: &[String],
+    above: &[String],
+    scans: &mut ScanChecks,
+) -> Option<String> {
     if below.is_empty() || above.is_empty() {
         return None;
     }
-    let reason = layer_scan_set([below, above].concat()).err()?;
+    let mut both = below.to_vec();
+    fspolicy::union_entries(&mut both, above.to_vec());
+    let reason = scans.refusal(&both)?;
     Some(crate::diag::one_line(&reason))
 }
 
@@ -3684,8 +3793,9 @@ fn union_fs(
     source: &str,
     fs: &mut FsPolicy,
     extra: FsPolicy,
+    scans: &mut ScanChecks,
 ) -> bool {
-    let refused = joined_scan_refusal(&fs.scan, &extra.scan);
+    let refused = joined_scan_refusal(&fs.scan, &extra.scan, scans);
     let fit = refused.is_none();
     if let Some(reason) = refused {
         let said = format!(
@@ -3717,6 +3827,7 @@ fn apply_fs(
     refusals: &mut Vec<String>,
     source: &str,
     raw: Option<schema::RawFs>,
+    scans: &mut ScanChecks,
 ) -> FsPolicy {
     let mut policy = FsPolicy::default();
     let Some(raw) = raw else {
@@ -3781,7 +3892,7 @@ fn apply_fs(
     // it asks for would otherwise not run. What is bounded here is one layer's contribution; the
     // union of the layers is built as each joins ([`union_fs`]), and the one a one-shot override
     // joins only where the launch builds its scanner, which refuses it too.
-    match layer_scan_set(kept) {
+    match layer_scan_set(kept, scans) {
         Ok(set) => policy.scan = set,
         Err(reason) => unapplied(format!(
             "{source}: cannot apply `[fs] scan` ({}), and a launch stops rather than scan no file \

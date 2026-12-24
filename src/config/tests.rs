@@ -8578,6 +8578,48 @@ fn raw_fs_scan(scan: &[&str], scan_max_kb: Option<i64>) -> RawConfig {
     }
 }
 
+/// Every command reads the `[fs] scan` list of every app, and a project's file declares as many as
+/// it likes: the lists that are long to build are built up to an amount, and the rest are left to
+/// the launch of their app, which the warnings say. Ordinary lists are all built.
+#[test]
+fn the_scans_of_the_apps_of_a_project_are_built_up_to_an_amount() {
+    let read = |apps: usize, pattern: &str| {
+        let project = RawConfig {
+            app: (0..apps)
+                .map(|i| {
+                    let fs = raw_fs_scan(&[&format!("{pattern}{i}")], None).fs;
+                    let app = RawApp {
+                        fs,
+                        ..RawApp::default()
+                    };
+                    (format!("a{i}"), app)
+                })
+                .collect(),
+            ..RawConfig::default()
+        };
+        let r = resolve_no_plugins(RawConfig::default(), Some((project, TrustState::Untrusted)));
+        let refused = r.apps.values().filter(|a| !a.refusals.is_empty()).count();
+        assert!(
+            r.apps
+                .values()
+                .all(|a| a.fs.scan.len() + a.refusals.len() == 1)
+        );
+        (
+            refused,
+            r.warnings
+                .iter()
+                .any(|w| w.contains("not all of them were checked")),
+        )
+    };
+    assert_eq!(
+        read(6, r"\w{2000}"),
+        (3, true),
+        "none of the six fits a scanner"
+    );
+    assert_eq!(read(1, r"\w{2000}"), (1, false));
+    assert_eq!(read(40, r"sk-[A-Za-z0-9]{20,}"), (0, false));
+}
+
 #[test]
 fn a_scan_pattern_that_is_not_a_regex_is_dropped_and_says_what_is_lost() {
     let r = resolve_no_plugins(

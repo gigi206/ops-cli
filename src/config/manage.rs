@@ -2025,7 +2025,7 @@ fn dropped_path(notice: &str) -> &str {
 /// does not know is held with it ([`fs_key_faults`]) where the file is read as a layer or a
 /// profile: without it, `sbx config set fs.denny '[".env"]'` would answer `set`, and the next
 /// launch would stop over the key. Its `scan` list is held as the load builds it, into one scanner
-/// ([`super::layer_scan_set`]): patterns that each compile can still overflow the set, and the
+/// ([`super::written_scan_refusal`]): patterns that each compile can still overflow the set, and the
 /// load then keeps none of them.
 ///
 /// The rule lists are the third: `network.allow`/`deny`/`mute` and `proc.allow`/`deny` hold plain
@@ -3778,7 +3778,7 @@ fn entry_faults(place: &Place<'_>) -> Vec<String> {
         }
         // Each of these patterns is valid; the set the load builds of them has a ceiling, and past it
         // the load keeps none of them.
-        if let Err(reason) = super::layer_scan_set(compiled) {
+        if let Some(reason) = super::written_scan_refusal(compiled) {
             refused.push(format!(
                 "cannot apply `[fs] scan` ({}), and a launch would stop rather than scan no file \
                  for those shapes; a list of fewer patterns, or shorter ones, fits, and \
@@ -8080,7 +8080,8 @@ mod tests {
                     .fs
                     .or_else(|| raw.app.get("my").and_then(|a| a.fs.clone()));
                 let mut refusals = Vec::new();
-                let _ = super::super::apply_fs(&mut Vec::new(), &mut refusals, "", fs);
+                let mut scans = super::super::ScanChecks::every();
+                let _ = super::super::apply_fs(&mut Vec::new(), &mut refusals, "", fs, &mut scans);
                 let gate = validate_layer("", &text.parse().unwrap(), ConfigShape::Layer);
                 assert_eq!(
                     gate.is_err(),

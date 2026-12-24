@@ -48,7 +48,7 @@ pub(crate) const MAX_SCAN_DEFAULT: usize = 1 << 20;
 /// credential shapes exceeds it long before the memory matters. Raising it keeps a long list
 /// compilable, and keeps the failure — when it comes — a named refusal at launch rather than a
 /// pattern silently dropped.
-const SET_SIZE_LIMIT: usize = 32 << 20;
+pub(crate) const SET_SIZE_LIMIT: usize = 32 << 20;
 
 /// The most patterns one scanner is built from.
 ///
@@ -167,6 +167,16 @@ impl OpenPolicy {
     /// A pattern that does not compile fails the whole build, naming the offender. A launch that
     /// dropped it would run believing it scans for a shape it never looks at.
     pub(crate) fn compile(patterns: &[String], max_scan: usize) -> Result<Option<Self>, String> {
+        Self::compile_under(SET_SIZE_LIMIT, patterns, max_scan)
+    }
+
+    /// [`Self::compile`] under a program ceiling of `size` bytes in place of [`SET_SIZE_LIMIT`]. The
+    /// build stops where it passes the ceiling, so the ceiling bounds the time it takes too.
+    pub(crate) fn compile_under(
+        size: usize,
+        patterns: &[String],
+        max_scan: usize,
+    ) -> Result<Option<Self>, String> {
         if patterns.is_empty() {
             return Ok(None);
         }
@@ -184,7 +194,7 @@ impl OpenPolicy {
             })?;
         }
         let set = RegexSetBuilder::new(patterns)
-            .size_limit(SET_SIZE_LIMIT)
+            .size_limit(size)
             .build()
             .map_err(|e| match patterns {
                 [one] => format!(

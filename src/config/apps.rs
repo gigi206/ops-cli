@@ -338,6 +338,7 @@ pub(super) fn warn_unknown_app_keys(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_apps(
     warnings: &mut Vec<String>,
+    scans: &mut super::ScanChecks,
     mut global_apps: BTreeMap<String, RawApp>,
     project_apps: Option<(BTreeMap<String, RawApp>, TrustState)>,
     secret_defaults: &SecretDefaults,
@@ -377,6 +378,7 @@ pub(super) fn resolve_apps(
             &name,
             global,
             project,
+            scans,
             secret_defaults,
             project_secret_defaults,
             task_defaults,
@@ -433,6 +435,7 @@ fn resolve_app(
     name: &str,
     global: Option<RawApp>,
     project: Option<(RawApp, TrustState)>,
+    scans: &mut super::ScanChecks,
     secret_defaults: &SecretDefaults,
     project_secret_defaults: &SecretDefaults,
     task_defaults: &tasks::TaskDefaults,
@@ -709,7 +712,7 @@ fn resolve_app(
             devices_origin = Provenance::Global;
         }
         union_devices(&mut devices, global_devices);
-        let global_fs = apply_fs(&mut warnings, &mut refusals, &source, app.fs);
+        let global_fs = apply_fs(&mut warnings, &mut refusals, &source, app.fs, scans);
         if !global_fs.declares_nothing() {
             fs_origin = Provenance::Global;
         }
@@ -1044,7 +1047,7 @@ fn resolve_app(
         // a layer whose only key was one of these contributes nothing and does not move the
         // provenance.
         if let Some(raw) = app.fs {
-            let mut project_fs = apply_fs(&mut warnings, &mut refusals, &source, Some(raw));
+            let mut project_fs = apply_fs(&mut warnings, &mut refusals, &source, Some(raw), scans);
             if !gate.trusted && project_fs.scan_max_kb.take().is_some() {
                 gate.refuse("`[fs] scan_max_kb`", &mut warnings);
             }
@@ -1054,7 +1057,14 @@ fn resolve_app(
             if !project_fs.declares_nothing() {
                 fs_origin = Provenance::Project;
             }
-            union_fs(&mut warnings, &mut refusals, &source, &mut fs, project_fs);
+            union_fs(
+                &mut warnings,
+                &mut refusals,
+                &source,
+                &mut fs,
+                project_fs,
+                scans,
+            );
         }
         // `[ssh_agent]` mirrors `[devices]`: a trusted project may grant its own app a key to sign
         // with; an untrusted one may not, because such a key authenticates as the user on every host
