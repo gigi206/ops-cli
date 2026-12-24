@@ -16,7 +16,7 @@ collection (see
 
 | Option | Meaning |
 |---|---|
-| `--all` | also collect the **shared** store across every project (orphaned closures), and sweep the runtime files of launches that are gone |
+| `--all` | also collect the **shared** store across every project (orphaned closures), and sweep the unpacked [distribution images](#distribution-image-trees) nothing names any more and the runtime files of launches that are gone |
 | `--prune` | actually reclaim (default is a dry run) |
 | `--optimise`, `--optimize` | **deduplicate** the store afterwards: replace identical files by hardlinks to one copy |
 
@@ -34,15 +34,28 @@ See also: [`sbx store`](store) · [`sbx projects`](projects) · [Garbage collect
 - `--prune`: performs the reclamation.
 - `--optimise`: deduplicates rather than collects: see [Deduplication](#deduplication) below.
 - `--all`: also collects the shared store: the closures no live project or locked
-  channel revision still roots: under an exclusive lock, and sweeps the **per-launch
-  runtime files** of launches that are gone (see below).
+  channel revision still roots: under an exclusive lock, and sweeps the **unpacked distribution
+  images** nothing names any more and the **per-launch runtime files** of launches that are gone
+  (see below).
+
+Before it collects, `sbx gc` provisions what the project declares, as a launch does, so that the
+sweep keeps it. A package declared since the last launch is downloaded or built, in a dry run too,
+and one that cannot be fails the collection of this project's store. Only a package whose address a
+`resolve` command gives is left for the next launch. A project with no store yet has nothing to
+collect, and nothing is provisioned there.
 
 ## What the exit code says
 
 A collection of this project's store that could not run, or that failed, exits non-zero. Under
 `--all` it does not when the shared store was collected: the line on stderr says which store was
 left out. A shared store that could not be collected is named on stderr and does not fail the run by
-itself, and with this project's store not collected either the run fails.
+itself, and with this project's store not collected either the run fails. A directory with no store
+of its own counts as collected, so there only the line on stderr says it. A deduplication that fails
+is named on stderr and does not change the exit code.
+
+`sbx gc` does not collect the store of a project whose launch would be refused, because its config
+changed since it was trusted or a configuration file cannot be read. That exits 2, except under
+`--all` as above. Approve the config again with [`sbx trust`](trust), or fix the file, first.
 
 ## When the session registry cannot be read
 
@@ -105,8 +118,9 @@ A session counts as live for as long as the process its record names runs: the s
 supervises the cage, or bubblewrap itself when sbx handed the launch over to it. A cage that
 outlives that process, its launcher killed while the cage runs on, holds no session and no
 lock, so `sbx gc` collects its project's store as if nothing ran there. Where sbx runs its
-cages in systemd scopes, `systemctl --user list-units 'sbx-*.scope'` lists the ones still
-there.
+cages in systemd scopes, a launch and `sbx gc`, in a dry run too, first ask systemd to stop such a
+cage, whichever project it belongs to, once the bubblewrap process that supervised it is gone as
+well. `systemctl --user list-units 'sbx-*.scope'` lists the ones still there.
 
 ## When the store holds an entry nix did not make
 
@@ -156,8 +170,8 @@ detached session killed later), and the cleanup does not run then.
 So every launch first sweeps whatever its predecessors left, identifying a leftover by
 its launcher pid: an entry whose pid is gone is removed, one whose pid is still live is
 never touched. `sbx gc --all` runs the same sweep, for a data directory nothing launches
-from any more. It also prunes the session records whose session is gone, and says how many
-it pruned.
+from any more. It also prunes the session records whose session is gone. The sweep of this project's
+store does that first, without a word; `--all` says how many it pruned where that sweep did not run.
 
 **Per-session egress statistics are folded, never swept.** They outlive their session by
 design, they are the data [`sbx net stats`](net) aggregates, so removing them would
@@ -228,7 +242,8 @@ A per-project store is *seeded* from the shared store by **copy** (or reflink, w
 filesystem supports it): never by hardlink, because a same-uid write inside the cage would
 otherwise reach through the link and corrupt the shared copy. So every seeded file arrives
 as its own inode, and identical content is held several times over. The shared store
-deduplicates as it is built; a seeded store does not.
+deduplicates as it is built only where the host's nix configuration sets `auto-optimise-store`;
+a seeded store never does.
 
 ```sh
 sbx gc --optimise             # deduplicate this project's store
