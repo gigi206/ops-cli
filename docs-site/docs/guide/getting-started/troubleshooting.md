@@ -109,13 +109,15 @@ DENIED   https://example.com
 
 ## A secret is not injected
 
-If a `from` reference points at a scheme `sbx` does not know, the launch fails with:
+If a `from` reference points at a scheme `sbx` does not know, the launch goes on **without** the
+credential, and says so in a warning:
 
 ```text
-unknown secret resolver scheme
+sbx: warning: .sbx.toml: ignoring secret for `api.github.com` — unknown secret resolver scheme `nope://` (built-in: env, file, sops; or install a resolver plugin that claims it)
 ```
 
-Either the built-in scheme is mistyped (`env://`, `file://`, `sops://`) or a resolver
+[`sbx secret check`](../cli/secret#check) prints the same warning without launching anything, and
+says of every other credential whether it resolves. Either the built-in scheme is mistyped (`env://`, `file://`, `sops://`) or a resolver
 plugin that provides the scheme is not installed. See
 [Resolvers](../secrets/resolvers) and [Plugins](../plugins/).
 
