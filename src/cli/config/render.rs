@@ -1654,6 +1654,7 @@ mod tests {
                 trusted: false,
                 withheld_reason: Some("the project is untrusted".into()),
                 pinned_rev: None,
+                layer: None,
             }],
             mise: Some(MiseView {
                 name: ".mise.toml".into(),
@@ -1717,10 +1718,12 @@ mod tests {
                 AppEnvVar {
                     key: "DEMO_TOKEN".into(),
                     value: "placeholder".into(),
+                    layer: None,
                 },
                 AppEnvVar {
                     key: "DEMO_REGION".into(),
                     value: "eu-west".into(),
+                    layer: None,
                 },
             ],
             binds: vec![
@@ -1740,11 +1743,13 @@ mod tests {
                     scheme: "https".into(),
                     cmd: "demo-browser".into(),
                     mode: "detach".into(),
+                    layer: None,
                 },
                 OpenView {
                     scheme: "demo".into(),
                     cmd: "demo-agent open".into(),
                     mode: "exec".into(),
+                    layer: None,
                 },
             ],
             service: vec![
@@ -1756,12 +1761,14 @@ mod tests {
                         tcp: 9119,
                         timeout_secs: 20,
                     }),
+                    layer: None,
                 },
                 ServiceView {
                     name: "watcher".into(),
                     cmd: "demo-watch".into(),
                     enable: None,
                     ready: None,
+                    layer: None,
                 },
             ],
             packages: vec![
@@ -1773,6 +1780,7 @@ mod tests {
                     trusted: true,
                     withheld_reason: None,
                     pinned_rev: None,
+                    layer: None,
                 },
                 PackageView {
                     name: "demo-tool".into(),
@@ -1782,6 +1790,7 @@ mod tests {
                     trusted: true,
                     withheld_reason: None,
                     pinned_rev: Some("abcdef0123456789".into()),
+                    layer: None,
                 },
                 PackageView {
                     name: "demo-agent".into(),
@@ -1791,6 +1800,7 @@ mod tests {
                     trusted: false,
                     withheld_reason: Some("the project is untrusted".into()),
                     pinned_rev: None,
+                    layer: None,
                 },
             ],
             network: Some({
@@ -1841,6 +1851,7 @@ mod tests {
                     shape: "bearer".into(),
                     sources: "env:DEMO_TOKEN".into(),
                     optional: false,
+                    layer: None,
                 },
                 SecretView {
                     header: "X-Api-Key".into(),
@@ -1848,6 +1859,7 @@ mod tests {
                     shape: "raw".into(),
                     sources: "file:~/.demo/key".into(),
                     optional: false,
+                    layer: None,
                 },
             ],
             notes: vec![
@@ -2021,6 +2033,7 @@ mod tests {
             shape: "bearer".into(),
             sources: "env EXAMPLE_TOKEN".into(),
             optional: false,
+            layer: None,
         }];
         assert_eq!(
             secrets_section(&secrets, &plain).expect("a declared secret is listed"),
@@ -2707,6 +2720,7 @@ mod tests {
                     trusted: true,
                     withheld_reason: None,
                     pinned_rev: Some(rev.into()),
+                    layer: None,
                 },
                 PackageView {
                     name: "floating-tool".into(),
@@ -2716,6 +2730,7 @@ mod tests {
                     trusted: true,
                     withheld_reason: None,
                     pinned_rev: None,
+                    layer: None,
                 },
             ],
             apps: vec![AppView {
@@ -2727,6 +2742,7 @@ mod tests {
                     trusted: true,
                     withheld_reason: None,
                     pinned_rev: Some(rev.into()),
+                    layer: None,
                 }],
                 ..blank_app_view("demo-app")
             }],
@@ -2914,6 +2930,7 @@ mod tests {
                         shape: "raw".into(),
                         sources: "env DEMO_API_KEY".into(),
                         optional: false,
+                        layer: None,
                     },
                     SecretView {
                         header: "authorization".into(),
@@ -2921,6 +2938,7 @@ mod tests {
                         shape: "bearer".into(),
                         sources: "env DEMO_TOKEN".into(),
                         optional: false,
+                        layer: None,
                     },
                 ],
                 ..blank_app_view("demo-app")
@@ -2995,10 +3013,12 @@ mod tests {
                     AppEnvVar {
                         key: "DEMO_API_KEY".into(),
                         value: "placeholder".into(),
+                        layer: None,
                     },
                     AppEnvVar {
                         key: "EDITOR".into(),
                         value: "vim".into(),
+                        layer: None,
                     },
                 ],
                 binds: vec![BindView {
@@ -3055,6 +3075,7 @@ mod tests {
                         trusted: true,
                         withheld_reason: None,
                         pinned_rev: None,
+                        layer: None,
                     },
                     PackageView {
                         name: "withheld-tool".into(),
@@ -3064,6 +3085,7 @@ mod tests {
                         trusted: false,
                         withheld_reason: Some("the project is untrusted".into()),
                         pinned_rev: None,
+                        layer: None,
                     },
                     PackageView {
                         name: "pinned-tool".into(),
@@ -3073,6 +3095,7 @@ mod tests {
                         trusted: true,
                         withheld_reason: None,
                         pinned_rev: Some(rev.into()),
+                        layer: None,
                     },
                 ],
                 ..blank_app_view("demo-app")

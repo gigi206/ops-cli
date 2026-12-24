@@ -35,16 +35,16 @@
   [1mfs scan:[0m /home/demo/.config, /home/demo/.local [2m(content closed at every open; first 128 KiB of each file)[0m  [1;36m(app:global)[0m
   [1mfs readonly:[0m /home/demo/src [2m(readable, not writable)[0m  [1;36m(app:global)[0m
   [1mssh-agent:[0m id_ed25519, id_rsa [2m(keys the cage may sign with, each signature confirmed on your desktop)[0m  [32m(app:project)[0m
-  [1menv:[0m     [1;36mDEMO_TOKEN[0m, [1;36mDEMO_REGION[0m
-  [1mbinds:[0m   [1;36m/data[0m, [1;36m/scratch[0m [33m(rw)[0m  [2m· inherits 3 baseline[0m
-  [1mpackages:[0m [1;36mjq[0m [2m(nix)[0m, [1;36mdemo-tool[0m [33m(flake, withheld)[0m  [2m· inherits 1 baseline[0m
+  [1menv:[0m     [1;36mDEMO_TOKEN[0m, [1;36mDEMO_REGION[0m [33m(override)[0m
+  [1mbinds:[0m   [1;36m/data[0m, [1;36m/scratch[0m [33m(rw)[0m [33m(override)[0m  [2m· inherits 3 baseline[0m
+  [1mpackages:[0m [1;36mjq[0m [2m(nix)[0m [33m(override)[0m, [1;36mdemo-tool[0m [33m(flake, withheld)[0m  [2m· inherits 1 baseline[0m
   [1mnixpkgs:[0m [1;36mnixos-23.11[0m @ [2m1f2e3d4[0m  ([1;36mglobal[0m)
   [1mopen:[0m
     [1;36mhttps://[0m demo-browser [2m(detach)[0m
-    [1;36mdemo://[0m demo-agent open [2m(exec)[0m
+    [1;36mdemo://[0m demo-agent open [2m(exec)[0m  [33m(override)[0m
   [1mservice:[0m
     [1;36mapi[0m demo-api --port 9119 [2m(waits for :9119 up to 20s)[0m [2m[only when DEMO_API is set][0m
-    [1;36mwatcher[0m demo-watch
-  [1msecrets:[0m [1;36mAuthorization[0m -> [1;36mapi.example.com[0m, [1;36mX-Api-Key[0m -> [1;36mregistry.example.org[0m  [2m· inherits 1 baseline[0m
+    [1;36mwatcher[0m demo-watch  [33m(override)[0m
+  [1msecrets:[0m [1;36mAuthorization[0m -> [1;36mapi.example.com[0m, [1;36mX-Api-Key[0m -> [1;36mregistry.example.org[0m [33m(override)[0m  [2m· inherits 1 baseline[0m
   [33mnote: the project is untrusted, so its `binds` were dropped[0m
   [33mnote: `caps` is not a field sbx accepts[0m

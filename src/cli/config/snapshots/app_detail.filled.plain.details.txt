@@ -42,22 +42,22 @@ sbx config — app loaded resolved for /proj
   fs scan: /home/demo/.config, /home/demo/.local (content closed at every open; first 128 KiB of each file)  (app:global)
   fs readonly: /home/demo/src (readable, not writable)  (app:global)
   ssh-agent: id_ed25519, id_rsa (keys the cage may sign with, each signature confirmed on your desktop)  (app:project)
-  env:     DEMO_TOKEN, DEMO_REGION
+  env:     DEMO_TOKEN, DEMO_REGION (override)
     DEMO_TOKEN=placeholder
-    DEMO_REGION=eu-west
-  binds:   /data, /scratch (rw)  · inherits 3 baseline
-  packages: jq (nix), demo-tool (flake, withheld)  · inherits 1 baseline
-    jq -> nix:jq  (host-side, durable)
+    DEMO_REGION=eu-west  (override)
+  binds:   /data, /scratch (rw) (override)  · inherits 3 baseline
+  packages: jq (nix) (override), demo-tool (flake, withheld)  · inherits 1 baseline
+    jq -> nix:jq  (host-side, durable)  (override)
     demo-tool -> flake:github:example/demo-tool  (withheld: the project is untrusted)
   nixpkgs: nixos-23.11 @ 1f2e3d4  (global)
   open:
     https:// demo-browser (detach)
-    demo:// demo-agent open (exec)
+    demo:// demo-agent open (exec)  (override)
   service:
     api demo-api --port 9119 (waits for :9119 up to 20s) [only when DEMO_API is set]
-    watcher demo-watch
-  secrets: Authorization -> api.example.com, X-Api-Key -> registry.example.org  · inherits 1 baseline
+    watcher demo-watch  (override)
+  secrets: Authorization -> api.example.com, X-Api-Key -> registry.example.org (override)  · inherits 1 baseline
     Authorization -> api.example.com  (bearer, from env:DEMO_TOKEN)
-    X-Api-Key -> registry.example.org  (raw, from file:~/.demo/key)
+    X-Api-Key -> registry.example.org  (raw, from file:~/.demo/key)  (override)
   note: the project is untrusted, so its `binds` were dropped
   note: `caps` is not a field sbx accepts

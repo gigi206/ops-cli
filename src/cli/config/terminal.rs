@@ -304,10 +304,11 @@ fn env_var(var: &EnvVar) -> EnvVar {
 
 /// An app's environment variable, left as it is for the reason [`env_var`] gives.
 fn app_env_var(var: &AppEnvVar) -> AppEnvVar {
-    let AppEnvVar { key, value } = var;
+    let AppEnvVar { key, value, layer } = var;
     AppEnvVar {
         key: key.clone(),
         value: value.clone(),
+        layer: *layer,
     }
 }
 
@@ -327,9 +328,15 @@ fn bind(bind: &BindView) -> BindView {
 
 /// An `[open]` handler: the scheme it routes, the command and the mode.
 fn open_handler(handler: &OpenView) -> OpenView {
-    let OpenView { scheme, cmd, mode } = handler;
+    let OpenView {
+        scheme,
+        cmd,
+        mode,
+        layer,
+    } = handler;
     OpenView {
         scheme: text(scheme),
+        layer: *layer,
         cmd: text(cmd),
         mode: text(mode),
     }
@@ -343,12 +350,14 @@ fn service_entry(service: &ServiceView) -> ServiceView {
         cmd,
         enable,
         ready,
+        layer,
     } = service;
     ServiceView {
         name: text(name),
         cmd: text(cmd),
         enable: optional(enable),
         ready: *ready,
+        layer: *layer,
     }
 }
 
@@ -363,6 +372,7 @@ fn package(package: &PackageView) -> PackageView {
         trusted,
         withheld_reason,
         pinned_rev,
+        layer,
     } = package;
     PackageView {
         name: text(name),
@@ -372,6 +382,7 @@ fn package(package: &PackageView) -> PackageView {
         trusted: *trusted,
         withheld_reason: optional(withheld_reason),
         pinned_rev: optional(pinned_rev),
+        layer: *layer,
     }
 }
 
@@ -620,6 +631,7 @@ fn secret(secret: &SecretView) -> SecretView {
         shape,
         sources,
         optional,
+        layer,
     } = secret;
     SecretView {
         header: text(header),
@@ -627,6 +639,7 @@ fn secret(secret: &SecretView) -> SecretView {
         shape: text(shape),
         sources: text(sources),
         optional: *optional,
+        layer: *layer,
     }
 }
 

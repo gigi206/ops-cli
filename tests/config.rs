@@ -384,6 +384,50 @@ fn config_show_app_reflects_an_ambient_override() {
     );
 }
 
+/// A launch applies the ambient override after the app's own layer, so an entry both set shows the
+/// override's value in the per-app view, tagged, and in the JSON. What the app alone sets keeps no
+/// tag.
+#[test]
+fn config_show_app_lists_the_entries_an_ambient_override_replaces() {
+    let fx = Project::new("cfg");
+    fx.write_profile(
+        "demo",
+        "cmd = [\"true\"]\nforward = [9119]\n\n\
+         [packages]\ntool = \"nix:hello\"\n\n\
+         [env]\nMODE = \"app\"\nOWN = \"app\"\n",
+    );
+    let show = |more: &[&str]| {
+        let args = [&["config", "show", "--app", "demo"], more].concat();
+        common::output_ok(
+            fx.cmd(&args)
+                .env("SBX_FORWARD", "9200:9119")
+                .env("SBX_PACKAGE_tool", "nix:jq")
+                .env("SBX_ENV_MODE", "over"),
+        )
+    };
+    let out = show(&["--details"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in [
+        "  forward: 9200:9119 (host loopback → cage loopback)  (override)",
+        "  env:     OWN, MODE (override)",
+        "    OWN=app",
+        "    MODE=over  (override)",
+        "  packages: tool (nix) (override)",
+        "    tool -> nix:jq  (host-side, durable)  (override)",
+    ] {
+        assert!(stdout.lines().any(|l| l == line), "{line:?} in:\n{stdout}");
+    }
+
+    let json = common::json_of(&show(&["--json"]));
+    assert_eq!(
+        json["env"],
+        serde_json::json!([
+            { "key": "OWN", "value": "app" },
+            { "key": "MODE", "value": "over", "layer": "Override" },
+        ])
+    );
+}
+
 #[test]
 fn config_show_reflects_an_ambient_typed_override() {
     // The typed ambient variables (`SBX_NET` here) must reach `sbx config show` too — it reads the

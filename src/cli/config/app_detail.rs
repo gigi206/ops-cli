@@ -9,8 +9,8 @@ use crate::config;
 use crate::style;
 
 use super::format::{
-    app_provenance_parts, app_provenance_tag, bind_mode_tag, channel_text, package_line,
-    sanitized_list, service_line, write_net_posture_head, write_notify,
+    app_provenance_parts, app_provenance_tag, bind_mode_tag, channel_text, opt_provenance_tag,
+    package_line, sanitized_list, service_line, write_net_posture_head, write_notify,
 };
 
 /// Whether a posture line belongs in the default per-app view, recording the ones it does not.
@@ -481,7 +481,10 @@ fn app_detail_collections(
             &view
                 .env
                 .iter()
-                .map(|e| format!("{n}{}{r}", crate::sandbox::sanitize(&e.key)))
+                .map(|e| {
+                    let key = crate::sandbox::sanitize(&e.key);
+                    format!("{n}{key}{r}{}", listed_tag(e.layer, pal))
+                })
                 .collect::<Vec<_>>(),
             view.env_inherited,
             pal
@@ -496,9 +499,10 @@ fn app_detail_collections(
         for e in &view.env {
             let _ = writeln!(
                 o,
-                "    {n}{}{r}={}",
+                "    {n}{}{r}={}{}",
                 crate::sandbox::sanitize(&e.key),
-                crate::sandbox::sanitize(&e.value)
+                crate::sandbox::sanitize(&e.value),
+                opt_provenance_tag(e.layer, pal)
             );
         }
     }
@@ -509,7 +513,10 @@ fn app_detail_collections(
             &view
                 .binds
                 .iter()
-                .map(|b| format!("{n}{}{r}{}", b.path, bind_mode_tag(b.writable, pal)))
+                .map(|b| {
+                    let mode = bind_mode_tag(b.writable, pal);
+                    format!("{n}{}{r}{mode}{}", b.path, listed_tag(b.layer, pal))
+                })
                 .collect::<Vec<_>>(),
             view.binds_inherited,
             pal
@@ -522,7 +529,7 @@ fn app_detail_collections(
             &view
                 .packages
                 .iter()
-                .map(|p| package_name_tag(p, pal))
+                .map(|p| package_name_tag(p, pal) + &listed_tag(p.layer, pal))
                 .collect::<Vec<_>>(),
             view.packages_inherited,
             pal
@@ -530,7 +537,8 @@ fn app_detail_collections(
     );
     if details {
         for p in &view.packages {
-            let _ = writeln!(o, "{}", package_line(p, pal, "    "));
+            let tag = opt_provenance_tag(p.layer, pal);
+            let _ = writeln!(o, "{}{tag}", package_line(p, pal, "    "));
         }
     }
     // The channel those packages — and the cage's base userland — are built from. Beside them
@@ -557,8 +565,11 @@ fn app_detail_open(o: &mut String, view: &config::view::AppDetailView, pal: &sty
         for e in &view.open {
             let _ = writeln!(
                 o,
-                "    {n}{}://{r} {} {dim}({}){r}",
-                e.scheme, e.cmd, e.mode
+                "    {n}{}://{r} {} {dim}({}){r}{}",
+                e.scheme,
+                e.cmd,
+                e.mode,
+                opt_provenance_tag(e.layer, pal)
             );
         }
     }
@@ -574,7 +585,8 @@ fn app_detail_service(o: &mut String, view: &config::view::AppDetailView, pal: &
     if !view.service.is_empty() {
         let _ = writeln!(o, "  {h}service:{r}");
         for s in &view.service {
-            let _ = writeln!(o, "{}", service_line(s, pal, "    "));
+            let tag = opt_provenance_tag(s.layer, pal);
+            let _ = writeln!(o, "{}{tag}", service_line(s, pal, "    "));
         }
     }
 }
@@ -596,7 +608,10 @@ fn app_detail_secrets(
             &view
                 .secrets
                 .iter()
-                .map(|s| format!("{n}{}{r} -> {n}{}{r}", s.header, s.to))
+                .map(|s| {
+                    let tag = listed_tag(s.layer, pal);
+                    format!("{n}{}{r} -> {n}{}{r}{tag}", s.header, s.to)
+                })
                 .collect::<Vec<_>>(),
             view.secrets_inherited,
             pal
@@ -606,10 +621,11 @@ fn app_detail_secrets(
         for s in &view.secrets {
             let _ = writeln!(
                 o,
-                "    {n}{}{r} -> {n}{}{r}  {dim}({}){r}",
+                "    {n}{}{r} -> {n}{}{r}  {dim}({}){r}{}",
                 s.header,
                 s.to,
-                s.detail()
+                s.detail(),
+                opt_provenance_tag(s.layer, pal)
             );
         }
     }
@@ -627,7 +643,8 @@ fn app_detail_notes(o: &mut String, view: &config::view::AppDetailView, pal: &st
 /// Render one app's *effective* configuration with per-field provenance — the `config show --app
 /// <name>` view. Every scalar shows the value the app would launch with, tagged `app:global`/
 /// `app:project` (the app set it), `inherited` (it took a value the baseline configured) or
-/// `default` (nobody configured it); collections show the overlay's own additions and a count of
+/// `default` (nobody configured it), or `override` for a one-shot override's; collections show the
+/// overlay's own additions, those of an override tagged the same way, and a count of
 /// the baseline entries they inherit, with the entry lists and the allowlist rules expanded under
 /// `--details`. A posture left entirely at its default is folded out of the default view and named
 /// on the summary line instead ([`posture_shown`]). Color and layout only over
@@ -689,6 +706,15 @@ fn collection_list(own: &[String], inherited: usize, pal: &style::Palette) -> St
     } else {
         format!("{head}  {dim}· inherits {inherited} baseline{r}")
     }
+}
+
+/// The mark of an entry of a collection line that is not the app's own: one a one-shot override set
+/// or replaced. Inside a comma-separated line, so closer to its entry than an end-of-line tag.
+fn listed_tag(layer: Option<config::view::ProvenanceView>, pal: &style::Palette) -> String {
+    layer.map_or_else(String::new, |layer| {
+        let (label, span) = app_provenance_parts(layer, pal);
+        format!(" {span}({label}){r}", r = pal.reset)
+    })
 }
 
 /// A package's compact identity for the collection line: its name, its backend, and — in the
@@ -795,6 +821,7 @@ pub(super) fn sample_app_detail_view() -> config::view::AppDetailView {
         env: vec![AppEnvVar {
             key: "DEMO_TOKEN".into(),
             value: "placeholder".into(),
+            layer: None,
         }],
         env_inherited: 2,
         binds: vec![],
@@ -1013,10 +1040,12 @@ fn filled_app_detail_view() -> config::view::AppDetailView {
             AppEnvVar {
                 key: "DEMO_TOKEN".into(),
                 value: "placeholder".into(),
+                layer: None,
             },
             AppEnvVar {
                 key: "DEMO_REGION".into(),
                 value: "eu-west".into(),
+                layer: Some(ProvenanceView::Override),
             },
         ],
         env_inherited: 0,
@@ -1029,7 +1058,7 @@ fn filled_app_detail_view() -> config::view::AppDetailView {
             BindView {
                 path: "/scratch".into(),
                 writable: true,
-                layer: None,
+                layer: Some(ProvenanceView::Override),
             },
         ],
         binds_inherited: 3,
@@ -1042,6 +1071,7 @@ fn filled_app_detail_view() -> config::view::AppDetailView {
                 trusted: true,
                 withheld_reason: None,
                 pinned_rev: None,
+                layer: Some(ProvenanceView::Override),
             },
             PackageView {
                 name: "demo-tool".into(),
@@ -1051,6 +1081,7 @@ fn filled_app_detail_view() -> config::view::AppDetailView {
                 trusted: false,
                 withheld_reason: Some("the project is untrusted".into()),
                 pinned_rev: Some("abcdef0123456789".into()),
+                layer: None,
             },
         ],
         packages_inherited: 1,
@@ -1061,6 +1092,7 @@ fn filled_app_detail_view() -> config::view::AppDetailView {
                 shape: "bearer".into(),
                 sources: "env:DEMO_TOKEN".into(),
                 optional: false,
+                layer: None,
             },
             SecretView {
                 header: "X-Api-Key".into(),
@@ -1068,6 +1100,7 @@ fn filled_app_detail_view() -> config::view::AppDetailView {
                 shape: "raw".into(),
                 sources: "file:~/.demo/key".into(),
                 optional: false,
+                layer: Some(ProvenanceView::Override),
             },
         ],
         secrets_inherited: 1,
@@ -1076,11 +1109,13 @@ fn filled_app_detail_view() -> config::view::AppDetailView {
                 scheme: "https".into(),
                 cmd: "demo-browser".into(),
                 mode: "detach".into(),
+                layer: None,
             },
             OpenView {
                 scheme: "demo".into(),
                 cmd: "demo-agent open".into(),
                 mode: "exec".into(),
+                layer: Some(ProvenanceView::Override),
             },
         ],
         service: vec![
@@ -1092,12 +1127,14 @@ fn filled_app_detail_view() -> config::view::AppDetailView {
                     tcp: 9119,
                     timeout_secs: 20,
                 }),
+                layer: None,
             },
             ServiceView {
                 name: "watcher".into(),
                 cmd: "demo-watch".into(),
                 enable: None,
                 ready: None,
+                layer: Some(ProvenanceView::Override),
             },
         ],
         notes: vec![
@@ -1215,10 +1252,12 @@ mod tests {
             config::view::AppEnvVar {
                 key: "K".into(),
                 value: "v\u{1b}[2Kwiped\nnetwork: shared (host network)".into(),
+                layer: None,
             },
             config::view::AppEnvVar {
                 key: "PLAIN".into(),
                 value: "ordinary value".into(),
+                layer: None,
             },
         ];
         let out = render_app_detail(&view, &p, true);
