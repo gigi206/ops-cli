@@ -144,7 +144,8 @@ loader search. A library bound under `/run/sbx-nvidia` inherits neither the app'
 an `ldconfig` cache, and a cage carrying no graphical package has no `libEGL.so.1` of its own,
 so the driver used to answer `NULL` for `vkCreateInstance` without ever touching the card or
 naming a reason. sbx therefore provisions GLVND beside mesa, from the same pinned nixpkgs, and
-puts it on the cage's loader path.
+puts it on the cage's loader path. Should GLVND alone fail to be provisioned, the launch says so and
+keeps mesa, so the machine's other card still renders.
 
 ### Limitation: a windowed app on a hybrid machine
 

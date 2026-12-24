@@ -879,6 +879,7 @@ fn equip_for_gc(prep: &Prepared) -> Result<crate::sandbox::projectstore::Project
             &prep.layout,
             &prep.nixpkgs,
             crate::sandbox::gpu::nvidia_bridge().as_ref(),
+            &mut Vec::new(),
         )
     {
         gui_roots.push(layer.root);

@@ -1024,11 +1024,12 @@ fn hardware_layers(prep: &Prepared) -> HardwareLayers {
         .then(crate::sandbox::gpu::nvidia_bridge)
         .flatten();
     let wsl = prep.cfg.gpu.then(crate::sandbox::gpu::wsl_gpu).flatten();
+    let mut gpu_notes = Vec::new();
     let gpu_layer = optional_layer(
         prep,
         prep.cfg.gpu,
         |nix, layout, nixpkgs| {
-            crate::sandbox::gpu::provision(nix, layout, nixpkgs, nvidia.as_ref())
+            crate::sandbox::gpu::provision(nix, layout, nixpkgs, nvidia.as_ref(), &mut gpu_notes)
         },
         |e| {
             format!(
@@ -1037,6 +1038,9 @@ fn hardware_layers(prep: &Prepared) -> HardwareLayers {
             )
         },
     );
+    for note in &gpu_notes {
+        crate::diag::warn(note);
+    }
 
     // Under `audio = true`, provision the PulseAudio client library (`libpulse.so.0`) host-side so
     // the cage can open capture/playback streams. Provisioned here — before the seed — so its store

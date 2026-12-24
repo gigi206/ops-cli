@@ -112,11 +112,15 @@ pub(crate) struct GpuLayer {
 ///
 /// The gcroot is keyed by revision (`<data>/gcroots/gpu/<rev>/mesa`), shared across every project
 /// on the same channel — like the fonts and the base userland — rather than copied per project.
+///
+/// A mesa that cannot be provisioned is an error; a GLVND that cannot is a line in `warnings`, for the
+/// launch to say. A collection, which wants the roots alone, says nothing of it.
 pub(crate) fn provision(
     nix: &Path,
     layout: &Layout,
     nixpkgs: &str,
     nvidia: Option<&NvidiaBridge>,
+    warnings: &mut Vec<String>,
 ) -> io::Result<GpuLayer> {
     let (attr, marker, name) = MESA;
     let root_dir = layout
@@ -125,24 +129,40 @@ pub(crate) fn provision(
         .join("gpu")
         .join(store::revision_of(nixpkgs));
     let root = store::provision(nix, layout, &root_dir.join(name), nixpkgs, attr, marker)?;
-    let env = driver_env(&root);
     // Only where there is an NVIDIA driver to bridge: on every other host mesa's own dispatch comes
     // from the app, and provisioning a second one would be a download for no gain.
-    let glvnd = match nvidia {
-        Some(_) => {
-            let (attr, marker, name) = GLVND;
-            Some(store::provision(
-                nix,
-                layout,
-                &root_dir.join(name),
-                nixpkgs,
-                attr,
-                marker,
-            )?)
+    let glvnd = nvidia.map(|_| {
+        let (attr, marker, name) = GLVND;
+        store::provision(nix, layout, &root_dir.join(name), nixpkgs, attr, marker)
+    });
+    Ok(layer_of(root, glvnd, warnings))
+}
+
+/// The layer over a provisioned mesa and what became of GLVND, `None` where no bridge asked for it.
+/// One that could not be provisioned adds to `warnings` what it costs. Pure.
+///
+/// Each is the driver of a card of its own on a hybrid host: without GLVND the NVIDIA one may not
+/// answer, and mesa's renders on the other all the same, so the failure of the one is not the loss
+/// of both.
+fn layer_of(
+    root: PathBuf,
+    glvnd: Option<io::Result<PathBuf>>,
+    warnings: &mut Vec<String>,
+) -> GpuLayer {
+    let glvnd = match glvnd {
+        Some(Err(e)) => {
+            warnings.push(format!(
+                "`gpu = true` but the GLVND dispatch the NVIDIA driver links could not be \
+                 provisioned ({e}) — an app that does not carry its own may find no NVIDIA device; \
+                 mesa's drivers are in place"
+            ));
+            None
         }
+        Some(Ok(glvnd)) => Some(glvnd),
         None => None,
     };
-    Ok(GpuLayer { root, glvnd, env })
+    let env = driver_env(&root);
+    GpuLayer { root, glvnd, env }
 }
 
 /// The env that points the cage's libgbm/libEGL at mesa's own drivers in the seeded store, so
@@ -296,12 +316,17 @@ const NVIDIA_VENDOR_LIB: &str = "libEGL_nvidia.so.0";
 
 /// Where distributions keep the driver's userspace, probed in order. The first directory holding
 /// [`NVIDIA_VENDOR_LIB`] wins; sbx is a static binary and does not shell out to `ldconfig` to ask.
-const NVIDIA_LIB_DIRS: [&str; 4] = [
-    "usr/lib/x86_64-linux-gnu",
-    "usr/lib64",
-    "usr/lib",
-    "run/opengl-driver/lib",
-];
+///
+/// The first is the multiarch directory of Debian and Ubuntu, which carries the machine's
+/// architecture in its name, `arch` as `std::env::consts::ARCH` spells it. Pure.
+fn nvidia_lib_dirs(arch: &str) -> [String; 4] {
+    [
+        format!("usr/lib/{arch}-linux-gnu"),
+        "usr/lib64".to_string(),
+        "usr/lib".to_string(),
+        "run/opengl-driver/lib".to_string(),
+    ]
+}
 
 /// The host's NVIDIA userspace, resolved into what a cage needs: files to bind, and nodes to grant.
 ///
@@ -332,13 +357,13 @@ pub(crate) struct NvidiaBridge {
 
 /// The NVIDIA bridge for this host, or `None` where there is no NVIDIA graphics userspace.
 pub(crate) fn nvidia_bridge() -> Option<NvidiaBridge> {
-    nvidia_bridge_in(Path::new("/"))
+    nvidia_bridge_in(Path::new("/"), std::env::consts::ARCH)
 }
 
-/// [`nvidia_bridge`] under a named root, so the whole resolution is testable against a fixture
-/// tree rather than the host's own `/usr` and `/dev`.
-pub(crate) fn nvidia_bridge_in(root: &Path) -> Option<NvidiaBridge> {
-    let dir = NVIDIA_LIB_DIRS
+/// [`nvidia_bridge`] under a named root and for a named machine, so the whole resolution is testable
+/// against a fixture tree rather than the host's own `/usr` and `/dev`.
+pub(crate) fn nvidia_bridge_in(root: &Path, arch: &str) -> Option<NvidiaBridge> {
+    let dir = nvidia_lib_dirs(arch)
         .iter()
         .map(|d| root.join(d))
         .find(|d| d.join(NVIDIA_VENDOR_LIB).exists())?;
@@ -420,11 +445,16 @@ pub(crate) fn nvidia_bridge_in(root: &Path) -> Option<NvidiaBridge> {
 /// be compared with the kernel module's and warn of a skew that does not exist. Pure.
 fn driver_version(file_name: &str) -> Option<&str> {
     let (_, version) = file_name.rsplit_once(".so.")?;
-    let dotted = version.contains('.')
-        && version
+    is_dotted_number(version).then_some(version)
+}
+
+/// Whether `text` is numbers joined by dots, at least two of them, the shape NVIDIA versions its
+/// driver in. Pure.
+fn is_dotted_number(text: &str) -> bool {
+    text.contains('.')
+        && text
             .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
-    dotted.then_some(version)
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The NVIDIA character devices under a named root: the control and memory nodes plus every
@@ -484,13 +514,18 @@ fn is_nvidia_driver_lib(name: &str) -> bool {
 }
 
 /// The driver version the loaded kernel module reports, from the text of
-/// `/proc/driver/nvidia/version`. That file is prose, not a bare version — its first line reads
-/// `NVRM version: NVIDIA UNIX x86_64 Kernel Module  580.173.02  <date>` — so the version is the
-/// token after `Kernel Module`. Pure, because the format is the fragile part. `None` when the line
-/// does not have that shape, which is the same answer as "cannot tell", never a false mismatch.
+/// `/proc/driver/nvidia/version`. That file is prose, not a bare version, and NVIDIA's two kernel
+/// modules word its first line differently: the proprietary one reads
+/// `NVRM version: NVIDIA UNIX x86_64 Kernel Module  580.173.02  <date>`, the open one
+/// `NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  580.173.02  Release Build  <date>`. So the
+/// version is the first dotted number after `Kernel Module` on that line; the line after it holds the
+/// compiler's. Pure, because the format is the fragile part. `None` when the line does not have that
+/// shape, which is the same answer as "cannot tell", never a false mismatch.
 pub(crate) fn kernel_module_version(text: &str) -> Option<String> {
-    let (_, rest) = text.split_once("Kernel Module")?;
-    rest.split_whitespace().next().map(str::to_string)
+    let (_, rest) = text.lines().next()?.split_once("Kernel Module")?;
+    rest.split_whitespace()
+        .find(|word| is_dotted_number(word))
+        .map(str::to_string)
 }
 
 /// What a cage needs wired for the NVIDIA bridge: the files to bind, and the environment that makes
@@ -853,7 +888,7 @@ mod tests {
         let dir = root.join("usr/lib/x86_64-linux-gnu");
 
         assert!(
-            nvidia_bridge_in(root.path()).is_none(),
+            nvidia_bridge_in(root.path(), "x86_64").is_none(),
             "a host with no NVIDIA graphics userspace has no bridge — a compute-only install is \
              exactly that"
         );
@@ -867,7 +902,8 @@ mod tests {
         .expect("stage the soname");
         std::fs::write(dir.join("libnvidia-container.so.1.20.0"), b"").expect("stage the toolkit");
 
-        let bridge = nvidia_bridge_in(root.path()).expect("the vendor library makes it a bridge");
+        let bridge =
+            nvidia_bridge_in(root.path(), "x86_64").expect("the vendor library makes it a bridge");
 
         let soname = bridge
             .libs
@@ -907,7 +943,7 @@ mod tests {
         std::fs::create_dir_all(&icd).expect("stage the Vulkan manifest directory");
         std::fs::write(icd.join("nvidia_icd.json"), b"{}").expect("stage the manifest");
         assert_eq!(
-            nvidia_bridge_in(root.path())
+            nvidia_bridge_in(root.path(), "x86_64")
                 .expect("still a bridge")
                 .icd
                 .map(|(_, dest)| dest),
@@ -928,7 +964,8 @@ mod tests {
         let dir = root.join("usr/lib/x86_64-linux-gnu");
         std::fs::create_dir_all(&dir).expect("stage the driver directory");
         std::fs::write(dir.join("libEGL_nvidia.so.0"), b"").expect("stage the vendor, unversioned");
-        let bridge = nvidia_bridge_in(root.path()).expect("the vendor library makes it a bridge");
+        let bridge =
+            nvidia_bridge_in(root.path(), "x86_64").expect("the vendor library makes it a bridge");
         assert_eq!(
             bridge.version, None,
             "an ABI number is not a driver version"
@@ -972,7 +1009,8 @@ mod tests {
         ] {
             std::fs::write(dir.join(name), b"").expect("stage a library");
         }
-        let bridge = nvidia_bridge_in(root.path()).expect("the vendor library makes it a bridge");
+        let bridge =
+            nvidia_bridge_in(root.path(), "x86_64").expect("the vendor library makes it a bridge");
         let carried: Vec<String> = bridge
             .libs
             .iter()
@@ -1009,7 +1047,8 @@ mod tests {
         )
         .expect("stage a dangling one");
 
-        let bridge = nvidia_bridge_in(root.path()).expect("the vendor library makes it a bridge");
+        let bridge =
+            nvidia_bridge_in(root.path(), "x86_64").expect("the vendor library makes it a bridge");
         let bound: Vec<PathBuf> = bridge.platforms.into_iter().map(|(_, dest)| dest).collect();
         assert_eq!(
             bound,
@@ -1166,6 +1205,44 @@ mod tests {
         );
     }
 
+    /// A machine's multiarch directory is named after it, and the driver is found there on an ARM
+    /// host as on an x86 one, never in the directory of the other.
+    #[test]
+    fn the_nvidia_bridge_is_found_under_the_machines_own_multiarch_directory() {
+        for (arch, other) in [("aarch64", "x86_64"), ("x86_64", "aarch64")] {
+            let root = crate::testutil::TmpDir::new();
+            let dir = root.join(&format!("usr/lib/{arch}-linux-gnu"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(NVIDIA_VENDOR_LIB), b"").unwrap();
+            assert!(nvidia_bridge_in(root.path(), arch).is_some(), "{arch}");
+            assert!(nvidia_bridge_in(root.path(), other).is_none(), "{other}");
+        }
+    }
+
+    /// A GLVND that cannot be provisioned costs the NVIDIA card its dispatch and is named; the mesa
+    /// already provisioned, which the other card of a hybrid host renders with, is kept.
+    #[test]
+    fn a_glvnd_that_cannot_be_provisioned_leaves_mesa_in_place() {
+        let mesa = || PathBuf::from("/nix/store/abc-mesa");
+        let mut warnings = Vec::new();
+        let failed = Err(io::Error::other("the fetch failed"));
+        let layer = layer_of(mesa(), Some(failed), &mut warnings);
+        assert_eq!(layer.root, mesa());
+        assert_eq!(layer.glvnd, None);
+        assert_eq!(layer.env, driver_env(&mesa()));
+        assert!(
+            matches!(&warnings[..], [w] if w.contains("GLVND") && w.contains("the fetch failed")),
+            "{warnings:?}"
+        );
+
+        let mut quiet = Vec::new();
+        let glvnd = PathBuf::from("/nix/store/abc-libglvnd");
+        let layer = layer_of(mesa(), Some(Ok(glvnd.clone())), &mut quiet);
+        assert_eq!(layer.glvnd, Some(glvnd));
+        assert_eq!(layer_of(mesa(), None, &mut quiet).glvnd, None);
+        assert!(quiet.is_empty(), "{quiet:?}");
+    }
+
     #[test]
     fn a_userspace_that_disagrees_with_the_kernel_module_is_named() {
         let mut warnings = Vec::new();
@@ -1194,7 +1271,23 @@ mod tests {
             )
             .as_deref(),
             Some("580.173.02"),
-            "the file is prose, not a bare version: the number is the token after `Kernel Module`"
+            "the file is prose, not a bare version: the number comes after `Kernel Module`"
+        );
+        assert_eq!(
+            kernel_module_version(
+                "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  580.173.02  Release Build  \
+                 (root@host)  Tue Jun 23 08:38:17 UTC 2026\nGCC version:  gcc version 13.3.0\n"
+            )
+            .as_deref(),
+            Some("580.173.02"),
+            "the open module names the machine before the number"
+        );
+        assert_eq!(
+            kernel_module_version(
+                "NVRM version: Kernel Module\nGCC version:  gcc version 13.3.0\n"
+            ),
+            None,
+            "the compiler's version is not the module's"
         );
         assert_eq!(
             kernel_module_version("something else entirely"),
