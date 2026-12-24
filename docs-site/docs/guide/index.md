@@ -40,7 +40,7 @@ Task-oriented walkthroughs, commands in order, from nothing to a working setup: 
 - [Give an agent a credential it can use but never read](how-to/inject-a-credential):
   a `[secret]` block from nothing to a verified injection.
 - [Run an agent in the background and check on it](how-to/background-agent): `--detach`,
-  the four observation feeds, attach, stop.
+  the views of what it prints and does, attach, stop.
 - [Choose the tools an agent cage needs](how-to/recommended-tools): the recommended set
   and where to declare each tier.
 
