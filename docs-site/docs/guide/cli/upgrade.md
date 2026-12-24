@@ -95,7 +95,8 @@ withheld, as at launch, and the global channel is what its cage uses.
 ### Checking before rolling
 
 `-n, --dry-run` resolves every channel the roll would and writes no lock: nothing
-is installed or downloaded, and no install step runs. It takes the
+is installed, and no install step runs. Resolving is not free: reading where a channel or a
+`flake:` now points downloads that repository's source. It takes the
 same target, `--app` and `--project`, so it answers for exactly the roll it precedes, in
 that roll's words:
 
@@ -297,7 +298,7 @@ the whole command against another project instead: identical to `cd <path> && sb
 upgrade`, with the same trust gate, pin, and per-project locks, even where `<path>` writes
 a name in another case in a directory that folds case. The path must be an existing
 directory. This matters for the per-project backends (`flake:`, `deb:`,
-`appimage:`, `tarball:`, the `nix:` tools, and the in-cage `mise:` roll): an app's pins
+`appimage:`, `tarball:`, `binary:`, the `nix:` tools, and the in-cage `mise:` roll): an app's pins
 and equipped tools live in the store and lock of the project it is launched from, so
 rolling that project is how they advance. The host-global parts (the nixpkgs channel
 when no project pin, and the mise engine) roll the same regardless.

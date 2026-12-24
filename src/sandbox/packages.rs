@@ -229,7 +229,7 @@ pub(crate) fn provision(
                 })?
             }
             // `mise:` is equipped in-cage by `mise use -g`; an inline `[flakes.<name>]` is built
-            // in-cage (local content); the prebuilt trio and its resolver forms are provisioned
+            // in-cage (local content); the prebuilt backends and their resolver forms are provisioned
             // host-side by their own walk over `prebuilt::Kind`.
             //
             // Spelled out rather than swept by `_`: this loop is where a declared package becomes a
@@ -391,8 +391,8 @@ pub(crate) fn flake_packages(packages: &[Package]) -> Vec<(String, String)> {
 
 /// The data-dir gcroot names of every **declared** host-provisioned `[packages]` backend — the
 /// backends that write an out-link in a launch's directory ([`launch_roots_dir`]): `nix:` and a
-/// remote `flake:` (both bare `<name>`) and the prebuilt trio `deb:`/`appimage:`/`tarball:` (each
-/// direct **and** `:resolve` form, keyed `deb-`/`appimage-`/`tarball-<name>`). `mise:` (equipped
+/// remote `flake:` (both bare `<name>`) and the prebuilt `deb:`/`appimage:`/`tarball:`/`binary:`
+/// (each direct **and** `:resolve` form, keyed `deb-`/`appimage-`/`tarball-`/`binary-<name>`). `mise:` (equipped
 /// in-cage) and an inline `[flakes.<name>]` (rooted inside the project store as `sbx-flake-<name>`)
 /// write nothing here and are excluded. This is the keep-set `sbx gc` reconciles those out-links
 /// against so a *removed* package's leaked out-link — and, with it, its per-project store copy — is

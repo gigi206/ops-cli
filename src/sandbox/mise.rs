@@ -360,10 +360,7 @@ fn stage_files(stage_dir: &Path, files: &[(String, Vec<u8>)]) -> io::Result<Vec<
                 .mode(0o700)
                 .create(parent)?;
         }
-        // Write owner-only to a temp sibling, then rename into place. Two concurrent
-        // launches staging the same project then race to a whole-file rename, never a
-        // half-truncated read (the bytes are identical, so this only rules out a torn
-        // mid-write read that would spuriously fail the launch). Owner-only from
+        // Write owner-only to a temp sibling, then rename into place. Owner-only from
         // creation so a loose umask never opens a window. A sibling of the destination
         // rather than of the root, so `rename` stays within one directory whatever the
         // name's depth.

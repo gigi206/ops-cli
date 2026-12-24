@@ -16,7 +16,7 @@ myagent  = "flake:github:owner/repo#default"
 
 The **name** is a free label: the merge key across layers and the on-disk root name.
 The **value carries a mandatory backend prefix**. `packages` is a **security field**:
-honored only from a trusted source (all three backends).
+honored only from a trusted source, whatever the backend.
 
 The name is also where its build is rooted, in the project's directory under the data
 directory's `gcroots/`: a `nix:` or `flake:` entry under the name itself, a prebuilt one under
@@ -439,8 +439,8 @@ bytes that cannot execute.
 Pairs with [`gui = "wayland"`](gui) for the display; sbx seeds its MITM CA into the cage's NSS
 store so the Chromium app trusts a filtering posture's proxy.
 
-**A non-Electron app: `libs`.** The curated library set is shared by `deb:`, `appimage:` and
-`tarball:` (all three backends accept it), and it covers the Electron/Chromium shape. An app built on something else (a Wails or
+**A non-Electron app: `libs`.** The curated library set is shared by `deb:`, `appimage:`,
+`tarball:` and `binary:` (all four accept `libs`), and it covers the Electron/Chromium shape. An app built on something else (a Wails or
 GTK shell links `libwebkit2gtk`, `libsoup`, `libjavascriptcoregtk`) has `NEEDED` entries that set
 does not carry, and `autoPatchelfHook` fails the build naming them. Add them **per package** in its
 table, with `libs`:

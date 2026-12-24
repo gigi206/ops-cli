@@ -26,8 +26,10 @@ pub(crate) fn staging_root(data_dir: &Path) -> PathBuf {
 /// holding a single `flake.nix`, returning `(dir, hash)`. Content-keyed and atomic like the staged
 /// fontconfig/mise plugin: the directory is assembled in a unique temp sibling and `rename`d into
 /// place, so a concurrent launch of the same project never observes a half-written flake (a lost
-/// rename race just means the other launch wrote the identical bytes first). The `hash` keys the
-/// cage out-link, so an edited flake (a new hash) rebuilds at the next launch.
+/// rename race just means the other launch wrote the identical bytes first). The file is on the
+/// disk before the directory takes its name, so a power cut leaves no directory [`holds`] would
+/// refuse. The `hash` keys the cage out-link, so an edited flake (a new hash) rebuilds at the next
+/// launch.
 ///
 /// A directory already there is used only once it is seen to hold this source ([`holds`]), and one
 /// that holds another is an error.
@@ -47,7 +49,7 @@ pub(crate) fn stage(data_dir: &Path, content: &str) -> io::Result<(PathBuf, Stri
     ));
     let assemble = || -> io::Result<()> {
         std::fs::create_dir(&tmp)?;
-        std::fs::write(tmp.join("flake.nix"), content)
+        super::atomicfile::write_atomic(&tmp.join("flake.nix"), content.as_bytes())
     };
     if let Err(e) = assemble() {
         let _ = std::fs::remove_dir_all(&tmp);
