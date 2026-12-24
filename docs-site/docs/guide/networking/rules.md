@@ -21,10 +21,11 @@ accepts and how a table composes, is [`network`](../configuration/network); the
 This page is the complete reference for the grammar itself. The one law that governs
 everything below:
 
-> **Deny always wins.** A request is permitted only when it matches some `allow`
-> rule *and* matches no `deny` rule. A `deny` entry carves a hole out of any allow,
-> including a broad `*.domain` or a [built-in self-equip](modes#the-built-in-self-equip-set)
-> host.
+> **Deny always wins.** A request that matches a `deny` rule is refused, whatever else matches
+> it: a `deny` entry carves a hole out of any allow, including a broad `*.domain` or a
+> [built-in self-equip](modes#the-built-in-self-equip-set) host. One that matches an `allow`
+> rule and no `deny` rule is permitted. One that matches neither gets the posture's default:
+> refused under `deny`, permitted under `allow`, parked under `ask`.
 
 Every rule is written the same way whether it goes in an `allow` or a `deny` list;
 which list it is in decides what a match *means*. The same grammar also drives a
@@ -46,7 +47,8 @@ third list, [`mute`](observability#muting-noisy-refusals-network-mute-selinux-do
 | **raw L4 tunnel** | `tcp://ssh.example.com:22` | a byte-spliced (uninspected) stream to host:port |
 | **group reference** | `@ci-hosts` | expands to a named [egress group](groups) |
 
-Any of these (except `tcp://`) can carry a leading [`{VERB}` method prefix](#method-scoping)
+Any of these can carry a leading [`{VERB}` method prefix](#method-scoping), except `tcp://` and a
+group reference, whose members carry their own,
 and any host-level kind can carry a [`:port` suffix](#ports). The details follow.
 
 ---
@@ -262,7 +264,7 @@ Four `re:` caveats:
 - **An empty pattern matches everything.** A bare `re:` is not "a regex that matches
   nothing" and not a typo the parser will catch: it is exactly `re:.*`, an
   [allow-everything rule](#the-catch-all-spellings). So are `re:.` and
-  `re:^https://`, since the matcher only ever sees URLs of that shape. Every listing
+  `re:^https://`, since the matcher only ever sees URLs of that shape. `sbx net rules`
   labels such a rule (see below), so a slip is visible rather than silent.
 
 A `re:` rule is never scheme-split (its pattern may itself contain `://`) and is
@@ -402,11 +404,13 @@ Key properties:
   `ask`, an unmatched cleartext request is denied outright, never parked: opening
   cleartext is a deliberate config act, not a live decision.
 - It defaults to **port 80** (override with `:port`) and keeps the full HTTP
-  vocabulary, a `{VERB}` method prefix and a `/path` both work, unlike `tcp://`.
+  vocabulary: a `{VERB}` method prefix and a `/path` both work, unlike `tcp://`. `{WS}` is the
+  exception: no WebSocket opens over cleartext, where a handshake is judged and sent as the
+  `GET` it is. Reach a `ws://` service through a `tcp://host:port` rule.
 - A credential is **never** injected into a cleartext request (a bearer must not
   travel in the clear), so a `[secret]` `to` host must be inspected-over-TLS: the
   secret-target validator rejects an `http://` destination.
-- Its one cost versus the default is **transport confidentiality**: the bytes are
+- What it costs versus the default, beside that, is **transport confidentiality**: the bytes are
   unencrypted on the wire. The empty-netns + allowlist boundary is unchanged: only
   the named host on its named port is reachable.
 
@@ -431,8 +435,9 @@ Inside the cage, a `tcp://` rule also gets **its own loopback address and a list
 names**, with `/etc/hosts` resolving the host to that address. That is what lets a non-HTTP client, which cannot speak to a `CONNECT` proxy: connect the way it always would (`psql -h db.internal -p
 5432`). Only a declared destination gets one, so an undeclared port on an allowed host is a refused
 connection and an undeclared host does not resolve at all; and the request that leaves still carries
-the host name, so the verdict is made on what you wrote. A rule naming no single port (`:*`, a range)
-and a non-loopback IP literal get no listener: reported at launch, since the rule still governs the
+the host name, so the verdict is made on what you wrote. A rule naming no single host
+(`tcp://*.corp:5432`) or no single port (`:*`, a range), a non-loopback IP literal and a host in the
+cage's own `sbx-*` space get no listener: reported at launch, since the rule still governs the
 proxy and only the convenience is missing.
 
 A **port below 1024** gets no listener either, for a reason that cannot be worked around: binding
@@ -507,9 +512,10 @@ Key properties of a raw splice:
 - Its only controls are the host:port match and the [SSRF guard](architecture#the-ssrf-guard):
   there is no path, no method, no Host/SNI anti-fronting.
 - An **exact host** carrying both an inspected rule and a `tcp://` rule with overlapping
-  ports is warned about at load (a config warning, never enforcement): the layer split
-  decides, but the overlap is usually a mistake. `*.domain` and `re:` hosts are never
-  flagged, since their overlap is not decidable.
+  ports is warned about at load when both stand in the baseline `[network]` (a config warning,
+  never enforcement): the layer split decides, but the overlap is usually a mistake. The rules
+  of an app's own `[network]`, of a bundle and of a one-shot override are not checked, and
+  `*.domain` and `re:` hosts are never flagged, since their overlap is not decidable.
 - The [credential machinery is bypassed](../secrets/injection) wholesale on a
   spliced host, there is no request head to inspect, so a `[secret]` injection, the
   response redaction, and the outbound-secret tripwire are all inert for a
@@ -591,8 +597,9 @@ wide](modes#opening-the-network-wide) for what each spelling really buys.
 | `re:^https://` | every host | every URL the matcher sees starts with it |
 | `{GET} re:.*` | every host, for GET | the method prefix narrows the verb, never the host |
 
-Because the reach is in the *pattern* and not in the text you read, every surface that
-shows a rule **labels it**:
+Because the reach is in the *pattern* and not in the text you read,
+[`sbx net rules`](../cli/net#sbx-net-rules), `sbx test net` and the review of
+[`sbx trust`](../cli/trust) **label it**. `sbx config show` prints the rule as it is written.
 
 ```console
 $ sbx net rules
@@ -736,8 +743,8 @@ The HTTPS-only guarantee here comes from the **layer**, not the anchor: opening
 cleartext GET to a host is always a separate, deliberate `http://` rule.
 
 **Raw SSH plus inspected HTTPS on the same host is a smell**: the L7 rule cannot
-apply to the spliced port. `sbx config` warns when a host carries both an L4 allow
-and an overlapping L7 rule. Test any rule set with
+apply to the spliced port. `sbx config check` warns when a host carries both an L4 allow
+and an overlapping L7 rule in the baseline `[network]`. Test any rule set with
 [`sbx test net`](observability#sbx-test-net).
 
 ---
