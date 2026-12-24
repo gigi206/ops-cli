@@ -10,7 +10,9 @@ sbx plugins store <subcommand> [args...]
 ```
 
 Inspect and manage **plugins** of all three kinds and the **stores** they come from.
-Host-level: reads the data directory, not a project's config. A
+Host-level: installed plugins are read from the data directory. `info`, `install`, `store install`
+and `upgrade` also read the config of the current directory for
+[`[plugin.<name>]`](../plugins/configuring), so run them from the project that declares the table. A
 [resolver](../plugins/resolvers) declares a `scheme://` `sbx` can route a secret
 [`from`](../configuration/secret) reference to; a [broker](../plugins/broker) and a
 [signer](../plugins/signer) are reached by name instead.
@@ -136,7 +138,7 @@ sbx plugins store publish <dir> --key <key-file> [--rev <n>]
 | `rekey <name> (--key \| --trust) [--yes]` | replace the pinned key when a store rotated its signing key: prints a security alert and asks a terminal to confirm |
 | `info <name>` | detail a configured store, how its key was trusted, and the plugins it lists |
 | `rm <name>` | remove a configured store |
-| `publish <dir> --key <key-file>` | **operator tool**: sign a directory of plugins into a store |
+| `publish <dir> --key <key-file>` | **operator tool**: sign a store repository, `<dir>`, with the plugins under its `plugins/` directory. A key file that is not there is generated: check the path, since a mistyped one signs the store with a new key, which every consumer then refuses |
 | `publish --rev <n>` | pin this publish at revision `n`: a non-negative integer, refused otherwise |
 
 A store whose key was accepted rather than supplied is flagged
@@ -193,7 +195,7 @@ The strong form pins the key out of band, so the store cannot vouch for itself:
 ```sh
 sbx plugins store add --name mine --url https://git.example.com/plugins.git --key @store.pub
 sbx plugins store list <name>          # what one store offers, each entry marked
-sbx plugins store install mine kp      # pinned by content hash; no network
+sbx plugins store install mine kp      # pinned by content hash; no network for the plugin itself
 sbx plugins list                       # kp:// now present, origin: store 'mine'
 ```
 
@@ -271,8 +273,8 @@ plugin directory placed by hand.
 
 ```sh
 mkdir -p -m 700 ~/.config/my-store     # sbx generates the key file, not its directory
-sbx plugins store publish ./my-plugins --key ~/.config/my-store/signing.key
-sbx plugins store publish ./my-plugins --key ~/.config/my-store/signing.key --rev 7
+sbx plugins store publish ./my-store --key ~/.config/my-store/signing.key   # reads ./my-store/plugins/
+sbx plugins store publish ./my-store --key ~/.config/my-store/signing.key --rev 7
 ```
 
 The signing key is the store's secret and never leaves the operator's host;
