@@ -8,6 +8,7 @@
 mod always;
 mod api;
 mod auth;
+mod carry;
 mod checks;
 mod clean;
 mod counts;

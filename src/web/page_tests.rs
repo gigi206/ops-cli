@@ -830,6 +830,126 @@ fn what_the_library_holds_is_created_and_deleted_from_the_page() {
     }
 }
 
+/// An app is brought in with what it names, over what is here once that is shown, and given out as
+/// the file it is.
+#[test]
+fn files_are_brought_in_and_given_out_from_the_page() {
+    let Some(mut stage) = Stage::open(|_| ()) else {
+        return;
+    };
+    let given = stage.desk.project().join("given");
+    std::fs::create_dir(&given).unwrap();
+    let app = APP.replace("allow = [", "allow = [\"@hosts\", ");
+    let file = |name: &str, text: &[u8]| {
+        let file = given.join(name);
+        std::fs::write(&file, text).unwrap();
+        file
+    };
+    let agent = file("agent.toml", app.as_bytes());
+    let others = [
+        file("tools.toml", BUNDLE.as_bytes()),
+        file("hosts.toml", GROUP.as_bytes()),
+    ];
+    let held = |stage: &Stage, name: &str| {
+        std::fs::read_to_string(stage.desk.config_dir().join(name)).unwrap_or_default()
+    };
+    stage.browser.goes("#/apps");
+    stage.browser.presses("Import…");
+    stage.browser.chooses("Choose files…", &[agent]);
+    stage.browser.reads("App, new");
+    stage.browser.reads("command: agent --fast");
+    stage
+        .browser
+        .reads("It names what is not here: the bundle tools, the network group hosts.");
+    stage.browser.chooses("Choose files…", &others);
+    stage.browser.reads("Bundle, new");
+    stage
+        .browser
+        .until("!sbx.text('.page').includes('what is not here')");
+    assert_eq!(stage.browser.wrong(), [""; 0]);
+    stage.browser.fills("Its name here", "helper");
+    stage.browser.press("Enter");
+    stage.browser.until(
+        "[...document.querySelectorAll('.page summary b')].some((el) => el.innerText === 'helper')",
+    );
+    stage
+        .browser
+        .until("document.activeElement === sbx.field('Its name here')");
+    assert_eq!(held(&stage, "apps/helper.toml"), "", "written unasked");
+    stage.browser.presses("Import the 3 files");
+    stage.browser.reads("3 files are imported.");
+    stage
+        .browser
+        .until("location.hash.startsWith('#/edit/app/helper/')");
+    assert_eq!(held(&stage, "apps/helper.toml"), app);
+    assert_eq!(held(&stage, "bundles/tools.toml"), BUNDLE);
+    assert_eq!(held(&stage, "net-groups/hosts.toml"), GROUP);
+
+    let out = stage.desk.project().join("out");
+    std::fs::create_dir(&out).unwrap();
+    stage.browser.downloads_to(&out);
+    for (page, name, text) in [
+        ("#/edit/app/helper/", "helper.toml", app.as_str()),
+        ("#/edit/group/hosts/", "hosts.toml", GROUP),
+    ] {
+        stage.browser.goes(page);
+        stage.browser.presses("Export");
+        stage.browser.reads(&format!("{name} is exported."));
+        let by = std::time::Instant::now() + Duration::from_secs(20);
+        while std::fs::read_to_string(out.join(name)).unwrap_or_default() != text {
+            assert!(std::time::Instant::now() < by, "{name} was not given");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    // One takes the place of the bundle here, and two are none of what can be imported.
+    let newer = "[packages]\nyq = \"nix:yq\"\n";
+    stage.browser.goes("#/import");
+    assert_eq!(
+        stage
+            .browser
+            .tells("document.querySelectorAll('.page .entry').length"),
+        0,
+        "what is imported is done with"
+    );
+    let dropped = format!(
+        "(() => {{ const given = new DataTransfer(); \
+         for (const [name, text] of [['tools.toml', {newer:?}], ['odd.toml', 'colour = 1'], \
+         ['bytes.toml', new Uint8Array([255, 254])]]) given.items.add(new File([text], name)); \
+         document.querySelector('.drop').dispatchEvent(new DragEvent('drop', {{ dataTransfer: given }})); }})()"
+    );
+    stage.browser.tells(&dropped);
+    stage
+        .browser
+        .reads("Bundle, takes the place of the one here");
+    stage.browser.reads("It is not UTF-8 text");
+    stage.browser.reads("2 files cannot be imported.");
+    stage.browser.reads("colour is not a field of a bundle");
+    assert_eq!(stage.browser.wrong(), [""; 0]);
+    let entry = |name: &str| {
+        format!(
+            "[...document.querySelectorAll('.page .entry')].find((el) => el.querySelector('b').innerText === '{name}')"
+        )
+    };
+    for name in ["odd", "bytes"] {
+        assert_eq!(
+            stage
+                .browser
+                .tells("sbx.named('Import the 3 files')?.disabled ?? sbx.named('Import the 2 files').disabled"),
+            true
+        );
+        let out = format!("sbx.named('Leave it out', {})", entry(name));
+        stage.browser.clicks(&out);
+        stage.browser.until(&format!("!{}", entry(name)));
+    }
+    stage
+        .browser
+        .until("sbx.text('.page .diff').includes('nix:yq')");
+    stage.browser.presses("Import it");
+    stage.browser.reads("tools is imported.");
+    assert_eq!(held(&stage, "bundles/tools.toml"), newer);
+}
+
 /// A session in the background, which is `sleep`, and what it is said to have printed.
 fn asleep(data: &std::path::Path, project: PathBuf, text: &str) -> std::process::Child {
     let child = Command::new("sleep").arg("120").spawn().expect("sleep");

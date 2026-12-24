@@ -21,7 +21,7 @@ use super::http::Response;
 use super::reports::Reports;
 use super::runs::{Kind, Runs};
 use super::terminal::Terminals;
-use super::{clean, counts, finished, plugins, roll, start, storage};
+use super::{carry, clean, counts, finished, plugins, roll, start, storage};
 use super::{journal, live, output, reconcile, rules, tasks};
 use crate::cli::config::LaunchRefusals;
 use crate::cli::trust::{Review, Shown, line_diff};
@@ -225,7 +225,7 @@ pub(super) fn shown(path: &Path) -> String {
 }
 
 /// `lines` as a person is to read them ([`diag::visible`]).
-fn visible(lines: &[String]) -> Vec<String> {
+pub(super) fn visible(lines: &[String]) -> Vec<String> {
     lines.iter().map(|line| diag::visible(line)).collect()
 }
 
@@ -320,9 +320,9 @@ pub(super) struct OnProject {
 
 /// A call on a config file.
 #[derive(Deserialize)]
-struct OnTarget {
-    project: String,
-    target: Target,
+pub(super) struct OnTarget {
+    pub(super) project: String,
+    pub(super) target: Target,
 }
 
 /// An edit to preview.
@@ -340,14 +340,14 @@ struct Edit {
 
 /// A text to write, over the contents it was made from.
 #[derive(Deserialize)]
-struct Write {
-    project: String,
-    target: Target,
-    base: String,
-    text: String,
+pub(super) struct Write {
+    pub(super) project: String,
+    pub(super) target: Target,
+    pub(super) base: String,
+    pub(super) text: String,
     /// Whether the person asked for what they saw to be trusted as it is written.
     #[serde(default)]
-    trust: bool,
+    pub(super) trust: bool,
 }
 
 /// A file to remove, while it holds the contents read.
@@ -417,6 +417,8 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
         "preview" => read(body).and_then(|args| preview(&args)),
         "apply" => read(body).and_then(|args| apply(&args)),
         "remove" => read(body).and_then(|args| remove(&args)),
+        "import" => read(body).and_then(|args| carry::bring(&args)),
+        "export" => read(body).and_then(|args| carry::export(&args)),
         "leaves" => read(body).and_then(|args| leaves(&args)),
         "review" => read(body).and_then(|args| review(&args)),
         "approve" => read(body).and_then(|args| approve(&args)),
@@ -590,6 +592,16 @@ fn preview(args: &Edit) -> Answer {
 /// What writing `text` over what was `found` would do, for the page to show before it is written.
 pub(super) fn outcome(project: &Path, found: &Found, text: &str) -> Json {
     let verdict = manage::judge_document(&found.place.file, &found.text, text);
+    outcome_of(project, found, text, verdict)
+}
+
+/// [`outcome`], for a text already judged.
+pub(super) fn outcome_of(
+    project: &Path,
+    found: &Found,
+    text: &str,
+    verdict: manage::DocumentVerdict,
+) -> Json {
     let mut grants = Json::Null;
     let mut stops = Vec::new();
     let mut why_untrusted = found.untrusted_with(text);
@@ -628,7 +640,7 @@ pub(super) fn outcome(project: &Path, found: &Found, text: &str) -> Json {
 
 /// Write an edit, and trust it where the person asked for it and the contents it was made from
 /// were approved.
-fn apply(args: &Write) -> Answer {
+pub(super) fn apply(args: &Write) -> Answer {
     let project = project_dir(&args.project)?;
     let found = find(&args.target, &project)?;
     if found.base != args.base {

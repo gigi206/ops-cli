@@ -114,6 +114,22 @@ One exact version is declared in the [`[tools]`](../configuration/tools) of the 
 
 The name is sent to [nixhub](https://www.nixhub.io/) when you press **Search**, and not as you type.
 
+### Import and export
+
+**Export**, on the page of an app, a bundle or a network group, downloads its file as it is saved,
+comments included. An app that this project alone declares is given out as the profile it would have.
+The file is one that `sbx app import`, [`sbx bundle import`](bundle#sbx-bundle-import) and
+`sbx net groups import` read.
+
+**Import…**, on the lists, brings such files in. Which of the three each one holds shows in what it
+declares, so choose an app together with the bundles and the network groups it names: the page says
+which of those are neither among the files nor here. It lists what each file brings, and the lines it
+changes in the one it would replace.
+
+Nothing is written before you press **Import**, and nothing at all while one of the files is refused.
+Each takes the name of its file, which you can change there. A file that changed here since the page
+showed it is not written over.
+
 ## What it writes
 
 The file stands beside the forms. As you change a setting, it shows the lines the change adds and

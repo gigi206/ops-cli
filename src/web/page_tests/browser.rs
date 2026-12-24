@@ -331,6 +331,23 @@ impl Browser {
         assert_eq!(held, value, "`{name}` has no such choice");
     }
 
+    /// Choose `files` in the field labelled `name`, once it is there.
+    #[track_caller]
+    pub(super) fn chooses(&mut self, name: &str, files: &[PathBuf]) {
+        let field = format!("sbx.field({name:?})");
+        self.until(&field);
+        let field = self.ask("Runtime.evaluate", json!({ "expression": field }));
+        let chosen = json!({ "files": files, "objectId": field["result"]["objectId"] });
+        self.ask("DOM.setFileInputFiles", chosen);
+        self.settles();
+    }
+
+    /// Have what the page gives out be put in `dir`.
+    pub(super) fn downloads_to(&mut self, dir: &Path) {
+        let to = json!({ "behavior": "allow", "downloadPath": dir });
+        self.ask("Browser.setDownloadBehavior", to);
+    }
+
     /// What is wrong with the page as it is now.
     #[track_caller]
     pub(super) fn wrong(&mut self) -> Vec<String> {

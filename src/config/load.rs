@@ -937,7 +937,14 @@ pub(crate) fn net_groups() -> (BTreeMap<String, Vec<String>>, Vec<String>) {
 /// ([`super::manage`]) to ask whether a rule names one. What is wrong with a group is its file's to
 /// say, so the warnings are dropped here: a group that left an entry out still counts it.
 pub(super) fn built_net_groups() -> super::NetGroups {
-    let declared = read_dir_net_groups(&mut Vec::new());
+    net_groups_with(&BTreeMap::new())
+}
+
+/// [`built_net_groups`] once the groups of `coming`, their entries under their names, are there too.
+pub(super) fn net_groups_with(coming: &BTreeMap<String, Vec<String>>) -> super::NetGroups {
+    let mut declared = read_dir_net_groups(&mut Vec::new());
+    let coming = coming.iter();
+    declared.extend(coming.map(|(name, entries)| (name.clone(), entries.clone().into())));
     super::build_net_groups(&mut Vec::new(), declared)
 }
 

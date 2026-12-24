@@ -1139,8 +1139,7 @@ async function drawSaved() {
   }
   $(".page .waiting-trust")?.replaceWith(drawWaits(currentDraft()));
   // An app that was only a name has a file from its first save.
-  const deletes = $(".page .deletes");
-  if (deletes) deletes.hidden = !currentDraft().file.exists;
+  for (const button of document.querySelectorAll(".page .deletes, .page .exports")) button.hidden = !isSaved(route.scope);
   drawMarks();
   drawFile();
 }
@@ -1302,7 +1301,7 @@ async function drawPage(stays = false) {
   marks = [];
   const page = $(".page");
   if (!page) return;
-  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, start: drawStart, upgrade: drawUpgrade, storage: drawStorage, checks: drawChecks, plugins: drawPlugins, activity: () => ({ output: drawOutput, tasks: drawTasks }[route.view] ?? drawActivity)(), terminal: drawTerminal, requests: drawRequests, connections: drawConnections, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group") }[route.page] ?? drawHome;
+  const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, start: drawStart, upgrade: drawUpgrade, storage: drawStorage, checks: drawChecks, plugins: drawPlugins, activity: () => ({ output: drawOutput, tasks: drawTasks }[route.view] ?? drawActivity)(), terminal: drawTerminal, requests: drawRequests, connections: drawConnections, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group"), import: drawImport }[route.page] ?? drawHome;
   const turn = drawing;
   const content = await draw();
   // The person has gone to another page since, which this one must not take the place of.
@@ -1328,7 +1327,7 @@ function drawScope() {
   const kept = (to) => linkTo(to, sectionsOf(to).some(({ id }) => id === section) ? section : null);
   const option = (to, label) => h("a", { href: kept(to), "aria-current": scope.kind === to.kind ? "true" : null }, label);
   if (scope.kind === "bundle" || scope.kind === "group") {
-    return h("div", { class: "scope" }, h("a", { href: `#/${scope.kind}s` }, scope.kind === "bundle" ? "Bundles" : "Network groups"), h("strong", { class: "mono" }, scope.name), h("button", { class: "quiet", type: "button", onclick: () => removeEntry(scope) }, "Delete"));
+    return h("div", { class: "scope" }, h("a", { href: `#/${scope.kind}s` }, scope.kind === "bundle" ? "Bundles" : "Network groups"), h("strong", { class: "mono" }, scope.name), exportButton(scope), h("button", { class: "quiet", type: "button", onclick: () => removeEntry(scope) }, "Delete"));
   }
   const isApp = scope.kind === "app" || scope.kind === "here";
   return h("div", { class: "scope" },
@@ -1341,7 +1340,8 @@ function drawScope() {
       h("div", { class: "segments", role: "group", "aria-label": "Where" }, option({ kind: "app", name: scope.name }, "Everywhere"), option({ kind: "here", name: scope.name }, "In this project")),
       h("a", { class: "button", href: `#/start/${enc(scope.name)}` }, "Start it"),
       h("a", { class: "button", href: `#/upgrade/${enc(scope.name)}` }, "Upgrade it"),
-      scope.kind === "app" && h("button", { class: "quiet deletes", type: "button", hidden: !drafts.get(keyOf(scope))?.file.exists, onclick: () => removeEntry(scope) }, "Delete"),
+      exportButton(scope),
+      scope.kind === "app" && h("button", { class: "quiet deletes", type: "button", hidden: !isSaved(scope), onclick: () => removeEntry(scope) }, "Delete"),
     ]);
 }
 
@@ -1446,7 +1446,7 @@ function drawLibrary(kind) {
   draw();
   return [
     h("h1", {}, title), h("p", { class: "lead" }, lead),
-    h("form", { class: "row section-title", onsubmit: (e) => { e.preventDefault(); const name = input.value.trim(); if (name) location.hash = linkTo(at(name), null); } }, input, create),
+    h("form", { class: "row section-title", onsubmit: (e) => { e.preventDefault(); const name = input.value.trim(); if (name) location.hash = linkTo(at(name), null); } }, input, create, h("a", { class: "button", href: "#/import" }, "Import…")),
     list,
   ];
 }
@@ -1467,6 +1467,148 @@ async function removeEntry(scope) {
   } catch (e) {
     inform("Nothing was deleted", [e.message]);
   }
+}
+
+// ---------------------------------------------------------------- bringing files in, and giving them out
+
+/** The files chosen to be brought in, kept while the page shows another one. */
+let brought = [];
+const SHAPES = { app: "App", bundle: "Bundle", group: "Network group" };
+
+/** Whether there is an app, a bundle or a network group to give out or to delete. The settings a
+ * project adds to an app that has its own file are no app by themselves. */
+const isSaved = (scope) => (scope.kind === "here" ? overview.here.includes(scope.name) && !overview.apps.includes(scope.name) : Boolean(drafts.get(keyOf(scope))?.file.exists));
+const exportButton = (scope) => h("button", { class: "quiet exports", type: "button", hidden: !isSaved(scope), onclick: (e) => exportEntry(scope, e.target) }, "Export");
+
+/** Give one out as a file, which the browser puts where it puts what it downloads. */
+async function exportEntry(scope, button) {
+  button.disabled = true;
+  try {
+    // An app of the project alone is a table of its file, and is given out as the file it would have.
+    const target = { kind: scope.kind === "here" ? "app" : scope.kind, name: scope.name };
+    const { file, text, notes } = await call("export", { project, target });
+    const address = URL.createObjectURL(new Blob([text], { type: "application/toml" }));
+    h("a", { href: address, download: file }).click();
+    setTimeout(() => URL.revokeObjectURL(address), 60000);
+    if (notes.length) inform(`${file} lacks a part of it`, notes);
+    else toast(currentDraft()?.touched ? `${file} is exported as it is saved, without your last changes.` : `${file} is exported.`);
+  } catch (error) {
+    inform("Nothing was exported", [error.message]);
+  }
+  button.disabled = false;
+}
+
+/** The text of a file, which has to be UTF-8: read otherwise, it would be written changed. */
+async function readFile(file) {
+  const name = file.name.replace(/\.toml$/i, "");
+  try {
+    return { name, text: new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer()) };
+  } catch {
+    return { name, unreadable: "It is not UTF-8 text, so it is none of these." };
+  }
+}
+
+function drawImport() {
+  const list = h("div", { class: "entries" });
+  const said = h("div", { role: "status" });
+  const go = h("button", { class: "button primary", type: "button", onclick: () => bringIn() });
+  const all = h("div", { class: "row import" }, go, said);
+  let turn = 0;
+
+  const input = h("input", { class: "unseen", type: "file", multiple: true, accept: ".toml", onchange: async () => { await take([...input.files]); input.value = ""; } });
+  const drop = h("div", { class: "drop",
+    ondragover: (e) => { e.preventDefault(); drop.classList.add("over"); },
+    ondragleave: () => drop.classList.remove("over"),
+    ondrop: (e) => { e.preventDefault(); drop.classList.remove("over"); take([...e.dataTransfer.files]); } },
+  h("label", { class: "button" }, "Choose files…", input), h("p", { class: "hint" }, "or drop them here"));
+
+  const take = async (files) => {
+    const read = await Promise.all(files.map(readFile));
+    // A file chosen again takes the place of the one read before.
+    brought = [...brought.filter(({ from }) => !files.some((file) => file.name === from)), ...read.map((file, i) => ({ from: files[i].name, ...file }))];
+    await look();
+  };
+  /** Ask what each file is and what it would change, and draw it. */
+  const look = async () => {
+    const mine = ++turn;
+    const sound = brought.filter(({ unreadable }) => !unreadable);
+    try {
+      const { files } = sound.length ? await call("import", { project, files: sound.map(({ name, text }) => ({ name, text })), write: false }) : { files: [] };
+      if (mine !== turn) return;
+      sound.forEach((file, i) => (file.told = files[i]));
+      draw();
+    } catch (error) {
+      if (mine !== turn) return;
+      draw();
+      say(said, unread(error.message));
+    }
+  };
+  const fits = ({ unreadable, told: about }) => !unreadable && about && !about.unfit && !about.outcome.refused.length;
+  const draw = () => {
+    // What had the focus has it again, on what is drawn in its place.
+    const held = brought.find(({ el }) => el?.contains(document.activeElement));
+    const on = held && ["input", "summary", "button"].find((tag) => document.activeElement.matches(tag));
+    for (const file of brought) file.el = drawBrought(file);
+    list.replaceChildren(...brought.map(({ el }) => el));
+    if (on) $(on, held.el)?.focus({ preventScroll: true });
+    const bad = brought.filter((file) => !fits(file)).length;
+    go.hidden = !brought.length;
+    go.disabled = bad > 0;
+    go.textContent = brought.length === 1 ? "Import it" : `Import the ${brought.length} files`;
+    say(said, bad > 0 && brought.length > 1 && h("span", {}, `${count(bad, "file")} cannot be imported. Leave ${bad === 1 ? "it" : "them"} out to import the others.`));
+  };
+  const drawBrought = (file) => {
+    const { name, unreadable, told: about } = file;
+    const id = freshId();
+    const wrong = unreadable ?? about?.unfit;
+    const { outcome } = about ?? {};
+    const same = about?.replaces && !outcome?.changed;
+    const what = wrong ? "Cannot be imported" : about && [SHAPES[about.kind], same ? "the same as the one here" : about.replaces ? "takes the place of the one here" : "new"].join(", ");
+    // The load says of a group that is not here what is told of all of them at once.
+    const apart = (note) => !about.missing.some(({ kind, name }) => kind === "group" && note.includes(`undefined group \`@${name}\``));
+    const notes = outcome ? [...outcome.faults, ...outcome.notes.filter(apart)] : [];
+    return h("details", { class: "entry", open: file.el?.open ?? true },
+      h("summary", {}, h("b", {}, name), h("span", { class: `about${wrong || outcome?.refused.length ? " bad" : ""}` }, what)),
+      h("div", { class: "inside" },
+        wrong && h("div", { class: "notice bad" }, h("p", { class: "as-said" }, coded(wrong[0].toUpperCase() + wrong.slice(1)))),
+        !unreadable && h("div", { class: "field" }, h("div", { class: "field-head" }, h("label", { for: id }, "Its name here")),
+          h("input", { id, class: "mono", type: "text", value: name, autocomplete: "off", autocapitalize: "off", spellcheck: "false", onchange: (e) => { file.name = e.target.value.trim(); look(); } })),
+        about?.missing?.length > 0 && h("div", { class: "notice waits" },
+          h("p", {}, "It names what is not here: ", about.missing.map(({ kind, name }, i) => [i > 0 && ", ", `the ${kind === "group" ? "network group" : kind} `, h("code", {}, name)]), "."),
+          h("p", {}, about.missing.some(({ kind }) => kind === "bundle") && "An app does not start without its bundles. ", about.missing.some(({ kind }) => kind === "group") && "A rule that names a group allows nothing without it. ", outcome.refused.length ? "Choose the files that hold them too." : "Choose the files that hold them too, or import them later.")),
+        outcome?.refused.length > 0 && h("div", { class: "notice bad" }, told("This cannot be saved", outcome.refused)),
+        notes.length > 0 && h("div", { class: "notice" }, told("Note", notes)),
+        about?.brings?.length > 0 && [h("h3", {}, about.kind === "group" ? "Its destinations" : "What it brings"), h("ul", { class: "brings" }, about.brings.map((line) => h("li", {}, line)))],
+        about?.replaces && outcome?.changed && [h("h3", {}, "What changes in the one here"), h("pre", { class: "toml diff" }, drawDiff(outcome.diff))],
+        h("div", { class: "row end" }, h("button", { class: "button", type: "button", onclick: async () => { brought = brought.filter((other) => other !== file); await look(); ($("summary", list) ?? input).focus(); } }, "Leave it out"))));
+  };
+  const bringIn = async () => {
+    go.disabled = true;
+    try {
+      const files = brought.map(({ name, text, told: { base } }) => ({ name, text, base }));
+      const { written, stops, notes, failed } = await call("import", { project, files, write: true });
+      brought = brought.filter((file) => !written.some(({ kind, name }) => kind === file.told.kind && name === file.name));
+      await Promise.all(written.map((target) => drafts.get(keyOf(target))?.look()));
+      const apps = written.filter(({ kind }) => kind === "app");
+      const [first] = apps.length ? apps : written;
+      const lines = [failed && `${failed.name} was not imported: ${failed.why}`, ...stops.map((stop) => `A launch now stops: ${stop}`), ...notes].filter(Boolean);
+      if (!failed) location.hash = written.length === 1 || apps.length === 1 ? linkTo(first, null) : `#/${first.kind}s`;
+      else await look();
+      await readOverview();
+      if (lines.length) inform(failed ? `Imported ${written.length} of ${files.length}` : "Imported", lines);
+      else toast(written.length === 1 ? `${first.name} is imported.` : `${written.length} files are imported.`);
+    } catch (error) {
+      await look();
+      say(said, unread(error.message));
+    }
+  };
+  draw();
+  if (brought.length) setTimeout(look);
+  return [
+    h("h1", {}, "Import"),
+    h("p", { class: "lead" }, "Brings in apps, bundles and network groups from the files an export makes. Choose an app together with the bundles and the groups it names."),
+    drop, all, list,
+  ];
 }
 
 async function drawTrust() {

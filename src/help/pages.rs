@@ -1599,7 +1599,9 @@ pub(super) const PAGES: &[Page] = &[
             written when you save. A project's config is trusted as `sbx trust` does it: over\n\
             contents the page showed, and no others. A credential is written as the reference\n\
             that finds it, and its value is never shown. A tool is found by name, as\n\
-            `sbx search` does it, and added to the packages.\n\n\
+            `sbx search` does it, and added to the packages. Apps, bundles and egress groups are\n\
+            brought in from files, and given out as the files the `import` of `sbx app`,\n\
+            `sbx bundle` and `sbx net groups` reads.\n\n\
             Before anything starts, the page answers what `sbx test`, `sbx secret check` and\n\
             `sbx doctor` do: whether an address, a file or a program is allowed, whether the\n\
             credentials are found, which reads them, and whether this machine can run a\n\

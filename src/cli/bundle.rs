@@ -587,7 +587,7 @@ fn undescribed_sections(b: &config::RawBundle) -> Vec<String> {
 /// A section with no phrase of its own is named by its key, so the disclosure cannot fall behind
 /// the schema: while this counted egress, credentials and the install step alone, a bundle carrying
 /// nothing but a `[task]` returned no warning at all and was imported in silence.
-fn grants_of(b: &config::RawBundle) -> Vec<String> {
+pub(crate) fn grants_of(b: &config::RawBundle) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     let rules = b.allow.len() + b.deny.len() + b.mute.len();
     if rules > 0 {
@@ -933,6 +933,19 @@ pub(crate) fn granting_note(
     })
 }
 
+/// The groups a set of bundles reference, sorted and each named once.
+pub(crate) fn bundle_groups(
+    bundles: &std::collections::BTreeMap<String, config::RawBundle>,
+) -> Vec<String> {
+    config::group_refs(bundles.values().flat_map(|b| {
+        b.allow
+            .iter()
+            .chain(b.deny.iter())
+            .chain(b.mute.iter())
+            .chain(b.reserve.keys())
+    }))
+}
+
 /// The groups a set of bundles reference that `declared` does not define, each paired with the
 /// sibling file that declares it. `src` is the file being imported, so a remedy built from this can
 /// name where each group most likely came from.
@@ -947,13 +960,7 @@ pub(crate) fn undefined_groups(
     src: &Path,
     declared: &std::collections::BTreeMap<String, Vec<String>>,
 ) -> Vec<crate::cli::MissingRef> {
-    let referenced = config::group_refs(bundles.values().flat_map(|b| {
-        b.allow
-            .iter()
-            .chain(b.deny.iter())
-            .chain(b.mute.iter())
-            .chain(b.reserve.keys())
-    }));
+    let referenced = bundle_groups(bundles);
     if referenced.is_empty() {
         return Vec::new();
     }

@@ -2209,12 +2209,22 @@ fn validate_layer(before: &str, doc: &DocumentMut, shape: ConfigShape) -> Result
 /// names, so that a value no rule could be asked about is not passed over in silence. A fault that
 /// names no value, as the parser gives for a document with several of the wrong type, stands alone.
 fn layer_faults(before: &str, doc: &DocumentMut, shape: ConfigShape) -> Vec<String> {
+    layer_faults_among(before, doc, shape, &super::load::built_net_groups())
+}
+
+/// [`layer_faults`] where the egress groups defined are `groups`.
+fn layer_faults_among(
+    before: &str,
+    doc: &DocumentMut,
+    shape: ConfigShape,
+    groups: &super::NetGroups,
+) -> Vec<String> {
     let mut faults = Vec::new();
     let mut doc = Cow::Borrowed(doc);
     loop {
         let unread = match read_layer(before, &doc, shape) {
             Ok((raw, read)) => {
-                let broken = rule_faults(before, &doc, shape, raw, &read);
+                let broken = rule_faults(before, &doc, shape, raw, &read, groups);
                 faults.extend(broken.iter().map(|fault| crate::diag::visible(fault)));
                 return faults;
             }
@@ -2239,6 +2249,7 @@ fn rule_faults(
     shape: ConfigShape,
     mut raw: super::schema::RawConfig,
     read: &ReadAs,
+    groups: &super::NetGroups,
 ) -> Vec<String> {
     raw.app
         .retain(|name, _| shape != ConfigShape::Global && super::is_valid_app_name(name));
@@ -2250,7 +2261,7 @@ fn rule_faults(
     if matches!(read, ReadAs::Layer | ReadAs::App(_)) {
         for place in places(&raw) {
             faults.extend(entry_faults(&place));
-            faults.extend(known_value_faults(&place));
+            faults.extend(known_value_faults(&place, groups));
             faults.extend(fs_key_faults(&place));
         }
         faults.extend(layer_value_faults(&raw));
@@ -2263,7 +2274,12 @@ fn rule_faults(
         let at = ["apps", "network"];
         let lists: [&[String]; 3] = [&table.allow, &table.deny, &table.mute];
         faults.extend(egress_list_faults(&at, lists, &[]));
-        faults.extend(joining_rule_faults(&at, &BTreeMap::new(), &table.deny));
+        faults.extend(joining_rule_faults(
+            &at,
+            &BTreeMap::new(),
+            &table.deny,
+            groups,
+        ));
     }
     let before_doc = before.parse::<DocumentMut>().ok();
     faults.extend(secret_source_faults(&raw, doc, before_doc.as_ref()));
@@ -2280,7 +2296,12 @@ fn rule_faults(
                 [&bundle.allow, &bundle.deny, &bundle.mute],
                 shared,
             ));
-            faults.extend(joining_rule_faults(&[], &bundle.reserve, &bundle.deny));
+            faults.extend(joining_rule_faults(
+                &[],
+                &bundle.reserve,
+                &bundle.deny,
+                groups,
+            ));
             faults.extend(fresh_release_faults(&[], &bundle.accepts_fresh_releases));
             faults.extend(package_faults(&[], &bundle.packages));
         }
@@ -2496,10 +2517,20 @@ fn introduced_notes(
     doc: &DocumentMut,
     shape: ConfigShape,
 ) -> Vec<String> {
-    let groups = super::load::built_net_groups();
+    introduced_notes_among(path, before, doc, shape, &super::load::built_net_groups())
+}
+
+/// [`introduced_notes`] where the egress groups defined are `groups`.
+fn introduced_notes_among(
+    path: &Path,
+    before: &str,
+    doc: &DocumentMut,
+    shape: ConfigShape,
+    groups: &super::NetGroups,
+) -> Vec<String> {
     let notes = |doc: &DocumentMut| {
         let mut notes = load_notes(path, before, doc, shape)?;
-        notes.extend(missing_group_notes(path, before, doc, shape, &groups));
+        notes.extend(missing_group_notes(path, before, doc, shape, groups));
         Some(notes)
     };
     let Some(introduced) = notes(doc) else {
@@ -3945,12 +3976,12 @@ fn closing_rule_faults(
     mode: Option<String>,
     reserve: &BTreeMap<String, super::schema::RawReserve>,
     deny: &[String],
+    groups: &super::NetGroups,
 ) -> [(&'static str, Vec<String>); 2] {
     use super::schema::{NetworkField, NetworkTable};
     if reserve.is_empty() && deny.is_empty() {
         return [("reserve", Vec::new()), ("deny", Vec::new())];
     }
-    let groups = super::load::built_net_groups();
     let reserved = NetworkTable {
         mode: mode.clone(),
         reserve: reserve.clone(),
@@ -3961,7 +3992,7 @@ fn closing_rule_faults(
         deny: deny.to_vec(),
         ..NetworkTable::default()
     };
-    let stops = |table| network_stops(NetworkField::Table(table), &groups);
+    let stops = |table| network_stops(NetworkField::Table(table), groups);
     [("reserve", stops(reserved)), ("deny", stops(denied))]
 }
 
@@ -3972,8 +4003,9 @@ fn joining_rule_faults(
     at: &[&str],
     reserve: &BTreeMap<String, super::schema::RawReserve>,
     deny: &[String],
+    groups: &super::NetGroups,
 ) -> Vec<String> {
-    closing_rule_faults(Some("deny".to_string()), reserve, deny)
+    closing_rule_faults(Some("deny".to_string()), reserve, deny, groups)
         .into_iter()
         .flat_map(|(key, found)| under_key(at, &[key], found))
         .collect()
@@ -3993,7 +4025,7 @@ fn joining_rule_faults(
 /// A reader of a whole table leaves the rest of it unread past an unknown `mode`, so the mode is
 /// asked of it alone and the rest without it: a fault beside it would otherwise come to light only
 /// in the write that repairs the mode, and be refused as one that write brings.
-fn known_value_faults(place: &Place<'_>) -> Vec<String> {
+fn known_value_faults(place: &Place<'_>, groups: &super::NetGroups) -> Vec<String> {
     use super::schema::{NetworkField, NetworkTable, NotifyField, NotifyTable, ProcField};
     use super::validate;
     let mut faults = Vec::new();
@@ -4013,7 +4045,7 @@ fn known_value_faults(place: &Place<'_>) -> Vec<String> {
                 false => Some("deny".to_string()),
             };
             hold(&["network", "mode"], unknown);
-            for (key, found) in closing_rule_faults(mode, &table.reserve, &table.deny) {
+            for (key, found) in closing_rule_faults(mode, &table.reserve, &table.deny, groups) {
                 hold(&["network", key], found);
             }
             // A duration is held to its form whatever posture stands beside it: the load reads
@@ -5891,6 +5923,17 @@ pub(crate) struct DocumentVerdict {
 /// gate the key-writing verbs put an edit through ([`admit_edit`]), over a document rather than
 /// over a key.
 pub(crate) fn judge_document(path: &Path, before: &str, text: &str) -> DocumentVerdict {
+    judge_document_beside(path, before, text, &BTreeMap::new())
+}
+
+/// [`judge_document`] of a document to be written once the egress groups of `coming`, their entries
+/// under their names, are: it may name them.
+pub(crate) fn judge_document_beside(
+    path: &Path,
+    before: &str,
+    text: &str,
+    coming: &BTreeMap<String, Vec<String>>,
+) -> DocumentVerdict {
     if text.len() as u64 > super::safety::MAX_CONFIG_BYTES {
         return DocumentVerdict {
             brought: vec![format!(
@@ -5910,13 +5953,14 @@ pub(crate) fn judge_document(path: &Path, before: &str, text: &str) -> DocumentV
             };
         }
     };
-    let faults = layer_faults(before, &doc, shape);
+    let groups = super::load::net_groups_with(coming);
+    let faults = layer_faults_among(before, &doc, shape, &groups);
     let was = before.parse::<DocumentMut>().unwrap_or_default();
-    let brought = faults_beyond(&faults, &layer_faults(before, &was, shape));
+    let brought = faults_beyond(&faults, &layer_faults_among(before, &was, shape, &groups));
     let held = faults_beyond(&faults, &brought);
     let mut notes = Vec::new();
     if faults.is_empty() {
-        notes = introduced_notes(path, before, &doc, shape);
+        notes = introduced_notes_among(path, before, &doc, shape, &groups);
         notes.extend(introduced_drops(path, before, &doc, shape));
     }
     DocumentVerdict {
