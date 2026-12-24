@@ -18,8 +18,10 @@ use serde_json::{Value as Json, json};
 use super::always::{self, Asked};
 use super::api::{Answer, shown};
 use super::http::Response;
+use crate::allowlist::Slot;
 use crate::cli::net::group_pending;
 use crate::cli::session::{STOP_DEFAULT_DELAY, age_seconds};
+use crate::config::manage::admit_egress_rule;
 use crate::proc_policy;
 use crate::sandbox::proc_control::{self, proc_control_socket};
 use crate::sandbox::proc_enforce::ASK_TIMEOUT;
@@ -223,7 +225,14 @@ pub(super) fn inside(data_dir: &Path, args: &OnSession) -> Answer {
             unread.push(silence(&e));
         }
     };
-    match control::query_manual_within(data_dir, session.pid, SAYS_WITHIN) {
+    let network = control::query_manual_within(data_dir, session.pid, SAYS_WITHIN);
+    let programs = proc_control::read_overlay_rules_within(
+        &proc_control_socket(data_dir, session.pid),
+        SAYS_WITHIN,
+    );
+    // One that filters no network, or decides of no program, has nothing to be given a rule in.
+    let takes = json!({ "network": network.is_ok(), "programs": programs.is_ok() });
+    match network {
         Ok(held) => rules.extend(held.iter().map(|row| {
             let verdict = match row.kind {
                 control::ManualKind::Allow => "allow",
@@ -234,10 +243,7 @@ pub(super) fn inside(data_dir: &Path, args: &OnSession) -> Answer {
         })),
         Err(e) => missing(e),
     }
-    match proc_control::read_overlay_rules_within(
-        &proc_control_socket(data_dir, session.pid),
-        SAYS_WITHIN,
-    ) {
+    match programs {
         Ok(held) => rules.extend(
             held.iter()
                 .map(|row| rule("programs", row.verdict, &row.rule)),
@@ -248,8 +254,119 @@ pub(super) fn inside(data_dir: &Path, args: &OnSession) -> Answer {
         "processes": processes,
         "deeper": tree.map_or(0, |tree| tree.deeper),
         "rules": rules,
+        "takes": takes,
         "unread": unread,
     }))
+}
+
+/// A rule for a running session, which decides from then on and goes when the session does.
+#[derive(Deserialize)]
+pub(super) struct Given {
+    #[serde(flatten)]
+    session: OnSession,
+    about: About,
+    verdict: Does,
+    rule: String,
+}
+
+/// What a rule decides of.
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum About {
+    Network,
+    Programs,
+}
+
+/// What a rule does to what it names.
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum Does {
+    Allow,
+    Deny,
+    /// Leaves a refused address out of the log.
+    Mute,
+}
+
+/// Give a running session a rule, as `sbx net` and `sbx proc` do it with `--session`.
+pub(super) fn give(data_dir: &Path, args: &Given) -> Answer {
+    let unfit = |why: String| Response::refusal(422, &why);
+    let rule = args.rule.trim();
+    let refused = || unfit("its session refused this rule, which is not in force there".into());
+    let not_known = |e: io::Error| {
+        let why = silence(&e);
+        let why =
+            format!("its session did not answer ({why}), so whether it holds it is not known");
+        Response::refusal(500, &why)
+    };
+    let mut note = None;
+    match args.about {
+        About::Network => {
+            let slot = match args.verdict {
+                Does::Allow => Slot::Allow,
+                Does::Deny => Slot::Deny,
+                Does::Mute => Slot::Mute,
+            };
+            admit_egress_rule(rule, slot).map_err(unfit)?;
+            if rule.starts_with('@') {
+                let why = "a group is read from the settings when a session starts: give the rules \
+                           it holds one by one";
+                return Err(unfit(why.into()));
+            }
+            let pid = args.session.found(data_dir)?.pid;
+            let given = match args.verdict {
+                Does::Allow => control::inject_rule(data_dir, pid, control::Verdict::Allow, rule),
+                Does::Deny => control::inject_rule(data_dir, pid, control::Verdict::Deny, rule),
+                Does::Mute => control::inject_mute(data_dir, pid, rule),
+            };
+            match given {
+                Ok(control::InjectOutcome::Loaded) => {}
+                Ok(control::InjectOutcome::Unconfirmed) => {
+                    note = Some(
+                        "The session kept it, and what filters its network did not confirm that it \
+                         applies it.",
+                    );
+                }
+                Ok(control::InjectOutcome::Refused) => return Err(refused()),
+                Err(e) if control::session_gone(&e) => {
+                    let why =
+                        "nothing filters the network of this session, so no rule decides there";
+                    return Err(Response::refusal(409, why));
+                }
+                Err(e) => return Err(not_known(e)),
+            }
+        }
+        About::Programs => {
+            let verdict = match args.verdict {
+                Does::Allow => proc_policy::Verdict::Allow,
+                Does::Deny => proc_policy::Verdict::Deny,
+                Does::Mute => {
+                    return Err(unfit(
+                        "a program is allowed or refused, and always logged".into(),
+                    ));
+                }
+            };
+            proc_policy::validate_rule(rule).map_err(unfit)?;
+            let pid = args.session.found(data_dir)?.pid;
+            let socket = proc_control_socket(data_dir, pid);
+            let nothing = || {
+                let why = "this session decides of no program, so no rule applies there";
+                Response::refusal(409, why)
+            };
+            match proc_control::inject_proc_rule(&socket, verdict, rule) {
+                Ok(proc_control::InjectOutcome::Loaded) => {}
+                Ok(proc_control::InjectOutcome::Inert) => {
+                    let why = "this session runs every program it does not refuse, so there is \
+                               nothing to allow: a refusal alone changes what it does";
+                    return Err(Response::refusal(409, why));
+                }
+                Ok(proc_control::InjectOutcome::Refused) => return Err(refused()),
+                Ok(proc_control::InjectOutcome::NotEnforcing) => return Err(nothing()),
+                Err(e) if control::session_gone(&e) => return Err(nothing()),
+                Err(e) => return Err(not_known(e)),
+            }
+        }
+    }
+    Ok(json!({ "note": note }))
 }
 
 /// Stop a session as `sbx session stop` does, and say how it ended.
@@ -1017,6 +1134,117 @@ pub(super) mod tests {
         assert_eq!(machine.answer(true, request)["why"], GONE);
         assert_eq!(machine.waiting(), [1]);
         assert_eq!(machine.requests.list().len(), 1);
+    }
+
+    #[test]
+    fn a_running_session_is_given_a_rule_it_did_not_ask_for() {
+        let machine = Machine::new();
+        let now = machine.get("live", json!({}));
+        let session = &now["sessions"][0];
+        let give = |about: &str, verdict: &str, rule: &str| {
+            let args = json!({
+                "pid": session["pid"], "start": session["start"],
+                "about": about, "verdict": verdict, "rule": rule,
+            });
+            machine.call("give", args)
+        };
+        let taken = (200, json!({ "note": null }));
+        for (about, verdict, rule) in [
+            ("network", "allow", " api.example.com "),
+            ("network", "deny", "{GET} https://cdn.example.com/v1/*"),
+            ("network", "mute", "*.example.org"),
+            ("programs", "allow", "git"),
+            ("programs", "deny", "/usr/bin/curl"),
+        ] {
+            assert_eq!(
+                give(about, verdict, rule),
+                taken,
+                "{about} {verdict} {rule}"
+            );
+        }
+        for (about, verdict, rule) in [
+            ("network", "allow", ""),
+            ("network", "deny", "*"),
+            ("network", "allow", "@hosts"),
+            ("network", "allow", "a.test\nb.test"),
+            ("programs", "mute", "git"),
+            ("programs", "allow", "  "),
+            ("programs", "allow", "git\nREMEMBER ALLOW *"),
+        ] {
+            let (status, why) = give(about, verdict, rule);
+            assert_eq!(status, 422, "{about} {verdict} {rule}: {why}");
+        }
+        let detail = machine.get(
+            "inside",
+            json!({ "pid": session["pid"], "start": session["start"] }),
+        );
+        assert_eq!(
+            detail["takes"],
+            json!({ "network": true, "programs": true })
+        );
+        assert_eq!(
+            detail["rules"],
+            json!([
+                { "about": "network", "verdict": "allow", "rule": "https://api.example.com" },
+                { "about": "network", "verdict": "deny", "rule": "{GET} https://cdn.example.com/v1/*" },
+                { "about": "network", "verdict": "mute", "rule": "https://*.example.org" },
+                { "about": "programs", "verdict": "allow", "rule": "git" },
+                { "about": "programs", "verdict": "deny", "rule": "/usr/bin/curl" },
+            ])
+        );
+        let gone = json!({
+            "pid": session["pid"], "start": "1", "about": "programs", "verdict": "deny", "rule": "x",
+        });
+        assert_eq!(machine.call("give", gone).0, 409);
+    }
+
+    /// A rule that would decide nothing is refused with why, and never told as one that decides.
+    #[test]
+    fn a_session_with_nothing_to_apply_a_rule_says_so() {
+        let data = TmpDir::new();
+        let me = registered(data.path(), Path::new("/work/shop"));
+        let session = || OnSession {
+            pid: me.pid,
+            start: me.start_ticks.to_string(),
+        };
+        let give = |about, verdict| {
+            let given = Given {
+                session: session(),
+                about,
+                verdict,
+                rule: "git".into(),
+            };
+            match give(data.path(), &given) {
+                Ok(_) => panic!("the rule was taken"),
+                Err(why) => (
+                    why.status(),
+                    String::from_utf8_lossy(why.body()).into_owned(),
+                ),
+            }
+        };
+        let takes = || inside(data.path(), &session()).ok().unwrap()["takes"].clone();
+        assert_eq!(takes(), json!({ "network": false, "programs": false }));
+        for about in [About::Network, About::Programs] {
+            let (status, why) = give(about, Does::Deny);
+            assert!(status == 409 && why.contains("no rule"), "{status} {why}");
+        }
+
+        let listener = bound(&proc_control_socket(data.path(), me.pid));
+        std::thread::spawn(move || {
+            let _ = proc_control::serve_enforced(
+                listener,
+                Arc::new(proc_control::ExecRing::new(4)),
+                Arc::new(PendingExec::new()),
+                Arc::new(ProcOverlay::new()),
+                ProcMode::Enforce,
+            );
+        });
+        assert_eq!(takes(), json!({ "network": false, "programs": true }));
+        let (status, why) = give(About::Programs, Does::Allow);
+        assert!(
+            status == 409 && why.contains("nothing to allow"),
+            "{status} {why}"
+        );
     }
 
     #[test]

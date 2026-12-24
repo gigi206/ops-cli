@@ -320,6 +320,17 @@ impl Browser {
         }
     }
 
+    /// Pick the choice `value` of the list labelled `name`, once it is there.
+    #[track_caller]
+    pub(super) fn picks(&mut self, name: &str, value: &str) {
+        self.until(&format!("sbx.field({name:?})"));
+        let held = self.tells(&format!(
+            "(() => {{ const el = sbx.field({name:?}); el.value = {value:?}; \
+             el.dispatchEvent(new Event('change', {{ bubbles: true }})); return el.value; }})()"
+        ));
+        assert_eq!(held, value, "`{name}` has no such choice");
+    }
+
     /// What is wrong with the page as it is now.
     #[track_caller]
     pub(super) fn wrong(&mut self) -> Vec<String> {

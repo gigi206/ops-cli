@@ -1605,10 +1605,11 @@ pub(super) const PAGES: &[Page] = &[
             sandbox.\n\n\
             A command or an app is started there, in a terminal of the page that ends with the\n\
             console, or as a detached session of the project, which goes on when the console\n\
-            stops. The sessions of the machine are listed, with what each runs, and can be\n\
-            stopped, and a shell is opened in one as `sbx session attach` does it. What one\n\
-            does is followed as it happens, in the lines `sbx logs` shows, and so is what a\n\
-            detached one prints, without its colours and cursor moves.\n\n\
+            stops. It can be given settings of its own for that launch, and learn what its app\n\
+            needs. The sessions of the machine are listed, with what each runs, and can be\n\
+            stopped or given a rule, and a shell is opened in one as `sbx session attach` does\n\
+            it. What one does is followed as it happens, in the lines `sbx logs` shows, and so\n\
+            is what a detached one prints, without its colours and cursor moves.\n\n\
             `sbx upgrade` is run there too, for the project or for one app, or as a dry run\n\
             first. What it says is shown as it goes, and it can be stopped. `self` is left to\n\
             the terminal.\n\n\

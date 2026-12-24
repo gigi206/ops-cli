@@ -353,6 +353,9 @@ struct Approve {
 struct Effective {
     project: String,
     app: Option<String>,
+    /// The override flags of the launch it is told for.
+    #[serde(default)]
+    once: start::Once,
 }
 
 /// What the calls are answered from, for as long as the console runs.
@@ -415,6 +418,7 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
         "journal" => on_data(body, data_dir, journal::since),
         "output" => on_data(body, data_dir, output::past),
         "stop" => on_data(body, data_dir, live::stop),
+        "give" => on_data(body, data_dir, live::give),
         "answer" => on_data(body, data_dir, live::answer),
         "start" => read(body).and_then(|args| start::start(runs, terminals, &args)),
         "starting" => on_data(body, data_dir, |at, seen| start::progress(at, runs, seen)),
@@ -788,22 +792,43 @@ fn revoke(args: &OnProject) -> Answer {
     Ok(json!({ "had": had }))
 }
 
-/// The configuration a launch resolves, for the project or for one app from it.
+/// The configuration a launch resolves, for the project or for one app from it. Told for a launch
+/// with override flags, it also says what they grant, or why the launch would stop on them: what is
+/// told besides is then the configuration without them.
 fn effective(args: &Effective) -> Answer {
     let project = project_dir(&args.project)?;
-    let view = match &args.app {
-        None => serde_json::to_value(config::view::build(&project)),
-        Some(name) => match config::view::build_app_detail(&project, name) {
-            Some(app) => serde_json::to_value(app),
-            None => {
-                return Err(Response::refusal(
-                    404,
-                    &format!("no app is named `{}`", diag::visible(name)),
-                ));
-            }
-        },
+    let app = args.app.as_deref();
+    let unknown = || {
+        let name = diag::visible(app.unwrap_or_default());
+        Response::refusal(404, &format!("no app is named `{name}`"))
     };
-    view.map_err(|e| Response::refusal(500, &e.to_string()))
+    let mut cli = start::overrides(&args.once)?;
+    let mut once = Json::Null;
+    if !args.once.is_empty() {
+        let told = config::one_shot(&project, app, &cli).ok_or_else(unknown)?;
+        let lines = |said: &[String]| {
+            said.iter()
+                .map(|line| diag::visible(line))
+                .collect::<Vec<_>>()
+        };
+        once = json!({
+            "refused": lines(&told.refused),
+            "notes": lines(&told.notes),
+            "grants": grants_json(&told.grants),
+        });
+        if !told.refused.is_empty() {
+            cli = config::CliOverrides::default();
+        }
+    }
+    let view = match app {
+        None => serde_json::to_value(config::view::build_overridden(&project, &cli)),
+        Some(name) => serde_json::to_value(
+            config::view::build_app_overridden(&project, name, &cli).ok_or_else(unknown)?,
+        ),
+    };
+    let mut view = view.map_err(|e| Response::refusal(500, &e.to_string()))?;
+    view["once"] = once;
+    Ok(view)
 }
 
 #[cfg(test)]
@@ -923,6 +948,46 @@ pub(super) mod tests {
             "{}",
             view["network"]
         );
+    }
+
+    /// What a launch with override flags is told to get is what it would, or why it would stop.
+    #[test]
+    fn the_configuration_of_one_launch_is_told_with_what_its_flags_give() {
+        let desk = Desk::new();
+        desk.write_global(
+            "apps/demo.toml",
+            "cmd = [\"demo\"]\n[network]\nmode = \"deny\"\n",
+        );
+        let told =
+            |app: Json, once: Json| desk.get("effective", json!({ "app": app, "once": once }));
+        let plain = told(json!("demo"), json!([]));
+        assert_eq!(plain["once"], Json::Null);
+        for app in [Json::Null, json!("demo")] {
+            let seen = told(app.clone(), json!([["--net", "shared"], ["--env", "A=b"]]));
+            assert_eq!(seen["once"]["refused"], json!([]), "{app}");
+            let grants = seen["once"]["grants"].as_array().unwrap();
+            assert!(grants.iter().any(|g| g["field"] == "network"), "{grants:?}");
+            let network = seen["network"].to_string();
+            assert!(network.contains("Shared"), "{app}: {network}");
+
+            let seen = told(
+                app.clone(),
+                json!([["--gui", "sideways"], ["--net", "shared"]]),
+            );
+            let refused = seen["once"]["refused"].as_array().unwrap();
+            assert!(!refused.is_empty(), "{app}");
+            assert_eq!(seen["once"]["grants"], json!([]));
+            let network = seen["network"].to_string();
+            assert!(!network.contains("Shared"), "{app}: {network}");
+        }
+        for (once, status) in [
+            (json!([["--detach", "true"]]), 422),
+            (json!([["--env", "A=\u{0}"]]), 422),
+        ] {
+            assert_eq!(desk.call("effective", json!({ "once": once })).0, status);
+        }
+        let nobody = json!({ "app": "nobody", "once": [["--net", "ask"]] });
+        assert_eq!(desk.call("effective", nobody).0, 404);
     }
 
     #[test]

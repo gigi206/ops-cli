@@ -836,36 +836,11 @@ fn take_override_flag(
     // The boolean flags are optional-value (`--gpu`, `--gpu=true`, `--gpu=false`) and must never
     // consume the following argument — else `sbx app --gpu <name>` would swallow the app name — so
     // they take a dedicated path rather than the value-required `take_flag_value`.
-    match name.as_str() {
-        "--gpu" => {
-            return Some(take_flag_bool(head, &mut cli.gpu, verb, &name));
-        }
-        "--audio" => {
-            return Some(take_flag_bool(head, &mut cli.audio, verb, &name));
-        }
-        "--dbus" => {
-            return Some(take_flag_bool(head, &mut cli.dbus, verb, &name));
-        }
-        _ => {}
-    }
-    let sink = match name.as_str() {
-        "--config" => &mut cli.config,
-        "--env" => &mut cli.env,
-        "--net" => &mut cli.net,
-        "--fs" => &mut cli.fs,
-        "--gui" => &mut cli.gui,
-        "--proc" => &mut cli.proc,
-        "--notify" => &mut cli.notify,
-        "--nixpkgs" => &mut cli.nixpkgs,
-        "--bind" => &mut cli.binds,
-        "--forward" => &mut cli.forward,
-        "--limit" => &mut cli.limits,
-        "--package" => &mut cli.packages,
-        "--seccomp" => &mut cli.seccomp,
-        "--device" => &mut cli.devices,
-        _ => return None,
-    };
-    Some(take_flag_value(head, sink, verb, &name))
+    let sink = cli.values_of(&name)?;
+    Some(match name.as_str() {
+        "--gpu" | "--audio" | "--dbus" => take_flag_bool(head, sink, verb, &name),
+        _ => take_flag_value(head, sink, verb, &name),
+    })
 }
 
 /// Build the one-shot override from the collected CLI flag values and the ambient `SBX_*`

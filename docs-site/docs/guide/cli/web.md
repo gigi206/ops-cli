@@ -202,6 +202,13 @@ The **Sessions** page lists what [`sbx session ls`](session#ls) lists. A session
 processes it runs and the rules it was given while it runs, whether from this page or from a
 terminal. **Stop it** does what [`sbx session stop`](session#stop) does, after a confirmation.
 
+**Give it this rule** adds one without waiting for the session to ask: an address or a program it
+allows or refuses from then on, or an address it leaves out of its log. It is what
+[`sbx net allow --session`](net#sbx-net-allow-and-deny) and [`sbx proc allow --session`](proc#--session-load-a-rule-into-a-running-session) do, for that
+session alone. It goes when the session ends, and cannot be taken back before. A session is offered
+only the rules it applies: none about addresses when nothing filters its network, none about programs
+when it does not control them.
+
 A session that was reached and did not say what it has waiting is named as such on both pages, and
 the top bar says that it does not answer. It may be stopped or stuck, and it may have something
 waiting.
@@ -244,7 +251,30 @@ installing. What was installed by then is kept for the next one.
 - The console starts one session at a time in the background, and none there while an
   [upgrade](#upgrades), a [cleaning](#free-room) or a change to a [plugin](#plugins) or its store is
   under way.
-- One-shot [overrides](../configuration/overrides) and the learning options are used from the terminal.
+
+#### For one launch only
+
+**Change something for this launch only** lays [overrides](../configuration/overrides) over the
+settings, and saves none of them. The posture of the network, of programs, of windows and of
+notifications, the graphics card, the sound, variables, folders, ports, packages, limits, system calls
+and devices each have a field, and **Any other setting** takes the lines a config file would hold.
+Under them, the page shows what they give the session that its settings do not, and what `sbx` would
+refuse: nothing can be started until that is changed.
+
+They are given to `sbx` on its command line, which the other programs of the machine can read for as
+long as the session runs. A credential goes in the settings instead, as a [reference](#credentials).
+
+#### Learn what an app needs
+
+For an app in a terminal, **Learn what this app needs** starts it with
+[`--net-learn`](app#learning-an-apps-egress---net-learn), with
+[`--proc-learn`](app#learning-what-an-app-runs---proc-learn), or with both. Nothing more is opened
+while it runs. When it ends, its terminal shows the rules that come of the addresses it was refused and
+of the programs it ran, one for each site, path or request, and one for each name or path.
+**The rules** says where they go: nowhere, the project's config, or the app's profile. An app whose
+network nothing filters has no refused address to learn from, and one that already asks before a new
+program runs teaches no program: the page says so in place of the choice. A session that learns is not
+[recorded](run#observing-a-run---observe).
 
 ### Terminals
 

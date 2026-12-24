@@ -593,6 +593,144 @@ fn a_launch_in_the_background_is_cancelled_from_the_page() {
     assert!(!stage.script("ran").exists());
 }
 
+/// A launch in the background leads to what its session prints, unless the person has gone
+/// elsewhere by then.
+#[test]
+fn a_launch_in_the_background_leads_to_what_its_session_prints() {
+    let mut child = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        let data = desk.data_dir();
+        let slept = child.insert(asleep(&data, desk.project(), "listening on 3000\n"));
+        let script = format!(
+            "sleep 0.5; echo 'sbx: started `it` as detached session '{}' (logs: /l)' >&2",
+            slept.id()
+        );
+        std::fs::write(desk.project().join("run"), script).unwrap();
+        data
+    }) else {
+        return;
+    };
+    let mut child = child.unwrap();
+    let starts = |stage: &mut Stage| {
+        stage.browser.goes("#/start");
+        stage.browser.presses("In the background");
+        stage.browser.fills("Command", "npm run dev");
+        stage.browser.presses("Start it");
+    };
+    starts(&mut stage);
+    stage.browser.reads("listening on 3000");
+    let at = stage.browser.tells("location.hash");
+    let of = format!("#/activity/{}/", child.id());
+    assert!(at.as_str().unwrap().starts_with(&of), "{at}");
+
+    holds_back(&mut stage.browser, "leave");
+    starts(&mut stage);
+    stays_elsewhere(&mut stage.browser);
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+/// Have the page wait for the answers of the call `name` until `answers()` lets them come.
+fn holds_back(browser: &mut Browser, name: &str) {
+    browser.tells(&format!(
+        "(() => {{ const real = fetch; globalThis.fetch = (address, ...rest) => address.endsWith('/{name}') \
+         ? new Promise((then) => {{ globalThis.answers = () => then(real(address, ...rest)); }}) \
+         : real(address, ...rest); }})()"
+    ));
+}
+
+/// Go to another page once a call is held back, let its answer come, and see that the page stays.
+#[track_caller]
+fn stays_elsewhere(browser: &mut Browser) {
+    browser.until("globalThis.answers");
+    browser.goes("#/trust");
+    browser.tells("answers()");
+    browser.until("sbx.settled()");
+    browser.tells("new Promise((then) => setTimeout(then, 300))");
+    assert_eq!(browser.tells("location.hash"), "#/trust");
+    assert_eq!(browser.tells("sbx.text('h1')"), "Trust");
+}
+
+/// What is asked for one launch is told before it starts, given to it, and saved nowhere.
+#[test]
+fn a_session_starts_with_what_is_asked_for_it_alone() {
+    let Some(mut stage) = Stage::open(|desk| {
+        desk.write_global("apps/agent.toml", APP);
+        desk.write_global("bundles/tools.toml", BUNDLE);
+        std::fs::write(
+            desk.project().join("run"),
+            "stty -echo; echo \"ran: $*\"; cat",
+        )
+        .unwrap();
+        std::fs::write(
+            desk.project().join("app"),
+            "stty -echo; echo \"app: $*\"; cat",
+        )
+        .unwrap();
+    }) else {
+        return;
+    };
+    stage.browser.goes("#/start");
+    stage.browser.fills("Command", "make");
+    stage
+        .browser
+        .presses("Change something for this launch only");
+    stage.browser.picks("Network", "shared");
+    stage.browser.reads("What this gives it, for this launch");
+    stage
+        .browser
+        .fills("Add to Environment variables", "DEBUG=a b");
+    stage.browser.press("Enter");
+    stage.browser.until(
+        "sbx.text('.page').includes(\"sbx run --observe --net=shared '--env=DEBUG=a b' -- make\")",
+    );
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+
+    // What would stop it is told before it is started, which it then cannot be.
+    stage.browser.fills("Add to Limits", "memory_max");
+    stage.browser.press("Enter");
+    stage.browser.reads("It would not start with this");
+    assert_eq!(stage.browser.tells("sbx.named('Start it').disabled"), true);
+    stage.browser.presses("Remove memory_max");
+    stage.browser.until("!sbx.named('Start it').disabled");
+    stage.browser.presses("Start it");
+    stage.reads("ran: --observe --net=shared --env=DEBUG=a b -- make");
+    assert!(!stage.desk.config().exists(), "it was saved");
+
+    // It is still there for the next one, and goes when it is told to.
+    stage.browser.goes("#/start");
+    stage
+        .browser
+        .until("sbx.field('Network').value === 'shared'");
+    stage.browser.presses("Clear all of it");
+    stage.browser.until(
+        "sbx.field('Network').value === '' && sbx.text('.page').includes('sbx run --observe -- make')",
+    );
+
+    stage.browser.presses("An app");
+    stage.browser.presses("Learn what this app needs");
+    stage.browser.picks("The addresses it is refused", "path");
+    stage.browser.picks("The programs it runs", "name");
+    stage.browser.picks("The rules", "project");
+    stage.browser.reads("they are added with that setting");
+    // Under a setting that leaves nothing to learn, the page says so in place of the choice.
+    stage.browser.picks("Network", "shared");
+    stage.browser.picks("Programs that may run", "ask");
+    stage.browser.reads("no address is refused");
+    stage.browser.reads("learned from your answers");
+    stage
+        .browser
+        .until("!/--(net|proc)-learn/.test(sbx.text('.page'))");
+    stage.browser.presses("Clear all of it");
+    stage.browser.until("sbx.field('The programs it runs')");
+    // sbx records nothing of a run that learns, and the page does not say that it does.
+    stage.browser.until(
+        "sbx.field('Record the programs').disabled && !sbx.field('Record the programs').checked",
+    );
+    stage.browser.presses("Start it");
+    stage.reads("app: run agent --net-learn=path --proc-learn=name --local");
+}
+
 /// What a project asks for is read before it is approved, and the approval can be taken back.
 #[test]
 fn a_project_is_approved_and_the_approval_taken_back() {
@@ -685,11 +823,20 @@ fn card(pid: u32) -> String {
     format!("document.querySelector('.entry:has(a[href*=\"/{pid}/\"])')")
 }
 
-/// Press `name` in the card of the session `pid`, which is closed until then.
-fn within(browser: &mut Browser, pid: u32, name: &str) {
+/// Open the card of the session `pid`, unless it is.
+fn unfolds(browser: &mut Browser, pid: u32) {
     let card = card(pid);
     browser.goes("#/sessions");
-    browser.clicks(&format!("{card}?.querySelector('summary')"));
+    browser.until(&card);
+    if browser.tells(&format!("{card}.open")) != true {
+        browser.clicks(&format!("{card}.querySelector('summary')"));
+    }
+}
+
+/// Press `name` in the card of the session `pid`.
+fn within(browser: &mut Browser, pid: u32, name: &str) {
+    let card = card(pid);
+    unfolds(browser, pid);
     browser.clicks(&format!("sbx.named({name:?}, {card})"));
 }
 
@@ -738,6 +885,29 @@ fn what_a_session_does_and_prints_is_read_then_it_is_stopped() {
         "!sbx.text('.journal').includes('/Allow') && sbx.text('.journal').includes('/Deny')",
     );
 
+    // It is given a rule it did not wait for, and says it holds it.
+    let own = card(std::process::id());
+    unfolds(&mut stage.browser, std::process::id());
+    stage.browser.picks("What the rule does", "deny");
+    stage.browser.fills("Rule", "*");
+    stage.browser.presses("Give it this rule");
+    stage
+        .browser
+        .until(&format!("{own}.querySelector('.notice.bad, .bad')"));
+    stage.browser.fills("Rule", "ads.example.com");
+    stage.browser.press("Enter");
+    stage.browser.until(&format!(
+        "{own}.querySelector('.given')?.innerText.replace(/\\s+/g, ' ').includes('Refuses https://ads.example.com')"
+    ));
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+
+    // One that filters nothing is offered no rule to give it.
+    let bare = card(child.id());
+    unfolds(&mut stage.browser, child.id());
+    stage.browser.until(&format!(
+        "{bare}.innerText.includes('there is no rule to give it')"
+    ));
+
     within(&mut stage.browser, child.id(), "Read what it prints");
     stage.browser.reads("listening on 3000");
 
@@ -783,19 +953,7 @@ fn an_answer_does_not_bring_back_a_page_that_was_left() {
         return;
     };
     stage.browser.goes("#/upgrade");
-    stage.browser.tells(
-        "(() => { const real = fetch; globalThis.fetch = (address, ...rest) => address.endsWith('/roll') \
-         ? new Promise((then) => { globalThis.answers = () => then(real(address, ...rest)); }) \
-         : real(address, ...rest); })()",
-    );
+    holds_back(&mut stage.browser, "roll");
     stage.browser.presses("Check what would move");
-    stage.browser.until("globalThis.answers");
-    stage.browser.goes("#/trust");
-    stage.browser.tells("answers()");
-    stage.browser.until("sbx.settled()");
-    stage
-        .browser
-        .tells("new Promise((then) => setTimeout(then, 300))");
-    assert_eq!(stage.browser.tells("location.hash"), "#/trust");
-    assert_eq!(stage.browser.tells("sbx.text('h1')"), "Trust");
+    stays_elsewhere(&mut stage.browser);
 }

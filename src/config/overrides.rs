@@ -164,6 +164,32 @@ pub(crate) struct CliOverrides {
     pub(crate) dbus: Vec<String>,
 }
 
+impl CliOverrides {
+    /// The values `flag` was given so far, or `None` for a name that is no override flag.
+    pub(crate) fn values_of(&mut self, flag: &str) -> Option<&mut Vec<String>> {
+        Some(match flag {
+            "--config" => &mut self.config,
+            "--env" => &mut self.env,
+            "--net" => &mut self.net,
+            "--fs" => &mut self.fs,
+            "--gui" => &mut self.gui,
+            "--proc" => &mut self.proc,
+            "--notify" => &mut self.notify,
+            "--nixpkgs" => &mut self.nixpkgs,
+            "--bind" => &mut self.binds,
+            "--forward" => &mut self.forward,
+            "--limit" => &mut self.limits,
+            "--package" => &mut self.packages,
+            "--seccomp" => &mut self.seccomp,
+            "--device" => &mut self.devices,
+            "--gpu" => &mut self.gpu,
+            "--audio" => &mut self.audio,
+            "--dbus" => &mut self.dbus,
+            _ => return None,
+        })
+    }
+}
+
 /// The ambient (`SBX_*`) override inputs, scanned from the environment. Passed to [`collect_from`]
 /// rather than read there, so the whole merge and its precedence are unit-testable without touching
 /// the process environment. The typed fields mirror [`CliOverrides`]; the maps carry the per-key

@@ -21,6 +21,7 @@ mod gate;
 mod grants;
 mod load;
 pub(crate) mod manage;
+mod oneshot;
 pub(crate) mod overrides;
 pub(crate) mod safety;
 pub(crate) mod schema;
@@ -52,6 +53,7 @@ pub(crate) use load::{
     undeclarable_app, undeclarable_apps, undeclared_use, unloaded_profiles, validate_bundle,
     validate_group_file, validate_profile,
 };
+pub(crate) use oneshot::one_shot;
 pub(crate) use overrides::{CliOverrides, Override};
 /// The command form a bundle's install step is written in. Named here only where a test
 /// constructs one; the renderer reaches it through [`schema::RawCmd::into_argv`].

@@ -557,28 +557,19 @@ struct AppLaunch {
 }
 
 /// The arguments that start `app`, or the command `words` without one, for a process that runs sbx
-/// to start it, `detached` or in the terminal it gives it. [`parse_app_launch`] and
-/// [`crate::cli::parse_run_launch`] read them back: `words` stand after the `--`, where none of them
-/// is an option of sbx.
-pub(crate) fn launch_args(
-    app: Option<&str>,
-    words: &[String],
-    detached: bool,
-    observe: bool,
-) -> Vec<OsString> {
+/// to start it. The `flags` are the ones of the verb, each with its value after an `=`, and `words`
+/// stand after the `--`, where none of them is an option of sbx: [`parse_app_launch`] and
+/// [`crate::cli::parse_run_launch`] read them back.
+pub(crate) fn launch_args(app: Option<&str>, words: &[String], flags: &[String]) -> Vec<OsString> {
     let verb = match app {
         Some(name) => vec!["app", "run", name],
         None => vec!["run"],
     };
-    let flags = [(detached, "--detach"), (observe, "--observe")];
-    let flags = flags
-        .into_iter()
-        .filter_map(|(on, flag)| on.then_some(flag));
-    let words = words.iter().map(String::as_str);
     // With no word at all, the `--` would ask for a command that is not there.
-    let end = (words.len() > 0).then_some("--");
-    (verb.into_iter().chain(flags).chain(end))
-        .chain(words)
+    let end = (!words.is_empty()).then_some("--");
+    (verb.into_iter().chain(flags.iter().map(String::as_str)))
+        .chain(end)
+        .chain(words.iter().map(String::as_str))
         .map(OsString::from)
         .collect()
 }
@@ -594,6 +585,22 @@ struct Learning {
     proc: Option<sandbox::ProcGranularity>,
     scope: config::manage::Scope,
     dry_run: bool,
+}
+
+/// What the arguments `line` of `sbx app run` have a launch learn, as [`parse_app_launch`] reads
+/// them: how wide for its network and for its programs, where the rules go, and whether they are
+/// only shown.
+#[cfg(test)]
+pub(crate) fn learning_of(
+    line: &[OsString],
+) -> Option<(
+    Option<sandbox::NetGranularity>,
+    Option<sandbox::ProcGranularity>,
+    config::manage::Scope,
+    bool,
+)> {
+    let learn = parse_app_launch(line).expect("a launch reads it").learn?;
+    Some((learn.net, learn.proc, learn.scope, learn.dry_run))
 }
 
 /// `sbx app import <file> [--as <name>] [-f|--force] [--with-deps]`: validate a portable app
@@ -4167,30 +4174,54 @@ mod tests {
         assert!(std::fs::read_to_string(&path).unwrap().contains("\"git\""));
     }
 
-    /// The words come from a person, and may read as options of sbx: they must reach the program.
+    /// The words come from a person, and may read as options of sbx: they must reach the program. So
+    /// must the value of a flag, whatever it holds.
     #[test]
     fn what_starts_a_session_for_a_person_is_read_back_as_they_asked() {
         let words = ["--detach=no", "--", "-c", "", "--net=allow", "a b"].map(String::from);
         for (detached, observe) in [(true, true), (true, false), (false, false), (false, true)] {
-            let mut line = launch_args(Some("demo-app"), &words, detached, observe);
+            let asked = [(detached, "--detach"), (observe, "--observe")];
+            let asked = asked.into_iter().filter(|(on, _)| *on);
+            let mut flags: Vec<String> = asked.map(|(_, flag)| flag.into()).collect();
+            let given = [
+                "--env=A=b=c",
+                "--env=B=-- --net=x",
+                "--gpu=false",
+                "--config=a = 1\nb = 2",
+            ];
+            flags.extend(given.map(String::from));
+            let holds = |cli: &config::CliOverrides| {
+                assert_eq!(cli.env, ["A=b=c", "B=-- --net=x"]);
+                assert_eq!(
+                    (&cli.gpu[..], &cli.config[..]),
+                    (&["false".into()][..], &["a = 1\nb = 2".into()][..])
+                );
+                assert!(cli.net.is_empty());
+            };
+
+            let mut line = launch_args(Some("demo-app"), &words, &flags);
             assert_eq!(line.drain(..2).collect::<Vec<_>>(), ["app", "run"]);
             let app = parse_app_launch(&line).unwrap();
             assert_eq!(app.name, "demo-app");
             assert_eq!((app.detach, app.observe), (detached, observe));
             assert_eq!(app.tail, words.each_ref().map(OsString::from));
-            assert!(app.learn.is_none() && app.cli.config.is_empty());
+            assert!(app.learn.is_none());
+            holds(&app.cli);
 
-            let mut line = launch_args(None, &words, detached, observe);
+            let mut line = launch_args(None, &words, &flags);
             assert_eq!(line.remove(0), "run");
             let run = crate::cli::parse_run_launch(line).unwrap();
             assert_eq!((run.detach, run.observe), (detached, observe));
             assert_eq!(run.cmd, words.each_ref().map(OsString::from));
-            assert!(run.cli.config.is_empty());
+            holds(&run.cli);
         }
         // With no word it is the shell of the project, and an app as its profile starts it.
-        assert_eq!(launch_args(None, &[], false, false), ["run"]);
-        let app = launch_args(Some("demo-app"), &[], true, false);
+        assert_eq!(launch_args(None, &[], &[]), ["run"]);
+        let app = launch_args(Some("demo-app"), &[], &["--detach".into()]);
         assert_eq!(app, ["app", "run", "demo-app", "--detach"]);
+        let learns = ["--net-learn=path", "--proc-learn=name", "--dry-run"].map(String::from);
+        let line = launch_args(Some("demo-app"), &[], &learns);
+        assert!(parse_app_launch(&line[2..]).unwrap().learn.unwrap().dry_run);
     }
 
     #[test]

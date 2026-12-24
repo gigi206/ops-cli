@@ -1821,6 +1821,47 @@ function aboveSessions(now) {
 }
 
 const VERDICTS = { allow: "Allows", deny: "Refuses", mute: "Leaves out of the log" };
+/** What a rule given to a running session decides of, what it can do there, and how one reads. */
+const GIVEN = {
+  network: { label: "An address", verdicts: { allow: "Allow", deny: "Refuse", mute: "Leave out of the log" }, placeholder: "api.example.com" },
+  programs: { label: "A program", verdicts: { allow: "Allow", deny: "Refuse" }, placeholder: "git" },
+};
+/** A form that gives the session `about` a rule of what it `takes`, then has it read again. */
+function drawGive(about, takes, silent, then) {
+  const kinds = Object.keys(GIVEN).filter((kind) => takes[kind]);
+  // One that did not answer is not known to have nothing that takes a rule.
+  if (!kinds.length) return silent ? null : h("p", { class: "help" }, "It filters neither its network nor its programs, so there is no rule to give it.");
+  const rule = { about: kinds[0], verdict: "allow", rule: "" };
+  const failed = h("div", { role: "status" });
+  const form = h("form", { class: "row", onsubmit: async (e) => {
+    e.preventDefault();
+    const go = $(".button", form);
+    go.disabled = true;
+    failed.replaceChildren();
+    try {
+      const { note } = await call("give", { ...about, ...rule });
+      await then();
+      toast(note ?? "It decides from now on", Boolean(note));
+    } catch (error) {
+      go.disabled = false;
+      failed.replaceChildren(unread(error.message));
+    }
+  } });
+  const pick = (name, label, choices) => h("select", { "aria-label": label, onchange: (e) => { rule[name] = e.target.value; draw(); $(`[aria-label="${label}"]`, form).focus(); } },
+    choices.map(([value, says]) => h("option", { value, selected: value === rule[name] }, says)));
+  const draw = () => {
+    const { verdicts, placeholder } = GIVEN[rule.about];
+    if (!verdicts[rule.verdict]) rule.verdict = "allow";
+    form.replaceChildren(
+      pick("verdict", "What the rule does", Object.entries(verdicts)),
+      pick("about", "What it is about", kinds.map((kind) => [kind, GIVEN[kind].label])),
+      h("input", { class: "mono", "aria-label": "Rule", autocomplete: "off", autocapitalize: "off", spellcheck: "false", placeholder, value: rule.rule, oninput: (e) => { rule.rule = e.target.value; } }),
+      h("button", { class: "button" }, "Give it this rule"));
+  };
+  draw();
+  return h("div", {}, form, h("p", { class: "hint" }, "It goes when the session ends, and cannot be taken back before."), failed);
+}
+
 function sessionCard(session) {
   const about = { pid: session.pid, start: session.start };
   const age = h("span", { class: "about" });
@@ -1839,6 +1880,7 @@ function sessionCard(session) {
           ? h("ul", { class: "given" }, detail.rules.map(({ about: on, verdict, rule }) => h("li", {}, h("span", {}, `${VERDICTS[verdict]}${on === "programs" ? " the program" : ""}`), h("code", {}, rule))))
           : !unread && h("p", { class: "help" }, "None. An answer given for the session shows here."),
         unread && h("p", { class: "help" }, `The session did not say all of them (${unread}).`),
+        drawGive(about, detail.takes, unread, show),
       ].filter(Boolean));
     } catch (e) {
       found.replaceChildren(h("p", {}, e.message));
@@ -2570,7 +2612,46 @@ let terminalHead;
 // ---------------------------------------------------------------- starting a session
 
 /** What was last asked for, kept so that a start that failed is corrected and not typed again. */
-const wanted = { app: undefined, command: "", args: "", observe: true, terminal: true };
+const wanted = { app: undefined, command: "", args: "", observe: true, terminal: true, once: {}, learn: { net: "", proc: "", keep: "nowhere" } };
+/** What one launch can be given that its settings do not say, by the option of `sbx run` that gives
+ * it: one of the choices of a setting (`of`), a text, or several (`many`). */
+const ONCE = [
+  { flag: "--net", label: "Network", of: ["NetworkTable", "mode"] },
+  { flag: "--proc", label: "Programs that may run", of: ["ProcTable", "mode"] },
+  { flag: "--gui", label: "Windows", of: ["RawConfig", "gui"] },
+  { flag: "--gpu", label: "Graphics card", of: ["RawConfig", "gpu"] },
+  { flag: "--audio", label: "Sound and microphone", of: ["RawConfig", "audio"] },
+  { flag: "--dbus", label: "Desktop services", of: ["RawConfig", "dbus"] },
+  { flag: "--notify", label: "Notify me of what is refused", of: ["NotifyTable", "mode"] },
+  { flag: "--env", many: true, label: "Environment variables", placeholder: "DEBUG=1", help: "The other programs of this machine can read them for as long as it runs: keep a credential out of them." },
+  { flag: "--bind", many: true, label: "Folders and files shared from this machine", placeholder: "~/data:ro", help: "Read only, unless the path ends with :rw." },
+  { flag: "--forward", many: true, label: "Ports opened to this machine", placeholder: "3000" },
+  { flag: "--package", many: true, label: "Packages", placeholder: "hello=nix:hello" },
+  { flag: "--limit", many: true, label: "Limits", placeholder: "memory_max=4G" },
+  { flag: "--fs", many: true, label: "Closed project files", placeholder: "deny=prod.key", help: "With readonly= in place of deny=, a file can still be read." },
+  { flag: "--seccomp", many: true, label: "System calls let through", placeholder: "ptrace" },
+  { flag: "--device", many: true, label: "Devices", placeholder: "/dev/kvm" },
+  { flag: "--nixpkgs", label: "Nixpkgs source", placeholder: "nixos-unstable" },
+  { flag: "--config", text: true, label: "Any other setting", placeholder: '[network]\nallow = ["api.example.com"]', help: "Written as in a settings file." },
+];
+/** The options of the next launch, each with its value. */
+const onceFlags = () => ONCE.flatMap(({ flag }) => [wanted.once[flag] ?? []].flat().filter((value) => value !== "").map((value) => [flag, value]));
+/** What an app can be watched for as it runs, by how wide the rules that come of it are. */
+const LEARNT = {
+  net: { label: "The addresses it is refused", flag: "--net-learn", widths: { domain: "One rule for each site", path: "One for the first part of each path", exact: "One for each request" } },
+  proc: { label: "The programs it runs", flag: "--proc-learn", widths: { name: "One rule for each name", path: "One for each full path" } },
+};
+const KEPT = { nowhere: ["Only show them to me", "--dry-run"], project: ["Add them to this project", "--local"], app: ["Add them to the app, for every project", "--global"] };
+/** Whether the next launch records what it does. One that learns keeps its rules in place of it. */
+const records = () => wanted.observe && !learns();
+/** Why the app that is picked teaches nothing of one of them, under the settings it starts with. */
+let unlearnt = {};
+/** What the next launch learns, or nothing: an app alone does, in a terminal that shows it. */
+const learns = () => {
+  const { keep } = wanted.learn;
+  const [net, proc] = ["net", "proc"].map((what) => !unlearnt[what] && wanted.learn[what]);
+  return wanted.app !== undefined && wanted.terminal && (net || proc) ? { net: net || null, proc: proc || null, keep } : null;
+};
 /** The size a terminal has until it is on the page, which gives it its own. */
 const SIZE = { columns: 100, rows: 30 };
 /** The launch this page asked for: its session opens once it runs. */
@@ -2620,11 +2701,7 @@ async function drawStart() {
 }
 
 /** Turn the page to what the session of `launch` prints. */
-async function openLaunched({ id, came }) {
-  await call("leave", { id });
-  location.replace(`#/activity/${came.pid}/${enc(came.start)}/output`);
-  listen();
-}
+const openLaunched = ({ id, came }) => leaveRun(id, `#/activity/${came.pid}/${enc(came.start)}/output`);
 
 async function drawStartForm() {
   const view = await call("effective", { project });
@@ -2652,10 +2729,15 @@ async function drawStartForm() {
     const command = wanted.app === undefined;
     const typed = command ? wanted.command : wanted.args;
     const verb = command ? ["sbx", "run"] : ["sbx", "app", "run", wanted.app];
-    const flags = [!wanted.terminal && "--detach", wanted.observe && "--observe"].filter(Boolean);
+    const learn = learns();
+    const flags = [
+      !wanted.terminal && "--detach", records() && "--observe",
+      ...Object.entries(LEARNT).map(([what, { flag }]) => learn?.[what] && `${flag}=${learn[what]}`), learn && KEPT[learn.keep][1],
+      ...onceFlags().map(([flag, value]) => `${flag}=${value}`),
+    ].filter(Boolean);
     const shell = command && wanted.terminal && !words.length;
     const sets = command && /^\w+=/.test(words[0] ?? "");
-    go.disabled = stops || Boolean(open) || !(command ? shell || words[0] : apps.find(({ name }) => name === wanted.app).cmd);
+    go.disabled = stops || refused || Boolean(open) || !(command ? shell || words[0] : apps.find(({ name }) => name === wanted.app).cmd);
     runs.replaceChildren(...[
       open && h("p", { class: "hint" }, "A quote is open: close it with ", h("code", {}, open), "."),
       !open && acts.length > 0 && h("p", { class: "hint" }, "No shell reads this line: the program is given ", acts.map((c, i) => [i > 0 && " ", h("code", {}, c)]), " as written. ",
@@ -2679,18 +2761,92 @@ async function drawStartForm() {
     if (focus) input.focus();
   };
   let turn = 0;
+  let refused = false;
+  const comes = h("div", { role: "status" });
   const drawGets = async () => {
     const mine = ++turn;
     const name = wanted.app;
     const scope = name === undefined ? { kind: "project" } : scopeOfApp(name);
+    const given = onceFlags();
     try {
-      const seen = name === undefined ? view : await call("effective", { project, app: name });
-      if (mine === turn) gets.replaceChildren(h("h2", { class: "section-title" }, "What it gets"), drawSums(seen, scope));
+      const seen = name === undefined && !given.length ? view : await call("effective", { project, app: name, once: given });
+      if (mine !== turn) return;
+      gets.replaceChildren(h("h2", { class: "section-title" }, "What it gets"), drawSums(seen, scope));
+      const { refused: stopped = [], notes = [], grants = [] } = seen.once ?? {};
+      refused = stopped.length > 0;
+      const why = {
+        net: { none: "It has no network, so there is no address to learn.", shared: "Nothing filters its network, so no address is refused and there is none to learn." }[networkMode(seen.network)],
+        proc: { ask: "It asks you before a new program runs, so what it runs is learned from your answers." }[seen.proc.mode],
+      };
+      if (!same(why, unlearnt)) { unlearnt = why; drawLearn(); }
+      say(comes, ...[
+        refused && h("div", { class: "notice bad" }, h("p", {}, "It would not start with this:"), h("ul", {}, stopped.map((line) => h("li", {}, coded(line))))),
+        notes.length > 0 && h("div", { class: "notice waits" }, h("ul", {}, notes.map((line) => h("li", {}, coded(line))))),
+        grants.length > 0 && h("div", { class: "notice" }, h("h3", {}, "What this gives it, for this launch"), drawGrants(grants)),
+      ].filter(Boolean));
+      drawRuns();
     } catch (e) {
-      if (mine === turn) gets.replaceChildren(unread(e.message));
+      if (mine !== turn) return;
+      refused = false;
+      comes.replaceChildren();
+      gets.replaceChildren(unread(e.message));
+      drawRuns();
     }
   };
-  const pick = (name) => { choose(name); drawWhat(); drawLine(); drawGets(); };
+  const pick = (name) => { choose(name); drawWhat(); drawLine(); drawLearn(); drawGets(); };
+  let typing;
+  const clears = h("div", { class: "row whole" }, h("button", { class: "button", type: "button", onclick: () => { wanted.once = {}; drawAllOnce(); drawRuns(); drawGets(); $("input, select", once).focus(); } }, "Clear all of it"));
+  const change = (flag, value) => {
+    wanted.once[flag] = value;
+    clears.hidden = !onceFlags().length;
+    drawRuns();
+    clearTimeout(typing);
+    typing = setTimeout(drawGets, 300);
+  };
+  const drawOnce = ({ flag, label, help, placeholder, of, many, text }) => {
+    const id = freshId();
+    const held = wanted.once[flag];
+    const field = of && catalogue.types[of[0]].fields.find(({ key }) => key === of[1]);
+    const input = many
+      ? wordList({ label, help, placeholder, ordered: false }, id, () => wanted.once[flag], (list) => change(flag, list))
+      : field
+        ? h("select", { id, onchange: (e) => change(flag, e.target.value) },
+          [["", "As the settings say"], ...(field.options?.map((option) => [option.value, option.label]) ?? [["true", "On"], ["false", "Off"]])]
+            .map(([value, says]) => h("option", { value, selected: value === (held ?? "") }, says)))
+        : h(text ? "textarea" : "input", { id, class: "mono", spellcheck: "false", rows: text ? 4 : null, placeholder, value: held ?? "", "aria-describedby": help ? `${id}-help` : null, oninput: (e) => change(flag, e.target.value.trim()) });
+    return h("div", { class: `field${text ? " whole" : ""}` }, h("div", { class: "field-head" }, h("label", { for: id }, label)), input, help && h("p", { class: "hint", id: `${id}-help` }, help));
+  };
+  const once = h("div", { class: "fields duo" });
+  const record = h("div", { class: "field" });
+  const drawRecord = () => {
+    record.replaceChildren(
+      h("label", { class: "switch" }, h("input", { type: "checkbox", role: "switch", checked: records(), disabled: Boolean(learns()), onchange: (e) => { wanted.observe = e.target.checked; drawRuns(); } }), "Record the programs it starts and the project files it writes"),
+      h("p", { class: "hint" }, learns() ? "Not while it learns what the app needs: it keeps the rules that come of it instead." : "They show under its activity, but for a program too short to be seen. It cannot be turned on once the session runs."));
+  };
+  const drawAllOnce = () => {
+    clears.hidden = !onceFlags().length;
+    once.replaceChildren(...ONCE.map(drawOnce), clears);
+  };
+  const learn = h("div", {});
+  const drawLearn = () => {
+    const pickOf = (name, label, choices) => {
+      const id = freshId();
+      return h("div", { class: "field" }, h("div", { class: "field-head" }, h("label", { for: id }, label)),
+        h("select", { id, onchange: (e) => { wanted.learn[name] = e.target.value; drawLearn(); drawRuns(); $(`[data-learns="${name}"]`, learn)?.focus(); }, "data-learns": name },
+          choices.map(([value, says]) => h("option", { value, selected: value === wanted.learn[name] }, says))));
+    };
+    drawRecord();
+    const open = $("details", learn)?.open || Boolean(learns());
+    learn.replaceChildren(wanted.app === undefined || !wanted.terminal ? "" : h("details", { class: "more", open },
+      h("summary", {}, "Learn what this app needs"),
+      h("p", { class: "help" }, "It runs with the settings it has, and nothing more is opened. Once it ends, its terminal shows the rules that come of what it did."),
+      h("div", { class: "fields duo" },
+        Object.entries(LEARNT).map(([what, { label, widths }]) => unlearnt[what]
+          ? h("div", { class: "field" }, h("div", { class: "field-head" }, h("span", { class: "name" }, label)), h("p", { class: "help" }, unlearnt[what]))
+          : pickOf(what, label, [["", "Not learned"], ...Object.entries(widths)])),
+        learns() && pickOf("keep", "The rules", Object.entries(KEPT).map(([value, [says]]) => [value, says])),
+        learns()?.proc && wanted.learn.keep !== "nowhere" && h("p", { class: "hint whole" }, "Rules for programs decide only when the app asks before a new one runs: they are added with that setting."))));
+  };
   const drawWhat = () => {
     const held = apps.find(({ name }) => name === wanted.app);
     const kind = (label, on, name) => h("button", { type: "button", "aria-pressed": String(on), onclick: () => { pick(name); $(`[aria-pressed="true"]`, what).focus(); } }, label);
@@ -2706,7 +2862,7 @@ async function drawStartForm() {
     go.disabled = true;
     failed.replaceChildren();
     try {
-      const { id, terminal } = await call("start", { project, app: wanted.app ?? null, words, observe: wanted.observe, terminal: wanted.terminal ? SIZE : null });
+      const { id, terminal } = await call("start", { project, app: wanted.app ?? null, words, observe: records(), terminal: wanted.terminal ? SIZE : null, once: onceFlags(), learn: learns() });
       if (terminal) { location.hash = `#/terminal/${terminal}`; return listen(); }
       begun = id;
       await drawPage();
@@ -2716,7 +2872,7 @@ async function drawStartForm() {
     }
   };
   const drawWhere = () => {
-    const place = (label, on) => h("button", { type: "button", "aria-pressed": String(wanted.terminal === on), onclick: () => { wanted.terminal = on; drawWhere(); drawLine(); $(`[aria-pressed="true"]`, where).focus(); } }, label);
+    const place = (label, on) => h("button", { type: "button", "aria-pressed": String(wanted.terminal === on), onclick: () => { wanted.terminal = on; drawWhere(); drawLine(); drawLearn(); $(`[aria-pressed="true"]`, where).focus(); } }, label);
     where.replaceChildren(
       h("div", { class: "segments", role: "group", "aria-label": "Where to run it" }, place("In a terminal here", true), place("In the background", false)),
       h("p", { class: "hint" }, wanted.terminal
@@ -2726,6 +2882,8 @@ async function drawStartForm() {
   if (apps.length) drawWhat();
   drawWhere();
   drawLine();
+  drawLearn();
+  drawAllOnce();
   drawGets();
   return [
     h("h1", {}, "Start a session"),
@@ -2736,9 +2894,13 @@ async function drawStartForm() {
     h("form", { onsubmit: submit },
       h("div", { class: "fields" },
         apps.length > 0 && what, where, line,
-        h("div", { class: "field" },
-          h("label", { class: "switch" }, h("input", { type: "checkbox", role: "switch", checked: wanted.observe, onchange: (e) => { wanted.observe = e.target.checked; drawRuns(); } }), "Record the programs it starts and the project files it writes"),
-          h("p", { class: "hint" }, "They show under its activity, but for a program too short to be seen. It cannot be turned on once the session runs."))),
+        record,
+        h("div", {},
+          h("details", { class: "more", open: onceFlags().length > 0 },
+            h("summary", {}, "Change something for this launch only"),
+            h("p", { class: "help" }, "It is laid over the settings, and nothing is saved."),
+            once),
+          learn, comes)),
       h("div", { class: "row section-title" }, go),
       failed),
     gets,
