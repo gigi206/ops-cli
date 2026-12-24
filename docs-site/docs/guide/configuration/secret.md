@@ -78,7 +78,7 @@ host ``) and in the `sbx config show --json` view, so the two spellings meet the
 
 | Field | Meaning |
 |---|---|
-| `name` | a logical name for the inventory, defaulting to the section key (the destination host): `1-64` characters of letters, digits, `_`, `-`, `.`; empty means omit it |
+| `name` | a logical name for the inventory, defaulting to the destination host: `1-64` characters of letters, digits, `_`, `-`, `.`. An empty one is a fault that costs the entry: leave the field out instead |
 | `description` | one line saying what the credential is for, printed beside the name; control characters and the characters that reorder a line become spaces, and it is capped at 200 characters, never refused |
 | `kind` | the broker kind; defaults to the only kind today, `"http-header"` |
 | `key` | a **terse** source name, expanded through `[secret.defaults]` (optionally pinned `key@resolver`) |
@@ -325,7 +325,7 @@ app profile (below) to narrow that to one tool.
 from   = "env://GH_TOKEN"
 header = "Authorization"
 type   = "bearer"
-by     = ["gh", "git"]
+by     = ["gh"]
 ```
 
 Without `by`, every program in the cage that reaches `api.github.com` receives the header: the
@@ -335,7 +335,9 @@ program is forwarded **without** the header, so it reaches the host unauthentica
 refused, and the tools that do not need the credential keep working. With `by_other = "deny"` it is
 refused instead, with a `403` whose `X-Sbx-Egress-Reason` is `by-mismatch`, so a program that was not
 meant to reach the host with the credential does not reach it at all; `sbx net logs` shows the
-refusal under that reason.
+refusal under that reason. The [contract](#what-the-agent-is-told) the cage reads lists the
+destination without the restriction, so a program that is not named may expect a credential it does
+not get.
 
 Each entry names a program one of three ways:
 
@@ -344,6 +346,11 @@ Each entry names a program one of three ways:
 | `"gh"` | an executable whose file name is `gh` |
 | `"/nix/store/…-gh-2.62.0/bin/gh"` | that exact executable path inside the cage |
 | `"sha256:<64 lowercase hex>"` | an executable with exactly that content |
+
+The program is the one that holds the connection, which is not always the command you typed: git
+speaks HTTPS through a helper, `git-remote-http`, so `"git"` never matches it, and a script is named
+after its interpreter (`node`, `python3.12`). Under `by_other = "deny"`, `sbx net logs` shows the
+refusal with the program that made it, which is the name to write.
 
 How the program is found: the supervisor, which can read the cage's processes, names whatever holds
 the other end of the connection. When that is the cage's own forwarder (the `socat` behind
@@ -396,8 +403,8 @@ is re-derived from what was declared, not from what the baseline posture cleared
 ## Viewing
 
 ```sh
-sbx config show           # "secrets: N injected host-side" (the value is never shown)
-sbx config show --details # each credential by destination host, source, whether it is optional, and `by`
+sbx config show           # each credential: destination, source, `optional`, `by` (an app's are counted)
+sbx config show --details # each app's credentials too (neither view shows a value)
 sbx test net <url>        # notes a declared injection for that host (by header/source)
 sbx secret check          # resolves each one, and says which do not (the value is never shown)
 ```
