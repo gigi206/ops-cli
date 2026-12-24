@@ -37,13 +37,16 @@
 //!
 //! Capability: the PulseAudio bus is **not** per-client isolated — a connected client can capture the
 //! microphone AND every `.monitor` source (record whatever is playing on the host), not only the
-//! microphone. That is why `audio = true` is trusted-only, like `gpu`/`dbus`.
+//! microphone. It may also ask the server to load a module, which both servers allow unless their
+//! configuration refuses it, and a module runs in the host's sound server: some listen on a port,
+//! connect to another machine or create a named pipe, outside the cage and its egress proxy. Nothing
+//! here filters the protocol, so the network posture does not bound what the socket reaches. That is
+//! why `audio = true` is trusted-only, like `gpu`/`dbus`.
 //!
-//! Unlike `dbus = true`, there is **no network-posture caveat**: audio has no
-//! filtering proxy to bypass — the whole bus is the documented grant — and the socket is bound
-//! directly by path (filesystem-scoped), so `network = "shared"` exposes nothing beyond what
-//! `audio = true` already grants (unlike an abstract-namespace D-Bus socket reachable around a proxy
-//! in the shared netns). Audio is therefore wired the same in every network posture.
+//! The wiring itself is the same in every network posture: the socket is bound directly by path
+//! (filesystem-scoped), so `network = "shared"` exposes no more of the server than `audio = true`
+//! already grants (unlike an abstract-namespace D-Bus socket reachable around a proxy in the shared
+//! netns).
 //!
 //! Best-effort throughout: a failed provision, or the absence of a host socket, degrades to a cage
 //! without audio (a warning), never a failed launch. The socket bind + `PULSE_SERVER` are firm

@@ -166,7 +166,9 @@ fields that open those are named for what they are, and the cost is written besi
   isolates input and screen capture the way GNOME's does. X11 is never offered, and
   [enforcement](enforcement#gui-exposure-is-wayland-only) says why.
 - [`audio = true`](../configuration/audio) opens the audio bus, which carries the
-  microphone and the monitor sources, not only playback.
+  microphone and the monitor sources, not only playback, and lets a client load
+  [modules](../configuration/audio#sound-server-modules) into the host's sound server, which
+  the cage's network posture does not cover.
 - [`dbus = true`](../configuration/dbus) gives the cage a private bus and portal; the host
   session bus and the login keyring stay out.
 - [`gpu = true`](../configuration/gpu) and [`[devices]`](../configuration/devices) expose

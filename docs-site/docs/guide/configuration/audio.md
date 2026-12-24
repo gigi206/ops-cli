@@ -112,6 +112,33 @@ posture is dropped, and a globally-declared app keeps its audio posture even und
 project (an agent runs *on* untrusted code without that code opening, or closing, the app's
 microphone access).
 
+### Sound server modules
+
+The same socket carries more than sound. A PulseAudio client may ask the server to **load a
+module**, and PipeWire and PulseAudio both allow it by default. A module runs in the host's sound
+server, outside the cage: some listen on a network port or connect to another machine
+(`module-native-protocol-tcp`, `module-simple-protocol-tcp`, `module-tunnel-sink`,
+`module-rtp-send`), others create a named pipe on the host (`module-pipe-sink`).
+
+**The cage's [`network`](network) posture does not cover them.** It governs the traffic of the
+cage, and a filtered or absent network beside `audio = true` says nothing of what the sound server
+is asked to do. `sbx` binds the socket and does not filter what is said over it, so grant `audio`
+to an app you would also let reach the network.
+
+A host where nothing loads modules on demand can refuse them, which closes this for every client of
+the socket. Under PipeWire:
+
+```
+# ~/.config/pipewire/pipewire-pulse.conf.d/no-module-loading.conf
+pulse.properties = {
+    pulse.allow-module-loading = false
+}
+```
+
+followed by `systemctl --user restart pipewire-pulse`. Under PulseAudio the setting is
+`allow-module-loading = no` in `~/.config/pulse/daemon.conf`; its manual warns that features such as
+hot-plugging a device stop working with it.
+
 ## Per-app posture
 
 An `[app.<name>]` `audio = true`/`false` (or `audio` in an imported profile) sets the posture
@@ -148,8 +175,8 @@ sbx config show --app desktop --details  # plus the postures no layer set (folde
 
 ## Access, not new privilege
 
-`audio = true` binds the host audio socket; whether a process may capture is still governed by
-the host's audio server and the uid the cage runs as (same-uid): exactly as on the host. `sbx`
-grants visibility, not new privilege. The confidentiality point stands: it is a **capability**,
-exposing the microphone and all system audio to the cage, which is why it is off by default and
-trusted-only.
+`audio = true` binds the host audio socket; whether a process may capture, or load a module, is
+still governed by the host's audio server and the uid the cage runs as (same-uid): exactly as on the
+host. `sbx` grants access to the server, not a privilege your own programs lack. It remains a
+**capability** the cage did not have: the microphone, all system audio, and what the server does on a
+client's behalf outside the cage, which is why it is off by default and trusted-only.
