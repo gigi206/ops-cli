@@ -460,13 +460,17 @@ fn run_upgrade(
     for warning in &cfg.warnings {
         diag::warn_config(warning);
     }
-    // An app whose launch is refused is left out of the roll, whose groups skip it without a word:
-    // said here, or a roll of every app would report success over one it never touched. Under
+    // The groups that install in a home skip an app whose launch is refused, without a word: said
+    // here, or a roll of every app would report success over a home it never touched. Its pins are
+    // in the project's locks, resolved outside any cage of the app, and roll with them. Under
     // `--app` the selector check below refuses that app outright instead.
     if app_arg.is_none() {
         for (name, app) in &cfg.apps {
             for why in &app.refusals {
-                diag::warn_config(&format!("app `{name}` is left out of the roll: {why}"));
+                diag::warn_config(&format!(
+                    "app `{name}` is refused at launch, so the roll installs nothing in its home: \
+                     {why}"
+                ));
             }
         }
     }
@@ -534,7 +538,7 @@ fn run_upgrade(
     // close (below).
     let mut moved = Moved::default();
     if rolls(Part::NixChannel) {
-        let (roll, scope) = upgrade_nix_channel(&nix, &layout, &cwd, &cfg, only, mode, &pal);
+        let (roll, scope) = upgrade_nix_channel(&nix, &layout, &cwd, &cfg, what, only, mode, &pal);
         ok &= roll.ok;
         if roll.moved {
             moved.base = scope;
@@ -901,16 +905,20 @@ pub(crate) fn app_upgrade_cmd(args: &[OsString]) -> ExitCode {
     run_upgrade("app upgrade", "all", None, Some(name), mode)
 }
 
-/// Whether this app rides a `flake:` package the flake roll advances — whose paths a replaced pin
-/// repoints, and no others.
+/// Whether this app's cage holds a `flake:` package the flake roll advances — whose paths a replaced
+/// pin repoints, and no others. The project baseline's packages are in it too, the app's own folded
+/// over them by name, as in [`declares_mise_package`].
 ///
 /// Asked through [`sandbox::flake_packages`], which is the selection that roll itself makes, so an
 /// inline flake (which it does not resolve) and a withheld one can never be named here. A second
 /// reading of the same rule would be a second answer waiting to diverge from it.
 fn declares_a_flake_package(cfg: &config::Resolved, name: &str) -> bool {
-    cfg.apps
-        .get(name)
-        .is_some_and(|app| !sandbox::flake_packages(&app.packages).is_empty())
+    let Some(app) = cfg.apps.get(name) else {
+        return false;
+    };
+    let mut merged = cfg.clone();
+    merged.merge_app(app.clone());
+    !sandbox::flake_packages(&merged.packages).is_empty()
 }
 
 /// The launchable apps whose bundles carry an install step, named once and in a stable order.
@@ -1124,11 +1132,15 @@ impl Moved {
 /// the global channel — forcing a fresh resolution and rewriting that lock. Returns
 /// whether it succeeded and whether it replaced a locked revision; the base and `[packages]`
 /// download on the next launch.
+///
+/// `what` is the target the run was given: under `nix`, this channel is all of it.
+#[allow(clippy::too_many_arguments)]
 fn upgrade_nix_channel(
     nix: &Path,
     layout: &store::Layout,
     cwd: &Path,
     cfg: &config::Resolved,
+    what: &str,
     only: Option<&str>,
     mode: sandbox::RollMode,
     pal: &style::Palette,
@@ -1144,8 +1156,19 @@ fn upgrade_nix_channel(
     // builds this project's declared packages too, so it has to be on the pinned revision). The
     // target that came back is therefore the *project's*, and refreshing it would roll the whole
     // project under a flag that reads "only this app". Refuse instead, and say where the decision
-    // came from — read off the target, so this can never disagree with what was chosen.
+    // came from — read off the target, so this can never disagree with what was chosen. A run that
+    // asked for more than this channel has the rest of the app to roll, and it does: there the pin
+    // is a fact about the project to be told, not a failure.
     if only.is_some() && target.origin() == store::Origin::ProjectPin {
+        if what != "nix" {
+            diag::note(&format!(
+                "this project pins nixpkgs ({}), and an app inherits that pin, so its base \
+                 revision is the project's and stays where it is. `sbx upgrade nix` rolls it for \
+                 the whole project.",
+                target.source()
+            ));
+            return (Roll::CLEAN, None);
+        }
         diag::error(&format!(
             "sbx: upgrade: this project pins nixpkgs ({}), and an app inherits that pin — so \
              there is no app-only revision to roll here. Run `sbx upgrade nix` to roll the pin \
@@ -2476,6 +2499,24 @@ mod tests {
             !note.contains("plain-step"),
             "an app riding no flake holds no path into the pin that moved: {note}"
         );
+        // The baseline's packages are in every app's cage, so a pin of theirs reaches the app that
+        // declares none, unless the app has another package of that name.
+        let shared = |backend| pkg("shared", backend);
+        let of_flake = config::Backend::Flake("github:owner/shared#default".into());
+        let mut baseline = crate::testutil::resolved(vec![], vec![]);
+        baseline.packages = vec![shared(of_flake)];
+        baseline
+            .apps
+            .insert("plain-step".into(), with_step("plain", vec![]));
+        let own = vec![shared(config::Backend::Nix("hello".into()))];
+        baseline
+            .apps
+            .insert("own-step".into(), with_step("own", own));
+        let note = store_moved_note(&baseline, None, flake).expect("the baseline's flake moved");
+        assert!(
+            note.contains("plain-step") && !note.contains("own-step"),
+            "{note}"
+        );
 
         // The project's `nix:` tools are equipped in every cage, app or not.
         let tools = Moved {
@@ -3116,6 +3157,7 @@ mod tests {
             &layout,
             proj.path(),
             &cfg,
+            "nix",
             Some("demo-app"),
             sandbox::RollMode::Apply,
             &style::Palette::plain(),
@@ -3138,6 +3180,7 @@ mod tests {
             &layout,
             proj.path(),
             &unpinned,
+            "nix",
             Some("demo-app"),
             sandbox::RollMode::Apply,
             &style::Palette::plain(),
@@ -3196,6 +3239,7 @@ mod tests {
             &layout,
             data.path(),
             &cfg(&rev_a),
+            "nix",
             None,
             sandbox::RollMode::Apply,
             &plain,
@@ -3247,6 +3291,7 @@ mod tests {
             &layout,
             data.path(),
             &cfg(&rev_b),
+            "nix",
             None,
             sandbox::RollMode::Apply,
             &plain,
@@ -3919,6 +3964,7 @@ mod tests {
             &layout,
             data.path(),
             &cfg(&rev_a),
+            "nix",
             None,
             apply,
             &plain,
@@ -3939,6 +3985,7 @@ mod tests {
             &layout,
             data.path(),
             &cfg(&rev_b),
+            "nix",
             None,
             dry,
             &plain,

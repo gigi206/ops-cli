@@ -245,7 +245,9 @@ app's pin is never touched.
 
 An app name that selects no work is refused with the reason: unknown, unlaunchable,
 declaring nothing of its own, or not riding the channel you typed. None of them reports
-a clean roll of nothing.
+a clean roll of nothing. Without a name, a roll installs nothing in the home of an app whose
+launch is refused: a warning names the app and gives the reason, and the exit code answers for
+the rest. What the app's packages are pinned to is in the project's locks, and rolls with them.
 
 Naming one app also **forces** the install step, exactly as `sbx upgrade provision` does:
 a user who typed the name is asking for that app to be re-installed, not polled. Only an
@@ -283,7 +285,9 @@ outranks an app's own lock, because an app launch also builds the project's decl
 packages and those must come from the pinned revision. There is no app-only revision to
 roll there, and rolling the pin under a per-app flag would be project-wide work. Run
 `sbx upgrade nix` to roll the pin for the whole project, or launch the app from a
-directory that does not pin.
+directory that does not pin. `sbx upgrade --app <name>` and `sbx app upgrade <name>`, which
+ask for everything the app rides, say in a note that the pin stays and roll the rest, which is
+nothing for an app that has `nix:` packages alone.
 
 `sbx config show --app <name>` prints the revision that app is on, which is how you see
 whether it has drifted from the project's.

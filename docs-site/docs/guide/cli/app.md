@@ -196,7 +196,9 @@ reads the pool `sbx run` fills: see [The project's own mise tools](../housekeepi
 What the roll does **not** touch is everything that belongs to the project rather than to
 this app: the mise engine, the project's `nix:` tools, the
 [task tool pool](../tasks/execution#the-task-tool-pool), the project baseline's packages,
-and the [`distro`](../configuration/distro) image, which no app can declare.
+and the [`distro`](../configuration/distro) image, which no app can declare. The base revision
+is among them in a project that [pins `nixpkgs`](upgrade#an-apps-base-channel): the app inherits
+the pin, so the roll says that it stays and moves the rest of the app.
 
 It also **prunes nothing**. Dropping a lock entry that no layer declares any more is a
 statement about the project, and a roll narrowed to one app never makes one, so another
