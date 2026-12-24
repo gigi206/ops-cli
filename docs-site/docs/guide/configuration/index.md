@@ -247,8 +247,10 @@ sbx app run review        # launch the agent with its own posture
 - [`sbx config show`](../cli/config): the resolved, trust-gated view.
 - [`sbx config check`](../cli/config#sbx-config-check): whether a launch would refuse the
   configuration, as an exit code for a script or a CI job.
-- [`sbx config set`/`unset`/`get`](../cli/config): a single scalar key.
-- [`sbx config edit`](../cli/config): open the file for array/table fields.
+- [`sbx config set`/`unset`/`get`](../cli/config): one key, a whole list included when it is
+  written as a TOML array.
+- [`sbx config add`/`rm`](../cli/config): one entry of a list.
+- [`sbx config edit`](../cli/config): open the file in your editor.
 - [`sbx config path`](../cli/config): where the files are.
 
 Editing a trusted project file re-arms its [trust gate](../concepts/trust), and a launch

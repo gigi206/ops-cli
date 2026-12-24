@@ -151,13 +151,16 @@ names.
 
 ## Editing binds
 
-`binds` is an array of strings and tables, so it is edited with
-[`sbx config edit`](../cli/config), not `sbx config set` (which handles single
-scalar values):
+[`sbx config`](../cli/config) adds a read-only entry and takes one out by its path. A read-write
+entry is a table, which `add` does not write: pass the whole list to `sbx config set`, or open the
+file:
 
 ```sh
-sbx config edit          # add/remove bind entries
-sbx config edit --trust  # then review what it grants and re-trust
+sbx config add binds /opt/data                                # a read-only entry
+sbx config rm binds /opt/data
+sbx config set binds '[{ path = "/data", mode = "rw" }]'      # the whole list
+sbx config edit                                               # in your editor
+sbx config edit --trust                                       # then review what it grants and re-trust
 ```
 
 ## Layering with the structural mounts
