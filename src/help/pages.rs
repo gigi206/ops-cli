@@ -98,15 +98,16 @@ pub(super) const PAGES: &[Page] = &[
             ),
             (
                 "--observe",
-                "stream a `[sbx:exec]` feed of the processes the command spawns, on stderr — \
-                 sampled, so a command shorter than a poll tick may not appear (non-interactive \
-                 runs under a non-enforcing `[proc]` mode only; watch anything else with `sbx proc \
-                 logs`/`sbx proc live`)",
+                "record what the command does: its processes (`sbx proc logs`) and its file writes in \
+                 the project (`sbx fs logs`). A non-interactive run under a non-enforcing `[proc]` \
+                 mode also streams the processes on stderr, as `[sbx:exec]` lines. Such a mode \
+                 samples them, so a command shorter than a poll tick may not appear",
             ),
             (
                 "--config <toml|@file>",
                 "one-shot config override: inline TOML (or @file) shaped like an sbx.toml, setting \
-                 any field; repeatable, later wins",
+                 almost any field (a declaration such as `distro` or `[task]` is ignored with a \
+                 notice); repeatable, later wins",
             ),
             (
                 "--env KEY=VALUE",
@@ -182,11 +183,13 @@ pub(super) const PAGES: &[Page] = &[
             host filesystem are absent — confidentiality by absence); on a pipe, a\n\
             non-interactive shell reading its script from stdin. An interactive command (a real\n\
             terminal on stdin, not `--detach`) runs under a private controlling terminal too, so\n\
-            a TUI gets job control; a non-tty or detached launch keeps inherited stdio. No other\n\
-            descriptor sbx was started with reaches the cage: it closes them before the launch.\n\n\
-            One-shot overrides let you change any configuration field for a single launch without\n\
-            editing a file. The whole-schema `--config` takes inline TOML (or `@<file>`) shaped\n\
-            exactly like an `sbx.toml`, so it can set any field; the typed flags\n\
+            a TUI gets job control; a non-tty launch keeps inherited stdio, and a detached one reads\n\
+            nothing, writes to its session's log (`sbx session logs`) and exits 0 once the session\n\
+            has started. No other descriptor sbx was started with reaches the cage: it closes them\n\
+            before the launch.\n\n\
+            One-shot overrides change the configuration for a single launch without editing a file.\n\
+            The whole-schema `--config` takes inline TOML (or `@<file>`) shaped exactly like an\n\
+            `sbx.toml`, so it can set almost any field; the typed flags\n\
             `--env`/`--net`/`--gui`/`--proc`/`--notify`/`--nixpkgs`/`--bind`/`--forward`/`--limit`/\n\
             `--package`/`--seccomp`/`--device`/`--gpu`/`--audio`/`--dbus` are ergonomic shorthands\n\
             for one field\n\
@@ -275,10 +278,10 @@ pub(super) const PAGES: &[Page] = &[
             ),
             (
                 "--observe",
-                "stream a `[sbx:exec]` feed of the processes the app spawns, on stderr — sampled, \
-                 so a command shorter than a poll tick may not appear (non-interactive runs under a \
-                 non-enforcing `[proc]` mode only; watch anything else with `sbx proc logs`/`sbx \
-                 proc live`)",
+                "record what the app does: its processes (`sbx proc logs`) and its file writes in the \
+                 project (`sbx fs logs`). A non-interactive run under a non-enforcing `[proc]` mode \
+                 also streams the processes on stderr, as `[sbx:exec]` lines. Such a mode samples \
+                 them, so a command shorter than a poll tick may not appear",
             ),
             (
                 "--net-learn[=domain|path|exact]",
