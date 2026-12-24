@@ -25,6 +25,7 @@ A project's base userland and tools are pinned by **locks** in the data director
 - `<data>/projects/<id>/appimage-packages.lock`, pinned `appimage:` packages (declared source → content hash, plus the resolved download URL for an `appimage:resolve` package).
 - `<data>/projects/<id>/tarball-packages.lock`, pinned `tarball:` packages (declared source → content hash, plus the resolved download URL for a `tarball:resolve` package).
 - `<data>/projects/<id>/binary-packages.lock`, pinned `binary:` packages (declared source → content hash, plus the resolved download URL for a `binary:resolve` package).
+- `<data>/distro.lock` or `<data>/projects/<id>/distro.lock`: the digest of the [`distro`](../configuration/distro) image declared globally or by the project.
 
 A launch reads these locks; it does not re-resolve. So updating the `sbx` binary leaves
 your versions exactly where they were. `sbx upgrade` is the one place that rewrites a
