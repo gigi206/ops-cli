@@ -119,6 +119,10 @@ impl Stage {
         self.browser.until(
             "sbx.screen().includes('ready') && (sbx.size().rows !== 30 || sbx.size().columns !== 100)",
         );
+        // Once more when its font has come, whose characters are of another width.
+        self.browser
+            .tells("document.fonts.ready.then(() => new Promise((then) => setTimeout(then, 200)))");
+        self.browser.settles();
     }
 
     /// Wait until the terminal reads `text`, whatever rows it is on.
@@ -531,6 +535,16 @@ fn a_terminal_takes_the_whole_window_and_gives_it_back() {
         "sbx.size().columns > {} && sbx.size().rows > {}",
         before["columns"], before["rows"]
     );
+    // It holds more characters when they are smaller, though its box is the same.
+    let sized =
+        |size: &str| format!("document.querySelector('.terminal').style.fontSize = '{size}'");
+    stage.browser.tells(&sized("0.6rem"));
+    let more = format!("sbx.size().columns > {} * 1.2", before["columns"]);
+    stage.browser.until(&more);
+    stage.browser.tells(&sized(""));
+    let same = format!("sbx.size().columns === {}", before["columns"]);
+    stage.browser.until(&same);
+
     stage.browser.presses("Full screen");
     stage.browser.until(&wider);
     stage.browser.until(
@@ -541,7 +555,6 @@ fn a_terminal_takes_the_whole_window_and_gives_it_back() {
     stage.browser.press("Escape");
     stage.reads("ready ^[");
     stage.browser.press("Ctrl+Shift+F");
-    let same = format!("sbx.size().columns === {}", before["columns"]);
     stage.browser.until(&same);
 
     // A page that is not a terminal has its top and its menu.

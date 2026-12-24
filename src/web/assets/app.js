@@ -2585,7 +2585,10 @@ function drawTerminal() {
     await call("fit", { id, columns, rows }).catch(() => { fitted = ""; });
   };
   let resizing;
-  new ResizeObserver(() => { clearTimeout(resizing); resizing = setTimeout(() => { if (box.isConnected) { fit(); if (!away) toEnd(); } }, 60); }).observe(box);
+  const resized = new ResizeObserver(() => { clearTimeout(resizing); resizing = setTimeout(() => { if (box.isConnected) { fit(); if (!away) toEnd(); } }, 60); });
+  resized.observe(box);
+  // The width of a character changes without the box, when its font comes or is made larger.
+  resized.observe(probe);
 
   // ---- the last line stays in view until the person scrolls up from it
   let away = false;
