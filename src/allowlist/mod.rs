@@ -1337,6 +1337,19 @@ pub(crate) const DEFAULT_MAX_CONNECTIONS: usize = 512;
 /// [`DEFAULT_DNS_CACHE_TTL`]: the proxy enforces it, `sbx config show --details` reports it.
 pub(crate) const DEFAULT_BODY_MAX: u64 = 64 * 1024 * 1024;
 
+/// A setting of one policy that opens, keeps or silences more than another's did
+/// ([`EgressPolicy::settings_opened_from`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpenedSetting {
+    /// The setting as its `[network]` key and the value it now has.
+    pub(crate) what: String,
+    /// Whether it lets a credential travel further or the cage hold more of the host, rather than
+    /// change what is kept, shown or trusted.
+    pub(crate) widens: bool,
+    /// What it means for whoever approves it.
+    pub(crate) why: &'static str,
+}
+
 /// A destination reserved for named programs (`[network.reserve]`): a request to it is refused
 /// unless the program holding the connection is one `by` names. The rule is also among the
 /// policy's `allow` rules, so the reservation opens the destination to those programs; it never
@@ -1685,6 +1698,118 @@ impl EgressPolicy {
             );
         }
         dropped
+    }
+
+    /// The settings of `self` that open, keep or silence more than those of `before` did, for the
+    /// review of an approval: what a reader is asked to grant beside the posture, its rules and its
+    /// reservations, which the review names itself.
+    ///
+    /// Compared by the value in effect: a ceiling written at the built-in one raises nothing. One
+    /// moved the other way is no grant. A setting that changes how a permitted request is carried,
+    /// and neither where it goes nor what is seen of it, is none either way.
+    ///
+    /// The destructure is exhaustive for the reason that of [`Self::settings_dropped_from`] is: a
+    /// new setting fails to compile here until it is classed.
+    pub(crate) fn settings_opened_from(&self, before: &Self) -> Vec<OpenedSetting> {
+        use crate::sandbox::control::CaptureLevel;
+        let Self {
+            allow: _,
+            deny: _,
+            default_action: _,
+            reserved: _,
+            http2: _,
+            dns_cache_ttl: _,
+            pool: _,
+            idle_timeout: _,
+            ask_timeout: _,
+            mute,
+            max_connections,
+            body_max,
+            ca_roots,
+            capture,
+            capture_body_kb: _,
+            websocket_secret,
+            suppress_ask_notice,
+            shared_credential: _,
+        } = self;
+        let mut opened = Vec::new();
+        let mut say = |what: String, widens: bool, why: &'static str| {
+            opened.push(OpenedSetting { what, widens, why });
+        };
+        // A group is a set of hosts a credential travels between, so one a group of `before` holds
+        // whole opens nothing, however the two are written.
+        let held = |group: &[String]| {
+            before.shared_credential().iter().any(|had| {
+                let in_it = |host: &String| had.iter().any(|h| shared_credential_covers(h, host));
+                group.iter().all(in_it)
+            })
+        };
+        for group in self.shared_credential().iter().filter(|g| !held(g)) {
+            say(
+                format!("shared_credential {}", group.join(", ")),
+                true,
+                "a credential the cage signs in for on one of them travels to the others",
+            );
+        }
+        if *websocket_secret == WebsocketSecret::Warn
+            && before.websocket_secret == WebsocketSecret::Block
+        {
+            say(
+                "websocket_secret = \"warn\"".into(),
+                true,
+                "a credential seen leaving through a WebSocket no longer closes it",
+            );
+        }
+        let connections = |max: Option<usize>| max.unwrap_or(DEFAULT_MAX_CONNECTIONS);
+        if connections(*max_connections) > connections(before.max_connections) {
+            say(
+                format!("max_connections = {}", connections(*max_connections)),
+                true,
+                "the cage can hold more of your machine's threads",
+            );
+        }
+        let body = |max: Option<u64>| max.unwrap_or(DEFAULT_BODY_MAX);
+        if body(*body_max) > body(before.body_max) {
+            say(
+                format!("body_max_mb = {}", body(*body_max) / (1024 * 1024)),
+                true,
+                "the cage can hold more of your machine's memory",
+            );
+        }
+        let rank = |level: CaptureLevel| match level {
+            CaptureLevel::Off => 0,
+            CaptureLevel::Headers => 1,
+            CaptureLevel::Bodies => 2,
+        };
+        let kept = "more of each exchange is kept for `sbx net logs`";
+        if rank(*capture) > rank(before.capture) {
+            say(format!("capture = \"{}\"", capture.as_str()), false, kept);
+        } else if capture.captures_bodies() && self.capture_body_kb() > before.capture_body_kb() {
+            let what = format!("capture_max_kb = {}", self.capture_body_kb());
+            say(what, false, kept);
+        }
+        for rule in mute.iter().filter(|rule| !before.mute.contains(rule)) {
+            let why = "its refusals are left out of `sbx net logs`";
+            say(format!("mute {rule}"), false, why);
+        }
+        if *ca_roots && !before.ca_roots {
+            say(
+                "ca_roots = true".into(),
+                false,
+                "the cage trusts the public certificate authorities",
+            );
+        }
+        if *suppress_ask_notice
+            && !before.suppress_ask_notice
+            && self.default_action == DefaultAction::Ask
+        {
+            say(
+                "ask_notice = false".into(),
+                false,
+                "a request that waits for your answer is not announced",
+            );
+        }
+        opened
     }
 
     /// Attach the log-suppression (`mute`) rules, returning the policy (builder style). A denied

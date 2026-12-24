@@ -90,9 +90,13 @@ unfiltered host network, a syscall back, an ssh key. One marked `!` opens a name
 whose cost is written beside it: a filtered network where there was none, a wildcard, a
 raw `tcp://` splice, cleartext `http://`, a private address, a port a database or cache
 listens on, a lifted `deny`, a content scan that reads less of each file, a changed or removed
-limit, a display, a device, or an `env` name
+limit, a display, a device, an app whose home every project now shares, or an `env` name
 [reserved](../configuration/env#the-reserved-names) for what it can load or run. Any other
-`env` name is listed unmarked, and the value of either is left to the diff. An unmarked line
+`env` name is listed unmarked, and the value of either is left to the diff. A `[network]`
+setting is marked `!` when it lets a credential travel further (a `shared_credential` group, a
+`websocket_secret` back to `warn`) or the cage hold more of your machine (a raised
+`max_connections` or `body_max_mb`), and listed unmarked when it keeps, silences or trusts more
+(`capture`, `mute`, `ca_roots`, `ask_notice`). An unmarked line
 is a grant with no shape that calls for more. A grant that only one app receives is named under that app. The marks are
 heuristics over what is granted, not a verdict: none of them refuses anything.
 

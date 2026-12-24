@@ -184,23 +184,16 @@ pub(crate) fn grants(before: &Resolved, after: &Resolved) -> Vec<Grant> {
     let baseline: BTreeSet<(&'static str, String)> =
         out.iter().map(|g| (g.field, g.what.clone())).collect();
     for (name, app) in &after.apps {
+        let old = before.apps.get(name);
         let mut was = before.clone();
-        if let Some(old) = before.apps.get(name) {
+        if let Some(old) = old {
             was.merge_app(old.clone());
         }
         let mut now = after.clone();
         now.merge_app(app.clone());
         let mut own = Vec::new();
         delta(&was, &now, Some(name), &mut own);
-        if before.apps.get(name).is_none_or(|old| old.cmd != app.cmd) && !app.cmd.is_empty() {
-            own.push(grant(
-                Some(name),
-                "cmd",
-                app.cmd.join(" "),
-                Risk::Info,
-                "the command the app runs",
-            ));
-        }
+        app_grants(name, old, app, &mut own);
         out.extend(
             own.into_iter()
                 .filter(|g| !baseline.contains(&(g.field, g.what.clone()))),
@@ -208,6 +201,91 @@ pub(crate) fn grants(before: &Resolved, after: &Resolved) -> Vec<Grant> {
     }
     sort_grants(&mut out);
     out
+}
+
+/// The grants of `app` over `old`, the app of that name before it, that folding it onto the
+/// baseline does not carry: the command, what is appended to it, and where its home is keyed.
+///
+/// The destructuring is exhaustive for the reason [`delta`]'s is. A field named `_` is one
+/// [`Resolved::merge_app`] folds, so [`delta`] compares it, or grants nothing: a provenance, a note,
+/// a refusal, or what the fold reads and does not keep.
+fn app_grants(
+    name: &String,
+    old: Option<&super::ResolvedApp>,
+    app: &super::ResolvedApp,
+    out: &mut Vec<Grant>,
+) {
+    let super::ResolvedApp {
+        cmd,
+        contract,
+        home_scope,
+        provisions: _,
+        env: _,
+        binds: _,
+        bind_sources: _,
+        packages: _,
+        accepts_fresh_releases: _,
+        open: _,
+        service: _,
+        network: _,
+        proc: _,
+        notify: _,
+        gui: _,
+        gpu: _,
+        allow_insecure_http: _,
+        audio: _,
+        dbus: _,
+        limits: _,
+        seccomp: _,
+        devices: _,
+        ssh_agent: _,
+        ssh_agent_confirm: _,
+        fs: _,
+        forward: _,
+        secrets: _,
+        tasks: _,
+        default_methods: _,
+        cmd_origin: _,
+        network_origin: _,
+        proc_origin: _,
+        notify_origin: _,
+        gui_origin: _,
+        gpu_origin: _,
+        allow_insecure_http_origin: _,
+        audio_origin: _,
+        dbus_origin: _,
+        limits_origin: _,
+        forward_origin: _,
+        seccomp_origin: _,
+        devices_origin: _,
+        fs_origin: _,
+        ssh_agent_origin: _,
+        home_scope_origin: _,
+        warnings: _,
+        left_out: _,
+        refusals: _,
+    } = app;
+    let mut push = |field, what, risk, why| out.push(grant(Some(name), field, what, risk, why));
+    if old.is_none_or(|old| old.cmd != *cmd) && !cmd.is_empty() {
+        let why = "the command the app runs";
+        push("cmd", cmd.join(" "), Risk::Info, why);
+    }
+    if let Some(contract) = contract
+        && old.is_none_or(|old| old.contract.as_ref() != Some(contract))
+    {
+        let why = "added to the command the app runs";
+        push("contract", contract.appended(), Risk::Info, why);
+    }
+    // An app the approval declares has no home of its own to open.
+    let shared = super::AppHomeScope::Global;
+    if *home_scope == shared && old.is_some_and(|old| old.home_scope != shared) {
+        push(
+            "home_scope",
+            "global".into(),
+            Risk::Notable,
+            "the home every project's launch of the app writes to",
+        );
+    }
 }
 
 /// A [`Grant`] built from its parts, the app borrowed as [`delta`] holds it.
@@ -247,7 +325,7 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
         plugin,
         open,
         service,
-        provisions: _,
+        provisions,
         nixpkgs_global: _,
         mise_engine: _,
         nixpkgs_project,
@@ -418,6 +496,16 @@ fn delta(before: &Resolved, after: &Resolved, app: Option<&String>, out: &mut Ve
                 name.clone(),
                 Risk::Notable,
                 "runs at every launch",
+            );
+        }
+    }
+    for step in provisions {
+        if !before.provisions.contains(step) {
+            push(
+                "provision",
+                format!("{} ({})", step.argv.join(" "), step.bundle),
+                Risk::Info,
+                "an install step of that bundle, run in the cage before the app",
             );
         }
     }
@@ -803,6 +891,15 @@ fn policy_grants(
         }
         let (risk, why) = rule_traits(rule, Some(after), secrets);
         push("network", format!("allow {rule}"), risk, &why.join(", "));
+    }
+    let none = EgressPolicy::default();
+    for setting in after.settings_opened_from(before.unwrap_or(&none)) {
+        let risk = if setting.widens {
+            Risk::Notable
+        } else {
+            Risk::Info
+        };
+        push("network", setting.what, risk, setting.why);
     }
     if let Some(before) = before {
         for rule in before.deny_rules() {
@@ -1657,6 +1754,129 @@ mod tests {
             wrong.push("a host nothing reaches reports a grant".to_string());
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A setting of `[network]` that opens, keeps or silences more is a grant, over a network that
+    /// had it otherwise, over none at all and in the app that sets it. The same change the other
+    /// way is not, nor is a value written at the built-in one.
+    #[test]
+    fn a_network_setting_that_opens_more_is_a_grant() {
+        let table = |lines: &str| format!("[network]\nmode = \"ask\"\n{lines}");
+        let group = "shared_credential = [[\"*.a.test\", \"b.test\"]]\n";
+        for (narrow, wide, what, risk) in [
+            (
+                "",
+                group,
+                "shared_credential *.a.test, b.test",
+                Risk::Notable,
+            ),
+            (
+                "websocket_secret = \"block\"\n",
+                "",
+                "websocket_secret = \"warn\"",
+                Risk::Notable,
+            ),
+            (
+                "",
+                "max_connections = 1024\n",
+                "max_connections = 1024",
+                Risk::Notable,
+            ),
+            ("body_max_mb = 1\n", "", "body_max_mb = 64", Risk::Notable),
+            (
+                "",
+                "capture = \"headers\"\n",
+                "capture = \"headers\"",
+                Risk::Info,
+            ),
+            (
+                "capture = \"bodies\"\n",
+                "capture = \"bodies\"\ncapture_max_kb = 64\n",
+                "capture_max_kb = 64",
+                Risk::Info,
+            ),
+            (
+                "",
+                "mute = [\"c.test\"]\n",
+                "mute https://c.test",
+                Risk::Info,
+            ),
+            ("ca_roots = false\n", "", "ca_roots = true", Risk::Info),
+            ("", "ask_notice = false\n", "ask_notice = false", Risk::Info),
+        ] {
+            let (narrow, wide) = (table(narrow), table(wide));
+            assert_eq!(seen(&over(&narrow, &wide)), [("network", what, risk)]);
+            assert_eq!(over(&wide, &narrow), [], "{what}");
+            let app = |network: &str| {
+                let network = network.replace("[network]", "[app.demo.network]");
+                format!("network = \"none\"\n[app.demo]\ncmd = [\"bash\"]\n{network}")
+            };
+            let of_app = over(&app(&narrow), &app(&wide));
+            assert_eq!(seen(&of_app), [("network", what, risk)]);
+            assert_eq!(of_app[0].app.as_deref(), Some("demo"));
+        }
+        // Over no network at all, the settings compared are those a network has unset.
+        let none = "network = \"none\"\n";
+        let mode = ("network", "mode = ask", Risk::Notable);
+        assert_eq!(seen(&over(none, &table(""))), [mode]);
+        let of_group = (
+            "network",
+            "shared_credential *.a.test, b.test",
+            Risk::Notable,
+        );
+        assert_eq!(seen(&over(none, &table(group))), [mode, of_group]);
+        for written in [
+            "websocket_secret = \"warn\"\n",
+            "max_connections = 512\n",
+            "body_max_mb = 64\n",
+            "capture = \"off\"\n",
+            "ca_roots = true\n",
+            "ask_notice = true\n",
+            "pool = false\nhttp2 = [\"a.test\"]\nidle_timeout = \"5m\"\n",
+        ] {
+            assert_eq!(over(&table(""), &table(written)), [], "{written}");
+        }
+        let within = table("shared_credential = [[\"x.a.test\", \"b.test\"]]\n");
+        assert_eq!(over(&table(group), &within), []);
+    }
+
+    /// What an app launches with that folding it onto the baseline does not carry is a grant too: a
+    /// home shared by every project where each had its own, what is appended to the command, and an
+    /// install step a bundle brings. A new app has no home of its own to open.
+    #[test]
+    fn the_home_the_contract_and_the_install_steps_of_an_app_are_grants() {
+        let app = |lines: &str| format!("[app.demo]\ncmd = [\"bash\"]\n{lines}");
+        let apart = app("home_scope = \"project\"\n");
+        let home = [("home_scope", "global", Risk::Notable)];
+        assert_eq!(seen(&over(&apart, &app(""))), home);
+        assert_eq!(over(&app(""), &apart), []);
+        assert_eq!(seen(&over("", &app(""))), [("cmd", "bash", Risk::Info)]);
+
+        let told = app("contract = { arg = \"--note\" }\n");
+        let of_contract = over(&app(""), &told);
+        let [contract] = &of_contract[..] else {
+            panic!("{of_contract:?}");
+        };
+        assert_eq!((contract.field, contract.risk), ("contract", Risk::Info));
+        assert!(contract.what.starts_with("--note "), "{contract:?}");
+        assert_eq!(over(&told, &told), []);
+        assert_eq!(over(&told, &app("")), []);
+
+        let without = resolved(&app(""), TrustState::Trusted);
+        let mut with = without.clone();
+        let step = crate::config::BundleProvision {
+            bundle: "tools".into(),
+            argv: vec!["npm".into(), "ci".into()],
+        };
+        with.apps.get_mut("demo").unwrap().provisions.push(step);
+        let of_step = grants(&without, &with);
+        assert_eq!(
+            seen(&of_step),
+            [("provision", "npm ci (tools)", Risk::Info)]
+        );
+        assert_eq!(of_step[0].app.as_deref(), Some("demo"));
+        assert_eq!(grants(&with, &with), []);
+        assert_eq!(grants(&with, &without), []);
     }
 
     #[test]
