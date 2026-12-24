@@ -27,8 +27,9 @@ API_TOKEN = { from = "env://UPSTREAM_TOKEN", encode = "base64", description = "u
 ```
 
 `encode` is `raw` (default), `base64`, `url`, or `json-string`. The set is closed on purpose: each
-encoding registers the form it produces with the substituter, so a value can never reach the output
-in a spelling sbx does not recognise.
+encoding registers the form it produces with the substituter, so what sbx hands the command is
+recognised in the output, plain and encoded alike. A form the command produces itself
+[is not](output#what-substitution-does-and-does-not-promise).
 
 Sources are the ones the rest of the product speaks: `env://`, `file://`, `sops://file#key`, and any
 installed resolver plugin's scheme. They are resolved **per invocation**, never held for the session.

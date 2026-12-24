@@ -140,10 +140,13 @@ question: what a session running *now* is offering.
 
 Each session allows a bounded number of invocations (500). It is refused past that rather than
 degraded, because an exit-status oracle over a credential gets cheaper the more calls it can make.
+A call refused for its values, or because too many are live, has already taken one of the 500; one
+that names an undeclared operation has not.
 At most 4 detached invocations run at once, 8 live invocations in total (detached included):
 past that the call is refused. Detached results are kept for collection (32, oldest evicted).
-The runner polls every 20ms; `stop` waits 3s of grace, then the invocation reports
-`137` (`128 + SIGKILL`).
+The runner polls every 20ms, so a stopped command is killed at the next poll, with no grace of its
+own, and the invocation reports `137` (`128 + SIGKILL`). `stop` waits up to 3s for that to happen
+before it answers that the invocation is still finishing.
 The quota, and the 512-invocation log ring behind [`sbx task logs`](../cli/task#logs), are
 **fixed**: unlike the per-task [`timeout` and `max_output` ceilings](../configuration/task#section-defaults),
 they are not `[task.defaults]` knobs.
