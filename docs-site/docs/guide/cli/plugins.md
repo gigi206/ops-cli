@@ -223,6 +223,11 @@ installed, or a directory carrying no `plugin.toml`) leaves the others removed a
 makes the exit code non-zero, while an unsafe name is rejected before anything is
 removed at all.
 
+The [private state](../plugins/manifest) of a plugin declaring `state = true` goes with it, and
+`rm` says so: what the plugin kept there, a single-use refresh token for one, cannot be brought
+back. A plugin whose directory was deleted by hand still has its state under its name. An install
+under that name is refused rather than handed it, and `rm` finishes the removal.
+
 ### Resolve a scheme conflict
 
 Two plugins claiming one scheme disable **both**, and the scheme resolves to nothing:

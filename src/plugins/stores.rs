@@ -1276,39 +1276,17 @@ fn tomb_for(dir: &Path, name: &str, attempt: u32) -> PathBuf {
 /// no window in which `dest` is absent or half-built, and it is the only placement path, so it
 /// is fully testable. A filesystem that cannot exchange atomically is a hard, named failure —
 /// never a silent non-atomic dance that could tear a trusted cache.
-///
-/// It is issued through the raw `renameat2` syscall rather than a libc wrapper, because the
-/// wrapper is not exposed on every target this binary is built for (the syscall number is).
 fn swap_into_place(stage: &Path, dest: &Path) -> Result<(), String> {
-    use std::os::unix::ffi::OsStrExt;
-    let c_stage = std::ffi::CString::new(stage.as_os_str().as_bytes())
-        .map_err(|_| "the staging path contains a NUL byte".to_string())?;
-    let c_dest = std::ffi::CString::new(dest.as_os_str().as_bytes())
-        .map_err(|_| "the store path contains a NUL byte".to_string())?;
-    // SAFETY: the raw `renameat2` is given its documented argument list — two `AT_FDCWD`-relative
-    // paths and the `RENAME_EXCHANGE` flag. `c_stage` and `c_dest` are live NUL-terminated
-    // `CString`s that outlive the call, and the kernel only reads them.
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            c_stage.as_ptr(),
-            libc::AT_FDCWD,
-            c_dest.as_ptr(),
-            libc::RENAME_EXCHANGE,
-        )
-    };
-    if rc == 0 {
-        return Ok(());
-    }
-    let err = std::io::Error::last_os_error();
-    match err.raw_os_error() {
-        Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::ENOTSUP) => Err(format!(
-            "the data directory's filesystem does not support atomic store replacement \
-             (renameat2 RENAME_EXCHANGE): {err}"
-        )),
-        _ => Err(format!("could not replace the store cache: {err}")),
-    }
+    crate::plugins::exchange(stage, dest).map_err(|e| {
+        if crate::plugins::cannot_exchange(&e) {
+            format!(
+                "the data directory's filesystem does not support atomic store replacement \
+                 (renameat2 RENAME_EXCHANGE): {e}"
+            )
+        } else {
+            format!("could not replace the store cache: {e}")
+        }
+    })
 }
 
 /// How long a store clone may take before sbx stops waiting for it.

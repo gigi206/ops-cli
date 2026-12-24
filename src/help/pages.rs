@@ -3769,7 +3769,11 @@ pub(super) const PAGES: &[Page] = &[
         details: "Several names may be given in one call. Each plugin is removed independently —\n\
             one name failing (not installed, or a directory carrying no plugin.toml) leaves the\n\
             others removed and only makes the exit code non-zero — while an unsafe name is\n\
-            rejected before anything is removed.",
+            rejected before anything is removed.\n\
+            \n\
+            The private state of a plugin declaring `state = true` goes with it, and what it kept\n\
+            there, a single-use refresh token for one, cannot be brought back. A name whose tree is\n\
+            already gone is removed for what is left under it.",
     },
     Page {
         path: &["plugins", "upgrade"],

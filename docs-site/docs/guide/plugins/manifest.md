@@ -65,6 +65,7 @@ brokers     = []                   # broker plugins whose fenced socket replaces
   another plugin's, and nothing in the agent's cage ever sees any of them. A
   directory already at that location is used only if it is a real directory
   owned by you and closed to group and other; otherwise the plugin does not run.
+  An upgrade keeps it, and `sbx plugins rm` deletes it with the plugin.
 
   `allow_paths` is held to the other half of that: no entry may name sbx's own
   control plane, which is the data directory (the store caches, the installed

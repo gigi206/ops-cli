@@ -1950,6 +1950,14 @@ fn install_inner(
         ));
     }
     if dest.exists() && placement == Placement::Fresh {
+        // `plugins rm` refuses a directory with no manifest, so it is no way out of this one.
+        if !dest.join("plugin.toml").is_file() {
+            return Err(format!(
+                "{} carries no plugin.toml, so it is not an installed plugin and `sbx plugins rm` \
+                 refuses it — move it away by hand, then install again",
+                crate::diag::visible_path(&dest)
+            ));
+        }
         let held = origin::read(layout, &name);
         // The same source again is a re-install — what a user reaches for when a store's listing
         // has moved past the version they hold — so it earns the two-step way forward rather than
@@ -2093,115 +2101,188 @@ fn install_inner(
         }
     }
 
-    // A replacement moves the old tree aside first — `rename` cannot overwrite a non-empty
-    // directory — and keeps it until the new one is in place. If the swap fails, the old plugin is
-    // moved back: a failed upgrade must be a non-event, never the "removed, then failed to
-    // install" hole that doing this with `rm` + install leaves.
-    //
-    // The rename is also what tells a plugin removed since the caller compared it: one that is no
-    // longer there is not replaced, since placing it would install again what was just removed.
-    // Once the tree is aside it is this install's alone, so its record is read then: a plugin
-    // installed again from elsewhere since is not the build the caller decided to replace, and it
-    // is moved back untouched.
-    let displaced = match placement {
-        Placement::Fresh => None,
-        Placement::Replace(held) => {
-            let aside =
-                layout
-                    .data_dir()
-                    .join(format!(".plugin-old-{}-{}", std::process::id(), unique()));
-            if let Err(e) = std::fs::rename(&dest, &aside) {
-                tidy(&staging);
-                return Err(if e.kind() == std::io::ErrorKind::NotFound {
-                    format!(
-                        "plugin `{name}` was removed since it was compared with its store, so \
-                         nothing was placed"
-                    )
-                } else {
-                    format!("could not set the installed plugin aside: {e}")
-                });
+    // From here to the record, no other command places, replaces or removes a plugin: what is
+    // checked below is what is placed over.
+    let placed = hold(&plugins_dir).and_then(|_held| {
+        match placement {
+            Placement::Fresh => {
+                refuse_a_state_left_behind(layout, &name)?;
+                std::fs::rename(&stage, &dest).map_err(|e| {
+                    // A non-empty dest (ENOTEMPTY) means a plugin of that name appeared between
+                    // the check and the rename — refuse rather than overwrite.
+                    if dest.exists() {
+                        format!(
+                            "a plugin named `{name}` appeared concurrently — remove it first with \
+                             `sbx plugins rm {name}`"
+                        )
+                    } else {
+                        format!("could not place the plugin: {e}")
+                    }
+                })?;
             }
-            let now = origin::read(layout, &name);
-            if !now.same_store_build(held) {
-                tidy(&staging);
-                let back = std::fs::rename(&aside, &dest);
-                return Err(match back {
-                    Ok(()) => format!(
+            Placement::Replace(held) => {
+                // A plugin removed since the caller compared it is not replaced, since placing it
+                // would install again what was just removed; and one installed again from
+                // elsewhere since is not the build the caller decided to replace.
+                if std::fs::symlink_metadata(&dest).is_err() {
+                    return Err(removed_since(&name));
+                }
+                let now = origin::read(layout, &name);
+                if !now.same_store_build(held) {
+                    return Err(format!(
                         "plugin `{name}` changed since it was compared with its store (it is now \
                          installed from {}), so it is left as it is — run the upgrade again",
                         now.short()
-                    ),
-                    Err(why) => format!(
-                        "plugin `{name}` changed since it was compared with its store, and it \
-                         could not be put back ({why}) — {}",
-                        left_aside(&aside)
-                    ),
-                });
-            }
-            Some(aside)
-        }
-    };
-
-    match std::fs::rename(&stage, &dest) {
-        Ok(()) => {
-            // The staged tree has moved out, leaving its now empty parent, and the plugin it
-            // replaced is no longer needed.
-            tidy(&staging);
-            if let Some(aside) = &displaced {
-                tidy(aside);
-            }
-            // Record the provenance only once the plugin is in place: a record without a plugin
-            // would be inherited by a later install of that name, so a wrong origin is worse than
-            // no origin. A failure here does not fail the install — the plugin is installed and
-            // usable; only the listing loses a detail — but it is never silent. A first install
-            // then drops the record the name may still hold, which describes a plugin that is gone.
-            // A replacement keeps it: it names the store both builds came from, and without it the
-            // next upgrade would pass the plugin over.
-            //
-            // The digest is of the tree *as placed*, not of the source: the staged copy had its
-            // modes canonicalized, so only what was actually installed can later be compared
-            // against it. A tree that cannot be hashed leaves no digest rather than a wrong one.
-            let origin = origin.with_digest(catalogue::dir_digest_hex(&dest).ok());
-            if let Err(why) = origin::record(layout, &name, &origin) {
-                if placement == Placement::Fresh {
-                    origin::forget(layout, &name);
-                }
-                crate::diag::warn(&unrecorded(layout, &name, &why));
-            }
-            Ok(Installed {
-                name,
-                scheme: probe.scheme().map(str::to_string),
-                kind: probe.kind(),
-            })
-        }
-        Err(e) => {
-            tidy(&staging);
-            // Put the displaced plugin back before reporting: the caller asked for a newer tree,
-            // not for the loss of the one they had.
-            if let Some(aside) = &displaced {
-                if let Err(why) = std::fs::rename(aside, &dest) {
-                    return Err(format!(
-                        "could not place the new plugin ({e}), and the installed one could not be \
-                         restored ({why}) — {}",
-                        left_aside(aside)
                     ));
                 }
-                return Err(format!(
-                    "could not place the new plugin ({e}) — the installed one is untouched"
-                ));
-            }
-            // A non-empty dest (ENOTEMPTY) means a plugin of that name appeared between the check
-            // and the rename — refuse rather than overwrite.
-            if dest.exists() {
-                Err(format!(
-                    "a plugin named `{name}` appeared concurrently — remove it first with \
-                     `sbx plugins rm {name}`"
-                ))
-            } else {
-                Err(format!("could not place the plugin: {e}"))
+                replace_tree(layout, &name, &stage, &dest, exchange)?;
             }
         }
+        // Record the provenance only once the plugin is in place: a record without a plugin
+        // would be inherited by a later install of that name, so a wrong origin is worse than
+        // no origin. A failure here does not fail the install — the plugin is installed and
+        // usable; only the listing loses a detail — but it is never silent. A first install
+        // then drops the record the name may still hold, which describes a plugin that is gone.
+        // A replacement keeps it: it names the store both builds came from, and without it the
+        // next upgrade would pass the plugin over.
+        //
+        // The digest is of the tree *as placed*, not of the source: the staged copy had its
+        // modes canonicalized, so only what was actually installed can later be compared
+        // against it. A tree that cannot be hashed leaves no digest rather than a wrong one.
+        let origin = origin.with_digest(catalogue::dir_digest_hex(&dest).ok());
+        if let Err(why) = origin::record(layout, &name, &origin) {
+            if placement == Placement::Fresh {
+                origin::forget(layout, &name);
+            }
+            crate::diag::warn(&unrecorded(layout, &name, &why));
+        }
+        Ok(())
+    });
+    // Emptied by a first install, holding the plugin a replacement took out, or the staged copy
+    // nothing took: whichever it is, no longer needed, and removed with the lock let go.
+    tidy(&staging);
+    placed?;
+    Ok(Installed {
+        name,
+        scheme: probe.scheme().map(str::to_string),
+        kind: probe.kind(),
+    })
+}
+
+/// Refuse a first install under `name` while the private state of a plugin that is gone is still
+/// filed there.
+///
+/// [`remove`] takes the state with the plugin, so one left behind is that of a plugin removed by
+/// hand, or whose removal was cut short. The name is all it is filed under: the plugin placed next
+/// would be handed what the other one kept, which for a resolver is a live credential. Refused
+/// rather than deleted, because it may be the only copy of a token its owner still wants.
+fn refuse_a_state_left_behind(layout: &crate::store::Layout, name: &str) -> Result<(), String> {
+    let state = state_dir_in(layout.data_dir(), OsStr::new(name));
+    if std::fs::symlink_metadata(&state).is_err() {
+        return Ok(());
     }
+    Err(format!(
+        "{} still holds what an earlier plugin named `{name}` kept, which this one would be \
+         handed — delete it with `sbx plugins rm {name}`, or move it away by hand to keep it, then \
+         install again",
+        crate::diag::visible_path(&state)
+    ))
+}
+
+/// The refusal of an upgrade whose plugin is no longer there.
+fn removed_since(name: &str) -> String {
+    format!(
+        "plugin `{name}` was removed since it was compared with its store, so nothing was placed"
+    )
+}
+
+/// Put the staged tree `stage` in the place of the plugin installed at `dest`, whose tree is then
+/// at `stage`, for the caller to remove. A failure leaves the installed plugin where it was: a
+/// failed upgrade must be a non-event, never the "removed, then failed to install" hole that doing
+/// this with `rm` + install leaves.
+///
+/// The two are exchanged in one step by `exchange` ([`exchange`], or what a test stands in for it),
+/// so the name never stands empty: a launch reading the registry meanwhile finds one build or the
+/// other, and a process killed here leaves one of them. A filesystem that cannot exchange takes two
+/// renames, between which it does stand empty.
+fn replace_tree(
+    layout: &crate::store::Layout,
+    name: &str,
+    stage: &Path,
+    dest: &Path,
+    exchange: fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let failed = |e: std::io::Error| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            removed_since(name)
+        } else {
+            format!("could not place the new plugin ({e}) — the installed one is untouched")
+        }
+    };
+    match exchange(stage, dest) {
+        Err(e) if cannot_exchange(&e) => {}
+        done => return done.map_err(failed),
+    }
+    let aside = layout
+        .data_dir()
+        .join(format!(".plugin-old-{}-{}", std::process::id(), unique()));
+    std::fs::rename(dest, &aside).map_err(failed)?;
+    if let Err(e) = std::fs::rename(stage, dest) {
+        // Put the displaced plugin back before reporting: the caller asked for a newer tree, not
+        // for the loss of the one they had.
+        return Err(match std::fs::rename(&aside, dest) {
+            Ok(()) => failed(e),
+            Err(why) => format!(
+                "could not place the new plugin ({e}), and the installed one could not be \
+                 restored ({why}) — {}",
+                left_aside(&aside)
+            ),
+        });
+    }
+    // Where an exchange puts it, and removed from here when even that fails.
+    if std::fs::rename(&aside, stage).is_err()
+        && let Err(why) = discard(&aside)
+    {
+        crate::diag::warn(&why);
+    }
+    Ok(())
+}
+
+/// Exchange the directories `a` and `b` in one `renameat2(RENAME_EXCHANGE)`: each name holds one of
+/// the two trees at every instant, and neither is ever absent or half-built.
+///
+/// Issued through the raw syscall rather than a libc wrapper, because the wrapper is not exposed on
+/// every target this binary is built for (the syscall number is).
+pub(super) fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_a = std::ffi::CString::new(a.as_os_str().as_bytes())?;
+    let c_b = std::ffi::CString::new(b.as_os_str().as_bytes())?;
+    // SAFETY: the raw `renameat2` is given its documented argument list — two `AT_FDCWD`-relative
+    // paths and the `RENAME_EXCHANGE` flag. `c_a` and `c_b` are live NUL-terminated `CString`s that
+    // outlive the call, and the kernel only reads them.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            c_a.as_ptr(),
+            libc::AT_FDCWD,
+            c_b.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Whether [`exchange`] failed because the filesystem, or the kernel, has no such operation.
+pub(super) fn cannot_exchange(e: &std::io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSUP)
+    )
 }
 
 /// Where an upgrade says the plugin it moved aside is, when it could not put it back. The path is
@@ -2273,22 +2354,14 @@ pub(crate) fn state_dir_in(data_dir: &Path, name: &OsStr) -> PathBuf {
     data_dir.join("plugin-state").join(name)
 }
 
-/// Drop the private state directory of the plugin named `name`, best effort.
+/// Set the private state directory of the plugin named `name` aside, so it is no longer filed under
+/// the name, and return where it is now: `None` when there was none.
 ///
-/// Renamed aside before the recursive delete, the way [`remove`] treats the plugin tree itself: the
+/// Renamed before the recursive delete, the way [`remove`] treats the plugin tree itself: the
 /// rename is the atomic part, so a delete that fails part-way cannot leave a directory that is
-/// still reachable under the plugin's name and still holds what was in it.
-///
-/// The tree, the origin record and the out-links are already gone by the time this runs, so a
-/// failure here must not report the plugin as still installed. It is reported all the same: what is
-/// left is a directory holding what a `state = true` plugin persisted, which for a resolver is a
-/// live credential, and a verb that said it removed the plugin has to say that too. Returns the
-/// path of a leftover it could not delete.
-///
-/// The delete goes through [`crate::sandbox::gc::force_remove_dir_all`], which adds write to a
-/// directory on the way down: a plain recursive delete stops on one the plugin left unwritable,
-/// and the plugin is the party with an interest in this directory surviving.
-fn forget_state(layout: &crate::store::Layout, name: &str) -> Option<PathBuf> {
+/// still reachable under the plugin's name and still holds what was in it. One that cannot be
+/// renamed is returned at its own path, which is the one worth deleting, or naming.
+fn set_state_aside(layout: &crate::store::Layout, name: &str) -> Option<PathBuf> {
     let dir = state_dir_in(layout.data_dir(), OsStr::new(name));
     if !dir.exists() {
         return None;
@@ -2298,13 +2371,22 @@ fn forget_state(layout: &crate::store::Layout, name: &str) -> Option<PathBuf> {
         std::process::id(),
         unique()
     ));
-    match std::fs::rename(&dir, &trash) {
-        Ok(()) => crate::sandbox::gc::force_remove_dir_all(&trash)
-            .is_err()
-            .then_some(trash),
-        // Not renamed: it is still at its own path, which is the one worth naming.
-        Err(_) => Some(dir),
-    }
+    Some(match std::fs::rename(&dir, &trash) {
+        Ok(()) => trash,
+        Err(_) => dir,
+    })
+}
+
+/// What [`remove`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Removed {
+    /// Whether the plugin's own tree was there. `false` when only what it had left was: a removal
+    /// cut short, or a tree deleted by hand.
+    pub(crate) installed: bool,
+    /// Whether the plugin had private state, which goes with it.
+    pub(crate) state: bool,
+    /// What could not be deleted, and is still where these paths say.
+    pub(crate) left: Vec<PathBuf>,
 }
 
 /// Why [`remove`] removed nothing. The two answer different questions for the caller: a name no
@@ -2330,15 +2412,76 @@ impl std::fmt::Display for RemoveError {
 /// first (so `..`/`/` can never escape the plugins directory), and the target must actually look
 /// like a plugin (carry a `plugin.toml`) so a typo cannot delete an unrelated directory. The
 /// directory is renamed aside atomically — leaving the registry at once — then removed.
-pub(crate) fn remove(
-    layout: &crate::store::Layout,
-    name: &str,
-) -> Result<Vec<PathBuf>, RemoveError> {
+///
+/// What is filed under the name outside the tree goes with it, whether or not the tree is there: a
+/// removal cut short, or a tree deleted by hand, leaves the rest, and this is the verb that finishes
+/// it.
+pub(crate) fn remove(layout: &crate::store::Layout, name: &str) -> Result<Removed, RemoveError> {
     validate_install_name(name).map_err(RemoveError::Unknown)?;
+    // Asked before the lock as well as under it, so a name that names nothing creates no lock file.
+    installed_or_left(layout, name)?;
+    let held = hold(&layout.plugins_dir()).map_err(RemoveError::Failed)?;
+    let installed = installed_or_left(layout, name)?;
+    let mut trash = Vec::new();
+    if installed {
+        let aside =
+            layout
+                .data_dir()
+                .join(format!(".plugin-rm-{}-{}", std::process::id(), unique()));
+        std::fs::rename(layout.plugins_dir().join(name), &aside)
+            .map_err(|e| RemoveError::Failed(format!("cannot remove `{name}`: {e}")))?;
+        trash.push(aside);
+    }
+    // The private state directory is outside the tree and is the one thing there that holds a
+    // **secret**: a `state = true` plugin persists what it resolved there, so a rotating refresh
+    // token outlives the plugin unless this runs. The name is the only key, so the next plugin
+    // installed under it — from any store — would be handed the previous one's live credential in
+    // a writable bind. Set aside right after the tree and before anything long, so that a removal
+    // cut short leaves as little of it as it can.
+    let state = set_state_aside(layout, name);
+    let had_state = state.is_some();
+    trash.extend(state);
+    // The provenance record outlives the tree it describes (it is deliberately stored outside it),
+    // so drop it here — otherwise a later install of that name would start with a stale origin
+    // until it writes its own.
+    origin::forget(layout, name);
+    // The out-links for any program provisioned for this plugin are outside the tree for the same
+    // reason, and outlive it the same way. An out-link left behind keeps a whole closure live in
+    // the store, invisibly: nix's own root is indirect, so it stays valid exactly as long as the
+    // link does, and nothing else would ever name the plugin it was built for.
+    programs::forget(layout, name);
+    drop(held);
+    // Through the walk that adds write to a directory on the way down: a plain recursive delete
+    // stops on one the plugin left unwritable, and the plugin is the party with an interest in its
+    // state surviving. What could not be deleted is returned rather than passed over: the plugin is
+    // gone either way, and what is left may hold a live credential.
+    let left = trash
+        .into_iter()
+        .filter(|tree| crate::sandbox::gc::force_remove_dir_all(tree).is_err())
+        .collect();
+    Ok(Removed {
+        installed,
+        state: had_state,
+        left,
+    })
+}
+
+/// Whether a plugin is installed under `name`, or `false` when only what one left is there: its
+/// private state, its record, the links to its programs. Refused when there is neither, and when
+/// what sits at the name is not a plugin.
+fn installed_or_left(layout: &crate::store::Layout, name: &str) -> Result<bool, RemoveError> {
     let dest = layout.plugins_dir().join(name);
     let meta = match std::fs::symlink_metadata(&dest) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let left = [
+                state_dir_in(layout.data_dir(), OsStr::new(name)),
+                origin::path_of(layout, name),
+                programs::gcroot_dir(layout, name),
+            ];
+            if left.iter().any(|at| std::fs::symlink_metadata(at).is_ok()) {
+                return Ok(false);
+            }
             return Err(RemoveError::Unknown(format!(
                 "no installed plugin named `{name}`"
             )));
@@ -2355,32 +2498,7 @@ pub(crate) fn remove(
             "`{name}` carries no plugin.toml — refusing to remove (it is not a resolver plugin)"
         )));
     }
-    let trash = layout
-        .data_dir()
-        .join(format!(".plugin-rm-{}-{}", std::process::id(), unique()));
-    std::fs::rename(&dest, &trash)
-        .map_err(|e| RemoveError::Failed(format!("cannot remove `{name}`: {e}")))?;
-    let mut left = Vec::new();
-    if crate::sandbox::gc::force_remove_dir_all(&trash).is_err() {
-        left.push(trash);
-    }
-    // The provenance record outlives the tree it describes (it is deliberately stored outside it),
-    // so drop it here — otherwise a later install of that name would start with a stale origin
-    // until it writes its own.
-    origin::forget(layout, name);
-    // The out-links for any program provisioned for this plugin are outside the tree for the same
-    // reason, and outlive it the same way. An out-link left behind keeps a whole closure live in
-    // the store, invisibly: nix's own root is indirect, so it stays valid exactly as long as the
-    // link does, and nothing else would ever name the plugin it was built for.
-    programs::forget(layout, name);
-    // And the private state directory, which is outside the tree for the third time and is the one
-    // of the three that holds a **secret**: a `state = true` plugin persists what it resolved
-    // there, so a rotating refresh token outlives the plugin unless this runs. The name is the
-    // only key, so the next plugin installed under it — from any store — would be handed the
-    // previous one's live credential in a writable bind, which is not what `plugins rm` says it
-    // did.
-    left.extend(forget_state(layout, name));
-    Ok(left)
+    Ok(true)
 }
 
 /// Validate a plugin's on-disk identity: a single, safe directory component. It becomes a directory
@@ -2825,8 +2943,15 @@ mod tests {
         std::fs::set_permissions(state.join("inner"), std::fs::Permissions::from_mode(0o500))
             .unwrap();
 
-        let left = forget_state(&layout, "keeper");
-        assert!(left.is_none(), "nothing was left behind: {left:?}");
+        let removed = remove(&layout, "keeper").expect("remove what the plugin left");
+        assert_eq!(
+            removed,
+            Removed {
+                installed: false,
+                state: true,
+                left: Vec::new()
+            }
+        );
         assert!(!state.exists(), "the state directory is gone");
         let residue: Vec<_> = std::fs::read_dir(layout.data_dir())
             .unwrap()
@@ -5862,6 +5987,145 @@ mod tests {
             })
             .collect();
         assert!(leaked.is_empty(), "a state removal temp leaked: {leaked:?}");
+    }
+
+    /// A removal cut short, or a tree deleted by hand, leaves what is filed under the plugin's name
+    /// outside its tree. The next plugin of that name is not handed it: the install refuses and
+    /// names `plugins rm`, which finishes the removal without the tree.
+    #[test]
+    fn what_a_removal_left_is_handed_to_no_other_plugin() {
+        let data = crate::testutil::TmpDir::new();
+        let src_root = crate::testutil::TmpDir::new();
+        let layout = crate::store::Layout::under(data.path());
+        let source = source_plugin(
+            src_root.path(),
+            "oauth",
+            "type=\"resolver\"\nscheme=\"oauth\"\nexec=\"resolve\"\n[sandbox]\nstate=true\n",
+            0o755,
+        );
+        install(&layout, &source).expect("install");
+        let state = state_dir_in(layout.data_dir(), OsStr::new("oauth"));
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("token"), b"refresh-token-live").unwrap();
+        fs::remove_dir_all(layout.plugins_dir().join("oauth")).unwrap();
+
+        let why = install(&layout, &source).expect_err("the state is another plugin's");
+        assert!(why.contains("`sbx plugins rm oauth`"), "{why}");
+        assert!(
+            state.join("token").exists(),
+            "and it is not deleted unasked"
+        );
+        assert!(!layout.plugins_dir().join("oauth").exists());
+
+        let removed = remove(&layout, "oauth").expect("finish the removal");
+        assert_eq!((removed.installed, removed.state), (false, true));
+        assert!(!state.exists());
+        assert!(!origin::path_of(&layout, "oauth").exists());
+        assert!(
+            matches!(remove(&layout, "oauth"), Err(RemoveError::Unknown(_))),
+            "nothing is left to remove"
+        );
+        install(&layout, &source).expect("the name is free again");
+    }
+
+    /// A directory with no manifest under the name is not one `plugins rm` removes, so the install
+    /// it stops does not send the user there.
+    #[test]
+    fn a_directory_without_a_manifest_is_not_sent_to_rm() {
+        let data = crate::testutil::TmpDir::new();
+        let src_root = crate::testutil::TmpDir::new();
+        let layout = crate::store::Layout::under(data.path());
+        let source = source_plugin(
+            src_root.path(),
+            "pass",
+            "type=\"resolver\"\nscheme=\"pass\"\nexec=\"resolve\"\n",
+            0o755,
+        );
+        fs::create_dir_all(layout.plugins_dir().join("pass")).unwrap();
+        let why = install(&layout, &source).expect_err("the name is taken");
+        assert!(why.contains("move it away by hand"), "{why}");
+        assert!(matches!(
+            remove(&layout, "pass"),
+            Err(RemoveError::Failed(_))
+        ));
+    }
+
+    /// The trees are exchanged in one step, so the name never stands empty, and a filesystem with
+    /// no such step takes two renames. Either way the plugin that was replaced ends at the stage's
+    /// path, and a failure leaves the installed one where it was.
+    #[test]
+    fn a_replaced_tree_ends_at_the_stage_whatever_the_filesystem_can_do() {
+        fn unsupported(_: &Path, _: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+        }
+        fn refused(_: &Path, _: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::from_raw_os_error(libc::EACCES))
+        }
+        type Exchange = fn(&Path, &Path) -> std::io::Result<()>;
+        let ways: [(&str, Exchange, bool); 3] = [
+            ("an exchange", exchange, true),
+            ("two renames", unsupported, true),
+            ("a failure", refused, false),
+        ];
+        for (what, way, placed) in ways {
+            let data = crate::testutil::TmpDir::new();
+            let layout = crate::store::Layout::under(data.path());
+            let (stage, dest) = (data.join("stage"), data.join("dest"));
+            for (dir, build) in [(&stage, "new"), (&dest, "old")] {
+                fs::create_dir(dir).unwrap();
+                fs::write(dir.join("build"), build).unwrap();
+            }
+            let done = replace_tree(&layout, "kp", &stage, &dest, way);
+            assert_eq!(done.is_ok(), placed, "{what}: {done:?}");
+            let build = |dir: &Path| fs::read_to_string(dir.join("build")).unwrap();
+            let (now, then) = if placed {
+                ("new", "old")
+            } else {
+                ("old", "new")
+            };
+            assert_eq!(
+                (build(&dest).as_str(), build(&stage).as_str()),
+                (now, then),
+                "{what}"
+            );
+            assert_eq!(
+                fs::read_dir(data.path()).unwrap().count(),
+                2,
+                "{what}: nothing else"
+            );
+            fs::remove_dir_all(&dest).unwrap();
+            if placed {
+                let gone = replace_tree(&layout, "kp", &stage, &dest, way).unwrap_err();
+                assert!(gone.contains("was removed since"), "{what}: {gone}");
+            }
+        }
+    }
+
+    /// Placing, replacing and removing a plugin each wait for the command doing one of them.
+    #[test]
+    fn a_verb_that_changes_the_plugins_waits_for_the_one_that_holds_them() {
+        let data = crate::testutil::TmpDir::new();
+        let src_root = crate::testutil::TmpDir::new();
+        let layout = crate::store::Layout::under(data.path());
+        let source = source_plugin(
+            src_root.path(),
+            "pass",
+            "type=\"resolver\"\nscheme=\"pass\"\nexec=\"resolve\"\n",
+            0o755,
+        );
+        let verbs: [(&str, &(dyn Fn() + Sync)); 2] = [
+            ("install", &|| {
+                install(&layout, &source).expect("install");
+            }),
+            ("rm", &|| {
+                remove(&layout, "pass").expect("remove");
+            }),
+        ];
+        for (name, verb) in verbs {
+            let held = hold(&layout.plugins_dir()).expect("hold the plugins");
+            let waited = crate::testutil::waits_for_the_lock(held, verb);
+            assert!(waited, "`{name}` did not wait");
+        }
     }
 
     #[test]

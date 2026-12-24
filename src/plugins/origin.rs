@@ -267,7 +267,7 @@ fn dir(layout: &crate::store::Layout) -> PathBuf {
 
 /// The record file for one plugin. The name is validated by every caller before this is used, so
 /// it is a single safe path component.
-fn path_of(layout: &crate::store::Layout, plugin: &str) -> PathBuf {
+pub(super) fn path_of(layout: &crate::store::Layout, plugin: &str) -> PathBuf {
     dir(layout).join(format!("{plugin}.toml"))
 }
 

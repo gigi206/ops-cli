@@ -2216,14 +2216,21 @@ fn plugins_remove(args: &[OsString]) -> ExitCode {
     let mut absent = false;
     for name in &names {
         match plugins::remove(&layout, name) {
-            Ok(left) => {
+            Ok(removed) => {
                 outln!("{}", render_removed(None, name, &pal));
+                let (dim, r) = (pal.dim, pal.reset);
+                if !removed.installed {
+                    outln!("  {dim}it was no longer installed: this is what it had left{r}");
+                }
+                if removed.state {
+                    outln!("  {dim}its private state, what it kept between runs, went with it{r}");
+                }
                 // What could not be deleted is named. The plugin is gone from the registry either
                 // way (its tree was renamed aside first), but a leftover state directory holds
                 // what a `state = true` plugin persisted, which for a resolver is a live
                 // credential: a verb that reported the removal has to report that too. It lies under
                 // the data directory, whose path its variable chose: written out.
-                for path in left {
+                for path in removed.left {
                     diag::warn(&format!(
                         "`{name}` is removed, but `{}` could not be deleted and still holds what \
                          the plugin kept — remove it by hand",

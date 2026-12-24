@@ -162,8 +162,8 @@ fails, you are left with nothing.
 
 `upgrade` replaces only the build it compared. A plugin removed while it runs is
 not installed again, and one installed again from elsewhere under the same name
-is left as it is: the swap checks both as it sets the old tree aside, and says
-which one it met.
+is left as it is: both are checked right before the swap, with every other command
+that changes a plugin held off, and the refusal says which one it met.
 
 A session that is already running keeps the grants and the policy its launch read from the
 old manifest, and runs the new build the next time it starts the plugin. Restart the session
