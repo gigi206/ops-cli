@@ -1,14 +1,16 @@
-//! Freeing room: `sbx gc`, `sbx projects rm` and `sbx app prune`, run for the person ([`Runs`]).
+//! Freeing room: `sbx gc`, `sbx projects rm`, `sbx app prune` and `sbx app rm --purge`, run for the
+//! person ([`Runs`]).
 //!
 //! What a sweep or a prune would take is worked out by the command, so it is asked for first, as a
 //! check. A project tree is taken by the id it was listed under and in the state it was listed in:
-//! the list is read from every file there is, and is as old as the last measure.
+//! the list is read from every file there is, and is as old as the last measure. So is that of what
+//! the home of an app holds, whose entry is looked for again before anything is run.
 //!
 //! How much was freed is told by the command, in what it says. The way it ends does not tell it:
 //! `sbx gc --all` ends well over a store it had to leave alone.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -17,10 +19,11 @@ use super::api::{Answer, project_dir};
 use super::http::Response;
 use super::live;
 use super::runs::{Asked, Kind, Runs, as_typed};
-use crate::cli::app::{Taken, prune_args};
+use crate::cli::app::{Taken, prune_args, purge_args};
 use crate::cli::gc::{Sweep, gc_args};
 use crate::cli::projects::rm_args;
 use crate::sandbox::gc::{TreeState, classify_tree};
+use crate::sandbox::inspect::app_home_dirs;
 use crate::{diag, sandbox};
 
 /// What to free, and from which project.
@@ -46,8 +49,23 @@ enum What {
     /// The tools an app's configuration does not declare and the versions nothing asks for, or
     /// those of every app.
     Tools { app: Option<String> },
+    /// One entry of the homes of an app, named as `sbx app show` lists it.
+    Entry { app: String, entry: String },
     /// All that the homes of an app hold.
     Home { app: String },
+    /// An app: its file, and its homes with all they hold.
+    App { app: String },
+}
+
+impl What {
+    /// The one app it is about.
+    fn app(&self) -> Option<&str> {
+        match self {
+            What::Tools { app } => app.as_deref(),
+            What::Entry { app, .. } | What::Home { app } | What::App { app } => Some(app),
+            What::Unused { .. } | What::Copies { .. } | What::Trees { .. } => None,
+        }
+    }
 }
 
 /// A project tree, as the page listed it.
@@ -68,7 +86,7 @@ pub(super) fn clean(data_dir: &Path, runs: &Runs, args: &Clean) -> Answer {
             prune: apply,
             optimise: false,
         }),
-        What::Copies { .. } | What::Trees { .. } if args.check => {
+        What::Copies { .. } | What::Trees { .. } | What::App { .. } if args.check => {
             return Err(unfit("this is done or not, and has nothing to check"));
         }
         What::Copies { all } => gc_args(Sweep {
@@ -85,10 +103,19 @@ pub(super) fn clean(data_dir: &Path, runs: &Runs, args: &Clean) -> Answer {
         What::Tools { app } => {
             prune_args(Taken::Unused(app.as_deref()), apply).map_err(|why| unfit(&why))?
         }
+        What::Entry { app, entry } => {
+            let line = prune_args(Taken::Entry(app, entry), apply).map_err(|why| unfit(&why))?;
+            held(data_dir, app, entry)?;
+            line
+        }
         What::Home { app } => {
             prune_args(Taken::Everything(app), apply).map_err(|why| unfit(&why))?
         }
+        What::App { app } => purge_args(app).map_err(|why| unfit(&why))?,
     };
+    if let Some(app) = args.of.app().filter(|_| apply) {
+        idle(data_dir, app)?;
+    }
     let id = runs.run(Asked {
         kind: Kind::Clean,
         project,
@@ -131,6 +158,32 @@ fn as_listed(data_dir: &Path, project: &Path, trees: &[Tree]) -> Result<(), Resp
     Ok(())
 }
 
+/// Refuse to take `entry` from the homes of `app` unless it is in one of them: the command says
+/// nothing of a name none of them holds, or that leads out of them.
+fn held(data_dir: &Path, app: &str, entry: &str) -> Result<(), Response> {
+    let homes = app_home_dirs(data_dir, app)
+        .map_err(|e| Response::refusal(500, &diag::visible(&e.to_string())))?;
+    let mut parts = Path::new(entry).components().peekable();
+    let within = parts.peek().is_some() && parts.all(|part| matches!(part, Component::Normal(_)));
+    let there = |home: &Path| home.join(entry).symlink_metadata().is_ok();
+    if within && homes.iter().any(|home| there(&home.dir)) {
+        return Ok(());
+    }
+    let entry = diag::visible(entry);
+    let why = format!("`{entry}` is in no home of `{app}`: look again at what it holds");
+    Err(Response::refusal(409, &why))
+}
+
+/// Refuse to take anything from the homes of `app` while a session runs it, as the command does.
+fn idle(data_dir: &Path, app: &str) -> Result<(), Response> {
+    let live = live::live_sessions(data_dir)?;
+    if live.iter().all(|session| session.app() != Some(app)) {
+        return Ok(());
+    }
+    let why = format!("`{app}` is running: stop its sessions first");
+    Err(Response::refusal(409, &why))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -155,6 +208,12 @@ mod tests {
             })
         }
 
+        /// A home of `app` that holds `entry`.
+        fn home_with(&self, app: &str, entry: &str) {
+            let entry = self.data().join("apps").join(app).join("home").join(entry);
+            std::fs::create_dir_all(entry).unwrap();
+        }
+
         /// The tree of `project`, set down as a launch there does, and its id.
         fn tree_of(&self, project: &Path) -> String {
             let id = sandbox::project_id(project);
@@ -171,6 +230,7 @@ mod tests {
         let bench = Bench::new("echo \"$0\" \"$@\"; pwd");
         let dead = bench.tree_of(&bench.project().join("gone"));
         let trees = json!([{ "id": dead, "state": "dead" }]);
+        bench.home_with("claude", ".cache");
         for (of, checked, applied) in [
             (
                 json!({ "what": "unused", "all": false }),
@@ -211,6 +271,16 @@ mod tests {
                 json!({ "what": "home", "app": "claude" }),
                 Some("app prune claude --reset"),
                 "app prune claude --reset --yes",
+            ),
+            (
+                json!({ "what": "entry", "app": "claude", "entry": ".cache" }),
+                Some("app prune claude --drop .cache"),
+                "app prune claude --drop .cache --yes",
+            ),
+            (
+                json!({ "what": "app", "app": "claude" }),
+                None,
+                "app rm claude --purge",
             ),
         ] {
             for (check, line) in [(true, checked), (false, Some(applied))] {
@@ -263,6 +333,14 @@ mod tests {
                 json!({ "what": "home", "app": "--all" }),
                 "no app is named `--all`",
             ),
+            (
+                json!({ "what": "app", "app": "../claude" }),
+                "no app is named `../claude`",
+            ),
+            (
+                json!({ "what": "entry", "app": "../claude", "entry": "x" }),
+                "no app is named `../claude`",
+            ),
         ] {
             let (status, refused) = bench.clean(false, of.clone());
             assert_eq!(status, 422, "{of}: {refused}");
@@ -270,6 +348,63 @@ mod tests {
             assert!(told.starts_with(why), "{of}: {told}");
         }
         assert_eq!(bench.call("cleaning", json!({})).1["run"], Json::Null);
+    }
+
+    /// The command says nothing of an entry it does not find, nor of one outside the home.
+    #[test]
+    fn an_entry_is_taken_only_where_a_home_holds_it() {
+        let bench = Bench::new("echo run");
+        bench.home_with("claude", ".local/share");
+        bench.home_with("codex", ".codex");
+        bench.home_with("claude", "-x");
+        for entry in [
+            ".codex",
+            "",
+            ".",
+            "..",
+            "../../codex/home",
+            ".local/../.local",
+            "/",
+            &bench.data().join("apps").display().to_string(),
+        ] {
+            let of = json!({ "what": "entry", "app": "claude", "entry": entry });
+            for check in [true, false] {
+                let (status, refused) = bench.clean(check, of.clone());
+                let told = refused["error"].as_str().unwrap_or_default();
+                assert_eq!(status, 409, "{entry}: {refused}");
+                assert!(told.contains("is in no home of `claude`"), "{told}");
+            }
+        }
+        assert_eq!(bench.call("cleaning", json!({})).1["run"], Json::Null);
+        for (entry, named) in [(".local/share", ".local/share"), ("-x", "./-x")] {
+            let of = json!({ "what": "entry", "app": "claude", "entry": entry });
+            let (status, begun) = bench.clean(true, of);
+            assert_eq!(status, 200, "{begun}");
+            let what = format!("sbx app prune claude --drop {named}");
+            assert_eq!(bench.cleaned()["run"]["what"], what);
+        }
+    }
+
+    /// What a session uses is not taken from under it, and can still be looked at.
+    #[test]
+    fn nothing_is_taken_from_an_app_that_runs() {
+        let bench = Bench::new("echo run");
+        bench.home_with("demo", ".cache");
+        bench.home_with("codex", ".cache");
+        registered(&bench.data(), Path::new("/work/shop"));
+        for what in ["tools", "entry", "home", "app"] {
+            let of = |app: &str| json!({ "what": what, "app": app, "entry": ".cache" });
+            let (status, refused) = bench.clean(false, of("demo"));
+            assert_eq!(status, 409, "{what}: {refused}");
+            let told = refused["error"].as_str().unwrap();
+            assert_eq!(told, "`demo` is running: stop its sessions first");
+            if what != "app" {
+                assert_eq!(bench.clean(true, of("demo")).0, 200, "{what}");
+                bench.cleaned();
+            }
+            assert_eq!(bench.clean(false, of("codex")).0, 200, "{what}");
+            bench.cleaned();
+        }
     }
 
     /// The list a tree is removed from may be hours old: what became of the tree since is looked at

@@ -27,6 +27,7 @@ use crate::cli::config::LaunchRefusals;
 use crate::cli::trust::{Review, Shown, line_diff};
 use crate::config::manage::{self, ManageError};
 use crate::sandbox::egress_stats;
+use crate::sandbox::inspect::app_home_dirs;
 use crate::trust::{self, ConfigRead, TrustState};
 use crate::{config, diag, sandbox};
 
@@ -419,7 +420,7 @@ pub(super) fn call(name: &str, body: &[u8], state: &State) -> Option<Response> {
         "remove" => read(body).and_then(|args| remove(&args)),
         "import" => read(body).and_then(|args| carry::bring(&args)),
         "export" => read(body).and_then(|args| carry::export(&args)),
-        "leaves" => read(body).and_then(|args| leaves(&args)),
+        "leaves" => read(body).and_then(|args| leaves(data_dir, &args)),
         "review" => read(body).and_then(|args| review(&args)),
         "approve" => read(body).and_then(|args| approve(&args)),
         "revoke" => read(body).and_then(|args| revoke(&args)),
@@ -708,10 +709,20 @@ fn remove(args: &Removal) -> Answer {
 }
 
 /// What a removal of the target would leave without what it names, for a person to read before.
-fn leaves(args: &OnTarget) -> Answer {
-    let (stays, unread) = left_naming(&args.target, &project_dir(&args.project)?);
+fn leaves(data_dir: Option<&Path>, args: &OnTarget) -> Answer {
+    let (stays, mut unread) = left_naming(&args.target, &project_dir(&args.project)?);
+    let home = match (&args.target, data_dir) {
+        (Target::App { name }, Some(dir)) if config::is_valid_app_name(name) => {
+            app_home_dirs(dir, name).map(|homes| !homes.is_empty())
+        }
+        _ => Ok(false),
+    };
+    let home = home.unwrap_or_else(|e| {
+        unread.push(e.to_string());
+        false
+    });
     let notes: Vec<String> = stays.into_iter().chain(unread).collect();
-    Ok(json!({ "notes": visible(&notes) }))
+    Ok(json!({ "notes": visible(&notes), "home": home }))
 }
 
 /// What still names the bundle or the network group `target`, and what comes of it once its file is
@@ -920,8 +931,12 @@ pub(super) mod tests {
         /// The status and the answer of a call on the project.
         pub(in crate::web) fn call(&self, name: &str, mut args: Json) -> (u16, Json) {
             args["project"] = json!(self.project());
-            let answer = call(name, args.to_string().as_bytes(), &State::new(None))
-                .expect("the call exists");
+            let answer = call(
+                name,
+                args.to_string().as_bytes(),
+                &State::new(Some(self.data_dir())),
+            )
+            .expect("the call exists");
             let body = serde_json::from_slice(answer.body()).expect("an answer is JSON");
             (answer.status(), body)
         }
@@ -1375,12 +1390,30 @@ pub(super) mod tests {
         };
         told(&desk.get("leaves", json!({ "target": group("hosts") })));
         let unnamed = desk.get("leaves", json!({ "target": group("other") }));
-        assert_eq!(unnamed["notes"], json!([]));
+        assert_eq!(unnamed, json!({ "notes": [], "home": false }));
         let base =
             |name: &str| desk.get("document", json!({ "target": group(name) }))["base"].clone();
         let removal = |name: &str| json!({ "target": group(name), "base": base(name) });
         told(&desk.get("remove", removal("hosts")));
         assert_eq!(desk.get("remove", removal("other"))["notes"], json!([]));
+    }
+
+    /// What an app leaves once its file is gone is its homes, by project or not.
+    #[test]
+    fn an_app_that_leaves_a_home_says_so() {
+        let desk = Desk::new();
+        let leaves = |name: &str| {
+            let app = json!({ "kind": "app", "name": name });
+            desk.get("leaves", json!({ "target": app }))["home"].clone()
+        };
+        for home in [
+            "apps/agent/home",
+            "projects/0123456789abcdef/apps/shop/home",
+        ] {
+            std::fs::create_dir_all(desk.data_dir().join(home)).unwrap();
+        }
+        let told = ["agent", "shop", "none", "../apps/agent"].map(leaves);
+        assert_eq!(told, [true, true, false, false]);
     }
 
     #[test]

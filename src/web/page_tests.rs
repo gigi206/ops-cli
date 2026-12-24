@@ -1421,6 +1421,113 @@ fn a_session_that_ended_is_found_again_and_read_whole() {
     stage.browser.until(&format!("!{me}"));
 }
 
+/// One entry of the home of an app goes once it was looked at, and the app with all of its homes from
+/// either of its two places.
+#[test]
+fn what_an_app_keeps_goes_from_the_page() {
+    let script = r#"
+app() { echo "{\"name\": \"$1\", \"profile\": $2, \"home_bytes\": 4096, \"home_locations\": \"global\", \"unreadable\": 0}"; }
+case "$*" in
+  "list --json") echo "{\"apps\": [$(app agent true), $(app old false), $(app spare true)], \"total_bytes\": 8192}" ;;
+  "show agent --json") echo '{"homes": [{"location": "global", "entries": [{"rel": ".cache", "bytes": 2048, "unreadable": 0}]}],
+    "pools": [{"project_id": "0123456789abcdef", "bytes": 512, "unreadable": 0, "tools": [{"token": "mise:nix:jq"}]},
+      {"project_id": "fedcba9876543210", "bytes": 0, "unreadable": 0, "tools": []}]}' ;;
+  "rm spare --purge") rm "$(cat apps)/spare.toml" ;;
+  *) echo "asked: $*" ;;
+esac"#;
+    let Some(mut stage) = Stage::open(|desk| {
+        std::fs::write(desk.project().join("app"), script).unwrap();
+        let apps = desk.config_dir().join("apps");
+        std::fs::write(desk.project().join("apps"), apps.display().to_string()).unwrap();
+        for app in ["agent", "bare", "spare"] {
+            desk.write_global(&format!("apps/{app}.toml"), "cmd = [\"agent\"]\n");
+        }
+        std::fs::create_dir_all(desk.data_dir().join("apps/agent/home/.cache")).unwrap();
+    }) else {
+        return;
+    };
+    let page = &mut stage.browser;
+    let opens = |page: &mut Browser, app: &str| {
+        page.goes("#/storage");
+        page.clicks(&format!(
+            "[...document.querySelectorAll('.page summary')].find((el) => el.querySelector('b').innerText === {app:?})"
+        ));
+    };
+    page.goes("#/storage");
+    page.presses("Measure what takes room");
+    page.until("sbx.named('Measure again')");
+    opens(page, "agent");
+    page.presses("See what it holds");
+    page.until("sbx.text('.answer').includes('mise:nix:jq')");
+    // What a launch leaves empty is nothing it holds.
+    assert_eq!(page.tells("sbx.text('.answer').includes('fedcba')"), false);
+    assert_eq!(page.wrong(), Vec::<String>::new());
+    page.presses("Remove .cache…");
+    page.reads("What would go");
+    page.reads("asked: prune agent --drop .cache\n");
+    page.presses("Remove it…");
+    page.until("sbx.text('dialog h2') === 'Remove .cache from the home of agent?'");
+    page.agrees("Remove it");
+    page.reads("The cleaning has ended");
+    page.reads("asked: prune agent --drop .cache --yes");
+    page.presses("Done");
+
+    // An app that is not in the list any more can still have a home.
+    page.until("sbx.named('Measure again')");
+    opens(page, "old");
+    page.presses("Delete its home…");
+    page.until("sbx.text('dialog h2') === 'Delete the home of old?'");
+    page.agrees("Delete");
+    page.reads("asked: rm old --purge");
+    page.presses("Done");
+    page.until("sbx.named('Measure again')");
+    opens(page, "agent");
+    page.presses("Delete the app and its home…");
+    page.agrees("Delete");
+    page.reads("asked: rm agent --purge");
+    page.presses("Done");
+    page.until("sbx.named('Measure again')");
+
+    // The menu counts the apps that are left.
+    assert_eq!(
+        page.tells("sbx.text('.map a[href=\"#/apps\"] .count')"),
+        "3"
+    );
+    opens(page, "spare");
+    page.presses("Delete the app and its home…");
+    page.agrees("Delete");
+    page.reads("The cleaning has ended");
+    page.presses("Done");
+    page.until("sbx.named('Measure again')");
+    assert_eq!(
+        page.tells("sbx.text('.map a[href=\"#/apps\"] .count')"),
+        "2"
+    );
+
+    // The home is offered with the file on the page of the app, when there is one.
+    page.goes("#/edit/app/agent/");
+    page.presses("Delete");
+    page.until("document.querySelector('dialog input')");
+    assert_eq!(page.wrong(), Vec::<String>::new());
+    page.agrees("Cancel");
+    page.clicks("sbx.named('Delete')");
+    page.clicks("document.querySelector('dialog input')");
+    page.agrees("Delete");
+    page.reads("asked: rm agent --purge");
+    page.presses("Done");
+    page.goes("#/edit/app/bare/");
+    page.presses("Delete");
+    page.until("document.querySelector('dialog h2')");
+    assert_eq!(
+        page.tells("document.querySelector('dialog input') === null"),
+        true
+    );
+    page.agrees("Delete");
+    page.reads("Deleted");
+    let apps = stage.desk.config_dir().join("apps");
+    assert!(apps.join("agent.toml").exists() && !apps.join("bare.toml").exists());
+}
+
 /// Looked at first, then done, with what it says on the page all along, and stopped when asked.
 #[test]
 fn an_upgrade_is_checked_run_and_stopped_from_the_page() {

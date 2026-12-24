@@ -484,11 +484,13 @@ sizes add up to more than the disk gives, and removing something can give back
 | **Merge identical files** | [`sbx gc --optimise`](gc#deduplication), in the same places |
 | **Remove what is kept for it**, on a project | [`sbx projects rm`](projects#rm) |
 | **Check for unused tools**, on an app or on all of them | [`sbx app prune --stale`](app#dropping-stale-versions) |
+| **See what it holds**, on an app, then **Remove** on one part of its home | [`sbx app show`](app#inspecting-an-app), then [`sbx app prune --drop`](app#taking-a-named-entry) |
 | **Empty its home**, on an app | [`sbx app prune --reset`](app#resetting-an-app) |
+| **Delete the app and its home**, on an app | [`sbx app rm --purge`](app#removing-an-app) |
 
 A check reports what can go, and a button under that report then removes it, after a confirmation.
-What can go is worked out again at that moment. Merging files and removing what is kept for a project
-have no check: they start once you confirm.
+What can go is worked out again at that moment. Merging files, removing what is kept for a project
+and deleting an app have no check: they start once you confirm.
 
 The page shows what the command says, as it does for an upgrade. That report tells how much was freed
 and what was left alone, such as the store of a project a session is using. Closing it measures again
@@ -502,13 +504,17 @@ what you had measured. A check can be stopped, but a removal goes on to its end.
   kept for a project changed since it was measured, nothing is removed, and the page says so.
 - A tool is unused when neither the project of the top bar nor the global settings ask for it. One
   that another project alone asks for counts as unused, and is installed again there when needed.
+- Removing a part of the home of an app takes it from every home the app has, and takes the tools
+  that nothing asks for any more with it. The check names them all.
+- An app is deleted with its home from its own page too, where **Delete** asks whether the home goes
+  with the file. What the file of a project says of the app stays there.
+- Nothing is taken from the home of an app while a session runs it.
 - **Check what can go** gets the project ready first, as a launch does, which can download.
 - The console frees room for one thing at a time, and not while a session is being started, an
   upgrade is under way or a [plugin](#plugins) or its store is being changed.
 
-What stays in the terminal: [`sbx storage`](storage), which moves the data and its volume,
-[`sbx app prune --drop`](app#taking-a-named-entry), [`sbx app rm --purge`](app#removing-an-app), and
-the sizes each part [holds alone](store#what-each-subtree-holds-alone---shared).
+What stays in the terminal: [`sbx storage`](storage), which moves the data and its volume, and the
+sizes each part [holds alone](store#what-each-subtree-holds-alone---shared).
 
 ## Plugins
 

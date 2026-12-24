@@ -1624,8 +1624,9 @@ pub(super) const PAGES: &[Page] = &[
             it.\n\n\
             What the data directory holds is measured on request, by project and by app. What\n\
             nothing uses any more is looked for, then removed when you agree, as `sbx gc`,\n\
-            `sbx projects rm` and `sbx app prune` do it. Moving the data or its volume is left\n\
-            to `sbx storage`.\n\n\
+            `sbx projects rm` and `sbx app prune` do it. What the home of an app holds is\n\
+            listed, one part of it is removed, or the app with all of it, as `sbx app rm\n\
+            --purge` does it. Moving the data or its volume is left to `sbx storage`.\n\n\
             The plugins are listed with what each may reach, installed from a signed store or\n\
             from a directory, brought to the version their store lists, and removed, as\n\
             `sbx plugins` does it. A new key for a store, and publishing one, are left to the\n\

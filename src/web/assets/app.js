@@ -1454,11 +1454,20 @@ function drawLibrary(kind) {
 async function removeEntry(scope) {
   const draft = drafts.get(keyOf(placeOf(scope).target));
   const { one } = LIBRARY[scope.kind];
+  let whole = false;
   if (draft.file.exists) {
-    const { notes } = await call("leaves", { project, target: draft.target }).catch((e) => ({ notes: [`What still uses it could not be told: ${e.message}`] }));
-    if (!(await ask(`Delete the ${one} ${scope.name}?`, [`This deletes ${draft.file.path}. It cannot be undone.`, ...notes.map((note) => coded(note[0].toUpperCase() + note.slice(1)))], "Delete"))) return;
+    const { notes, home } = await call("leaves", { project, target: draft.target }).catch((e) => ({ notes: [`What still uses it could not be told: ${e.message}`] }));
+    const sure = await ask(`Delete the ${one} ${scope.name}?`, [`This deletes ${draft.file.path}. It cannot be undone.`, ...notes.map((note) => coded(note[0].toUpperCase() + note.slice(1)))], "Delete",
+      home && "Delete its home too: its tools, its settings, its history and its logins, in every project");
+    if (!sure) return;
+    whole = sure.also;
   }
   try {
+    if (whole) {
+      await clean(project, false, { what: "app", app: scope.name });
+      drafts.delete(keyOf(draft.target));
+      return;
+    }
     draft.file.exists && (await call("remove", { project, target: draft.target, base: draft.file.base }));
     drafts.delete(keyOf(draft.target));
     location.hash = `#/${scope.kind}s`;
@@ -2812,6 +2821,8 @@ function followRun(name, id, box, take, fail) {
 async function turnTo(href, answer) {
   const from = location.hash;
   await answer;
+  // What was run may have added or removed what the menu counts.
+  await readOverview().catch(() => {});
   if (location.hash === from) {
     history.replaceState(null, "", href);
     route = readRoute();
@@ -4133,14 +4144,25 @@ function drawTrees(trees) {
 function drawHomes({ apps, total_bytes: total }) {
   const homes = apps.filter((app) => app.home_bytes !== null).toSorted((a, b) => b.home_bytes - a.home_bytes);
   if (!homes.length) return [h("h2", { class: "section-title" }, "Apps"), h("p", { class: "lead" }, "No app has a home yet.")];
-  const card = (app) => h("details", { class: "entry" },
-    h("summary", {}, h("b", {}, app.name), h("span", { class: "about" }, !app.profile && "not in your apps"), h("span", { class: "size" }, sizeRead(app.home_bytes, app.unreadable))),
-    h("div", { class: "inside" },
-      h("p", { class: "help" }, `Kept in: ${app.home_locations}.`),
-      h("p", { class: "help" }, "What each part of it takes is told by ", h("code", {}, `sbx app show ${quoted(app.name)}`), "."),
-      h("div", { class: "row end" },
-        check("Check for unused tools", { what: "tools", app: app.name }),
-        check("Empty its home…", { what: "home", app: app.name }))));
+  const card = (app) => {
+    const { name } = app;
+    const held = asker("homes", "Reading every file it holds…", (told) => drawHeld(name, told), (of) => of.project === project && of.asked.app === name);
+    const whole = app.profile ? `Delete ${name} and its home?` : `Delete the home of ${name}?`;
+    return h("details", { class: "entry" },
+      h("summary", {}, h("b", {}, name), h("span", { class: "about" }, !app.profile && "not in your apps"), h("span", { class: "size" }, sizeRead(app.home_bytes, app.unreadable))),
+      h("div", { class: "inside" },
+        h("p", { class: "help" }, `Kept in: ${app.home_locations}.`),
+        h("div", { class: "row" },
+          h("button", { class: "button", type: "button", onclick: () => held.ask({ what: "home", app: name }) }, "See what it holds"),
+          check("Check for unused tools", { what: "tools", app: name })),
+        held.box,
+        h("div", { class: "row end" },
+          check("Empty its home…", { what: "home", app: name }),
+          h("button", { class: "button danger", type: "button", onclick: (e) => cleanAsked(e.currentTarget, whole, [
+            `${app.profile ? "The file that describes it goes, and every home it has with" : "Every home it has goes, with"} its tools, its settings, its history and its logins, in every project. It cannot be undone.`,
+            "What the file of a project says of the app stays there.",
+          ], "Delete", { what: "app", app: name }) }, app.profile ? "Delete the app and its home…" : "Delete its home…"))));
+  };
   return [
     h("h2", { class: "section-title" }, "Apps"),
     h("p", { class: "help" }, `The home of each app holds its tools, its settings and its logins: ${size(total)} in all.`),
@@ -4171,9 +4193,24 @@ function drawSweeps() {
 /** Run the cleaning `of` in the project `at`, and turn the page to how it goes. */
 const clean = (at, check, of) => turnTo("#/storage", call("clean", { project: at, check, of }));
 
+/** What each home of an app holds, with a button that looks at what goes with a part of it. */
+function drawHeld(app, { homes, pools }) {
+  const row = ({ rel, bytes, unreadable }) => h("li", {}, h("code", {}, rel), h("span", { class: "size" }, sizeRead(bytes, unreadable)),
+    check("Remove…", { what: "entry", app, entry: rel }, { class: "quiet", "aria-label": `Remove ${rel}…` }));
+  const equipped = pools.filter(({ tools }) => tools.length);
+  return h("div", {},
+    homes.map(({ location, entries }) => [
+      homes.length > 1 && h("h3", {}, location[0].toUpperCase() + location.slice(1)),
+      entries.length ? h("ul", { class: "holds" }, entries.map(row)) : h("p", { class: "help" }, "It is empty."),
+    ]),
+    equipped.length > 0 && [h("h3", {}, "Tools it installed for one project"),
+      h("ul", { class: "holds" }, equipped.map(({ project_id: tree, tools, bytes, unreadable }) => h("li", {},
+        h("span", {}, tools.map(({ token }) => token).join(", "), h("small", {}, `Tree ${tree}`)), h("span", { class: "size" }, sizeRead(bytes, unreadable)))))]);
+}
+
 /** A button that looks at what a cleaning would take. */
-function check(label, of) {
-  return h("button", { class: "button", type: "button", onclick: async (e) => {
+function check(label, of, how = { class: "button" }) {
+  return h("button", { ...how, type: "button", onclick: async (e) => {
     const button = e.currentTarget;
     button.disabled = true;
     try {
@@ -4200,11 +4237,13 @@ async function cleanAsked(button, title, text, yes, of) {
 /** What is said of each cleaning: while it is looked for, what a check found, what it takes when it
  * is not a check, and what is asked before that. */
 const CLEANINGS = {
-  unused: { looks: "Looking for what nothing uses", found: "What nothing uses any more", goes: "Freeing room", yes: "Remove it", title: "Remove what nothing uses?", loses: "It cannot be taken back. What turns out to be needed is downloaded or built again." },
+  unused: { looks: "Looking for what nothing uses", found: "What nothing uses any more", goes: "Freeing room", yes: "Remove it", title: () => "Remove what nothing uses?", loses: "It cannot be taken back. What turns out to be needed is downloaded or built again." },
   copies: { goes: "Merging identical files" },
   trees: { goes: "Removing what is kept for projects" },
-  tools: { looks: "Looking for unused tools", found: "Tools nothing asks for", goes: "Removing unused tools", yes: "Remove them", title: "Remove the tools nothing asks for?", loses: "It cannot be taken back. A tool that turns out to be needed is installed again." },
-  home: { looks: "Looking at what its home holds", found: "What its home holds", goes: "Emptying its home", yes: "Empty it", title: "Empty its home?", loses: "Its settings, its history and its logins go for good, in every project. The file that describes the app is not touched." },
+  tools: { looks: "Looking for unused tools", found: "Tools nothing asks for", goes: "Removing unused tools", yes: "Remove them", title: ({ app }) => `Remove the tools nothing asks for${app ? ` from ${app}` : ""}?`, loses: "It cannot be taken back. A tool that turns out to be needed is installed again." },
+  home: { looks: "Looking at what its home holds", found: "What its home holds", goes: "Emptying its home", yes: "Empty it", title: ({ app }) => `Empty the home of ${app}?`, loses: "Its settings, its history and its logins go for good, in every project. The file that describes the app is not touched." },
+  entry: { looks: "Looking at what would go", found: "What would go", goes: "Removing it", yes: "Remove it", title: ({ app, entry }) => `Remove ${entry} from the home of ${app}?`, loses: "It goes from every home the app has, for good, and so does each tool that is listed with it because nothing asks for it any more." },
+  app: { goes: "Deleting the app" },
 };
 
 /** How a cleaning goes, or what a check of one finds. */
@@ -4219,7 +4258,7 @@ function drawCleaning(cleaning) {
     }));
     const again = button("Check again", () => clean(at, true, of));
     const apply = button(`${say.yes}…`, async () => {
-      if (await ask(of.app ? `${of.app}: ${say.title.toLowerCase()}` : say.title, say.loses, say.yes)) await clean(at, false, of);
+      if (await ask(say.title(of), say.loses, say.yes)) await clean(at, false, of);
     }, "danger");
     if (how === "under way") return [checks ? say.looks : say.goes, () => going(checks)];
     if (how === "stopped") return ["Stopped before its end", () => over("", ["None of what it found is gone."], again, done)];
@@ -4576,11 +4615,13 @@ function chooseProject() {
   box.showModal();
 }
 
-function ask(title, text, yes) {
+function ask(title, text, yes, also) {
   return new Promise((answer) => {
     const id = freshId();
-    const box = h("dialog", { "aria-labelledby": id, onclose: () => { box.remove(); answer(box.returnValue === "yes"); } },
+    const more = h("input", { type: "checkbox" });
+    const box = h("dialog", { "aria-labelledby": id, onclose: () => { box.remove(); answer(box.returnValue === "yes" && { also: more.checked }); } },
       h("form", { class: "ask", method: "dialog" }, h("h2", { id }, title), [text].flat().map((line) => h("p", {}, line)),
+        also && h("label", { class: "switch" }, more, also),
         h("div", { class: "row" }, h("button", { class: "button", value: "no", autofocus: true }, "Cancel"), h("button", { class: "button danger", value: "yes" }, yes))));
     document.body.append(box);
     box.showModal();

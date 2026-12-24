@@ -344,6 +344,11 @@ label.button:has(:focus-visible) { outline: 2px solid var(--ink); outline-offset
 .entry .notice h3 { margin-top: 0; }
 .as-said { white-space: pre-wrap; overflow-wrap: anywhere; }
 .brings li { overflow-wrap: anywhere; }
+.holds li { display: flex; align-items: center; gap: 0.2rem 0.9rem; padding: 0.3rem 0; }
+.holds li + li { border-top: 1px solid var(--line); }
+.holds li > :first-child { flex: 1; min-width: 0; color: var(--ink); overflow-wrap: anywhere; }
+.holds small { display: block; color: var(--muted); font-size: 0.87rem; }
+.holds .size { flex: none; color: var(--muted); font-size: 0.9rem; font-variant-numeric: tabular-nums; }
 
 /* The file: what will be written, as it will be written. */
 .ink-pane { grid-area: file; background: var(--stone); color: var(--stone-ink); display: flex; flex-direction: column; min-width: 0; overflow: hidden; }

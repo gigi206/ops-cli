@@ -2548,6 +2548,9 @@ pub(crate) enum Taken<'a> {
     /// The mise tools the configuration does not declare and the installed versions nothing asks
     /// for, of the one app named or of every one with a home.
     Unused(Option<&'a str>),
+    /// This entry of each home of one app, named relative to it, and the tools the configuration
+    /// does not declare, which every prune but a reset takes.
+    Entry(&'a str, &'a str),
     /// All that the homes of one app hold.
     Everything(&'a str),
 }
@@ -2556,23 +2559,41 @@ pub(crate) enum Taken<'a> {
 /// process that runs sbx to do it. `Err` when the app is no name an app can have, which the command
 /// could read as a flag of its own.
 pub(crate) fn prune_args(taken: Taken<'_>, apply: bool) -> Result<Vec<OsString>, String> {
-    let (app, flag) = match taken {
-        Taken::Unused(app) => (app, "--stale"),
-        Taken::Everything(app) => (Some(app), "--reset"),
+    let (app, what) = match taken {
+        Taken::Unused(app) => (app, vec!["--stale".to_string()]),
+        Taken::Entry(app, entry) => {
+            // The command refuses an entry it could take for a flag, and reads this as the same one.
+            let dash = if entry.starts_with('-') { "./" } else { "" };
+            (Some(app), vec!["--drop".into(), format!("{dash}{entry}")])
+        }
+        Taken::Everything(app) => (Some(app), vec!["--reset".to_string()]),
     };
-    if let Some(name) = app.filter(|name| !config::is_valid_app_name(name)) {
-        return Err(format!(
-            "no app is named `{}`: {}",
-            diag::visible(name),
-            config::NAME_RULE
-        ));
-    }
-    Ok(["app", "prune", app.unwrap_or("--all")]
-        .into_iter()
-        .chain([flag])
-        .chain(apply.then_some("--yes"))
+    app.map_or(Ok(()), an_app)?;
+    let mut args: Vec<OsString> = ["app", "prune", app.unwrap_or("--all")]
         .map(OsString::from)
-        .collect())
+        .to_vec();
+    args.extend(what.into_iter().map(OsString::from));
+    args.extend(apply.then(|| "--yes".into()));
+    Ok(args)
+}
+
+/// The arguments that remove the profile of the app `name` and its homes with all they hold, for a
+/// process that runs sbx to do it. `Err` as for [`prune_args`].
+pub(crate) fn purge_args(name: &str) -> Result<Vec<OsString>, String> {
+    an_app(name)?;
+    Ok(["app", "rm", name, "--purge"].map(OsString::from).to_vec())
+}
+
+/// Refuse a `name` no app can have.
+fn an_app(name: &str) -> Result<(), String> {
+    if config::is_valid_app_name(name) {
+        return Ok(());
+    }
+    Err(format!(
+        "no app is named `{}`: {}",
+        diag::visible(name),
+        config::NAME_RULE
+    ))
 }
 
 /// What `sbx app prune` was asked to do: which app(s), whether the caches go too, and whether this
@@ -2691,7 +2712,7 @@ fn parse_prune_args(args: &[OsString]) -> Result<PruneArgs, ExitCode> {
 
 #[cfg(test)]
 mod prune_args_tests {
-    use super::{Taken, parse_prune_args, prune_args};
+    use super::{AppRmArgs, Taken, parse_app_rm, parse_prune_args, prune_args, purge_args};
     use std::ffi::OsString;
 
     fn parse(args: &[&str]) -> Result<super::PruneArgs, std::process::ExitCode> {
@@ -2705,6 +2726,7 @@ mod prune_args_tests {
         for taken in [
             Taken::Unused(None),
             Taken::Unused(Some("demo")),
+            Taken::Entry("demo", ".local/share/pnpm"),
             Taken::Everything("demo"),
         ] {
             for apply in [false, true] {
@@ -2713,20 +2735,38 @@ mod prune_args_tests {
                 let Ok(read) = parse_prune_args(&args[2..]) else {
                     panic!("{args:?} is not a prune");
                 };
-                let told = match read.name.as_deref() {
-                    Some(app) if read.reset => Taken::Everything(app),
-                    app => Taken::Unused(app),
+                let told = match (read.name.as_deref(), read.drop.as_slice()) {
+                    (Some(app), []) if read.reset => Taken::Everything(app),
+                    (Some(app), [entry]) => Taken::Entry(app, entry),
+                    (app, _) => Taken::Unused(app),
                 };
                 assert_eq!(told, taken, "{args:?}");
                 assert_eq!(read.apply, apply, "{args:?}");
                 assert_eq!(read.all, read.name.is_none(), "{args:?}");
-                assert_eq!(read.stale, !read.reset, "{args:?}");
-                assert!(read.drop.is_empty(), "{args:?}");
+                assert_eq!(read.stale, matches!(taken, Taken::Unused(_)), "{args:?}");
             }
         }
+        // An entry the command could take for a flag is the same one, named another way.
+        let args = prune_args(Taken::Entry("demo", "--reset"), true).unwrap();
+        let Ok(read) = parse_prune_args(&args[2..]) else {
+            panic!("{args:?} is not a prune");
+        };
+        assert_eq!((read.drop, read.reset), (vec!["./--reset".into()], false));
+
+        let args = purge_args("demo").unwrap();
+        assert_eq!(args[..2], ["app", "rm"]);
+        assert!(matches!(
+            parse_app_rm(&args[2..]),
+            AppRmArgs::Ok { purge: true, gc: false, names } if names == ["demo"]
+        ));
         for name in ["--all", "-y", "", "..", "a b"] {
-            for taken in [Taken::Unused(Some(name)), Taken::Everything(name)] {
-                let refused = prune_args(taken, true).unwrap_err();
+            for refused in [
+                prune_args(Taken::Unused(Some(name)), true),
+                prune_args(Taken::Entry(name, ".cache"), true),
+                prune_args(Taken::Everything(name), true),
+                purge_args(name),
+            ] {
+                let refused = refused.unwrap_err();
                 assert!(
                     refused.starts_with(&format!("no app is named `{name}`")),
                     "{refused}"

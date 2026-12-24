@@ -294,9 +294,26 @@ fn the_page_reads_what_the_other_verbs_answer() {
     page.goes("#/storage");
     page.presses("Measure what takes room");
     page.until("sbx.named('Measure again')");
-    page.clicks("[...document.querySelectorAll('.page summary')].find((el) => el.textContent.startsWith('demo'))");
+    let unfolds = |page: &mut Browser| {
+        page.clicks("[...document.querySelectorAll('.page summary')].find((el) => el.textContent.startsWith('demo'))");
+    };
+    unfolds(&mut page);
     page.until("sbx.named('Empty its home…')");
+    let part = kept.with_file_name("part");
+    std::fs::write(&part, "of it").unwrap();
+    page.presses("See what it holds");
+    page.until("sbx.named('Remove part…')");
     right(&mut page);
+    page.presses("Remove part…");
+    page.reads("What would go");
+    assert!(part.exists(), "gone at a look");
+    page.presses("Remove it…");
+    page.agrees("Remove it");
+    page.reads("The cleaning has ended");
+    assert!(kept.exists() && !part.exists(), "not that part alone");
+    page.presses("Done");
+    page.until("sbx.named('Measure again')");
+    unfolds(&mut page);
     page.presses("Empty its home…");
     page.reads("What its home holds");
     assert!(kept.exists(), "gone at a look");
@@ -306,6 +323,14 @@ fn the_page_reads_what_the_other_verbs_answer() {
     assert!(!kept.exists(), "still there");
     page.presses("Done");
     // What it freed is measured again.
+    page.until("sbx.named('Measure again')");
+    unfolds(&mut page);
+    page.presses("Delete the app and its home…");
+    page.agrees("Delete");
+    page.reads("The cleaning has ended");
+    let home = kept.parent().unwrap();
+    assert!(!home.exists() && !config.join("apps/demo.toml").exists());
+    page.presses("Done");
     page.until("sbx.named('Measure again')");
 
     page.goes("#/checks");
