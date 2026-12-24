@@ -45,7 +45,7 @@
         fs-refusal off
       gui: wayland (exposure depends on your compositor)
       allow_insecure_http: enabled
-      gpu: enabled (mesa)
+      gpu: enabled (mesa: Intel/AMD/nouveau; NVIDIA through the host's own driver)
       audio: enabled (microphone + playback)
       dbus: in-cage portal (file chooser + theme + notifications)
       limits: MemoryHigh=4G, MemoryMax=8G, TasksMax=512

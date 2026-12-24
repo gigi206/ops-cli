@@ -9,20 +9,17 @@ use crate::{net_mode_word, short_rev};
 
 use super::format::{
     bind_mode_tag, capture_line, channel_text, fresh_releases_line, opt_provenance_tag,
-    package_line, provenance_parts, provenance_tag, sanitized_list, service_line,
+    package_line, provenance_parts, provenance_tag, service_line, visible_list,
     websocket_secret_line, write_net_posture_head, write_notify, write_tasks,
 };
 
 /// The layered environment, after the trust gate. Shown even when empty: a reader looking for a
 /// variable they set needs to see that nothing carries it.
 ///
-/// The key and the value pass through [`crate::sandbox::sanitize`]. `[env]` is the one table a
-/// project supplies that applies **without** trust, so an escape sequence in a value reached this
-/// line from a repository nobody approved: `E1 = "v\u{1b}[2K…"` erased the lines above it, which
-/// on this surface are the warnings saying the project is untrusted. Every other field a project
-/// supplies is either gated by trust or reported through `diag::warn`, which has sanitized all
-/// along. `--json` and `sbx config get` keep the bytes: one is a document for a machine, the other
-/// is the value itself.
+/// The key and the value are written as [`crate::diag::visible`] writes them: nothing validates what
+/// a value holds, and an escape sequence in one (`E1 = "v\u{1b}[2K…"`) would erase the lines above
+/// it, which on this surface say where each setting comes from. Nothing is cut. `--json` and
+/// `sbx config get` keep the bytes: one is a document for a machine, the other is the value itself.
 fn env_section(env: &[config::view::EnvVar], pal: &style::Palette) -> String {
     use std::fmt::Write as _;
     let (h, n, dim, r) = (pal.head, pal.name, pal.dim, pal.reset);
@@ -35,8 +32,8 @@ fn env_section(env: &[config::view::EnvVar], pal: &style::Palette) -> String {
             let _ = writeln!(
                 o,
                 "    {n}{}{r}={}{}",
-                crate::sandbox::sanitize(&e.key),
-                crate::sandbox::sanitize(&e.value),
+                crate::diag::visible(&e.key),
+                crate::diag::visible(&e.value),
                 opt_provenance_tag(e.layer, pal)
             );
         }
@@ -277,14 +274,26 @@ fn proc_section(
         provenance_tag(view.proc_origin, pal)
     );
     if details {
-        for rule in &p.allow {
-            let _ = writeln!(o, "      {dim}allow{r} {rule}");
-        }
-        for rule in &p.deny {
-            let _ = writeln!(o, "      {dim}deny{r}  {rule}");
-        }
+        write_proc_rules(&mut o, p, "      ", pal);
     }
     Some(o)
+}
+
+/// The exec rules of a policy, one per line, indented by `indent`.
+pub(super) fn write_proc_rules(
+    o: &mut String,
+    proc: &config::view::ProcView,
+    indent: &str,
+    pal: &style::Palette,
+) {
+    use std::fmt::Write as _;
+    let (dim, r) = (pal.dim, pal.reset);
+    for rule in &proc.allow {
+        let _ = writeln!(o, "{indent}{dim}allow{r} {rule}");
+    }
+    for rule in &proc.deny {
+        let _ = writeln!(o, "{indent}{dim}deny{r}  {rule}");
+    }
 }
 
 /// The refusal notifications. Summarised as one mode when every event shares it (the common case,
@@ -322,6 +331,9 @@ fn timezone_section(view: &config::view::ConfigView, pal: &style::Palette) -> Op
     ))
 }
 
+/// Whose hardware an opened `gpu` covers, and by which driver.
+const GPU_COVERS: &str = "mesa: Intel/AMD/nouveau; NVIDIA through the host's own driver";
+
 /// The desktop holes, each shown only when opened so a config that opened none stays uncluttered:
 /// GUI (with the compositor caveat on `wayland`, and what `offscreen` supplies since it exposes
 /// nothing), GPU, audio, and the in-cage D-Bus portal.
@@ -350,7 +362,7 @@ fn desktop_sections(view: &config::view::ConfigView, pal: &style::Palette) -> Op
     if view.gpu {
         let _ = writeln!(
             o,
-            "  {h}gpu:{r} enabled {dim}(mesa: Intel/AMD/nouveau){r}{}",
+            "  {h}gpu:{r} enabled {dim}({GPU_COVERS}){r}{}",
             provenance_tag(view.gpu_origin, pal)
         );
     }
@@ -491,7 +503,7 @@ fn grants_section(view: &config::view::ConfigView, pal: &style::Palette) -> Opti
         let _ = writeln!(
             o,
             "  {h}fs deny:{r} {} {dim}(closed to the cage; the name stays visible){r}{}",
-            sanitized_list(&view.fs_deny),
+            visible_list(&view.fs_deny),
             provenance_tag(view.fs_origin, pal)
         );
     }
@@ -505,7 +517,7 @@ fn grants_section(view: &config::view::ConfigView, pal: &style::Palette) -> Opti
         let _ = writeln!(
             o,
             "  {h}fs scan:{r} {} {dim}(content closed at every open; {ceiling}){r}{}",
-            sanitized_list(&view.fs_scan),
+            visible_list(&view.fs_scan),
             provenance_tag(view.fs_origin, pal)
         );
     }
@@ -513,7 +525,7 @@ fn grants_section(view: &config::view::ConfigView, pal: &style::Palette) -> Opti
         let _ = writeln!(
             o,
             "  {h}fs readonly:{r} {} {dim}(readable in the cage, not writable){r}{}",
-            sanitized_list(&view.fs_readonly),
+            visible_list(&view.fs_readonly),
             provenance_tag(view.fs_origin, pal)
         );
     }
@@ -961,8 +973,8 @@ fn app_row_env(o: &mut String, app: &config::view::AppView, pal: &style::Palette
                 let _ = writeln!(
                     o,
                     "        {n}{}{r}={}",
-                    crate::sandbox::sanitize(&e.key),
-                    crate::sandbox::sanitize(&e.value)
+                    crate::diag::visible(&e.key),
+                    crate::diag::visible(&e.value)
                 );
             }
         } else {
@@ -1106,6 +1118,7 @@ fn app_row_network(
                 ask_notice,
                 allow,
                 deny,
+                reserve,
                 builtin,
                 ..
             } if details => {
@@ -1126,6 +1139,7 @@ fn app_row_network(
                 for rule in deny {
                     let _ = writeln!(o, "        {warn}deny{r}  {n}{rule}{r}");
                 }
+                write_reserve(o, reserve, "        ", pal);
                 let _ = writeln!(
                     o,
                     "        {dim}built-in (always allowed, so self-equip works):{r}"
@@ -1211,12 +1225,7 @@ fn app_row_postures(
             p.deny.len()
         );
         if details {
-            for rule in &p.allow {
-                let _ = writeln!(o, "        {dim}allow{r} {rule}");
-            }
-            for rule in &p.deny {
-                let _ = writeln!(o, "        {dim}deny{r}  {rule}");
-            }
+            write_proc_rules(o, p, "        ", pal);
         }
     }
     if let Some(notify) = &app.notify {
@@ -1258,7 +1267,7 @@ fn app_row_postures(
     // The GPU posture the overlay sets (`Some(true)`/`Some(false)`); `None` inherits.
     match app.gpu {
         Some(true) => {
-            let _ = writeln!(o, "      {dim}gpu:{r} enabled {dim}(mesa){r}");
+            let _ = writeln!(o, "      {dim}gpu:{r} enabled {dim}({GPU_COVERS}){r}");
         }
         Some(false) => {
             let _ = writeln!(o, "      {dim}gpu:{r} disabled");
@@ -1347,7 +1356,7 @@ fn app_row_fs(o: &mut String, app: &config::view::AppView, pal: &style::Palette)
     use std::fmt::Write as _;
     let (dim, r) = (pal.dim, pal.reset);
     if !app.fs_deny.is_empty() {
-        let _ = writeln!(o, "      {dim}fs deny:{r} {}", sanitized_list(&app.fs_deny));
+        let _ = writeln!(o, "      {dim}fs deny:{r} {}", visible_list(&app.fs_deny));
     }
     // A ceiling of the overlay's applies to the baseline's shapes too, so it is said on its own
     // when the overlay scans for none.
@@ -1355,7 +1364,7 @@ fn app_row_fs(o: &mut String, app: &config::view::AppView, pal: &style::Palette)
         let ceiling = app
             .fs_scan_max_kb
             .map(|kb| format!("{dim}(first {kb} KiB of each file){r}"));
-        let shapes = (!app.fs_scan.is_empty()).then(|| sanitized_list(&app.fs_scan));
+        let shapes = (!app.fs_scan.is_empty()).then(|| visible_list(&app.fs_scan));
         let said: Vec<_> = shapes.into_iter().chain(ceiling).collect();
         let _ = writeln!(o, "      {dim}fs scan:{r} {}", said.join(" "));
     }
@@ -1363,7 +1372,7 @@ fn app_row_fs(o: &mut String, app: &config::view::AppView, pal: &style::Palette)
         let _ = writeln!(
             o,
             "      {dim}fs readonly:{r} {}",
-            sanitized_list(&app.fs_readonly)
+            visible_list(&app.fs_readonly)
         );
     }
     if let Some(writable) = app.fs_git_writable {
@@ -2937,7 +2946,8 @@ mod tests {
 
     /// An app overlay that captures traffic, or closes a tunnel carrying a secret, says so in the
     /// roster's compact form as under `--details`, in the baseline's words; the groups a credential
-    /// may travel across come with the rules under `--details`.
+    /// may travel across, and the programs a rule is reserved for, come with the rules under
+    /// `--details`.
     #[test]
     fn an_app_overlays_capture_is_stated_in_the_roster() {
         use config::view::*;
@@ -2955,9 +2965,14 @@ mod tests {
         if let NetworkView::Allowlist {
             websocket_secret,
             shared_credential,
+            reserve,
             ..
         } = &mut net
         {
+            *reserve = vec![ReserveView {
+                rule: "api.example.com:443".into(),
+                by: vec!["git".into()],
+            }];
             *websocket_secret = "block".into();
             *shared_credential = vec![vec!["a.example.com".into(), "b.example.com".into()]];
         }
@@ -2983,6 +2998,11 @@ mod tests {
                 details,
                 "the credential groups are listed with the rules:\n{out}"
             );
+            assert_eq!(
+                out.contains("        reserve api.example.com:443 for git\n"),
+                details,
+                "a reserved rule reads as open to every program without it:\n{out}"
+            );
         }
     }
 
@@ -3004,11 +3024,22 @@ mod tests {
                 app("shared-app", Some(NetworkView::Shared), None),
                 app("none-app", Some(NetworkView::Isolated), None),
                 app("gui-app", None, Some(GuiView::Wayland)),
+                AppView {
+                    gpu: Some(true),
+                    ..blank_app_view("gpu-app")
+                },
             ],
+            gpu: true,
             ..blank_config_view()
         };
 
         let out = render_config(&view, &style::Palette::plain(), false);
+        let covers = "gpu: enabled (mesa: Intel/AMD/nouveau; NVIDIA through the host's own driver)";
+        assert_eq!(
+            out.matches(covers).count(),
+            2,
+            "the baseline and an app must name the hardware `gpu` covers alike:\n{out}"
+        );
         // Each app line is six-space-indented, so these substrings match the overlay, not the
         // two-space baseline `network: shared (host network)` line.
         assert!(
@@ -3113,6 +3144,46 @@ mod tests {
         );
         // Witness: an ordinary pair is untouched, so the render is not mangling values.
         assert!(out.contains("PLAIN=ordinary value"), "{out}");
+    }
+
+    /// A value is shown whole however long it is, by each of the views that print one: cut, it would
+    /// read as what the config holds. An `[fs]` entry is a path, and a cut one is another path.
+    #[test]
+    fn a_long_value_is_shown_whole() {
+        use config::view::{AppEnvVar, EnvVar};
+        let p = style::Palette::plain();
+        let long = "x".repeat(2 * crate::sandbox::SANITIZED_CHARS);
+        let (key, value, layer) = (|| "LONG".to_string(), || long.clone(), None);
+
+        let mut view = blank_config_view();
+        view.env = vec![EnvVar {
+            key: key(),
+            value: value(),
+            layer,
+        }];
+        view.fs_deny = vec![value()];
+        let mut app = blank_app_view("demo-app");
+        app.env = vec![AppEnvVar {
+            key: key(),
+            value: value(),
+            layer,
+        }];
+        app.fs_deny = vec![value()];
+        view.apps = vec![app];
+        let out = render_config(&view, &p, true);
+        assert_eq!(out.matches(&format!("LONG={long}\n")).count(), 2, "{out}");
+        assert_eq!(out.matches(&format!("fs deny: {long}")).count(), 2, "{out}");
+
+        let mut detail = app_detail::sample_app_detail_view();
+        detail.env = vec![AppEnvVar {
+            key: key(),
+            value: value(),
+            layer,
+        }];
+        detail.fs_deny = vec![value()];
+        let out = app_detail::render_app_detail(&detail, &p, true);
+        assert!(out.contains(&format!("LONG={long}\n")), "{out}");
+        assert!(out.contains(&format!("fs deny: {long}")), "{out}");
     }
 
     #[test]
@@ -3290,7 +3361,7 @@ mod tests {
 
     /// `[fs]` is honored from a project nobody approved, and each of its three lists is printed
     /// by the three views that show it. The loader refuses an entry that carries a control
-    /// character or one that reorders a line; each view filters the list again, so a list a second
+    /// character or one that reorders a line; each view escapes the list again, so a list a second
     /// producer builds cannot rewrite the grants it is printed among either.
     #[test]
     fn no_fs_list_can_rewrite_or_reorder_the_view_it_is_printed_in() {
@@ -3342,7 +3413,11 @@ mod tests {
                     "{view}: {:?}",
                     lines[0]
                 );
-                assert!(lines[0].contains("x vne. "), "{view}: {:?}", lines[0]);
+                assert!(
+                    lines[0].contains(r"x\u{202e}vne.\u{202c}"),
+                    "{view}: {:?}",
+                    lines[0]
+                );
             }
             assert!(!out.contains("\nfs deny: none"), "{view}: {out}");
         }

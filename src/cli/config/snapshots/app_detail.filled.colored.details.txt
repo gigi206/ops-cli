@@ -26,6 +26,9 @@
       allow [1;36mchannels.nixos.org[0m
     [2m(deny wins over allow)[0m
   [1mproc:[0m    enforce [2m(2 allow, 1 deny)[0m  [32m(app:project)[0m
+    [2mallow[0m git
+    [2mallow[0m npm
+    [2mdeny[0m  curl
   [1mnotify:[0m  [2mper event[0m [2m(a repeat waits 300s)[0m  [1;36m(app:global)[0m
       [2mnet-refusal[0m once
       [2mfs-refusal[0m off

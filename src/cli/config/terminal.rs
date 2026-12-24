@@ -8,8 +8,8 @@
 //! writes it: nothing is cut, and what was escaped stays visible to the reader. The JSON documents
 //! serialize the views themselves and keep their bytes.
 //!
-//! Two kinds of value are left as they are, because the renderers already fold them where they
-//! print them, through [`crate::sandbox::sanitize`]: an environment variable's key and value, and
+//! Two kinds of value are left as they are, because the renderers write them that way themselves
+//! where they print them: an environment variable's key and value, and
 //! the three `[fs]` lists.
 //!
 //! Every struct is taken apart field by field with no `..`, so a field added to a view does not
@@ -302,7 +302,7 @@ fn texts(values: &[String]) -> Vec<String> {
 }
 
 /// A baseline environment variable, left as it is: the renderer folds its key and value where it
-/// prints them.
+/// prints them, each written as [`crate::diag::visible`] writes it.
 fn env_var(var: &EnvVar) -> EnvVar {
     let EnvVar { key, value, layer } = var;
     EnvVar {

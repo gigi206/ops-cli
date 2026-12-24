@@ -26,6 +26,9 @@ sbx config — app loaded resolved for /proj
       allow channels.nixos.org
     (deny wins over allow)
   proc:    enforce (2 allow, 1 deny)  (app:project)
+    allow git
+    allow npm
+    deny  curl
   notify:  per event (a repeat waits 300s)  (app:global)
       net-refusal once
       fs-refusal off

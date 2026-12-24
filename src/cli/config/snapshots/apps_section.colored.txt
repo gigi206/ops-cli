@@ -22,7 +22,7 @@
         [2mfs-refusal[0m off
       [2mgui:[0m wayland [2m(exposure depends on your compositor)[0m
       [2mallow_insecure_http:[0m enabled
-      [2mgpu:[0m enabled [2m(mesa)[0m
+      [2mgpu:[0m enabled [2m(mesa: Intel/AMD/nouveau; NVIDIA through the host's own driver)[0m
       [2maudio:[0m enabled [2m(microphone + playback)[0m
       [2mdbus:[0m in-cage portal [2m(file chooser + theme + notifications)[0m
       [2mlimits:[0m MemoryHigh=4G, MemoryMax=8G, TasksMax=512

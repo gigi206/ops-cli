@@ -42,8 +42,9 @@ explain what was dropped and why. No launch, no nix, no network.
 Every value is printed as text, so a file nobody has approved yet cannot drive the terminal it is
 read in. A control character, a character that reorders a line or a line separator is written
 out as an escape (`\x1b`, `\u{202e}`, `\u{2028}`, a line break as `\x0a`), or replaced by a
-space in an environment value, a `[fs]` entry and an operation's description. `--json` keeps the
-bytes the file holds.
+space in an operation's description, which is cut at 200 characters. An environment value or a
+`[fs]` entry is shown whole, however long, though a warning that quotes one is a single line
+cut at 512. `--json` keeps the bytes the file holds.
 
 The declared operations are the **static** view of `[task.<name>]`, and the one place to
 confirm a block survived validation without launching anything:
@@ -143,7 +144,8 @@ The allow and deny rules are listed too, one per line, since a rule is a whole c
 unreadable. What stays behind `--details` is the machinery that decides nothing about
 reachability: muted hosts (they only keep a denied request out of the default log),
 HTTP/2 designations (a transport choice), and the always-allowed built-in set (identical
-for every app). The compact view counts the first two instead.
+for every app). The compact view counts the first two instead. The `[proc]` rules are behind
+`--details` too, one per line, with their count shown either way.
 
 ## `sbx config check`
 

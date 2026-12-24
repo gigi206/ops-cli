@@ -221,6 +221,8 @@ contract = { arg = "--F02RLO" }
         "F05",
         "F06",
         "F07",
+        "F08\\u{2028}",
+        "F10",
         "F11",
         "F13",
     ] {
@@ -229,14 +231,11 @@ contract = { arg = "--F02RLO" }
             "`{tag}` is not shown escaped:\n{shown}"
         );
     }
-    // Folded instead: a task's description where it is read, before any view holds it, and an
-    // environment variable where it is printed.
-    for folded in ["F08  X", "F09 X", "F10 X"] {
-        assert!(
-            shown.contains(folded),
-            "`{folded}` is not shown folded:\n{shown}"
-        );
-    }
+    // Folded instead: a task's description, where it is read, before any view holds it.
+    assert!(
+        shown.contains("F09 X"),
+        "the description is not shown folded:\n{shown}"
+    );
 
     // The machine document is not a terminal: it keeps the bytes the config holds.
     let doc = common::json_of(&fx.run_ok(&["config", "show", "--json"]));

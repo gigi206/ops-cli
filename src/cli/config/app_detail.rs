@@ -10,7 +10,7 @@ use crate::style;
 
 use super::format::{
     app_provenance_parts, app_provenance_tag, bind_mode_tag, channel_text, fresh_releases_line,
-    opt_provenance_tag, package_line, sanitized_list, service_line, write_net_posture_head,
+    opt_provenance_tag, package_line, service_line, visible_list, write_net_posture_head,
     write_notify, write_tasks,
 };
 
@@ -200,6 +200,9 @@ fn app_detail_postures(
             view.proc.allow.len(),
             view.proc.deny.len()
         );
+        if details {
+            super::render::write_proc_rules(o, &view.proc, "    ", pal);
+        }
     }
 
     // The effective refusal notifications — shown whenever somebody set them, even when every event
@@ -409,7 +412,7 @@ fn app_detail_fs(o: &mut String, view: &config::view::AppDetailView, pal: &style
         let _ = writeln!(
             o,
             "  {h}fs deny:{r} {} {dim}(closed to the cage){r}{fs_tag}",
-            sanitized_list(&view.fs_deny)
+            visible_list(&view.fs_deny)
         );
     }
     if !view.fs_scan.is_empty() {
@@ -420,14 +423,14 @@ fn app_detail_fs(o: &mut String, view: &config::view::AppDetailView, pal: &style
         let _ = writeln!(
             o,
             "  {h}fs scan:{r} {} {dim}(content closed at every open; {ceiling}){r}{fs_tag}",
-            sanitized_list(&view.fs_scan)
+            visible_list(&view.fs_scan)
         );
     }
     if !view.fs_readonly.is_empty() {
         let _ = writeln!(
             o,
             "  {h}fs readonly:{r} {} {dim}(readable, not writable){r}{fs_tag}",
-            sanitized_list(&view.fs_readonly)
+            visible_list(&view.fs_readonly)
         );
     }
     if view.fs_git_writable {
@@ -484,7 +487,7 @@ fn app_detail_collections(
                 .env
                 .iter()
                 .map(|e| {
-                    let key = crate::sandbox::sanitize(&e.key);
+                    let key = crate::diag::visible(&e.key);
                     format!("{n}{key}{r}{}", listed_tag(e.layer, pal))
                 })
                 .collect::<Vec<_>>(),
@@ -502,8 +505,8 @@ fn app_detail_collections(
             let _ = writeln!(
                 o,
                 "    {n}{}{r}={}{}",
-                crate::sandbox::sanitize(&e.key),
-                crate::sandbox::sanitize(&e.value),
+                crate::diag::visible(&e.key),
+                crate::diag::visible(&e.value),
                 opt_provenance_tag(e.layer, pal)
             );
         }

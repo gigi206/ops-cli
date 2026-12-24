@@ -2019,7 +2019,8 @@ pub(super) const PAGES: &[Page] = &[
             reads it host-side at launch), a package's full backend line, a credential's shape and\n\
             sources. --details also carries the allowlist machinery the compact view counts\n\
             instead: the muted hosts, the HTTP/2 designations and the always-allowed built-in set,\n\
-            none of which change what the app can reach.\n\
+            none of which change what the app can reach. The [proc] rules are counted in the\n\
+            compact view and listed one per line with --details.\n\
             \n\
             The nixpkgs line beside the packages is the channel the app's nix: packages and its\n\
             base userland are built from. It is the one field of this view the *directory*\n\
