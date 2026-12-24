@@ -81,10 +81,11 @@ nonce      = false     # unforgeable substitution placeholders, see Output
 
 Declared as a `[task.defaults]` sub-table rather than bare keys beside the entries, so a setting can
 never be swallowed by whichever task table happens to precede it in the file. A task can therefore
-not be named `defaults`. Nor can its name begin with `-`: every `sbx task` verb reads such an
-argument as an option, so the operation could never be named on the command line. A `timeout` takes `"30s"`, `"5m"`, `"2h"` or bare seconds, and may never
-be zero. A `max_output` takes bytes with an optional `B` / `KiB` / `MiB` / `K` / `M` suffix
-(`"64KiB"`, `"1MiB"`, `"4096"`), and must be positive.
+not be named `defaults`. A name is 1 to 64 letters, digits, `.`, `_` or `-`, and is neither `.` nor
+`..`. Nor can it begin with `-`: every `sbx task` verb reads such an argument as an option, so the
+operation could never be named on the command line. A `timeout` takes `"30s"`, `"5m"`, `"2h"` or
+bare seconds, and may never be zero. A `max_output` takes bytes with an optional `B` / `KiB` / `MiB`
+/ `K` / `M` suffix (`"64KiB"`, `"1MiB"`, `"4096"`), and must be positive.
 
 The table is read at the top level of the global config and of a trusted project's `.sbx.toml`. Under
 an app, in its profile or in a bundle it changes nothing, and the configuration that holds one says
@@ -208,10 +209,11 @@ cmd = ["cargo", "fmt", "--check"]
 cmd = ["cargo", "fmt", "--check"]
 ```
 
-Then, from the host:
+`sbx config show` lists what this configuration declares, and needs no session. Then, from the host,
+while a session runs:
 
 ```sh
-sbx task list                 # what this configuration declares
+sbx task list                 # what the running sessions offer
 sbx task show db-query        # one operation in full, with where it was declared
 sbx task secrets              # the credentials the plane would hand out
 sbx task run gh-issue -p repo=demo-org/demo-app
