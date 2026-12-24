@@ -20,10 +20,12 @@ ready = { tcp = 8100 }
 
 Each service starts before the application's own command, in the order their names sort. They are
 not started for `sbx doctor`, `sbx test`, or any other verb that does not run a cage.
+`sbx upgrade mise` does run cages, for the baseline and for each application with a `mise:` package:
+the services declared there start too, and end with the roll. Its `--dry-run` goes without them.
 
 `[service]` is a **security field**, honored from the global config or a trusted project and ignored
-from an untrusted one. An entry runs a program of its choosing at every launch, before anything
-else, which is the same grant `cmd` carries.
+from an untrusted one. An entry runs a program of its choosing at every launch, before the
+application, which is the same grant `cmd` carries.
 
 See also: [`[network]`](network) · [`forward`](../networking/forward) · [Tool bundles](bundles) ·
 [`[open]`](open) · [The trust gate](../concepts/trust)
@@ -33,8 +35,10 @@ See also: [`[network]`](network) · [`forward`](../networking/forward) · [Tool 
 This is a declaration, not a supervisor. sbx starts the process, and that is the whole of it:
 
 - **A service that exits stays dead.** Nothing restarts it, and the application is not told.
-- **There is no ordering between services.** They all start before the command; none waits for
-  another.
+- **There is no dependency between services.** They start one after the other, in the order their
+  names sort, once the bundles' [install steps](bundles#the-install-step) are done. A service with a
+  `ready` gate holds the ones after it, and the application, until its port answers or its `timeout`
+  runs out, so the waits add up.
 - **There is no stop.** A service ends when the cage does, because it is one more process in the
   cage's process namespace, and the cage takes its whole namespace with it.
 
@@ -104,7 +108,8 @@ Off is written differently by different people, and asking which spelling a prof
 useful question.
 
 The variable is the one the cage receives, so anything that sets the cage's environment answers it:
-the profile's own [`[env]`](env), a one-shot `--env`, or a variable passed through from your shell.
+the profile's own [`[env]`](env) or a one-shot `--env`. A variable exported in your shell does not
+reach the cage, `TERM`, `LANG` and `LC_ALL` aside.
 
 This is a comparison, not an expression, and not a shell test. sbx builds the cage's environment
 itself, so the condition is answered while the launch is being assembled: a service that fails it is
@@ -127,8 +132,8 @@ enable = [
 If one member cannot be read, the whole condition is dropped rather than the one member: dropping a
 single term of an `and` would quietly loosen what the profile asked for, and a service running under
 half a condition is worse than one running under none. An `enable` that is `[]`, that names
-no `env`, that carries both `is` and `not`, neither, or empty values, is dropped the same way:
-the service then starts unconditionally.
+no `env`, that carries both `is` and `not`, neither, or an empty list of values, is dropped the same
+way: the service then starts unconditionally.
 
 A list of conditions is always an `and`, and there is no way to write an `or` **across different
 variables**, nor to negate a list as a whole. That is where the field stops: a service that would
@@ -146,7 +151,7 @@ cmd = ["bash", "-c", "test -S ~/relay.sock || exec relay serve"]
 
 Without `ready`, the application starts the moment the service has been launched, which is right
 when it degrades gracefully without it. With `ready`, the launch waits for the port to accept a
-connection on the cage's loopback:
+connection on the cage's loopback, `127.0.0.1`:
 
 ```toml
 ready = { tcp = 8100, timeout = "30s" }
@@ -158,9 +163,10 @@ message names. When it expires the launch **starts the
 application anyway** and says which service it did not see come up. That direction is deliberate: a
 gate that failed the launch would turn a slow auxiliary process into a broken application, and the
 application is the thing you asked for. If it needs the service and the service is late, the
-application's own error is the accurate one. The port is `1-65535` (`0` or out of range
-drops the gate with a warning); a `timeout` of zero drops it too; a malformed gate keeps
-its default with a warning.
+application's own error is the accurate one. The port is `1-65535`. A port of `0` or out of range, a
+gate with no `tcp` or that is not a table, and a `timeout` of zero each drop the gate with a
+warning, and the application starts without waiting. A `timeout` that cannot be read keeps the
+default, with a warning.
 
 The check is a TCP connection and nothing more. It says a socket is accepting, not that the service
 behind it is ready to answer, and no richer probe is offered, because sbx cannot fail the launch on
