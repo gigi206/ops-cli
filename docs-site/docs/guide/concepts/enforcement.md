@@ -113,8 +113,9 @@ trusted-only surface reduction undone, not a change to the namespace/capability 
 Mounts are also what closes a path *inside* the project tree. An [`[fs]`](../configuration/fs)
 entry mounts a decoy over a project path (an empty mode-000 file, or an empty directory), or
 re-binds it read-only over itself. The cage cannot take one apart: removing it is `EBUSY`, and
-`umount2`/`mount`/`unshare` are refused by the filter below. It is the one table that is **not**
-trust-gated, because it can only close a path of the project it is declared in.
+`umount2`/`mount`/`unshare` are refused by the filter below. Its masks are **not** trust-gated,
+because they can only close a path of the project they are declared in. The two keys that widen,
+`git_writable` and `scan_max_kb`, are.
 
 The absence of a capability-bearing user namespace is a **hard failure**, never a
 silent fallback to a weaker engine. See [`sbx doctor`](../getting-started/doctor).
