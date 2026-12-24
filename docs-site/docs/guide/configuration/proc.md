@@ -35,10 +35,12 @@ rule left behind that way. With `mode = "enforce"` and `deny = ["curl"]` in the 
 `deny = ["ssh"]` alone in the project's table:
 
 ```text
-sbx: warning: .sbx.toml: this `proc` posture replaces the one below it rather than adding to it, so `deny` rules the layer below carried do not apply to what runs here: `curl`. To keep them, re-declare them under `deny` in a `[proc]` table here, beside `mode = "enforce"`
+sbx: warning: .sbx.toml: this `proc` posture replaces the one below it rather than adding to it, so `deny` rules the layer below carried do not apply to what runs here: `curl`. To keep them, re-declare them under `deny` in a `[proc]` table here
 ```
 
-Nothing is said for a rule the new table keeps, or covers with a wider one (`cur*` covers `curl`).
+Under a mode that enforces none of them, `off` or `observe`, the message adds the mode to write
+beside them. Nothing is said for a rule the new table keeps, or covers with a wider one (`cur*`
+covers `curl`).
 
 ## Why observe or enforce exec
 

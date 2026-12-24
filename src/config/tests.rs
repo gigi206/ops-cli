@@ -3949,6 +3949,11 @@ fn a_proc_deny_rule_a_layer_above_drops_is_named() {
             said.len() == 1 && said[0].starts_with(from) && said[0].contains(BOTH),
             "{own}: {said:?}"
         );
+        // The mode below is advice only where the posture laid over it enforces none: beside
+        // `ask`, it would let run what `ask` puts to a person.
+        let enforces_none = own.contains("off") || own.contains("observe");
+        let named = said[0].ends_with(", beside `mode = \"enforce\"`");
+        assert_eq!(named, enforces_none, "{own}: {said:?}");
         let through = said[0].contains("restate them through `--config`");
         assert_eq!(through, *from == "override: ", "{own}: {said:?}");
     }

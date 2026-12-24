@@ -489,7 +489,8 @@ pub(super) fn validate_proc(
     }
     let dropped = proc_deny_rules_replaced(parent, &policy);
     if !dropped.is_empty() {
-        warnings.push(replaced_proc_deny_note(source_label, &dropped, parent.mode));
+        let mode = (!policy.enforcing()).then_some(parent.mode);
+        warnings.push(replaced_proc_deny_note(source_label, &dropped, mode));
     }
     Some(policy)
 }
@@ -514,19 +515,23 @@ fn proc_deny_rules_replaced(
 }
 
 /// Said where a `[proc]` replaces the one below it, for the `deny` rules it leaves behind: the
-/// exec counterpart of [`replaced_deny_note`], with the mode they were enforced under.
+/// exec counterpart of [`replaced_deny_note`]. `mode` is the one they were enforced under, named
+/// when the posture laid over it enforces none: under one that does, a `deny` applies as it is, and
+/// the mode below may be the looser of the two.
 fn replaced_proc_deny_note(
     source_label: &str,
     entries: &[String],
-    mode: crate::proc_policy::ProcMode,
+    mode: Option<crate::proc_policy::ProcMode>,
 ) -> String {
+    let beside = mode.map_or_else(String::new, |mode| {
+        format!(", beside `mode = \"{}\"`", mode.as_str())
+    });
     let whose = "rules the layer below carried";
     let whom = "what runs here";
     format!(
-        "{}. {}, beside `mode = \"{}\"`",
+        "{}. {}{beside}",
         replaced_fact(source_label, "proc", "deny", whose, whom, entries),
-        how_to_keep(source_label, "proc", "deny"),
-        mode.as_str()
+        how_to_keep(source_label, "proc", "deny")
     )
 }
 
