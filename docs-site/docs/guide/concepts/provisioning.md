@@ -38,7 +38,7 @@ rewrite no channel lock: `provision` re-runs the apps' bundle install steps, and
 ## The shared store
 
 `sbx` drives nix **daemonlessly**: no host `/nix`, no `nix-daemon`, no multi-user
-setup. It provisions the base userland (glibc, gcc, bash, coreutils, and more) into
+setup. It provisions the base userland (glibc, the C++ runtime, bash, coreutils, and more; no compiler) into
 its own user-owned store at `<data>/store/nix/store`, keeps each output alive with a
 gcroot, and binds that store **read-only** into a cage as `/nix`.
 
@@ -172,14 +172,15 @@ it.
 
 ## The nix-ld shim for cross-glibc tools
 
-A tool pinned to a *different* nixpkgs channel than the base is built against a
-different glibc. To keep it running, the base userland provides a **nix-ld shim** at
-the standard loader path, `/lib64/ld-linux-x86-64.so.2` on x86_64 and
-`/lib/ld-linux-aarch64.so.1` on aarch64: a foreign binary that hard-codes it resolves
-the shim, which re-execs the real base loader named in `NIX_LD`, with the base libraries
-offered via `NIX_LD_LIBRARY_PATH` (never a global `LD_LIBRARY_PATH`).
-This is what lets a cross-channel [`nixpkgs`](../configuration/nixpkgs) pin work
-without an ABI skew.
+A nix-built tool names its own loader and glibc by store path, so one pinned to a *different*
+nixpkgs channel runs beside the base: nothing puts a glibc on a global `LD_LIBRARY_PATH`, which
+would break it.
+
+A **foreign** binary (an npm or pip artefact, a vendor's build) hard-codes the standard loader path
+instead, `/lib64/ld-linux-x86-64.so.2` on x86_64 and `/lib/ld-linux-aarch64.so.1` on aarch64. The
+base userland provides a **nix-ld shim** there, which re-execs the real base loader named in
+`NIX_LD`, with the base libraries offered via `NIX_LD_LIBRARY_PATH`. A foreign binary therefore runs
+on the base's glibc, whichever channel [`nixpkgs`](../configuration/nixpkgs) names.
 
 ## Engine independence (release option)
 
