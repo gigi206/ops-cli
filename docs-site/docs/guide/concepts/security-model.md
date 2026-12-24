@@ -37,7 +37,8 @@ readable, including the `.env` or the private key that lives beside the code. Mo
 files out is the answer that matches the model exactly (absent beats unreadable); when they
 have to stay, [`[fs] deny`](../configuration/fs) mounts a decoy over the path so the cage
 reads nothing through it. That is a **reduction of exposure**, not the same guarantee as
-absence, and its page names the three things it does not cover.
+absence, and [its page](../configuration/fs#what-it-does-not-cover) names what it does not cover,
+what git already holds included.
 
 ## The hard requirement
 
@@ -55,8 +56,9 @@ home and the rest of the host filesystem are not present.
 
 The **uid and gid are the host's own**, not a remapped `1000`: sbx uses the same-uid
 model, so a file the cage writes into a bind belongs to the user who launched it and
-needs no ownership translation on the way out. What the cage does not get is any other
-account, so uid resolution works without `/etc/passwd` being present.
+needs no ownership translation on the way out. What the cage does not get is the host's other
+accounts: the uid resolves through the synthetic `/etc/passwd`, which names `sandbox` and `nobody`
+only.
 
 The cage also carries a synthetic `/etc/machine-id` (and its `/var/lib/dbus/machine-id`
 alias), **deterministic per app-home and unique per home**, never the host's real one.
