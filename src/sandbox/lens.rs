@@ -84,6 +84,38 @@ pub(crate) fn cut(text: &str, max: usize) -> String {
     out
 }
 
+/// Make `value` safe to occupy one whitespace-split `key=value` token of an event line's **head**.
+///
+/// [`super::sanitize`] is not that, and cannot be: it maps every control character to a **space**,
+/// which is the separator a head is split on, and it leaves `=` alone. A head is read as
+/// `split_whitespace()` then `split_once('=')` per token, later tokens overwriting earlier ones, so
+/// a value carrying a space splits into a token of its own. That token either rewrites a field the
+/// event already stated (a later `verdict=allow` wins over the real one) or, carrying no `=`, makes
+/// the parse fail and *erases the whole event*. The cage names several of these values: the host,
+/// the method and the target of a request, a task, and its own binary, which is what `/proc` says
+/// of a caller. It would choose what its own row says, and whether the row survives.
+///
+/// Whitespace is not only what `sanitize` produces: `split_whitespace` splits on Unicode
+/// White_Space, and U+00A0 or U+2000‥200A come out of it untouched because they are not control
+/// characters. This asks `char::is_whitespace`, which is the same set the reader splits on. Every
+/// other control character is replaced too: a head token is printed as well as parsed, and an escape
+/// kept here would drive the terminal it is read on, whatever is handed to this.
+///
+/// A legitimate value carrying a space is shown with an underscore, which the head could not have
+/// carried either way.
+pub(crate) fn head_field(value: &str) -> String {
+    trailing_field(value).replace('=', "_")
+}
+
+/// [`head_field`] for the **last** token on a line, whose value the reader takes as everything past
+/// its first `=`. An `=` is therefore free there and must stay: a request target's query string
+/// legitimately carries one, and rewriting it would change what the row says the cage asked for.
+/// Whitespace still has to go: it would end the token early whatever its position.
+pub(crate) fn trailing_field(value: &str) -> String {
+    let breaks = |c: char| c.is_whitespace() || c.is_control();
+    value.replace(breaks, "_")
+}
+
 /// Whether a plugin's free text shows a reader nothing once cleaned: it is empty, or made only
 /// of whitespace and of characters [`super::sanitize`] turns into blanks. Such a text is no
 /// text: joined to a detail after a separator, it would end the line on that separator with
@@ -1715,6 +1747,19 @@ mod tests {
 
         let mode = std::fs::metadata(&dir).expect("stat").permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
+    }
+
+    /// A head field is safe on its own, not only after the sanitiser: a control character that is
+    /// not whitespace (an escape, a bell, DEL) breaks no parse, so only this rule keeps it from the
+    /// terminal that prints the token.
+    #[test]
+    fn a_head_field_carries_no_control_character() {
+        assert_eq!(
+            head_field("/bin/\u{1b}[2Jba\u{7}sh\u{7f}"),
+            "/bin/_[2Jba_sh_"
+        );
+        assert_eq!(head_field("a b=c\nd\u{a0}e"), "a_b_c_d_e");
+        assert_eq!(trailing_field("/q?a=b c\u{7}"), "/q?a=b_c_");
     }
 
     // ── The record ────────────────────────────────────────────────────────────────────────────

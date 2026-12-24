@@ -33,6 +33,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::allowlist::Rule;
+use crate::sandbox::lens::{head_field, trailing_field};
 use crate::sandbox::locks::{locked, read_locked, write_locked};
 
 mod capture;
@@ -2553,48 +2554,6 @@ fn is_our_incarnation(claimed: &str) -> bool {
 /// holding this pid before it.
 fn names_incarnation(ours: Option<u64>, claimed: &str) -> bool {
     ours.is_some_and(|ticks| claimed.parse::<u64>() == Ok(ticks))
-}
-
-/// Make `value` safe to occupy one whitespace-split `key=value` token of a control-wire line.
-///
-/// [`super::sanitize`] is not that, and cannot be: it maps every control character to a **space**,
-/// which is the separator the reader splits on, and it leaves `=` alone. The reader takes a line as
-/// `split_whitespace()` then `split_once('=')` per token, so a value carrying a space splits into a
-/// token of its own — and that token either rewrites a field the event already stated (a later
-/// `verdict=allow` wins over the real one) or, carrying no `=` at all, makes the parse fail and
-/// *erase the whole event*. A cage chooses the host, the method and the request target of a logged
-/// request, so it chooses whether its own row survives.
-///
-/// Whitespace is not only the control characters `sanitize` produces: `split_whitespace` splits on
-/// Unicode White_Space, and U+00A0 or U+2000‥200A reach here untouched because they are not control
-/// characters. This asks `char::is_whitespace`, which is the same set the reader splits on.
-///
-/// The same two characters [`super::proc_control`]'s `head_token` and [`super::task_control`]'s
-/// `head_field` replace, for the same reason and at the same price: a legitimate value carrying a
-/// space renders with an underscore, which is a value this line could not have carried either way.
-fn head_field(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| match c.is_whitespace() || c == '=' {
-            true => '_',
-            false => c,
-        })
-        .collect()
-}
-
-/// [`head_field`] for the **last** token on a line, whose value the reader takes as everything past
-/// its first `=`. An `=` is therefore free there and must stay: a request target's query string is
-/// the one logged value that legitimately carries one, and rewriting it would change what the row
-/// says the cage asked for. Whitespace still has to go — it would end the token early whatever its
-/// position.
-fn trailing_field(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| match c.is_whitespace() {
-            true => '_',
-            false => c,
-        })
-        .collect()
 }
 
 /// Format one event as a control-wire line. Fields are `key=value` tokens split on their first `=`;
