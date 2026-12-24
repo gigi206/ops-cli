@@ -21,7 +21,7 @@ See also: [Quick start](../getting-started/quickstart) · [`sbx app`](app) · [O
 |---|---|
 | `--detach` | run in the background as a session [`sbx session`](session) can see |
 | `--observe` | record what the command does, its processes ([`sbx proc logs`](proc#logs)) and file writes ([`sbx fs logs`](fs#logs)); see [Observing a run](#observing-a-run---observe) |
-| `--config <toml\|@file>` | one-shot config override (any field); repeatable, later wins |
+| `--config <toml\|@file>` | one-shot config override (almost any field: a declaration such as `distro` or `[task]` is [ignored with a notice](../configuration/overrides)); repeatable, later wins |
 | `--env KEY=VALUE` | one-shot override of a single cage environment variable; repeatable |
 | `--net <posture>` | one-shot network posture: `none` \| `shared` \| `ask` \| `allow` \| `deny`, or the list forms `allow=host1,host2` \| `deny=host1,host2`, which mean the [opposite of the bare word](../configuration/overrides#the---net-posture); to open everything see [Opening the network wide](../networking/modes#opening-the-network-wide) |
 | `--gui <none\|offscreen\|wayland>` | one-shot display posture |
@@ -76,8 +76,11 @@ was preparing is finished, and the command is not run.
 
 - A **real terminal** on stdin (and not `--detach`) runs under a private controlling
   terminal, so a shell or a TUI gets job control and live terminal-resize propagation.
-- A **piped/non-tty** stdin, or `--detach`, keeps inherited stdio and propagates the
-  exit status: the shape you want for scripts and CI.
+- A **piped/non-tty** stdin keeps inherited stdio and propagates the exit status: the shape you
+  want for scripts and CI.
+- **`--detach`** reads nothing, writes the command's output to the session's log
+  ([`sbx session logs <id>`](session#logs)), and exits 0 once the session has started. The command's
+  own status is not reported.
 
 With a pipe or `/dev/null` on standard input, standard output is the command's alone. What `sbx`
 prepares before it (a
@@ -125,7 +128,7 @@ On a **non-interactive foreground run** the process events are *also* echoed inl
 - For **precise per-exec capture and blocking**, set [`[proc] mode = "enforce"`/`"ask"`](../configuration/proc)
   (a trusted-only security field): the process feed then comes from a seccomp user-notification
   supervisor that captures every exec exactly and can refuse a denied one before it runs. The
-  `--observe` poll above costs nothing and needs no trust; `[proc]` is the one that can refuse.
+  `--observe` poll above costs little and needs no trust; `[proc]` is the one that can refuse.
 
 ```sh
 sbx run --observe -- ./build.sh
