@@ -26,10 +26,9 @@ that shipped that version and realised through `sbx`'s own store:
 ```
 
 The part after `nix:` **is** the nixhub package name (there is no `node → nodejs`
-alias table). Each pinned tool can resolve to its *own* nixpkgs revision: the
-[nix-ld shim](../concepts/provisioning) lets a tool run on a different glibc than
-the base userland, so cross-channel pins work. Resolution is cached in a per-project
-`tools.lock` so nixhub is queried once, not per launch.
+alias table). Each pinned tool can resolve to its *own* nixpkgs revision: a nix-built tool names its
+own loader and glibc by store path, so it runs beside a base userland on another glibc. Resolution
+is cached in a per-project `tools.lock` so nixhub is queried once, not per launch.
 
 A project's `nix:` tools are host-provisioned and **trusted-only** (like
 `[packages]`); an untrusted project's `nix:` tools are withheld with a warning.
@@ -64,22 +63,28 @@ resolve reach `mise install`, and a launch where none is missing runs no install
 therefore never moves a version: [`sbx upgrade mise`](../housekeeping/upgrade#the-projects-own-mise-tools)
 does, in each home that keeps a copy.
 
+When an entry lists several versions of a tool, sbx equips the first one only, for a `nix:` tool as
+for the others.
+
 A tool the cage's `MISE_DISABLE_TOOLS` names is not equipped. mise honours that variable when it
 reads the file, but installs a tool it is handed by name regardless, so sbx leaves it out: a
-project that brings `rust` through its own rustup and sets `MISE_DISABLE_TOOLS = "rust"` in its
-`[env]` sees no launch try to fetch the toolchain it opted out of.
+project that brings `rust` through its own rustup and sets `MISE_DISABLE_TOOLS = "rust"` in the
+[`[env]`](env) of its `.sbx.toml` sees no launch try to fetch the toolchain it opted out of. The
+same line in the mise file's own `[env]` does not have that effect.
 
-A non-`nix:` tool fetches upstream at first install, so it **kills offline
-first-launch**: the price of freshness versus the nix seed's offline reuse.
+A non-`nix:` tool fetches upstream at first install, so a first launch offline starts
+**without it**: the install fails and the command still runs. A `nix:` tool is a requirement
+instead: one that cannot be resolved or built stops the launch, and one already provisioned needs no
+network.
 
 ## Trust and mise files
 
 The trust gate hashes a project's mise files **together** with `.sbx.toml`, so editing
-either re-arms it (see [The trust gate](../concepts/trust)). `sbx` binds exactly
-the hashed mise files into the cage and runs mise with
-`MISE_TRUSTED_CONFIG_PATHS` naming only them: the mount layout is the containment, so
-an unhashed file mise might otherwise discover (a parent-directory or user-global
-config) never reaches resolution.
+either re-arms it (see [The trust gate](../concepts/trust)). `sbx` reads their `[env]` in
+a cage of its own that holds exactly the hashed files. In the cage your command runs in,
+the whole project is there, and mise is held to the **names** of the covered files: a
+parent-directory or user-global config never reaches it, while a `sub/mise.toml` is read by
+a `mise` that runs in `sub`, though no approval covers it.
 
 A project with mise files and no `.sbx.toml` has nothing to anchor them on, so sbx ignores them and
 says so. The in-cage mise is kept off the whole project directory then: a mise file in a
