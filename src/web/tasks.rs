@@ -24,7 +24,7 @@ use crate::cli::task::{
 };
 use crate::diag;
 use crate::sandbox::task_control::client::{self, Reach};
-use crate::sandbox::task_control::{self, LogEntry, StatusRow, StopReply};
+use crate::sandbox::task_control::{self, StopReply};
 use crate::sandbox::{control, lens};
 
 /// How many of the runs that are over are listed, the latest ones.
@@ -152,15 +152,6 @@ pub(super) fn one(data_dir: &Path, args: &Named) -> Answer {
     }))
 }
 
-/// The runs of `over` that are not in `running`, in the same order: one that ended between the two
-/// reads is in both.
-fn ended<'a>(running: &[StatusRow], over: &'a [LogEntry]) -> Vec<&'a LogEntry> {
-    let still: HashSet<u64> = running.iter().map(|row| row.id).collect();
-    over.iter()
-        .filter(|run| !still.contains(&run.seq))
-        .collect()
-}
-
 /// What a session is running of its tasks, and the last runs that are over, each group the latest
 /// first.
 pub(super) fn invocations(data_dir: &Path, args: &OnSession) -> Answer {
@@ -174,7 +165,11 @@ pub(super) fn invocations(data_dir: &Path, args: &OnSession) -> Answer {
         task_control::read_status_within(&planes.host, SAYS_WITHIN).map_err(unanswered)?;
     let (over, ..) =
         task_control::read_entries_within(&planes.host, None, SAYS_WITHIN).map_err(unanswered)?;
-    let over = ended(&running, &over);
+    let still: HashSet<u64> = running.iter().map(|row| row.id).collect();
+    let over: Vec<_> = over
+        .iter()
+        .filter(|run| !still.contains(&run.seq))
+        .collect();
     let running: Vec<Json> = running
         .iter()
         .rev()
@@ -284,6 +279,8 @@ pub(super) mod tests {
     use crate::sandbox::task_control::TaskPlane;
     use crate::sandbox::task_control::tests::{plane_at, probe_task};
     use crate::session::read_start_ticks;
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::UnixListener;
     use std::time::{Duration, Instant};
 
     /// What a caller must not read back: a value it gave, which may be a secret.
@@ -545,32 +542,43 @@ pub(super) mod tests {
         assert_eq!(told["over"][3]["state"], "refused");
     }
 
-    /// A run that ends between the two reads is listed as running, and not as over too.
+    /// What runs is asked for first, and a run that ends before the other answer is listed as running
+    /// and not as over too.
     #[test]
-    fn a_run_that_ends_between_the_two_reads_is_listed_once() {
-        let runs = |id| StatusRow {
-            id,
-            fields: Vec::new(),
+    fn a_run_that_ends_between_the_two_answers_is_listed_once() {
+        let machine = Machine::new();
+        let socket = task_control::log_socket(machine.data.path(), std::process::id());
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let session = UnixListener::bind(socket).unwrap();
+        let event = |id| {
+            format!(
+                "event seq={id} cur={id} at=2 started=1 exit=0 redacted=0 truncated=0 timed_out=0 \
+                 stopped=0 detached=1 elapsed_ms=1 task=dump\n"
+            )
         };
-        let ran = |seq| LogEntry {
-            seq,
-            cursor: seq,
-            at_epoch_ms: 0,
-            started_epoch_ms: 0,
-            task: "dump".into(),
-            exit: 0,
-            redacted: 0,
-            truncated: false,
-            timed_out: false,
-            stopped: false,
-            elapsed_ms: 0,
-            refused: None,
-            detached: true,
+        let answers = [
+            ("STATUS\n", "running 7\ttask=dump\n".to_string()),
+            ("LOG\n", event(6) + &event(7)),
+        ];
+        // One that is asked something else closes, which leaves the call without its answer.
+        std::thread::spawn(move || {
+            for (question, answer) in answers {
+                let (mut stream, _) = session.accept().unwrap();
+                let mut asked = String::new();
+                BufReader::new(&stream).read_line(&mut asked).unwrap();
+                assert_eq!(asked, question);
+                writeln!(stream, "{answer}ok").unwrap();
+            }
+        });
+        let told = machine.get("invocations", about(json!({})));
+        let ids = |of: &str| -> Vec<Json> {
+            let runs = told[of].as_array().unwrap();
+            runs.iter().map(|run| run["id"].clone()).collect()
         };
-        let listed = [ran(6), ran(0), ran(7), ran(8)];
-        let over = ended(&[runs(7), runs(9)], &listed);
-        let ids: Vec<u64> = over.iter().map(|run| run.seq).collect();
-        assert_eq!(ids, [6, 0, 8]);
+        assert_eq!(
+            (ids("running"), ids("over")),
+            (vec![json!(7)], vec![json!(6)])
+        );
     }
 
     /// The latest runs are the ones listed, and the others are counted.
