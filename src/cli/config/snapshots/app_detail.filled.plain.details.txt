@@ -49,6 +49,7 @@ sbx config — app loaded resolved for /proj
   packages: jq (nix) (override), demo-tool (flake, withheld)  · inherits 1 baseline
     jq -> nix:jq  (host-side, durable)  (override)
     demo-tool -> flake:github:example/demo-tool  (withheld: the project is untrusted)
+  accepts_fresh_releases: demo-tool (a new release is installed with no cooling-off period)
   nixpkgs: nixos-23.11 @ 1f2e3d4  (global)
   open:
     https:// demo-browser (detach)
@@ -56,8 +57,11 @@ sbx config — app loaded resolved for /proj
   service:
     api demo-api --port 9119 (waits for :9119 up to 20s) [only when DEMO_API is set]
     watcher demo-watch  (override)
+  tasks:   build, fmt  · inherits 1 baseline
+    build  Build the project  (app:loaded)
+    fmt    (bundle:demo-tools)
   secrets: Authorization -> api.example.com, X-Api-Key -> registry.example.org (override)  · inherits 1 baseline
-    Authorization -> api.example.com  (bearer, from env:DEMO_TOKEN)
+    Authorization -> api.example.com  (bearer, from env:DEMO_TOKEN, only for npm, git (other programs go without it))
     X-Api-Key -> registry.example.org  (raw, from file:~/.demo/key)  (override)
   note: the project is untrusted, so its `binds` were dropped
   note: `caps` is not a field sbx accepts

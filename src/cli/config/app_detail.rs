@@ -9,8 +9,9 @@ use crate::config;
 use crate::style;
 
 use super::format::{
-    app_provenance_parts, app_provenance_tag, bind_mode_tag, channel_text, opt_provenance_tag,
-    package_line, sanitized_list, service_line, write_net_posture_head, write_notify,
+    app_provenance_parts, app_provenance_tag, bind_mode_tag, channel_text, fresh_releases_line,
+    opt_provenance_tag, package_line, sanitized_list, service_line, write_net_posture_head,
+    write_notify, write_tasks,
 };
 
 /// Whether a posture line belongs in the default per-app view, recording the ones it does not.
@@ -205,7 +206,8 @@ fn app_detail_postures(
     // agrees, and spelled out per event only when they differ.
     if posture_shown(details, at_default(view.notify_origin), "notify", folded) {
         let notify_tag = app_provenance_tag(view.notify_origin, pal);
-        write_notify(o, &view.notify, "  ", &notify_tag, pal);
+        let head = format!("  {h}notify:{r}  ");
+        write_notify(o, &view.notify, (&head, "      "), &notify_tag, pal);
     }
 
     // The effective GUI posture — shown whenever somebody set it, `none` included.
@@ -541,6 +543,9 @@ fn app_detail_collections(
             let _ = writeln!(o, "{}{tag}", package_line(p, pal, "    "));
         }
     }
+    if let Some(fresh) = fresh_releases_line(&view.accepts_fresh_releases, pal) {
+        let _ = writeln!(o, "  {h}accepts_fresh_releases:{r} {fresh}");
+    }
     // The channel those packages — and the cage's base userland — are built from. Beside them
     // rather than among the postures, because it is what they resolve against, and it is the one
     // field of this view that the *directory* decides rather than the app: the same app launched
@@ -588,6 +593,34 @@ fn app_detail_service(o: &mut String, view: &config::view::AppDetailView, pal: &
             let tag = opt_provenance_tag(s.layer, pal);
             let _ = writeln!(o, "{}{tag}", service_line(s, pal, "    "));
         }
+    }
+}
+
+/// The operations this app declares, by name and — under `--details` — by what each says it does
+/// and which file declared it. Nothing when neither the app nor the baseline declares one.
+fn app_detail_tasks(
+    o: &mut String,
+    view: &config::view::AppDetailView,
+    pal: &style::Palette,
+    details: bool,
+) {
+    use std::fmt::Write as _;
+    let (h, n, r) = (pal.head, pal.name, pal.reset);
+    if view.tasks.is_empty() && view.tasks_inherited == 0 {
+        return;
+    }
+    let names: Vec<_> = view
+        .tasks
+        .iter()
+        .map(|t| format!("{n}{}{r}", t.name))
+        .collect();
+    let _ = writeln!(
+        o,
+        "  {h}tasks:{r}   {}",
+        collection_list(&names, view.tasks_inherited, pal)
+    );
+    if details {
+        write_tasks(o, &view.tasks, "    ", pal);
     }
 }
 
@@ -679,6 +712,7 @@ pub(super) fn render_app_detail(
     app_detail_collections(&mut o, view, pal, details);
     app_detail_open(&mut o, view, pal);
     app_detail_service(&mut o, view, pal);
+    app_detail_tasks(&mut o, view, pal, details);
     app_detail_secrets(&mut o, view, pal, details);
     app_detail_notes(&mut o, view, pal);
     o
@@ -753,6 +787,9 @@ pub(super) fn sample_app_detail_view() -> config::view::AppDetailView {
         ssh_agent_confirm: false,
         name: "demo".into(),
         cwd: "/proj".into(),
+        accepts_fresh_releases: Vec::new(),
+        tasks: Vec::new(),
+        tasks_inherited: 0,
         nixpkgs: ChannelView {
             source: "nixos-23.11".into(),
             origin: "project pin".into(),
@@ -855,6 +892,9 @@ fn all_defaults_app_detail_view() -> config::view::AppDetailView {
         provisions: Vec::new(),
         home_scope: "global (shared across projects)".into(),
         home_scope_origin: ProvenanceView::Default,
+        accepts_fresh_releases: Vec::new(),
+        tasks: Vec::new(),
+        tasks_inherited: 2,
         nixpkgs: ChannelView {
             source: "nixos-unstable".into(),
             origin: "default".into(),
@@ -950,6 +990,20 @@ fn filled_app_detail_view() -> config::view::AppDetailView {
         ],
         home_scope: "project (one home per directory)".into(),
         home_scope_origin: ProvenanceView::Global,
+        accepts_fresh_releases: vec!["demo-tool".into()],
+        tasks: vec![
+            TaskView {
+                name: "build".into(),
+                description: Some("Build the project".into()),
+                origin: "app:loaded".into(),
+            },
+            TaskView {
+                name: "fmt".into(),
+                description: None,
+                origin: "bundle:demo-tools".into(),
+            },
+        ],
+        tasks_inherited: 1,
         nixpkgs: ChannelView {
             source: "nixos-23.11".into(),
             origin: "global".into(),
@@ -1092,6 +1146,8 @@ fn filled_app_detail_view() -> config::view::AppDetailView {
                 shape: "bearer".into(),
                 sources: "env:DEMO_TOKEN".into(),
                 optional: false,
+                by: vec!["npm".into(), "git".into()],
+                by_other: "bare",
                 layer: None,
             },
             SecretView {
@@ -1100,6 +1156,8 @@ fn filled_app_detail_view() -> config::view::AppDetailView {
                 shape: "raw".into(),
                 sources: "file:~/.demo/key".into(),
                 optional: false,
+                by: vec![],
+                by_other: "bare",
                 layer: Some(ProvenanceView::Override),
             },
         ],

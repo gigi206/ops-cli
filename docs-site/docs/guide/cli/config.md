@@ -54,8 +54,11 @@ confirm a block survived validation without launching anything:
     fmt    (project)
 ```
 
-Name, description, and the layer that declared it (`project`, `global`, `app:<name>`, or
-`bundle:<name>` for a bundle folded into an app). The command is not shown: an operation is a fixed
+Name, description, and the layer that declared it. This section holds the ones every cage of the
+project offers, from the `project` and the `global` config. An operation of an app, or of a bundle
+it uses, is offered in that app's cage alone, so it is shown with the app: counted on its `tasks`
+line, listed there under `--details`, and named by `--app <name>`, as `app:<name>` or
+`bundle:<name>`. The command is not shown: an operation is a fixed
 command plus a credential the caller never holds, and [`sbx task show`](task) is where that
 whole contract is read. `[task]` is trust-gated, so an untrusted project shows none.
 [`sbx task ls`](task) answers a different question, about a session that is running now.
@@ -64,7 +67,7 @@ whole contract is read. `[task]` is trust-gated, so an untrusted project shows n
 |---|---|
 | `--json` | the resolved model as JSON (warnings included) |
 | `--details` | expand what each app overlay's entries *are* (env values, package backend lines, credential shapes), plus the postures left at their default and the allowlist machinery |
-| `-a, --app <name>` | one app's **effective** config, each field tagged `default`, `inherited`, or `app:global`/`app:project` |
+| `-a, --app <name>` | one app's **effective** config, each field tagged `default`, `inherited`, `app:global`/`app:project`, or `override` |
 | `-g, --global` | only what the global config (and imported profiles) contributes |
 | `-l, --local` | only what the project `.sbx.toml` contributes |
 | `-d, --default` | the built-in defaults alone |
@@ -82,9 +85,11 @@ view is the one a launch follows.
 ### What `--app` shows, and what it leaves out
 
 The per-app view answers one question: what would this app launch with, and who decided.
-So each field carries one of three tags. `app:global` / `app:project` means the app
+So each field carries one of four tags. `app:global` / `app:project` means the app
 declaration set it. `inherited` means a config layer set it and the app takes that value.
-`default` means no layer set it at all: the value is sbx's own.
+`default` means no layer set it at all: the value is sbx's own. `override` means an
+[`SBX_*` variable](../configuration/overrides#what-sbx-config-show-reflects) of this shell set it,
+over whatever the app declares.
 
 A field tagged `default` is not printed. It would say the same thing for every app on the
 machine, and there are eleven of them, which is enough to bury the few fields that tell this
@@ -110,9 +115,10 @@ half the catalogue and says nothing about this app.
 ```
 
 The tail counts what comes from the baseline, because those entries are one hop away in
-`sbx config show`; it disappears when there are none. `--details` expands each entry to
-what it *is*: an env value, a package's full backend line, a credential's shape and
-sources.
+`sbx config show`; it disappears when there are none. An entry an `SBX_*` variable set or replaced
+is listed after the app's own, marked `(override)`. `--details` expands each entry to
+what it *is*: an env value, a package's full backend line, a credential's shape,
+sources and the programs it is kept to.
 
 The `nixpkgs` line sits beside the packages because it is what they resolve against: the
 channel your `nix:` packages and the cage's base userland are built from. It is the one

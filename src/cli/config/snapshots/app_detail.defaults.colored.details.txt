@@ -20,4 +20,5 @@
   [1mpackages:[0m [2m(none)[0m  [2m· inherits 2 baseline[0m
   [1mnixpkgs:[0m [1;36mnixos-unstable[0m  ([2mdefault[0m)
   [1mopen:[0m [2m(none — a URI is printed, not opened)[0m
+  [1mtasks:[0m   [2m(none)[0m  [2m· inherits 2 baseline[0m
   [1msecrets:[0m [2m(none)[0m

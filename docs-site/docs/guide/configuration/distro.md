@@ -543,8 +543,8 @@ at risk, and the tree it left behind is freed by the first reclaim after it ends
 ## Viewing the effective value
 
 ```sh
-sbx config show    # the locator in effect, and which layer named it
+sbx config show    # the locator in effect, which layer named it, and each `run` command
 ```
 
 The line appears only when a layer named a userland, so a cage on the hermetic nix userland
-reads as it always did.
+shows none.

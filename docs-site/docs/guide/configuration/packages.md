@@ -218,6 +218,8 @@ which is what lets a project, an app and its bundles each carry their own list; 
 can carry is ignored with a warning, and `sbx config` refuses to write it. What mise is told to
 exempt is the tool the locator names, without its options or its version, because that is the only
 form mise matches: `mise:ubi:owner/tool[exe=tool]@1.2` lifts the delay for `ubi:owner/tool`.
+`sbx config show` names the packages in effect on its `accepts_fresh_releases` line, for the project
+and for each app.
 
 This is a security field, [trusted-only](#why-the-tool-sources-are-trusted-only) like `packages`
 itself, and it is a real trade: it accepts a build the vendor published moments ago. Declare it per

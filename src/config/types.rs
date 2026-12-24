@@ -369,6 +369,16 @@ pub(crate) enum ByOther {
     Deny,
 }
 
+impl ByOther {
+    /// The value as a configuration file spells it.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ByOther::Bare => "bare",
+            ByOther::Deny => "deny",
+        }
+    }
+}
+
 impl HeaderSecret {
     /// Every header this declaration puts on a request. One for an ordinary secret; a signer's
     /// whole `sets_headers` for a signed one.

@@ -118,7 +118,7 @@ is accepted with the consequences that come with it.
 
 `[task]` is trust-gated, and a block the validation rejects is dropped, with the one of the same name
 it was written to replace in a layer below, and a warning says so rather than leaving it
-than silently half-applied. [`sbx config show`](../cli/config#sbx-config-show) lists what
+half-applied. [`sbx config show`](../cli/config#sbx-config-show) lists what
 survived, without launching anything:
 
 ```
@@ -126,7 +126,10 @@ survived, without launching anything:
     build  Build the project  (project)
 ```
 
-An operation you declared and do not see there was either dropped (read the warnings) or is
+An operation declared by an app, or by a bundle it uses, is offered in that app's cage alone:
+`sbx config show --app <name>` lists it, and `sbx config show` counts it on the app's `tasks` line.
+
+An operation you declared and do not see in its place was either dropped (read the warnings) or is
 waiting on [`sbx trust`](../cli/trust). [`sbx task ls`](../cli/task) answers a different
 question: what a session running *now* is offering.
 

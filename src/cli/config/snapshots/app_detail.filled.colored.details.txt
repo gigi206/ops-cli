@@ -49,6 +49,7 @@
   [1mpackages:[0m [1;36mjq[0m [2m(nix)[0m [33m(override)[0m, [1;36mdemo-tool[0m [33m(flake, withheld)[0m  [2m· inherits 1 baseline[0m
     [1;36mjq[0m -> nix:jq  [2m(host-side, durable)[0m  [33m(override)[0m
     [1;36mdemo-tool[0m -> flake:github:example/demo-tool  [33m(withheld: the project is untrusted)[0m
+  [1maccepts_fresh_releases:[0m demo-tool [2m(a new release is installed with no cooling-off period)[0m
   [1mnixpkgs:[0m [1;36mnixos-23.11[0m @ [2m1f2e3d4[0m  ([1;36mglobal[0m)
   [1mopen:[0m
     [1;36mhttps://[0m demo-browser [2m(detach)[0m
@@ -56,8 +57,11 @@
   [1mservice:[0m
     [1;36mapi[0m demo-api --port 9119 [2m(waits for :9119 up to 20s)[0m [2m[only when DEMO_API is set][0m
     [1;36mwatcher[0m demo-watch  [33m(override)[0m
+  [1mtasks:[0m   [1;36mbuild[0m, [1;36mfmt[0m  [2m· inherits 1 baseline[0m
+    [1;36mbuild[0m  Build the project  [2m(app:loaded)[0m
+    [1;36mfmt  [0m  [2m(bundle:demo-tools)[0m
   [1msecrets:[0m [1;36mAuthorization[0m -> [1;36mapi.example.com[0m, [1;36mX-Api-Key[0m -> [1;36mregistry.example.org[0m [33m(override)[0m  [2m· inherits 1 baseline[0m
-    [1;36mAuthorization[0m -> [1;36mapi.example.com[0m  [2m(bearer, from env:DEMO_TOKEN)[0m
+    [1;36mAuthorization[0m -> [1;36mapi.example.com[0m  [2m(bearer, from env:DEMO_TOKEN, only for npm, git (other programs go without it))[0m
     [1;36mX-Api-Key[0m -> [1;36mregistry.example.org[0m  [2m(raw, from file:~/.demo/key)[0m  [33m(override)[0m
   [33mnote: the project is untrusted, so its `binds` were dropped[0m
   [33mnote: `caps` is not a field sbx accepts[0m

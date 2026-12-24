@@ -384,6 +384,108 @@ fn config_show_app_reflects_an_ambient_override() {
     );
 }
 
+/// The operations a profile declares, and those of a bundle it uses, are shown with that app, which
+/// is where a reader confirms that a block survived validation: counted in the roster and listed
+/// under `--details`, named in the per-app view beside the count it inherits, and in both JSON
+/// documents. One the validation drops is in none of them, and the note says why.
+#[test]
+fn config_show_lists_the_operations_an_app_declares() {
+    let fx = Project::new("cfg");
+    fx.write_global("[task.lint]\ncmd = [\"true\"]\n");
+    fx.write_bundle(
+        "tools",
+        "[task.sync]\ncmd = [\"true\"]\ndescription = \"Sync the tree\"\n",
+    );
+    fx.write_profile(
+        "demo",
+        "cmd = [\"true\"]\nuse = [\"tools\"]\n\n\
+         [task.build]\ncmd = [\"true\"]\n\n\
+         [task.dropped]\ncmd = []\n",
+    );
+    let show = |more: &[&str]| {
+        let args = [&["config", "show"], more].concat();
+        common::output_ok(&mut fx.cmd(&args))
+    };
+    let lines = |more: &[&str], wanted: &[&str]| {
+        let out = String::from_utf8_lossy(&show(more).stdout).into_owned();
+        for line in wanted {
+            assert!(out.lines().any(|l| l == *line), "{line:?} in:\n{out}");
+        }
+        out
+    };
+    let (build, sync) = ("build  (app:demo)", "sync   Sync the tree  (bundle:tools)");
+    lines(&[], &["    lint  (global)", "      tasks: 2"]);
+    let row = |line: &str| format!("        {line}");
+    lines(&["--details"], &["      tasks:", &row(build), &row(sync)]);
+    let detail = lines(
+        &["--app", "demo", "--details"],
+        &[&format!("    {build}"), &format!("    {sync}")],
+    );
+    assert!(detail.contains("· inherits 1 baseline"), "{detail}");
+    assert!(
+        detail.contains("note: ") && detail.contains("`dropped`"),
+        "{detail}"
+    );
+
+    let named = |tasks: &serde_json::Value| -> Vec<String> {
+        let mut named: Vec<_> = tasks
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|t| format!("{} {}", t["name"], t["origin"]))
+            .collect();
+        named.sort();
+        named
+    };
+    let own = [r#""build" "app:demo""#, r#""sync" "bundle:tools""#];
+    let roster = common::json_of(&show(&["--json"]));
+    assert_eq!(named(&roster["apps"][0]["tasks"]), own);
+    let detail = common::json_of(&show(&["--app", "demo", "--json"]));
+    assert_eq!(named(&detail["tasks"]), own);
+    assert_eq!(detail["tasks_inherited"], 1);
+}
+
+/// What installs unseen is named where the configuration is read: the commands that derive the
+/// cage's userland from its image, and the packages whose new releases wait for no cooling-off
+/// period, an app's added to the baseline's.
+#[test]
+fn config_show_names_the_userland_commands_and_the_lifted_delays() {
+    let fx = Project::new("cfg");
+    fx.write_global(
+        "accepts_fresh_releases = [\"amp\"]\n\n\
+         [distro]\nfrom = \"oci:docker.io/library/debian:stable\"\n\
+         run = [\"apt-get update\", \"apt-get install -y git\"]\n\n\
+         [packages]\namp = \"nix:hello\"\n",
+    );
+    fx.write_profile(
+        "demo",
+        "cmd = [\"true\"]\naccepts_fresh_releases = [\"tool\"]\n\n\
+         [packages]\ntool = \"nix:jq\"\n",
+    );
+    let fresh = |names: &str| {
+        format!(
+            "accepts_fresh_releases: {names} (a new release is installed with no cooling-off period)"
+        )
+    };
+    let shown = |more: &[&str], wanted: &[String]| {
+        let out = common::output_ok(&mut fx.cmd(&[&["config", "show"], more].concat()));
+        let out = String::from_utf8_lossy(&out.stdout);
+        for line in wanted {
+            assert!(out.lines().any(|l| l == line), "{line:?} in:\n{out}");
+        }
+    };
+    shown(
+        &[],
+        &[
+            "    run: apt-get update".to_string(),
+            "    run: apt-get install -y git".to_string(),
+            format!("  {}", fresh("amp")),
+            format!("      {}", fresh("tool")),
+        ],
+    );
+    shown(&["--app", "demo"], &[format!("  {}", fresh("amp, tool"))]);
+}
+
 /// A launch applies the ambient override after the app's own layer, so an entry both set shows the
 /// override's value in the per-app view, tagged, and in the JSON. What the app alone sets keeps no
 /// tag.

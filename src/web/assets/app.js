@@ -1390,8 +1390,8 @@ function drawSums(view, scope) {
     ["Credentials", "credentials", [all("secrets") && count(all("secrets"), "credential") + " added to requests", view.ssh_agent.length && count(view.ssh_agent.length, "SSH key")].filter(Boolean).join(", ") || "None"],
     ["Packages", "packages", all("packages") ? count(all("packages"), "package") : "None of its own"],
     ["Desktop", "desktop", desktop.length ? desktop.join(", ").replace(/^./, (c) => c.toUpperCase()) : "None"],
-    view.tasks && ["Tasks", "tasks", view.tasks.length ? count(view.tasks.length, "task") : "None"],
-  ].filter(Boolean);
+    ["Tasks", "tasks", all("tasks") ? count(all("tasks"), "task") : "None"],
+  ];
   return h("div", { class: "sums" }, sums.map(([label, section, text]) => h("a", { href: linkTo(scope, section) }, h("b", {}, label), h("span", {}, text))));
 }
 

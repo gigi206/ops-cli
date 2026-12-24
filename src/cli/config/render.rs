@@ -8,9 +8,9 @@ use crate::{config, style};
 use crate::{net_mode_word, short_rev};
 
 use super::format::{
-    bind_mode_tag, capture_line, channel_text, opt_provenance_tag, package_line, provenance_parts,
-    provenance_tag, sanitized_list, service_line, websocket_secret_line, write_net_posture_head,
-    write_notify,
+    bind_mode_tag, capture_line, channel_text, fresh_releases_line, opt_provenance_tag,
+    package_line, provenance_parts, provenance_tag, sanitized_list, service_line,
+    websocket_secret_line, write_net_posture_head, write_notify, write_tasks,
 };
 
 /// The layered environment, after the trust gate. Shown even when empty: a reader looking for a
@@ -230,7 +230,7 @@ fn tools_section(
 /// section stays two lines for a cage on the hermetic nix userland.
 fn channels_section(view: &config::view::ConfigView, pal: &style::Palette) -> String {
     use std::fmt::Write as _;
-    let (h, r) = (pal.head, pal.reset);
+    let (h, dim, r) = (pal.head, pal.dim, pal.reset);
     let mut o = String::new();
     let _ = writeln!(o, "  {h}nixpkgs:{r} {}", channel_text(&view.nixpkgs, pal));
     let _ = writeln!(o, "  {h}engine:{r} {}", channel_text(&view.engine, pal));
@@ -247,6 +247,9 @@ fn channels_section(view: &config::view::ConfigView, pal: &style::Palette) -> St
             "  {h}distro:{r} {distro}{}{auth}",
             provenance_tag(view.distro_origin, pal)
         );
+        for command in &view.distro_run {
+            let _ = writeln!(o, "    {dim}run:{r} {command}");
+        }
     }
     o
 }
@@ -291,10 +294,11 @@ fn proc_section(
 /// wondering "why was I not told" needs to see.
 fn notify_section(view: &config::view::ConfigView, pal: &style::Palette) -> String {
     let mut o = String::new();
+    let (h, r) = (pal.head, pal.reset);
     write_notify(
         &mut o,
         &view.notify,
-        " ",
+        (&format!("  {h}notify:{r} "), "      "),
         &provenance_tag(view.notify_origin, pal),
         pal,
     );
@@ -879,32 +883,18 @@ fn plugins_section(plugins: &[config::view::PluginView], pal: &style::Palette) -
     Some(o)
 }
 
-/// Declared operations, the static counterpart to `sbx task ls` (which reads a running session).
-/// Name, what it says it does, and which layer declared it — not the command, which is the whole
-/// contract `sbx task show` prints. Without this there was no way to confirm a `[task]` block
-/// survived validation short of launching a session and asking it.
+/// Declared operations, the static counterpart to `sbx task ls` (which reads a running session):
+/// what confirms that a `[task]` block survived validation without launching a session and asking
+/// it.
 fn tasks_section(tasks: &[config::view::TaskView], pal: &style::Palette) -> Option<String> {
     use std::fmt::Write as _;
-    let (h, n, dim, r) = (pal.head, pal.name, pal.dim, pal.reset);
+    let (h, r) = (pal.head, pal.reset);
     if tasks.is_empty() {
         return None;
     }
     let mut o = String::new();
     let _ = writeln!(o, "  {h}tasks (declared operations a cage may run):{r}");
-    let width = tasks.iter().map(|t| t.name.len()).max().unwrap_or(0);
-    for t in tasks {
-        let described = match &t.description {
-            Some(d) => format!("  {d}"),
-            None => String::new(),
-        };
-        let _ = writeln!(
-            o,
-            "    {n}{:<width$}{r}{described}  {dim}({}){r}",
-            t.name,
-            t.origin,
-            width = width
-        );
-    }
+    write_tasks(&mut o, tasks, "    ", pal);
     Some(o)
 }
 
@@ -1184,12 +1174,55 @@ fn app_row_network(
     }
 }
 
-/// The scalar postures this overlay sets, each silent where it inherits the baseline: display,
-/// plaintext fetches, GPU, audio and D-Bus.
-fn app_row_postures(o: &mut String, app: &config::view::AppView, pal: &style::Palette) {
+/// The operations this overlay declares, its bundles folded in — counted, or listed under
+/// `--details` by what each says it does and which file declared it.
+fn app_row_tasks(o: &mut String, app: &config::view::AppView, pal: &style::Palette, details: bool) {
+    use std::fmt::Write as _;
+    let (dim, r) = (pal.dim, pal.reset);
+    if app.tasks.is_empty() {
+        return;
+    }
+    if details {
+        let _ = writeln!(o, "      {dim}tasks:{r}");
+        write_tasks(o, &app.tasks, "        ", pal);
+    } else {
+        let _ = writeln!(o, "      {dim}tasks:{r} {}", app.tasks.len());
+    }
+}
+
+/// The scalar postures this overlay sets, each silent where it inherits the baseline: process/exec,
+/// refusal notifications, display, plaintext fetches, GPU, audio and D-Bus.
+fn app_row_postures(
+    o: &mut String,
+    app: &config::view::AppView,
+    pal: &style::Palette,
+    details: bool,
+) {
     use config::view::GuiView;
     use std::fmt::Write as _;
     let (dim, r) = (pal.dim, pal.reset);
+    // `off` is said too: an app that lifts the baseline's policy is what a reader looks for here.
+    if let Some(p) = &app.proc {
+        let _ = writeln!(
+            o,
+            "      {dim}proc:{r} {} {dim}({} allow, {} deny){r}",
+            p.mode,
+            p.allow.len(),
+            p.deny.len()
+        );
+        if details {
+            for rule in &p.allow {
+                let _ = writeln!(o, "        {dim}allow{r} {rule}");
+            }
+            for rule in &p.deny {
+                let _ = writeln!(o, "        {dim}deny{r}  {rule}");
+            }
+        }
+    }
+    if let Some(notify) = &app.notify {
+        let head = format!("      {dim}notify:{r} ");
+        write_notify(o, notify, (&head, "        "), "", pal);
+    }
     // The GUI posture the overlay sets, matched like the baseline `gui` line: `wayland`
     // carries the same compositor-exposure caveat, so an app that opens a display explains
     // it the same way; an explicit `none` (the app closing a display the baseline may open)
@@ -1308,22 +1341,36 @@ fn app_row_grants(o: &mut String, app: &config::view::AppView, pal: &style::Pale
     }
 }
 
-/// The filesystem masks this overlay adds of its own: closed outright, closed at the content
-/// level, and readable but not writable.
+/// The filesystem masks this overlay adds of its own — closed outright, closed at the content
+/// level, readable but not writable — and whether it opens the git pair.
 fn app_row_fs(o: &mut String, app: &config::view::AppView, pal: &style::Palette) {
     use std::fmt::Write as _;
     let (dim, r) = (pal.dim, pal.reset);
     if !app.fs_deny.is_empty() {
         let _ = writeln!(o, "      {dim}fs deny:{r} {}", sanitized_list(&app.fs_deny));
     }
-    if !app.fs_scan.is_empty() {
-        let _ = writeln!(o, "      {dim}fs scan:{r} {}", sanitized_list(&app.fs_scan));
+    // A ceiling of the overlay's applies to the baseline's shapes too, so it is said on its own
+    // when the overlay scans for none.
+    if !app.fs_scan.is_empty() || app.fs_scan_max_kb.is_some() {
+        let ceiling = app
+            .fs_scan_max_kb
+            .map(|kb| format!("{dim}(first {kb} KiB of each file){r}"));
+        let shapes = (!app.fs_scan.is_empty()).then(|| sanitized_list(&app.fs_scan));
+        let said: Vec<_> = shapes.into_iter().chain(ceiling).collect();
+        let _ = writeln!(o, "      {dim}fs scan:{r} {}", said.join(" "));
     }
     if !app.fs_readonly.is_empty() {
         let _ = writeln!(
             o,
             "      {dim}fs readonly:{r} {}",
             sanitized_list(&app.fs_readonly)
+        );
+    }
+    if let Some(writable) = app.fs_git_writable {
+        let said = if writable { "writable" } else { "read-only" };
+        let _ = writeln!(
+            o,
+            "      {dim}fs git:{r} {said} {dim}(`.git/hooks/` and `.git/config`){r}"
         );
     }
 }
@@ -1335,8 +1382,14 @@ fn app_row_ssh_agent(o: &mut String, app: &config::view::AppView, pal: &style::P
     // The ssh-agent keys this overlay grants (its own entries, not the merged set) — the
     // whole point of the per-app field is that one app may sign where another may not, so a
     // listing that folded it into the baseline would hide exactly what it is for.
-    if !app.ssh_agent.is_empty() {
-        let _ = writeln!(o, "      {dim}ssh-agent:{r} {}", app.ssh_agent.join(", "));
+    // The prompt is said without a key too: it holds for the ones the baseline grants.
+    if !app.ssh_agent.is_empty() || app.ssh_agent_confirm {
+        let keys = (!app.ssh_agent.is_empty()).then(|| app.ssh_agent.join(", "));
+        let confirm = app
+            .ssh_agent_confirm
+            .then(|| format!("{dim}(each signature confirmed on your desktop){r}"));
+        let said: Vec<_> = keys.into_iter().chain(confirm).collect();
+        let _ = writeln!(o, "      {dim}ssh-agent:{r} {}", said.join(" "));
     }
 }
 
@@ -1398,7 +1451,7 @@ fn apps_section(
     details: bool,
 ) -> Option<String> {
     use std::fmt::Write as _;
-    let (h, r) = (pal.head, pal.reset);
+    let (h, dim, r) = (pal.head, pal.dim, pal.reset);
     if apps.is_empty() {
         return None;
     }
@@ -1410,9 +1463,13 @@ fn apps_section(
         app_row_binds(&mut o, app, pal, details);
         app_row_open(&mut o, app, pal);
         app_row_service(&mut o, app, pal);
+        app_row_tasks(&mut o, app, pal, details);
         app_row_packages(&mut o, app, pal, details);
+        if let Some(fresh) = fresh_releases_line(&app.accepts_fresh_releases, pal) {
+            let _ = writeln!(o, "      {dim}accepts_fresh_releases:{r} {fresh}");
+        }
         app_row_network(&mut o, app, pal, details);
-        app_row_postures(&mut o, app, pal);
+        app_row_postures(&mut o, app, pal, details);
         app_row_limits(&mut o, app, pal);
         app_row_grants(&mut o, app, pal);
         app_row_fs(&mut o, app, pal);
@@ -1459,6 +1516,9 @@ pub(super) fn render_config(
         o.push_str(&s);
     }
     o.push_str(&packages_section(&view.packages, pal));
+    if let Some(fresh) = fresh_releases_line(&view.accepts_fresh_releases, pal) {
+        let _ = writeln!(o, "  {h}accepts_fresh_releases:{r} {fresh}");
+    }
     o.push_str(&mise_section(view.mise.as_ref(), pal));
     if let Some(s) = tools_section(&view.tools, view.mise.as_ref(), pal) {
         o.push_str(&s);
@@ -1525,6 +1585,13 @@ mod tests {
             fs_readonly: Vec::new(),
             fs_scan: Vec::new(),
             ssh_agent: Vec::new(),
+            ssh_agent_confirm: false,
+            fs_scan_max_kb: None,
+            fs_git_writable: None,
+            tasks: Vec::new(),
+            accepts_fresh_releases: Vec::new(),
+            proc: None,
+            notify: None,
             name: name.into(),
             cmd: Some(name.into()),
             home_scope: "global (shared across projects)".into(),
@@ -1558,6 +1625,8 @@ mod tests {
             open: vec![],
             service: vec![],
             plugins: vec![],
+            accepts_fresh_releases: Vec::new(),
+            distro_run: Vec::new(),
             fs_deny: Vec::new(),
             tasks: Vec::new(),
             fs_origin: Default::default(),
@@ -1842,8 +1911,36 @@ mod tests {
             devices: vec!["/dev/kvm".into(), "/dev/net/tun".into()],
             fs_deny: vec!["/home/demo/.gnupg".into(), "/home/demo/.aws".into()],
             fs_scan: vec!["/home/demo/.config".into()],
+            fs_scan_max_kb: Some(128),
             fs_readonly: vec!["/home/demo/src".into()],
+            fs_git_writable: Some(true),
             ssh_agent: vec!["id_ed25519".into(), "id_rsa".into()],
+            ssh_agent_confirm: true,
+            tasks: vec![
+                TaskView {
+                    name: "build".into(),
+                    description: Some("Build the project".into()),
+                    origin: "app:beta".into(),
+                },
+                TaskView {
+                    name: "fmt".into(),
+                    description: None,
+                    origin: "bundle:demo-tools".into(),
+                },
+            ],
+            accepts_fresh_releases: vec!["demo-agent".into()],
+            proc: Some(ProcView {
+                mode: "enforce".into(),
+                allow: vec!["git".into(), "npm".into()],
+                deny: vec!["curl".into()],
+            }),
+            notify: Some(NotifyView {
+                events: vec![
+                    ("net-refusal".into(), "once".into()),
+                    ("fs-refusal".into(), "off".into()),
+                ],
+                repeat_after: "5m".into(),
+            }),
             secrets: vec![
                 SecretView {
                     header: "Authorization".into(),
@@ -1851,6 +1948,8 @@ mod tests {
                     shape: "bearer".into(),
                     sources: "env:DEMO_TOKEN".into(),
                     optional: false,
+                    by: vec![],
+                    by_other: "bare",
                     layer: None,
                 },
                 SecretView {
@@ -1859,6 +1958,8 @@ mod tests {
                     shape: "raw".into(),
                     sources: "file:~/.demo/key".into(),
                     optional: false,
+                    by: vec!["npm".into()],
+                    by_other: "deny",
                     layer: None,
                 },
             ],
@@ -1876,6 +1977,14 @@ mod tests {
             allow_insecure_http: Some(false),
             audio: Some(false),
             dbus: Some(false),
+            fs_scan_max_kb: Some(64),
+            fs_git_writable: Some(false),
+            ssh_agent_confirm: true,
+            proc: Some(ProcView {
+                mode: "off".into(),
+                allow: vec![],
+                deny: vec![],
+            }),
             limits: Some(AppLimitsView {
                 memory_high: None,
                 memory_max: None,
@@ -2033,6 +2142,8 @@ mod tests {
             shape: "bearer".into(),
             sources: "env EXAMPLE_TOKEN".into(),
             optional: false,
+            by: vec![],
+            by_other: "bare",
             layer: None,
         }];
         assert_eq!(
@@ -2930,6 +3041,8 @@ mod tests {
                         shape: "raw".into(),
                         sources: "env DEMO_API_KEY".into(),
                         optional: false,
+                        by: vec![],
+                        by_other: "bare",
                         layer: None,
                     },
                     SecretView {
@@ -2938,6 +3051,8 @@ mod tests {
                         shape: "bearer".into(),
                         sources: "env DEMO_TOKEN".into(),
                         optional: false,
+                        by: vec![],
+                        by_other: "bare",
                         layer: None,
                     },
                 ],

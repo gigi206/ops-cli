@@ -10,4 +10,5 @@ sbx config — app quiet resolved for /proj
   packages: (none)  · inherits 2 baseline
   nixpkgs: nixos-unstable  (default)
   open: (none — a URI is printed, not opened)
+  tasks:   (none)  · inherits 2 baseline
   secrets: (none)
