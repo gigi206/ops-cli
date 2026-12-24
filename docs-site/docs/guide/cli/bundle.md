@@ -44,7 +44,9 @@ environment entries, egress rules, credentials: so the listing answers "how much
 this bring?" without printing everything.
 
 With names, each bundle's contents print in full: its packages, the **keys** of its
-environment, each egress rule, and each credential's destination host. They print as
+environment, each egress rule, each credential's destination host, and what its
+[`[secret.defaults]`](../configuration/secret#secretdefaults) sets, since its order and resolver
+bindings also say where an app that has none reads its own credentials. They print as
 text: an imported bundle is a file someone else wrote, so a control character, a
 character that reorders a line or a line separator, in any value, is written out as an
 escape (`\x1b`, `\u{202e}`, `\u{2028}`, a line break as `\x0a`) on the line it belongs to.

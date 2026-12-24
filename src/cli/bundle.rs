@@ -228,6 +228,8 @@ fn bundle_json(name: &str, b: &config::RawBundle) -> serde_json::Value {
             .map(|(entry, r)| (entry, r.by.clone().unwrap_or_default()))
             .collect::<std::collections::BTreeMap<_, _>>(),
         "secrets": b.secret.as_ref().map(|s| s.hosts.len()).unwrap_or(0),
+        // Whole: which source a credential is read from first IS what the table decides.
+        "secret_defaults": secret_defaults_table(b),
         // Everything below is what a consuming app also folds in. Left out, a `--json`
         // audit of an imported fragment reported a bundle as harmless while it carried
         // a declared operation, a service or a URI handler.
@@ -400,6 +402,17 @@ fn render_bundles(
                 push_line(&mut out, &format!("  secret   {host} (injected host-side)"));
             }
         }
+        for default in secret_defaults(b) {
+            let reach = if default.reaches_the_app {
+                "where a `key` is read, the app's own credentials included"
+            } else {
+                "for the credentials here that set none"
+            };
+            push_line(
+                &mut out,
+                &format!("  default  {} ({reach})", default.setting),
+            );
+        }
         // Printed in full, unlike an env value: this one is a command that will run in the cage,
         // and a reader deciding whether to name this bundle is deciding about exactly these words.
         if let Some(provision) = &b.provision {
@@ -561,6 +574,48 @@ fn main_names(tables: &BTreeMap<String, config::RawResolve>) -> Vec<&String> {
         .collect()
 }
 
+/// One setting of a bundle's `[secret.defaults]`.
+struct SecretDefault {
+    /// The key and its value, as the file writes them.
+    setting: String,
+    /// Whether it holds past the bundle's own credentials. A `header` or a `type` does not; the
+    /// `order` and the resolver bindings are the app's too, wherever it sets none.
+    reaches_the_app: bool,
+}
+
+/// The bundle's `[secret.defaults]`, with the keys sbx knows: any other is ignored where the table is
+/// read, so it is shown nowhere as set.
+fn secret_defaults_table(b: &config::RawBundle) -> toml::Table {
+    let Some(mut known) = b.secret.as_ref().and_then(|s| s.defaults.clone()) else {
+        return toml::Table::new();
+    };
+    known.rest.clear();
+    if let Some(sops) = &mut known.sops {
+        sops.rest.clear();
+    }
+    if let Some(env) = &mut known.env {
+        env.rest.clear();
+    }
+    if let Some(file) = &mut known.file {
+        file.rest.clear();
+    }
+    for binding in known.resolver.values_mut() {
+        binding.rest.clear();
+    }
+    toml::Table::try_from(known).unwrap_or_default()
+}
+
+/// What the bundle's `[secret.defaults]` sets, one entry per key.
+fn secret_defaults(b: &config::RawBundle) -> Vec<SecretDefault> {
+    secret_defaults_table(b)
+        .iter()
+        .map(|(key, value)| SecretDefault {
+            setting: format!("{key} = {value}"),
+            reaches_the_app: !matches!(key.as_str(), "header" | "type"),
+        })
+        .collect()
+}
+
 /// Every top-level key a bundle declares that neither [`render_bundles`] nor [`grants_of`] renders
 /// a line of its own for — including a key sbx does not know, which `RawBundle` keeps rather than
 /// discards.
@@ -596,6 +651,11 @@ fn grants_of(b: &config::RawBundle) -> Vec<String> {
     }
     if let Some(creds) = b.secret.as_ref().map(|s| s.hosts.len()).filter(|c| *c > 0) {
         parts.push(format!("{creds} credential(s)"));
+    }
+    // Not a credential, and not only about the bundle's: an app that sets no order or binding of its
+    // own has its `key` credentials read from where these say.
+    if secret_defaults(b).iter().any(|d| d.reaches_the_app) {
+        parts.push("where a credential's `key` is read".to_string());
     }
     // Named apart from the egress rules it is not: a group grants no reach, it widens where a
     // credential the cage obtained for itself may travel. The fallback below would have named the
@@ -1340,6 +1400,7 @@ mod tests {
             "reserve.\"codeload.example.com\" = { by = [\"git\"] }\n",
             "provision = [\"/bin/true\"]\n",
             "secret.\"api.example.com\" = { from = \"env:API_KEY\" }\n",
+            "secret.defaults = { order = [\"sops\"], sops = { file = \"s.yaml\" }, type = \"raw\" }\n",
             "task.deploy = { cmd = [\"deploy\"] }\n",
             "flakes.helper = { flake = \"{ outputs = _: {}; }\" }\n",
             "open = { helper = [\"/bin/true\"] }\n",
@@ -1386,7 +1447,62 @@ mod tests {
             listed.contains("reserve  codeload.example.com (only for git)"),
             "{listed}"
         );
+        for line in [
+            "default  order = [\"sops\"] (where a `key` is read, the app's own credentials included)",
+            "default  sops = { file = \"s.yaml\" } (where a `key` is read",
+            "default  type = \"raw\" (for the credentials here that set none)",
+        ] {
+            assert!(listed.contains(line), "`{line}` is not in: {listed}");
+        }
+        assert!(
+            as_json.contains("\"order\":[\"sops\"]") && as_json.contains("\"file\":\"s.yaml\""),
+            "{as_json}"
+        );
         assert!(!as_json.contains("\"undescribed\":[\""), "{as_json}");
+    }
+
+    /// A bundle's `[secret.defaults]` decides where an app that sets none reads its own credentials,
+    /// so a bundle that holds nothing else is announced, and is not `empty` in the listing. One that
+    /// sets only what its own credentials default to gives the app nothing.
+    #[test]
+    fn a_bundle_that_only_says_where_a_key_is_read_is_announced() {
+        let pal = style::Palette::plain();
+        let name = "keys".to_string();
+        for (table, announced) in [
+            ("order = [\"env\", \"sops\"]", true),
+            ("sops = { file = \"s.yaml\" }", true),
+            ("env = { case = \"upper\" }", true),
+            ("file = { dir = \"/run/keys\" }", true),
+            ("resolver.vault = { locator = \"kv/{key}\" }", true),
+            ("header = \"X-Key\"\ntype = \"raw\"", false),
+            // A key sbx does not know sets nothing: the load names it, and no view shows it as set.
+            ("ordre = [\"env\"]\ntype = \"raw\"", false),
+            ("sops = { file = \"s.yaml\", ordre = 1 }", true),
+            ("env = { case = \"upper\", ordre = 1 }", true),
+            ("file = { dir = \"/run/keys\", ordre = 1 }", true),
+            (
+                "resolver.vault = { locator = \"kv/{key}\", ordre = 1 }",
+                true,
+            ),
+        ] {
+            let b: config::RawBundle =
+                toml::from_str(&format!("[secret.defaults]\n{table}\n")).expect("it parses");
+            let phrase = "where a credential's `key` is read";
+            let summary = render_bundles(&[(&name, &b)], true, &pal);
+            assert_eq!(summary.contains(phrase), announced, "{table}: {summary}");
+            assert_eq!(summary.contains("empty"), !announced, "{table}: {summary}");
+            let set = [(name.clone(), b.clone())].into_iter().collect();
+            let note = granting_note(&set).unwrap_or_default();
+            assert_eq!(note.contains(phrase), announced, "{table}: {note}");
+            let listed = render_bundles(&[(&name, &b)], false, &pal);
+            assert!(listed.contains("  default  "), "{table}: {listed}");
+            let json = bundle_json(&name, &b);
+            assert_ne!(json["secret_defaults"], serde_json::json!({}), "{table}");
+            assert!(
+                !format!("{listed}{json}").contains("ordre"),
+                "{table}: {listed}{json}"
+            );
+        }
     }
 
     /// A bundle brought in by `sbx bundle import` is the bytes of a file someone else wrote, copied
