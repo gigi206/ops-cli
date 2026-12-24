@@ -376,16 +376,18 @@ fn task_list(args: &[OsString]) -> ExitCode {
         Ok(p) => p,
         Err(code) => return code,
     };
-    let all = match gather(&planes, "list", |p| client::list(&p.socket, p.reach())) {
-        Ok(rows) => rows,
+    let found = match gather(&planes, |p| client::list(&p.socket, p.reach())) {
+        Ok(found) => found,
         Err(code) => return code,
     };
-    for plane in &planes {
-        plane.announce();
-    }
-    if all.is_empty() {
-        outln!("no declared operations");
-        return ExitCode::SUCCESS;
+    found.announce();
+    let Gathered {
+        rows: all,
+        answered,
+        unread,
+    } = found;
+    if all.is_empty() && (unread.is_empty() || listing.operation.is_none()) {
+        return nothing_found(&unread, "no declared operations");
     }
     let rows: Vec<(String, client::TaskRow)> = match &listing.operation {
         None => all,
@@ -396,6 +398,9 @@ fn task_list(args: &[OsString]) -> ExitCode {
                 .cloned()
                 .collect();
             if kept.is_empty() {
+                if !unread.is_empty() {
+                    return not_known_declared(&unread, "list", name);
+                }
                 let known: Vec<String> = all.iter().map(|(_, r)| r.name.clone()).collect();
                 return no_match("list", name, &known);
             }
@@ -405,7 +410,7 @@ fn task_list(args: &[OsString]) -> ExitCode {
 
     let sessions: Vec<String> = rows.iter().map(|(s, _)| s.clone()).collect();
     let inventory: Vec<client::TaskRow> = rows.into_iter().map(|(_, r)| r).collect();
-    let (running, unread) = running_now(&planes);
+    let (running, unread) = running_now(&answered);
     // Said, and the listing still exits 0: what it lists, the declared operations, was read whole,
     // and only the count beside them is missing.
     for (plane, e) in &unread {
@@ -466,10 +471,10 @@ struct ListTable {
 ///
 /// A session that did not answer is handed back rather than skipped: left out silently, its column
 /// read as nothing running.
-fn running_now(planes: &[Plane]) -> (RunningCounts, Vec<(&Plane, std::io::Error)>) {
+fn running_now<'a>(planes: &[&'a Plane]) -> (RunningCounts, Unread<'a>) {
     let mut counts = BTreeMap::new();
     let mut unread = Vec::new();
-    for plane in planes {
+    for &plane in planes {
         let Some(host) = &plane.host else { continue };
         let rows = match sandbox::task_control::read_status(host) {
             Ok(rows) => rows,
@@ -628,15 +633,14 @@ fn task_secrets(args: &[OsString]) -> ExitCode {
         Ok(p) => p,
         Err(code) => return code,
     };
-    let all = match gather(&planes, "secrets", |p| {
-        client::secrets(&p.socket, p.reach())
-    }) {
-        Ok(rows) => rows,
+    let found = match gather(&planes, |p| client::secrets(&p.socket, p.reach())) {
+        Ok(found) => found,
         Err(code) => return code,
     };
-    for plane in &planes {
-        plane.announce();
-    }
+    found.announce();
+    let Gathered {
+        rows: all, unread, ..
+    } = found;
     let rows: Vec<(String, String)> = match &listing.operation {
         None => all,
         Some(name) => all
@@ -649,14 +653,15 @@ fn task_secrets(args: &[OsString]) -> ExitCode {
         return match &listing.operation {
             Some(name) => empty_or_unknown(
                 &planes,
+                &unread,
                 "secrets",
                 name,
                 &format!("`{}` carries no credentials", diag::visible(name)),
             ),
-            None => {
-                outln!("no credentials are carried by the declared operations");
-                ExitCode::SUCCESS
-            }
+            None => nothing_found(
+                &unread,
+                "no credentials are carried by the declared operations",
+            ),
         };
     }
     let sessions: Vec<String> = rows.iter().map(|(s, _)| s.clone()).collect();
@@ -920,10 +925,12 @@ fn task_result(args: &[OsString]) -> ExitCode {
         Ok(p) => p,
         Err(code) => return code,
     };
-    let result = match client::result(&plane.socket, id) {
+    let mut result = match client::result(&plane.socket, id) {
         Ok(r) => r,
         Err(e) => return unreachable_plane(&e),
     };
+    // A refusal of `RESULT` carries no id, and here the caller named the invocation.
+    result.id = id;
     let name = invocation_operation(&plane.socket, &target);
     render_result("result", name.as_deref(), &result, json)
 }
@@ -955,7 +962,7 @@ fn render_result(
     json: bool,
 ) -> ExitCode {
     if json {
-        return run_as_json(name, result);
+        return run_as_json(verb, name, result);
     }
     if let Some(error) = &result.error {
         diag::error(&format!("sbx: task {verb}: {error}"));
@@ -1044,10 +1051,12 @@ struct RunView<'a> {
     /// The operation invoked, as the caller named it. `null` only from `task result` when the
     /// session no longer knows which operation the invocation ran.
     task: Option<&'a str>,
-    /// This invocation's id — what `sbx task show`/`stop`/`logs` take. `null` when the plane refused
-    /// before admitting the request (an exhausted quota), where no invocation exists to name.
+    /// This invocation's id — what `sbx task show`/`stop`/`logs` take. `null` only from `task run`,
+    /// when the plane refused before admitting the request (an exhausted quota, an operation it does
+    /// not declare), where no invocation exists to name. From `task result` it is the id asked for,
+    /// refused or not.
     id: Option<u64>,
-    /// The command's own exit status, or `null` when nothing ran (`error` says why).
+    /// The command's own exit status, or `null` when there is no result (`error` says why).
     exit: Option<i32>,
     /// The captured streams, **after** credential substitution. `null` is a stream the declaration
     /// withholds (`stdout = "hide"`), which is not the same as an empty one. A JSON string holds
@@ -1072,7 +1081,8 @@ struct RunView<'a> {
     refused: Vec<RunRefusalView<'a>>,
     /// Where the invocation left its artifacts, when the operation declares `output`.
     output: Option<RunOutputView<'a>>,
-    /// Why the plane refused, or `null`. Non-null means nothing was executed.
+    /// Why there is no result, or `null`. From `task run`, nothing was executed. From `task result`,
+    /// the invocation may be running still, or have finished with its result held no longer.
     error: Option<&'a str>,
 }
 
@@ -1144,9 +1154,9 @@ fn run_view<'a>(name: Option<&'a str>, result: &'a client::RunResult) -> RunView
 ///
 /// A refusal is a document too — a caller that parses stdout must not have to fall back to reading
 /// prose off stderr to learn that nothing ran.
-fn run_as_json(name: Option<&str>, result: &client::RunResult) -> ExitCode {
+fn run_as_json(verb: &str, name: Option<&str>, result: &client::RunResult) -> ExitCode {
     let view = run_view(name, result);
-    if let Err(code) = print_json("task run", &view) {
+    if let Err(code) = print_json(&format!("task {verb}"), &view) {
         return code;
     }
     match result.error {
@@ -1166,15 +1176,14 @@ fn task_status(args: &[OsString]) -> ExitCode {
         Ok(p) => p,
         Err(code) => return code,
     };
-    let all = match gather(&planes, "status", |p| {
-        sandbox::task_control::read_status(&p.socket)
-    }) {
-        Ok(rows) => rows,
+    let found = match gather(&planes, |p| sandbox::task_control::read_status(&p.socket)) {
+        Ok(found) => found,
         Err(code) => return code,
     };
-    for plane in &planes {
-        plane.announce();
-    }
+    found.announce();
+    let Gathered {
+        rows: all, unread, ..
+    } = found;
     let rows: Vec<(String, sandbox::task_control::StatusRow)> = match &listing.operation {
         None => all,
         // An id or a name, the same way `stop` takes either — the id is what a stopped invocation's
@@ -1189,18 +1198,21 @@ fn task_status(args: &[OsString]) -> ExitCode {
     };
     if rows.is_empty() {
         let Some(target) = &listing.operation else {
-            outln!("no operation is running");
-            return ExitCode::SUCCESS;
+            return nothing_found(&unread, "no operation is running");
         };
         // An id names an invocation, which either runs or is over — there is no inventory to check
         // it against, and where it went is a question the log answers.
         if target.parse::<u64>().is_ok() {
+            if !unread.is_empty() {
+                return ExitCode::FAILURE;
+            }
             outln!("invocation {target} is not running");
             diag::hint("       `sbx task logs` holds it if it has already finished.");
             return ExitCode::SUCCESS;
         }
         return empty_or_unknown(
             &planes,
+            &unread,
             "status",
             target,
             &format!("`{}` is not running", diag::visible(target)),
@@ -1543,19 +1555,22 @@ fn task_logs(args: &[OsString]) -> ExitCode {
     // is exactly the drift that test cannot catch — it would drop entries, or file them wrongly, in
     // the record whose whole job is to miss nothing.
     let dropped: std::cell::RefCell<Vec<(String, u64)>> = std::cell::RefCell::new(Vec::new());
-    let entries = match gather(&planes, "logs", |p| {
+    let found = match gather(&planes, |p| {
         let (entries, _head, fell_out) = sandbox::task_control::read_entries(&p.socket, None)?;
         if fell_out > 0 {
             dropped.borrow_mut().push((p.cell(), fell_out));
         }
         Ok(entries)
     }) {
-        Ok(entries) => entries,
+        Ok(found) => found,
         Err(code) => return code,
     };
-    for plane in &planes {
-        plane.announce();
-    }
+    found.announce();
+    let Gathered {
+        rows: entries,
+        unread,
+        ..
+    } = found;
     for (session, fell_out) in dropped.borrow().iter() {
         diag::warn(&format!(
             "{fell_out} older invocation(s) fell out of session {session}'s log ring"
@@ -1583,15 +1598,18 @@ fn task_logs(args: &[OsString]) -> ExitCode {
     }
     if rows.is_empty() {
         let Some(target) = &listing.operation else {
-            outln!("no invocations recorded");
-            return ExitCode::SUCCESS;
+            return nothing_found(&unread, "no invocations recorded");
         };
         if target.parse::<u64>().is_ok() {
+            if !unread.is_empty() {
+                return ExitCode::FAILURE;
+            }
             outln!("no invocation {target} recorded");
             return ExitCode::SUCCESS;
         }
         return empty_or_unknown(
             &planes,
+            &unread,
             "logs",
             target,
             &format!("no invocation of `{}` recorded", diag::visible(target)),
@@ -1736,11 +1754,35 @@ fn no_match(verb: &str, operation: &str, known: &[String]) -> ExitCode {
     ExitCode::from(2)
 }
 
+/// The planes that are there and did not answer, each with why.
+type Unread<'a> = Vec<(&'a Plane, std::io::Error)>;
+
+/// What [`gather`] read.
+struct Gathered<'a, T> {
+    /// Each row, beside the session it came from.
+    rows: Vec<(String, T)>,
+    /// The planes the rows are from, those that hold none included.
+    answered: Vec<&'a Plane>,
+    /// While one of these is left, what the rows lack may be what it holds, so a listing that found
+    /// nothing does not say there is nothing ([`nothing_found`]).
+    unread: Unread<'a>,
+}
+
+impl<T> Gathered<'_, T> {
+    /// Name each session that answered, above the listing.
+    fn announce(&self) {
+        for plane in &self.answered {
+            plane.announce();
+        }
+    }
+}
+
 /// Read one listing from every plane, keeping each answer beside the plane that gave it.
 ///
-/// A plane that has gone since it was listed is reported and skipped rather than taken as an empty
-/// answer: a session ending between the listing and the read is ordinary, and silently showing one
-/// session's rows as if they were all of them would be a lie about what is out there.
+/// A plane that did not answer is reported and skipped rather than taken as an empty answer:
+/// silently showing one session's rows as if they were all of them would be a lie about what is out
+/// there. One that has gone since it was listed, which is ordinary, is reported too, but it holds
+/// nothing any more, so it is not among the [`Gathered::unread`].
 ///
 /// The report is a warning, and the exit status stays the one the listing earned. That is the same
 /// call `task run` makes for a partial result, for the reason written there: an exit code alone
@@ -1751,16 +1793,16 @@ fn no_match(verb: &str, operation: &str, known: &[String]) -> ExitCode {
 /// the status, and there is no such document to put it in.
 fn gather<T>(
     planes: &[Plane],
-    verb: &str,
     read: impl Fn(&Plane) -> std::io::Result<Vec<T>>,
-) -> Result<Vec<(String, T)>, ExitCode> {
+) -> Result<Gathered<'_, T>, ExitCode> {
     let mut rows = Vec::new();
-    let mut reached = 0usize;
-    let mut last: Option<std::io::Error> = None;
+    let mut answered = Vec::new();
+    let mut unread: Unread = Vec::new();
+    let mut gone: Option<std::io::Error> = None;
     for plane in planes {
         match read(plane) {
             Ok(found) => {
-                reached += 1;
+                answered.push(plane);
                 rows.extend(found.into_iter().map(|row| (plane.cell(), row)));
             }
             Err(e) => {
@@ -1770,18 +1812,34 @@ fn gather<T>(
                         plane.cell()
                     ));
                 }
-                last = Some(e);
+                match sandbox::control::session_gone(&e) {
+                    true => gone = Some(e),
+                    false => unread.push((plane, e)),
+                }
             }
         }
     }
-    match (reached, last) {
-        // Nothing answered at all: that is the plane being unreachable, not an empty listing.
-        (0, Some(e)) => {
-            let _ = verb;
-            Err(unreachable_plane(&e))
-        }
-        _ => Ok(rows),
+    // Nothing answered at all: that is the plane being unreachable, not an empty listing.
+    if answered.is_empty()
+        && let Some(e) = unread.last().map(|(_, e)| e).or(gone.as_ref())
+    {
+        return Err(unreachable_plane(e));
     }
+    Ok(Gathered {
+        rows,
+        answered,
+        unread,
+    })
+}
+
+/// End a listing that found nothing: `empty` says so once every session has. While one that is there
+/// did not answer, that sentence would read as it holding nothing, so what stands is the warning
+/// [`gather`] named it with, and the status is still the one the listing earned.
+fn nothing_found(unread: &Unread, empty: &str) -> ExitCode {
+    if unread.is_empty() {
+        outln!("{empty}");
+    }
+    ExitCode::SUCCESS
 }
 
 /// Whether a listing spans more than one session — the one condition under which the rows need to
@@ -1814,9 +1872,22 @@ fn with_session_column(
 /// things: one is a real result, the other is a typo that would otherwise read as one. The inventory
 /// is what separates them, so it is asked for **only** on the empty path, where the answer changes
 /// what to say.
-fn empty_or_unknown(planes: &[Plane], verb: &str, operation: &str, empty: &str) -> ExitCode {
+///
+/// `unread` are the sessions that did not give the listing. While there is one, whether it holds
+/// something of that operation is not known, which is a failure (1) as a session that could not say
+/// what it declares is.
+fn empty_or_unknown(
+    planes: &[Plane],
+    unread: &Unread,
+    verb: &str,
+    operation: &str,
+    empty: &str,
+) -> ExitCode {
     if let Some(code) = refuse_undeclared(planes, verb, operation) {
         return code;
+    }
+    if !unread.is_empty() {
+        return ExitCode::FAILURE;
     }
     outln!("{empty}");
     ExitCode::SUCCESS
@@ -1833,7 +1904,7 @@ fn empty_or_unknown(planes: &[Plane], verb: &str, operation: &str, empty: &str) 
 /// since it was resolved declares nothing any more and is passed over.
 fn refuse_undeclared(planes: &[Plane], verb: &str, operation: &str) -> Option<ExitCode> {
     let mut known: Vec<String> = Vec::new();
-    let mut unread: Vec<(&Plane, std::io::Error)> = Vec::new();
+    let mut unread: Unread = Vec::new();
     for plane in planes {
         match client::list(&plane.inventory, plane.reach()) {
             Ok(rows) => known.extend(rows.into_iter().map(|r| r.name)),
@@ -1845,23 +1916,29 @@ fn refuse_undeclared(planes: &[Plane], verb: &str, operation: &str) -> Option<Ex
         return None;
     }
     if !unread.is_empty() {
-        for (plane, e) in &unread {
-            // In a cage there is no session to name, only the one plane it reaches.
-            let which = match &plane.session {
-                Some((pid, _)) => format!("session {pid}"),
-                None => "the task plane".to_string(),
-            };
-            diag::warn(&format!(
-                "task {verb}: {which} could not list what it declares ({e}), so whether it \
-                 declares `{}` is not known",
-                diag::visible(operation)
-            ));
-        }
-        return Some(ExitCode::FAILURE);
+        return Some(not_known_declared(&unread, verb, operation));
     }
     known.sort();
     known.dedup();
     (!known.is_empty()).then(|| no_match(verb, operation, &known))
+}
+
+/// Name each of the planes that could not list what it declares, so that `operation`, which the
+/// others lack, may be one of theirs. A failure (1), not the usage error of [`no_match`].
+fn not_known_declared(unread: &Unread, verb: &str, operation: &str) -> ExitCode {
+    for (plane, e) in unread {
+        // In a cage there is no session to name, only the one plane it reaches.
+        let which = match &plane.session {
+            Some((pid, _)) => format!("session {pid}"),
+            None => "the task plane".to_string(),
+        };
+        diag::warn(&format!(
+            "task {verb}: {which} could not list what it declares ({e}), so whether it \
+             declares `{}` is not known",
+            diag::visible(operation)
+        ));
+    }
+    ExitCode::FAILURE
 }
 
 /// Split a `KEY=VALUE` argument. A missing `=` is an error rather than an empty value: a parameter a
@@ -2076,7 +2153,7 @@ mod tests {
             plane(dir.join("gone.sock"), 4343),
             plane(unaskable, 4444),
         ];
-        let (counts, unread) = running_now(&planes);
+        let (counts, unread) = running_now(&planes.iter().collect::<Vec<_>>());
         server.join().expect("the refusing server");
         assert!(counts.is_empty());
         let unread: Vec<_> = unread

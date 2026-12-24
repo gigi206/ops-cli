@@ -27,8 +27,10 @@ any [name that names nothing](../reference/exit-codes#a-name-that-names-nothing-
 a `--session` no live session answers to. A session that could not be asked is not such a name:
 `sbx task show <name>` exits 1 when no session answered and one could not be read, its socket
 gone, its answer cut off before its end, or nothing heard from it for ten seconds. Nor is a session that could not say what it declares:
-`sbx task secrets`, `status`, `logs` and `stop` name it and exit 1 rather than refuse an operation
-it may declare, and pass over a session that has ended since. `--session` is host-only, since a cage reaches exactly
+`sbx task list`, `secrets`, `status`, `logs` and `stop` name it and exit 1 rather than refuse an
+operation it may declare, and pass over a session that has ended since. Across several sessions,
+`list`, `secrets`, `status` and `logs` name one that did not answer on standard error and show what
+the others hold; they do not say that nothing is there while one is missing. `--session` is host-only, since a cage reaches exactly
 one plane, its own (the plane address travels as `SBX_TASK_SOCKET`): inside a cage `list` and
 `secrets` refuse it, and `run` accepts it and ignores it. `status`, `stop`, `result`, `logs` and `run --detach` are **host-only**, by
 construction first: they live on a second socket that is never bound into a cage, and that socket
@@ -297,7 +299,9 @@ back named rather than in the clear, and `output` is
 `{"path": …, "bytes": …}` when the operation declares one. A refusal is a document too: `error` says
 why and `exit` is `null`, because nothing ran; the exit code is still 125. `id` is `null` only when
 the plane declined before admitting the request (an exhausted quota, or an operation the session
-does not declare), where no invocation exists to name. `task` is `null` only from [`result`](#result), when the session no longer knows which operation
+does not declare), where no invocation exists to name. From [`result`](#result), `error` says why
+there is no result to give, which does not mean that nothing ran: the invocation may be running
+still. `id` is then the one you asked for. `task` is `null` only from [`result`](#result), when the session no longer knows which operation
 the invocation ran.
 
 Inside a cage `--json` is refused, as `--detach` is. `run` prints the streams there, and what sbx
