@@ -931,6 +931,48 @@ fn a_configuration_linked_into_the_home_refuses_a_launch_from_it() {
     }
 }
 
+/// A launch runs from a data directory a symbolic link leads to, whichever variable names it, and
+/// refuses from the directory that holds the link: the cage could put another data directory in its
+/// place, which the next command would run its engines from.
+#[test]
+fn a_data_directory_a_link_leads_to_serves_every_launch_that_cannot_replace_the_link() {
+    let (_home, h) = control_plane_home("cpd");
+    let (data, state, config) = (h.join(DATA_REL), h.join(STATE_REL), h.join(CONFIG_REL));
+    let (project, link, own) = (h.join("project"), h.join("l"), h.join("o"));
+    std::fs::create_dir(&project).unwrap();
+    probe_or_skip!(
+        "linked data directory e2e",
+        probe_without_pins(&project, &data)
+    );
+    std::os::unix::fs::symlink(&data, &link).unwrap();
+    std::os::unix::fs::symlink(data.join("sbx"), &own).unwrap();
+
+    let elsewhere = h.join("unused");
+    for (named, home, dir) in [(&link, &link, None), (&own, &elsewhere, Some(&own))] {
+        let launch = |cwd: &Path| {
+            let mut command = sh_command(cwd, [home, &state, &config], "echo in the cage", &[]);
+            command.envs(dir.map(|dir| ("SBX_DATA_DIR", dir)));
+            command.output().expect("spawn sbx run")
+        };
+        let beside = launch(&project);
+        let said = String::from_utf8_lossy(&beside.stderr);
+        assert!(beside.status.success(), "{}: {said}", named.display());
+        assert_eq!(beside.stdout, b"in the cage\n", "{}", named.display());
+
+        let around = launch(&h);
+        let said = String::from_utf8_lossy(&around.stderr);
+        assert!(!around.status.success(), "{}: it ran", named.display());
+        assert!(
+            said.contains(&format!(
+                "the cage can replace the symbolic link `{}`",
+                named.display()
+            )),
+            "{}: {said}",
+            named.display()
+        );
+    }
+}
+
 #[test]
 fn a_path_reaches_a_hand_written_config_as_the_string_it_is() {
     // Without a `'` the crate answers with a literal string, and with one with a multi-line literal;

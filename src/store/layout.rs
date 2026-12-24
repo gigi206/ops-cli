@@ -19,10 +19,26 @@ use std::path::{Path, PathBuf};
 /// directory. Pure path derivation — holds no I/O.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Layout {
+    /// The directory itself, past every symbolic link on the way to it.
     data_dir: PathBuf,
+    /// The same directory as the environment or a volume's pointer spells it.
+    named: PathBuf,
 }
 
 impl Layout {
+    /// The layout of the directory spelled `named`, at the place its symbolic links lead to, or why
+    /// that place cannot hold sbx's data.
+    ///
+    /// nix uses no store that a link leads to, at whatever depth the link is, so the links are
+    /// followed here, once, and every path below is spelled past them. The checks come after: the
+    /// sockets are bound at the resolved path, whatever the length of the one that names it. A part
+    /// that does not exist yet is kept as it is spelled.
+    fn resolved(named: PathBuf) -> Result<Self, String> {
+        let data_dir = crate::trust::canonicalize_existing_prefix(&named);
+        check_resolved_data_dir(&data_dir)?;
+        Ok(Self { data_dir, named })
+    }
+
     /// Resolve the layout from the environment, highest precedence first:
     /// `$SBX_DATA_DIR` names the data directory outright, else `$XDG_DATA_HOME/sbx`,
     /// else `$HOME/.local/share/sbx`. `None` when nothing yields a usable base.
@@ -96,13 +112,15 @@ impl Layout {
         // rather than the directory; refuse here, with the remedy, at the moment it is resolved.
         // `sbx storage` anchors to `default_data_dir`, not this path, so a volume can still be
         // adopted to fix it.
-        if let Err(why) = check_resolved_data_dir(&data_dir) {
-            if refusal_unspoken() {
-                crate::diag::error(&format!("sbx: {why}"));
+        match Self::resolved(data_dir) {
+            Ok(layout) => Some(layout),
+            Err(why) => {
+                if refusal_unspoken() {
+                    crate::diag::error(&format!("sbx: {why}"));
+                }
+                None
             }
-            return None;
         }
-        Some(Self { data_dir })
     }
 
     /// [`Layout::from_env`] for a caller that must **not act**: the same resolution, except that a
@@ -128,8 +146,7 @@ impl Layout {
         {
             data_dir = mounted;
         }
-        check_resolved_data_dir(&data_dir).ok()?;
-        Some(Self { data_dir })
+        Self::resolved(data_dir).ok()
     }
 
     /// The data directory sbx would use with no volume in play — the plain XDG computation.
@@ -150,6 +167,7 @@ impl Layout {
     pub(crate) fn under(data_dir: &Path) -> Self {
         Self {
             data_dir: data_dir.to_path_buf(),
+            named: data_dir.to_path_buf(),
         }
     }
 
@@ -160,6 +178,7 @@ impl Layout {
     pub(crate) fn tool_store(dir: &Path) -> Self {
         Self {
             data_dir: dir.to_path_buf(),
+            named: dir.to_path_buf(),
         }
     }
 
@@ -174,6 +193,14 @@ impl Layout {
     /// the per-project sandbox runtime trees.
     pub(crate) fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// The data directory as the environment or a volume's pointer spells it, the symbolic links on
+    /// the way still in it. For the launch that asks whether its cage could replace one of them
+    /// ([`crate::config::replaceable_control_plane`]), which [`Layout::data_dir`] cannot answer:
+    /// it is spelled past them.
+    pub(crate) fn named_dir(&self) -> &Path {
+        &self.named
     }
 
     /// Where sbx places a nix engine it owns — the store-driving `nix`/`nix-store`
@@ -512,17 +539,25 @@ fn check_data_dir_override(value: &OsStr) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Refuse a *resolved* data directory whose path is too long to host sbx's sockets.
+/// Refuse a *resolved* data directory that is the filesystem root, or whose path is too long to
+/// host sbx's sockets.
 ///
-/// [`check_data_dir_override`] guards only an explicit `$SBX_DATA_DIR`; a directory sbx
-/// *derives* — `$XDG_DATA_HOME/sbx` or `$HOME/.local/share/sbx` — is not handed in and so
-/// escapes it, yet overruns `sun_path` just the same when `$HOME` is long. This runs on the
-/// **final** directory, after a volume pointer has had its say, so an adopted volume — whose
-/// mount point under `/run` is short — passes silently even when the plain derived path would
-/// not. That is deliberate: adopting a volume is one of the two remedies, and it must not be
-/// refused as a side effect of the very problem it solves. An override that reached here already
-/// passed the stricter check above, so it too passes without a second, differently-worded refusal.
+/// [`check_data_dir_override`] guards only an explicit `$SBX_DATA_DIR`, as it is spelled; a
+/// directory sbx *derives* — `$XDG_DATA_HOME/sbx` or `$HOME/.local/share/sbx` — is not handed in
+/// and so escapes it, yet overruns `sun_path` just the same when `$HOME` is long, and so does what
+/// a short symbolic link leads to. This runs on the **final** directory, after a volume pointer has
+/// had its say and the links are followed, so an adopted volume — whose mount point under `/run` is
+/// short — passes silently even when the plain derived path would not. That is deliberate: adopting
+/// a volume is one of the two remedies, and it must not be refused as a side effect of the very
+/// problem it solves.
 fn check_resolved_data_dir(dir: &Path) -> Result<(), String> {
+    if dir.parent().is_none() {
+        return Err(
+            "a symbolic link makes sbx's data directory the filesystem root, which sbx cannot \
+             keep to its owner: name a directory below `/`"
+                .to_string(),
+        );
+    }
     let len = dir.as_os_str().as_encoded_bytes().len();
     if len > DATA_DIR_MAX {
         return Err(format!(
@@ -573,17 +608,33 @@ fn data_dir_from(
 /// to owner-only. Idempotent, and fail-closed: a directory that already existed
 /// with looser permissions is tightened, never left group/world-accessible.
 ///
+/// A store that is a symbolic link is refused: nix uses none, and the message it has for it does
+/// not say what to do. It is not followed either, since what it leads to would be outside the
+/// directory sbx protects from a cage.
+///
 /// Never touches the host `/nix`. Called lazily, the first time a sandbox
 /// consumes the store or sbx provisions into it.
 pub(crate) fn ensure(layout: &Layout) -> io::Result<()> {
     use std::fs::DirBuilder;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let store = layout.store_dir();
+    if store.is_symlink() {
+        return Err(io::Error::other(format!(
+            "`{}` is a symbolic link, and nix uses no store through one: put the store back there. \
+             The data directory as a whole may be a link",
+            crate::diag::visible_path(&store)
+        )));
+    }
     for dir in [layout.data_dir.clone(), layout.store_dir()] {
         // Create owner-only from the start, so a loose umask never leaves a
         // world-readable window between creation and tightening...
-        DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-        // ...and tighten a directory that already existed with looser bits.
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            // ...and tighten a directory that already existed with looser bits.
+            .and_then(|()| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)))
+            .map_err(|e| crate::diag::with_path(&e, &dir))?;
     }
     Ok(())
 }
@@ -666,6 +717,63 @@ mod tests {
             !image.exists(),
             "and nothing was created on the way: the pointer was read, not followed"
         );
+    }
+
+    /// The data directory is spelled past every symbolic link on the way to it, whichever variable
+    /// names it and wherever the link is, and the spelling that was given is kept beside it. A part
+    /// that does not exist yet stays as it is spelled.
+    #[test]
+    fn a_data_directory_a_link_leads_to_is_spelled_at_its_own_place() {
+        use crate::testutil::{EnvVar, env_lock};
+        let _lock = env_lock();
+        let tmp = TmpDir::new();
+        let top = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(top.join("r/sbx")).unwrap();
+        std::fs::create_dir(top.join("d")).unwrap();
+        for (target, link) in [("r", "l"), ("../r/sbx", "d/sbx"), ("gone", "g")] {
+            std::os::unix::fs::symlink(target, top.join(link)).unwrap();
+        }
+
+        let shapes = [
+            ("XDG_DATA_HOME", "r", "r/sbx", "r/sbx"),
+            ("XDG_DATA_HOME", "l", "l/sbx", "r/sbx"),
+            ("XDG_DATA_HOME", "d", "d/sbx", "r/sbx"),
+            ("XDG_DATA_HOME", "l/new", "l/new/sbx", "r/new/sbx"),
+            ("XDG_DATA_HOME", "g", "g/sbx", "g/sbx"),
+            ("SBX_DATA_DIR", "d/sbx", "d/sbx", "r/sbx"),
+            ("SBX_DATA_DIR", "l/new", "l/new", "r/new"),
+        ];
+        for (variable, value, named, data_dir) in shapes {
+            let _other = EnvVar::unset("SBX_DATA_DIR");
+            let _set = EnvVar::set(variable, top.join(value));
+            for layout in [Layout::from_env(), Layout::from_env_without_mounting()] {
+                let layout = layout.expect("the directory resolves");
+                assert_eq!(layout.data_dir(), top.join(data_dir), "{variable}={value}");
+                assert_eq!(layout.named_dir(), top.join(named), "{variable}={value}");
+            }
+        }
+    }
+
+    /// What a link leads to is held to the bounds of a directory named outright: a short link to a
+    /// directory too long for a socket is refused, a long name for a short one is not, and neither
+    /// is the filesystem root taken through a link.
+    #[test]
+    fn the_checks_of_a_data_directory_read_where_its_links_lead() {
+        let tmp = TmpDir::new();
+        let top = tmp.path().canonicalize().unwrap();
+        let long = top.join("n".repeat(DATA_DIR_MAX));
+        std::fs::create_dir(&long).unwrap();
+        for (target, link) in [(&*long, "l"), (Path::new("/"), "root")] {
+            std::os::unix::fs::symlink(target, top.join(link)).unwrap();
+        }
+        let why = Layout::resolved(top.join("l")).unwrap_err();
+        assert!(why.contains("at most"), "{why}");
+        let why = Layout::resolved(top.join("root")).unwrap_err();
+        assert!(why.contains("the filesystem root"), "{why}");
+
+        std::os::unix::fs::symlink("/usr", long.join("short")).unwrap();
+        let layout = Layout::resolved(long.join("short/sbx")).expect("the place is short");
+        assert_eq!(layout.data_dir(), Path::new("/usr/sbx"));
     }
 
     #[test]
@@ -1022,6 +1130,32 @@ mod tests {
         ensure(&Layout::under(&data)).unwrap();
         let mode = std::fs::metadata(&data).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "loose perms must be tightened");
+    }
+
+    /// A store that is a link is refused by name, and what it leads to is left as it was. A
+    /// directory that cannot be made is named too.
+    #[test]
+    fn ensure_refuses_a_store_that_is_a_link() {
+        let base = TmpDir::new();
+        let (data, elsewhere) = (base.join("sbx"), base.join("elsewhere"));
+        for dir in [&data, &elsewhere] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let store = data.join("store");
+        std::os::unix::fs::symlink(&elsewhere, &store).unwrap();
+        let why = ensure(&Layout::under(&data)).unwrap_err().to_string();
+        assert!(
+            why.starts_with(&format!("`{}` is a symbolic link", store.display())),
+            "{why}"
+        );
+        let mode = std::fs::metadata(&elsewhere).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "the link was followed");
+
+        let gone = base.join("gone");
+        std::os::unix::fs::symlink("absent", &gone).unwrap();
+        let why = ensure(&Layout::under(&gone)).unwrap_err().to_string();
+        assert!(why.starts_with(&format!("{}: ", gone.display())), "{why}");
     }
 
     #[test]

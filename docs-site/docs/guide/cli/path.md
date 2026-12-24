@@ -23,6 +23,8 @@ overlong `$SBX_DATA_DIR`, a relative `$HOME`, a volume pointer that cannot be re
 that could not be mounted, a directory too long for the sockets sbx binds under it): the refusal
 prints its own diagnostic, and `sbx path` then exits non-zero.
 
+A data directory that a symbolic link leads to is shown at the place the link leads to.
+
 See also: [`sbx store`](store) · [`sbx projects`](projects) · [`sbx storage`](storage) · [Directory layout](../concepts/directory-layout).
 
 ## What it prints

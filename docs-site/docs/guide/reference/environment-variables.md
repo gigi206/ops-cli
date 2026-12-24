@@ -160,6 +160,10 @@ a base shared with every application:
   reads as absent, so clearing the variable restores the default.
 - The **filesystem root** is refused as well (`/`, and spellings of it such as `/.`): sbx
   tightens its data directory to owner-only, so it must name a directory below `/`.
+- A **symbolic link** on the way is followed, whichever variable the directory comes from: sbx
+  uses the directory the link leads to, shows it under that path, and refuses it when that path
+  is `/` or over the length limit below. A launch whose cage could
+  [replace the link](../concepts/security-model#the-control-plane-is-pinned) does not start.
 
 It also has a **length limit, 74 bytes**, and a longer path is refused with that figure in
 the message. Egress filtering, the D-Bus filter, port forwarding and exec enforcement each

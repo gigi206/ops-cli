@@ -41,6 +41,10 @@ volume that sbx mounts by itself, and [`sbx storage`](../cli/storage) moves an e
 whole; [`SBX_DATA_DIR`](../reference/environment-variables#sbx_data_dir) relocates it for a
 one-off.
 
+The directory may also be moved elsewhere and a symbolic link left in its place, or in the place of
+a directory above it. The `store/` inside it may not: nix uses no store that a link leads to, and
+sbx refuses to start on one.
+
 The important subtrees:
 
 | Path | Contents |

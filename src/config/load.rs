@@ -534,7 +534,7 @@ fn named_control_plane() -> Vec<PathBuf> {
 fn named_control_plane_with(mountinfo: &str, default_data_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(layout) = crate::store::Layout::from_env() {
-        roots.push(layout.data_dir().to_path_buf());
+        roots.push(layout.named_dir().to_path_buf());
     }
     if let Some(dir) = default_data_dir {
         roots.extend(storage_volume_roots(dir));
@@ -5904,6 +5904,28 @@ mod tests {
         assert_eq!(found(&config, &whole, Some(&demo)), None);
         assert!(found(&config, &[bind(&away, true)], None).is_some());
         assert_eq!(found(&config, &[bind(&home, false)], None), None);
+    }
+
+    /// The data directory is among the paths asked about under the name the environment gives it: a
+    /// link on the way is what a cage could replace, and the resolved path has none left.
+    #[test]
+    fn the_control_plane_is_named_with_the_links_that_lead_to_it() {
+        let tmp = TmpDir::new();
+        let top = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(top.join("data")).unwrap();
+        let link = top.join("link");
+        std::os::unix::fs::symlink("data", &link).unwrap();
+        let _lock = crate::testutil::env_lock();
+        let _data = crate::testutil::EnvVar::set("SBX_DATA_DIR", &link);
+        let named = named_control_plane_with("", None);
+        assert!(named.contains(&link), "{named:?}");
+        let bind = Bind {
+            path: top.clone(),
+            writable: true,
+        };
+        let why = replaceable_among(&named, &resolved_roots(&named), &[bind], |_| false)
+            .expect("the cage can replace the link");
+        assert!(why.contains(&link.display().to_string()), "{why}");
     }
 
     #[test]
