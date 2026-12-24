@@ -73,7 +73,7 @@ run  = [
 ]
 
 [network]
-mode  = "allow"
+mode  = "deny"
 allow = ["http://deb.debian.org", "http://security.debian.org"]
 ```
 
@@ -96,7 +96,10 @@ be a lie about the one thing it is checking.
 
 The allowlist entries name the **scheme** for the reason [the recipe
 below](#adding-a-package-anyway) explains: Debian fetches over plain `http`, which the egress
-proxy refuses unless the entry says so.
+proxy refuses unless the entry says so. The table is the project's own, so it governs its launches
+as well as the build. `mode = "deny"` opens these two hosts and the read-only
+[built-in set](../networking/modes#the-built-in-self-equip-set), and nothing else; `allow` would
+open every public HTTPS host to both.
 
 `sbx` understands **none** of those commands. Each is a line handed to the image's own
 `/bin/sh`, so what a command means is what that distribution means by it: there is no
@@ -440,9 +443,12 @@ answering, not the archive. Name the scheme:
 
 ```toml
 [network]
-mode  = "allow"
+mode  = "deny"
 allow = ["http://deb.debian.org", "http://security.debian.org"]
 ```
+
+`mode = "allow"` would not spare you these entries: it opens every public HTTPS host and still
+refuses plain `http://` to one that is not listed.
 
 Apt is not less safe for it: it verifies the archive by GPG signature rather than by
 transport, which is why Debian publishes over `http` in the first place.
