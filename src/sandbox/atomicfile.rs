@@ -229,9 +229,16 @@ pub(crate) fn create_temp_sibling(
 /// same way, through a temp of its own whose creation it cannot delegate, and the durability half
 /// of the two is the same half.
 pub(crate) fn sync_dir(dir: &Path) {
-    if let Ok(dir) = std::fs::File::open(dir) {
+    if let Ok(dir) = open_dir(dir) {
         let _ = dir.sync_all();
     }
+}
+
+/// Open the directory `dir`, the current one for the empty path: that is what [`Path::parent`]
+/// gives for a bare file name, and no directory opens under it.
+fn open_dir(dir: &Path) -> io::Result<std::fs::File> {
+    let here = dir.as_os_str().is_empty();
+    std::fs::File::open(if here { Path::new(".") } else { dir })
 }
 
 /// Flush every write pending on the filesystem that holds `path` to its device.
@@ -292,6 +299,15 @@ mod tests {
     use super::*;
     use crate::testutil::TmpDir;
     use std::os::unix::fs::PermissionsExt;
+
+    /// The directory of a file named alone is the current one, so its entry is flushed as that of a
+    /// file in any other directory is.
+    #[test]
+    fn the_directory_of_a_bare_name_opens() {
+        let dir = Path::new("sbx.toml").parent().expect("the empty path");
+        assert!(dir.as_os_str().is_empty() && std::fs::File::open(dir).is_err());
+        assert!(open_dir(dir).is_ok());
+    }
 
     /// A symlink sitting at the temp's name is not followed, and the write says so instead.
     ///

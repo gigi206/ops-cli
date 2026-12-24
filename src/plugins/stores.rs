@@ -741,8 +741,7 @@ fn load_or_generate_key(path: &Path) -> Result<Ed25519KeyPair, String> {
 /// pin it.
 fn write_private_key(path: &Path, bytes: &[u8]) -> Result<(), String> {
     write_owner_only(path, bytes).map_err(|e| format!("cannot write the signing key: {e}"))?;
-    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty());
-    crate::sandbox::atomicfile::sync_dir(dir.unwrap_or(Path::new(".")));
+    crate::sandbox::atomicfile::sync_dir(path.parent().unwrap_or(Path::new("")));
     Ok(())
 }
 

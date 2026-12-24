@@ -479,7 +479,11 @@ pub(crate) fn resolution_walk(
             }
             Some(Component::Normal(name)) => {
                 at.push(name);
-                let target = std::fs::read_link(&at).ok();
+                // The kernel refuses a path of this length (`ENAMETOOLONG`), so it is no link it
+                // would follow. Asking at each step anyway would cost the square of the length of
+                // a name, and a config not yet approved can hold one of a megabyte.
+                let known = at.as_os_str().len() < libc::PATH_MAX as usize;
+                let target = known.then(|| std::fs::read_link(&at).ok()).flatten();
                 if stop(&at, target.is_some()) {
                     return Err(ResolutionStop::At(at));
                 }
@@ -1895,6 +1899,24 @@ mod tests {
         );
         let err = covered_sops_bytes(Some(store.path()), proj.path(), &named).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+    }
+
+    /// A sops name as long as a config file may be is answered about at once: the walk reads no
+    /// link past the length the kernel resolves, rather than handing it a path a component longer
+    /// at each step. A config is read so before its approval is compared.
+    #[test]
+    fn a_name_no_kernel_resolves_does_not_hold_the_walk() {
+        let proj = TmpDir::new();
+        let root = proj.path().canonicalize().unwrap();
+        let named = PathBuf::from("/a".repeat(512 * 1024));
+        let limit = std::time::Duration::from_secs(10);
+        let held = crate::testutil::returns_within(limit, "the walk of a long name", move || {
+            in_project(&root, &named)
+        });
+        assert!(
+            !held,
+            "a name outside the project is not the project's for its length"
+        );
     }
 
     /// A resolution that loops is answered as reaching the project, never as leaving it.

@@ -54,6 +54,8 @@
 //! the launch aborts rather than silently dropping the field and running a different posture than
 //! asked.
 
+use std::ffi::{OsStr, OsString};
+
 use super::schema::{
     self, NetworkField, NetworkTable, NotifyField, ProcField, RawBind, RawBindTable, RawConfig,
     RawDevices, RawFs, RawLimit, RawLimits, RawSeccomp, RawSshAgent,
@@ -250,55 +252,66 @@ const ENV_LABELS: TypedLabels = TypedLabels {
 };
 
 /// Collect a one-shot override from the CLI values (already stripped from argv by the caller) and
-/// the ambient `SBX_*` environment. Fail-closed: a malformed blob, an unreadable `@file`, or a
-/// structurally-bad typed value (a `--limit` with no `=`, a `--bind` with an empty path) is an
-/// `Err(message)`.
+/// the ambient `SBX_*` environment. Fail-closed: a malformed blob, an unreadable `@file`, a
+/// structurally-bad typed value (a `--limit` with no `=`, a `--bind` with an empty path) or a
+/// variable that is not text is an `Err(message)`.
 pub(crate) fn collect(cli: &CliOverrides) -> Result<Override, String> {
-    collect_from(cli, &scan_ambient())
+    collect_from(cli, &scan_ambient()?)
 }
 
 /// Read the ambient `SBX_*` override variables from the environment. Exact names first, then the
-/// per-key prefixes; the two never collide (`SBX_NET` is not an `SBX_ENV_*`).
-fn scan_ambient() -> AmbientOverrides {
+/// per-key prefixes; the two never collide (`SBX_NET` is not an `SBX_ENV_*`). One that is not text
+/// is an `Err`, as the flag of the same value is refused: read as absent, it would launch under a
+/// posture other than the one asked for.
+fn scan_ambient() -> Result<AmbientOverrides, String> {
     let mut a = AmbientOverrides {
-        config: env_nonempty(SBX_CONFIG),
-        net: env_nonempty("SBX_NET"),
-        gui: env_nonempty("SBX_GUI"),
-        proc: env_nonempty("SBX_PROC"),
-        notify: env_nonempty("SBX_NOTIFY"),
-        nixpkgs: env_nonempty("SBX_NIXPKGS"),
-        gpu: env_nonempty("SBX_GPU"),
-        audio: env_nonempty("SBX_AUDIO"),
-        dbus: env_nonempty("SBX_DBUS"),
+        config: env_nonempty(SBX_CONFIG)?,
+        net: env_nonempty("SBX_NET")?,
+        gui: env_nonempty("SBX_GUI")?,
+        proc: env_nonempty("SBX_PROC")?,
+        notify: env_nonempty("SBX_NOTIFY")?,
+        nixpkgs: env_nonempty("SBX_NIXPKGS")?,
+        gpu: env_nonempty("SBX_GPU")?,
+        audio: env_nonempty("SBX_AUDIO")?,
+        dbus: env_nonempty("SBX_DBUS")?,
         ..AmbientOverrides::default()
     };
-    if let Some(v) = env_nonempty("SBX_BIND") {
+    if let Some(v) = env_nonempty("SBX_BIND")? {
         a.binds.push(v);
     }
-    if let Some(v) = env_nonempty("SBX_FORWARD") {
+    if let Some(v) = env_nonempty("SBX_FORWARD")? {
         a.forward.push(v);
     }
-    if let Some(v) = env_nonempty("SBX_SECCOMP") {
+    if let Some(v) = env_nonempty("SBX_SECCOMP")? {
         a.seccomp.push(v);
     }
-    if let Some(v) = env_nonempty("SBX_DEVICE") {
+    if let Some(v) = env_nonempty("SBX_DEVICE")? {
         a.devices.push(v);
     }
-    if let Some(v) = env_nonempty("SBX_FS") {
+    if let Some(v) = env_nonempty("SBX_FS")? {
         a.fs.push(v);
     }
     // `std::env::vars` panics when **any** variable in the environment — not merely one sbx reads —
     // carries a name or a value that is not valid Unicode, and this scan runs at the head of every
-    // override-carrying command, so one Latin-1 value left by an unrelated tool aborted `sbx run`,
-    // `sbx app` and `sbx config show` before anything else happened. `vars_os` is the total form:
-    // an entry sbx cannot represent as text is skipped, which is right in both directions — a name
-    // that is not UTF-8 cannot carry an `SBX_*` prefix, and a value that is not UTF-8 could not be
-    // passed on as a cage variable, a limit, or a package locator anyway. The exact-name lookups
-    // above are already total, through `std::env::var(..).ok()`.
-    for (k, v) in std::env::vars_os() {
-        let (Some(k), Some(v)) = (k.to_str(), v.to_str()) else {
+    // override-carrying command, so one Latin-1 value left by an unrelated tool would abort
+    // `sbx run`, `sbx app` and `sbx config show` before anything else happened. `vars_os` is the
+    // total form.
+    scan_prefixed(&mut a, std::env::vars_os())?;
+    Ok(a)
+}
+
+/// Read the per-key variables among `vars` into `a`. The prefix is looked for in the bytes of the
+/// name: only a variable addressed to sbx is held to being text.
+fn scan_prefixed(
+    a: &mut AmbientOverrides,
+    vars: impl Iterator<Item = (OsString, OsString)>,
+) -> Result<(), String> {
+    const PREFIXES: [&str; 3] = [SBX_ENV_PREFIX, SBX_LIMIT_PREFIX, SBX_PACKAGE_PREFIX];
+    for (name, v) in vars {
+        let bytes = name.as_encoded_bytes();
+        if !PREFIXES.iter().any(|p| bytes.starts_with(p.as_bytes())) {
             continue;
-        };
+        }
         // Set but empty reads as absent, as for every other `SBX_*` override (`env_nonempty`):
         // clearing a variable is how an inherited value is switched off. So an empty limit does
         // not refuse the launch, an empty locator does not name a package, and an empty
@@ -306,6 +319,9 @@ fn scan_ambient() -> AmbientOverrides {
         if v.is_empty() {
             continue;
         }
+        let (Some(k), Some(v)) = (name.to_str(), v.to_str()) else {
+            return Err(not_text(&name));
+        };
         if let Some(name) = k.strip_prefix(SBX_ENV_PREFIX) {
             if !name.is_empty() {
                 a.env.push((name.to_string(), v.to_string()));
@@ -320,10 +336,20 @@ fn scan_ambient() -> AmbientOverrides {
             a.packages.push((name.to_string(), v.to_string()));
         }
     }
-    a
+    Ok(())
 }
 
-/// The value of an environment variable, or `None` if unset **or empty**.
+/// The refusal of an override variable whose name or value is not text. The value is not shown: a
+/// blob or an `SBX_ENV_*` may hold a secret.
+fn not_text(name: &OsStr) -> String {
+    format!(
+        "`{}` is not valid text — sbx reads override variables as UTF-8",
+        crate::diag::visible(&name.to_string_lossy())
+    )
+}
+
+/// The value of an environment variable, or `None` if unset **or empty**. One that is not text is
+/// refused ([`not_text`]).
 ///
 /// Empty reads as absent on purpose, and the flag spelling of the same emptiness does not: `--net
 /// ""` is a usage error. A variable arrives from an environment nobody re-read, where clearing one
@@ -331,8 +357,14 @@ fn scan_ambient() -> AmbientOverrides {
 /// a flag arrives from the command line, where an empty security posture is a slip worth naming
 /// rather than a posture worth launching. The rule is stated for users in the overrides guide, and
 /// `SBX_DATA_DIR` documents it the same way.
-fn env_nonempty(key: &str) -> Option<String> {
-    std::env::var(key).ok().filter(|s| !s.is_empty())
+fn env_nonempty(key: &str) -> Result<Option<String>, String> {
+    match std::env::var_os(key).filter(|v| !v.is_empty()) {
+        None => Ok(None),
+        Some(v) => v
+            .into_string()
+            .map(Some)
+            .map_err(|_| not_text(key.as_ref())),
+    }
 }
 
 /// The pure core of [`collect`]: the ambient environment is passed in. Builds the four precedence
@@ -458,11 +490,12 @@ fn collect_from(cli: &CliOverrides, ambient: &AmbientOverrides) -> Result<Overri
 /// just written one on a command line and is about to watch it govern nothing. A blob that declares
 /// only such a field is an override that changes nothing, and it exited reporting success.
 ///
-/// `blob_groups` and `blob_mise` are decided per blob by the caller rather than read off the merged
+/// `blob_groups` and `dropped` are decided per blob by the caller rather than read off the merged
 /// sides, for the reason an unknown key is: `network` is a **scalar** field, so a later blob's
 /// posture replaces an earlier one's table outright, and a `groups` declaration in the blob that
-/// lost would reach here as an absence indistinguishable from never having been written. `[mise]`
-/// is stronger still: [`overlay_into`] does not carry it at all, so no merged side ever holds one.
+/// lost would reach here as an absence indistinguishable from never having been written. A dropped
+/// table is stronger still: [`overlay_into`] does not carry it at all, so no merged side ever holds
+/// one.
 fn push_ignored_field_notices(
     env_side: &RawConfig,
     cli_side: &RawConfig,
@@ -1377,7 +1410,9 @@ fn parse_net(value: &str, label: &str) -> Result<NetworkField, String> {
 /// `re:a,b` is genuinely both readings. What *is* decidable is the damage: a split that leaves a
 /// `re:` fragment which no longer compiles was a pattern cut in half. Rather than pass the halves on
 /// as two unrelated malformed entries (`re:a{1` and `2}`, reported as a bad regex and a bad
-/// hostname), the value is refused whole, pointing at the form that can carry it. A comma-free regex
+/// hostname), the value is refused whole, pointing at the form that can carry it and names the
+/// `mode` the shorthand stands for: a `[network]` table without one adds to the configured posture
+/// instead of replacing it. A comma-free regex
 /// is unaffected — `--net 'allow=re:.*'` is a perfectly good one-shot catch-all — and so is a list
 /// mixing hosts with an intact pattern (`allow=github.com,re:^https://api\.`).
 fn split_hosts(hosts: &str, label: &str, kind: &str) -> Result<Vec<String>, String> {
@@ -1387,11 +1422,12 @@ fn split_hosts(hosts: &str, label: &str, kind: &str) -> Result<Vec<String>, Stri
                 .is_some_and(|pattern| crate::allowlist::compile_pattern(pattern).is_err())
         })
     {
+        let mode = if kind == "allow" { "deny" } else { "allow" };
         return Err(format!(
             "{label}: a `re:` pattern containing a comma cannot go through `{kind}=` — the value is \
              split on commas, which cut `{}` into fragments that are no longer a valid \
-             pattern. Pass it as config instead: `--config 'network.{kind} = [\"re:…\"]'` (a \
-             comma-free regex is fine here, e.g. `{kind}=re:.*`)",
+             pattern. Pass it as config instead: `--config 'network = {{ mode = \"{mode}\", {kind} \
+             = [\"re:…\"] }}'` (a comma-free regex is fine here, e.g. `{kind}=re:.*`)",
             crate::diag::visible(hosts)
         ));
     }
@@ -3554,7 +3590,7 @@ mod tests {
         let _pkg = crate::testutil::EnvVar::set("SBX_PACKAGE_jq", "nix:jq");
         let _limit = crate::testutil::EnvVar::set("SBX_LIMIT_TASKS_MAX", "8192");
 
-        let ambient = scan_ambient();
+        let ambient = scan_ambient().expect("no variable of sbx's own is at fault");
         assert!(
             ambient
                 .packages
@@ -3571,6 +3607,83 @@ mod tests {
         );
     }
 
+    /// An override variable that is not text is refused and named, whichever it is, as the flag of
+    /// the same value is: read as absent, `SBX_FS` would leave open the path it closes. Its value,
+    /// which may be a secret, is not shown.
+    #[test]
+    fn an_override_variable_that_is_not_text_is_refused_by_name() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let _lock = crate::testutil::env_lock();
+        let raw = || std::ffi::OsString::from_vec(b"caf\xe9".to_vec());
+        for name in [
+            SBX_CONFIG,
+            "SBX_NET",
+            "SBX_GUI",
+            "SBX_PROC",
+            "SBX_NOTIFY",
+            "SBX_NIXPKGS",
+            "SBX_GPU",
+            "SBX_AUDIO",
+            "SBX_DBUS",
+            "SBX_BIND",
+            "SBX_FORWARD",
+            "SBX_SECCOMP",
+            "SBX_DEVICE",
+            "SBX_FS",
+            "SBX_ENV_X",
+            "SBX_LIMIT_TASKS_MAX",
+            "SBX_PACKAGE_jq",
+        ] {
+            let _set = crate::testutil::EnvVar::set(name, raw());
+            let refused = collect(&CliOverrides::default()).err().unwrap_or_default();
+            assert!(
+                refused.contains(&format!("`{name}` is not valid text")),
+                "{refused}"
+            );
+            assert!(!refused.contains("caf"), "{refused}");
+        }
+        let mut name = OsString::from("SBX_LIMIT_");
+        name.push(raw());
+        let mut read = AmbientOverrides::default();
+        let refused = scan_prefixed(&mut read, [(name, "1".into())].into_iter()).unwrap_err();
+        assert!(
+            refused.contains("`SBX_LIMIT_caf\u{fffd}` is not valid text"),
+            "{refused}"
+        );
+    }
+
+    /// The config a refused comma-bearing pattern is sent to is the one the flag would have built:
+    /// the same mode as well as the same list, since a table without a mode adds to the posture the
+    /// config sets.
+    #[test]
+    fn the_config_a_comma_bearing_regex_is_sent_to_is_what_the_flag_means() {
+        for kind in ["allow", "deny"] {
+            let refused = collect_cli(Cli {
+                net: &[&format!("{kind}=re:a{{1,2}}")],
+                ..Default::default()
+            })
+            .unwrap_err();
+            let named = refused
+                .split_once("--config '")
+                .and_then(|(_, s)| s.split_once("'`"));
+            let blob = named
+                .expect("a `--config` to paste")
+                .0
+                .replace("re:…", "re:ab");
+            let sent = collect_cli(Cli {
+                config: &[&blob],
+                ..Default::default()
+            })
+            .unwrap();
+            let meant = collect_cli(Cli {
+                net: &[&format!("{kind}=re:ab")],
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(sent.raw.network, meant.raw.network, "{blob}");
+        }
+    }
+
     /// An `SBX_*` variable set but empty reads as absent, the rule every override follows, for the
     /// per-key forms too: an empty limit does not refuse the launch, an empty locator does not name
     /// a package, and an empty `SBX_ENV_*` does not override the config's value with nothing.
@@ -3582,7 +3695,7 @@ mod tests {
         let _env = crate::testutil::EnvVar::set("SBX_ENV_SBX_TEST_EMPTY", "");
         // The witness: a set limit beside them is read, so the absence below is the rule's.
         let _set = crate::testutil::EnvVar::set("SBX_LIMIT_TASKS_MAX", "64");
-        let ambient = scan_ambient();
+        let ambient = scan_ambient().expect("every variable is text");
         assert!(
             ambient
                 .limits

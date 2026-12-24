@@ -392,6 +392,8 @@ posture:
   `--env` with an empty name, a `--package` with an empty name or locator, a bad `--net`
   keyword, an unknown limit key) is likewise a hard error. An empty part is refused at the
   flag because nothing downstream could make a value of nothing.
+- A value that is **not UTF-8 text** is refused too, in a flag as in any of the `SBX_*`
+  variables above, whatever the field. The refusal names the variable, never its value.
 - The **additive** fields (`env`/`binds`/`packages`/`seccomp`/`devices`) fail
   *closed* by dropping an entry that has every part but a bad value (a missing bind or
   tool, an unknown syscall token, a malformed device path: less capability/relaxation,
