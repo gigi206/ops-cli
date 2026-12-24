@@ -476,7 +476,7 @@ fn render_bundles(
         for name in b.service.keys() {
             push_line(
                 &mut out,
-                &format!("  service  {name} (started with the cage and kept running)"),
+                &format!("  service  {name} (started with the cage, beside the app)"),
             );
         }
         if let Some(task) = &b.task {

@@ -1055,8 +1055,9 @@ pub(crate) struct RawApp {
     ///
     /// When writing one by hand, `use` must sit at the top level, above the first `[table]`
     /// header: TOML reads a key after a header as belonging to that table, so a `use` written
-    /// below (say) `[packages]` parses as `packages.use`, an unknown key, and is dropped in
-    /// silence. Export never produces that shape — the serializer emits values ahead of tables.
+    /// below (say) `[packages]` parses as `packages.use`, a package whose source is a list, which
+    /// no package takes. Export never produces that shape — the serializer emits values ahead of
+    /// tables.
     #[serde(default, rename = "use", skip_serializing_if = "Vec::is_empty")]
     pub(crate) uses: Vec<String>,
     /// The install steps the named bundles contribute, in `use` order, each stamped with the bundle
@@ -1292,12 +1293,17 @@ pub(crate) enum RawCmd {
 
 impl RawCmd {
     /// The argv this command denotes: a bare name becomes a one-element argv, an array is
-    /// taken verbatim.
+    /// taken verbatim. Empty for one that names no program, whether it has no first word or an
+    /// empty one, whatever follows it.
     pub(crate) fn into_argv(self) -> Vec<String> {
-        match self {
+        let argv = match self {
             RawCmd::Line(program) => vec![program],
             RawCmd::Argv(argv) => argv,
+        };
+        if argv.first().is_some_and(String::is_empty) {
+            return Vec::new();
         }
+        argv
     }
 }
 

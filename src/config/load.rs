@@ -1888,14 +1888,15 @@ pub(crate) struct ProfilePreview {
 }
 
 /// Validate bytes as an importable app profile: they must parse as a top-level [`schema::RawApp`]
-/// and declare a `cmd`. The `cmd` requirement is both a real rule (a profile with no command is
-/// not launchable) and the guard against the wrong shape — a file wrapped in `[app.<name>]` parses
+/// and declare a `cmd` that names a program. The `cmd` requirement is both a real rule (a profile
+/// with no command is not launchable) and the guard against the wrong shape — a file wrapped in `[app.<name>]` parses
 /// as an empty app, which this refuses with a hint rather than importing a silently-empty profile.
 /// Returns the granted posture for display, or a human-readable reason to refuse. Reads nothing
 /// from disk and resolves no secret — only the *shape* and *locators* are inspected.
 pub(crate) fn validate_profile(bytes: &[u8]) -> Result<ProfilePreview, String> {
     let app = schema::parse_app(bytes)?;
-    if app.cmd.is_none() {
+    let argv = app.cmd.clone().map(schema::RawCmd::into_argv);
+    if argv.is_none_or(|argv| argv.is_empty()) {
         return Err(
             "a profile must declare a `cmd` (the command to run). A profile file holds the \
                     app's fields at the top level — if you wrapped it in an `[app.<name>]` table, \
@@ -2140,9 +2141,14 @@ fn describe_app_posture(app: &RawApp) -> Vec<String> {
     if let Some(forward) = &app.forward
         && !forward.is_empty()
     {
+        let ports = forward.iter().map(|port| match port {
+            schema::RawForward::Port(port) => port.to_string(),
+            schema::RawForward::Remap(pair) => pair.clone(),
+        });
         lines.push(format!(
-            "forward: {} port(s) — a listener on your host is reachable from inside this cage",
-            forward.len()
+            "forward: {} — host loopback ports, reachable by every local user, that lead to what \
+             listens inside this cage",
+            ports.collect::<Vec<_>>().join(", ")
         ));
     }
     if let Some(section) = &app.task
@@ -2158,7 +2164,7 @@ fn describe_app_posture(app: &RawApp) -> Vec<String> {
     if !app.service.is_empty() {
         let names: Vec<&str> = app.service.keys().map(String::as_str).collect();
         lines.push(format!(
-            "services: {} — commands started with the cage and kept running",
+            "services: {} — commands started with the cage, beside the app",
             names.join(", ")
         ));
     }
@@ -2181,6 +2187,10 @@ fn describe_app_posture(app: &RawApp) -> Vec<String> {
 /// profile declaring `use` was told to go and read a section the summary had just rendered in
 /// full. A profile setting all of them is asserted to carry no catch-all line in the tests, which
 /// is what makes a future rename fail here rather than pass in silence.
+///
+/// The keys of the `[network]` table are weighed the same way, each named under its table: the
+/// posture and its rules have a line, and what else the table holds may keep the bodies of every
+/// exchange (`capture`) or let every host be written to (`default_methods`).
 ///
 /// Deliberately terse. These are the sections a reader should go and look at, not ones this
 /// summary tries to explain; the explained ones are explained above.
@@ -2210,10 +2220,17 @@ fn undescribed_sections(app: &RawApp) -> Vec<String> {
     let Ok(toml::Value::Table(table)) = toml::Value::try_from(app) else {
         return Vec::new();
     };
-    let rest: Vec<&str> = table
+    // A list left empty is written out all the same, and declares nothing.
+    let network = table.get("network").and_then(toml::Value::as_table);
+    let of_network = network.into_iter().flatten().filter(|(key, value)| {
+        !["mode", "allow", "deny", "reserve"].contains(&key.as_str())
+            && value.as_array().is_none_or(|list| !list.is_empty())
+    });
+    let rest: Vec<String> = table
         .keys()
-        .map(String::as_str)
-        .filter(|k| !DESCRIBED.contains(k))
+        .filter(|k| !DESCRIBED.contains(&k.as_str()))
+        .cloned()
+        .chain(of_network.map(|(key, _)| format!("network.{key}")))
         .collect();
     if rest.is_empty() {
         return Vec::new();
@@ -2717,7 +2734,7 @@ pub(super) fn expand_bundles(
             // an empty `[service]` command is.
             if let Some(provision) = bundle.provision.take() {
                 let argv = provision.into_argv();
-                if argv.first().is_none_or(String::is_empty) {
+                if argv.is_empty() {
                     notes.push(format!(
                         "{}: ignoring `provision` — it names no program to run",
                         bundle_source(name)

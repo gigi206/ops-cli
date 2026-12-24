@@ -1564,7 +1564,7 @@ pub(super) fn validate_open(
         // [`schema::RawOpenTable::cmd`]), so the entry that names no program is dropped alone —
         // the whole layer used to go with it.
         let argv = cmd.map(schema::RawCmd::into_argv).unwrap_or_default();
-        if argv.is_empty() || argv[0].is_empty() {
+        if argv.is_empty() {
             warnings.push(format!(
                 "{source}: ignoring `[open]` entry `{scheme}` — it names no program to open with"
             ));
@@ -1668,7 +1668,7 @@ pub(super) fn validate_service(
         // [`schema::RawServiceTable::cmd`]), so the entry that names no program is dropped alone —
         // the whole layer used to go with it.
         let argv = cmd.map(schema::RawCmd::into_argv).unwrap_or_default();
-        if argv.is_empty() || argv[0].is_empty() {
+        if argv.is_empty() {
             warnings.push(format!(
                 "{source}: ignoring `[service]` entry `{name}` — it names no program to run"
             ));

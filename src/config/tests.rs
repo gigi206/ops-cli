@@ -4435,6 +4435,14 @@ fn validating_a_profile_requires_a_command_and_summarizes_its_posture() {
     // A profile with no command is refused — and so is a file wrapped in `[app.<name>]` (it
     // parses as an empty app, so it trips the same gate with a helpful hint).
     assert!(validate_profile(b"[env]\nA = \"1\"\n").is_err());
+    // One that names no program is no command, as it is to the launch.
+    for cmd in ["[]", "\"\"", "[\"\"]", "[\"\", \"--flag\"]"] {
+        let refused = validate_profile(format!("cmd = {cmd}\n").as_bytes());
+        assert!(
+            refused.is_err_and(|e| e.contains("must declare a `cmd`")),
+            "{cmd}"
+        );
+    }
     // The two kinds of second file an app can be short of, side by side in one profile. Both are
     // surfaced so the importer can name what is undeclared; neither is resolved here.
     let referencing = validate_profile(
@@ -4497,7 +4505,7 @@ fn validating_a_profile_requires_a_command_and_summarizes_its_posture() {
             gpu = true
             audio = true
             dbus = true
-            forward = [8080]
+            forward = [8080, "3000:80"]
             [service.api]
             cmd = ["serve"]
             [task.deploy]
@@ -4511,7 +4519,7 @@ fn validating_a_profile_requires_a_command_and_summarizes_its_posture() {
         "gpu: true",
         "audio: true",
         "dbus: true",
-        "forward: 1 port(s)",
+        "forward: 8080, 3000:80 — host loopback ports, reachable by every local user",
         "services: api",
         "tasks: deploy",
     ] {
@@ -4544,6 +4552,28 @@ fn validating_a_profile_requires_a_command_and_summarizes_its_posture() {
         joined.contains("also declares:") && joined.contains("fs") && joined.contains("limits"),
         "a section with no line of its own must still be named: {joined}"
     );
+    // So is what the `[network]` table holds beside its posture and its rules.
+    let network = |lines: &str| {
+        let text = format!("cmd = \"demo-app\"\n[network]\nmode = \"deny\"\n{lines}");
+        validate_profile(text.as_bytes())
+            .unwrap()
+            .summary
+            .join("\n")
+    };
+    let wide = network(
+        "allow = [\"a.test\"]\ndeny = [\"b.test\"]\nmute = [\"c.test\"]\ncapture = \"bodies\"\n\
+         default_methods = [\"*\"]\nshared_credential = [[\"*.a.test\"]]\n\
+         reserve.\"a.test\".by = [\"git\"]\n",
+    );
+    assert!(
+        wide.contains(
+            "also declares: network.capture, network.default_methods, network.mute, \
+             network.shared_credential — "
+        ),
+        "{wide}"
+    );
+    let plain = network("allow = [\"a.test\"]\nmute = []\n");
+    assert!(!plain.contains("also declares:"), "{plain}");
     // A profile whose every section is explained carries no catch-all line.
     assert!(
         !granting.summary.join("\n").contains("also declares:"),

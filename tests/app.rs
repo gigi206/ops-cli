@@ -719,6 +719,18 @@ fn a_profile_with_no_command_is_told_where_the_command_goes() {
         "the refusal must name the file that carries the profile:\n{s}"
     );
 
+    // A `cmd` that names no program is none.
+    for cmd in ["[]", "\"\"", "[\"\", \"--flag\"]"] {
+        fx.write_profile(
+            "ghost",
+            &format!("cmd = {cmd}\n[network]\nmode = \"deny\"\n"),
+        );
+        let out = fx.run(&["app", "run", "ghost"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{cmd}: {}", text(&out));
+        assert!(err.contains("declares no command"), "{cmd}: {err}");
+    }
+
     // The project's table is named as TOML reads it: a dot in the name is the name's own.
     fx.write_profile("my.ghost", "[network]\nmode = \"deny\"\n");
     let out = fx.run(&["app", "run", "my.ghost"]);
