@@ -72,8 +72,8 @@ sbx app import <file> [--as <name>] [-f|--force] [--with-deps]
   undeclared one is reported here, with the sibling file to import when one can be found.
   All 76 shipped profiles name a bundle, so a starter profile takes two imports. Either
   order works: nothing resolves until `sbx app run <name>`. With `--with-deps` the import
-  follows those references instead of naming them, which merges into your global config and
-  is therefore opt-in.
+  follows those references instead of naming them, which writes a file per bundle and per group
+  beside your global config and is therefore opt-in.
 
 ## Export
 

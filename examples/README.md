@@ -42,8 +42,8 @@ need; import the bundle first and it names any group *it* references. Skipping o
 the app launches without the tool and egress it named.
 
 `sbx app import <profile> --with-deps` does all of them at once, taking each from the file beside it
-here. It merges into your global config rather than only writing a profile sbx owns, which is why it
-is a flag: an unresolvable reference makes it refuse and write nothing at all.
+here. It also writes one file per bundle and one per group beside your global config, chosen by the
+profile rather than named by you, which is why it is a flag: an unresolvable reference makes it refuse and write nothing at all.
 
 All 76 shipped profiles name a bundle, so this is the shape everywhere. The seven that name
 **another** agent's bundle rather than their own are the orchestrators listed below.
